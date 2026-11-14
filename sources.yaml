@@ -1,0 +1,677 @@
+# How job-scan fetches each company's postings. Generated 2026-11-14 by AI agents that
+# found each careers site's ATS and checked it with `job-scan probe`; edit freely.
+# source: greenhouse | lever | ashby | workday | smartrecruiters | workable | eightfold |
+#         oracle_hcm | amazon | llm (AI browses careers_url) | none (skipped)
+
+# Probe with --query engineer printed OK 200 postings (likely a page cap). 0 of those passed the AI/ML title filter, so a broader query like 'AI' or 'machine learning' may surface more.
+Fidelity:
+  source: workday
+  host: fmr.wd1.myworkdayjobs.com
+  tenant: fmr
+  site: FidelityCareers
+
+# Custom IBM search site with job detail pages on careers.ibm.com. The JSON API returned 878 hits for 'machine learning', so listings are confirmed. The HTML page itself needs JS.
+IBM:
+  source: llm
+  careers_url: https://www.ibm.com/careers/search?q=machine%20learning
+  hint: 'The search page renders client-side, but its backend is a public JSON endpoint: POST https://www-api.ibm.com/search/api/v2 with {appId:''careers'',scopes:[''careers2''],query:{bool:{must:[{simple_query_string:{query:''<kw>'',fields:[''title^3'',''description^2'',''body'']}}]}},size,from,_source:[''title'',''url'',''field_keyword_19'']}. It returns job URLs of the form careers.ibm.com/careers/JobDetail?jobId=N, and field_keyword_19 holds the location.'
+
+# Avature (not supported). The SearchJobs page listed about 10 broad role folders, all in Verona, WI.
+Epic:
+  source: llm
+  careers_url: https://epic.avature.net/Careers/SearchJobs
+  hint: Epic Systems uses Avature. epic.avature.net/Careers/SearchJobs renders server-side and links each role as /Careers/FolderDetail/<slug>/<id>. Epic posts a small set of generic roles (Software Developer, TSE, PM), so AI-specific titles are unlikely.
+
+# Workday schwab tenant returned 422. The keyword search returned real listings such as AI & Data Scientist, AI Researcher (AI.x) and AI Finops Development Engineer. Total count not captured.
+Charles Schwab:
+  source: llm
+  careers_url: https://www.schwabjobs.com/search-jobs/machine%20learning
+  hint: A Radancy/TalentBrew front end backed by iCIMS (career-schwab.icims.com). The search URL pattern is /search-jobs/<keywords>, it renders job titles server-side in <h2> tags, and job links look like /job/<city>/<slug>/33727/<id>.
+
+# Dayforce ATS (not supported). The board URL loads but listings render only via JS, so no jobs were confirmed.
+Hanover Insurance Group:
+  source: llm
+  careers_url: https://jobs.dayforcehcm.com/en-US/thg/ALLCAREERS
+  hint: The Hanover (client namespace 'thg') uses Dayforce. The board is a client-rendered Next.js app (usr58.dayforcehcm.com/CandidatePortal/en-US/thg/Site/ALLCAREERS redirects here), and the JSON search API returned 403, so a JS-capable browser or WebSearch on site:jobs.dayforcehcm.com thg may be needed.
+
+# No ATS. About 11 PDF postings (for example Senior Software Developer and Sr. Business Analyst), none AI/ML.
+Quincy Mutual Insurance Group:
+  source: llm
+  careers_url: https://www.quincymutual.com/employment.htm
+  hint: A small static site. Open roles appear as PDF links under /pdfs/hr-docs/*--posting.pdf on employment.htm (also open-positions.htm), and applications go by email to talentacquisition@quincymutual.com.
+
+# Custom site (not supported). WebFetch showed 38 results for 'machine learning', for example Principal AI Security Engineer and Senior Application Engineer - AI and Embedded Systems.
+MathWorks:
+  source: llm
+  careers_url: https://www.mathworks.com/company/jobs/opportunities/search?keywords=machine+learning
+  hint: MathWorks runs its own jobs site. The search takes a ?keywords= parameter and job pages are /company/jobs/opportunities/<id>-<slug>. curl gets a 403 from Akamai bot protection, but WebFetch renders the listings.
+
+# jobs.libertymutualgroup.com links its job search to searchjobs.libertymutualgroup.com, which runs on Eightfold. The probe with --query engineer returned 19 postings. iCIMS is used only for the internal employee portal. Workday tenant 'libertymutual' returned 422 on wd1/wd5 for every site name, so Wo
+Liberty Mutual:
+  source: eightfold
+  base: https://searchjobs.libertymutualgroup.com
+  domain: libertymutual.com
+
+# The probe with --query engineer returned 200 postings (likely capped), and 13 passed the AI/ML title filter, e.g. Agentic AI Engineer and Automation Engineer in Burlington and Quincy MA.
+State Street:
+  source: workday
+  host: statestreet.wd1.myworkdayjobs.com
+  tenant: statestreet
+  site: Global
+
+# The probe with --query engineer returned 156 postings, and 11 passed the AI/ML filter (AI/ML Engineer in Malvern PA, Machine Learning Engineer Specialist, and others).
+Vanguard:
+  source: workday
+  host: vanguard.wd5.myworkdayjobs.com
+  tenant: vanguard
+  site: vanguard_external
+
+# The probe with --query engineer returned 35 postings, mostly software and data engineering in Boston. None passed the AI/ML title filter at probe time.
+Wellington Management:
+  source: workday
+  host: wellington.wd5.myworkdayjobs.com
+  tenant: wellington
+  site: External
+
+# Avature is not a supported ATS, so this uses the llm source. The path-keyword search URL returned real AI listings, e.g. Senior Applied AI Engineer and Senior AI Engineer - Generative AI Search. The postings count was not measured.
+Bloomberg:
+  source: llm
+  careers_url: https://bloomberg.avature.net/careers/SearchJobs/machine%20learning
+  hint: Bloomberg uses Avature (bloomberg.avature.net) and renders results server-side. Put the keyword in the URL path, e.g. /careers/SearchJobs/AI%20engineer; the ?keywords= query parameter is ignored and returns unfiltered results. Job detail links follow /careers/JobDetail/<slug>/<id>.
+
+# The Greenhouse board 'hubspotjobs' returned 147 postings. Job links go to hubspot.com/careers/jobs/<id>?gh_jid=. None passed the AI/ML filter at probe time.
+HubSpot:
+  source: greenhouse
+  board: hubspotjobs
+
+# The Greenhouse board 'wayfair' returned 404, and the public SearchJobs paths on wayfair.avature.net also returned 404. The careers page loads but has no listings in its HTML, so I could not confirm listings. Job detail pages, e.g. /careers/job/senior-machine-learning-scientist/2-21075, do load and l
+Wayfair:
+  source: llm
+  careers_url: https://www.wayfair.com/careers/jobs
+  hint: The listings on wayfair.com/careers/jobs are rendered client-side (React/Hypernova), with Avature (wayfair.avature.net, folderId=<reqId>) behind them. The job detail pages at wayfair.com/careers/job/<slug>/2-<reqId> render server-side, so the best approach is WebSearch 'site:wayfair.com/careers/job machine learning engineer' (or AI engineer) and then fetching the detail pages. Wayfair mostly titles these roles 'Machine Learning Scientist/Engineer'.
+
+# akamai.com/careers links only to jobs.akamai.com/en/sites/CX_1, which is Oracle HCM. The old Workday tenant (akamai.wd1, akamai_careers) returns 422/500. Probing oracle_hcm with host=jobs.akamai.com site=CX_1 failed with 403 HTML (JSONDecodeError). hcwp.fa.us2.oraclecloud.com/CX_1 works but belongs 
+Akamai:
+  source: llm
+  careers_url: https://jobs.akamai.com/en/sites/CX_1/jobs?keyword=machine%20learning
+  hint: Oracle Recruiting Cloud (Candidate Experience site CX_1) on the vanity host jobs.akamai.com, behind Akamai bot protection. curl, WebFetch and the hcmRestApi path on that host all return 403, and the underlying *.oraclecloud.com host is unknown, so use a real browser, or search with keyword= on /en/sites/CX_1/jobs.
+
+# The Greenhouse board 'toast' sits behind careers.toasttab.com (?gh_jid= links). 355 postings, 0 match the AI/ML title filter today.
+Toast:
+  source: greenhouse
+  board: toast
+
+# Probe with --query engineer returned 29 postings, 0 matching AI/ML titles.
+DraftKings:
+  source: workday
+  host: draftkings.wd1.myworkdayjobs.com
+  tenant: draftkings
+  site: DraftKings
+
+# Probe with --query engineer returned 131 postings. The one filter match is a packaging automation engineer, not an AI role.
+Moderna:
+  source: workday
+  host: modernatx.wd1.myworkdayjobs.com
+  tenant: modernatx
+  site: M_tx
+
+# Probe with --query engineer returned 200 postings (the probe's cap), 14 matching AI/ML titles. These include several Forward Deployed Engineer roles (Dublin, Amsterdam) and Slack AI roles.
+Salesforce:
+  source: workday
+  host: salesforce.wd12.myworkdayjobs.com
+  tenant: salesforce
+  site: External_Career_Site
+
+# Probe with --query engineer returned 199 postings, 3 matching AI/ML titles, including 'Cloud Architect-Forward Deployed Engineer (FDE)' in St. Louis.
+Oracle:
+  source: oracle_hcm
+  host: eeho.fa.us2.oraclecloud.com
+  site: CX_45001
+
+# Probing eightfold base=https://lockheedmartin.eightfold.ai domain=lockheedmartin.com failed with HTTP 403 on /api/apply/v2/jobs, because the site uses the newer pcsx API. I confirmed with curl that /api/pcsx/search returns real jobs (e.g. 'A/AI Machine Learning Engineering Sr - E3', Herndon VA). Add
+Lockheed Martin:
+  source: llm
+  careers_url: https://lockheedmartin.eightfold.ai/careers?domain=lockheedmartin.com&query=machine%20learning
+  hint: Eightfold PCS site (lockheedmartinjobs.com now links here). The page renders in JavaScript, but the JSON endpoint https://lockheedmartin.eightfold.ai/api/pcsx/search?domain=lockheedmartin.com&query=<q>&start=0 returns data.positions[] (name, locations, positionUrl=/careers/job/<id>). The older /api/apply/v2/jobs endpoint returns 403.
+
+# Greenhouse board andurilindustries; probe OK 2599 postings, 44 pass AI/ML title filter. Defense tech company with heavy AI but categorized as defense (not pure AI).
+Anduril:
+  source: greenhouse
+  board: andurilindustries
+
+# MIT Lincoln Laboratory. SuccessFactors-backed custom site (unsupported ATS). Confirmed search URL returns real listings, e.g. 'Applied AI/ML Researcher' and ML co-op roles. Posting count not measured.
+Lincoln Labs:
+  source: llm
+  careers_url: https://careers.ll.mit.edu/search?q=machine+learning
+  hint: MIT Lincoln Laboratory careers run on SAP SuccessFactors Recruiting Marketing (career4.successfactors.com); careers.ll.mit.edu/search?q=<keyword> renders job listings server-side (a.jobTitle-link anchors linking to /job/...); also try q=artificial+intelligence and q=software+engineer.
+
+# RTX (Raytheon parent) external Workday gateway; probe with --query engineer OK 200 postings (page cap), 1 passed AI/ML title filter. Covers Raytheon, Collins, Pratt & Whitney.
+Raytheon:
+  source: workday
+  host: globalhr.wd5.myworkdayjobs.com
+  tenant: globalhr
+  site: REC_RTX_Ext_Gateway
+
+# Lever site palantir; probe OK 302 postings, 81 pass AI/ML filter. Strong FDE match: 'Forward Deployed Software Engineer' and 'Deployment Strategist' roles.
+Palantir:
+  source: lever
+  site: palantir
+
+# Workday tenant mitre/site MITRE on wd5 exists but its public jobs API returns 0 postings (probe OK 0), so not usable. Phenom search page confirmed to list real jobs (e.g. Intermediate AI Solutions Architect, Autonomous Systems Intern).
+MITRE:
+  source: llm
+  careers_url: https://careers.mitre.org/us/en/search-results?keywords=machine%20learning
+  hint: Phenom People front-end (careers.mitre.org) that renders job data server-side in embedded JSON (look for applyUrl / title fields); apply links go to mitre.wd5.myworkdayjobs.com/MITRE, but that Workday CXS API returns total 0 publicly, so browse the Phenom search-results page with keywords=artificial%20intelligence / machine%20learning / AI%20engineer.
+
+# Greenhouse board spacex; probe OK 2759 postings, 89 pass AI/ML filter (e.g. Application Software Engineer, Applied AI). May include xAI-related roles post-merger.
+SpaceX:
+  source: greenhouse
+  board: spacex
+
+# The Charles Stark Draper Laboratory; Workday Draper_Careers, probe with --query engineer OK 200 postings (page cap), 0 passed AI/ML title filter at probe time.
+Draper:
+  source: workday
+  host: draper.wd5.myworkdayjobs.com
+  tenant: draper
+  site: Draper_Careers
+
+# GD has no single corporate board: gd.com/careers sends you to each business unit's own site. This uses GDIT (General Dynamics Information Technology), the unit with almost all of GD's AI/ML roles. Probe with 'engineer' returned 200 (the page cap), 3 pass the AI title filter. Probe with 'machine lear
+General Dynamics:
+  source: workday
+  host: gdit.wd5.myworkdayjobs.com
+  tenant: gdit
+  site: External_Career_Site
+
+# Probe with 'engineer' returned 200 postings (the page cap), 0 pass the AI title filter in that slice. An AI-specific query such as 'machine learning' or 'artificial intelligence' will likely surface more.
+Northrop Grumman:
+  source: workday
+  host: ngc.wd1.myworkdayjobs.com
+  tenant: ngc
+  site: Northrop_Grumman_External_Site
+
+# No supported ATS. The site is Phenom with BrassRing behind it. Guessed Workday site baesystems.wd3/BAE_Systems_External_Career_Site returned HTTP 422. The keyword search URL returned real listings with totalHits=365 for 'machine learning' (a broad keyword match).
+BAE Systems:
+  source: llm
+  careers_url: https://jobs.baesystems.com/global/en/search-results?keywords=machine%20learning
+  hint: Phenom People site (jobs.baesystems.com/global/en/search-results?keywords=...); results are embedded server-side in the phApp.ddo JSON (totalHits, jobs with title/location/applyUrl), and apply links go to Kenexa BrassRing (sjobs.brassring.com partnerid=25771 siteid=5403); also search keywords 'artificial intelligence', 'AI engineer', 'forward deployed'.
+
+# No supported ATS: Radancy front end with SuccessFactors behind it. Guessed Workday l3harris.wd5/External returned HTTP 422. The search URL returned 231 results for 'machine learning', including 'Lead, Artificial Intelligence'.
+L3Harris:
+  source: llm
+  careers_url: https://careers.l3harris.com/en/search-jobs/machine%20learning
+  hint: Radancy/TalentBrew site that renders results server-side (search-results-list, data-total-results; keyword goes in the path /en/search-jobs/<keyword>); apply links go to SAP SuccessFactors (career-hcm20.ns2cloud.com company=L3HHCM20); also try keywords 'artificial intelligence', 'AI engineer', 'forward deployed'.
+
+# Probe with 'engineer' returned 200 postings (the page cap), 5 pass the AI title filter (AI Engineer, MLOps Engineer, Automation Engineer). careers.boozallen.com is the branded front end.
+Booz Allen Hamilton:
+  source: workday
+  host: bah.wd1.myworkdayjobs.com
+  tenant: bah
+  site: BAH_Jobs
+
+# Probe with 'engineer' returned 200 postings (the page cap), 1 passes the AI title filter in that slice. An AI-specific query will surface more.
+Leidos:
+  source: workday
+  host: leidos.wd5.myworkdayjobs.com
+  tenant: leidos
+  site: External
+
+# The careers page (shield.ai/careers) links to Ashby org 'shield'. The old Lever site 'shieldai' still exists but has 0 postings. Probe returned 661 postings, 6 pass the AI filter, including several Forward Deployed Engineer roles (Autonomy, Operations & Sustainment, London). The page also links a Gr
+Shield AI:
+  source: ashby
+  org: shield
+  ai_native: true
+
+# Probe OK 170 postings, 18 pass the AI/ML filter. Includes several Forward Deployed Engineering roles.
+Scale AI:
+  source: greenhouse
+  board: scaleai
+  ai_native: true
+
+# Probe OK 274 postings, 8 pass the AI/ML filter. It is an autonomous-vessel defense company, so ai_native is false. It has many Forward Deployed hardware and build roles. Lever slug 'saronic' returns 404.
+Saronic:
+  source: ashby
+  org: saronic
+
+# No supported ATS. Jibe JSON API confirmed: 537 total jobs, 121 match the keyword 'machine learning'. The postings count is the total.
+Johns Hopkins APL:
+  source: llm
+  careers_url: https://careers.jhuapl.edu/jobs?keywords=machine%20learning
+  hint: The site is iCIMS Jibe (careers.jhuapl.edu, apply host careers-jhuapl.icims.com). Its public JSON endpoint https://careers.jhuapl.edu/api/jobs?keywords=<kw>&page=1&limit=100 returns job titles and descriptions (data.title, data.req_id); also search 'artificial intelligence' and 'AI engineer'.
+
+# Probe OK 670 postings, 73 pass the AI/ML filter (Applied AI Architect/Engineer, FDE).
+Anthropic:
+  source: greenhouse
+  board: anthropic
+  ai_native: true
+
+# Probe OK 839 postings, 146 pass the AI/ML filter. Many Forward Deployed Engineer and Applied AI Engineer roles.
+OpenAI:
+  source: ashby
+  org: openai
+  ai_native: true
+
+# The eightfold source fails: the v2 API is blocked by PCSX (403). The page loads but job listings are JS-rendered, so they could not be verified server-side.
+Microsoft:
+  source: llm
+  careers_url: https://apply.careers.microsoft.com/careers?query=machine%20learning
+  hint: Microsoft moved to Eightfold PCSX (apply.careers.microsoft.com; the old jobs.careers.microsoft.com redirects there). Listings render client-side. The legacy /api/apply/v2/jobs returns 403 'Not authorized for PCSX'. The JSON endpoint /api/pcsx/search?domain=microsoft.com&query=<kw>&start=0 exists but rate-limited (429) to curl. Use WebSearch for 'site:apply.careers.microsoft.com machine learning engineer' as a fallback.
+
+# Confirmed with curl that the search URL returns real listings server-side (e.g. Machine Learning Engineer, Cloud AI Engineer). Total count not determined.
+Google:
+  source: llm
+  careers_url: https://www.google.com/about/careers/applications/jobs/results/?q=%22machine%20learning%22
+  hint: 'Custom Google Careers site. Results render server-side: titles are in <h3 class="QJPWVe"> and links are jobs/results/<id>-<slug>. Change the q= parameter (e.g. ''AI engineer'', ''forward deployed'', ''applied AI'') and use &page=N to paginate.'
+
+# Amazon's own amazon.jobs search API. Probe with --query engineer gave OK 300 postings (capped), 29 passing the AI/ML title filter; a machine learning query also returned ML Engineer roles.
+Amazon:
+  source: amazon
+
+# Workday main external site. Probe with --query engineer gave OK 200 (capped), but 0 passed the AI/ML title filter. A narrower query such as 'machine learning', 'AI' or 'deep learning' should surface AI roles.
+NVIDIA:
+  source: workday
+  host: nvidia.wd5.myworkdayjobs.com
+  tenant: nvidia
+  site: NVIDIAExternalCareerSite
+
+# Custom site, not a supported ATS. A curl of the search URL returned real listings such as 'Machine Learning Engineer 200694852'. The posting count was not measured.
+Apple:
+  source: llm
+  careers_url: https://jobs.apple.com/en-us/search?search=machine%20learning&sort=relevance
+  hint: Apple's custom jobs.apple.com site renders listings server-side. Change the search= parameter (e.g. 'machine learning', 'AI engineer') and use &page=N to page through; job pages are at jobs.apple.com/en-us/details/<id>.
+
+# /jobs?q= redirects to /jobsearch/?q=, which loads (HTTP 200). The listings are client-rendered, so no job titles were found in the static HTML; not verified.
+Meta:
+  source: llm
+  careers_url: https://www.metacareers.com/jobsearch/?q=machine+learning
+  hint: Meta's custom metacareers.com site renders listings client-side through GraphQL, so plain fetches return a JS shell. Use a WebSearch for 'site:metacareers.com/jobs machine learning engineer' or a rendering browser; job pages are at metacareers.com/jobs/<id>/.
+
+# Oracle Recruiting Cloud. Probe with --query engineer gave OK 199 postings, 2 passing the AI/ML title filter (e.g. Full-stack Software Engineer II - AI Engineering).
+JP Morgan:
+  source: oracle_hcm
+  host: jpmc.fa.oraclecloud.com
+  site: CX_1001
+
+# Workday wd12. Probe with --query engineer gave OK 200 (capped), 2 passing the AI/ML title filter (Applied Researcher roles, including AI Foundations agentic workflows).
+Capital One:
+  source: workday
+  host: capitalone.wd12.myworkdayjobs.com
+  tenant: capitalone
+  site: Capital_One
+
+# Greenhouse board 'databricks'. Probe gave OK 896 postings, 28 passing the AI/ML title filter, including Associate Forward Deployed Engineer in NYC and Mountain View. ai_native set false (data/AI platform company); flip it if you count it as AI-native.
+Databricks:
+  source: greenhouse
+  board: databricks
+
+# jobs.dell.com now redirects to Oracle Recruiting Cloud on enterpriseplatform.dell.com (old dell.wd1 Workday returns 422). Probe with --query engineer: OK 200 postings (page cap), 8 pass AI/ML filter.
+Dell:
+  source: oracle_hcm
+  host: enterpriseplatform.dell.com
+  site: careers
+
+# Workday external site '2'. Probe --query engineer: OK 200 postings, 6 pass AI/ML filter, including a Forward Deployed Engineer - AVP role in London.
+Citi:
+  source: workday
+  host: citi.wd5.myworkdayjobs.com
+  tenant: citi
+  site: '2'
+
+# higher.gs.com fronts Oracle Recruiting Cloud site LateralHiring (experienced hires). Probe --query engineer: OK 200 postings, 6 pass AI/ML filter.
+Goldman Sachs:
+  source: oracle_hcm
+  host: hdpc.fa.us2.oraclecloud.com
+  site: LateralHiring
+
+# Workday tenant ghr, US lateral site. Probe --query engineer: OK 129 postings, 4 pass AI/ML filter. Other regional sites exist, such as Lateral-EMEA and Lateral-APAC.
+Bank of America:
+  source: workday
+  host: ghr.wd1.myworkdayjobs.com
+  tenant: ghr
+  site: Lateral-US
+
+# Avature ATS, which job-scan does not support. curl confirmed the OpenRoles page returns real listings, such as AI Solutions Developer and AI Research Scientist. Total count not measured.
+Two Sigma:
+  source: llm
+  careers_url: https://careers.twosigma.com/careers/OpenRoles
+  hint: Avature portal that renders job lists server-side, 10 per page; page with ?jobRecordsPerPage=10&jobOffset=N. Job detail URLs look like /careers/JobDetail/<slug>/<id>. No Greenhouse board (twosigma returns 404).
+
+# The custom site is backed by Greenhouse board janestreet. Probe: OK 217 postings, 22 pass AI/ML filter (e.g. Machine Learning Performance Engineer).
+Jane Street:
+  source: greenhouse
+  board: janestreet
+
+# Found no supported ATS: Greenhouse slugs citadel, citadelsecurities and citadelamericas return 404, and Workday guesses return 422. The site blocks automated fetches with 403. Citadel Securities has its own board at citadelsecurities.com/careers (search shows ML Engineer and ML Researcher roles ther
+Citadel:
+  source: llm
+  careers_url: https://www.citadel.com/careers/open-opportunities/
+  hint: Custom WordPress careers site with detail pages at /careers/details/<slug>/. It returns 403 to curl and WebFetch (bot protection), so it may need a real browser or a WebSearch for 'site:citadel.com/careers/details machine learning'. Citadel Securities is a separate site at https://www.citadelsecurities.com/careers/open-opportunities/ (also 403).
+
+# Probe OK 174 postings for query 'engineer', 5 passed the AI/ML title filter. One of them is a Forward Deployed AI Engineer role (Marketing Intelligence & Consumer Insights).
+Adobe:
+  source: workday
+  host: adobe.wd5.myworkdayjobs.com
+  tenant: adobe
+  site: external_experienced
+
+# Snowflake now runs on Ashby. Probe OK 376 postings, 12 passed the AI/ML title filter (Cortex AI, AI Solutions Specialist and others).
+Snowflake:
+  source: ashby
+  org: snowflake
+
+# No supported ATS: the Workday probes (amd wd1/wd5, External and AMD sites) returned 422. The Jibe API returned totalCount 155 for 'machine learning', so the listings are real.
+AMD:
+  source: llm
+  careers_url: https://careers.amd.com/careers-home/jobs?keywords=machine%20learning
+  hint: careers.amd.com is a Jibe (iCIMS) front end. The JSON endpoint https://careers.amd.com/api/jobs?keywords=<kw>&page=<n> returns jobs with title, description and apply_url (careers-amd.icims.com or global-external-amd.icims.com). Search keywords like 'machine learning', 'AI engineer', 'forward deployed'.
+
+# Probe OK 200 postings for 'engineer', but 0 passed the AI/ML title filter in that sample (mostly fab and module engineering roles). AI/ML-specific queries may surface more.
+Intel:
+  source: workday
+  host: intel.wd1.myworkdayjobs.com
+  tenant: intel
+  site: External
+
+# The eightfold source fails with 403 on both careers.qualcomm.com and qualcomm.eightfold.ai (new PCSX version), and Workday qualcomm.wd5 External returns 422. The pcsx/search endpoint returned real ML/GenAI positions; I did not get a total count.
+Qualcomm:
+  source: llm
+  careers_url: https://careers.qualcomm.com/careers?domain=qualcomm.com&query=machine%20learning
+  hint: Eightfold PCSX site. The legacy /api/apply/v2/jobs endpoint returns 403, but the JSON endpoint https://careers.qualcomm.com/api/pcsx/search?domain=qualcomm.com&query=<kw>&start=<n> works and returns data.positions[] with name, locations and displayJobId.
+
+# Probe OK 307 postings, 5 passed the AI/ML title filter (Inference AI/ML and others). Marked ai_native as an AI cloud/GPU infrastructure company.
+CoreWeave:
+  source: greenhouse
+  board: coreweave
+  ai_native: true
+
+# Web searches found no company or AI lab called Thinklite. 'ThinkLite-VL' appears to be the name of a vision-language reasoning research model, not a company, but I could not confirm that. The name may be a typo for Thinking Machines Lab (Greenhouse board 'thinkingmachines'), which is already its own
+Thinklite:
+  source: none
+  ai_native: true
+
+# Linked from thinkingmachines.ai. Probe OK 51 postings, 4 pass the AI/ML title filter.
+Thinking Machines Lab:
+  source: ashby
+  org: thinkingmachines
+  ai_native: true
+
+# ssi.inc links to one Ashby job (jobs.ashbyhq.com/ssi/b91659e4-...), but the public Ashby board API returns 0 listed jobs, so the role is probably unlisted. Keep it on ashby org=ssi so new public roles get picked up.
+Safe Superintelligence (SSI):
+  source: ashby
+  org: ssi
+  ai_native: true
+
+# Mistral has moved from Lever to Ashby. The org slug includes the dot: mistral.ai. Probe OK 252 postings, 57 pass the AI/ML filter.
+Mistral AI:
+  source: ashby
+  org: mistral.ai
+  ai_native: true
+
+# Probe OK 121 postings, 14 pass the AI/ML filter. Includes Forward Deployed Engineer roles (e.g. Agentic Platform, UK Public Sector).
+Cohere:
+  source: ashby
+  org: cohere
+  ai_native: true
+
+# Probe OK 45 postings, 2 pass the AI/ML filter. Both are Forward Deployed Engineer roles in New York (one Public Sector).
+Reflection AI:
+  source: ashby
+  org: reflectionai
+  ai_native: true
+
+# Probe OK 27 postings, 0 pass the title filter. Most titles start 'Member of Technical Staff - Applied ML / Inference', so the title filter may miss relevant roles.
+Liquid AI:
+  source: ashby
+  org: liquid-ai
+  ai_native: true
+
+# Board confirmed from imbue.com/careers links. Probe OK with only 2 postings (Product Engineer, Founding Customer Success Manager), 0 pass the AI/ML filter.
+Imbue:
+  source: greenhouse
+  board: imbue
+  ai_native: true
+
+# Ashby board; small number of open roles (4).
+Poolside:
+  source: ashby
+  org: poolside
+  ai_native: true
+
+# magic.dev uses Ashby org slug 'magic.dev'; mostly Member of Technical Staff titles, which the title filter may miss.
+Magic:
+  source: ashby
+  org: magic.dev
+  ai_native: true
+
+# Ashby org 'character'.
+Character AI:
+  source: ashby
+  org: character
+  ai_native: true
+
+# Workable account 'huggingface'.
+Hugging Face:
+  source: workable
+  account: huggingface
+  ai_native: true
+
+# Greenhouse board 'togetherai'.
+Together AI:
+  source: greenhouse
+  board: togetherai
+  ai_native: true
+
+# Ashby org 'modal'; has Forward Deployed Engineer roles (Systems NY, ML London).
+Modal:
+  source: ashby
+  org: modal
+  ai_native: true
+
+# Ashby org 'anyscale' (Greenhouse slug 404s); has Forward Deployed Engineer - AI/ML Platforms role.
+Anyscale:
+  source: ashby
+  org: anyscale
+  ai_native: true
+
+# fireworks.ai/careers links to jobs.ashbyhq.com/fireworks. 9 postings passed the AI/ML title filter.
+Fireworks AI:
+  source: ashby
+  org: fireworks
+  ai_native: true
+
+# 12 postings passed the AI/ML title filter.
+Baseten:
+  source: ashby
+  org: baseten
+  ai_native: true
+
+# A small board of 6 postings, none passing the AI/ML title filter. It includes a Solutions Engineer role.
+Pinecone:
+  source: ashby
+  org: pinecone
+  ai_native: true
+
+# 14 postings passed the AI/ML title filter. It has many 'Deployed Engineer' roles (forward-deployed engineering) in several US cities, a high priority for the FDE search.
+LangChain:
+  source: ashby
+  org: langchain
+  ai_native: true
+
+# CoreWeave bought W&B in 2025. W&B has no standalone board: no greenhouse/lever/ashby 'wandb' slug exists, and wandb.ai/site/careers renders with JS. Its roles are on CoreWeave's Greenhouse board, which mentions 'Weights and Biases' and 'wandb' in its postings. This duplicates the CoreWeave entry, so
+Weights & Biases:
+  source: greenhouse
+  board: coreweave
+  ai_native: true
+
+# Makes photonic AI compute hardware, a chip and hardware company, so ai_native is false. 2 postings passed the AI/ML title filter, for example ML Infrastructure Researcher.
+Lightmatter:
+  source: greenhouse
+  board: lightmatter
+
+# An AI chip and inference company, set to ai_native false under the chip-maker rule (arguably AI-native). 19 postings passed the AI/ML title filter. Greenhouse 'cerebrassystems' and Lever 'cerebras' return 404.
+Cerebras:
+  source: ashby
+  org: cerebras
+
+# No supported ATS (greenhouse/lever/ashby slugs 404). Gem public API confirmed 32 postings, including Staff/Sr. Staff Forward Deployed Engineer. A Gem adapter would be trivial if job-scan adds one.
+Groq:
+  source: llm
+  careers_url: https://jobs.gem.com/groq
+  hint: Groq uses a Gem job board (jobs.gem.com/groq, JS-rendered with captcha); the public JSON endpoint https://api.gem.com/job_board/v0/groq/job_posts/ returns all postings (title, absolute_url, content) without auth.
+  ai_native: true
+
+# Ashby board, 4 pass the AI/ML filter; includes Forward Deployed Systems Engineer.
+Etched:
+  source: ashby
+  org: etched
+  ai_native: true
+
+# Ashby org is 'cursor' ('anysphere' 404s). Several Forward Deployed Engineer roles (Western Europe, Japan, India).
+Anysphere (Cursor):
+  source: ashby
+  org: cursor
+  ai_native: true
+
+# Ashby board, 22 pass AI/ML filter; FDE-style roles are titled 'Partner Deployed Engineer'. Consider adding that to the title filter.
+Cognition:
+  source: ashby
+  org: cognition
+  ai_native: true
+
+# Ashby board, includes Forward Deployed Engineer (Foster City, remote).
+Replit:
+  source: ashby
+  org: replit
+  ai_native: true
+
+# Ashby board (Sierra AI agents), 60 pass AI/ML filter. FDE-like roles are titled 'Software Engineer, Agent' / 'Agent Engineer'.
+Sierra:
+  source: ashby
+  org: sierra
+  ai_native: true
+
+# Ashby board, 12 pass AI/ML filter. FDE-like roles may be titled 'Agent Product Manager', 'Agent Engineer' or 'AI Acceleration Engineer'.
+Decagon:
+  source: ashby
+  org: decagon
+  ai_native: true
+
+# Greenhouse board gleanwork; 14 postings passed the AI/ML title filter.
+Glean:
+  source: greenhouse
+  board: gleanwork
+  ai_native: true
+
+# Ashby org 'perplexity' (case-insensitive; the canonical slug is Perplexity). 4 passed the AI/ML filter, including Applied AI Architect.
+Perplexity:
+  source: ashby
+  org: perplexity
+  ai_native: true
+
+# Ashby org harvey; 9 passed the AI/ML filter.
+Harvey:
+  source: ashby
+  org: harvey
+  ai_native: true
+
+# Found the slug hebbia-ai from the hebbia.com/careers page source. 11 passed the AI/ML filter.
+Hebbia:
+  source: ashby
+  org: hebbia-ai
+  ai_native: true
+
+# Ashby org abridge; 0 passed the AI/ML title filter at probe time (titles use 'Member of Product/Technical Staff').
+Abridge:
+  source: ashby
+  org: abridge
+  ai_native: true
+
+# The Ashby org name contains a space and must be URL-encoded as 'Hippocratic%20AI' (a raw space fails with InvalidURL). Cloudflare blocks hippocraticai.com/careers. 11 passed the AI/ML filter, including Agent Deployment Engineer roles.
+Hippocratic AI:
+  source: ashby
+  org: Hippocratic%20AI
+  ai_native: true
+
+# Ashby org writer (canonical slug WRITER); 8 passed the AI/ML filter, including AI deployment engineer (FDE-like).
+Writer:
+  source: ashby
+  org: writer
+  ai_native: true
+
+# Ashby board; 13 pass AI/ML title filter.
+Mercor:
+  source: ashby
+  org: mercor
+  ai_native: true
+
+# Greenhouse board; Cambridge MA / SF roles; 10 pass AI/ML title filter.
+Lila Sciences:
+  source: greenhouse
+  board: lilasciences
+  ai_native: true
+
+# Greenhouse board; mostly London; 4 pass AI/ML title filter.
+Isomorphic Labs:
+  source: greenhouse
+  board: isomorphiclabs
+  ai_native: true
+
+# Ashby board; 8 pass AI/ML title filter.
+Physical Intelligence:
+  source: ashby
+  org: physicalintelligence
+  ai_native: true
+
+# Greenhouse board; 11 pass AI/ML title filter.
+Figure AI:
+  source: greenhouse
+  board: figureai
+  ai_native: true
+
+# skild.ai/career is client-rendered and pulls from the Greenhouse API board 'skildai-careers' (found in its JS bundle); 6 pass AI/ML title filter.
+Skild AI:
+  source: greenhouse
+  board: skildai-careers
+  ai_native: true
+
+# Workday; 74 postings for query 'engineer', 2 pass AI/ML title filter. Robotics company (Hyundai-owned), not purely AI-native.
+Boston Dynamics:
+  source: workday
+  host: bostondynamics.wd1.myworkdayjobs.com
+  tenant: bostondynamics
+  site: Boston_Dynamics
+
+# Robotics and AI Institute careers page embeds a Lever job feed (jobs.lever.co/rai). 17 postings: 12 Zurich, 5 Cambridge, MA. Slugs theaiinstitute and raiinstitute on Greenhouse returned 404.
+RAI Institute:
+  source: lever
+  site: rai
+  ai_native: true
+
+# 1X Technologies (humanoid robots) uses Ashby org '1x'. 97 postings, mostly San Carlos, CA.
+1X:
+  source: ashby
+  org: 1x
+  ai_native: true
+
+# runwayml.com/careers links to Ashby org 'runway-ml' (50 postings). Do not use Ashby org 'runway': it belongs to a different company (Runway financial planning, 3 postings).
+Runway:
+  source: ashby
+  org: runway-ml
+  ai_native: true
+
+# Ashby org 'elevenlabs', 128 postings. Many Forward Deployed Engineer and Deployment Strategist roles across regions.
+ElevenLabs:
+  source: ashby
+  org: elevenlabs
+  ai_native: true
+
+# Ashby org 'midjourney', 16 postings. Includes a Senior Machine Learning Engineer (Clinical Team) role that the probe's AI/ML title filter missed (0 passed), so the filter may need to match 'Machine Learning Engineer (...)' variants.
+Midjourney:
+  source: ashby
+  org: midjourney
+  ai_native: true
+
+# The bfl.ai/careers open-roles list is rendered on the client. The underlying board is Ashby org 'black-forest-labs' (13 postings, e.g. Applied Research Engineer, Freiburg). These slugs returned 404: Greenhouse blackforestlabs, bfl and blackforestlabsai; Ashby blackforestlabs and bfl; Lever bfl and b
+Black Forest Labs:
+  source: ashby
+  org: black-forest-labs
+  ai_native: true

@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# Lower number = higher priority. Forward-deployed roles come first.
+CATEGORIES = {
+    "FDE": 0,
+    "Applied AI/ML": 1,
+    "AI Engineer": 2,
+    "ML Engineer": 3,
+    "AI Automation": 4,
+    "Similar": 5,
+}
+
+
+@dataclass
+class Company:
+    name: str
+    category: str = ""
+    checked: bool = False
+    source: str = ""
+    params: dict = field(default_factory=dict)
+    ai_native: bool = False
+
+
+@dataclass
+class Job:
+    company: str
+    title: str
+    url: str
+    location: str = ""
+    description: str = ""
+    source: str = ""
+    job_id: str = ""
+    deadline: str = ""  # ISO date (YYYY-MM-DD) or ""
+    materials: list[str] = field(default_factory=list)
+    category: str = ""
+    level: str = ""
+    reason: str = ""
+    extra_locations: list[str] = field(default_factory=list)
+
+    @property
+    def priority(self) -> int:
+        return CATEGORIES.get(self.category, len(CATEGORIES))
+
+    def key(self) -> str:
+        return self.job_id or self.url
