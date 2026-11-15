@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -92,15 +94,41 @@ def _decode(row: sqlite3.Row) -> dict:
 
 
 class JobDB:
-    def __init__(self, path: Path):
+    def __init__(
+        self,
+        path: Path,
+        backup_dir: Path | None = None,
+        create: bool = True,
+        timeout: float = 30.0,
+    ):
+        """Open (or, with create=True, create) the job database at path.
+
+        With backup_dir, the database is copied there before the first write unless a copy of
+        it is already there (pass a per-day folder for one backup a day).
+        """
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path)
+        self.backup_dir = Path(backup_dir) if backup_dir else None
+        self._backed_up = False
+        if not create and not self.path.is_file():
+            raise DBError(
+                f"No job database at {self.path}; run `job-scan scan` or `job-scan import-xlsx` "
+                "first, or pass --db / set JOB_SCAN_DB"
+            )
+        try:
+            if create:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(self.path, timeout=timeout)
+        except (OSError, sqlite3.Error) as e:
+            raise DBError(f"Can't open job database {self.path}: {e}") from e
         self.conn.row_factory = sqlite3.Row
-        with self.conn:
-            self.conn.executescript(SCHEMA)
-            if self.conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
-                self.conn.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
+        try:
+            with self.conn:
+                self.conn.executescript(SCHEMA)
+                if self.conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
+                    self.conn.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
+        except sqlite3.Error as e:
+            self.conn.close()
+            raise DBError(f"Can't open job database {self.path}: {e}") from e
 
     def close(self) -> None:
         self.conn.close()
@@ -111,30 +139,57 @@ class JobDB:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    def backup(self, backup_dir: Path) -> None:
-        """Copy the database into backup_dir unless a copy is already there (one per day)."""
-        bak = Path(backup_dir) / self.path.name
+    def backup(self, backup_dir: Path) -> Path:
+        """Copy the database into backup_dir unless a copy of it is already there.
+
+        The copy is named after the database and a hash of its full path, so two databases
+        that share a file name never share a backup. Returns the backup's path.
+        """
+        tag = hashlib.sha1(str(self.path.resolve()).encode()).hexdigest()[:8]
+        bak = Path(backup_dir) / f"{self.path.stem}-{tag}{self.path.suffix}"
         if bak.exists():
-            return
+            return bak
         bak.parent.mkdir(parents=True, exist_ok=True)
-        dest = sqlite3.connect(bak)
+        tmp = bak.with_name(bak.name + ".tmp")
+        dest = sqlite3.connect(tmp)
         try:
             self.conn.backup(dest)
         finally:
             dest.close()
+        os.replace(tmp, bak)  # a half-written copy never takes the backup's name
+        return bak
 
     @contextmanager
     def write(self):
         """One write transaction, taken with the write lock up front so check-then-insert
-        can't race another process."""
-        if not self.conn.in_transaction:
-            self.conn.execute("BEGIN IMMEDIATE")
+        can't race another process. The first write backs up the database (see backup_dir)."""
+        try:
+            if self.backup_dir is not None and not self._backed_up:
+                self.backup(self.backup_dir)
+                self._backed_up = True
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as e:
+            raise self._error(e) from e
         try:
             yield
-        except BaseException:
+        except BaseException as e:
             self.conn.rollback()
+            if isinstance(e, sqlite3.Error):
+                raise self._error(e) from e
             raise
-        self.conn.commit()
+        try:
+            self.conn.commit()
+        except sqlite3.Error as e:
+            raise self._error(e) from e
+
+    def _error(self, e: sqlite3.Error) -> DBError:
+        if "locked" in str(e) or "busy" in str(e):
+            return DBError(
+                f"Job database {self.path.name} is locked by another program "
+                "(a second job-scan run, or a database browser with unsaved changes?)"
+            )
+        return DBError(f"Job database error in {self.path.name}: {e}")
 
     def set_fields(self, job_id: int, **fields) -> None:
         """Set columns on one row (no validation of values; callers check them)."""

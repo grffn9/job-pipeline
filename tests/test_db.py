@@ -133,12 +133,53 @@ def test_update_sets_hand_fields_and_rejects_bad_status_or_id(tmp_path):
             db.update(999, status="offer")
 
 
-def test_backup_once_per_day(tmp_path):
-    with JobDB(tmp_path / "jobs.db") as db:
+def test_first_write_of_the_day_backs_up_the_state_before_it(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
         db.add([make("ML Engineer")], "2026-11-14")
-        day = tmp_path / "runs" / "2026-11-14" / "backup"
-        db.backup(day)
+    day = tmp_path / "runs" / "2026-11-14" / "backup"
+    with JobDB(path, backup_dir=day) as db:
         db.add([make("AI Engineer")], "2026-11-14")
-        db.backup(day)  # already backed up today: the first copy is kept
-    with JobDB(day / "jobs.db") as bak:
-        assert [r["title"] for r in bak.list()] == ["ML Engineer"]
+        (row,) = [r for r in db.list() if r["title"] == "ML Engineer"]
+        db.update(row["id"], status="applied")
+    with JobDB(path, backup_dir=day) as db:  # a later command the same day
+        db.update(row["id"], status="rejected")
+    (bak,) = day.glob("jobs*.db")
+    with JobDB(bak) as b:
+        assert [(r["title"], r["status"]) for r in b.list()] == [("ML Engineer", "new")]
+
+
+def test_backups_of_different_databases_with_the_same_name_are_kept_apart(tmp_path):
+    day = tmp_path / "backup"
+    for sub in ("trial", "real"):
+        with JobDB(tmp_path / sub / "jobs.db", backup_dir=day) as db:
+            db.add([make(f"{sub} role")], "2026-11-14")
+    assert len(list(day.glob("jobs*.db"))) == 2
+
+
+def test_open_wraps_sqlite_errors(tmp_path):
+    (tmp_path / "adir").mkdir()
+    with pytest.raises(DBError, match="Can't open job database"):
+        JobDB(tmp_path / "adir")
+    bad = tmp_path / "log.xlsx"
+    bad.write_bytes(b"PK\x03\x04 not a database at all" * 10)
+    with pytest.raises(DBError, match="Can't open job database"):
+        JobDB(bad)
+
+
+def test_open_without_create_refuses_a_missing_database(tmp_path):
+    with pytest.raises(DBError, match="No job database"):
+        JobDB(tmp_path / "typo" / "jobs.db", create=False)
+    assert not (tmp_path / "typo").exists()
+
+
+def test_locked_database_is_a_clear_error(tmp_path):
+    path = tmp_path / "jobs.db"
+    JobDB(path).close()
+    other = sqlite3.connect(path)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        with JobDB(path, timeout=0.1) as db, pytest.raises(DBError, match="locked"):
+            db.add([make("ML Engineer")], "2026-11-14")
+    finally:
+        other.close()

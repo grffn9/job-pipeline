@@ -56,7 +56,7 @@ def test_scan_writes_to_db_and_reruns_add_nothing(project):
         assert [r["title"] for r in db.list()] == ["Forward Deployed Engineer", "ML Engineer"]
         assert {r["scan_date"] for r in db.list()} == {date.today().isoformat()}
     assert "- [x] Acme" in (project / "companies.md").read_text(encoding="utf-8")
-    assert (project / "runs" / date.today().isoformat() / "backup" / "jobs.db").exists()
+    assert list((project / "runs" / date.today().isoformat() / "backup").glob("jobs-*.db"))
 
     assert run(project, "scan", "--db", str(db_path), "--rescan") == 0
     with JobDB(db_path) as db:
@@ -121,6 +121,70 @@ def test_list_update_export_commands_via_main(tmp_path, capsys):
     assert cli.main(["export", str(out_xlsx), "--db", str(path), "--category", "FDE"]) == 0
     ws = load_workbook(out_xlsx).active
     assert ws.max_row == 2 and ws.cell(2, 2).value == "Forward Deployed Engineer"
+
+
+def test_read_commands_refuse_a_missing_database(tmp_path, capsys):
+    typo = tmp_path / "typo" / "jobs.db"
+    assert cli.main(["list", "--db", str(typo)]) == 2
+    assert cli.main(["export", str(tmp_path / "x.csv"), "--db", str(typo)]) == 2
+    assert cli.main(["update", "1", "--db", str(typo), "--status", "applied"]) == 2
+    assert "No job database" in capsys.readouterr().out
+    assert not (tmp_path / "typo").exists()
+
+
+def test_import_of_a_missing_workbook_creates_no_database(tmp_path):
+    db_path = tmp_path / "jobs.db"
+    assert cli.main(["import-xlsx", str(tmp_path / "nope.xlsx"), "--db", str(db_path)]) == 2
+    assert not db_path.exists()
+
+
+def test_update_backs_up_the_database_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    path = make_db(tmp_path)
+    assert cli.main(["update", "1", "--db", str(path), "--status", "applied"]) == 0
+    backups = list((tmp_path / "runs" / date.today().isoformat() / "backup").glob("jobs-*.db"))
+    assert len(backups) == 1
+    with JobDB(backups[0]) as b:
+        assert {r["status"] for r in b.list()} == {"new"}
+
+
+def test_find_root_walks_up_to_the_project(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "job-scan"\n', encoding="utf-8")
+    deep = tmp_path / "src" / "job_scan"
+    deep.mkdir(parents=True)
+    assert cli.find_root(deep) == tmp_path
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-other"
+    elsewhere.mkdir()
+    assert cli.find_root(elsewhere) == elsewhere
+
+
+def test_default_and_relative_env_db_live_in_the_project_root(project, monkeypatch):
+    sub = project / "sub"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    monkeypatch.setenv("JOB_SCAN_DB", "data/env.db")
+    assert run(project, "scan", "--only", "Acme") == 0
+    assert (project / "data" / "env.db").exists()
+    monkeypatch.delenv("JOB_SCAN_DB")
+    assert run(project, "scan", "--only", "Zeta") == 0
+    assert (project / "jobs.db").exists() and not (sub / "jobs.db").exists()
+
+
+def test_scan_reports_a_locked_database_and_keeps_going(project, monkeypatch, capsys):
+    import sqlite3
+
+    db_path = project / "jobs.db"
+    JobDB(db_path).close()
+    monkeypatch.setattr(cli, "DB_TIMEOUT", 0.1)
+    other = sqlite3.connect(db_path)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        assert run(project, "scan", "--db", str(db_path)) == 1
+    finally:
+        other.close()
+    out = capsys.readouterr().out
+    assert out.count("locked") >= 1 and "Done: 2 companies" in out
+    assert "- [ ] Acme" in (project / "companies.md").read_text(encoding="utf-8")
 
 
 def test_import_xlsx_command(tmp_path, capsys):

@@ -12,7 +12,8 @@ import csv
 import re
 import zipfile
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 from datetime import date, datetime
 from pathlib import Path
 
@@ -55,7 +56,7 @@ class ImportResult:
     added: int  # new rows in the database
     merged: int = 0  # rows already in the database that gained values from the workbook
     deleted: bool = False
-    warnings: list[str] = field(default_factory=list)
+    warnings: list[str] = dc_field(default_factory=list)
 
 
 def _text(v) -> str:

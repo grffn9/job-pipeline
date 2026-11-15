@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
@@ -19,8 +20,6 @@ from .models import STATUSES
 from .scan import Result, scan_company
 from .sources import SEARCH_QUERIES, registry
 from .xlsx_io import export, import_xlsx
-
-ROOT = Path.cwd()
 
 
 def load_env(path: Path) -> None:
@@ -72,13 +71,11 @@ def cmd_scan(args) -> int:
     run_dir = ROOT / "runs" / today
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    db = None if args.dry_run else JobDB(_db_path(args))
+    db = None if args.dry_run else _open_db(args, backup=True)
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
     totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0}
     all_results: list[Result] = []
     try:
-        if db is not None:
-            db.backup(run_dir / "backup")
         with ThreadPoolExecutor(args.workers) as pool:
             futures = {pool.submit(scan_company, c, backend): c for c in chosen}
             for fut in as_completed(futures):
@@ -103,7 +100,12 @@ def cmd_scan(args) -> int:
                     for j in res.matches:
                         _print(f"      [{j.category}] {j.title} — {j.location} — {j.url}")
                     continue
-                totals["added"] += db.add(res.matches, today)
+                try:
+                    totals["added"] += db.add(res.matches, today)
+                except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
+                    totals["errors"] += 1
+                    _print(f"  ✗ {c.name}: matches not saved: {e}")
+                    continue
                 if not args.no_tick:
                     tick(Path(args.companies), c.name)
     finally:
@@ -196,9 +198,33 @@ def cmd_check(args) -> int:
     return 1 if bad else 0
 
 
+def find_root(start: Path) -> Path:
+    """The job-scan project folder at or above start (where .env, jobs.db and runs/ live);
+    start itself when it isn't inside one."""
+    for d in (start, *start.parents):
+        py = d / "pyproject.toml"
+        if py.is_file() and 'name = "job-scan"' in py.read_text(encoding="utf-8"):
+            return d
+    return start
+
+
+ROOT = find_root(Path.cwd())
+DB_TIMEOUT = 30.0  # seconds to wait for another program's write lock
+
+
 def _db_path(args) -> Path:
-    """--db, else JOB_SCAN_DB from the environment / .env, else jobs.db in the project."""
-    return Path(args.db or os.environ.get("JOB_SCAN_DB") or ROOT / "jobs.db")
+    """--db (relative to the current folder), else JOB_SCAN_DB from the environment or .env
+    (relative to the project), else jobs.db in the project."""
+    if args.db:
+        return Path(args.db)
+    env = os.environ.get("JOB_SCAN_DB")
+    return ROOT / env if env else ROOT / "jobs.db"  # an absolute env path wins over ROOT
+
+
+def _open_db(args, backup: bool = False, create: bool = True) -> JobDB:
+    """Open the job database; with backup, copy it to runs/<today>/backup before writing."""
+    backup_dir = ROOT / "runs" / date.today().isoformat() / "backup" if backup else None
+    return JobDB(_db_path(args), backup_dir=backup_dir, create=create, timeout=DB_TIMEOUT)
 
 
 def _fmt(r: dict) -> str:
@@ -210,7 +236,7 @@ def _fmt(r: dict) -> str:
 
 
 def cmd_list(args) -> int:
-    with JobDB(_db_path(args)) as db:
+    with _open_db(args, create=False) as db:
         rows = db.list(company=args.company, category=args.category, status=args.status)
     for r in rows:
         _print(_fmt(r))
@@ -227,7 +253,7 @@ def cmd_update(args) -> int:
     if not fields:
         _print("Nothing to change: pass --status, --submitted, --network, --interview or --notes")
         return 2
-    with JobDB(_db_path(args)) as db:
+    with _open_db(args, backup=True, create=False) as db:
         try:
             db.update(args.id, **fields)
         except JobNotFound as e:
@@ -239,7 +265,7 @@ def cmd_update(args) -> int:
 
 
 def cmd_export(args) -> int:
-    with JobDB(_db_path(args)) as db:
+    with _open_db(args, create=False) as db:
         rows = db.list(company=args.company, category=args.category, status=args.status)
     n = export(rows, Path(args.file))
     _print(f"Exported {n} jobs to {args.file}")
@@ -248,10 +274,17 @@ def cmd_export(args) -> int:
 
 def cmd_import_xlsx(args) -> int:
     """One-time move of the old Excel job log into the database."""
-    path = _db_path(args)
-    with JobDB(path) as db:
-        result = import_xlsx(Path(args.file), db, delete=args.delete)
-    _print(f"{result.rows} rows read, {result.added} added to {path}")
+    workbook = Path(args.file)
+    if not workbook.is_file():
+        raise DBError(f"Workbook not found: {workbook}")
+    with _open_db(args, backup=True) as db:
+        result = import_xlsx(workbook, db, delete=args.delete)
+    _print(
+        f"{result.rows} rows read, {result.added} added, {result.merged} existing jobs updated "
+        f"in {db.path}"
+    )
+    for w in result.warnings:
+        _print(f"warning: {w}")
     if result.deleted:
         _print(f"Deleted {args.file}")
     return 0
@@ -340,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (FileNotFoundError, ValueError, llm.LLMError, DBError) as e:
+    except (FileNotFoundError, ValueError, llm.LLMError, DBError, sqlite3.Error) as e:
         _print(f"error: {e}")
         return 2
 
