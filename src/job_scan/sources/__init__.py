@@ -1,9 +1,13 @@
 """Job sources. Each module exposes a `Source` with fetch() and optional describe()/materials().
 
 fetch(params, queries) returns every posting the board lists (small boards) or the union of
-keyword searches (large boards). describe() fills in a posting's description when the list
-endpoint leaves it out. materials() returns the application's required documents when the ATS
-exposes its form (Greenhouse does); otherwise None and the description is used instead.
+keyword searches (large boards), filling workplace, countries and pays when the list endpoint
+states them. describe() returns a posting's description when the list endpoint leaves it out,
+and may also fill the Job's location fields (workplace, countries, location, extra_locations)
+from the same detail response. materials() returns the application's required documents when
+the ATS exposes its form; otherwise None and the description is used instead. details() runs on
+matches only and may fill materials, pays and a fuller description in place (one extra request
+per match at most).
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ class Source:
     describe: Callable[[Job, dict], str] | None = None
     materials: Callable[[Job, dict], list[str] | None] | None = None
     searchable: bool = False  # True when fetch() uses the queries instead of listing everything
+    details: Callable[[Job, dict], None] | None = None
 
 
 def registry() -> dict[str, Source]:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .comp import Pay
+
 # Lower number = higher priority. Forward-deployed roles come first.
 CATEGORIES = {
     "FDE": 0,
@@ -41,6 +43,14 @@ class Job:
     level: str = ""
     reason: str = ""
     extra_locations: list[str] = field(default_factory=list)
+    # From the job board's own fields when it has them: remote | hybrid | onsite | "".
+    workplace: str = ""
+    countries: list[str] = field(default_factory=list)  # ISO2 codes the board states
+    pays: list[Pay] = field(default_factory=list)  # every pay range found
+    pay: Pay | None = None  # the one that counts for ranking (comp.choose)
+    clearance: str = ""  # active | obtainable | none | unclear (match.clearance_status)
+    # Near-duplicate postings folded into this one: {"title", "url", "location"} each.
+    variants: list[dict] = field(default_factory=list)
 
     @property
     def priority(self) -> int:
