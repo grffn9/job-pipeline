@@ -82,7 +82,6 @@ _MATERIALS = [
     (r"\breferences?\b(?! to)", "References"),
     (r"portfolio|github profile|code samples?", "Portfolio"),
     (r"writing sample", "Writing Sample"),
-    (r"security clearance|clearance required|active (?:ts|secret)", "Security Clearance"),
 ]
 
 _DEADLINE = re.compile(
@@ -105,3 +104,195 @@ def rule_deadline(description: str) -> str:
     """Return the raw deadline text if the description states one, else ""."""
     m = _DEADLINE.search(description or "")
     return m.group(1) if m else ""
+
+
+# --- Security clearance -------------------------------------------------------------------
+
+_MENTION_RE = re.compile(
+    r"clearance|\bts\s*/\s*sci\b|\bts-sci\b|polygraph|\btop\s+secret\b|\bactive\s+(?:ts|secret)\b",
+    re.I,
+)
+_KIND = r"(?:(?:an?|any)\s+)?(?:(?:active|current|existing|security|government)\s+)*"
+_NOT_REQUIRED = [
+    # Field forms: "Security Clearance Type: None/Not Required", "Clearance Type: None".
+    r"clearance[^:\n]{0,20}:\s*(?:none|not\s+required|n/?a|not\s+applicable)\b",
+    r"\bno\s+" + _KIND + r"clearance\b",
+    r"\bclearance\s+(?:is\s+)?not\s+(?:required|needed|necessary)\b",
+    r"\b(?:does|do|will)\s*(?:not|n't)\s+(?:require|need)\b[^.;\n]{0,60}?clearance\b",
+]
+_NOT_REQUIRED_RE = re.compile("|".join(_NOT_REQUIRED), re.I)
+
+# Prose patterns stay inside one sentence/line and never step over a negation.
+_CL = r"(?:clearance|\bts\s*/\s*sci\b|\bts-sci\b|\btop\s+secret\b|\bsecret\b|\bsci\b)"
+_CLP = rf"(?:{_CL}|\bpoly(?:graph)?\b)"  # "Active TS/SCI with Full Scope Polygraph required"
+_HELD = r"\b(?:active|current|existing)\b"
+
+
+def _gap(n: int) -> str:
+    return rf"(?:(?!\bnot?\b|\bnor\b)[^.;\n]){{0,{n}}}?"
+
+
+_ACTIVE = [
+    r"\bcurrently\s+(?:possess(?:es)?|holds?|ha(?:ve|s)|maintains?)\b" + _gap(80) + _CL,
+    r"\bmust\s+(?:already\s+|currently\s+)?(?:hold|have|possess|maintain)\b"
+    + _gap(30)
+    + _HELD
+    + _gap(50)
+    + _CL,
+    r"\bmust\s+be\b" + _gap(40) + r"\bwith\s+(?:an?\s+)?" + _HELD + _gap(40) + _CL,
+    r"(?<!no )(?<!not )"
+    + _HELD
+    + _gap(50)
+    + _CLP
+    + _gap(20)
+    + r"\b(?:required|mandatory|a\s+must)\b",
+    r"(?<!may )(?<!might )(?<!not )\brequir(?:e|es|ed|ing)\b" + _gap(150) + _HELD + _gap(40) + _CL,
+    r"\bclearance\s+(?:is\s+)?required\s+(?:for|at|on|prior\s+to|before)\s+"
+    r"(?:start|day\s*(?:one|1)|hire)\b(?!\s*:)",
+]
+_ACTIVE_RE = re.compile("|".join(_ACTIVE), re.I)
+
+_NICE = (
+    r"\b(?:preferred|a\s+plus|nice\s+to\s+have|desired|desirable|strongly\s+encouraged|a\s+bonus"
+    r"|advantageous|beneficial)\b"
+)
+_IMMIGRATION = r"(?:\bvisas?\b|\bh-?1b\b|work\s+auth|green\s+card|immigration|\bopt\b)"
+_OBTAINABLE = [
+    # "ability to obtain", "obtain and maintain", "assist you in obtaining one".
+    r"\b(?:obtain(?:ing)?|attain(?:ing)?|acquir(?:e|ing))\b" + _gap(60) + _CL,
+    r"\b(?:obtain(?:ing)?|attain(?:ing)?|acquir(?:e|ing))\s+(?:one|it)\b",
+    r"\bobtain\s+and\s+maintain\b",
+    r"\bassist\w*\s+(?:you\s+)?(?:in\s+|with\s+)?obtaining\b",
+    # Not Lockheed's footer "must meet eligibility requirements for access to classified ...".
+    r"\beligib(?:le|ility)\b(?!\s+requirements?\b)"
+    + _gap(40)
+    + rf"(?:{_CL}|\bsc\b|\bdv\b|\bclassified\b)",
+    r"\bwilling(?:ness)?\s+to\s+(?:obtain|undergo|apply\s+for|submit\s+to|go\s+through)\b",
+    # Sponsoring a person (not relocation or a visa) or a clearance, unless it is ruled out.
+    r"\bwe\s+(?:will|can|are\s+able\s+to)\s+sponsor\s+(?:you|candidates|applicants|eligible"
+    r"|qualified|selected|new\s+hires|one|it|the\s+(?:right\s+|selected\s+)?candidate)\b"
+    r"(?![^.;\n]{0,40}" + _IMMIGRATION + ")",
+    r"(?<!not )(?<!unable to )(?<!cannot )(?<!not require )(?<!no )"
+    r"\bsponsor(?:s|ship|ing|ed)?\b(?!\s+(?:is|are)\s+not\b)" + _gap(60) + _CL,
+    r"(?<!no )(?<!no security )"
+    + _CL
+    + _gap(40)
+    + r"\bsponsor(?:s|ship|ing|ed)?\b(?![^.;\n]{0,30}\b(?:not|unavailable)\b)",
+    # Held clearance only preferred, or needed some time after start.
+    _CL + r"(?:(?!requir|must)[^.;,\n]){0,40}?" + _NICE,
+    _NICE + _gap(40) + _HELD + _gap(40) + _CL,
+    _CL + _gap(40) + r"\brequired\s+(?:after|within)\b",
+]
+_OBTAINABLE_RE = re.compile("|".join(_OBTAINABLE), re.I)
+
+# Structured fields (General Dynamics, Northrop Grumman); the value may sit on the next line.
+_FIELD_VALUE = r"\s*:[ \t]*\n?[ \t]*([^\n]*)"
+_GD_POSSESS_RE = re.compile(r"clearance\s+level\s+must\s+currently\s+possess" + _FIELD_VALUE, re.I)
+_GD_OBTAIN_RE = re.compile(
+    r"clearance\s+level\s+must\s+be\s+able\s+to\s+obtain" + _FIELD_VALUE, re.I
+)
+_NG_START_RE = re.compile(r"clearance\s+required\s+for\s+start" + _FIELD_VALUE, re.I)
+_NG_TYPE_RE = re.compile(r"clearance\s+type" + _FIELD_VALUE, re.I)
+_NONE_VALUE_RE = re.compile(r"(?:none|n/?a|not\s+(?:required|applicable)|no)\b|$", re.I)
+# A field value when the next label follows on the same line ("START: Yes CLEARANCE TYPE: ...").
+_VALUE_START_RE = re.compile(
+    r"(?:yes|no|none|n/?a|not\s+(?:required|applicable)|top\s+secret|secret|confidential|ts|sci"
+    r"|interim)\b",
+    re.I,
+)
+
+
+def _normalise(text: str) -> str:
+    # "U.S." would otherwise end a sentence for the sentence-bounded patterns below.
+    return re.sub(r"\bU\.S\.(?:A\.)?", "US", text or "")
+
+
+def _field(pattern: re.Pattern[str], text: str) -> str | None:
+    """A field's value, "" when it is empty, None when the field is absent."""
+    m = pattern.search(text)
+    if not m:
+        return None
+    value = m.group(1).strip()
+    if ":" in value:  # flattened onto one line: keep a leading value, else the field is empty
+        v = _VALUE_START_RE.match(value)
+        return v.group(0) if v else ""
+    return value
+
+
+def _is_none(value: str) -> bool:
+    return bool(_NONE_VALUE_RE.match(value))
+
+
+def _structured_status(text: str) -> str | None:
+    """Verdict from explicit requisition fields, which beat any prose."""
+    possess = _field(_GD_POSSESS_RE, text)
+    if possess is not None and not _is_none(possess):
+        return "active"
+    start = _field(_NG_START_RE, text)
+    if start is not None and re.match(r"yes\b", start, re.I):
+        return "active"
+    if start is not None and re.match(r"no\b", start, re.I):
+        kind = _field(_NG_TYPE_RE, text)
+        return "none" if kind is not None and _is_none(kind) else "obtainable"
+    if possess is not None:
+        obtain = _field(_GD_OBTAIN_RE, text)
+        return "obtainable" if obtain and not _is_none(obtain) else "none"
+    return None
+
+
+def clearance_status(text: str) -> str:
+    """Classify a description's security-clearance requirement.
+
+    Returns "active" (must already hold one at start), "obtainable" (can be obtained, sponsored or
+    is only preferred), "none" (not mentioned or explicitly not required) or "unclear" (mentioned
+    without a decidable requirement; the caller may ask the LLM).
+    """
+    t = _normalise(text)
+    structured = _structured_status(t)
+    if structured:
+        return structured
+    if not _MENTION_RE.search(t):
+        return "none"
+    if _OBTAINABLE_RE.search(t):
+        return "obtainable"  # also when an active clearance is asked for: keep the job
+    if _ACTIVE_RE.search(t):
+        return "active"
+    return "none" if _NOT_REQUIRED_RE.search(t) else "unclear"
+
+
+_UNIT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\s*\n\s*")
+_MENTION_WINDOW = 400  # a mentioning sentence/line longer than this is cut around the mention
+_CONTEXT_WINDOW = 150  # a neighbour longer than this keeps only the end nearest the mention
+
+
+def _clip_unit(unit: str, mentions: bool, before_mention: bool) -> str:
+    """Cut an over-long sentence/line so one run-on line cannot crowd out the mentions."""
+    if mentions:
+        if len(unit) <= _MENTION_WINDOW:
+            return unit
+        m = _MENTION_RE.search(unit)
+        start = max(0, m.start() - _MENTION_WINDOW // 3) if m else 0
+        return unit[start : start + _MENTION_WINDOW].strip()
+    if len(unit) <= _CONTEXT_WINDOW:
+        return unit
+    return unit[-_CONTEXT_WINDOW:].strip() if before_mention else unit[:_CONTEXT_WINDOW].strip()
+
+
+def clearance_snippets(text: str, limit: int = 1500) -> str:
+    """Sentences/lines that mention a clearance, each with its neighbours, for the LLM fallback.
+
+    Neighbours keep field values that sit on the next line ("Must Currently Possess:\\nTop
+    Secret/SCI"). Separate passages are joined with " ... "; the result is at most `limit` chars.
+    """
+    units = [u.strip() for u in _UNIT_SPLIT_RE.split(_normalise(text)) if u.strip()]
+    mentions = {i for i, u in enumerate(units) if _MENTION_RE.search(u)}
+    keep = sorted({j for i in mentions for j in (i - 1, i, i + 1)} & set(range(len(units))))
+    passages: list[list[str]] = []
+    for prev, i in zip([None, *keep], keep, strict=False):
+        if prev is None or i != prev + 1:
+            passages.append([])
+        passages[-1].append(_clip_unit(units[i], i in mentions, i + 1 in mentions))
+    out = " ... ".join(" ".join(p) for p in passages)
+    if len(out) > limit:
+        out = out[:limit].rsplit(" ", 1)[0] if " " in out[:limit] else out[:limit]
+    return out
