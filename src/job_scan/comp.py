@@ -400,24 +400,43 @@ def from_lever(salary_range: dict | None) -> list[Pay]:
 
 # ---------------------------------------------------------------- choosing one range
 
-_PLACE_SPLIT_RE = re.compile(r"\s*(?:[,;/|&]|\s-\s|\s–\s|\bor\b|\band\b)\s*", re.I)
+# "or"/"and" only between words, so the state code in "Portland, OR" survives
+_PLACE_SPLIT_RE = re.compile(r"\s*(?:[,;/|&]|\s-\s|\s–\s|(?<=\w)\s+(?:or|and)\s+(?=\w))\s*", re.I)
 _NOT_A_PLACE = {"us", "usa", "u.s.", "united states", "united states of america"}
+_COUNTRY_SUFFIX_RE = re.compile(r"\s+(?:usa|u\.s\.|us|united states(?: of america)?)$")
 
 
-def _places(text: str) -> set[str]:
-    """Place phrases in a location or label: "USA, NY, New York" -> {"new york"}."""
+def _places(text: str) -> tuple[set[str], set[str]]:
+    """Place phrases and two-letter region codes in a location or label:
+    "USA, NY, New York" -> ({"new york"}, {"ny"})."""
     text = re.sub(r"\([^)]*\)", " ", text.lower())
-    parts = (" ".join(p.split()) for p in _PLACE_SPLIT_RE.split(text))
-    return {p for p in parts if len(p) > 2 and p not in _NOT_A_PLACE}
+    parts = [" ".join(p.split()) for p in _PLACE_SPLIT_RE.split(text)]
+    parts = [_COUNTRY_SUFFIX_RE.sub("", p) for p in parts if p not in _NOT_A_PLACE]
+    places = {p for p in parts if len(p) > 2}
+    regions = {p for p in parts if len(p) == 2 and p.isalpha()}
+    return places, regions
 
 
 def _same_place(a: str, b: str) -> bool:
     return a == b or a.startswith(b + " ") or b.startswith(a + " ")
 
 
+# Separators between whole places ("Portland, OR; Augusta, ME"); commas stay inside one place.
+_GROUP_SPLIT_RE = re.compile(r"[;/|&]|\s-\s|\s–\s|(?<=\w)\s+(?:or|and)\s+(?=\w)", re.I)
+
+
 def _matches(location: str, label: str) -> bool:
-    labels = _places(label)
-    return any(_same_place(p, q) for p in _places(location) for q in labels)
+    """Same city, and the same state/region when both sides name one. Each place of a
+    multi-place label is paired with its own state ("Portland, OR; Augusta, ME")."""
+    for loc_group in _GROUP_SPLIT_RE.split(location):
+        places, regions = _places(loc_group)
+        for label_group in _GROUP_SPLIT_RE.split(label):
+            label_places, label_regions = _places(label_group)
+            if regions and label_regions and not regions & label_regions:
+                continue
+            if any(_same_place(p, q) for p in places for q in label_places):
+                return True
+    return False
 
 
 def choose(pays: list[Pay], locations: Iterable[str] = ()) -> Pay | None:

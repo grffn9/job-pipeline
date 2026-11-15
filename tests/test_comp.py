@@ -655,3 +655,38 @@ def test_structured_ranges_reject_implausibly_low_pay_from_any_board():
     assert from_lever({"min": 10, "max": 11, "currency": "USD", "interval": "per-hour-wage"}) == [
         Pay(10, 11, interval="hour", basis="structured")
     ]
+
+
+@pytest.mark.parametrize(
+    "locations,expected",
+    [
+        (["Portland, ME"], 1),  # same city name, other state: the Maine range
+        (["Portland, OR"], 0),
+        (["Portland, ME, USA"], 1),
+        (["Portland (Remote)"], 0),  # no state on the location: city-only, first labelled
+    ],
+)
+def test_choose_matches_city_and_state_when_both_state_one(locations, expected):
+    pays = [
+        Pay(150_000, 180_000, location="Portland, OR"),
+        Pay(120_000, 140_000, location="Portland, ME"),
+    ]
+    assert choose(pays, locations) == pays[expected]
+
+
+def test_choose_pairs_each_city_with_its_own_state_in_a_multi_place_label():
+    pays = [
+        Pay(150_000, 180_000, location="Portland, OR; Augusta, ME"),
+        Pay(120_000, 140_000, location="Portland, ME"),
+    ]
+    assert choose(pays, ["Portland, ME"]) == pays[1]
+    assert choose(pays, ["Augusta, ME"]) == pays[0]
+    assert choose(pays, ["Portland, OR"]) == pays[0]
+
+
+def test_choose_does_not_match_city_in_another_state():
+    pays = [Pay(150_000, 180_000, location="USA, OR, Portland"), Pay(100_000, 110_000)]
+    assert choose(pays, ["Portland, ME"]) == pays[1]  # no Maine range: lowest
+    assert choose([Pay(150_000, 180_000, location="Portland")], ["Portland, ME"]).location == (
+        "Portland"
+    )  # label without a state still matches by city
