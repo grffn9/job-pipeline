@@ -6,7 +6,9 @@ import pytest
 
 from job_scan.comp import Pay
 from job_scan.http import FetchError
+from job_scan.location import judge
 from job_scan.models import Job
+from job_scan.prefs import Prefs
 from job_scan.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
 
 
@@ -557,3 +559,25 @@ def test_workable_workplace_and_country(monkeypatch, workplace, remote, location
     monkeypatch.setattr(workable, "post_json", FakeHTTP({"results": [raw]}))
     [job] = workable.fetch({"account": "huggingface"}, [])
     assert (job.location, job.workplace, job.countries) == (location, expected, ["FR"])
+
+
+BOSTON = {"city": "Boston", "country": "United States", "countryCode": "US"}
+
+
+def test_workable_secondary_locations_become_extra_locations(monkeypatch):
+    raw = workable_result(locations=[workable_result()["location"], BOSTON])
+    monkeypatch.setattr(workable, "post_json", FakeHTTP({"results": [raw]}))
+    [job] = workable.fetch({"account": "huggingface"}, [])
+    assert (job.location, job.extra_locations) == ("Paris, France", ["Boston, United States"])
+    assert job.countries == ["FR", "US"]
+    us_only = Prefs(filter_countries=frozenset({"US"}))
+    verdict = judge([job.location, *job.extra_locations], us_only, job.workplace, job.countries)
+    assert verdict.keep and verdict.best == "Boston, United States"
+
+
+def test_workable_secondary_locations_keep_the_remote_fallback(monkeypatch):
+    raw = workable_result(workplace=None, remote=True, locations=[BOSTON])
+    monkeypatch.setattr(workable, "post_json", FakeHTTP({"results": [raw]}))
+    [job] = workable.fetch({"account": "huggingface"}, [])
+    assert job.location == "Paris, France (Remote)"
+    assert job.extra_locations == ["Boston, United States (Remote)"]

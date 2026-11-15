@@ -16,6 +16,10 @@ def _countries(j: dict) -> list[str]:
     return out
 
 
+def _name(loc: dict) -> str:
+    return ", ".join(x for x in (loc.get("city"), loc.get("country")) if x)
+
+
 def fetch(params: dict, queries: list[str]) -> list[Job]:
     account = params["account"]
     url = f"https://apply.workable.com/api/v3/accounts/{account}/jobs"
@@ -27,17 +31,24 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
             loc = j.get("location") or {}
             workplace = _WORKPLACES.get(str(j.get("workplace") or "").replace("_", ""), "")
             # The boolean `remote` only speaks when `workplace` is absent.
-            remote = not j.get("workplace") and j.get("remote")
+            remote = bool(not j.get("workplace") and j.get("remote"))
+            suffix = " (Remote)" if remote else ""
+            primary = _name(loc) + suffix
+            extra: list[str] = []  # the secondary locations, under the same remote fallback
+            for other in j.get("locations") or []:
+                name = _name(other) if isinstance(other, dict) else ""
+                if name and name + suffix != primary and name + suffix not in extra:
+                    extra.append(name + suffix)
             jobs.append(
                 Job(
                     company="",
                     title=j.get("title", "").strip(),
                     url=f"https://apply.workable.com/{account}/j/{j.get('shortcode')}/",
-                    location=", ".join(x for x in (loc.get("city"), loc.get("country")) if x)
-                    + (" (Remote)" if remote else ""),
+                    location=primary,
                     source="workable",
                     job_id=f"workable:{account}:{j.get('shortcode')}",
                     workplace=workplace,
+                    extra_locations=extra,
                     countries=_countries(j),
                 )
             )
