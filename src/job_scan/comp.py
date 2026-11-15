@@ -316,8 +316,11 @@ def _structured(lo, hi, currency, interval, **kw) -> Pay | None:
         return None
     if hi <= 0 or hi < lo:
         return None
-    return Pay(lo, hi, currency=(currency or "USD").upper(), interval=interval,
-               basis="structured", **kw)  # fmt: skip
+    pay = Pay(lo, hi, currency=(currency or "USD").upper(), interval=interval,
+              basis="structured", **kw)  # fmt: skip
+    # A placeholder range ("100-200" cents read as $1-$2/hour) is not pay; dropping it lets the
+    # caller fall back to the range in the posting text.
+    return pay if pay.annual_max >= _MIN_ANNUAL else None
 
 
 def _ashby_pays(components: list, label: str) -> list[Pay]:

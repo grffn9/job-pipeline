@@ -633,3 +633,25 @@ def test_choose_result_feeds_from_parse_pay():
         158_600, 181_000, has_equity=True, location="New York, NY"
     )
     assert choose(pays).location == "Remote (Regardless of Location)"
+
+
+@pytest.mark.parametrize(
+    "lo,hi,title",
+    [
+        (100, 200, "Annual Salary:"),  # placeholder cents read as $1-$2/hour
+        (100_000, 200_000, "Annual Salary:"),  # $1,000-$2,000 a year
+        (50, 50, ""),
+    ],
+)
+def test_from_greenhouse_rejects_implausibly_low_ranges(lo, hi, title):
+    ranges_ = [{"min_cents": lo, "max_cents": hi, "currency_type": "USD", "title": title}]
+    assert from_greenhouse(ranges_) == []
+
+
+def test_structured_ranges_reject_implausibly_low_pay_from_any_board():
+    assert from_lever({"min": 1, "max": 2, "currency": "USD", "interval": "per-hour-wage"}) == []
+    assert from_lever({"min": 1, "max": 2, "currency": "USD", "interval": "per-year-salary"}) == []
+    # The lowest plausible full-time pay still counts.
+    assert from_lever({"min": 10, "max": 11, "currency": "USD", "interval": "per-hour-wage"}) == [
+        Pay(10, 11, interval="hour", basis="structured")
+    ]
