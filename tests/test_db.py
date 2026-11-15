@@ -1,0 +1,144 @@
+import sqlite3
+
+import pytest
+
+from job_scan.db import DBError, JobDB
+from job_scan.models import Job
+
+
+def test_open_creates_schema(tmp_path):
+    path = tmp_path / "nested" / "jobs.db"
+    with JobDB(path) as db:
+        assert db.list() == []
+    assert path.exists()
+    conn = sqlite3.connect(path)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    assert {"jobs", "schema_version"} <= tables
+
+
+def make(title, company="Anthropic", url=None, category="AI Engineer", **kw):
+    return Job(company, title, url or f"https://example.com/{title}", category=category, **kw)
+
+
+def test_add_skips_duplicate_url(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert db.add([make("ML Engineer", url="https://x/1")], "2026-11-14") == 1
+        assert db.add([make("Other title", url=" https://x/1 ")], "2026-11-14") == 0
+        assert [r["title"] for r in db.list()] == ["ML Engineer"]
+
+
+def test_add_skips_duplicate_company_title_normalized(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML  Engineer", company="Acme ")], "2026-11-14")
+        assert db.add([make("ml engineer", company="ACME", url="https://other")], "2026-11-14") == 0
+        assert db.add([make("ML Engineer II", company="Acme")], "2026-11-14") == 1
+
+
+def test_reopen_and_rerun_adds_nothing(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    with JobDB(path) as again:
+        assert again.add([make("ML Engineer")], "2026-11-15") == 0
+        assert len(again.list()) == 1
+
+
+def test_structured_fields_round_trip(tmp_path):
+    fde = make(
+        "Forward Deployed Engineer",
+        category="FDE",
+        level="entry",
+        location="NYC",
+        extra_locations=["SF", "Remote"],
+        deadline="2027-01-15",
+        materials=["Resume", "Cover Letter"],
+        reason="customer-facing eng",
+        source="greenhouse",
+        job_id="123",
+    )
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([fde, make("No deadline", deadline="")], "2026-11-14")
+        first, second = sorted(db.list(), key=lambda r: r["id"])
+    assert first["category"] == "FDE"
+    assert first["level"] == "entry"
+    assert first["locations"] == ["NYC", "SF", "Remote"]
+    assert first["deadline"] == "2027-01-15"
+    assert first["materials"] == "Resume, Cover Letter"
+    assert first["reason"] == "customer-facing eng"
+    assert first["source"] == "greenhouse"
+    assert first["job_id"] == "123"
+    assert first["learned_via"] == "Company careers site"
+    assert first["scan_date"] == "2026-11-14"
+    assert first["status"] == "new"
+    assert second["deadline"] is None
+    assert second["materials"] == "Resume"
+
+
+def test_list_orders_by_priority_and_filters(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                make("ML Engineer", company="Zeta", category="ML Engineer"),
+                make("AI Engineer", company="Beta", category="AI Engineer"),
+                make("FDE", company="Zeta", category="FDE"),
+                make("Applied", company="Alpha", category="Applied AI/ML"),
+                make("Hand entered", company="Alpha", category=""),
+            ],
+            "2026-11-14",
+        )
+        assert [r["title"] for r in db.list()] == [
+            "FDE",
+            "Applied",
+            "AI Engineer",
+            "ML Engineer",
+            "Hand entered",
+        ]
+        assert [r["title"] for r in db.list(company="zeta")] == ["FDE", "ML Engineer"]
+        assert [r["title"] for r in db.list(category="engineer")] == ["AI Engineer", "ML Engineer"]
+        assert db.list(status="applied") == []
+        assert len(db.list(status="new")) == 5
+
+
+def test_update_sets_hand_fields_and_rejects_bad_status_or_id(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        db.update(
+            row["id"],
+            status="applied",
+            submitted="11/20/2026",
+            network="Yes - Jane",
+            interview="2026-12-01",
+            notes="referral",
+        )
+        (row,) = db.list()
+        assert row["status"] == "applied"
+        assert row["submitted"] == "2026-11-20"
+        assert row["network"] == "Yes - Jane"
+        assert row["interview"] == "2026-12-01"
+        assert row["notes"] == "referral"
+
+        db.update(row["id"], notes="")  # only the given fields change
+        (row,) = db.list()
+        assert (row["notes"], row["status"]) == ("", "applied")
+
+        with pytest.raises(DBError, match="status"):
+            db.update(row["id"], status="ghosted")
+        with pytest.raises(DBError, match="date"):
+            db.update(row["id"], submitted="next week")
+        with pytest.raises(DBError, match="No job with id 999"):
+            db.update(999, status="offer")
+
+
+def test_backup_once_per_day(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        day = tmp_path / "runs" / "2026-11-14" / "backup"
+        db.backup(day)
+        db.add([make("AI Engineer")], "2026-11-14")
+        db.backup(day)  # already backed up today: the first copy is kept
+    with JobDB(day / "jobs.db") as bak:
+        assert [r["title"] for r in bak.list()] == ["ML Engineer"]
