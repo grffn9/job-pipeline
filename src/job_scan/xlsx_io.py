@@ -25,8 +25,10 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
+from . import rank
 from .db import DBError, JobDB, norm, parse_date
 from .models import CATEGORIES
+from .prefs import Prefs
 
 HEADERS = ["position", "company", "link to application"]
 
@@ -427,7 +429,7 @@ def import_xlsx(path: Path, db: JobDB, delete: bool = False) -> ImportResult:
 
 # --- export ---
 
-# Export columns: (header, database field).
+# Export columns: (header, database field, or one rank.summary() computes from the prefs).
 EXPORT_COLUMNS = [
     ("ID", "id"),
     ("Position", "title"),
@@ -443,6 +445,12 @@ EXPORT_COLUMNS = [
     ("Category", "category"),
     ("Level", "level"),
     ("Locations", "locations"),
+    ("Where", "where"),
+    ("Pay", "pay"),
+    ("Workplace", "workplace"),
+    ("Clearance", "clearance"),
+    ("Effort", "effort"),
+    ("Variants", "variants"),
     ("Reason", "reason"),
     ("Notes", "notes"),
     ("Found", "scan_date"),
@@ -450,10 +458,18 @@ EXPORT_COLUMNS = [
 DATE_FIELDS = {"deadline", "submitted", "interview", "scan_date"}
 
 
-def _cell(rec: dict, field: str):
+SUMMARY_FIELDS = {"where", "pay", "effort"}  # from rank.summary, not stored
+
+
+def _cell(rec: dict, field: str, summary: dict):
+    if field in SUMMARY_FIELDS:
+        return summary[field]
     v = rec.get(field)
     if field == "locations":
         return "; ".join(v or [])
+    if field == "variants":  # each folded-in posting's link
+        variants = [x for x in v or [] if isinstance(x, dict)]
+        return "; ".join(str(x.get("url") or x.get("title") or "") for x in variants)
     if field == "deadline" and not v:
         return "N/A"
     return "" if v is None else v
@@ -469,8 +485,9 @@ def _csv_safe(value):
     return value
 
 
-def export(rows: list[dict], path: Path) -> int:
-    """Write rows (as from JobDB.list) to a .csv or .xlsx file. Returns how many were written.
+def export(rows: list[dict], path: Path, prefs: Prefs | None = None) -> int:
+    """Write rows (as from JobDB.list, in the order given) to a .csv or .xlsx file, with where,
+    pay and effort worked out from prefs (default: no prefs). Returns how many were written.
 
     The file is written next to the target and then moved into place, so a failed export
     never leaves a half-written file.
@@ -488,7 +505,7 @@ def export(rows: list[dict], path: Path) -> int:
         )
         os.close(fd)  # closed before writing, for Windows
         tmp = Path(name)
-        (_write_csv if suffix == ".csv" else _write_xlsx)(rows, tmp)
+        (_write_csv if suffix == ".csv" else _write_xlsx)(rows, tmp, prefs or Prefs())
         os.replace(tmp, path)
     except PermissionError as e:
         raise DBError(
@@ -506,16 +523,17 @@ def export(rows: list[dict], path: Path) -> int:
     return len(rows)
 
 
-def _write_csv(rows: list[dict], path: Path) -> None:
+def _write_csv(rows: list[dict], path: Path, prefs: Prefs) -> None:
     # utf-8-sig so Excel opens it with the right encoding (★, accents).
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow([h for h, _ in EXPORT_COLUMNS])
         for rec in rows:
-            w.writerow([_csv_safe(_cell(rec, field)) for _, field in EXPORT_COLUMNS])
+            summary = rank.summary(rec, prefs)
+            w.writerow([_csv_safe(_cell(rec, field, summary)) for _, field in EXPORT_COLUMNS])
 
 
-def _write_xlsx(rows: list[dict], path: Path) -> None:
+def _write_xlsx(rows: list[dict], path: Path, prefs: Prefs) -> None:
     heads = [h for h, _ in EXPORT_COLUMNS]
     wb = Workbook()
     ws = wb.active
@@ -525,8 +543,9 @@ def _write_xlsx(rows: list[dict], path: Path) -> None:
         c.font = Font(bold=True)
     ws.freeze_panes = "A2"
     for r, rec in enumerate(rows, start=2):
+        summary = rank.summary(rec, prefs)
         for c, (_, field) in enumerate(EXPORT_COLUMNS, start=1):
-            value = _cell(rec, field)
+            value = _cell(rec, field, summary)
             cell = ws.cell(r, c)
             if field in DATE_FIELDS and isinstance(value, str):
                 try:
