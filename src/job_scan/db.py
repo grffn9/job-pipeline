@@ -149,13 +149,16 @@ class AddResult:
 
 
 def _variant(v: dict) -> dict:
-    """A folded-in posting: title, url, location, plus its own countries and workplace when
-    known (so each posting's location is judged on its own fields)."""
+    """A folded-in posting: title, url, location, plus its own extra locations, countries and
+    workplace when known (so each posting's places are judged on its own fields)."""
     out = {
         "title": v.get("title") or "",
         "url": str(v.get("url") or "").strip(),
         "location": v.get("location") or "",
     }
+    extras = v.get("extra_locations")
+    if isinstance(extras, list) and (places := [str(x) for x in extras if x]):
+        out["extra_locations"] = places
     countries = v.get("countries")
     if isinstance(countries, list) and (codes := [str(c) for c in countries if c]):
         out["countries"] = codes
@@ -164,20 +167,32 @@ def _variant(v: dict) -> dict:
     return out
 
 
+def _own_extras(job: Job) -> list[str]:
+    """job's extra locations that are its own, not those of postings folded into it."""
+    folded = {v.get("location") for v in job.variants}
+    return [x for x in job.extra_locations if x not in folded]
+
+
 def _merge(cur: dict, job: Job) -> dict:
     """Changes that fold a posting into its existing row: new variants and locations, and the
     scanned fields the row has no value for. Hand-entered and identifying fields never change."""
     changes: dict = {}
-    variants = list(cur["variants"])
-    seen = {cur["url"], *(v.get("url") for v in variants)} - {""}
+    variants = [dict(v) for v in cur["variants"]]  # copies: cur stays the "before" state
+    by_url = {v.get("url"): v for v in variants if v.get("url")}
+    seen = {cur["url"], *by_url} - {""}
     own = {
         "title": job.title,
         "url": job.url,
         "location": job.location,
+        "extra_locations": _own_extras(job),
         "countries": list(job.countries),
         "workplace": job.workplace,
     }
     for v in map(_variant, (own, *job.variants)):
+        if v["url"] in by_url:  # a known posting: fill only what it is missing
+            known = by_url[v["url"]]
+            known |= {k: x for k, x in v.items() if x and not known.get(k)}
+            continue
         if v["url"] in seen or (not v["url"] and v in variants):
             continue
         seen.add(v["url"])
@@ -191,13 +206,13 @@ def _merge(cur: dict, job: Job) -> dict:
     if locations != cur["locations"]:
         changes["locations"] = locations
     scanned = {
-        "workplace": job.workplace,
-        "countries": list(job.countries),
         "pay": job.pay.to_dict() if job.pay else None,
         "clearance": job.clearance,
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
     }
+    if cur["url"] and job.url.strip() == cur["url"]:  # other postings' places stay on variants
+        scanned |= {"workplace": job.workplace, "countries": list(job.countries)}
     changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
     return changes
 

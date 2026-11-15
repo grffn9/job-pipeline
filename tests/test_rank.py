@@ -413,3 +413,39 @@ def test_each_variant_is_judged_with_its_own_countries_and_workplace():
     }
     rec = row("Acme", locations=["Tokyo, JPN"], variants=[remote_tx])
     assert summary(rec, p)["where"] == "remote (TX)"
+
+
+def test_a_variants_extra_locations_are_judged_with_its_own_fields():
+    p = prefs("location", remote_from=frozenset({"US"}))
+    nyc = {
+        "title": "AI Engineer",
+        "url": "https://x/2",
+        "location": "New York, NY",
+        "extra_locations": ["Portsmouth, NH"],
+        "countries": ["US"],
+    }
+    rec = row("Acme", locations=["Austin, TX", "New York, NY"], variants=[nyc])
+    assert summary(rec, p)["where"] == "Portsmouth, NH (A)"
+    # Judged with the variant's own country, not the row's.
+    london = nyc | {"location": "London, UK", "extra_locations": ["Remote"], "countries": ["GB"]}
+    rec = row("Acme", locations=["Austin, TX"], countries=["US"], variants=[london])
+    assert summary(rec, p)["where"] == "other"
+
+
+def test_a_variants_extra_locations_in_the_rows_locations_stay_with_the_variant():
+    # db._merge adds a repost's own extra locations to the row's locations too.
+    p = prefs("location", remote_from=frozenset({"US"}))
+    london = {
+        "title": "AI Engineer",
+        "url": "https://x/2",
+        "location": "London, UK",
+        "extra_locations": ["Remote"],
+        "countries": ["GB"],
+    }
+    rec = row(
+        "Acme",
+        locations=["Austin, TX", "London, UK", "Remote"],
+        countries=["US"],
+        variants=[london],
+    )
+    assert summary(rec, p)["where"] == "other"

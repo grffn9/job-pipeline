@@ -672,3 +672,80 @@ def test_variant_countries_and_workplace_round_trip(tmp_path):
         db.add([make("ML Engineer", variants=variants)], "2026-11-14")
         (got,) = db.list()
     assert got["variants"] == variants
+
+
+# --- review fixes: each posting's own metadata stays with that posting ---
+
+
+def test_rescanning_a_known_variant_fills_its_missing_fields(tmp_path):
+    austin = {"title": "ML Engineer", "url": "https://acme/2", "location": "Austin, TX"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", variants=[austin])], "2026-11-14")
+        (row,) = db.list()
+        seen = make(
+            "ML Engineer",
+            url="https://acme/2",
+            location="Austin, TX",
+            workplace="remote",
+            countries=["US"],
+        )
+        assert db.add([seen], "2026-11-15").updated == [row["id"]]
+        (after,) = db.list()
+        assert after["variants"] == [austin | {"countries": ["US"], "workplace": "remote"}]
+        assert (after["workplace"], after["countries"]) == ("", [])  # the row's own posting
+
+        # A set field is never overwritten, and a rerun changes nothing.
+        moved = make("ML Engineer", url="https://acme/2", location="Austin, TX", workplace="onsite")
+        assert db.add([seen, moved], "2026-11-16").updated == []
+        assert db.list() == [after]
+
+
+def test_rescanning_the_row_fills_its_folded_variants_missing_fields(tmp_path):
+    austin = {"title": "ML Engineer", "url": "https://acme/2", "location": ""}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", variants=[austin])], "2026-11-14")
+        known = austin | {"location": "Austin, TX", "workplace": "hybrid"}
+        head = make("ML Engineer", url="https://acme/1", variants=[known])
+        (row,) = db.list()
+        assert db.add([head], "2026-11-15").updated == [row["id"]]
+        (after,) = db.list()
+    assert after["variants"] == [known]
+
+
+def test_a_repost_elsewhere_never_fills_the_rows_own_place_fields(tmp_path):
+    from job_scan import rank
+    from job_scan.prefs import parse_prefs
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", location="Remote")], "2026-11-14")
+        london = make(
+            "ML Engineer",
+            url="https://acme/2",
+            location="London, UK",
+            countries=["GB"],
+            workplace="onsite",
+        )
+        db.add([london], "2026-11-15")
+        (row,) = db.list()
+    assert (row["workplace"], row["countries"]) == ("", [])
+    assert row["variants"] == [
+        {
+            "title": "ML Engineer",
+            "url": "https://acme/2",
+            "location": "London, UK",
+            "countries": ["GB"],
+            "workplace": "onsite",
+        }
+    ]
+    prefs = parse_prefs({"remote_from": ["US"], "rank": ["location"]})
+    assert rank.summary(row, prefs)["where"] == "remote"
+
+
+def test_variant_extra_locations_round_trip_and_fill(tmp_path):
+    nyc = {"title": "ML Engineer", "url": "https://acme/2", "location": "New York, NY"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", variants=[nyc])], "2026-11-14")
+        more = nyc | {"extra_locations": ["Portsmouth, NH"]}
+        db.add([make("ML Engineer", url="https://acme/1", variants=[more])], "2026-11-15")
+        (row,) = db.list()
+    assert row["variants"] == [more]

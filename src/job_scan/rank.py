@@ -83,12 +83,16 @@ def _postings(rec: dict) -> list[tuple[list[str], str, tuple[str, ...]]]:
     another's "Remote". Extra locations that only came from a folded posting are judged with
     that posting, not with the row's own fields."""
     variants = _variants(rec)
-    folded = set(_strings([v.get("location") for v in variants]))
+    folded = {
+        x
+        for v in variants
+        for x in _strings([v.get("location"), *_strings(v.get("extra_locations"))])
+    }
     locations = _strings(rec.get("locations"))
     own = locations[:1] + [x for x in locations[1:] if x not in folded]
     out = [(own, str(rec.get("workplace") or ""), tuple(_strings(rec.get("countries"))))]
     for v in variants:
-        place = _strings([v.get("location")])
+        place = _strings([v.get("location"), *_strings(v.get("extra_locations"))])
         if place:
             out.append((place, str(v.get("workplace") or ""), tuple(_strings(v.get("countries")))))
     return out

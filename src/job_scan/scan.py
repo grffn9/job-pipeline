@@ -34,31 +34,50 @@ def _judge(job: Job, prefs: Prefs) -> location.Verdict:
     )
 
 
+ACTIVE_CLEARANCE = "active clearance required"
+
+
+def _clearance(job: Job) -> str:
+    """The posting's clearance requirement from its own text (scan_site already set it)."""
+    return job.clearance if job.source == "llm" else match.clearance_status(job.description)
+
+
 def _keep(jobs: list[Job], prefs: Prefs, res: Result) -> list[Job]:
-    """The jobs the location filters keep; the rest go to res.filtered with the reason."""
+    """The jobs the location and clearance filters keep, each judged on its own posting before
+    any folding; the rest go to res.filtered with the reason."""
     kept = []
     for j in jobs:
         verdict = _judge(j, prefs)
-        if verdict.keep:
-            kept.append(j)
-        else:
+        if not verdict.keep:
             res.filtered.append((j, verdict.reason))
+        elif prefs.drop_active_clearance and _clearance(j) == "active":
+            res.filtered.append((j, ACTIVE_CLEARANCE))
+        else:
+            kept.append(j)
     return kept
 
 
-def _own(job: Job, prefs: Prefs) -> location.Verdict:
-    """The job's own posting judged on its own fields: locations folded in from other postings
-    (which also sit in variants) are left to those postings."""
+def _own_extras(job: Job) -> list[str]:
+    """The job's own extra locations: those folded in from other postings (which also sit in
+    variants) are left to those postings."""
     folded = {v.get("location") for v in job.variants}
-    extras = [x for x in job.extra_locations if x not in folded]
-    return location.judge([job.location, *extras], prefs, job.workplace, tuple(job.countries))
+    return [x for x in job.extra_locations if x not in folded]
+
+
+def _own(job: Job, prefs: Prefs) -> location.Verdict:
+    """The job's own posting judged on its own fields (see _own_extras)."""
+    places = [job.location, *_own_extras(job)]
+    return location.judge(places, prefs, job.workplace, tuple(job.countries))
 
 
 def _fold(into: Job, other: Job) -> None:
     """Record other, and every posting already folded into it, as variants of into. Each
-    variant keeps its own countries and workplace; into's own fields are left alone."""
+    variant keeps its own extra locations, countries and workplace; into's own fields are left
+    alone."""
     seen = {into.url, *(v["url"] for v in into.variants)}
     own = {"title": other.title, "url": other.url, "location": other.location}
+    if extras := _own_extras(other):
+        own["extra_locations"] = extras
     if other.countries:
         own["countries"] = list(other.countries)
     if other.workplace:
@@ -67,6 +86,12 @@ def _fold(into: Job, other: Job) -> None:
         if v["url"] not in seen:
             seen.add(v["url"])
             into.variants.append(dict(v))
+
+
+def _unplaced(job: Job) -> bool:
+    """Whether the job's listed locations name no place at all ("", "2 Locations")."""
+    places = [p for loc in (job.location, *job.extra_locations) for p in location.parse(loc)]
+    return not any(p.city or p.region or p.country or p.remote for p in places)
 
 
 def _title_key(job: Job) -> str:
@@ -119,19 +144,25 @@ def group(jobs: list[Job], prefs: Prefs) -> list[Job]:
 def _describe(
     buckets: list[list[Job]], src: Source, params: dict, prefs: Prefs, res: Result
 ) -> tuple[list[list[Job]], set[int]]:
-    """Describe one posting per same-title bucket that has no description yet, then judge it
-    again (describe() may fill the real places). When that drops it, the next posting of the
-    bucket is described and judged on its own, so a dropped posting never takes the others
-    with it. Returns the surviving buckets and the ids of the postings that have a description.
-    """
+    """Describe, per same-title bucket, every posting whose place is still unknown (a Workday
+    "2 Locations") and the posting whose own place judges best, unless it has a description
+    already, then judge each again (describe() may fill the real places). A posting that is
+    dropped, or that a lookup moves, leaves the next best to be described and judged on its
+    own, so a dropped posting never takes the others with it. Returns the surviving buckets
+    and the ids of the postings that have a description; the best-placed posting of each
+    bucket is among them."""
     described: set[int] = set()
 
     def settled(j: Job) -> bool:
         return bool(j.description) or id(j) in described
 
+    def wanted(b: list[Job]) -> list[Job]:
+        unplaced = [m for m in b if not settled(m) and _unplaced(m)]
+        best = min(b, key=lambda m: _own(m, prefs).sort)  # min(): first of ties
+        return unplaced or ([] if settled(best) else [best])
+
     while True:
-        need = [b[0] if not any(map(settled, b)) else None for b in buckets]
-        need = [j for j in need if j is not None]
+        need = [j for b in buckets for j in wanted(b)]
         if not need:
             break
         with ThreadPoolExecutor(4) as pool:
@@ -154,7 +185,9 @@ def snippet_for_level(desc: str) -> str:
 
 def _places_best_first(job: Job, prefs: Prefs) -> list[str]:
     """Every place the job lists (variants included), the one that ranks it best first."""
-    places = [job.location, *job.extra_locations, *(v.get("location") for v in job.variants)]
+    places = [job.location, *job.extra_locations]
+    for v in job.variants:
+        places += [v.get("location"), *v.get("extra_locations", [])]
     places = list(dict.fromkeys(p for p in places if p))
     best = rank.verdict(rank.record(job), prefs).best
     return [best, *(p for p in places if p != best)] if best in places else places
@@ -255,7 +288,7 @@ def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | Non
         for j in matches:
             j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
             if prefs.drop_active_clearance and j.clearance == "active":
-                res.filtered.append((j, "active clearance required"))
+                res.filtered.append((j, ACTIVE_CLEARANCE))
             else:
                 kept_matches.append(j)
         kept_matches.sort(key=lambda j: rank.sort_key(rank.record(j), prefs))

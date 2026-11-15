@@ -521,8 +521,9 @@ def test_a_described_posting_is_not_judged_by_a_folded_postings_country(monkeypa
     assert [(j.url, j.location, j.countries) for j in res.matches] == [
         ("https://x/1", "Remote", [])
     ]
-    assert res.filtered == []
-    assert "describe" not in calls  # one member already has a description
+    # The placeholder is resolved on its own (and dropped on its own), never by the other.
+    assert calls["describe"] == ["Machine Learning Engineer"]
+    assert [(j.url, why) for j, why in res.filtered] == [("https://x/0", "no location in US")]
 
 
 REMOTE_US = {"remote_from": ["US"], "rank": ["location", "fde"]}
@@ -580,3 +581,127 @@ def test_a_placeholder_structured_range_falls_back_to_the_posted_text(monkeypatc
     )
     (job,) = scan.scan_company(ACME, None).matches
     assert (job.pay.min, job.pay.basis) == (180_000, "text")
+
+
+# --- review fixes: every folded posting keeps all of its places ---
+
+
+@pytest.mark.parametrize("nyc_title", ["Machine Learning Engineer", "Machine Learning Engineer II"])
+def test_a_folded_postings_extra_locations_are_kept(monkeypatch, tmp_path, nyc_title):
+    from job_scan.db import JobDB
+
+    postings = [
+        posting("Machine Learning Engineer", "Austin, TX"),
+        posting(nyc_title, "New York, NY", extra_locations=["Portsmouth, NH"], countries=["US"]),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    (job,) = scan.scan_company(ACME, None).matches  # no prefs: the first fetched stays the row
+    assert job.url == "https://x/0"
+    (nyc,) = job.variants
+    assert (nyc["location"], nyc["extra_locations"]) == ("New York, NY", ["Portsmouth, NH"])
+
+    prefs = parse_prefs(NEAR_HOME)  # a later prefs change still sees Portsmouth
+    assert rank.summary(rank.record(job), prefs)["where"] == "Portsmouth, NH (A)"
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([job], "2026-11-15")
+        (row,) = db.list()
+    assert rank.summary(row, prefs)["where"] == "Portsmouth, NH (A)"
+
+
+# --- review fixes: describe() settles the posting the row will keep ---
+
+
+def describe_some(places):
+    """describe() resolving the postings in places (by URL) and leaving the rest as listed."""
+
+    def describe(job, params):
+        if job.url in places:
+            job.location, job.countries = places[job.url]
+        return "Build ML systems."
+
+    return describe
+
+
+def test_the_best_located_posting_is_described_and_kept(monkeypatch):
+    calls = {}
+    postings = [
+        posting("Machine Learning Engineer", "Austin, TX"),
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+    ]
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, describe=describe_some({}), calls=calls)
+    )
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert (job.url, job.location, job.description) == (
+        "https://x/1",
+        "Portsmouth, NH",
+        "Build ML systems.",
+    )
+    assert len(calls["describe"]) == 1
+
+
+def test_placeholder_locations_are_resolved_before_folding(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+        posting("Machine Learning Engineer", "2 Locations"),
+    ]
+    places = {"https://x/1": ("Boston, MA", ["US"])}
+    monkeypatch.setattr(scan, "registry", fake_source(postings, describe=describe_some(places)))
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert job.url == "https://x/0"
+    assert job.extra_locations == ["Boston, MA"]
+    assert [(v["location"], v.get("countries")) for v in job.variants] == [("Boston, MA", ["US"])]
+
+
+def test_a_lookup_that_moves_the_best_posting_is_reassessed(monkeypatch):
+    calls = {}
+    postings = [
+        posting("Machine Learning Engineer", "Denver, CO", "Build ML systems in Denver."),
+        posting("Machine Learning Engineer", "Portsmouth, NH"),  # really Austin
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+    ]
+    places = {"https://x/1": ("Austin, TX", ["US"])}
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, describe=describe_some(places), calls=calls)
+    )
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert (job.url, job.location) == ("https://x/2", "Portsmouth, NH")
+    assert len(calls["describe"]) == 2
+
+
+# --- review fixes: clearance is judged per posting, before folding ---
+
+ACTIVE_TS = "An active TS/SCI clearance is required at start."
+
+
+def test_an_active_clearance_posting_never_takes_its_alternatives_with_it(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", ACTIVE_TS),
+        posting("Machine Learning Engineer", "Boston, MA", "Build ML systems."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.extra_locations, job.variants) == ("https://x/1", [], [])
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/0", "active clearance required")
+    ]
+
+
+def test_an_active_clearance_posting_is_not_kept_as_a_variant(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer - Portsmouth", "Portsmouth, NH", "Build ML systems."),
+        posting("Machine Learning Engineer - Boston", "Boston, MA", ACTIVE_TS),
+        posting("Machine Learning Engineer - Austin", "Austin, TX", ACTIVE_TS),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.variants) == ("https://x/0", [])
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/1", "active clearance required"),
+        ("https://x/2", "active clearance required"),
+    ]
+    # Without the filter every posting is kept.
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert [v["url"] for v in job.variants] == ["https://x/1", "https://x/2"]
