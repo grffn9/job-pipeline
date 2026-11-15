@@ -1,7 +1,7 @@
 [project]
 name = "job-scan"
 version = "0.1.0"
-description = "Scan company career sites for AI/ML and forward-deployed roles and append them to a job search log."
+description = "Scan company career sites for AI/ML and forward-deployed roles and track them in a job database."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

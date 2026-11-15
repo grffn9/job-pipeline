@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
@@ -13,13 +14,12 @@ from pathlib import Path
 
 from . import llm
 from .companies import attach_sources, load_sources, parse_checklist, tick
-from .joblog import JobLog, LogError, LogLocked
+from .db import DBError, JobDB, JobNotFound
 from .match import prefilter
-from .models import CATEGORIES, Job
+from .models import STATUSES
 from .scan import Result, scan_company
 from .sources import SEARCH_QUERIES, registry
-
-ROOT = Path.cwd()
+from .xlsx_io import export, import_xlsx
 
 
 def load_env(path: Path) -> None:
@@ -71,70 +71,50 @@ def cmd_scan(args) -> int:
     run_dir = ROOT / "runs" / today
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    log_path = None
-    if not args.dry_run:
-        log_path = _log_path(args)
-        if log_path is None:
-            return 2
-        try:
-            JobLog(log_path)  # fail fast on a missing file or wrong layout
-        except LogLocked as e:
-            _print(f"note: {e} Matches are queued and written once it's closed.")
-        except LogError as e:
-            _print(f"error: {e}")
-            return 2
-
+    db = None if args.dry_run else _open_db(args, backup=True)
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
-    pending: list[Job] = []
-    run_priority: dict[str, int] = {}
     totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0}
     all_results: list[Result] = []
-
-    with ThreadPoolExecutor(args.workers) as pool:
-        futures = {pool.submit(scan_company, c, backend): c for c in chosen}
-        for fut in as_completed(futures):
-            res = fut.result()
-            all_results.append(res)
-            c = res.company
-            totals["companies"] += 1
-            _write_report(run_dir, res)
-            if res.error:
-                totals["errors"] += 1
-                _print(f"  ✗ {c.name}: {res.error}")
-                continue
-            totals["matches"] += len(res.matches)
-            fde = sum(1 for j in res.matches if j.category == "FDE")
-            _print(
-                f"  ✓ {c.name}: {res.fetched} postings, {len(res.candidates)} candidates, "
-                f"{len(res.matches)} matches"
-                + (f" ({fde} FDE)" if fde else "")
-                + (f" [{'; '.join(res.notes)}]" if res.notes else "")
-            )
-            if log_path is None:
-                for j in res.matches:
-                    _print(f"      [{j.category}] {j.title} — {j.location} — {j.url}")
-                continue
-            for j in res.matches:
-                run_priority.setdefault(j.url, j.priority)
-            pending.extend(res.matches)
-            n, pending = flush(log_path, pending, run_priority, today, run_dir)
-            totals["added"] += n
-            if pending:
-                _print(f"    ({len(pending)} rows queued: log is open in another program)")
-            if not args.no_tick:
-                tick(Path(args.companies), c.name)
-
-    if pending:
-        unsaved = run_dir / "unsaved.json"
-        unsaved.write_text(json.dumps([asdict(j) for j in pending], indent=1), "utf-8")
-        _print(
-            f"\nThe log stayed locked: {len(pending)} rows saved to {unsaved}. Close Excel, then "
-            f'run: uv run job-scan add "{unsaved}"'
-        )
+    try:
+        with ThreadPoolExecutor(args.workers) as pool:
+            futures = {pool.submit(scan_company, c, backend): c for c in chosen}
+            for fut in as_completed(futures):
+                res = fut.result()
+                all_results.append(res)
+                c = res.company
+                totals["companies"] += 1
+                _write_report(run_dir, res)
+                if res.error:
+                    totals["errors"] += 1
+                    _print(f"  ✗ {c.name}: {res.error}")
+                    continue
+                totals["matches"] += len(res.matches)
+                fde = sum(1 for j in res.matches if j.category == "FDE")
+                _print(
+                    f"  ✓ {c.name}: {res.fetched} postings, {len(res.candidates)} candidates, "
+                    f"{len(res.matches)} matches"
+                    + (f" ({fde} FDE)" if fde else "")
+                    + (f" [{'; '.join(res.notes)}]" if res.notes else "")
+                )
+                if db is None:
+                    for j in res.matches:
+                        _print(f"      [{j.category}] {j.title} — {j.location} — {j.url}")
+                    continue
+                try:
+                    totals["added"] += db.add(res.matches, today)
+                except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
+                    totals["errors"] += 1
+                    _print(f"  ✗ {c.name}: matches not saved: {e}")
+                    continue
+                if not args.no_tick:
+                    tick(Path(args.companies), c.name)
+    finally:
+        if db is not None:
+            db.close()
 
     _print(
         f"\nDone: {totals['companies']} companies, {totals['matches']} matches, "
-        f"{totals['added']} new rows, {totals['errors']} errors. Reports: {run_dir}"
+        f"{totals['added']} new jobs, {totals['errors']} errors. Reports: {run_dir}"
     )
     if backend is not None:
         _print(f"LLM usage: {backend.usage()}")
@@ -144,60 +124,6 @@ def cmd_scan(args) -> int:
         for j in fdes:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
-
-
-def _log_path(args) -> Path | None:
-    log_path = args.log or os.environ.get("JOB_SCAN_LOG")
-    if not log_path:
-        _print("No log given: pass --log PATH or set JOB_SCAN_LOG in .env")
-        return None
-    return Path(log_path)
-
-
-def flush(
-    log_path: Path, pending: list[Job], run_priority: dict[str, int], today: str, run_dir: Path
-) -> tuple[int, list[Job]]:
-    """Open the log fresh, append pending rows, sort this run's rows FDE-first, save.
-
-    Re-opening on every flush means edits made in Excel between flushes are never overwritten.
-    Returns (rows written, jobs still pending because the file is locked).
-    """
-    try:
-        log = JobLog(log_path)
-        n = log.append(pending, today)
-        log.sort_run_rows(
-            lambda vals: (
-                run_priority.get(str(vals[2]), len(CATEGORIES)),
-                str(vals[1]),
-                str(vals[0]),
-            ),
-            set(run_priority),
-        )
-        log.save(backup_dir=run_dir / "backup")
-    except LogLocked:
-        return 0, pending
-    return n, []
-
-
-def cmd_add(args) -> int:
-    """Append jobs from an unsaved.json left by a run whose log was locked."""
-    log_path = _log_path(args)
-    if log_path is None:
-        return 2
-    data = json.loads(Path(args.file).read_text(encoding="utf-8"))
-    jobs = [Job(**d) for d in data]
-    prio = {j.url: j.priority for j in jobs}
-    run_dir = Path(args.file).parent
-    try:
-        n, left = flush(log_path, jobs, prio, date.today().isoformat(), run_dir)
-    except LogError as e:
-        _print(f"error: {e}")
-        return 2
-    if left:
-        _print("error: the log is still open in another program; close it and retry")
-        return 1
-    _print(f"Added {n} rows ({len(jobs) - n} were already in the log).")
-    return 0
 
 
 def _write_report(run_dir: Path, res: Result) -> None:
@@ -272,14 +198,115 @@ def cmd_check(args) -> int:
     return 1 if bad else 0
 
 
+def find_root(start: Path) -> Path:
+    """The job-scan project folder at or above start (where .env, jobs.db and runs/ live);
+    start itself when it isn't inside one."""
+    for d in (start, *start.parents):
+        py = d / "pyproject.toml"
+        if py.is_file() and 'name = "job-scan"' in py.read_text(encoding="utf-8"):
+            return d
+    return start
+
+
+ROOT = find_root(Path.cwd())
+DB_TIMEOUT = 30.0  # seconds to wait for another program's write lock
+
+
+def _db_path(args) -> Path:
+    """--db (relative to the current folder), else JOB_SCAN_DB from the environment or .env
+    (relative to the project), else jobs.db in the project."""
+    if args.db:
+        return Path(args.db)
+    env = os.environ.get("JOB_SCAN_DB")
+    return ROOT / env if env else ROOT / "jobs.db"  # an absolute env path wins over ROOT
+
+
+def _open_db(args, backup: bool = False, create: bool = True) -> JobDB:
+    """Open the job database; with backup, copy it to runs/<today>/backup before writing."""
+    backup_dir = ROOT / "runs" / date.today().isoformat() / "backup" if backup else None
+    return JobDB(_db_path(args), backup_dir=backup_dir, create=create, timeout=DB_TIMEOUT)
+
+
+def _fmt(r: dict) -> str:
+    when = f" · submitted {r['submitted']}" if r["submitted"] else ""
+    return (
+        f"{r['id']:>5}  {r['status']:<12} [{r['category'] or '-'}] {r['title']} — "
+        f"{r['company']} — {r['url'] or '(no link)'}{when}"
+    )
+
+
+def cmd_list(args) -> int:
+    with _open_db(args, create=False) as db:
+        rows = db.list(company=args.company, category=args.category, status=args.status)
+    for r in rows:
+        _print(_fmt(r))
+    _print(f"{len(rows)} jobs")
+    return 0
+
+
+def cmd_update(args) -> int:
+    fields = {
+        k: getattr(args, k)
+        for k in ("status", "submitted", "network", "interview", "notes")
+        if getattr(args, k) is not None
+    }
+    if not fields:
+        _print("Nothing to change: pass --status, --submitted, --network, --interview or --notes")
+        return 2
+    with _open_db(args, backup=True, create=False) as db:
+        try:
+            db.update(args.id, **fields)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        row = next(r for r in db.list() if r["id"] == args.id)
+    _print(_fmt(row))
+    return 0
+
+
+def cmd_export(args) -> int:
+    with _open_db(args, create=False) as db:
+        rows = db.list(company=args.company, category=args.category, status=args.status)
+    n = export(rows, Path(args.file))
+    _print(f"Exported {n} jobs to {args.file}")
+    return 0
+
+
+def cmd_import_xlsx(args) -> int:
+    """One-time move of the old Excel job log into the database."""
+    workbook = Path(args.file)
+    if not workbook.is_file():
+        raise DBError(f"Workbook not found: {workbook}")
+    with _open_db(args, backup=True) as db:
+        result = import_xlsx(workbook, db, delete=args.delete)
+    _print(
+        f"{result.rows} rows read, {result.added} added, {result.merged} existing jobs updated "
+        f"in {db.path}"
+    )
+    for w in result.warnings:
+        _print(f"warning: {w}")
+    if result.deleted:
+        _print(f"Deleted {args.file}")
+    return 0
+
+
+DB_HELP = "job database (default: JOB_SCAN_DB from .env, else jobs.db)"
+
+
+def _filters(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--company", help="company name contains this text")
+    p.add_argument("--category", help="category contains this text, e.g. FDE")
+    p.add_argument("--status", choices=STATUSES)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="job-scan", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("scan", help="scan companies and append matches to the log")
+    s = sub.add_parser("scan", help="scan companies and add matches to the job database")
     s.add_argument("--companies", default="companies.md")
     s.add_argument("--sources", default="sources.yaml")
-    s.add_argument("--log", help="xlsx log (default: JOB_SCAN_LOG from .env)")
+    s.add_argument("--db", help=DB_HELP)
     s.add_argument("--only", nargs="+", metavar="NAME", help="scan just these companies")
     s.add_argument("--category", help="scan companies whose heading contains this text")
     s.add_argument(
@@ -291,7 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--model", help="model for the first LLM in the chain")
     s.add_argument("--workers", type=int, default=4)
     s.add_argument("--rescan", action="store_true", help="include companies already ticked")
-    s.add_argument("--dry-run", action="store_true", help="print matches; don't touch the log")
+    s.add_argument("--dry-run", action="store_true", help="print matches; don't touch the database")
     s.add_argument("--no-tick", action="store_true", help="don't tick companies in the checklist")
     s.set_defaults(func=cmd_scan)
 
@@ -301,10 +328,36 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--query")
     pr.set_defaults(func=cmd_probe)
 
-    a = sub.add_parser("add", help="append rows from a run's unsaved.json to the log")
-    a.add_argument("file")
-    a.add_argument("--log", help="xlsx log (default: JOB_SCAN_LOG from .env)")
-    a.set_defaults(func=cmd_add)
+    ls = sub.add_parser("list", help="show jobs in the database, FDE first")
+    _filters(ls)
+    ls.add_argument("--db", help=DB_HELP)
+    ls.set_defaults(func=cmd_list)
+
+    u = sub.add_parser("update", help="record progress on one job, e.g. update 12 --status applied")
+    u.add_argument("id", type=int, help="job id from `job-scan list`")
+    u.add_argument("--status", help=f"one of: {', '.join(STATUSES)}")
+    u.add_argument("--submitted", metavar="DATE", help="date you applied (YYYY-MM-DD); '' clears")
+    u.add_argument("--network", help="who you know there, or Yes/No")
+    u.add_argument("--interview", metavar="DATE", help="interview date (YYYY-MM-DD); '' clears")
+    u.add_argument("--notes")
+    u.add_argument("--db", help=DB_HELP)
+    u.set_defaults(func=cmd_update)
+
+    e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
+    e.add_argument("file")
+    _filters(e)
+    e.add_argument("--db", help=DB_HELP)
+    e.set_defaults(func=cmd_export)
+
+    im = sub.add_parser("import-xlsx", help="one-time import of the old Excel job log")
+    im.add_argument("file")
+    im.add_argument(
+        "--delete",
+        action="store_true",
+        help="delete the workbook after checking every row made it into the database",
+    )
+    im.add_argument("--db", help=DB_HELP)
+    im.set_defaults(func=cmd_import_xlsx)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default="companies.md")
@@ -320,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (FileNotFoundError, ValueError, llm.LLMError) as e:
+    except (FileNotFoundError, ValueError, llm.LLMError, DBError, sqlite3.Error) as e:
         _print(f"error: {e}")
         return 2
 

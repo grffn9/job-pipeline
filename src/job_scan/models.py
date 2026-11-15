@@ -12,6 +12,9 @@ CATEGORIES = {
     "Similar": 5,
 }
 
+# Where an application stands, in the order it usually moves.
+STATUSES = ("new", "applied", "interviewing", "offer", "rejected")
+
 
 @dataclass
 class Company:

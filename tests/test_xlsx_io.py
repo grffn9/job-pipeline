@@ -1,0 +1,674 @@
+from datetime import datetime
+
+import pytest
+from openpyxl import Workbook
+
+from job_scan.db import DBError, JobDB
+from job_scan.xlsx_io import import_xlsx
+
+HEADER = [
+    "Position",
+    "Company ",
+    "Link to Application",
+    "How did you learn about this position?",
+    "Deadline",
+    "Materials Needed to apply",
+    "Date Application Submitted",
+    "Network?",
+    "Date of Interview",
+    "Additional Notes ",
+]
+
+
+def make_workbook(path, rows):
+    wb = Workbook()
+    ws = wb.active
+    ws.append(HEADER)
+    for row in rows:
+        ws.append(row)
+    wb.save(path)
+    return path
+
+
+ROWS = [
+    [
+        "Associate Systems Engineer",
+        "MITRE",
+        "https://example.com/mitre/1",
+        "Handshake",
+        datetime(2026, 11, 25),
+        "Resume",
+        datetime(2026, 11, 10),
+        "No",
+        datetime(2026, 11, 20),
+        "phone screen went well",
+    ],
+    [
+        "Forward Deployed Engineer",
+        "Palantir",
+        "https://example.com/pltr/2",
+        "Company careers site",
+        "N/A",
+        "Resume, Cover Letter",
+        datetime(2026, 11, 12),
+        None,
+        None,
+        "★ FDE · NYC · fde role · found by job-scan 2026-11-01",
+    ],
+    ["ML Engineer", "Acme", None, "LinkedIn", "Rolling", None, None, None, None, None],
+]
+
+
+def test_import_xlsx_copies_all_columns_and_derives_status(tmp_path):
+    path = make_workbook(tmp_path / "log.xlsx", ROWS)
+    wb_path = path
+    # A link stored only as a hyperlink (cell text is a label) still gives the URL.
+    from openpyxl import load_workbook
+
+    wb = load_workbook(wb_path)
+    wb.active.cell(4, 3).value = "Apply"
+    wb.active.cell(4, 3).hyperlink = "https://example.com/acme/3"
+    wb.save(wb_path)
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        result = import_xlsx(wb_path, db)
+        assert (result.rows, result.added) == (3, 3)
+        rows = {r["company"]: r for r in db.list()}
+
+    mitre, pltr, acme = rows["MITRE"], rows["Palantir"], rows["Acme"]
+    assert mitre["title"] == "Associate Systems Engineer"
+    assert mitre["url"] == "https://example.com/mitre/1"
+    assert mitre["learned_via"] == "Handshake"
+    assert mitre["deadline"] == "2026-11-25"
+    assert mitre["materials"] == "Resume"
+    assert mitre["submitted"] == "2026-11-10"
+    assert mitre["network"] == "No"
+    assert mitre["interview"] == "2026-11-20"
+    assert mitre["notes"] == "phone screen went well"
+    assert mitre["status"] == "interviewing"
+
+    assert pltr["status"] == "applied"
+    assert pltr["deadline"] is None  # "N/A"
+    assert pltr["notes"] == "★ FDE · NYC · fde role · found by job-scan 2026-11-01"
+    assert pltr["category"] == "FDE"  # leading category in job-scan's own notes
+
+    assert acme["url"] == "https://example.com/acme/3"
+    assert acme["deadline"] is None  # not a date...
+    assert acme["notes"] == "Deadline: Rolling"  # ...so the text is kept in the notes
+    assert acme["status"] == "new"
+    assert acme["category"] == ""
+
+
+def test_import_xlsx_is_idempotent(tmp_path):
+    path = make_workbook(tmp_path / "log.xlsx", ROWS)
+    with JobDB(tmp_path / "jobs.db") as db:
+        import_xlsx(path, db)
+        again = import_xlsx(path, db)
+        assert (again.rows, again.added) == (3, 0)
+        assert len(db.list()) == 3
+
+
+def test_import_xlsx_keeps_hand_entered_repeats(tmp_path):
+    # Two applications to the same title at different links are both kept.
+    rows = [
+        ["Engineer", "Acme", "https://a/1", None, None, None, None, None, None, None],
+        ["Engineer", "Acme", "https://a/2", None, None, None, None, None, None, None],
+    ]
+    path = make_workbook(tmp_path / "log.xlsx", rows)
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db).added == 2
+
+
+def test_import_xlsx_rejects_wrong_layout(tmp_path):
+    wb = Workbook()
+    wb.active.append(["Name", "Email"])
+    path = tmp_path / "other.xlsx"
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db, pytest.raises(DBError, match="Position, Company"):
+        import_xlsx(path, db)
+
+
+def test_import_delete_removes_workbook_only_after_verify(tmp_path, monkeypatch):
+    path = make_workbook(tmp_path / "log.xlsx", ROWS)
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db).deleted is False
+        assert path.exists()  # kept without delete=True
+
+        # If any row is missing from the database afterwards, the workbook is kept.
+        import job_scan.xlsx_io as xio
+
+        real = xio.import_rows
+        monkeypatch.setattr(xio, "import_rows", lambda rows, db: real(rows[:-1], db))
+        db.conn.execute("DELETE FROM jobs")
+        with pytest.raises(DBError, match="kept"):
+            import_xlsx(path, db, delete=True)
+        assert path.exists()
+
+        monkeypatch.setattr(xio, "import_rows", real)
+        result = import_xlsx(path, db, delete=True)
+        assert result.deleted is True
+        assert not path.exists()
+        assert len(db.list()) == 3
+
+
+def test_export_csv_and_xlsx(tmp_path):
+    import csv
+
+    from openpyxl import load_workbook
+
+    from job_scan.models import Job
+    from job_scan.xlsx_io import export
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Zeta", "ML Engineer", "https://z/1", category="ML Engineer"),
+                Job(
+                    "Acme",
+                    "Forward Deployed Engineer",
+                    "https://a/1",
+                    category="FDE",
+                    location="NYC",
+                    extra_locations=["SF"],
+                    deadline="2027-01-15",
+                ),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    assert export(rows, tmp_path / "out.csv") == 2
+    assert export(rows, tmp_path / "out.xlsx") == 2
+
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        table = list(csv.DictReader(f))
+    assert [r["Position"] for r in table] == ["Forward Deployed Engineer", "ML Engineer"]
+    assert table[0]["Locations"] == "NYC; SF"
+    assert table[0]["Deadline"] == "2027-01-15"
+    assert table[1]["Deadline"] == "N/A"
+    assert table[0]["Status"] == "new"
+
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    heads = [c.value for c in ws[1]]
+    link = heads.index("Link to Application") + 1
+    deadline = heads.index("Deadline") + 1
+    assert ws.cell(2, 2).value == "Forward Deployed Engineer"
+    assert ws.cell(2, link).hyperlink.target == "https://a/1"
+    assert ws.cell(2, deadline).value == datetime(2027, 1, 15)
+    assert ws.freeze_panes == "A2"
+
+
+def test_export_rejects_unknown_format(tmp_path):
+    from job_scan.xlsx_io import export
+
+    with pytest.raises(DBError, match=".csv or .xlsx"):
+        export([], tmp_path / "out.json")
+
+
+def test_export_does_not_turn_scraped_text_into_formulas(tmp_path):
+    from openpyxl import load_workbook
+
+    from job_scan.xlsx_io import export
+
+    rows = [{"id": 1, "title": '=HYPERLINK("http://evil","x")', "company": "+Acme", "url": ""}]
+    export(rows, tmp_path / "out.xlsx")
+    export(rows, tmp_path / "out.csv")
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    assert ws.cell(2, 2).data_type == "s"
+    assert ws.cell(2, 2).value == '=HYPERLINK("http://evil","x")'
+    text = (tmp_path / "out.csv").read_text(encoding="utf-8-sig")
+    assert "'=HYPERLINK" in text and "'+Acme" in text
+
+
+def test_csv_export_quotes_every_formula_lead_character(tmp_path):
+    import csv
+
+    from job_scan.xlsx_io import export
+
+    rows = [{"id": 1, "title": "-2+3+cmd|' /C calc'!A0", "company": "\t=1+1", "notes": "\r=1"}]
+    export(rows, tmp_path / "out.csv")
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        (row,) = list(csv.DictReader(f))
+    assert row["Position"].startswith("'-")
+    assert row["Company"].startswith("'\t")
+    assert row["Notes"].startswith("'\r")
+
+
+def test_xlsx_export_drops_control_characters_and_only_links_web_urls(tmp_path):
+    from openpyxl import load_workbook
+
+    from job_scan.xlsx_io import export
+
+    rows = [
+        {"id": 1, "title": "ML\x0bEngineer\x01", "company": "Acme", "url": "https://a/1"},
+        {"id": 2, "title": "Odd", "company": "Beta", "url": "file:///C:/Windows/calc.exe"},
+    ]
+    export(rows, tmp_path / "out.xlsx")
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    assert ws.cell(2, 2).value == "MLEngineer"
+    assert ws.cell(2, 4).hyperlink.target == "https://a/1"
+    assert ws.cell(3, 4).value == "file:///C:/Windows/calc.exe" and ws.cell(3, 4).hyperlink is None
+
+
+def test_export_to_a_bad_path_is_a_clear_error(tmp_path):
+    from job_scan.xlsx_io import export
+
+    (tmp_path / "taken.csv").mkdir()  # a folder where the file should go
+    with pytest.raises(DBError, match="Can't write"):
+        export([{"id": 1, "title": "x"}], tmp_path / "taken.csv")
+
+
+def test_export_under_a_file_is_a_clear_error(tmp_path):
+    from job_scan.xlsx_io import export
+
+    (tmp_path / "afile").write_text("x", encoding="utf-8")
+    with pytest.raises(DBError, match="Can't write"):
+        export([{"id": 1, "title": "x"}], tmp_path / "afile" / "out.csv")
+
+
+def test_export_uses_its_own_temp_file(tmp_path):
+    from job_scan.xlsx_io import export
+
+    shared = tmp_path / ".out.tmp.csv"  # where every export used to write first
+    shared.write_text("another export in progress", encoding="utf-8")
+    export([{"id": 1, "title": "x"}], tmp_path / "out.csv")
+    assert shared.read_text(encoding="utf-8") == "another export in progress"
+    assert (tmp_path / "out.csv").exists()
+
+
+def test_export_to_a_file_open_in_excel_is_a_clear_error(tmp_path, monkeypatch):
+    import job_scan.xlsx_io as xio
+
+    def locked(src, dst):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(xio.os, "replace", locked)
+    for name in ("out.xlsx", "out.csv"):
+        with pytest.raises(DBError, match="open in another program"):
+            xio.export([{"id": 1, "title": "x"}], tmp_path / name)
+        assert not list(tmp_path.glob("*.tmp*"))  # no temp file left behind
+
+
+# --- import safety: nothing in the workbook may be lost, above all before --delete ---
+
+
+def test_import_merges_into_a_row_the_scanner_already_added(tmp_path):
+    from job_scan.models import Job
+
+    row = ["FDE", "Acme", "https://acme/jobs/1", "Company careers site", None, "Resume",
+           datetime(2026, 11, 2), "Yes - Jane", datetime(2026, 11, 10), "great call"]  # fmt: skip
+    path = make_workbook(tmp_path / "log.xlsx", [row])
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([Job("Acme", "FDE", "https://acme/jobs/1", category="FDE")], "2026-11-14")
+        result = import_xlsx(path, db, delete=True)
+        (rec,) = db.list()
+    assert (result.added, result.merged, result.deleted) == (0, 1, True)
+    assert (rec["submitted"], rec["network"], rec["interview"]) == (
+        "2026-11-02",
+        "Yes - Jane",
+        "2026-11-10",
+    )
+    assert rec["notes"] == "great call"
+    assert rec["status"] == "interviewing"
+    assert rec["category"] == "FDE"  # the scanner's fields are kept
+
+
+def test_import_keeps_conflicting_values_in_notes(tmp_path):
+    from job_scan.models import Job
+
+    row = ["FDE", "Acme", "https://acme/1", "Handshake", None, None, None, None, None, None]
+    path = make_workbook(tmp_path / "log.xlsx", [row])
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([Job("Acme", "FDE", "https://acme/1")], "2026-11-14")
+        assert import_xlsx(path, db, delete=True).deleted is True
+        (rec,) = db.list()
+    assert rec["learned_via"] == "Company careers site"
+    assert "How did you learn about this position?: Handshake" in rec["notes"]
+
+
+def test_import_keeps_identical_workbook_rows_as_separate_applications(tmp_path):
+    rows = [
+        ["SWE", "Google", None, None, None, None, datetime(2025, 1, 5), None, None, "2025 cycle"],
+        ["SWE", "Google", None, None, None, None, datetime(2026, 1, 5), "Bob", None, "2026"],
+    ]
+    path = make_workbook(tmp_path / "log.xlsx", rows)
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db).added == 2
+        assert import_xlsx(path, db, delete=True).added == 0  # still idempotent
+        assert sorted(r["notes"] for r in db.list()) == ["2025 cycle", "2026"]
+
+
+def test_import_reads_every_log_sheet_and_refuses_delete_with_other_sheets(tmp_path):
+    from openpyxl import load_workbook
+
+    path = make_workbook(tmp_path / "log.xlsx", [ROWS[0]])
+    wb = load_workbook(path)
+    archive = wb.create_sheet("2025 archive")
+    archive.append(HEADER)
+    archive.append(["MLE", "Meta", "https://meta/1", None, None, None, datetime(2025, 3, 1)])
+    other = wb.create_sheet("Contacts")
+    other.append(["Name", "Email"])
+    other.append(["Jane", "jane@example.com"])
+    wb.save(path)
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        result = import_xlsx(path, db)
+        assert result.added == 2
+        assert {r["company"] for r in db.list()} == {"MITRE", "Meta"}
+        assert any("Contacts" in w for w in result.warnings)
+        with pytest.raises(DBError, match="Contacts"):
+            import_xlsx(path, db, delete=True)
+    assert path.exists()
+
+
+def test_import_maps_columns_by_header_and_keeps_extra_columns(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Position", "Company", "Link to Application", "Location",
+               "How did you learn about this position?", "Deadline", "Materials Needed to apply",
+               "Date Application Submitted", "Network?", "Date of Interview", "Additional Notes",
+               "Salary"])  # fmt: skip
+    ws.append(["MLE", "Acme", "https://acme/1", "NYC", "LinkedIn", None, "Resume",
+               datetime(2026, 1, 2), "Bob", None, "liked it", "150k"])  # fmt: skip
+    path = tmp_path / "log.xlsx"
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db, delete=True).deleted is True
+        (rec,) = db.list()
+    assert (rec["learned_via"], rec["submitted"], rec["network"]) == (
+        "LinkedIn",
+        "2026-01-02",
+        "Bob",
+    )
+    assert rec["interview"] is None and rec["status"] == "applied"
+    assert rec["notes"] == "liked it\nLocation: NYC\nSalary: 150k"
+
+
+def test_import_fills_merged_cells_and_keeps_rows_with_data_outside_a_to_c(tmp_path):
+    from openpyxl import load_workbook
+
+    path = make_workbook(
+        tmp_path / "log.xlsx",
+        [
+            ["MLE", "Acme", "https://acme/1", None, None, None, datetime(2026, 1, 2)],
+            [None, None, "https://acme/2", None, None, None, None, None, None, "round 2"],
+            [None, None, None, None, None, None, None, None, datetime(2026, 2, 1), "onsite"],
+        ],
+    )
+    wb = load_workbook(path)
+    wb.active.merge_cells("A3:A4")
+    wb.active.merge_cells("B3:B4")
+    wb.active["A3"] = "MLE II"
+    wb.active["B3"] = "Acme"
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db).added == 3
+        rows = sorted(db.list(), key=lambda r: r["id"])
+    assert [(r["title"], r["company"]) for r in rows] == [
+        ("MLE", "Acme"),
+        ("MLE II", "Acme"),
+        ("MLE II", "Acme"),
+    ]
+    assert rows[2]["interview"] == "2026-02-01" and rows[2]["notes"] == "onsite"
+
+
+def test_import_uses_formula_results_and_hyperlink_formula_urls(tmp_path):
+    from openpyxl import load_workbook
+
+    path = make_workbook(
+        tmp_path / "log.xlsx",
+        [["MLE", "Acme", '=HYPERLINK("https://acme/1","Apply")', None, None, None, None]],
+    )
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db).added == 1
+        (rec,) = db.list()
+    assert rec["url"] == "https://acme/1"
+
+    # A formula Excel never calculated has no saved value: import it, but don't delete.
+    wb = load_workbook(path)
+    wb.active.append(["MLE", "Beta", None, None, None, None, "=TODAY()"])
+    wb.save(path)
+    with JobDB(tmp_path / "jobs2.db") as db:
+        result = import_xlsx(path, db)
+        assert any("formula" in w for w in result.warnings)
+        with pytest.raises(DBError, match="formula"):
+            import_xlsx(path, db, delete=True)
+
+
+def test_import_status_comes_from_real_dates_or_yes(tmp_path):
+    rows = [
+        ["A", "Acme", None, None, None, None, "Not yet", None, "TBD", None],
+        ["B", "Acme", None, None, None, None, "Yes", None, None, None],
+        ["C", "Acme", None, None, None, None, "11/10/2026", None, None, None],
+    ]
+    path = make_workbook(tmp_path / "log.xlsx", rows)
+    with JobDB(tmp_path / "jobs.db") as db:
+        import_xlsx(path, db)
+        a, b, c = sorted(db.list(), key=lambda r: r["title"])
+    assert (a["status"], a["submitted"], a["interview"]) == ("new", None, None)
+    assert a["notes"] == "Date Application Submitted: Not yet\nDate of Interview: TBD"
+    assert b["status"] == "applied"
+    assert (c["status"], c["submitted"]) == ("applied", "2026-11-10")
+
+
+def test_import_url_prefers_text_url_and_falls_back_to_other_hyperlinks(tmp_path):
+    from openpyxl import load_workbook
+
+    path = make_workbook(
+        tmp_path / "log.xlsx",
+        [
+            ["MLE", "Acme", "https://acme/new", None, None, None, None],
+            ["FDE", "Beta", None, None, None, None, None],
+        ],
+    )
+    wb = load_workbook(path)
+    wb.active.cell(2, 3).hyperlink = "https://acme/old"
+    wb.active.cell(3, 1).hyperlink = "https://beta/1"
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        import_xlsx(path, db)
+        acme, beta = sorted(db.list(), key=lambda r: r["company"])
+    assert acme["url"] == "https://acme/new"
+    assert acme["notes"] == "Link to Application link: https://acme/old"
+    assert beta["url"] == "https://beta/1"
+
+
+def test_import_keeps_every_link_label_comment_and_time(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.comments import Comment
+
+    path = make_workbook(
+        tmp_path / "log.xlsx",
+        [
+            ["MLE", "Acme", "https://acme/apply", None, None, None, None, "Jane Doe", None,
+             "cover letter draft"],
+            ["FDE", "Beta", "Referral portal - ask Dana", None, datetime(2026, 3, 1, 17, 0),
+             None, None, None, datetime(2026, 3, 4, 14, 30)],
+        ],
+    )  # fmt: skip
+    wb = load_workbook(path)
+    ws = wb.active
+    ws["C2"].hyperlink = "https://acme/apply"  # Excel links typed URLs to themselves
+    ws["A2"].hyperlink = "https://acme/jd"
+    ws["H2"].hyperlink = "https://linkedin.com/in/jane"
+    ws["J2"].hyperlink = "https://docs.example/cl"
+    ws["B2"].comment = Comment("Recruiter said hiring freeze until Q3", "me")
+    ws["C3"].hyperlink = "https://beta/refer"
+    wb.save(path)
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db, delete=True).deleted is True
+        acme, beta = sorted(db.list(), key=lambda r: r["company"])
+    assert acme["url"] == "https://acme/apply"
+    assert acme["notes"].splitlines() == [
+        "cover letter draft",
+        "Position link: https://acme/jd",
+        "Company comment: Recruiter said hiring freeze until Q3",
+        "Network? link: https://linkedin.com/in/jane",
+        "Additional Notes link: https://docs.example/cl",
+    ]
+    assert beta["url"] == "https://beta/refer"
+    assert (beta["deadline"], beta["interview"]) == ("2026-03-01", "2026-03-04")
+    assert beta["notes"].splitlines() == [
+        "Link to Application: Referral portal - ask Dana",
+        "Deadline: 2026-03-01 17:00:00",
+        "Date of Interview: 2026-03-04 14:30:00",
+    ]
+
+
+def test_import_counts_a_comment_only_row_and_reads_uncalculated_hyperlink_text(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.comments import Comment
+
+    path = make_workbook(
+        tmp_path / "log.xlsx",
+        [
+            ['=HYPERLINK("https://acme/1","ML Engineer")', "Acme", None],
+            ["FDE", "Beta", "https://beta/1"],
+        ],
+    )
+    wb = load_workbook(path)
+    wb.active["J4"].comment = Comment("follow up with Beta's recruiter", "me")
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        result = import_xlsx(path, db)
+        rows = sorted(db.list(), key=lambda r: r["id"])
+    assert result.rows == 3
+    assert (rows[0]["title"], rows[0]["url"]) == ("ML Engineer", "https://acme/1")
+    assert rows[2]["notes"] == "Additional Notes comment: follow up with Beta's recruiter"
+
+
+def test_reimport_after_sorting_repeated_rows_keeps_each_with_its_own_values(tmp_path):
+    rows = [
+        ["SWE", "Google", "https://g/1", None, datetime(2024, 1, 10), None, None, None, None,
+         "first attempt"],
+        ["SWE", "Google", "https://g/1", None, datetime(2024, 9, 10), None, None, None, None,
+         "second attempt"],
+    ]  # fmt: skip
+    with JobDB(tmp_path / "jobs.db") as db:
+        import_xlsx(make_workbook(tmp_path / "a.xlsx", rows), db)
+        again = import_xlsx(make_workbook(tmp_path / "b.xlsx", rows[::-1]), db, delete=True)
+        assert (again.added, again.merged, again.deleted) == (0, 0, True)
+        got = sorted((r["deadline"], r["notes"]) for r in db.list())
+    assert got == [("2024-01-10", "first attempt"), ("2024-09-10", "second attempt")]
+
+
+def test_import_warns_about_images_and_charts_it_cannot_keep(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.chart import BarChart
+
+    path = make_workbook(tmp_path / "log.xlsx", [ROWS[0]])
+    wb = load_workbook(path)
+    wb.active.add_chart(BarChart(), "L2")
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db, pytest.raises(DBError, match="chart"):
+        import_xlsx(path, db, delete=True)
+    assert path.exists()
+
+
+def cache_values(path, values):
+    """Give formula cells a saved result, as Excel would (openpyxl can't write one)."""
+    import re
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        parts = {n: z.read(n) for n in z.namelist()}
+    xml = parts["xl/worksheets/sheet1.xml"].decode()
+    for ref, value in values.items():
+        xml, n = re.subn(
+            rf'<c r="{ref}"([^>]*)><f>(.*?)</f><v ?/>',
+            rf'<c r="{ref}"\1 t="str"><f>\2</f><v>{value}</v>',
+            xml,
+        )
+        assert n == 1, ref
+    parts["xl/worksheets/sheet1.xml"] = xml.encode()
+    with zipfile.ZipFile(path, "w") as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+
+
+def test_import_rejects_macro_and_template_workbooks(tmp_path):
+    wb = Workbook()
+    wb.active.append(HEADER)
+    for name in ("log.xlsm", "log.xltx", "log.xltm"):
+        path = tmp_path / name
+        wb.save(path)
+        with JobDB(tmp_path / "jobs.db") as db, pytest.raises(DBError, match="not an .xlsx"):
+            import_xlsx(path, db, delete=True)
+        assert path.exists()
+
+
+def test_a_non_log_sheet_with_only_comments_links_or_formulas_blocks_delete(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.comments import Comment
+
+    for fill in ("comment", "link", "formula"):
+        path = make_workbook(tmp_path / f"{fill}.xlsx", [ROWS[0]])
+        wb = load_workbook(path)
+        scratch = wb.create_sheet("Scratch")
+        if fill == "comment":
+            scratch["B3"].comment = Comment("ask about visa", "me")
+        elif fill == "link":
+            scratch["B3"].hyperlink = "https://example.com/offer"
+        else:
+            scratch["B3"] = "=1+1"
+        wb.save(path)
+        with JobDB(tmp_path / f"{fill}.db") as db, pytest.raises(DBError, match="Scratch"):
+            import_xlsx(path, db, delete=True)
+        assert path.exists()
+
+
+def test_a_row_with_only_an_uncalculated_formula_is_imported(tmp_path):
+    path = make_workbook(tmp_path / "log.xlsx", [['=HYPERLINK("https://acme/1","ML Engineer")']])
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db).rows == 1
+        (rec,) = db.list()
+    assert (rec["title"], rec["url"]) == ("ML Engineer", "https://acme/1")
+
+
+def test_a_hyperlink_with_a_computed_target_blocks_delete(tmp_path):
+    formula = '=HYPERLINK("https://acme/"&"jobs/1","Apply")'
+    path = make_workbook(tmp_path / "log.xlsx", [["MLE", "Acme", formula]])
+    cache_values(path, {"C2": "Apply"})
+    with JobDB(tmp_path / "jobs.db") as db:
+        result = import_xlsx(path, db)
+        assert any("formula" in w for w in result.warnings)
+        assert db.list()[0]["url"] != "https://acme/"
+        with pytest.raises(DBError, match="formula"):
+            import_xlsx(path, db, delete=True)
+    assert path.exists()
+
+
+def test_values_must_match_whole_notes_lines(tmp_path):
+    from job_scan.models import Job
+
+    row = ["FDE", "Acme", "https://acme/1", None, None, None, None, "Jane", None, "call"]
+    path = make_workbook(tmp_path / "log.xlsx", [row])
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([Job("Acme", "FDE", "https://acme/1")], "2026-11-14")
+        (cur,) = db.list()
+        db.update(cur["id"], network="Bob", notes="Network?: Janet\ncalled")
+        assert import_xlsx(path, db, delete=True).deleted is True
+        (rec,) = db.list()
+    lines = rec["notes"].splitlines()
+    assert "Network?: Jane" in lines and "call" in lines
+
+
+def test_import_keeps_links_to_places_inside_the_workbook(tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.worksheet.hyperlink import Hyperlink
+
+    path = make_workbook(tmp_path / "log.xlsx", [["MLE", "Acme", "https://acme/1"]])
+    wb = load_workbook(path)
+    wb.active["A2"].hyperlink = Hyperlink(ref="A2", location="'2025 archive'!A7")
+    wb.save(path)
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert import_xlsx(path, db, delete=True).deleted is True
+        (rec,) = db.list()
+    assert rec["notes"] == "Position link: #'2025 archive'!A7"
+
+
+def test_import_rejects_a_file_that_is_not_xlsx(tmp_path):
+    path = tmp_path / "log.xlsx"
+    path.write_text("not a workbook", encoding="utf-8")
+    with JobDB(tmp_path / "jobs.db") as db, pytest.raises(DBError, match="not an .xlsx"):
+        import_xlsx(path, db)
