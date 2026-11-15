@@ -1,4 +1,4 @@
-"""Scan one company: fetch postings, filter, classify, enrich."""
+"""Scan one company: fetch postings, filter by prefs, merge duplicates, classify, enrich, rank."""
 
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from . import llm
+from . import comp, dedup, llm, location, match, rank
 from .match import excluded_level, prefilter, rule_category, rule_deadline, rule_materials
 from .models import Company, Job
-from .sources import SEARCH_QUERIES, registry
+from .prefs import Prefs
+from .sources import SEARCH_QUERIES, Source, registry
 
 MAX_CANDIDATES = 250  # per company, after the title prefilter
 
@@ -22,24 +23,126 @@ class Result:
     matches: list[Job] = field(default_factory=list)
     error: str = ""
     notes: list[str] = field(default_factory=list)
+    # Postings the prefs filters dropped, with the reason (location or active clearance).
+    filtered: list[tuple[Job, str]] = field(default_factory=list)
 
 
-def collapse(jobs: list[Job]) -> list[Job]:
-    """One row per (title) per company; other locations go into extra_locations."""
-    by_title: dict[str, Job] = {}
+def _judge(job: Job, prefs: Prefs) -> location.Verdict:
+    """The job's own locations judged against the prefs."""
+    return location.judge(
+        [job.location, *job.extra_locations], prefs, job.workplace, tuple(job.countries)
+    )
+
+
+def _keep(jobs: list[Job], prefs: Prefs, res: Result) -> list[Job]:
+    """The jobs the location filters keep; the rest go to res.filtered with the reason."""
+    kept = []
     for j in jobs:
-        k = re.sub(r"\W+", " ", j.title.lower()).strip()
-        if k in by_title:
-            first = by_title[k]
-            if (
-                j.location
-                and j.location != first.location
-                and j.location not in first.extra_locations
-            ):
-                first.extra_locations.append(j.location)
+        verdict = _judge(j, prefs)
+        if verdict.keep:
+            kept.append(j)
         else:
-            by_title[k] = j
+            res.filtered.append((j, verdict.reason))
+    return kept
+
+
+def _own(job: Job, prefs: Prefs) -> location.Verdict:
+    """The job's own posting judged on its own fields: locations folded in from other postings
+    (which also sit in variants) are left to those postings."""
+    folded = {v.get("location") for v in job.variants}
+    extras = [x for x in job.extra_locations if x not in folded]
+    return location.judge([job.location, *extras], prefs, job.workplace, tuple(job.countries))
+
+
+def _fold(into: Job, other: Job) -> None:
+    """Record other, and every posting already folded into it, as variants of into. Each
+    variant keeps its own countries and workplace; into's own fields are left alone."""
+    seen = {into.url, *(v["url"] for v in into.variants)}
+    own = {"title": other.title, "url": other.url, "location": other.location}
+    if other.countries:
+        own["countries"] = list(other.countries)
+    if other.workplace:
+        own["workplace"] = other.workplace
+    for v in (own, *other.variants):
+        if v["url"] not in seen:
+            seen.add(v["url"])
+            into.variants.append(dict(v))
+
+
+def _title_key(job: Job) -> str:
+    return re.sub(r"\W+", " ", job.title.lower()).strip()
+
+
+def _buckets(jobs: list[Job]) -> list[list[Job]]:
+    """Postings with the same title, in the order each title was first fetched."""
+    by_title: dict[str, list[Job]] = {}
+    for j in jobs:
+        by_title.setdefault(_title_key(j), []).append(j)
     return list(by_title.values())
+
+
+def _merge(members: list[Job], prefs: Prefs, choices: list[Job] | None = None) -> Job:
+    """One row for same-title postings: the member of choices (default: all) whose own place
+    judges best, ties keeping fetch order. The others' places go into its extra_locations and
+    the others themselves into its variants."""
+    rep = min(choices or members, key=lambda m: _own(m, prefs).sort)  # min(): first of ties
+    for m in members:
+        if m is rep:
+            continue
+        if m.location and m.location != rep.location and m.location not in rep.extra_locations:
+            rep.extra_locations.append(m.location)
+        _fold(rep, m)
+    return rep
+
+
+def group(jobs: list[Job], prefs: Prefs) -> list[Job]:
+    """Merge near-duplicate postings (same dedup.group_key). Each group keeps the member whose
+    own posting has the best location, then the lowest level, then the first fetched; the
+    others become its variants. Groups keep the order their first member was fetched in."""
+    groups: dict[str, list[Job]] = {}
+    for j in jobs:
+        key = dedup.group_key(j.title, [x for x in (j.location, *j.extra_locations) if x])
+        groups.setdefault(key, []).append(j)
+    out = []
+    for members in groups.values():
+        ranked = sorted(  # sorted() is stable: ties keep fetch order
+            members, key=lambda m: (_own(m, prefs).sort, dedup.level(m.title))
+        )
+        rep = ranked[0]
+        for m in members:
+            if m is not rep:
+                _fold(rep, m)
+        out.append(rep)
+    return out
+
+
+def _describe(
+    buckets: list[list[Job]], src: Source, params: dict, prefs: Prefs, res: Result
+) -> tuple[list[list[Job]], set[int]]:
+    """Describe one posting per same-title bucket that has no description yet, then judge it
+    again (describe() may fill the real places). When that drops it, the next posting of the
+    bucket is described and judged on its own, so a dropped posting never takes the others
+    with it. Returns the surviving buckets and the ids of the postings that have a description.
+    """
+    described: set[int] = set()
+
+    def settled(j: Job) -> bool:
+        return bool(j.description) or id(j) in described
+
+    while True:
+        need = [b[0] if not any(map(settled, b)) else None for b in buckets]
+        need = [j for j in need if j is not None]
+        if not need:
+            break
+        with ThreadPoolExecutor(4) as pool:
+            texts = list(pool.map(lambda j: src.describe(j, params), need))
+        for j, text in zip(need, texts, strict=True):
+            j.description = text
+            described.add(id(j))
+        dropped = {id(j) for j in need} - {id(j) for j in _keep(need, prefs, res)}
+        buckets = [[m for m in b if id(m) not in dropped] for b in buckets]
+        buckets = [b for b in buckets if b]
+    return buckets, {id(m) for b in buckets for m in b if settled(m)}
 
 
 def snippet_for_level(desc: str) -> str:
@@ -49,9 +152,33 @@ def snippet_for_level(desc: str) -> str:
     return (flat[:250] + " … " + " … ".join(years[:2])).strip(" …")
 
 
-def scan_company(company: Company, backend: llm.Chain | None) -> Result:
+def _places_best_first(job: Job, prefs: Prefs) -> list[str]:
+    """Every place the job lists (variants included), the one that ranks it best first."""
+    places = [job.location, *job.extra_locations, *(v.get("location") for v in job.variants)]
+    places = list(dict.fromkeys(p for p in places if p))
+    best = rank.verdict(rank.record(job), prefs).best
+    return [best, *(p for p in places if p != best)] if best in places else places
+
+
+def _details(src: Source | None, job: Job, params: dict) -> None:
+    """Materials, pay and a fuller description from the source's own detail call, else its
+    application form lookup. Best-effort: a failed lookup leaves the job as it was."""
+    try:
+        if src and src.details:
+            src.details(job, params)
+        elif src and src.materials:
+            job.materials = src.materials(job, params) or []
+    except Exception:  # noqa: BLE001 - detail lookups are best-effort
+        pass
+
+
+def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | None = None) -> Result:
+    """Fetch, filter, merge, classify and enrich one company's postings. Without prefs nothing
+    is filtered and matches rank FDE first."""
+    prefs = prefs or Prefs()
     res = Result(company)
     try:
+        src: Source | None = None
         if company.source == "llm":
             if backend is None:
                 res.error = (
@@ -83,21 +210,18 @@ def scan_company(company: Company, backend: llm.Chain | None) -> Result:
                 j.company = company.name
             res.fetched = len(jobs)
             cands = [j for j in jobs if prefilter(j, company.ai_native)]
-        cands = collapse(cands)
-        if len(cands) > MAX_CANDIDATES:
-            res.notes.append(f"{len(cands)} candidates, kept the first {MAX_CANDIDATES}")
-            cands = cands[:MAX_CANDIDATES]
+        buckets = _buckets(_keep(cands, prefs, res))
+        if len(buckets) > MAX_CANDIDATES:
+            res.notes.append(f"{len(buckets)} candidates, kept the first {MAX_CANDIDATES}")
+            buckets = buckets[:MAX_CANDIDATES]
+        if src is not None and src.describe:
+            buckets, settled = _describe(buckets, src, company.params, prefs, res)
+            # Keep a described posting, so the row classified is one whose text we read.
+            cands = [_merge(b, prefs, [m for m in b if id(m) in settled]) for b in buckets]
+        else:
+            cands = [_merge(b, prefs) for b in buckets]
+        cands = group(cands, prefs)
         res.candidates = cands
-
-        if company.source != "llm":
-            src = registry()[company.source]
-            if src.describe:
-                need = [j for j in cands if not j.description]
-                with ThreadPoolExecutor(4) as pool:
-                    for j, text in zip(
-                        need, pool.map(lambda j: src.describe(j, company.params), need), strict=True
-                    ):
-                        j.description = text
 
         if backend is not None:
             originals = {id(j): j.description for j in cands}
@@ -114,21 +238,28 @@ def scan_company(company: Company, backend: llm.Chain | None) -> Result:
                     j.category, j.level = cat, "unknown"
                     matches.append(j)
 
-        src = registry().get(company.source)
+        own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda j: _details(src, j, company.params), own))
+        for j in own:
+            j.materials = j.materials or rule_materials(j.description)
+            j.deadline = j.deadline or rule_deadline(j.description)
+            j.clearance = match.clearance_status(j.description)
         for j in matches:
-            if j.source != "llm":
-                form = None
-                if src and src.materials:
-                    try:
-                        form = src.materials(j, company.params)
-                    except Exception:  # noqa: BLE001 - form lookup is best-effort
-                        form = None
-                j.materials = form or rule_materials(j.description)
-                j.deadline = j.deadline or rule_deadline(j.description)
-        if backend is not None and matches:
-            llm.enrich([j for j in matches if j.source != "llm"], backend)
-        matches.sort(key=lambda j: (j.priority, j.title))
-        res.matches = matches
+            if not j.pays:
+                j.pays = comp.parse_pay(j.description)
+        if backend is not None and own:
+            llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
+
+        kept_matches = []
+        for j in matches:
+            j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
+            if prefs.drop_active_clearance and j.clearance == "active":
+                res.filtered.append((j, "active clearance required"))
+            else:
+                kept_matches.append(j)
+        kept_matches.sort(key=lambda j: rank.sort_key(rank.record(j), prefs))
+        res.matches = kept_matches
     except Exception as e:  # noqa: BLE001 - one company failing must not stop the run
         res.error = f"{type(e).__name__}: {e}"
     return res
