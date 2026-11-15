@@ -101,7 +101,7 @@ def cmd_scan(args) -> int:
                         _print(f"      [{j.category}] {j.title} — {j.location} — {j.url}")
                     continue
                 try:
-                    totals["added"] += db.add(res.matches, today)
+                    totals["added"] += db.add(res.matches, today).added
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
