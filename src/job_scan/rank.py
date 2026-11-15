@@ -71,16 +71,35 @@ def _strings(value: object) -> list[str]:
     return [str(x) for x in value if x]
 
 
-def _locations(rec: dict) -> list[str]:
-    """The row's own locations plus every folded-in variant's location."""
+def _variants(rec: dict) -> list[dict]:
     variants = rec.get("variants")
-    variants = [v for v in variants if isinstance(v, dict)] if isinstance(variants, list) else []
-    return _strings(rec.get("locations")) + _strings([v.get("location") for v in variants])
+    return [v for v in variants if isinstance(v, dict)] if isinstance(variants, list) else []
 
 
-def _verdict(rec: dict, prefs: Prefs) -> location.Verdict:
-    countries = tuple(_strings(rec.get("countries")))
-    return location.judge(_locations(rec), prefs, rec.get("workplace") or "", countries)
+def _postings(rec: dict) -> list[tuple[list[str], str, tuple[str, ...]]]:
+    """(locations, workplace, countries) of the row's own posting and of each folded-in one.
+
+    Each posting keeps its own structured fields, so one posting's single country never places
+    another's "Remote". Extra locations that only came from a folded posting are judged with
+    that posting, not with the row's own fields."""
+    variants = _variants(rec)
+    folded = set(_strings([v.get("location") for v in variants]))
+    locations = _strings(rec.get("locations"))
+    own = locations[:1] + [x for x in locations[1:] if x not in folded]
+    out = [(own, str(rec.get("workplace") or ""), tuple(_strings(rec.get("countries"))))]
+    for v in variants:
+        place = _strings([v.get("location")])
+        if place:
+            out.append((place, str(v.get("workplace") or ""), tuple(_strings(v.get("countries")))))
+    return out
+
+
+def verdict(rec: dict, prefs: Prefs) -> location.Verdict:
+    """The best location verdict across the row's own posting and its folded-in variants;
+    when none keeps the row, the row's own verdict (with its drop reason)."""
+    verdicts = [location.judge(locs, prefs, w, c) for locs, w, c in _postings(rec)]
+    kept = [v for v in verdicts if v.keep]
+    return min(kept, key=lambda v: v.sort) if kept else verdicts[0]  # ties: own posting first
 
 
 def _pay(rec: dict) -> Pay | None:
@@ -102,7 +121,7 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
     parts: list = []
     for key in prefs.rank:
         if key == "location":
-            parts.append(_verdict(rec, prefs).sort)
+            parts.append(verdict(rec, prefs).sort)
         elif key == "fde":
             parts.append(CATEGORIES.get(rec.get("category") or "", len(CATEGORIES)))
         elif key == "comp":
@@ -154,10 +173,10 @@ def similar_to(rows: list[dict]) -> dict[int, int]:
 
 def summary(rec: dict, prefs: Prefs) -> dict:
     """What a listing shows: where (the winning place, or the bucket), pay and effort."""
-    verdict = _verdict(rec, prefs)
+    best = verdict(rec, prefs)
     pay = _pay(rec)
     return {
-        "where": verdict.reason or verdict.bucket,
+        "where": best.reason or best.bucket,
         "pay": f"${int(pay.annual_min / 1000 + 0.5)}K" if pay else "",
         "effort": effort(rec.get("materials") or "", rec.get("source") or ""),
     }

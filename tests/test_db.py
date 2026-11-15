@@ -651,3 +651,24 @@ def test_a_posting_kept_as_a_variant_is_not_added_again(tmp_path):
         res = db.add([alone], "2026-11-15")
         assert (res.added, res.updated) == (0, [])
         assert len(db.list()) == 1
+
+
+def test_variant_countries_and_workplace_round_trip(tmp_path):
+    variants = [
+        {
+            "title": "ML Engineer",
+            "url": "https://acme/2",
+            "location": "London",
+            "countries": ["GB"],
+        },
+        {
+            "title": "ML Engineer",
+            "url": "https://acme/3",
+            "location": "Austin",
+            "workplace": "remote",
+        },
+    ]
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", variants=variants)], "2026-11-14")
+        (got,) = db.list()
+    assert got["variants"] == variants

@@ -381,3 +381,35 @@ def test_max_per_company_never_spends_a_slot_on_a_dropped_row():
         row("Acme", id=2, category="Similar", locations=["Austin, TX"]),
     ]
     assert [r["id"] for r in rank_rows(rows, p, max_per_company=1)] == [2]
+
+
+def test_each_variant_is_judged_with_its_own_countries_and_workplace():
+    p = prefs("location", remote_from=frozenset({"US"}))
+    # The row's own "Remote" is not read as remote in the folded London posting's country.
+    london = {
+        "title": "AI Engineer",
+        "url": "https://x/2",
+        "location": "London, UK",
+        "countries": ["GB"],
+    }
+    rec = row("Acme", locations=["Remote", "London, UK"], variants=[london])
+    assert summary(rec, p)["where"] == "remote"
+    assert sort_key(rec, p)[0] == 0
+    # A folded US-remote posting is not read with the row's own single country.
+    us_remote = {
+        "title": "AI Engineer",
+        "url": "https://x/3",
+        "location": "Remote",
+        "countries": ["US"],
+    }
+    rec = row("Acme", locations=["London, UK"], countries=["GB"], variants=[us_remote])
+    assert summary(rec, p)["where"] == "remote (US)"
+    # A variant's own structured workplace counts for that variant only.
+    remote_tx = {
+        "title": "AI Engineer",
+        "url": "https://x/4",
+        "location": "Austin, TX",
+        "workplace": "remote",
+    }
+    rec = row("Acme", locations=["Tokyo, JPN"], variants=[remote_tx])
+    assert summary(rec, p)["where"] == "remote (TX)"

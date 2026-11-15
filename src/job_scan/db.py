@@ -149,11 +149,19 @@ class AddResult:
 
 
 def _variant(v: dict) -> dict:
-    return {
+    """A folded-in posting: title, url, location, plus its own countries and workplace when
+    known (so each posting's location is judged on its own fields)."""
+    out = {
         "title": v.get("title") or "",
         "url": str(v.get("url") or "").strip(),
         "location": v.get("location") or "",
     }
+    countries = v.get("countries")
+    if isinstance(countries, list) and (codes := [str(c) for c in countries if c]):
+        out["countries"] = codes
+    if v.get("workplace"):
+        out["workplace"] = str(v["workplace"])
+    return out
 
 
 def _merge(cur: dict, job: Job) -> dict:
@@ -162,7 +170,13 @@ def _merge(cur: dict, job: Job) -> dict:
     changes: dict = {}
     variants = list(cur["variants"])
     seen = {cur["url"], *(v.get("url") for v in variants)} - {""}
-    own = {"title": job.title, "url": job.url, "location": job.location}
+    own = {
+        "title": job.title,
+        "url": job.url,
+        "location": job.location,
+        "countries": list(job.countries),
+        "workplace": job.workplace,
+    }
     for v in map(_variant, (own, *job.variants)):
         if v["url"] in seen or (not v["url"] and v in variants):
             continue
