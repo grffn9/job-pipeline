@@ -219,6 +219,49 @@ def test_export_does_not_turn_scraped_text_into_formulas(tmp_path):
     assert "'=HYPERLINK" in text and "'+Acme" in text
 
 
+def test_csv_export_quotes_every_formula_lead_character(tmp_path):
+    import csv
+
+    from job_scan.xlsx_io import export
+
+    rows = [{"id": 1, "title": "-2+3+cmd|' /C calc'!A0", "company": "\t=1+1", "notes": "\r=1"}]
+    export(rows, tmp_path / "out.csv")
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        (row,) = list(csv.DictReader(f))
+    assert row["Position"].startswith("'-")
+    assert row["Company"].startswith("'\t")
+    assert row["Notes"].startswith("'\r")
+
+
+def test_xlsx_export_drops_control_characters_and_only_links_web_urls(tmp_path):
+    from openpyxl import load_workbook
+
+    from job_scan.xlsx_io import export
+
+    rows = [
+        {"id": 1, "title": "ML\x0bEngineer\x01", "company": "Acme", "url": "https://a/1"},
+        {"id": 2, "title": "Odd", "company": "Beta", "url": "file:///C:/Windows/calc.exe"},
+    ]
+    export(rows, tmp_path / "out.xlsx")
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    assert ws.cell(2, 2).value == "MLEngineer"
+    assert ws.cell(2, 4).hyperlink.target == "https://a/1"
+    assert ws.cell(3, 4).value == "file:///C:/Windows/calc.exe" and ws.cell(3, 4).hyperlink is None
+
+
+def test_export_to_a_file_open_in_excel_is_a_clear_error(tmp_path, monkeypatch):
+    import job_scan.xlsx_io as xio
+
+    def locked(src, dst):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(xio.os, "replace", locked)
+    for name in ("out.xlsx", "out.csv"):
+        with pytest.raises(DBError, match="open in another program"):
+            xio.export([{"id": 1, "title": "x"}], tmp_path / name)
+        assert not list(tmp_path.glob("*.tmp*"))  # no temp file left behind
+
+
 # --- import safety: nothing in the workbook may be lost, above all before --delete ---
 
 

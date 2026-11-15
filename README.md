@@ -52,7 +52,10 @@ Scanning 1 companies with LLM=claude ...
 Done: 1 companies, 6 matches, 6 new jobs, 0 errors. Reports: runs/2026-11-14
 ```
 
-The database is copied to `runs/<date>/backup/` before the first scan of each day.
+The database lives in the project folder (`jobs.db`, or `JOB_SCAN_DB`; a relative path is
+relative to the project, `--db` to the current folder). Before the first change each day
+(`scan`, `update` or `import-xlsx`) it is copied to `runs/<date>/backup/`. `list`, `update` and
+`export` never create a database, so a mistyped path is an error, not an empty log.
 
 Each run writes `runs/<date>/<Company>.json` with the matches and every rejected candidate
 and the model's reason, so you can audit what was filtered out.
@@ -78,14 +81,24 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-scan 
 Run once, with the workbook closed in Excel:
 
 ```bash
-uv run job-scan import-xlsx "C:\path	o\Job Search Log.xlsx"            # copy every row in
-uv run job-scan import-xlsx "C:\path	o\Job Search Log.xlsx" --delete   # ...then delete it
+uv run job-scan import-xlsx "path/to/Job Search Log.xlsx"            # copy every row in
+uv run job-scan import-xlsx "path/to/Job Search Log.xlsx" --delete   # ...then delete it
 ```
 
-Every row is copied, including Date submitted, Network?, Date of interview and Additional
-Notes (kept as written). Status is `interviewing` if a row has an interview date, `applied` if
-it has a submitted date, else `new`. Re-running adds nothing. `--delete` removes the workbook
-only after checking every row is in the database.
+Nothing in the workbook is dropped:
+
+- Every sheet whose first columns are Position, Company, Link to Application is imported, and
+  columns are matched by their header, so moved or added columns are fine.
+- Values with no field of their own (an extra column like Salary, text such as `Rolling` in a
+  date column, a second link) are added to the job's notes as `Header: value`.
+- Merged cells, formula results and links stored as hyperlinks are read as Excel shows them.
+- A row the scanner already added is filled in rather than duplicated. If both have a value,
+  the database keeps its own and the workbook's goes to the notes. Repeated rows stay separate.
+
+Status is `interviewing` if a row has an interview date, `applied` if it has a submitted date
+(or `Yes`), else `new`. Re-running adds nothing. `--delete` removes the workbook only when
+every value of every row is in the database and nothing was left unread. Otherwise it keeps
+the workbook and lists why (for example another sheet, or a formula Excel never calculated).
 
 ## Files
 

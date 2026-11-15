@@ -9,6 +9,7 @@ the notes, and the delete only happens after every workbook value is found in th
 from __future__ import annotations
 
 import csv
+import os
 import re
 import zipfile
 from collections import defaultdict
@@ -18,6 +19,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
@@ -356,30 +358,51 @@ def _cell(rec: dict, field: str):
     return "" if v is None else v
 
 
+_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")  # OWASP CSV-injection list
+
+
 def _csv_safe(value):
     """Quote text Excel would run as a formula (titles and notes come from scraped pages)."""
-    if isinstance(value, str) and value[:1] in ("=", "+", "@"):
+    if isinstance(value, str) and value[:1] in _FORMULA_LEADS:
         return "'" + value
     return value
 
 
 def export(rows: list[dict], path: Path) -> int:
-    """Write rows (as from JobDB.list) to a .csv or .xlsx file. Returns how many were written."""
+    """Write rows (as from JobDB.list) to a .csv or .xlsx file. Returns how many were written.
+
+    The file is written next to the target and then moved into place, so a failed export
+    never leaves a half-written file.
+    """
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix not in (".csv", ".xlsx"):
         raise DBError(f"Export to .csv or .xlsx, not {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    heads = [h for h, _ in EXPORT_COLUMNS]
-    if suffix == ".csv":
-        # utf-8-sig so Excel opens it with the right encoding (★, accents).
-        with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(heads)
-            for rec in rows:
-                w.writerow([_csv_safe(_cell(rec, field)) for _, field in EXPORT_COLUMNS])
-        return len(rows)
+    tmp = path.with_name(f".{path.stem}.tmp{suffix}")
+    try:
+        (_write_csv if suffix == ".csv" else _write_xlsx)(rows, tmp)
+        os.replace(tmp, path)
+    except PermissionError as e:
+        raise DBError(
+            f"Can't write {path.name}: it is open in another program (Excel?). Close it and retry"
+        ) from e
+    finally:
+        tmp.unlink(missing_ok=True)
+    return len(rows)
 
+
+def _write_csv(rows: list[dict], path: Path) -> None:
+    # utf-8-sig so Excel opens it with the right encoding (★, accents).
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow([h for h, _ in EXPORT_COLUMNS])
+        for rec in rows:
+            w.writerow([_csv_safe(_cell(rec, field)) for _, field in EXPORT_COLUMNS])
+
+
+def _write_xlsx(rows: list[dict], path: Path) -> None:
+    heads = [h for h, _ in EXPORT_COLUMNS]
     wb = Workbook()
     ws = wb.active
     ws.title = "Job Log"
@@ -398,10 +421,11 @@ def export(rows: list[dict], path: Path) -> int:
                     continue
                 except ValueError:
                     pass
+            if isinstance(value, str):
+                value = ILLEGAL_CHARACTERS_RE.sub("", value)  # Excel rejects control chars
             cell.value = value
             if isinstance(value, str) and value.startswith("="):
                 cell.data_type = "s"  # scraped text, never a formula
-            if field == "url" and value:
-                cell.hyperlink = value
+            if field == "url" and _URL.match(str(value)):
+                cell.hyperlink = value  # web links only: no file:// or UNC paths
     wb.save(path)
-    return len(rows)
