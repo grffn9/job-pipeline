@@ -4,6 +4,17 @@ from ..http import FetchError, get_json, html_to_text, post_json
 from ..models import Job
 from . import Source
 
+_WORKPLACES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite"}  # "on_site" too
+
+
+def _countries(j: dict) -> list[str]:
+    out: list[str] = []
+    for loc in [j.get("location") or {}, *(j.get("locations") or [])]:
+        code = str(loc.get("countryCode") or "").upper() if isinstance(loc, dict) else ""
+        if code and code not in out:
+            out.append(code)
+    return out
+
 
 def fetch(params: dict, queries: list[str]) -> list[Job]:
     account = params["account"]
@@ -14,15 +25,20 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
         data = post_json(url, body)
         for j in data.get("results", []):
             loc = j.get("location") or {}
+            workplace = _WORKPLACES.get(str(j.get("workplace") or "").replace("_", ""), "")
+            # The boolean `remote` only speaks when `workplace` is absent.
+            remote = not j.get("workplace") and j.get("remote")
             jobs.append(
                 Job(
                     company="",
                     title=j.get("title", "").strip(),
                     url=f"https://apply.workable.com/{account}/j/{j.get('shortcode')}/",
                     location=", ".join(x for x in (loc.get("city"), loc.get("country")) if x)
-                    + (" (Remote)" if j.get("remote") else ""),
+                    + (" (Remote)" if remote else ""),
                     source="workable",
                     job_id=f"workable:{account}:{j.get('shortcode')}",
+                    workplace=workplace,
+                    countries=_countries(j),
                 )
             )
         if not data.get("nextPage"):
