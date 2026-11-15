@@ -385,7 +385,9 @@ def scan_site(
         workplace = re.sub(r"[\s_-]+", "", str(it.get("workplace") or "").lower())  # On-site
         pay = _llm_pay(it.get("pay"))
         clearance = match.clearance_status(summary)
-        if clearance in ("unclear", "none"):  # rules win whenever they decide a requirement
+        # Rules win whenever they decide, an explicit "not required" included: the model fills
+        # in only an unclear summary or one that never mentions a clearance.
+        if clearance == "unclear" or not match.mentions_clearance(summary):
             clearance = _clearance(it.get("clearance")) or clearance
         jobs.append(
             Job(

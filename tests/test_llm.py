@@ -305,3 +305,15 @@ def test_classify_ignores_a_negative_id_instead_of_wrapping_to_the_last_job():
     jobs = [job(), Job("Acme", "ML Engineer", "https://x/2", description="Train models.")]
     reply = [{"id": -1, "match": True, "level": "entry", "category": "FDE", "reason": "x"}]
     assert llm.classify(jobs, FakeBackend(reply)) == []
+
+
+def test_scan_site_keeps_an_explicit_not_required_over_the_model():
+    jobs, _ = scan(
+        site_item(summary="No security clearance required. Build agents.", clearance="active"),
+        site_item(
+            url="https://careers.acme.com/2",
+            summary="This role does not require a clearance.",
+            clearance="obtainable",
+        ),
+    )
+    assert [j.clearance for j in jobs] == ["none", "none"]

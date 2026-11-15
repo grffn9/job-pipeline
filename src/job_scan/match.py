@@ -251,22 +251,52 @@ _ADD_ON_RE = re.compile(
 )
 _OR_RE = re.compile(r"\bor\b", re.I)
 _HELD_CL_RE = re.compile(_HELD + _gap(50) + _CL, re.I)  # "Active Top Secret", no "required"
+# A sentence/line that offers its obtain phrase instead of a held clearance required elsewhere.
+_ALTERNATIVE_RE = re.compile(
+    r"^\W*or\b|\balternatively\b|\botherwise\b|\binstead\b|\bin\s+lieu\b|\bwithout\b"
+    r"|\balso\s+(?:be\s+)?(?:considered|welcome|encouraged)\b|\bnot\s+yet\b"
+    r"|\b(?:do|does)\s*(?:not|n't)\s+(?:currently\s+|already\s+)?(?:hold|have|possess)\b",
+    re.I,
+)
+_LEVEL_RE = re.compile(
+    r"\btop\s+secret\b|\bts\b|\bsci\b|\bsecret\b|\bpoly(?:graph)?\b|\bhigher\b", re.I
+)
 
 
 def _relaxed(text: str) -> bool:
     """Whether obtainable language relaxes the requirement. An obtain phrase that follows a
     held clearance in the same sentence or line counts only as an alternative to it ("or ...
-    obtain one"), not when it is added on top ("with ... willingness to obtain SCI")."""
-    for unit in _UNIT_SPLIT_RE.split(text):
-        held = [x.start() for x in (_ACTIVE_RE.search(unit), _HELD_CL_RE.search(unit)) if x]
+    obtain one"), not when it is added on top ("with ... willingness to obtain SCI"). One in
+    another sentence/line than a required held clearance that names a level to obtain or prefer
+    ("Must be able to obtain a Top Secret clearance") is an upgrade, so the requirement stands
+    unless that sentence/line offers it as an alternative ("Alternatively, ...")."""
+    units = _UNIT_SPLIT_RE.split(text)
+    required = {i for i, unit in enumerate(units) if _ACTIVE_RE.search(unit)}
+    for i, unit in enumerate(units):
+        active = _ACTIVE_RE.search(unit)
+        held = [x.start() for x in (active, _HELD_CL_RE.search(unit)) if x]
         for m in _OBTAINABLE_RE.finditer(unit):
-            before = [i for i in held if i < m.start()]
+            before = [x for x in held if x < m.start()]
             if before:
                 between = unit[min(before) : m.start()]
                 if _ADD_ON_RE.search(between) and not _OR_RE.search(between):
                     continue
+                if active and active.start() < m.start():
+                    return True  # an alternative to the requirement in this sentence/line
+            if (
+                required - {i}
+                and _LEVEL_RE.search(unit, m.start())
+                and not _ALTERNATIVE_RE.search(unit)
+            ):
+                continue  # an upgrade on top of a held clearance required elsewhere
             return True
     return False
+
+
+def mentions_clearance(text: str) -> bool:
+    """Whether the text says anything about a security clearance. When it does, a "none" from
+    clearance_status() is an explicit "not required", not a lack of evidence."""
+    return bool(_MENTION_RE.search(_normalise(text)))
 
 
 def clearance_status(text: str) -> str:

@@ -409,3 +409,40 @@ def test_clearance_snippets_long_neighbour_does_not_crowd_out_later_mentions():
 )
 def test_clearance_add_on_versus_alternative(text, status):
     assert clearance_status(text) == status
+
+
+# A held clearance required in one sentence/line still stands when another only asks for a
+# further (upgraded) clearance; an obtain phrase there relaxes it only as an explicit alternative.
+@pytest.mark.parametrize(
+    "text,status",
+    [
+        (
+            "Active Secret clearance required at start.\n"
+            "Must be able to obtain a Top Secret clearance.",
+            "active",
+        ),
+        (
+            "Must be able to obtain a Top Secret clearance.\n"
+            "Active Secret clearance required at start.",
+            "active",
+        ),
+        ("Must hold an active Secret clearance. Active TS/SCI preferred.", "active"),
+        ("Must hold an active Secret clearance. We will sponsor your TS/SCI upgrade.", "active"),
+        (
+            "Must hold an active Secret clearance.\n"
+            "Candidates who do not hold one must be able to obtain a Secret clearance.",
+            "obtainable",
+        ),
+        (
+            "Active TS/SCI clearance required.\n"
+            "Alternatively, candidates able to obtain a TS/SCI clearance will be considered.",
+            "obtainable",
+        ),
+        (
+            "Must hold an active Secret clearance.\nWe will assist you in obtaining one.",
+            "obtainable",
+        ),
+    ],
+)
+def test_clearance_held_requirement_spans_sentences(text, status):
+    assert clearance_status(text) == status
