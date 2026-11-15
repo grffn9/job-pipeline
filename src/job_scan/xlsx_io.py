@@ -49,7 +49,9 @@ MERGE_FIELDS = ("learned_via", "deadline", "materials", "submitted", "network", 
 _NONE = {"", "n/a", "na", "none", "-"}
 _YES = {"yes", "y", "x", "done", "applied", "true", "✓", "✔"}
 _URL = re.compile(r"^https?://\S+$", re.I)
-_HYPERLINK = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]+)"', re.I)
+_HYPERLINK = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]+)"', re.I)  # the link target
+# The whole formula when its text is a literal too: =HYPERLINK("url") or =HYPERLINK("url","text")
+_HYPERLINK_TEXT = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]+)"\s*(?:,\s*"([^"]*)"\s*)?\)\s*$', re.I)
 
 
 @dataclass
@@ -106,16 +108,31 @@ def read_rows(path: Path) -> tuple[list[dict], list[str]]:
         for ws in values.worksheets
         if ws not in logs and _has_data(ws)
     ]
+    if extras := _unreadable_parts(path):
+        warnings.append(f"the workbook has {extras}, which can't be imported")
     rows: list[dict] = []
     for ws in logs:
         rows.extend(_sheet_rows(ws, formulas[ws.title], warnings))
     return rows, warnings
 
 
+def _unreadable_parts(path: Path) -> str:
+    """Charts, images, shapes and pivot tables: openpyxl can't read them into rows."""
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+    kinds = {
+        "charts": "xl/charts/",
+        "images": "xl/media/",
+        "shapes or drawings": "xl/drawings/drawing",  # not vmlDrawing (that's comments)
+        "pivot tables": "xl/pivotTables/",
+    }
+    return ", ".join(k for k, prefix in kinds.items() if any(n.startswith(prefix) for n in names))
+
+
 def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
     # Map each column to a field by its header; the rest are kept in the notes.
     fields: dict[int, str] = {}
-    extras: dict[int, str] = {}
+    label: dict[int, str] = {}  # each column's header as written, for notes entries
     width = ws.max_column
     for c in range(1, width + 1):
         head = norm(ws.cell(1, c).value)
@@ -124,8 +141,7 @@ def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
         )
         if match:
             fields[c] = match
-        else:
-            extras[c] = _text(ws.cell(1, c).value) or f"Column {get_column_letter(c)}"
+        label[c] = _text(ws.cell(1, c).value) or f"Column {get_column_letter(c)}"
 
     # Merged cells: every cell in the range reads the top-left value.
     anchor: dict[tuple[int, int], tuple[int, int]] = {}
@@ -135,45 +151,62 @@ def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
                 if (r, c) != (rng.min_row, rng.min_col):
                     anchor[(r, c)] = (rng.min_row, rng.min_col)
 
+    def has_content(cell) -> bool:
+        return (
+            cell.value not in (None, "")
+            or getattr(cell, "comment", None) is not None
+            or bool(getattr(cell, "hyperlink", None) and cell.hyperlink.target)
+        )
+
     out = []
     for r in range(2, ws.max_row + 1):
-        own = [ws.cell(r, c).value for c in range(1, width + 1) if (r, c) not in anchor]
-        if all(v in (None, "") for v in own):
+        own = [ws.cell(r, c) for c in range(1, width + 1) if (r, c) not in anchor]
+        if not any(has_content(cell) for cell in own):
             continue  # blank, or only the continuation of a merged cell
         raw: dict[str, object] = {}
-        links: dict[str, str] = {}
+        links: list[tuple[int, str]] = []  # (column, target), in column order
         notes_extra: list[tuple[int, str]] = []  # (column, "Header: value")
         for c in range(1, width + 1):
             rr, cc = anchor.get((r, c), (r, c))
-            value = ws.cell(rr, cc).value
+            cell = ws.cell(rr, cc)
+            value = cell.value
             formula = fws.cell(rr, cc).value
-            hl = getattr(ws.cell(rr, cc), "hyperlink", None)
             name = fields.get(c)
             if isinstance(formula, str) and formula.startswith("="):
-                if m := _HYPERLINK.match(formula):
-                    links.setdefault(name or "", m.group(1))
-                elif value is None:
-                    warnings.append(
-                        f"{ws.title}!{get_column_letter(cc)}{rr}: formula {formula} has no saved "
-                        "value (open and save the workbook in Excel, then import again)"
-                    )
-                    value = formula
-            if hl is not None and hl.target:
-                links.setdefault(name or "", hl.target.strip())
+                m = _HYPERLINK.match(formula)
+                if m:
+                    links.append((c, m.group(1)))
+                if value is None:
+                    if t := _HYPERLINK_TEXT.match(formula):  # never calculated: what Excel shows
+                        value = t.group(2) if t.group(2) is not None else t.group(1)
+                    else:
+                        warnings.append(
+                            f"{ws.title}!{get_column_letter(cc)}{rr}: formula {formula} has no "
+                            "saved value (open and save the workbook in Excel, then import again)"
+                        )
+                        value = formula
+            if getattr(cell, "hyperlink", None) and cell.hyperlink.target:
+                links.append((c, cell.hyperlink.target.strip()))
+            if getattr(cell, "comment", None) is not None and _text(cell.comment.text):
+                notes_extra.append((c, f"{label[c]} comment: {_text(cell.comment.text)}"))
             if name:
                 raw[name] = value
             elif _text(value):
-                notes_extra.append((c, f"{extras[c]}: {_text(value)}"))
+                notes_extra.append((c, f"{label[c]}: {_text(value)}"))
         cols = {f: c for c, f in fields.items()}
-        out.append(_record(raw, links, notes_extra, cols, f"{ws.title}!{r}"))
+        out.append(_record(raw, links, notes_extra, cols, label, f"{ws.title}!{r}"))
     return out
+
+
+_GENERIC_LINK_TEXT = {"link", "apply", "apply here", "here", "click here", "url", "posting", "job"}
 
 
 def _record(
     raw: dict,
-    links: dict[str, str],
+    links: list[tuple[int, str]],
     notes_extra: list[tuple[int, str]],
     cols: dict[str, int],
+    label: dict[int, str],
     where: str,
 ) -> dict:
     rec = {f: _text(raw.get(f)) for f, _, _ in IMPORT_COLUMNS}
@@ -186,6 +219,9 @@ def _record(
         d = parse_date(raw.get(f)) or parse_date(text)
         if d:
             rec[f] = d.isoformat()
+            v = raw.get(f)
+            if isinstance(v, datetime) and v.time() != datetime.min.time():
+                notes_extra.append((cols.get(f, 0), f"{LABELS[f]}: {_text(v)}"))  # keep the time
             continue
         rec[f] = None
         if text.lower() in _YES:
@@ -193,15 +229,26 @@ def _record(
         if text.lower() not in _NONE:
             notes_extra.append((cols.get(f, 0), f"{LABELS[f]}: {text}"))
 
-    # The link: text that is a URL wins; else a hyperlink (link, position or company cell).
+    # The link: text that is a URL wins; else a hyperlink on the link, position or company
+    # cell, else any other. Every other link, and a link cell's label, goes to the notes.
     text_url = rec["url"]
-    hyper = links.get("url") or links.get("title") or links.get("company") or links.get("")
+    by_col: dict[int, list[str]] = defaultdict(list)
+    for c, target in links:
+        if target not in by_col[c]:
+            by_col[c].append(target)
+    first = [by_col[cols[f]][0] for f in ("url", "title", "company") if by_col.get(cols.get(f))]
     if _URL.match(text_url):
         url = text_url
-        if hyper and hyper != text_url:
-            notes_extra.append((10_000, f"Other link: {hyper}"))
     else:
-        url = hyper or text_url
+        url = (first or [t for c, _ in links for t in by_col[c]] or [text_url])[0]
+        if text_url and url != text_url and text_url.lower() not in _GENERIC_LINK_TEXT:
+            notes_extra.append((cols.get("url", 0), f"{LABELS['url']}: {text_url}"))
+    noted = {url}
+    for c in sorted(by_col):
+        for target in by_col[c]:
+            if target not in noted:
+                noted.add(target)
+                notes_extra.append((c, f"{label[c]} link: {target}"))
 
     # Notes: the notes column first, then other values in column order.
     notes = [rec["notes"]] if rec["notes"] else []
@@ -233,7 +280,17 @@ def _pair(rows: list[dict], db: JobDB) -> list[tuple[dict, dict | None]]:
     pools: dict[tuple, list[dict]] = defaultdict(list)
     for r in sorted(db.list(), key=lambda r: r["id"]):
         pools[_key(r)].append(r)
-    return [(rec, pools[_key(rec)].pop(0) if pools[_key(rec)] else None) for rec in rows]
+    out: list[tuple[dict, dict | None]] = []
+    for rec in rows:
+        pool = pools[_key(rec)]
+        if not pool:
+            out.append((rec, None))
+            continue
+        # A row that already holds all of this workbook row's values is its own; else the
+        # first free one. So sorting the workbook between imports doesn't swap values.
+        i = next((i for i, cur in enumerate(pool) if not _present(rec, cur)), 0)
+        out.append((rec, pool.pop(i)))
+    return out
 
 
 def _present(rec: dict, cur: dict) -> list[str]:
@@ -385,10 +442,16 @@ def export(rows: list[dict], path: Path) -> int:
         os.replace(tmp, path)
     except PermissionError as e:
         raise DBError(
-            f"Can't write {path.name}: it is open in another program (Excel?). Close it and retry"
+            f"Can't write {path.name}: it is open in another program (Excel?) or not writable. "
+            "Close it and retry"
         ) from e
+    except OSError as e:
+        raise DBError(f"Can't write {path}: {e}") from e
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # e.g. an invalid file name: nothing was written
     return len(rows)
 
 

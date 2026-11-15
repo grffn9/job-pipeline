@@ -157,6 +157,18 @@ def test_backups_of_different_databases_with_the_same_name_are_kept_apart(tmp_pa
     assert len(list(day.glob("jobs*.db"))) == 2
 
 
+def test_a_broken_leftover_backup_file_does_not_block_writes(tmp_path):
+    day = tmp_path / "backup"
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        bak = db.backup(day)
+    bak.unlink()
+    (day / (bak.name + ".tmp")).write_bytes(b"garbage from an interrupted backup" * 50)
+    with JobDB(path, backup_dir=day) as db:
+        assert db.add([make("ML Engineer")], "2026-11-14") == 1
+    assert bak.exists()
+
+
 def test_open_wraps_sqlite_errors(tmp_path):
     (tmp_path / "adir").mkdir()
     with pytest.raises(DBError, match="Can't open job database"):

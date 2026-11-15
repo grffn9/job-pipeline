@@ -89,9 +89,13 @@ Nothing in the workbook is dropped:
 
 - Every sheet whose first columns are Position, Company, Link to Application is imported, and
   columns are matched by their header, so moved or added columns are fine.
-- Values with no field of their own (an extra column like Salary, text such as `Rolling` in a
-  date column, a second link) are added to the job's notes as `Header: value`.
+- Values with no field of their own are added to the job's notes as `Header: value`: an extra
+  column like Salary, text such as `Rolling` in a date column, the time of a date-time, the
+  label on a link, every other hyperlink in the row (`Position link: …`) and cell comments
+  (`Company comment: …`).
 - Merged cells, formula results and links stored as hyperlinks are read as Excel shows them.
+- Charts, images, shapes and pivot tables can't be imported, and cell colours and other
+  formatting aren't kept. A workbook with any of the first four is never deleted.
 - A row the scanner already added is filled in rather than duplicated. If both have a value,
   the database keeps its own and the workbook's goes to the notes. Repeated rows stay separate.
 

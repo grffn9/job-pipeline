@@ -151,25 +151,34 @@ class JobDB:
             return bak
         bak.parent.mkdir(parents=True, exist_ok=True)
         tmp = bak.with_name(bak.name + ".tmp")
-        dest = sqlite3.connect(tmp)
+        tmp.unlink(missing_ok=True)  # left over from an interrupted backup
         try:
-            self.conn.backup(dest)
+            dest = sqlite3.connect(tmp)
+            try:
+                self.conn.backup(dest)
+            finally:
+                dest.close()
+            os.replace(tmp, bak)  # a half-written copy never takes the backup's name
         finally:
-            dest.close()
-        os.replace(tmp, bak)  # a half-written copy never takes the backup's name
+            tmp.unlink(missing_ok=True)
         return bak
 
     @contextmanager
     def write(self):
         """One write transaction, taken with the write lock up front so check-then-insert
         can't race another process. The first write backs up the database (see backup_dir)."""
-        try:
-            if self.backup_dir is not None and not self._backed_up:
+        if self.backup_dir is not None and not self._backed_up:
+            try:
                 self.backup(self.backup_dir)
-                self._backed_up = True
+            except (sqlite3.Error, OSError) as e:
+                raise DBError(
+                    f"Couldn't back up {self.path.name} to {self.backup_dir} before writing: {e}"
+                ) from e
+            self._backed_up = True
+        try:
             if not self.conn.in_transaction:
                 self.conn.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as e:
+        except sqlite3.Error as e:
             raise self._error(e) from e
         try:
             yield
