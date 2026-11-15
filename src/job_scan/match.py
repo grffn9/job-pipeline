@@ -240,6 +240,35 @@ def _structured_status(text: str) -> str | None:
     return None
 
 
+# Text just before an obtain/eligibility phrase that attaches it to the held clearance as an
+# extra ("Active TS with eligibility and willingness to obtain SCI", "... and be able to obtain
+# TS/SCI") rather than offering it instead.
+_ABLE = r"(?:eligib(?:le|ility)|ab(?:le|ility)|willing(?:ness)?)"
+_ADD_ON_RE = re.compile(
+    r"\b(?:with|plus|and|along\s+with|as\s+well\s+as)\s+(?:(?:the|an?|your)\s+)?"
+    rf"(?:(?:be\s+)?{_ABLE}\s+(?:(?:and|&)\s+{_ABLE}\s+)?(?:to\s+)?)?$",
+    re.I,
+)
+_OR_RE = re.compile(r"\bor\b", re.I)
+_HELD_CL_RE = re.compile(_HELD + _gap(50) + _CL, re.I)  # "Active Top Secret", no "required"
+
+
+def _relaxed(text: str) -> bool:
+    """Whether obtainable language relaxes the requirement. An obtain phrase that follows a
+    held clearance in the same sentence or line counts only as an alternative to it ("or ...
+    obtain one"), not when it is added on top ("with ... willingness to obtain SCI")."""
+    for unit in _UNIT_SPLIT_RE.split(text):
+        held = [x.start() for x in (_ACTIVE_RE.search(unit), _HELD_CL_RE.search(unit)) if x]
+        for m in _OBTAINABLE_RE.finditer(unit):
+            before = [i for i in held if i < m.start()]
+            if before:
+                between = unit[min(before) : m.start()]
+                if _ADD_ON_RE.search(between) and not _OR_RE.search(between):
+                    continue
+            return True
+    return False
+
+
 def clearance_status(text: str) -> str:
     """Classify a description's security-clearance requirement.
 
@@ -253,7 +282,7 @@ def clearance_status(text: str) -> str:
         return structured
     if not _MENTION_RE.search(t):
         return "none"
-    if _OBTAINABLE_RE.search(t):
+    if _relaxed(t):
         return "obtainable"  # also when an active clearance is asked for: keep the job
     if _ACTIVE_RE.search(t):
         return "active"

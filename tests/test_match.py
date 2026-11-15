@@ -372,3 +372,40 @@ def test_clearance_snippets_long_neighbour_does_not_crowd_out_later_mentions():
     out = clearance_snippets(text)
     assert "Secret clearance one." in out and "Polygraph two." in out
     assert len(out) <= 1500
+
+
+# An obtain/eligibility phrase added on top of a held clearance does not relax it; one offered
+# as an alternative does.
+@pytest.mark.parametrize(
+    "text,status",
+    [
+        (
+            "What We Require: Active Top Secret Clearance with eligibility and willingness to "
+            "obtain SCI",
+            "active",
+        ),
+        ("Must hold an active Secret clearance with the ability to obtain TS/SCI.", "active"),
+        ("Active TS clearance plus willingness to obtain SCI is required.", "active"),
+        # A bare list item under a "What We Require" heading: not obtainable, so the LLM decides.
+        (
+            "What We Require:\n<li>&nbsp;Active Top Secret Clearance with eligibility and "
+            "willingness to obtain SCI.</li>",
+            "unclear",
+        ),
+        (
+            "Active Top Secret clearance or eligibility and willingness to obtain one.",
+            "obtainable",
+        ),
+        (
+            "Active TS clearance with polygraph, or willingness to obtain a TS clearance.",
+            "obtainable",
+        ),
+        (
+            "Active TS clearance with SCI required.\nCandidates eligible to obtain a clearance "
+            "will also be considered.",
+            "obtainable",
+        ),
+    ],
+)
+def test_clearance_add_on_versus_alternative(text, status):
+    assert clearance_status(text) == status
