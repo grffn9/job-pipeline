@@ -169,6 +169,73 @@ def test_a_broken_leftover_backup_file_does_not_block_writes(tmp_path):
     assert bak.exists()
 
 
+def test_open_without_create_never_writes_to_another_file(tmp_path):
+    empty = tmp_path / "empty.db"
+    empty.write_bytes(b"")
+    other = tmp_path / "other.db"
+    conn = sqlite3.connect(other)
+    conn.execute("CREATE TABLE notes (x)")
+    conn.commit()
+    conn.close()
+    for path in (empty, other):
+        with pytest.raises(DBError, match="not a job-scan database"):
+            JobDB(path, create=False)
+    assert empty.read_bytes() == b""
+    conn = sqlite3.connect(other)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    assert tables == {"notes"}
+
+
+def test_a_failed_commit_is_rolled_back_not_saved_later(tmp_path):
+    path = tmp_path / "jobs.db"
+    JobDB(path).close()
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM jobs").fetchall()  # holds a read lock: COMMIT must wait
+    try:
+        with JobDB(path, timeout=0.1) as db:
+            with pytest.raises(DBError, match="locked"):
+                db.add([make("Unsaved role")], "2026-11-14")
+            reader.execute("COMMIT")
+            assert db.add([make("Saved role")], "2026-11-14") == 1
+            assert [r["title"] for r in db.list()] == ["Saved role"]
+    finally:
+        reader.close()
+
+
+def test_backup_is_taken_under_the_write_lock(tmp_path):
+    path = tmp_path / "jobs.db"
+    JobDB(path).close()
+    day = tmp_path / "backup"
+    other = sqlite3.connect(path)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        with JobDB(path, backup_dir=day, timeout=0.1) as db, pytest.raises(DBError):
+            db.add([make("ML Engineer")], "2026-11-14")
+    finally:
+        other.close()
+    assert not day.exists() or not list(day.iterdir())  # no copy until it holds the lock
+
+
+def test_backup_never_replaces_a_finished_backup(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.db"
+    day = tmp_path / "backup"
+    with JobDB(path) as db:
+        db.add([make("Before")], "2026-11-14")
+        bak = db.backup(day)
+        db.add([make("After")], "2026-11-14")
+        # Another command finished the day's backup while this one was copying.
+        monkeypatch.setattr(type(bak), "exists", lambda self: False)
+        db.backup(day)
+        monkeypatch.undo()
+    with JobDB(bak) as b:
+        assert [r["title"] for r in b.list()] == ["Before"]
+    assert [p.name for p in day.iterdir()] == [bak.name]  # no temp files left
+
+
 def test_open_wraps_sqlite_errors(tmp_path):
     (tmp_path / "adir").mkdir()
     with pytest.raises(DBError, match="Can't open job database"):

@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import os
 import re
+import tempfile
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
@@ -49,7 +50,9 @@ MERGE_FIELDS = ("learned_via", "deadline", "materials", "submitted", "network", 
 _NONE = {"", "n/a", "na", "none", "-"}
 _YES = {"yes", "y", "x", "done", "applied", "true", "✓", "✔"}
 _URL = re.compile(r"^https?://\S+$", re.I)
-_HYPERLINK = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]+)"', re.I)  # the link target
+# The link target, only when it is a complete literal ("https://a/"&"b" is not)
+_HYPERLINK = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]+)"\s*[,)]', re.I)
+_ANY_HYPERLINK = re.compile(r"HYPERLINK\s*\(", re.I)
 # The whole formula when its text is a literal too: =HYPERLINK("url") or =HYPERLINK("url","text")
 _HYPERLINK_TEXT = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]+)"\s*(?:,\s*"([^"]*)"\s*)?\)\s*$', re.I)
 
@@ -85,11 +88,36 @@ def _is_log(ws) -> bool:
     return [norm(ws.cell(1, c).value) for c in range(1, 4)] == HEADERS
 
 
-def _has_data(ws) -> bool:
-    return any(v not in (None, "") for row in ws.iter_rows(values_only=True) for v in row)
+def _link_target(cell) -> str:
+    """A cell's hyperlink: a web/file target, or "#Sheet!A1" for a place in the workbook."""
+    hl = getattr(cell, "hyperlink", None)
+    if hl is None:
+        return ""
+    if hl.target:
+        return hl.target.strip()
+    return f"#{hl.location}" if hl.location else ""
+
+
+def _has_content(cell, formula_cell=None) -> bool:
+    """A value (or a formula, even one Excel never calculated), a comment or a link."""
+    return (
+        cell.value not in (None, "")
+        or (formula_cell is not None and formula_cell.value not in (None, ""))
+        or getattr(cell, "comment", None) is not None
+        or bool(_link_target(cell))
+    )
+
+
+def _has_data(ws, fws) -> bool:
+    return any(_has_content(cell, fws[cell.coordinate]) for row in ws.iter_rows() for cell in row)
 
 
 def _open(path: Path, data_only: bool):
+    if path.suffix.lower() != ".xlsx":
+        raise DBError(
+            f"{path.name} is not an .xlsx workbook (macro-enabled and template workbooks "
+            "aren't supported: save it as .xlsx in Excel first)"
+        )
     try:
         return load_workbook(path, data_only=data_only)
     except (InvalidFileException, zipfile.BadZipFile, KeyError, OSError) as e:
@@ -106,7 +134,7 @@ def read_rows(path: Path) -> tuple[list[dict], list[str]]:
     warnings = [
         f"Sheet '{ws.title}' is not a job log (different columns) and was not imported"
         for ws in values.worksheets
-        if ws not in logs and _has_data(ws)
+        if ws not in logs and _has_data(ws, formulas[ws.title])
     ]
     if extras := _unreadable_parts(path):
         warnings.append(f"the workbook has {extras}, which can't be imported")
@@ -151,17 +179,10 @@ def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
                 if (r, c) != (rng.min_row, rng.min_col):
                     anchor[(r, c)] = (rng.min_row, rng.min_col)
 
-    def has_content(cell) -> bool:
-        return (
-            cell.value not in (None, "")
-            or getattr(cell, "comment", None) is not None
-            or bool(getattr(cell, "hyperlink", None) and cell.hyperlink.target)
-        )
-
     out = []
     for r in range(2, ws.max_row + 1):
-        own = [ws.cell(r, c) for c in range(1, width + 1) if (r, c) not in anchor]
-        if not any(has_content(cell) for cell in own):
+        own = [(r, c) for c in range(1, width + 1) if (r, c) not in anchor]
+        if not any(_has_content(ws.cell(*rc), fws.cell(*rc)) for rc in own):
             continue  # blank, or only the continuation of a merged cell
         raw: dict[str, object] = {}
         links: list[tuple[int, str]] = []  # (column, target), in column order
@@ -176,6 +197,12 @@ def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
                 m = _HYPERLINK.match(formula)
                 if m:
                     links.append((c, m.group(1)))
+                elif _ANY_HYPERLINK.search(formula):
+                    warnings.append(
+                        f"{ws.title}!{get_column_letter(cc)}{rr}: formula {formula} builds its "
+                        "link from other values, so the link can't be read; type the link in "
+                        "the cell instead, then import again"
+                    )
                 if value is None:
                     if t := _HYPERLINK_TEXT.match(formula):  # never calculated: what Excel shows
                         value = t.group(2) if t.group(2) is not None else t.group(1)
@@ -185,8 +212,8 @@ def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
                             "saved value (open and save the workbook in Excel, then import again)"
                         )
                         value = formula
-            if getattr(cell, "hyperlink", None) and cell.hyperlink.target:
-                links.append((c, cell.hyperlink.target.strip()))
+            if target := _link_target(cell):
+                links.append((c, target))
             if getattr(cell, "comment", None) is not None and _text(cell.comment.text):
                 notes_extra.append((c, f"{label[c]} comment: {_text(cell.comment.text)}"))
             if name:
@@ -293,15 +320,24 @@ def _pair(rows: list[dict], db: JobDB) -> list[tuple[dict, dict | None]]:
     return out
 
 
+def _lines(text) -> list[str]:
+    return str(text or "").splitlines()
+
+
+def _in_notes(entry: str, have: set[str]) -> bool:
+    """Every line of entry is a whole line of the notes ("Jane" is not in "Janet")."""
+    return all(line in have for line in _lines(entry))
+
+
 def _present(rec: dict, cur: dict) -> list[str]:
     """Workbook values that are not in the database row (in their field or its notes)."""
-    notes = cur.get("notes") or ""
+    have = set(_lines(cur.get("notes")))
     missing = []
     for f in MERGE_FIELDS:
         v = rec.get(f)
-        if v and cur.get(f) != v and f"{LABELS[f]}: {v}" not in notes:
+        if v and cur.get(f) != v and not _in_notes(f"{LABELS[f]}: {v}", have):
             missing.append(f)
-    if rec.get("notes") and rec["notes"] not in notes:
+    if rec.get("notes") and not _in_notes(rec["notes"], have):
         missing.append("notes")
     return missing
 
@@ -310,17 +346,25 @@ def _merge(rec: dict, cur: dict) -> dict:
     """Changes that bring a workbook row's values into an existing database row."""
     changes: dict = {}
     notes = cur.get("notes") or ""
+    have = set(_lines(notes))
     add: list[str] = []
+
+    def keep(entry: str) -> None:
+        for line in _lines(entry):
+            if line not in have:
+                have.add(line)
+                add.append(line)
+
+    if rec.get("notes"):
+        keep(rec["notes"])
     for f in MERGE_FIELDS:
         v = rec.get(f)
         if not v or cur.get(f) == v:
             continue
         if not cur.get(f):
             changes[f] = v
-        elif f"{LABELS[f]}: {v}" not in notes:
-            add.append(f"{LABELS[f]}: {v}")  # both have a value: keep the workbook's in notes
-    if rec.get("notes") and rec["notes"] not in notes:
-        add.insert(0, rec["notes"])
+        else:
+            keep(f"{LABELS[f]}: {v}")  # both have a value: keep the workbook's in notes
     if add:
         changes["notes"] = "\n".join([notes, *add] if notes else add)
     if not cur.get("category") and rec.get("category"):
@@ -435,9 +479,15 @@ def export(rows: list[dict], path: Path) -> int:
     suffix = path.suffix.lower()
     if suffix not in (".csv", ".xlsx"):
         raise DBError(f"Export to .csv or .xlsx, not {path.name}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.stem}.tmp{suffix}")
+    tmp: Path | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A temp file of this export's own, so two exports to one file can't mix their output.
+        fd, name = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.stem}.", suffix=f".tmp{suffix}"
+        )
+        os.close(fd)  # closed before writing, for Windows
+        tmp = Path(name)
         (_write_csv if suffix == ".csv" else _write_xlsx)(rows, tmp)
         os.replace(tmp, path)
     except PermissionError as e:
@@ -448,10 +498,11 @@ def export(rows: list[dict], path: Path) -> int:
     except OSError as e:
         raise DBError(f"Can't write {path}: {e}") from e
     finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass  # e.g. an invalid file name: nothing was written
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return len(rows)
 
 

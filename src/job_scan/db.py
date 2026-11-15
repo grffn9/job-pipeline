@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -117,15 +118,27 @@ class JobDB:
         try:
             if create:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.conn = sqlite3.connect(self.path, timeout=timeout)
+                self.conn = sqlite3.connect(self.path, timeout=timeout)
+            else:  # mode=rw: never creates the file
+                uri = self.path.resolve().as_uri() + "?mode=rw"
+                self.conn = sqlite3.connect(uri, uri=True, timeout=timeout)
         except (OSError, sqlite3.Error) as e:
             raise DBError(f"Can't open job database {self.path}: {e}") from e
         self.conn.row_factory = sqlite3.Row
         try:
-            with self.conn:
-                self.conn.executescript(SCHEMA)
-                if self.conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
-                    self.conn.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
+            if create:
+                with self.conn:
+                    self.conn.executescript(SCHEMA)
+                    if self.conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
+                        self.conn.execute(
+                            "INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,)
+                        )
+            else:  # read-only check: an empty or unrelated file is left exactly as it was
+                q = "SELECT name FROM sqlite_master WHERE type = 'table'"
+                tables = {r[0] for r in self.conn.execute(q)}
+                if not {"jobs", "schema_version"} <= tables:
+                    self.conn.close()
+                    raise DBError(f"{self.path} is not a job-scan database")
         except sqlite3.Error as e:
             self.conn.close()
             raise DBError(f"Can't open job database {self.path}: {e}") from e
@@ -143,22 +156,35 @@ class JobDB:
         """Copy the database into backup_dir unless a copy of it is already there.
 
         The copy is named after the database and a hash of its full path, so two databases
-        that share a file name never share a backup. Returns the backup's path.
+        that share a file name never share a backup. Each call copies into its own temp file
+        and publishes it without replacing a finished backup, so commands running at the same
+        time can't clobber each other's copy. Returns the backup's path.
         """
         tag = hashlib.sha1(str(self.path.resolve()).encode()).hexdigest()[:8]
         bak = Path(backup_dir) / f"{self.path.stem}-{tag}{self.path.suffix}"
         if bak.exists():
             return bak
         bak.parent.mkdir(parents=True, exist_ok=True)
-        tmp = bak.with_name(bak.name + ".tmp")
-        tmp.unlink(missing_ok=True)  # left over from an interrupted backup
+        fd, name = tempfile.mkstemp(dir=bak.parent, prefix=f".{bak.name}.", suffix=".tmp")
+        os.close(fd)
+        tmp = Path(name)
         try:
+            # Copy through a separate read connection: SQLite refuses to back up from the
+            # connection that holds the write lock, while other readers are still allowed.
+            src = sqlite3.connect(self.path, timeout=5)
             dest = sqlite3.connect(tmp)
             try:
-                self.conn.backup(dest)
+                src.backup(dest)
             finally:
                 dest.close()
-            os.replace(tmp, bak)  # a half-written copy never takes the backup's name
+                src.close()
+            try:
+                os.link(tmp, bak)  # atomic, and fails if another command published first
+            except FileExistsError:
+                pass  # that finished copy is the day's backup: keep it
+            except OSError:  # no hard links on this file system
+                if not bak.exists():
+                    os.replace(tmp, bak)
         finally:
             tmp.unlink(missing_ok=True)
         return bak
@@ -166,21 +192,23 @@ class JobDB:
     @contextmanager
     def write(self):
         """One write transaction, taken with the write lock up front so check-then-insert
-        can't race another process. The first write backs up the database (see backup_dir)."""
-        if self.backup_dir is not None and not self._backed_up:
-            try:
-                self.backup(self.backup_dir)
-            except (sqlite3.Error, OSError) as e:
-                raise DBError(
-                    f"Couldn't back up {self.path.name} to {self.backup_dir} before writing: {e}"
-                ) from e
-            self._backed_up = True
+        can't race another process. The first write backs up the database (see backup_dir)
+        while holding that lock, so the copy is the state just before this command's change."""
         try:
             if not self.conn.in_transaction:
                 self.conn.execute("BEGIN IMMEDIATE")
         except sqlite3.Error as e:
             raise self._error(e) from e
         try:
+            if self.backup_dir is not None and not self._backed_up:
+                try:
+                    self.backup(self.backup_dir)
+                except (sqlite3.Error, OSError) as e:
+                    raise DBError(
+                        f"Couldn't back up {self.path.name} to {self.backup_dir} before "
+                        f"writing: {e}"
+                    ) from e
+                self._backed_up = True
             yield
         except BaseException as e:
             self.conn.rollback()
@@ -190,6 +218,7 @@ class JobDB:
         try:
             self.conn.commit()
         except sqlite3.Error as e:
+            self.conn.rollback()  # never leave unsaved rows for a later commit to save
             raise self._error(e) from e
 
     def _error(self, e: sqlite3.Error) -> DBError:
