@@ -1,23 +1,328 @@
 """Move the job log in and out of spreadsheets: a one-time import of the old Excel log, and
-read-only exports to .xlsx or .csv."""
+read-only exports to .xlsx or .csv.
+
+The import must never lose anything the user typed, because `import-xlsx --delete` removes the
+workbook afterwards. So columns are matched by header, values with no column of their own go to
+the notes, and the delete only happens after every workbook value is found in the database.
+"""
 
 from __future__ import annotations
 
 import csv
 import re
-from dataclasses import dataclass
+import zipfile
+from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
-from openpyxl.worksheet.worksheet import Worksheet
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import InvalidFileException
 
-from .db import DBError, JobDB, norm
+from .db import DBError, JobDB, norm, parse_date
 from .models import CATEGORIES
 
 HEADERS = ["position", "company", "link to application"]
-NCOLS = 10  # A..J: Position .. Additional Notes
+
+# Old-log columns, matched by header text: (field, label used in notes, header test).
+IMPORT_COLUMNS = [
+    ("title", "Position", lambda h: h.startswith("position")),
+    ("company", "Company", lambda h: h.startswith("company")),
+    ("url", "Link to Application", lambda h: h.startswith("link")),
+    ("learned_via", "How did you learn about this position?", lambda h: "learn" in h),
+    ("deadline", "Deadline", lambda h: "deadline" in h),
+    ("materials", "Materials Needed to apply", lambda h: "material" in h),
+    ("submitted", "Date Application Submitted", lambda h: "submitted" in h),
+    ("network", "Network?", lambda h: "network" in h),
+    ("interview", "Date of Interview", lambda h: "interview" in h),
+    ("notes", "Additional Notes", lambda h: "note" in h),
+]
+LABELS = {f: label for f, label, _ in IMPORT_COLUMNS} | {"category": "Category"}
+IMPORT_DATES = {"deadline", "submitted", "interview"}
+# Fields merged into a row that is already in the database (e.g. found by a scan).
+MERGE_FIELDS = ("learned_via", "deadline", "materials", "submitted", "network", "interview")
+_NONE = {"", "n/a", "na", "none", "-"}
+_YES = {"yes", "y", "x", "done", "applied", "true", "✓", "✔"}
+_URL = re.compile(r"^https?://\S+$", re.I)
+_HYPERLINK = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]+)"', re.I)
+
+
+@dataclass
+class ImportResult:
+    rows: int  # rows read from the workbook
+    added: int  # new rows in the database
+    merged: int = 0  # rows already in the database that gained values from the workbook
+    deleted: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+
+def _text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if isinstance(v, datetime):
+        return v.date().isoformat() if v.time() == datetime.min.time() else v.isoformat(" ")
+    if isinstance(v, date):
+        return v.isoformat()
+    return str(v).strip()
+
+
+def _category_from_notes(notes: str) -> str:
+    """job-scan wrote notes as "★ FDE · NYC · ..."; recover the leading category."""
+    head = re.sub(r"^★\s*", "", notes.split(" · ", 1)[0]).strip()
+    return head if head in CATEGORIES else ""
+
+
+def _is_log(ws) -> bool:
+    return [norm(ws.cell(1, c).value) for c in range(1, 4)] == HEADERS
+
+
+def _has_data(ws) -> bool:
+    return any(v not in (None, "") for row in ws.iter_rows(values_only=True) for v in row)
+
+
+def _open(path: Path, data_only: bool):
+    try:
+        return load_workbook(path, data_only=data_only)
+    except (InvalidFileException, zipfile.BadZipFile, KeyError, OSError) as e:
+        raise DBError(f"{path.name} is not an .xlsx workbook: {e}") from e
+
+
+def read_rows(path: Path) -> tuple[list[dict], list[str]]:
+    """Every row of every job-log sheet as database fields, plus warnings about anything that
+    could not be read faithfully (other sheets, formulas without a saved value)."""
+    values, formulas = _open(path, data_only=True), _open(path, data_only=False)
+    logs = [ws for ws in values.worksheets if _is_log(ws)]
+    if not logs:
+        raise DBError("No sheet whose first columns are Position, Company, Link to Application")
+    warnings = [
+        f"Sheet '{ws.title}' is not a job log (different columns) and was not imported"
+        for ws in values.worksheets
+        if ws not in logs and _has_data(ws)
+    ]
+    rows: list[dict] = []
+    for ws in logs:
+        rows.extend(_sheet_rows(ws, formulas[ws.title], warnings))
+    return rows, warnings
+
+
+def _sheet_rows(ws, fws, warnings: list[str]) -> list[dict]:
+    # Map each column to a field by its header; the rest are kept in the notes.
+    fields: dict[int, str] = {}
+    extras: dict[int, str] = {}
+    width = ws.max_column
+    for c in range(1, width + 1):
+        head = norm(ws.cell(1, c).value)
+        match = next(
+            (f for f, _, test in IMPORT_COLUMNS if f not in fields.values() and test(head)), None
+        )
+        if match:
+            fields[c] = match
+        else:
+            extras[c] = _text(ws.cell(1, c).value) or f"Column {get_column_letter(c)}"
+
+    # Merged cells: every cell in the range reads the top-left value.
+    anchor: dict[tuple[int, int], tuple[int, int]] = {}
+    for rng in ws.merged_cells.ranges:
+        for r in range(rng.min_row, rng.max_row + 1):
+            for c in range(rng.min_col, rng.max_col + 1):
+                if (r, c) != (rng.min_row, rng.min_col):
+                    anchor[(r, c)] = (rng.min_row, rng.min_col)
+
+    out = []
+    for r in range(2, ws.max_row + 1):
+        own = [ws.cell(r, c).value for c in range(1, width + 1) if (r, c) not in anchor]
+        if all(v in (None, "") for v in own):
+            continue  # blank, or only the continuation of a merged cell
+        raw: dict[str, object] = {}
+        links: dict[str, str] = {}
+        notes_extra: list[tuple[int, str]] = []  # (column, "Header: value")
+        for c in range(1, width + 1):
+            rr, cc = anchor.get((r, c), (r, c))
+            value = ws.cell(rr, cc).value
+            formula = fws.cell(rr, cc).value
+            hl = getattr(ws.cell(rr, cc), "hyperlink", None)
+            name = fields.get(c)
+            if isinstance(formula, str) and formula.startswith("="):
+                if m := _HYPERLINK.match(formula):
+                    links.setdefault(name or "", m.group(1))
+                elif value is None:
+                    warnings.append(
+                        f"{ws.title}!{get_column_letter(cc)}{rr}: formula {formula} has no saved "
+                        "value (open and save the workbook in Excel, then import again)"
+                    )
+                    value = formula
+            if hl is not None and hl.target:
+                links.setdefault(name or "", hl.target.strip())
+            if name:
+                raw[name] = value
+            elif _text(value):
+                notes_extra.append((c, f"{extras[c]}: {_text(value)}"))
+        cols = {f: c for c, f in fields.items()}
+        out.append(_record(raw, links, notes_extra, cols, f"{ws.title}!{r}"))
+    return out
+
+
+def _record(
+    raw: dict,
+    links: dict[str, str],
+    notes_extra: list[tuple[int, str]],
+    cols: dict[str, int],
+    where: str,
+) -> dict:
+    rec = {f: _text(raw.get(f)) for f, _, _ in IMPORT_COLUMNS}
+    category = _category_from_notes(rec["notes"])
+
+    # Dates: real dates are stored as YYYY-MM-DD; any other text goes to the notes.
+    said_yes = set()
+    for f in IMPORT_DATES:
+        text = rec[f]
+        d = parse_date(raw.get(f)) or parse_date(text)
+        if d:
+            rec[f] = d.isoformat()
+            continue
+        rec[f] = None
+        if text.lower() in _YES:
+            said_yes.add(f)
+        if text.lower() not in _NONE:
+            notes_extra.append((cols.get(f, 0), f"{LABELS[f]}: {text}"))
+
+    # The link: text that is a URL wins; else a hyperlink (link, position or company cell).
+    text_url = rec["url"]
+    hyper = links.get("url") or links.get("title") or links.get("company") or links.get("")
+    if _URL.match(text_url):
+        url = text_url
+        if hyper and hyper != text_url:
+            notes_extra.append((10_000, f"Other link: {hyper}"))
+    else:
+        url = hyper or text_url
+
+    # Notes: the notes column first, then other values in column order.
+    notes = [rec["notes"]] if rec["notes"] else []
+    notes += [text for _, text in sorted(notes_extra, key=lambda x: x[0])]
+    rec.update(
+        url=url,
+        notes="\n".join(notes) or None,
+        network=rec["network"] or None,
+        category=category,
+        status=(
+            "interviewing"
+            if rec["interview"] or "interview" in said_yes
+            else "applied"
+            if rec["submitted"] or "submitted" in said_yes
+            else "new"
+        ),
+        _where=where,
+    )
+    return rec
+
+
+def _key(rec: dict) -> tuple[str, str, str]:
+    return (str(rec.get("url") or "").strip(), norm(rec["company"]), norm(rec["title"]))
+
+
+def _pair(rows: list[dict], db: JobDB) -> list[tuple[dict, dict | None]]:
+    """Match each workbook row to its own database row: same link, company and title, taken
+    in order, so repeated rows in the workbook each get a row of their own."""
+    pools: dict[tuple, list[dict]] = defaultdict(list)
+    for r in sorted(db.list(), key=lambda r: r["id"]):
+        pools[_key(r)].append(r)
+    return [(rec, pools[_key(rec)].pop(0) if pools[_key(rec)] else None) for rec in rows]
+
+
+def _present(rec: dict, cur: dict) -> list[str]:
+    """Workbook values that are not in the database row (in their field or its notes)."""
+    notes = cur.get("notes") or ""
+    missing = []
+    for f in MERGE_FIELDS:
+        v = rec.get(f)
+        if v and cur.get(f) != v and f"{LABELS[f]}: {v}" not in notes:
+            missing.append(f)
+    if rec.get("notes") and rec["notes"] not in notes:
+        missing.append("notes")
+    return missing
+
+
+def _merge(rec: dict, cur: dict) -> dict:
+    """Changes that bring a workbook row's values into an existing database row."""
+    changes: dict = {}
+    notes = cur.get("notes") or ""
+    add: list[str] = []
+    for f in MERGE_FIELDS:
+        v = rec.get(f)
+        if not v or cur.get(f) == v:
+            continue
+        if not cur.get(f):
+            changes[f] = v
+        elif f"{LABELS[f]}: {v}" not in notes:
+            add.append(f"{LABELS[f]}: {v}")  # both have a value: keep the workbook's in notes
+    if rec.get("notes") and rec["notes"] not in notes:
+        add.insert(0, rec["notes"])
+    if add:
+        changes["notes"] = "\n".join([notes, *add] if notes else add)
+    if not cur.get("category") and rec.get("category"):
+        changes["category"] = rec["category"]
+    if cur.get("status") == "new" and rec.get("status") != "new":
+        changes["status"] = rec["status"]
+    return changes
+
+
+def import_rows(rows: list[dict], db: JobDB) -> tuple[int, int]:
+    """Insert workbook rows that have no database row yet and merge the rest.
+    Returns (added, merged)."""
+    added = merged = 0
+    with db.write():
+        for rec, cur in _pair(rows, db):
+            if cur is None:
+                db.insert(**rec)
+                added += 1
+            elif changes := _merge(rec, cur):
+                db.set_fields(cur["id"], **changes)
+                merged += 1
+    return added, merged
+
+
+def import_xlsx(path: Path, db: JobDB, delete: bool = False) -> ImportResult:
+    """Copy every row of the old Excel log into the database. Re-running adds nothing.
+
+    With delete=True the workbook is deleted, but only when nothing was left unread and every
+    value of every row is in the database.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise DBError(f"Workbook not found: {path}")
+    rows, warnings = read_rows(path)
+    added, merged = import_rows(rows, db)
+    result = ImportResult(rows=len(rows), added=added, merged=merged, warnings=warnings)
+    if not delete:
+        return result
+
+    problems = list(warnings)
+    for rec, cur in _pair(rows, db):
+        if cur is None:
+            problems.append(f"{rec['_where']}: row is not in the database")
+        elif missing := _present(rec, cur):
+            problems.append(f"{rec['_where']}: {', '.join(missing)} not in the database")
+    if problems:
+        shown = "\n  ".join(problems[:10])
+        more = f"\n  ... and {len(problems) - 10} more" if len(problems) > 10 else ""
+        raise DBError(f"{path.name} was kept, because:\n  {shown}{more}")
+    try:
+        path.unlink()
+    except PermissionError as e:
+        raise DBError(
+            f"Imported, but {path.name} is open in another program (Excel?); "
+            "close it and delete it yourself"
+        ) from e
+    result.deleted = True
+    return result
+
+
+# --- export ---
+
 # Export columns: (header, database field).
 EXPORT_COLUMNS = [
     ("ID", "id"),
@@ -39,123 +344,6 @@ EXPORT_COLUMNS = [
     ("Found", "scan_date"),
 ]
 DATE_FIELDS = {"deadline", "submitted", "interview", "scan_date"}
-_NONE = {"", "n/a", "na", "none", "-"}
-
-
-@dataclass
-class ImportResult:
-    rows: int  # rows read from the workbook
-    added: int  # rows that weren't in the database yet
-    deleted: bool = False
-
-
-def _find_sheet(wb) -> Worksheet:
-    for ws in wb.worksheets:
-        if [norm(ws.cell(1, c).value) for c in range(1, 4)] == HEADERS:
-            return ws
-    raise DBError("No sheet whose first columns are Position, Company, Link to Application")
-
-
-def _text(v) -> str:
-    return "" if v is None else str(v).strip()
-
-
-def _date_or_text(v) -> str | None:
-    """A date as YYYY-MM-DD; other text kept as written; blanks and N/A as None."""
-    if isinstance(v, datetime):
-        return v.date().isoformat()
-    if isinstance(v, date):
-        return v.isoformat()
-    text = _text(v)
-    return None if text.lower() in _NONE else text
-
-
-def _category_from_notes(notes: str) -> str:
-    """job-scan wrote notes as "★ FDE · NYC · ..."; recover the leading category."""
-    head = re.sub(r"^★\s*", "", notes.split(" · ", 1)[0]).strip()
-    return head if head in CATEGORIES else ""
-
-
-def read_rows(path: Path) -> list[dict]:
-    """Every non-empty row of the old log as database fields."""
-    wb = load_workbook(path)
-    ws = _find_sheet(wb)
-    out = []
-    for r in range(2, ws.max_row + 1):
-        vals = [ws.cell(r, c).value for c in range(1, NCOLS + 1)]
-        if all(v in (None, "") for v in vals[:3]):
-            continue
-        title, company, link, how, deadline, materials, submitted, network, interview, notes = vals
-        link_cell = ws.cell(r, 3)
-        url = _text(link)
-        if link_cell.hyperlink and link_cell.hyperlink.target:
-            url = link_cell.hyperlink.target.strip()
-        submitted, interview = _date_or_text(submitted), _date_or_text(interview)
-        notes = _text(notes)
-        out.append(
-            {
-                "title": _text(title),
-                "company": _text(company),
-                "url": url,
-                "learned_via": _text(how),
-                "deadline": _date_or_text(deadline),
-                "materials": _text(materials),
-                "submitted": submitted,
-                "network": _text(network) or None,
-                "interview": interview,
-                "notes": notes or None,
-                "category": _category_from_notes(notes),
-                "status": "interviewing" if interview else "applied" if submitted else "new",
-            }
-        )
-    return out
-
-
-def _key(rec: dict) -> tuple[str, str, str]:
-    return (str(rec.get("url") or "").strip(), norm(rec["company"]), norm(rec["title"]))
-
-
-def import_rows(rows: list[dict], db: JobDB) -> int:
-    """Insert rows not already in the database (same link, company and title). Returns count."""
-    have = {_key(r) for r in db.list()}
-    added = 0
-    with db.conn:
-        for rec in rows:
-            if _key(rec) in have:
-                continue
-            db.insert(**rec)
-            have.add(_key(rec))
-            added += 1
-    return added
-
-
-def import_xlsx(path: Path, db: JobDB, delete: bool = False) -> ImportResult:
-    """Copy every row of the old Excel log into the database. Re-running adds nothing.
-
-    With delete=True the workbook is deleted, but only after checking that every one of its
-    rows is in the database.
-    """
-    path = Path(path)
-    if not path.exists():
-        raise DBError(f"Workbook not found: {path}")
-    rows = read_rows(path)
-    result = ImportResult(rows=len(rows), added=import_rows(rows, db))
-    if delete:
-        have = {_key(r) for r in db.list()}
-        missing = [r for r in rows if _key(r) not in have]
-        if missing:
-            raise DBError(
-                f"{len(missing)} workbook rows are not in the database; {path.name} was kept"
-            )
-        try:
-            path.unlink()
-        except PermissionError as e:
-            raise DBError(
-                f"Imported, but {path.name} is open in another program (Excel?); "
-                "close it and delete it yourself"
-            ) from e
-        result.deleted = True
-    return result
 
 
 def _cell(rec: dict, field: str):

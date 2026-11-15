@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
@@ -122,6 +123,33 @@ class JobDB:
         finally:
             dest.close()
 
+    @contextmanager
+    def write(self):
+        """One write transaction, taken with the write lock up front so check-then-insert
+        can't race another process."""
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+
+    def set_fields(self, job_id: int, **fields) -> None:
+        """Set columns on one row (no validation of values; callers check them)."""
+        unknown = set(fields) - COLUMNS
+        if unknown:
+            raise DBError(f"Unknown column(s): {', '.join(sorted(unknown))}")
+        if not fields:
+            return
+        if "locations" in fields:
+            fields["locations"] = json.dumps(fields["locations"])
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        cur = self.conn.execute(f"UPDATE jobs SET {sets} WHERE id = ?", [*fields.values(), job_id])
+        if cur.rowcount == 0:
+            raise JobNotFound(f"No job with id {job_id}")
+
     def has(self, job: Job) -> bool:
         """Same URL, or same company and title (ignoring case and spacing)."""
         q = (
@@ -134,7 +162,7 @@ class JobDB:
     def add(self, jobs: list[Job], scan_date: str) -> int:
         """Insert jobs not already in the log. Returns how many were added."""
         added = 0
-        with self.conn:
+        with self.write():
             for job in jobs:
                 if self.has(job):
                     continue
@@ -158,6 +186,7 @@ class JobDB:
 
     def insert(self, **rec) -> int:
         """Insert one row as given (no duplicate check). Returns its id."""
+        rec = {k: v for k, v in rec.items() if not k.startswith("_")}  # drop bookkeeping keys
         unknown = set(rec) - COLUMNS
         if unknown:
             raise DBError(f"Unknown column(s): {', '.join(sorted(unknown))}")
@@ -189,15 +218,10 @@ class JobDB:
                 fields[k] = iso
             elif k in fields:
                 fields[k] = None
-        if not fields:
-            return
-        sets = ", ".join(f"{k} = ?" for k in fields)
-        with self.conn:
-            cur = self.conn.execute(
-                f"UPDATE jobs SET {sets} WHERE id = ?", [*fields.values(), job_id]
-            )
-        if cur.rowcount == 0:
-            raise JobNotFound(f"No job with id {job_id}")
+        with self.write():
+            if self.conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone() is None:
+                raise JobNotFound(f"No job with id {job_id}")
+            self.set_fields(job_id, **fields)
 
     def list(
         self, company: str | None = None, category: str | None = None, status: str | None = None
