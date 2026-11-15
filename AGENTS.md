@@ -17,9 +17,11 @@ early-career AI/ML and forward-deployed roles and adds matches to the user's SQL
 ## Layout
 
 - `src/job_scan/sources/` — one module per job-board API; register new ones in `sources/__init__.py`.
-- `match.py` regex prefilter, `llm.py` CLI-backed classification/enrichment/site browsing,
-  `scan.py` per-company pipeline, `db.py` SQLite job store, `xlsx_io.py` Excel import and
-  csv/xlsx export, `cli.py` commands.
+- `match.py` regex prefilter and clearance rules, `llm.py` CLI-backed classification/enrichment/
+  site browsing/commute drafts, `prefs.py` prefs.yaml load/validate/write, `location.py` place
+  parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
+  `rank.py` rank order shared by scan/list/export, `scan.py` per-company pipeline, `db.py` SQLite
+  job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow
