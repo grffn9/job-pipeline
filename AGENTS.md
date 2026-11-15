@@ -5,7 +5,7 @@ Instructions for every AI coding agent in this repo: Claude Code, GitHub Copilot
 ## Project
 
 `job-scan`: a Python CLI (uv, openpyxl, PyYAML) that scans company career sites for
-early-career AI/ML and forward-deployed roles and appends matches to the user's Excel job log.
+early-career AI/ML and forward-deployed roles and adds matches to the user's SQLite job database.
 
 ## Commands
 
@@ -18,7 +18,8 @@ early-career AI/ML and forward-deployed roles and appends matches to the user's 
 
 - `src/job_scan/sources/` — one module per job-board API; register new ones in `sources/__init__.py`.
 - `match.py` regex prefilter, `llm.py` CLI-backed classification/enrichment/site browsing,
-  `scan.py` per-company pipeline, `joblog.py` workbook writer, `cli.py` commands.
+  `scan.py` per-company pipeline, `db.py` SQLite job store, `xlsx_io.py` Excel import and
+  csv/xlsx export, `cli.py` commands.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow
@@ -30,7 +31,8 @@ early-career AI/ML and forward-deployed roles and appends matches to the user's 
 
 - Never commit secrets. Config goes in `.env` (gitignored) with a placeholder in `.env.example`.
 - Code must work on Windows, macOS and Linux: use `pathlib`, no shell-specific scripts.
-- Never write to the user's real workbook from tests; tests build their own in `tmp_path`.
+- Never touch the user's real job database or workbook from tests; tests build their own in
+  `tmp_path`.
 - Verify any new `sources.yaml` mapping with `uv run job-scan probe` before committing it.
 
 ## Learned conventions

@@ -18,3 +18,7 @@ wheels/
 
 # Scan output: per-run JSON reports and log backups
 runs/
+
+# The job database holds your applications: keep it out of git
+*.db
+*.db-journal

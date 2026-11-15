@@ -1,60 +1,141 @@
+from datetime import date
+
+import pytest
 from openpyxl import Workbook, load_workbook
 
 from job_scan import cli
-from job_scan.joblog import JobLog, LogLocked
-from job_scan.models import Job
+from job_scan.db import JobDB
+from job_scan.models import Company, Job
+from job_scan.scan import Result
 
 HEADER = ["Position", "Company", "Link to Application", "How", "Deadline", "Materials",
           "Submitted", "Network?", "Interview", "Notes"]  # fmt: skip
 
 
-def make_log(tmp_path):
-    wb = Workbook()
-    wb.active.append(HEADER)
-    wb.active.append(["Existing role", "MITRE", "https://example.com/old"])
-    path = tmp_path / "log.xlsx"
-    wb.save(path)
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A checklist with two companies, their sources, and a fake scanner."""
+    (tmp_path / "companies.md").write_text("## AI\n- [ ] Acme\n- [ ] Zeta\n", encoding="utf-8")
+    (tmp_path / "sources.yaml").write_text(
+        "Acme:\n  source: greenhouse\n  board: acme\nZeta:\n  source: greenhouse\n  board: zeta\n",
+        encoding="utf-8",
+    )
+    matches = {
+        "Acme": [Job("Acme", "ML Engineer", "https://acme/1", category="ML Engineer")],
+        "Zeta": [Job("Zeta", "Forward Deployed Engineer", "https://zeta/1", category="FDE")],
+    }
+
+    def fake_scan(company: Company, backend):
+        return Result(company, fetched=10, matches=matches[company.name])
+
+    monkeypatch.setattr(cli, "scan_company", fake_scan)
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.delenv("JOB_SCAN_DB", raising=False)
+    return tmp_path
+
+
+def run(project, *argv):
+    return cli.main(
+        [
+            argv[0],
+            "--companies",
+            str(project / "companies.md"),
+            "--sources",
+            str(project / "sources.yaml"),
+            "--llm",
+            "none",
+            *argv[1:],
+        ]
+    )
+
+
+def test_scan_writes_to_db_and_reruns_add_nothing(project):
+    db_path = project / "data" / "jobs.db"
+    assert run(project, "scan", "--db", str(db_path)) == 0
+    with JobDB(db_path) as db:
+        assert [r["title"] for r in db.list()] == ["Forward Deployed Engineer", "ML Engineer"]
+        assert {r["scan_date"] for r in db.list()} == {date.today().isoformat()}
+    assert "- [x] Acme" in (project / "companies.md").read_text(encoding="utf-8")
+    assert (project / "runs" / date.today().isoformat() / "backup" / "jobs.db").exists()
+
+    assert run(project, "scan", "--db", str(db_path), "--rescan") == 0
+    with JobDB(db_path) as db:
+        assert len(db.list()) == 2
+
+
+def test_scan_db_path_from_env_then_default(project, monkeypatch):
+    monkeypatch.setenv("JOB_SCAN_DB", str(project / "env.db"))
+    assert run(project, "scan", "--only", "Acme") == 0
+    assert (project / "env.db").exists()
+
+    monkeypatch.delenv("JOB_SCAN_DB")
+    assert run(project, "scan", "--only", "Zeta") == 0
+    assert (project / "jobs.db").exists()
+
+
+def test_scan_dry_run_touches_nothing(project, capsys):
+    assert run(project, "scan", "--dry-run") == 0
+    assert not (project / "jobs.db").exists()
+    assert "- [ ] Acme" in (project / "companies.md").read_text(encoding="utf-8")
+    assert "Forward Deployed Engineer" in capsys.readouterr().out
+
+
+def make_db(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add(
+            [
+                Job("Acme", "ML Engineer", "https://acme/1", category="ML Engineer"),
+                Job("Zeta", "Forward Deployed Engineer", "https://zeta/1", category="FDE"),
+            ],
+            "2026-11-14",
+        )
     return path
 
 
-def job(title, category, company="Acme"):
-    return Job(company, title, f"https://example.com/{title}", category=category)
+def test_list_update_export_commands_via_main(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert cli.main(["list", "--db", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert out.index("Forward Deployed Engineer") < out.index("ML Engineer")
+
+    with JobDB(path) as db:
+        ml = next(r for r in db.list() if r["company"] == "Acme")
+    argv = ["update", str(ml["id"]), "--db", str(path), "--status", "applied"]
+    assert cli.main([*argv, "--submitted", "2026-11-20", "--network", "No"]) == 0
+    with JobDB(path) as db:
+        row = next(r for r in db.list() if r["id"] == ml["id"])
+    assert (row["status"], row["submitted"], row["network"]) == ("applied", "2026-11-20", "No")
+
+    capsys.readouterr()
+    assert cli.main(["list", "--db", str(path), "--status", "applied"]) == 0
+    out = capsys.readouterr().out
+    assert "ML Engineer" in out and "Forward Deployed Engineer" not in out
+
+    assert cli.main(["update", "999", "--db", str(path), "--status", "offer"]) == 1
+    assert "No job with id 999" in capsys.readouterr().out
+    assert cli.main(["update", str(ml["id"]), "--db", str(path), "--status", "ghosted"]) == 2
+    assert cli.main(["update", str(ml["id"]), "--db", str(path)]) == 2  # nothing to change
+
+    out_xlsx = tmp_path / "export" / "log.xlsx"
+    assert cli.main(["export", str(out_xlsx), "--db", str(path), "--category", "FDE"]) == 0
+    ws = load_workbook(out_xlsx).active
+    assert ws.max_row == 2 and ws.cell(2, 2).value == "Forward Deployed Engineer"
 
 
-def test_flush_appends_and_keeps_run_rows_fde_first_across_flushes(tmp_path):
-    path = make_log(tmp_path)
-    prio: dict[str, int] = {}
-    first = [job("ML Engineer", "ML Engineer")]
-    second = [job("Forward Deployed Engineer", "FDE")]
-    for batch in (first, second):
-        for j in batch:
-            prio[j.url] = j.priority
-        n, left = cli.flush(path, batch, prio, "2026-11-14", tmp_path / "run")
-        assert (n, left) == (1, [])
-    titles = [r[0] for r in load_workbook(path).active.iter_rows(min_row=2, values_only=True)]
-    assert titles == ["Existing role", "Forward Deployed Engineer", "ML Engineer"]
-    assert (tmp_path / "run" / "backup" / "log.xlsx").exists()
+def test_import_xlsx_command(tmp_path, capsys):
+    wb = Workbook()
+    wb.active.append(HEADER)
+    wb.active.append(["Existing role", "MITRE", "https://example.com/old"])
+    xlsx = tmp_path / "log.xlsx"
+    wb.save(xlsx)
+    db_path = tmp_path / "jobs.db"
 
-
-def test_flush_queues_rows_while_log_is_locked(tmp_path, monkeypatch):
-    path = make_log(tmp_path)
-    pending = [job("ML Engineer", "ML Engineer")]
-
-    def locked(self):
-        raise LogLocked("open in Excel")
-
-    monkeypatch.setattr(JobLog, "ensure_writable", locked)
-    n, left = cli.flush(path, pending, {}, "2026-11-14", tmp_path / "run")
-    assert (n, left) == (0, pending)
-    assert load_workbook(path).active.max_row == 2  # untouched
-
-
-def test_add_command_imports_unsaved_rows(tmp_path):
-    import json
-    from dataclasses import asdict
-
-    path = make_log(tmp_path)
-    unsaved = tmp_path / "unsaved.json"
-    unsaved.write_text(json.dumps([asdict(job("AI Engineer", "AI Engineer"))]), encoding="utf-8")
-    assert cli.main(["add", str(unsaved), "--log", str(path)]) == 0
-    assert load_workbook(path).active.cell(3, 1).value == "AI Engineer"
+    assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path)]) == 0
+    assert "1 rows read, 1 added" in capsys.readouterr().out
+    assert xlsx.exists()
+    assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path), "--delete"]) == 0
+    assert not xlsx.exists()
+    with JobDB(db_path) as db:
+        assert [r["title"] for r in db.list()] == ["Existing role"]
+    assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path)]) == 2  # gone now

@@ -55,6 +55,10 @@ class DBError(RuntimeError):
     pass
 
 
+class JobNotFound(DBError):
+    pass
+
+
 def norm(s) -> str:
     """Case- and whitespace-insensitive key for duplicate checks."""
     return re.sub(r"\s+", " ", str(s or "")).strip().lower()
@@ -193,7 +197,7 @@ class JobDB:
                 f"UPDATE jobs SET {sets} WHERE id = ?", [*fields.values(), job_id]
             )
         if cur.rowcount == 0:
-            raise DBError(f"No job with id {job_id}")
+            raise JobNotFound(f"No job with id {job_id}")
 
     def list(
         self, company: str | None = None, category: str | None = None, status: str | None = None
