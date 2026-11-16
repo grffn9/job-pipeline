@@ -197,3 +197,38 @@ def test_short_factual_what_is_questions_are_not_essays(label):
 )
 def test_short_prose_prompts_count_with_contractions_and_any_tense(label):
     assert summarize([Field(label, "short", True)]).essays == 1
+
+
+# PR #6 review (Copilot).
+
+
+@pytest.mark.parametrize("kind", ["short", "long"])
+@pytest.mark.parametrize(
+    "label", ["Describe your GitHub contributions", "Explain your portfolio projects"]
+)
+def test_prompts_that_explain_a_linked_resource_are_essays(label, kind):
+    assert summarize([Field(label, kind, True)]).essays == 1
+
+
+@pytest.mark.parametrize("label", ["Please share your LinkedIn", "GitHub profile URL"])
+def test_plain_link_requests_stay_links(label):
+    assert summarize([Field(label, "short", True)]).essays == 0
+
+
+@pytest.mark.parametrize("kind", ["url", "short", "long"])
+def test_a_conditional_take_home_is_not_an_essay(kind):
+    assert summarize([Field("If yes, provide your coding challenge URL", kind, True)]).essays == 0
+
+
+@pytest.mark.parametrize(
+    "label", ["Do you have Python experience?", "Have you completed the coding challenge?",
+              "Are you comfortable working on-site?"],
+)  # fmt: skip
+def test_yes_no_questions_in_text_boxes_are_not_essays(label):
+    assert summarize([Field(label, "long", True)]).essays == 0
+
+
+def test_a_yes_no_opening_that_asks_for_prose_is_an_essay():
+    assert (
+        summarize([Field("Can you describe a time you led a project?", "long", True)]).essays == 1
+    )

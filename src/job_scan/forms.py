@@ -48,6 +48,8 @@ _STRONG_PROSE_RE = re.compile(
     r"\b(why|describe|explain|tell us|tell me|share|elaborate|walk us|example|evidence|"
     r"in a few (words|sentences)|sentences|paragraph)\b"
 )
+# Asks to explain something, not just hand it over ("share" alone may just want a link).
+_EXPLAIN_RE = re.compile(r"\b(why|describe|explain|tell us|tell me|elaborate|walk us)\b")
 # Facts and logistics.
 _FACTUAL_RE = re.compile(
     r"\b(name|e-?mail|phone|pronouns?|address|city|location|zip|postal|salary|compensation|"
@@ -113,6 +115,10 @@ def _document(f: Field) -> str | None:
 
 
 def _is_link(label: str) -> bool:
+    """A request for a URL only: "LinkedIn", "Please share your GitHub", "Where can we find...".
+    A prompt that asks to explain the resource ("Describe your GitHub contributions") is not."""
+    if _EXPLAIN_RE.search(label):
+        return False
     return bool(_WHERE_RE.search(label)) or (
         len(label.split()) <= 6 and bool(_LINK_RE.search(label))
     )
@@ -128,12 +134,16 @@ def is_essay(f: Field) -> bool:
     label = _first_sentence(_clean(f.label))
     if not f.required or not label:
         return False
+    if _FOLLOW_UP_RE.search(label):  # only for applicants who gave a certain earlier answer
+        return False
     if f.kind in _EXERCISE_KINDS and _EXERCISE_RE.search(label) and not _YES_NO_RE.search(label):
         return True
-    if f.kind not in TEXT_KINDS or _document(f) or _is_link(label) or _FOLLOW_UP_RE.search(label):
+    if f.kind not in TEXT_KINDS or _document(f) or _is_link(label):
         return False
-    if _STRONG_PROSE_RE.search(label):
+    if _STRONG_PROSE_RE.search(label):  # "Can you describe a time...?" is still prose
         return True
+    if _YES_NO_RE.search(label):  # "Do you have Python experience?" in a text box
+        return False
     if _FACTUAL_RE.search(label) or (f.kind == "short" and _SHORT_FACTUAL_RE.search(label)):
         return False
     return f.kind == "long" or bool(_PROSE_RE.search(label))
