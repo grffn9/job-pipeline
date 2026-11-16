@@ -2,9 +2,11 @@ import json
 
 import pytest
 
-from job_scan import llm, scan
+from job_scan import llm, rank, scan
+from job_scan.comp import Pay
 from job_scan.http import html_to_text
 from job_scan.models import Company, Job
+from job_scan.prefs import Prefs, parse_prefs
 from job_scan.sources import Source
 
 
@@ -181,3 +183,663 @@ def test_chain_parse_reads_order_and_models():
     ]
     with pytest.raises(llm.LLMError, match="unknown LLM"):
         llm.Chain.parse("gpt")
+
+
+# --- prefs: location filters, near-duplicates, details, clearance and rank order ---
+
+ACME = Company("Acme", source="fake", params={"board": "acme"})
+NEAR_HOME = {"commute": {"A": ["Portsmouth, NH"]}, "rank": ["location", "fde"]}
+US_ONLY = {"filters": {"countries": ["US"]}}
+
+
+def posting(title, location="", description="", **kw):
+    return dict(title=title, location=location, description=description, **kw)
+
+
+def fake_source(postings, describe=None, details=None, materials=None, calls=None):
+    """A registry with one "fake" source listing postings (dicts from posting())."""
+
+    def fetch(params, queries):
+        jobs = []
+        for i, p in enumerate(postings):
+            extra = {k: v for k, v in p.items() if k != "title"}
+            jobs.append(Job("", p["title"], f"https://x/{i}", source="fake", **extra))
+        return jobs
+
+    def counted(name, fn):
+        if fn is None:
+            return None
+
+        def wrapper(job, params):
+            if calls is not None:
+                calls.setdefault(name, []).append(job.title)
+            return fn(job, params)
+
+        return wrapper
+
+    src = Source(
+        "fake",
+        fetch,
+        ("board",),
+        describe=counted("describe", describe),
+        materials=counted("materials", materials),
+        details=counted("details", details),
+    )
+    return lambda: {"fake": src}
+
+
+def titles(jobs):
+    return [j.title for j in jobs]
+
+
+def test_no_prefs_keeps_every_job_in_todays_order(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Toronto, ON"),
+        posting("AI Engineer", "Remote - UK"),
+        posting("Forward Deployed Engineer", "Boston, MA", "Active TS/SCI clearance required."),
+        posting("Applied AI Engineer", "Austin, TX"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    for prefs in (None, Prefs(), parse_prefs(None)):
+        res = scan.scan_company(ACME, None, prefs=prefs)
+        assert res.error == ""
+        assert res.filtered == []
+        assert titles(res.matches) == [
+            "Forward Deployed Engineer",
+            "Applied AI Engineer",
+            "AI Engineer",
+            "Machine Learning Engineer",
+        ]
+        assert res.matches[0].clearance == "active"
+
+
+def test_location_filter_drops_with_reason_before_collapse(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Toronto, ON"),
+        posting("Machine Learning Engineer", "Boston, MA"),
+        posting("AI Engineer", "Remote - UK"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(US_ONLY))
+    (mle,) = res.matches
+    assert (mle.location, mle.url, mle.extra_locations) == ("Boston, MA", "https://x/1", [])
+    assert [(j.location, why) for j, why in res.filtered] == [
+        ("Toronto, ON", "no location in US"),
+        ("Remote - UK", "no location in US"),
+    ]
+    assert all(j not in res.candidates for j, _ in res.filtered)
+
+
+def workday_like(place, countries):
+    def describe(job, params):
+        job.location, job.countries = place, countries
+        return "Build ML systems."
+
+    return describe
+
+
+def test_n_locations_resolved_abroad_by_describe_is_filtered_after_describe(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(
+        scan,
+        "registry",
+        fake_source(
+            [posting("Machine Learning Engineer", "2 Locations")],
+            describe=workday_like("Bangalore, India", ["IN"]),
+            calls=calls,
+        ),
+    )
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(US_ONLY))
+    assert calls["describe"] == ["Machine Learning Engineer"]  # pass 1 kept it
+    assert res.matches == [] and res.candidates == []
+    assert [(j.location, why) for j, why in res.filtered] == [
+        ("Bangalore, India", "no location in US")
+    ]
+
+
+def test_n_locations_resolved_near_home_ranks_in_tier_a(monkeypatch):
+    monkeypatch.setattr(
+        scan,
+        "registry",
+        fake_source(
+            [posting("Machine Learning Engineer", "2 Locations")],
+            describe=workday_like("Portsmouth, NH", ["US"]),
+        ),
+    )
+    prefs = parse_prefs(NEAR_HOME | US_ONLY)
+    (job,) = scan.scan_company(ACME, None, prefs=prefs).matches
+    assert rank.summary(rank.record(job), prefs)["where"] == "Portsmouth, NH (A)"
+
+
+def test_collapse_records_folded_postings_as_variants_with_their_own_countries(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Boston", "Send a cover letter.", countries=["US"]),
+        posting("Machine Learning Engineer", "NYC", countries=["US", "CA"], workplace="hybrid"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    (mle,) = scan.scan_company(ACME, None).matches
+    assert mle.extra_locations == ["NYC"]
+    assert mle.variants == [
+        {
+            "title": "Machine Learning Engineer",
+            "url": "https://x/1",
+            "location": "NYC",
+            "countries": ["US", "CA"],
+            "workplace": "hybrid",
+        }
+    ]
+    # Countries are not unioned: one posting's country never places another's "Remote".
+    assert (mle.countries, mle.workplace) == (["US"], "")
+
+
+def test_near_duplicates_keep_the_best_located_member(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer - New York", "New York, NY"),
+        posting("Machine Learning Engineer - Portsmouth", "Portsmouth, NH"),
+        posting("Forward Deployed Engineer", "Austin, TX"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME))
+    assert titles(res.matches) == [
+        "Machine Learning Engineer - Portsmouth",
+        "Forward Deployed Engineer",
+    ]
+    new_york = {
+        "title": "Machine Learning Engineer - New York",
+        "url": "https://x/0",
+        "location": "New York, NY",
+    }
+    assert res.matches[0].variants == [new_york]
+    assert sorted(titles(res.candidates)) == sorted(titles(res.matches))  # representatives only
+
+    # Without prefs both places are equal: the first fetched stays the representative.
+    res = scan.scan_company(ACME, None)
+    assert titles(res.matches)[1] == "Machine Learning Engineer - New York"
+
+
+def test_near_duplicates_tie_on_place_prefer_the_lowest_level(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer II", "Boston, MA"),
+        posting("Machine Learning Engineer", "Austin, TX"),
+        posting("Machine Learning Engineer I", "Denver, CO"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    (job,) = scan.scan_company(ACME, None).matches
+    assert job.title == "Machine Learning Engineer"
+    assert [v["title"] for v in job.variants] == [
+        "Machine Learning Engineer II",
+        "Machine Learning Engineer I",
+    ]
+
+
+def test_details_runs_for_matches_only_and_fills_pay(monkeypatch):
+    calls = {}
+
+    def details(job, params):
+        if "Broken" in job.title:
+            raise RuntimeError("form endpoint down")
+        job.materials = ["Resume", "Transcript"]
+        job.pays = [
+            Pay(120_000, 140_000, location="New York, NY"),
+            Pay(150_000, 170_000, location="Portsmouth, NH"),
+        ]
+
+    postings = [
+        posting("AI Engineer", "Portsmouth, NH"),
+        posting("AI Engineer - New York", "New York, NY"),  # folded into the first
+        posting("ML Engineer, Recruiting Tools", "Boston, MA"),  # the LLM says no
+        posting(
+            "Broken AI Engineer",
+            "Boston, MA",
+            "Cover letter required. The base pay range is $90,000 - $100,000 per year.",
+        ),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details, calls=calls))
+    backend = FakeBackend(
+        [
+            {"id": 0, "match": True, "level": "entry", "category": "AI Engineer"},
+            {"id": 1, "match": False, "level": "mid", "category": "Similar"},
+            {"id": 2, "match": True, "level": "entry", "category": "AI Engineer"},
+        ]
+    )
+    res = scan.scan_company(ACME, backend, prefs=parse_prefs(NEAR_HOME))
+    assert res.error == ""
+    assert sorted(calls["details"]) == ["AI Engineer", "Broken AI Engineer"]
+    ai, broken = res.matches
+    assert ai.materials == ["Resume", "Transcript"]
+    assert ai.pay.min == 150_000  # the range for the best place
+    assert broken.materials == ["Resume", "Cover Letter"]  # from the description
+    assert (broken.pay.min, broken.pay.basis) == (90_000, "text")
+
+
+def test_materials_hook_still_used_without_details(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(
+        scan,
+        "registry",
+        fake_source(
+            [posting("AI Engineer", "Boston, MA")],
+            materials=lambda job, params: ["Resume", "Portfolio"],
+            calls=calls,
+        ),
+    )
+    (job,) = scan.scan_company(ACME, None).matches
+    assert job.materials == ["Resume", "Portfolio"] and calls["materials"] == ["AI Engineer"]
+
+
+CLEARANCE_POSTINGS = [
+    posting("AI Engineer", "Boston, MA", "An active TS/SCI clearance is required at start."),
+    posting("Applied AI Engineer", "Boston, MA", "Must be able to obtain a Secret clearance."),
+    posting("Forward Deployed Engineer", "Boston, MA", "This role involves clearance work."),
+]
+DROP_ACTIVE = {"filters": {"active_clearance": True}}
+
+
+def test_active_clearance_is_dropped_only_when_the_filter_is_on(monkeypatch):
+    monkeypatch.setattr(scan, "registry", fake_source(CLEARANCE_POSTINGS))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs({}))
+    assert {j.title: j.clearance for j in res.matches} == {
+        "AI Engineer": "active",
+        "Applied AI Engineer": "obtainable",
+        "Forward Deployed Engineer": "unclear",
+    }
+    assert res.filtered == []
+
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(DROP_ACTIVE))
+    # With --llm none an unclear requirement is never dropped.
+    assert titles(res.matches) == ["Forward Deployed Engineer", "Applied AI Engineer"]
+    assert [(j.title, why) for j, why in res.filtered] == [
+        ("AI Engineer", "active clearance required")
+    ]
+
+
+def test_llm_resolves_unclear_clearance_but_never_overrides_rules(monkeypatch):
+    monkeypatch.setattr(scan, "registry", fake_source(CLEARANCE_POSTINGS))
+    verdicts = [{"id": i, "match": True, "level": "entry", "category": "Similar"} for i in range(3)]
+    enrich = [
+        {"id": i, "deadline": "", "materials": ["Resume"], "clearance": "active"} for i in range(3)
+    ]
+    backend = FakeBackend(verdicts, enrich=enrich)
+    res = scan.scan_company(ACME, backend, prefs=parse_prefs(DROP_ACTIVE))
+    assert titles(res.matches) == ["Applied AI Engineer"]  # the rules said obtainable
+    assert sorted(j.title for j, _ in res.filtered) == ["AI Engineer", "Forward Deployed Engineer"]
+
+
+def test_matches_sort_by_the_prefs_rank_order(monkeypatch):
+    postings = [
+        posting("Forward Deployed Engineer", "Austin, TX"),
+        posting("Applied AI Engineer", "Portsmouth, NH"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME))
+    assert titles(res.matches) == ["Applied AI Engineer", "Forward Deployed Engineer"]
+    res = scan.scan_company(ACME, None)
+    assert titles(res.matches) == ["Forward Deployed Engineer", "Applied AI Engineer"]
+
+
+# --- review fixes: folding never decides a posting's location for it ---
+
+
+def describe_by_url(places):
+    """A Workday-like describe() that resolves each posting (by URL) to its own place."""
+
+    def describe(job, params):
+        job.location, job.countries = places[job.url]
+        return "Build ML systems."
+
+    return describe
+
+
+def test_a_folded_posting_survives_when_its_representative_is_dropped(monkeypatch):
+    calls = {}
+    postings = [
+        posting("Machine Learning Engineer", "2 Locations"),
+        posting("Machine Learning Engineer", "3 Locations"),
+    ]
+    places = {"https://x/0": ("Bangalore, India", ["IN"]), "https://x/1": ("Boston, MA", ["US"])}
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, describe=describe_by_url(places), calls=calls)
+    )
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(US_ONLY))
+    assert [(j.url, j.location) for j in res.matches] == [("https://x/1", "Boston, MA")]
+    assert [(j.url, why) for j, why in res.filtered] == [("https://x/0", "no location in US")]
+    assert len(calls["describe"]) == 2
+
+
+def test_a_described_posting_is_not_judged_by_a_folded_postings_country(monkeypatch):
+    calls = {}
+    postings = [
+        posting("Machine Learning Engineer", "2 Locations"),
+        posting("Machine Learning Engineer", "Remote", "Remote role in the US."),
+    ]
+    places = {"https://x/0": ("Bangalore, India", ["IN"])}
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, describe=describe_by_url(places), calls=calls)
+    )
+    prefs = parse_prefs(US_ONLY | {"remote_from": ["US"]})
+    res = scan.scan_company(ACME, None, prefs=prefs)
+    assert [(j.url, j.location, j.countries) for j in res.matches] == [
+        ("https://x/1", "Remote", [])
+    ]
+    # The placeholder is resolved on its own (and dropped on its own), never by the other.
+    assert calls["describe"] == ["Machine Learning Engineer"]
+    assert [(j.url, why) for j, why in res.filtered] == [("https://x/0", "no location in US")]
+
+
+REMOTE_US = {"remote_from": ["US"], "rank": ["location", "fde"]}
+
+
+@pytest.mark.parametrize("london_title", ["AI Engineer - London", "AI Engineer"])
+def test_folding_keeps_each_postings_countries_its_own(monkeypatch, london_title):
+    postings = [
+        posting("AI Engineer", "Remote"),
+        posting(london_title, "London, UK", countries=["GB"]),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    prefs = parse_prefs(REMOTE_US)
+    (job,) = scan.scan_company(ACME, None, prefs=prefs).matches
+    assert (job.url, job.location, job.countries) == ("https://x/0", "Remote", [])
+    assert job.variants == [
+        {"title": london_title, "url": "https://x/1", "location": "London, UK", "countries": ["GB"]}
+    ]
+    rec = rank.record(job)
+    assert rank.summary(rec, prefs)["where"] == "remote"
+    assert rank.sort_key(rec, prefs)[0] == 0
+
+
+def test_exact_title_duplicates_keep_the_best_located_posting(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "New York, NY", pays=[Pay(120_000, 130_000)]),
+        posting("Machine Learning Engineer", "Portsmouth, NH", pays=[Pay(150_000, 160_000)]),
+        posting("Machine Learning Engineer", "Austin, TX"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    prefs = parse_prefs(NEAR_HOME)
+    (job,) = scan.scan_company(ACME, None, prefs=prefs).matches
+    assert (job.url, job.location) == ("https://x/1", "Portsmouth, NH")
+    assert job.extra_locations == ["New York, NY", "Austin, TX"]
+    assert [v["url"] for v in job.variants] == ["https://x/0", "https://x/2"]
+    assert job.pay.min == 150_000  # the kept posting's own pay
+    assert rank.summary(rank.record(job), prefs)["where"] == "Portsmouth, NH (A)"
+
+    # Without prefs every place ties: the first fetched stays the row.
+    (job,) = scan.scan_company(ACME, None).matches
+    assert (job.url, job.extra_locations) == ("https://x/0", ["Portsmouth, NH", "Austin, TX"])
+
+
+def test_a_placeholder_structured_range_falls_back_to_the_posted_text(monkeypatch):
+    from job_scan import comp
+
+    def details(job, params):
+        job.pays = comp.from_greenhouse(
+            [{"min_cents": 100, "max_cents": 200, "currency_type": "USD", "title": "Annual"}]
+        )
+
+    text = "The annual base salary range is $180,000 - $250,000."
+    monkeypatch.setattr(
+        scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", text)], details=details)
+    )
+    (job,) = scan.scan_company(ACME, None).matches
+    assert (job.pay.min, job.pay.basis) == (180_000, "text")
+
+
+# --- review fixes: every folded posting keeps all of its places ---
+
+
+@pytest.mark.parametrize("nyc_title", ["Machine Learning Engineer", "Machine Learning Engineer II"])
+def test_a_folded_postings_extra_locations_are_kept(monkeypatch, tmp_path, nyc_title):
+    from job_scan.db import JobDB
+
+    postings = [
+        posting("Machine Learning Engineer", "Austin, TX"),
+        posting(nyc_title, "New York, NY", extra_locations=["Portsmouth, NH"], countries=["US"]),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    (job,) = scan.scan_company(ACME, None).matches  # no prefs: the first fetched stays the row
+    assert job.url == "https://x/0"
+    (nyc,) = job.variants
+    assert (nyc["location"], nyc["extra_locations"]) == ("New York, NY", ["Portsmouth, NH"])
+
+    prefs = parse_prefs(NEAR_HOME)  # a later prefs change still sees Portsmouth
+    assert rank.summary(rank.record(job), prefs)["where"] == "Portsmouth, NH (A)"
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([job], "2026-11-15")
+        (row,) = db.list()
+    assert rank.summary(row, prefs)["where"] == "Portsmouth, NH (A)"
+
+
+# --- review fixes: describe() settles the posting the row will keep ---
+
+
+def describe_some(places):
+    """describe() resolving the postings in places (by URL) and leaving the rest as listed."""
+
+    def describe(job, params):
+        if job.url in places:
+            job.location, job.countries = places[job.url]
+        return "Build ML systems."
+
+    return describe
+
+
+def test_the_best_located_posting_is_described_and_kept(monkeypatch):
+    calls = {}
+    postings = [
+        posting("Machine Learning Engineer", "Austin, TX"),
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+    ]
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, describe=describe_some({}), calls=calls)
+    )
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert (job.url, job.location, job.description) == (
+        "https://x/1",
+        "Portsmouth, NH",
+        "Build ML systems.",
+    )
+    assert len(calls["describe"]) == 1
+
+
+def test_placeholder_locations_are_resolved_before_folding(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+        posting("Machine Learning Engineer", "2 Locations"),
+    ]
+    places = {"https://x/1": ("Boston, MA", ["US"])}
+    monkeypatch.setattr(scan, "registry", fake_source(postings, describe=describe_some(places)))
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert job.url == "https://x/0"
+    assert job.extra_locations == ["Boston, MA"]
+    assert [(v["location"], v.get("countries")) for v in job.variants] == [("Boston, MA", ["US"])]
+
+
+def test_a_lookup_that_moves_the_best_posting_is_reassessed(monkeypatch):
+    calls = {}
+    postings = [
+        posting("Machine Learning Engineer", "Denver, CO", "Build ML systems in Denver."),
+        posting("Machine Learning Engineer", "Portsmouth, NH"),  # really Austin
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+    ]
+    places = {"https://x/1": ("Austin, TX", ["US"])}
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, describe=describe_some(places), calls=calls)
+    )
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert (job.url, job.location) == ("https://x/2", "Portsmouth, NH")
+    assert len(calls["describe"]) == 2
+
+
+# --- review fixes: clearance is judged per posting, before folding ---
+
+ACTIVE_TS = "An active TS/SCI clearance is required at start."
+
+
+def test_an_active_clearance_posting_never_takes_its_alternatives_with_it(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", ACTIVE_TS),
+        posting("Machine Learning Engineer", "Boston, MA", "Build ML systems."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.extra_locations, job.variants) == ("https://x/1", [], [])
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/0", "active clearance required")
+    ]
+
+
+def test_an_active_clearance_posting_is_not_kept_as_a_variant(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer - Portsmouth", "Portsmouth, NH", "Build ML systems."),
+        posting("Machine Learning Engineer - Boston", "Boston, MA", ACTIVE_TS),
+        posting("Machine Learning Engineer - Austin", "Austin, TX", ACTIVE_TS),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.variants) == ("https://x/0", [])
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/1", "active clearance required"),
+        ("https://x/2", "active clearance required"),
+    ]
+    # Without the filter every posting is kept.
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert [v["url"] for v in job.variants] == ["https://x/1", "https://x/2"]
+
+
+# --- PR #5 review: a clearance found only after details() must not drop the whole group ---
+
+
+def reveal_active(*urls):
+    """A details() hook that swaps in the full description, which needs an active clearance
+    for the given postings (like Oracle's short list description vs. its full one)."""
+
+    def details(job, params):
+        job.description = ACTIVE_TS if job.url in urls else job.description + " Full text."
+
+    return details
+
+
+def test_a_clearance_found_by_details_promotes_the_next_posting(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+        posting("Machine Learning Engineer", "Austin, TX", "Short."),
+    ]
+    calls = {}
+    details = reveal_active("https://x/0")
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details, calls=calls))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.clearance, job.category) == ("https://x/1", "none", "ML Engineer")
+    assert job.description == "Short. Full text."
+    assert job.extra_locations == ["Austin, TX"]  # the dropped posting's place is gone
+    assert [v["url"] for v in job.variants] == ["https://x/2"]
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/0", "active clearance required")
+    ]
+    assert calls["details"] == ["Machine Learning Engineer"] * 2  # the next posting only
+
+
+def test_a_near_duplicate_group_promotes_its_next_posting_too(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer - Portsmouth", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer - Boston", "Boston, MA", "Short."),
+    ]
+    details = reveal_active("https://x/0")
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.title, job.variants) == (
+        "https://x/1",
+        "Machine Learning Engineer - Boston",
+        [],
+    )
+
+
+def test_a_group_whose_every_posting_needs_active_clearance_is_dropped(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+    ]
+    details = reveal_active("https://x/0", "https://x/1")
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    assert res.matches == []
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/0", "active clearance required"),
+        ("https://x/1", "active clearance required"),
+    ]
+
+
+def test_without_the_filter_details_clearance_keeps_the_group(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+    ]
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, details=reveal_active("https://x/0"))
+    )
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert (job.url, job.clearance, [v["url"] for v in job.variants]) == (
+        "https://x/0",
+        "active",
+        ["https://x/1"],
+    )
+
+
+def test_the_llm_settles_an_unclear_alternative_before_it_is_promoted(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+    ]
+
+    def details(job, params):
+        job.description = ACTIVE_TS if job.url == "https://x/0" else "Some clearance work."
+
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    backend = FakeBackend(
+        [{"id": 0, "match": True, "level": "entry", "category": "ML Engineer"}],
+        enrich=[{"id": 0, "materials": ["Resume"], "clearance": "active"}],
+    )
+    res = scan.scan_company(ACME, backend, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    assert res.matches == []  # the LLM found the Boston posting needs one too
+    assert [j.url for j, _ in res.filtered] == ["https://x/0", "https://x/1"]
+
+
+def test_a_promoted_posting_is_described_first_when_its_source_needs_it(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+        posting("Machine Learning Engineer", "Boston, MA"),
+    ]
+    calls = {}
+    texts = {"https://x/0": ACTIVE_TS, "https://x/1": "Build ML systems."}
+    monkeypatch.setattr(
+        scan, "registry",
+        fake_source(postings, describe=lambda job, params: texts[job.url], calls=calls),
+    )  # fmt: skip
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    # The list filter already sees Portsmouth's described text, so it never becomes the row.
+    (job,) = res.matches
+    assert (job.url, job.description) == ("https://x/1", "Build ML systems.")
+
+
+def test_a_promoted_undescribed_posting_gets_its_description(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+        posting("Machine Learning Engineer", "Boston, MA"),
+    ]
+    calls = {}
+
+    def describe(job, params):
+        return "Short."
+
+    monkeypatch.setattr(
+        scan, "registry",
+        fake_source(postings, describe=describe, details=reveal_active("https://x/0"),
+                    calls=calls),
+    )  # fmt: skip
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.description, job.clearance) == ("https://x/1", "Short. Full text.", "none")
+    assert calls["describe"] == ["Machine Learning Engineer"] * 2

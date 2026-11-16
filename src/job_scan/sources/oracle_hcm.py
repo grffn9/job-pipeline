@@ -13,6 +13,31 @@ from . import Source
 
 MAX_PER_QUERY = 200
 
+_WORKPLACE_CODES = {"ORA_ON_SITE": "onsite", "ORA_REMOTE": "remote", "ORA_HYBRID": "hybrid"}
+# WorkplaceType is the site's own label for the code (Dell shows ORA_REMOTE as "Field").
+_WORKPLACE_LABELS = {"onsite": "onsite", "remote": "remote", "hybrid": "hybrid"}
+
+
+def _workplace(r: dict) -> str:
+    if code := _WORKPLACE_CODES.get(r.get("WorkplaceTypeCode") or ""):
+        return code
+    label = "".join(c for c in str(r.get("WorkplaceType") or "").lower() if c.isalpha())
+    return _WORKPLACE_LABELS.get(label, "")
+
+
+def _places(r: dict) -> tuple[list[str], list[str]]:
+    """(extra locations, ISO2 countries) from the primary and secondary locations."""
+    primary = r.get("PrimaryLocation") or ""
+    extra: list[str] = []
+    countries = [r["PrimaryLocationCountry"]] if r.get("PrimaryLocationCountry") else []
+    for s in r.get("secondaryLocations") or []:
+        name, code = (s.get("Name") or "").strip(), s.get("CountryCode") or ""
+        if name and name != primary and name not in extra:
+            extra.append(name)
+        if code and code not in countries:
+            countries.append(code)
+    return extra, countries
+
 
 def fetch(params: dict, queries: list[str]) -> list[Job]:
     host, site = params["host"], params["site"]
@@ -34,6 +59,7 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
                 rid = str(r.get("Id"))
                 if rid in seen:
                     continue
+                extra, countries = _places(r)
                 seen[rid] = Job(
                     company="",
                     title=r.get("Title", "").strip(),
@@ -42,6 +68,9 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
                     description=r.get("ShortDescriptionStr") or "",
                     source="oracle_hcm",
                     job_id=f"ohcm:{site}:{rid}",
+                    extra_locations=extra,
+                    workplace=_workplace(r),
+                    countries=countries,
                 )
             if len(reqs) < 50:
                 break
@@ -72,4 +101,12 @@ def describe(job: Job, params: dict) -> str:
     )
 
 
-SOURCE = Source("oracle_hcm", fetch, ("host", "site"), describe=describe, searchable=True)
+def details(job: Job, params: dict) -> None:
+    """The list's short description hides pay and clearance text; use the full one."""
+    if full := describe(job, params).strip():
+        job.description = full
+
+
+SOURCE = Source(
+    "oracle_hcm", fetch, ("host", "site"), describe=describe, searchable=True, details=details
+)

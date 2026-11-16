@@ -7,16 +7,19 @@ import json
 import os
 import sqlite3
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
-from . import llm
+from . import llm, rank
+from . import prefs as prefs_file
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .db import DBError, JobDB, JobNotFound
 from .match import prefilter
 from .models import STATUSES
+from .prefs import Prefs, PrefsError
 from .scan import Result, scan_company
 from .sources import SEARCH_QUERIES, registry
 from .xlsx_io import export, import_xlsx
@@ -36,7 +39,19 @@ def _print(msg: str) -> None:
     print(msg, flush=True)
 
 
+def _prefs(args) -> Prefs:
+    """The prefs for this command: --prefs, else JOB_SCAN_PREFS, else prefs.yaml if present."""
+    return prefs_file.load(args.prefs, os.environ.get("JOB_SCAN_PREFS"), ROOT)
+
+
+def _dry_run_line(job, prefs: Prefs) -> str:
+    s = rank.summary(rank.record(job), prefs)
+    parts = [f"[{job.category}] {job.title}", s["where"], s["pay"], job.url]
+    return " — ".join(p for p in parts if p)
+
+
 def cmd_scan(args) -> int:
+    prefs = _prefs(args)  # once, here on the main thread, before anything is written
     companies = parse_checklist(Path(args.companies).read_text(encoding="utf-8"))
     if not companies:
         _print(f"No '- [ ] Company' items found in {args.companies}")
@@ -74,10 +89,12 @@ def cmd_scan(args) -> int:
     db = None if args.dry_run else _open_db(args, backup=True)
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
     totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0}
+    updated: list[int] = []
+    filtered: Counter[str] = Counter()
     all_results: list[Result] = []
     try:
         with ThreadPoolExecutor(args.workers) as pool:
-            futures = {pool.submit(scan_company, c, backend): c for c in chosen}
+            futures = {pool.submit(scan_company, c, backend, prefs): c for c in chosen}
             for fut in as_completed(futures):
                 res = fut.result()
                 all_results.append(res)
@@ -89,19 +106,23 @@ def cmd_scan(args) -> int:
                     _print(f"  ✗ {c.name}: {res.error}")
                     continue
                 totals["matches"] += len(res.matches)
+                filtered.update(reason for _, reason in res.filtered)
                 fde = sum(1 for j in res.matches if j.category == "FDE")
                 _print(
                     f"  ✓ {c.name}: {res.fetched} postings, {len(res.candidates)} candidates, "
                     f"{len(res.matches)} matches"
                     + (f" ({fde} FDE)" if fde else "")
+                    + (f", {len(res.filtered)} filtered" if res.filtered else "")
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
                     for j in res.matches:
-                        _print(f"      [{j.category}] {j.title} — {j.location} — {j.url}")
+                        _print(f"      {_dry_run_line(j, prefs)}")
                     continue
                 try:
-                    totals["added"] += db.add(res.matches, today)
+                    added = db.add(res.matches, today)
+                    totals["added"] += added.added
+                    updated.extend(added.updated)
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
@@ -112,10 +133,18 @@ def cmd_scan(args) -> int:
         if db is not None:
             db.close()
 
+    changed = (
+        f", {len(updated)} existing jobs updated ({', '.join(f'#{i}' for i in updated)})"
+        if updated
+        else ""
+    )
     _print(
         f"\nDone: {totals['companies']} companies, {totals['matches']} matches, "
-        f"{totals['added']} new jobs, {totals['errors']} errors. Reports: {run_dir}"
+        f"{totals['added']} new jobs{changed}, {totals['errors']} errors. Reports: {run_dir}"
     )
+    if filtered:
+        reasons = ", ".join(f"{n} {reason}" for reason, n in filtered.most_common())
+        _print(f"Filtered out {filtered.total()}: {reasons}")
     if backend is not None:
         _print(f"LLM usage: {backend.usage()}")
     fdes = [j for r in all_results for j in r.matches if j.category == "FDE"]
@@ -128,6 +157,7 @@ def cmd_scan(args) -> int:
 
 def _write_report(run_dir: Path, res: Result) -> None:
     safe = "".join(ch if ch.isalnum() else "-" for ch in res.company.name).strip("-")
+    filtered = {id(j) for j, _ in res.filtered}
     data = {
         "company": res.company.name,
         "source": res.company.source,
@@ -135,6 +165,16 @@ def _write_report(run_dir: Path, res: Result) -> None:
         "error": res.error,
         "notes": res.notes,
         "matches": [asdict(j) | {"description": j.description[:500]} for j in res.matches],
+        "filtered": [
+            {
+                "title": j.title,
+                "location": j.location,
+                "extra_locations": j.extra_locations,
+                "reason": reason,
+                "url": j.url,
+            }
+            for j, reason in res.filtered
+        ],
         "rejected": [
             {
                 "title": j.title,
@@ -144,7 +184,7 @@ def _write_report(run_dir: Path, res: Result) -> None:
                 "url": j.url,
             }
             for j in res.candidates
-            if j not in res.matches
+            if j not in res.matches and id(j) not in filtered  # listed under "filtered"
         ],
     }
     (run_dir / f"{safe}.json").write_text(json.dumps(data, indent=1), encoding="utf-8")
@@ -227,19 +267,34 @@ def _open_db(args, backup: bool = False, create: bool = True) -> JobDB:
     return JobDB(_db_path(args), backup_dir=backup_dir, create=create, timeout=DB_TIMEOUT)
 
 
-def _fmt(r: dict) -> str:
-    when = f" · submitted {r['submitted']}" if r["submitted"] else ""
-    return (
-        f"{r['id']:>5}  {r['status']:<12} [{r['category'] or '-'}] {r['title']} — "
-        f"{r['company']} — {r['url'] or '(no link)'}{when}"
-    )
+def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str:
+    """One job line; with prefs it also shows where (place and tier) and pay."""
+    parts = [f"[{r['category'] or '-'}] {r['title']}", r["company"]]
+    if prefs is not None:
+        s = rank.summary(r, prefs)
+        parts += [s["where"], s["pay"]]
+    parts.append(r["url"] or "(no link)")
+    line = f"{r['id']:>5}  {r['status']:<12} " + " — ".join(p for p in parts if p)
+    if similar:
+        line += f" · similar to #{similar}"
+    if r["submitted"]:
+        line += f" · submitted {r['submitted']}"
+    return line
+
+
+def _ranked(args, prefs: Prefs) -> list[dict]:
+    """The matching rows best first, at most --max-per-company per company."""
+    with _open_db(args, create=False) as db:
+        rows = db.list(company=args.company, category=args.category, status=args.status)
+    return rank.rank_rows(rows, prefs, args.max_per_company)
 
 
 def cmd_list(args) -> int:
-    with _open_db(args, create=False) as db:
-        rows = db.list(company=args.company, category=args.category, status=args.status)
+    prefs = _prefs(args)
+    rows = _ranked(args, prefs)
+    marks = rank.similar_to(rows)
     for r in rows:
-        _print(_fmt(r))
+        _print(_fmt(r, prefs, marks.get(r["id"])))
     _print(f"{len(rows)} jobs")
     return 0
 
@@ -265,9 +320,8 @@ def cmd_update(args) -> int:
 
 
 def cmd_export(args) -> int:
-    with _open_db(args, create=False) as db:
-        rows = db.list(company=args.company, category=args.category, status=args.status)
-    n = export(rows, Path(args.file))
+    prefs = _prefs(args)
+    n = export(_ranked(args, prefs), Path(args.file), prefs)
     _print(f"Exported {n} jobs to {args.file}")
     return 0
 
@@ -290,13 +344,48 @@ def cmd_import_xlsx(args) -> int:
     return 0
 
 
+def cmd_build_commute(args) -> int:
+    """Draft the commute tier table around --home with a web-browsing LLM, into the prefs file."""
+    if args.llm.strip().lower() == "none":
+        raise llm.LLMError(
+            "build-commute looks up drive times on the web; use --llm with copilot or claude"
+        )
+    chain = llm.Chain.parse(args.llm, args.model)
+    path, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_SCAN_PREFS"), ROOT)
+    if path.exists() and not args.force:  # refuse before a slow web-browsing call
+        try:
+            existing = prefs_file.load_prefs(path)
+        except PrefsError:
+            existing = None  # dump_commute below gives the precise error
+        if existing is not None and existing.commute:
+            raise PrefsError(f"{path.name} already has a commute table; use --force to replace it")
+    tiers = llm.draft_commute(args.home, chain)
+    prefs_file.dump_commute(path, args.home.strip(), tiers, args.force)
+    sizes = ", ".join(f"{name}: {len(places)}" for name, places in tiers.items())
+    _print(f"Commute tiers around {args.home.strip()} ({sizes}) written to {path}")
+    _print(f"LLM usage: {chain.usage()}")
+    return 0
+
+
 DB_HELP = "job database (default: JOB_SCAN_DB from .env, else jobs.db)"
+PREFS_HELP = "prefs file (default: JOB_SCAN_PREFS from .env, else prefs.yaml if present)"
+
+
+def _positive(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more, not {n}")
+    return n
 
 
 def _filters(p: argparse.ArgumentParser) -> None:
     p.add_argument("--company", help="company name contains this text")
     p.add_argument("--category", help="category contains this text, e.g. FDE")
     p.add_argument("--status", choices=STATUSES)
+    p.add_argument(
+        "--max-per-company", type=_positive, metavar="N", help="only the best N jobs per company"
+    )
+    p.add_argument("--prefs", help=PREFS_HELP)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -320,6 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rescan", action="store_true", help="include companies already ticked")
     s.add_argument("--dry-run", action="store_true", help="print matches; don't touch the database")
     s.add_argument("--no-tick", action="store_true", help="don't tick companies in the checklist")
+    s.add_argument("--prefs", help=PREFS_HELP)
     s.set_defaults(func=cmd_scan)
 
     pr = sub.add_parser("probe", help="test one source, e.g. probe greenhouse board=anthropic")
@@ -328,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--query")
     pr.set_defaults(func=cmd_probe)
 
-    ls = sub.add_parser("list", help="show jobs in the database, FDE first")
+    ls = sub.add_parser("list", help="show jobs in the database, best first (see prefs.yaml)")
     _filters(ls)
     ls.add_argument("--db", help=DB_HELP)
     ls.set_defaults(func=cmd_list)
@@ -358,6 +448,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     im.add_argument("--db", help=DB_HELP)
     im.set_defaults(func=cmd_import_xlsx)
+
+    pf = sub.add_parser("prefs", help="manage your prefs file")
+    pfs = pf.add_subparsers(dest="prefs_cmd", required=True)
+    bc = pfs.add_parser(
+        "build-commute", help="draft the commute tiers around your home with a web-browsing LLM"
+    )
+    bc.add_argument("--home", required=True, help="your town, e.g. 'Arden, ME'")
+    bc.add_argument("--force", action="store_true", help="replace an existing commute table")
+    bc.add_argument(
+        "--llm",
+        default=llm.DEFAULT_CHAIN,
+        help=f"LLM fallback order (default {llm.DEFAULT_CHAIN}); needs copilot or claude",
+    )
+    bc.add_argument("--model", help="model for the first LLM in the chain")
+    bc.add_argument("--prefs", help=PREFS_HELP)
+    bc.set_defaults(func=cmd_build_commute)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default="companies.md")

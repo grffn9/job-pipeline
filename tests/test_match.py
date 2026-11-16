@@ -1,6 +1,13 @@
 import pytest
 
-from job_scan.match import prefilter, rule_category, rule_deadline, rule_materials
+from job_scan.match import (
+    clearance_snippets,
+    clearance_status,
+    prefilter,
+    rule_category,
+    rule_deadline,
+    rule_materials,
+)
 from job_scan.models import Job
 
 
@@ -66,7 +73,376 @@ def test_rule_category(title, category):
 def test_rule_materials_and_deadline():
     desc = (
         "Please attach a cover letter and unofficial transcript. Applications due by March 3, 2027."
+        " An active security clearance is required."
     )
     assert rule_materials(desc) == ["Resume", "Cover Letter", "Transcript"]
     assert rule_deadline(desc) == "March 3, 2027"
     assert rule_deadline("Start date: June 2027") == ""
+
+
+@pytest.mark.parametrize(
+    "desc",
+    [
+        "Must hold an active security clearance. Clearance required for start.",
+        "Active TS/SCI required.",
+        "Active Secret clearance preferred.",
+    ],
+)
+def test_rule_materials_never_lists_security_clearance(desc):
+    # Clearance is eligibility, not an application material; clearance_status() handles it.
+    assert rule_materials(desc) == ["Resume"]
+
+
+# Real phrasings from runs/2026-11-14/*.json.
+GD_TS_SCI = (
+    "Type of Requisition:\nRegular\nClearance Level Must Currently Possess:\nTop Secret/SCI\n"
+    "Clearance Level Must Be Able to Obtain:\nTop Secret SCI + Polygraph\n"
+    "Public Trust/Other Required:\nNone\nJob Family:\nData Science and Data Engineering"
+)
+RTX_NONE = (
+    "U.S. citizenship is required, as only U.S. citizens are authorized to access information "
+    "under this program/contract.\nSecurity Clearance Type: \nNone/Not Required\n"
+    "Security Clearance Status: \nNot Required\nAt RTX, the world's largest aerospace and defense "
+    "company, 185,000 great minds are united by purpose"
+)
+NG_START_YES = (
+    "RELOCATION ASSISTANCE: Relocation assistance may be available\n"
+    "CLEARANCE REQUIRED FOR START: Yes\nCLEARANCE TYPE: Top Secret\nTRAVEL: Yes, 10% of the Time\n"
+    "Description\nAt Northrop Grumman, our employees have incredible opportunities"
+)
+NG_START_NO = (
+    "RELOCATION ASSISTANCE: No relocation assistance available\n"
+    "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: Secret\nTRAVEL: No\n"
+    "Description\nAt Northrop Grumman, our employees have incredible opportunities"
+)
+NG_UK_SC = (
+    "Job Title: AI Product Engineer\nRequisition ID: R10254834\nLocation: Cheltenham, UK\n"
+    "Salary: £50,000 - £70,000\nClearance Type: Eligible for SC\nWhat's your possible?"
+)
+AMAZON_TS = (
+    "This position requires that the candidate selected be a US Citizen and currently possess "
+    "and maintain an active Top Secret security clearance with SCI or higher.\n"
+    "A Forward Deployed Engineer II (FDE II) embeds directly inside a strategic enterprise customer"
+)
+DATABRICKS_SECRET = (
+    "PLEASE NOTE: \nDue to federal contract requirements and client site access obligations, "
+    "U.S. citizenship and eligibility for a U.S. government secret clearance are required to "
+    "access classified information. The position is based in the Washington, D.C., Maryland, or "
+    "Virginia metropolitan area and includes periodic on‑site work and client collaboration. "
+    "Candidates with an active Secret or higher clearance are strongly encouraged to apply."
+)
+GOOGLE_TS_POLY = (
+    "Requires two years of software engineering experience, US citizenship, and an active "
+    "Top Secret/SCI clearance with current polygraph."
+)
+LOCKHEED_SECRET = (
+    "Requires AI/ML programming experience, Linux and DevOps familiarity, communications-protocol "
+    "knowledge, and an active Secret clearance."
+)
+LOCKHEED_ELIGIBLE = (
+    "Requires Python, Linux, containerization experience, and eligibility for a Secret "
+    "clearance, with up to 25% travel."
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Build agents with Python. Hybrid in Boston.",
+        RTX_NONE,
+        "Clearance Type: None",
+        "No security clearance is required for this role.",
+        "This role does not require a clearance.",
+    ],
+)
+def test_clearance_none(text):
+    assert clearance_status(text) == "none"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        GD_TS_SCI,
+        NG_START_YES,
+        AMAZON_TS,
+        GOOGLE_TS_POLY,
+        LOCKHEED_SECRET,
+        "Requires one year of relevant experience, familiarity with RAG and agentic tools, and an "
+        "active security clearance.",
+        "Active TS/SCI required.",
+        "Active TS/SCI is required.",
+        "Candidates must hold an active Secret clearance.",
+        "You must possess an active TS/SCI with polygraph.",
+        "Existing Top Secret clearance required.",
+        "Current DoD Secret clearance is required.",
+        "Security Clearance Status: \nActive and existing security clearance required on day 1",
+    ],
+)
+def test_clearance_active(text):
+    assert clearance_status(text) == "active"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        NG_START_NO,
+        NG_UK_SC,
+        DATABRICKS_SECRET,
+        LOCKHEED_ELIGIBLE,
+        "Candidates must have the ability to obtain a Secret clearance.",
+        "Must be able to obtain and maintain a Top Secret clearance.",
+        "US citizens eligible to obtain a security clearance.",
+        "Must be willing to undergo a government background investigation for a clearance.",
+        "If you don't hold a clearance today, we will sponsor you.",
+        "This role offers sponsorship for a Top Secret clearance.",
+        "We will assist you in obtaining a clearance.",
+        "Active Secret clearance preferred.",
+        "An active TS/SCI is a plus.",
+        "Active security clearance is nice to have.",
+        "Security Clearance Status: \nActive and existing security clearance required after day 1",
+        # Active-required and obtainable language together: keep the job.
+        "Must hold an active Secret clearance or be able to obtain one.",
+        "Requires an active TS/SCI clearance; we will sponsor candidates who are eligible.",
+    ],
+)
+def test_clearance_obtainable(text):
+    assert clearance_status(text) == "obtainable"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This position may require a security clearance.",
+        "US citizenship required. Work supports national security programs requiring clearance.",
+        "U.S. citizenship is required. Top Secret clearance required.",
+        "Clearance Type: Secret",
+        "Preferred qualifications:\n- Active TS/SCI clearance",
+        "This role may require an active clearance.",
+    ],
+)
+def test_clearance_unclear(text):
+    assert clearance_status(text) == "unclear"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We will sponsor your conference travel and you will obtain it quickly.",
+        "Ability to obtain buy-in from stakeholders; you'll get it done.",
+        "Offers are subject to a background investigation.",
+        "We will sponsor H-1B visas for this role.",
+    ],
+)
+def test_obtainable_language_without_clearance_is_none(text):
+    assert clearance_status(text) == "none"
+
+
+def test_clearance_negations_are_not_active():
+    assert clearance_status("An active clearance is not required.") == "none"
+    assert clearance_status("This role does not require an active clearance.") == "none"
+    assert clearance_status("No active clearance required.") == "none"
+
+
+def test_visa_sponsorship_is_not_clearance_sponsorship():
+    assert clearance_status("No clearance required. We can sponsor work authorization.") == "none"
+    assert clearance_status("No clearance required. We will sponsor an H-1B.") == "none"
+
+
+@pytest.mark.parametrize(
+    "text,status",
+    [
+        (GD_TS_SCI.replace("Possess:\nTop Secret/SCI", "Possess:\nNone"), "obtainable"),
+        (
+            "Clearance Level Must Currently Possess:\nNone\n"
+            "Clearance Level Must Be Able to Obtain:\nNone\nPublic Trust/Other Required:\nNone",
+            "none",
+        ),
+        ("CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: None\nTRAVEL: No", "none"),
+        # Fields beat prose: GD's "able to obtain" is an upgrade on top of what you must hold.
+        (GD_TS_SCI + "\nMust be able to obtain a polygraph.", "active"),
+    ],
+)
+def test_clearance_structured_fields(text, status):
+    assert clearance_status(text) == status
+
+
+def test_clearance_snippets_empty_without_mention():
+    assert clearance_snippets("Build agents with Python. Hybrid in Boston.") == ""
+    assert clearance_snippets("") == ""
+
+
+def test_clearance_snippets_keep_field_values_and_drop_unrelated_text():
+    filler = "We value curiosity and teamwork. " * 20
+    out = clearance_snippets(filler + GD_TS_SCI + "\n" + filler)
+    assert "Clearance Level Must Currently Possess: Top Secret/SCI" in out
+    assert "Top Secret SCI + Polygraph" in out
+    assert "curiosity" not in out
+
+
+def test_clearance_snippets_include_neighbouring_sentence():
+    out = clearance_snippets(
+        "Intro about the team. This role supports a federal customer. "
+        "An active TS/SCI is required. Free snacks are available. Unrelated closing line."
+    )
+    assert "This role supports a federal customer." in out
+    assert "An active TS/SCI is required." in out
+    assert "Free snacks are available." in out
+    assert "Intro about the team" not in out
+    assert "Unrelated closing line" not in out
+
+
+def test_clearance_snippets_join_separate_mentions_and_respect_limit():
+    filler = " ".join(f"Filler sentence {i}." for i in range(30))
+    text = "Clearance one is needed. " + filler + " Polygraph two is needed."
+    out = clearance_snippets(text)
+    assert "Clearance one" in out and "Polygraph two" in out
+    assert "Filler sentence 10." not in out
+    long = " ".join(f"Active clearance sentence {i}." for i in range(200))
+    assert len(clearance_snippets(long, limit=300)) <= 300
+
+
+# Review edge cases. Lockheed Martin's standard footer on clearance postings, required or not.
+LOCKHEED_FOOTER = (
+    "This position requires a government security clearance, you must be a US Citizen for "
+    "consideration.\nClearance Level: Secret\nApplicants selected will be subject to a government "
+    "security investigation and must meet eligibility requirements for access to classified "
+    "information."
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Currently possesses and is able to maintain an active U.S. Top Secret security clearance.",
+        "Active TS/SCI with Full Scope Polygraph required.",
+        "Must be a U.S. Citizen with an active Secret clearance.",
+        "Required: Active TS/SCI clearance, Security+ certification preferred",
+        # Boilerplate about investigations or unrelated sponsoring/obtaining is not sponsorship.
+        "Basic Qualifications:\n- Active Secret clearance required\n- Python\n" + LOCKHEED_FOOTER,
+        "Must hold an active TS/SCI. We will sponsor relocation.",
+        "Active TS/SCI required. Free lunch and one gym membership you will obtain on day one.",
+        # Sponsorship that is ruled out.
+        "Must hold an active Top Secret clearance; clearance sponsorship is not available.",
+        "Must hold an active Top Secret clearance; no clearance sponsorship.",
+        "Must hold an active TS clearance and must not require sponsorship for a clearance.",
+        # Requisition fields flattened onto one line.
+        "Clearance Level Must Currently Possess: Top Secret/SCI Clearance Level Must Be Able to "
+        "Obtain: Top Secret SCI + Polygraph Public Trust/Other Required: None",
+        "CLEARANCE REQUIRED FOR START: Yes CLEARANCE TYPE: Top Secret TRAVEL: Yes",
+    ],
+)
+def test_clearance_active_edge_cases(text):
+    assert clearance_status(text) == "active"
+
+
+def test_clearance_flattened_fields_not_required_at_start():
+    flat = "CLEARANCE REQUIRED FOR START: No CLEARANCE TYPE: Secret TRAVEL: No"
+    assert clearance_status(flat) == "obtainable"
+
+
+def test_clearance_lockheed_footer_alone_is_unclear():
+    # Says a clearance is needed but not whether it must be held at start: the LLM decides.
+    assert clearance_status(LOCKHEED_FOOTER) == "unclear"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This role does not require an active Top Secret clearance.",
+        "You do not need to hold a current clearance.",
+    ],
+)
+def test_clearance_negated_requirement_is_none(text):
+    assert clearance_status(text) == "none"
+
+
+def test_clearance_snippets_keep_the_mention_in_one_long_line():
+    text = "word " * 1000 + "an active TS/SCI clearance is required " + "word " * 1000
+    out = clearance_snippets(text, limit=300)
+    assert "TS/SCI clearance" in out
+    assert len(out) <= 300
+
+
+def test_clearance_snippets_long_neighbour_does_not_crowd_out_later_mentions():
+    text = (
+        "Benefits " + "and perks " * 400 + "\nSecret clearance one.\nFiller A.\nFiller B.\n"
+        "Filler C.\nPolygraph two."
+    )
+    out = clearance_snippets(text)
+    assert "Secret clearance one." in out and "Polygraph two." in out
+    assert len(out) <= 1500
+
+
+# An obtain/eligibility phrase added on top of a held clearance does not relax it; one offered
+# as an alternative does.
+@pytest.mark.parametrize(
+    "text,status",
+    [
+        (
+            "What We Require: Active Top Secret Clearance with eligibility and willingness to "
+            "obtain SCI",
+            "active",
+        ),
+        ("Must hold an active Secret clearance with the ability to obtain TS/SCI.", "active"),
+        ("Active TS clearance plus willingness to obtain SCI is required.", "active"),
+        # A bare list item under a "What We Require" heading: not obtainable, so the LLM decides.
+        (
+            "What We Require:\n<li>&nbsp;Active Top Secret Clearance with eligibility and "
+            "willingness to obtain SCI.</li>",
+            "unclear",
+        ),
+        (
+            "Active Top Secret clearance or eligibility and willingness to obtain one.",
+            "obtainable",
+        ),
+        (
+            "Active TS clearance with polygraph, or willingness to obtain a TS clearance.",
+            "obtainable",
+        ),
+        (
+            "Active TS clearance with SCI required.\nCandidates eligible to obtain a clearance "
+            "will also be considered.",
+            "obtainable",
+        ),
+    ],
+)
+def test_clearance_add_on_versus_alternative(text, status):
+    assert clearance_status(text) == status
+
+
+# A held clearance required in one sentence/line still stands when another only asks for a
+# further (upgraded) clearance; an obtain phrase there relaxes it only as an explicit alternative.
+@pytest.mark.parametrize(
+    "text,status",
+    [
+        (
+            "Active Secret clearance required at start.\n"
+            "Must be able to obtain a Top Secret clearance.",
+            "active",
+        ),
+        (
+            "Must be able to obtain a Top Secret clearance.\n"
+            "Active Secret clearance required at start.",
+            "active",
+        ),
+        ("Must hold an active Secret clearance. Active TS/SCI preferred.", "active"),
+        ("Must hold an active Secret clearance. We will sponsor your TS/SCI upgrade.", "active"),
+        (
+            "Must hold an active Secret clearance.\n"
+            "Candidates who do not hold one must be able to obtain a Secret clearance.",
+            "obtainable",
+        ),
+        (
+            "Active TS/SCI clearance required.\n"
+            "Alternatively, candidates able to obtain a TS/SCI clearance will be considered.",
+            "obtainable",
+        ),
+        (
+            "Must hold an active Secret clearance.\nWe will assist you in obtaining one.",
+            "obtainable",
+        ),
+    ],
+)
+def test_clearance_held_requirement_spans_sentences(text, status):
+    assert clearance_status(text) == status

@@ -1,0 +1,583 @@
+"""Source parsers, fed payloads that copy each API's real field names (checked live)."""
+
+import json
+
+import pytest
+
+from job_scan.comp import Pay
+from job_scan.http import FetchError
+from job_scan.location import judge
+from job_scan.models import Job
+from job_scan.prefs import Prefs
+from job_scan.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
+
+
+class FakeHTTP:
+    """Stands in for get_json/post_json: returns canned payloads and records each call."""
+
+    def __init__(self, *replies):
+        self.replies, self.calls = list(replies), []
+
+    def __call__(self, url, params=None, headers=None):
+        self.calls.append((url, params))
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+# ---------------------------------------------------------------- ashby
+
+ASHBY_COMP = {
+    "compensationTierSummary": "$207K – $285K • Offers Equity",
+    "compensationTiers": [
+        {
+            "title": None,
+            "components": [
+                {
+                    "compensationType": "Salary",
+                    "interval": "1 YEAR",
+                    "currencyCode": "USD",
+                    "minValue": 207000,
+                    "maxValue": 285000,
+                },
+                {
+                    "compensationType": "EquityCashValue",
+                    "interval": "1 YEAR",
+                    "currencyCode": "USD",
+                    "minValue": None,
+                    "maxValue": None,
+                },
+            ],
+        }
+    ],
+    "summaryComponents": [],
+}
+
+
+def ashby_job(**kw):
+    j = {
+        "id": "abc",
+        "title": "Forward Deployed Engineer ",
+        "jobUrl": "https://jobs.ashbyhq.com/openai/abc",
+        "location": "San Francisco",
+        "isListed": True,
+        "isRemote": True,
+        "workplaceType": "Hybrid",
+        "descriptionPlain": "Build things.",
+        "address": {
+            "postalAddress": {
+                "addressRegion": "California",
+                "addressCountry": "United States",
+                "addressLocality": "San Francisco",
+            }
+        },
+        "secondaryLocations": [
+            {
+                "location": "London, UK",
+                "address": {
+                    "postalAddress": {
+                        "addressRegion": "Greater London",
+                        "addressCountry": "United Kingdom",
+                        "addressLocality": "London",
+                    }
+                },
+            }
+        ],
+        "compensation": ASHBY_COMP,
+    }
+    j.update(kw)
+    return j
+
+
+def test_ashby_requests_compensation_and_reads_structured_fields(monkeypatch):
+    fake = FakeHTTP({"jobs": [ashby_job()]})
+    monkeypatch.setattr(ashby, "get_json", fake)
+    [job] = ashby.fetch({"org": "openai"}, [])
+    assert fake.calls[0][1] == {"includeCompensation": "true"}
+    assert job.title == "Forward Deployed Engineer"
+    assert job.location == "San Francisco"  # Hybrid + isRemote: no "(Remote)" suffix
+    assert job.workplace == "hybrid"
+    assert job.countries == ["US", "GB"]
+    assert job.extra_locations == ["London, UK"]
+    assert job.pays == [Pay(207000, 285000, basis="structured", has_equity=True)]
+
+
+@pytest.mark.parametrize(
+    ("workplace_type", "is_remote", "location", "workplace"),
+    [
+        (None, True, "New York (Remote)", ""),
+        ("Remote", True, "New York", "remote"),
+        ("OnSite", False, "New York", "onsite"),
+        (None, False, "New York", ""),
+    ],
+)
+def test_ashby_remote_suffix_only_when_workplace_type_missing(
+    monkeypatch, workplace_type, is_remote, location, workplace
+):
+    raw = ashby_job(location="New York", workplaceType=workplace_type, isRemote=is_remote)
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP({"jobs": [raw]}))
+    [job] = ashby.fetch({"org": "openai"}, [])
+    assert (job.location, job.workplace) == (location, workplace)
+
+
+def test_ashby_tolerates_missing_address_compensation_and_unknown_countries(monkeypatch):
+    raw = ashby_job(
+        address={"postalAddress": {"addressCountry": "Atlantis"}},
+        secondaryLocations=None,
+        compensation=None,
+    )
+    raw.pop("workplaceType")
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP({"jobs": [raw, ashby_job(isListed=False)]}))
+    [job] = ashby.fetch({"org": "openai"}, [])
+    assert (job.countries, job.extra_locations, job.pays) == ([], [], [])
+
+
+@pytest.mark.parametrize(
+    ("country", "code"),
+    [("Belgium", "BE"), ("Ukraine", "UA"), ("Austria", "AT"), ("Saudi Arabia", "SA"),
+     ("Taiwan", "TW"), ("European Union", ""), (None, "")],
+)  # fmt: skip
+def test_ashby_country_names_seen_on_live_boards(monkeypatch, country, code):
+    # Values seen live on the mistral.ai, cohere, shield and snowflake boards.
+    raw = ashby_job(address={"postalAddress": {"addressCountry": country}}, secondaryLocations=None)
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP({"jobs": [raw]}))
+    [job] = ashby.fetch({"org": "mistral.ai"}, [])
+    assert job.countries == ([code] if code else [])
+
+
+# ---------------------------------------------------------------- greenhouse
+
+GH_DETAIL = {
+    "id": 5456619008,
+    "questions": [
+        {"label": "Resume/CV", "required": True},
+        {"label": "Cover Letter", "required": False},
+        {"label": "LinkedIn Profile", "required": False},
+    ],
+    "pay_input_ranges": [
+        {
+            "min_cents": 19000000,
+            "max_cents": 23000000,
+            "currency_type": "USD",
+            "title": "Annual Salary:",
+            "blurb": "<p>The annual compensation range for this role is listed below.</p>",
+        }
+    ],
+}
+
+
+def gh_job():
+    return Job("Anthropic", "FDE", "u", source="greenhouse", job_id="gh:anthropic:5456619008")
+
+
+def test_greenhouse_details_reads_form_and_pay_in_one_request(monkeypatch):
+    fake = FakeHTTP(GH_DETAIL)
+    monkeypatch.setattr(greenhouse, "get_json", fake)
+    job = gh_job()
+    assert greenhouse.details(job, {"board": "anthropic"}) is None
+    [(url, params)] = fake.calls
+    assert url == "https://boards-api.greenhouse.io/v1/boards/anthropic/jobs/5456619008"
+    assert params == {"questions": "true", "pay_transparency": "true"}
+    assert job.materials == ["Resume", "Cover Letter (optional)"]
+    assert job.pays == [Pay(190000, 230000, basis="structured", location="Annual Salary:")]
+
+
+def test_greenhouse_details_without_form_or_pay_leaves_job_alone(monkeypatch):
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP({"id": 1, "questions": []}))
+    job = gh_job()
+    job.materials = ["Resume"]
+    greenhouse.details(job, {"board": "anthropic"})
+    assert (job.materials, job.pays) == (["Resume"], [])
+
+
+def test_greenhouse_details_failure_leaves_job_alone(monkeypatch):
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(FetchError("HTTP 404")))
+    job = gh_job()
+    job.materials = ["Resume"]
+    assert greenhouse.details(job, {"board": "anthropic"}) is None
+    assert (job.materials, job.pays) == (["Resume"], [])
+
+
+def test_greenhouse_source_uses_details_hook_not_materials():
+    assert greenhouse.SOURCE.details is greenhouse.details
+    assert greenhouse.SOURCE.materials is None
+
+
+@pytest.mark.parametrize(
+    ("value", "workplace"),
+    [("On-Site", "onsite"), ("Remote", "remote"), ("Hybrid (Travel-Required)", "hybrid"),
+     (None, "")],
+)  # fmt: skip
+def test_greenhouse_workplace_from_location_type_metadata(monkeypatch, value, workplace):
+    raw = {
+        "id": 1,
+        "title": "FDE",
+        "absolute_url": "https://job-boards.greenhouse.io/anthropic/jobs/1",
+        "location": {"name": "San Francisco, CA | Seattle, WA"},
+        "content": "&lt;p&gt;Hi&lt;/p&gt;",
+        "metadata": [
+            {"id": 9, "name": "Employment Type", "value": "Full-time"},
+            {"id": 4036944008, "name": "Location Type", "value": value},
+        ],
+    }
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP({"jobs": [raw]}))
+    [job] = greenhouse.fetch({"board": "anthropic"}, [])
+    assert job.workplace == workplace
+    assert job.description == "Hi"
+
+
+# ---------------------------------------------------------------- lever
+
+
+def lever_posting(**kw):
+    p = {
+        "id": "p1",
+        "text": "Forward Deployed Engineer",
+        "hostedUrl": "https://jobs.lever.co/palantir/p1",
+        "categories": {
+            "commitment": "Full-time",
+            "location": "New York, NY",
+            "team": "Dev",
+            "allLocations": ["New York, NY", "Washington, D.C.", "New York, NY"],
+        },
+        "country": "US",
+        "workplaceType": "hybrid",
+        "descriptionPlain": "Deploy.",
+        "lists": [],
+        "salaryRange": {"interval": "per-year-salary", "min": 90000, "max": 120000,
+                        "currency": "USD"},
+    }  # fmt: skip
+    p.update(kw)
+    return p
+
+
+def test_lever_reads_workplace_country_locations_and_salary(monkeypatch):
+    monkeypatch.setattr(lever, "get_json", FakeHTTP([lever_posting()]))
+    [job] = lever.fetch({"site": "palantir"}, [])
+    assert job.location == "New York, NY"
+    assert job.workplace == "hybrid"
+    assert job.countries == ["US"]
+    assert job.extra_locations == ["Washington, D.C."]
+    assert job.pays == [Pay(90000, 120000, basis="structured")]
+
+
+def test_lever_unspecified_fields_stay_empty(monkeypatch):
+    raw = lever_posting(workplaceType="unspecified", country=None, salaryRange=None)
+    monkeypatch.setattr(lever, "get_json", FakeHTTP([raw]))
+    [job] = lever.fetch({"site": "palantir"}, [])
+    assert (job.workplace, job.countries, job.pays) == ("", [], [])
+
+
+# ---------------------------------------------------------------- workday
+
+US = {"descriptor": "United States of America", "id": "bc33"}
+
+
+def wd_info(**kw):
+    info = {
+        "title": "AI Engineer",
+        "jobDescription": "<p>Build <b>AI</b>.</p>",
+        "location": "Quincy, Massachusetts",
+        "additionalLocations": ["Princeton, New Jersey", "Quincy, Massachusetts", "Austin, Texas"],
+        "country": US,
+        "jobRequisitionLocation": {
+            "descriptor": "Quincy, Massachusetts",
+            "country": {**US, "alpha2Code": "US"},
+        },
+    }
+    info.update(kw)
+    return {"jobPostingInfo": info}
+
+
+WD_PARAMS = {"host": "statestreet.wd1.myworkdayjobs.com", "tenant": "statestreet", "site": "Global"}
+
+
+def wd_job():
+    return Job(
+        "State Street",
+        "AI Engineer",
+        "u",
+        location="3 Locations",
+        source="workday",
+        job_id="wd:statestreet:/job/Quincy/AI-Engineer_R1",
+        extra_locations=["2 Locations", "Boston, Massachusetts"],
+    )
+
+
+def test_workday_describe_resolves_n_locations_and_reads_country(monkeypatch):
+    fake = FakeHTTP(wd_info())
+    monkeypatch.setattr(workday, "get_json", fake)
+    job = wd_job()
+    assert workday.describe(job, WD_PARAMS) == "Build AI."
+    assert fake.calls[0][0] == (
+        "https://statestreet.wd1.myworkdayjobs.com/wday/cxs/statestreet/Global"
+        "/job/Quincy/AI-Engineer_R1"
+    )
+    assert job.location == "Quincy, Massachusetts"
+    assert job.extra_locations == [
+        "Boston, Massachusetts",
+        "Princeton, New Jersey",
+        "Austin, Texas",
+    ]
+    assert job.countries == ["US"]
+    assert job.workplace == ""  # most tenants leave remoteType out
+
+
+@pytest.mark.parametrize(
+    ("remote_type", "workplace"),
+    [
+        ("Onsite Required", "onsite"),
+        ("Hybrid Available", "hybrid"),
+        ("Remote Available", "remote"),
+        ("Hybrid", "hybrid"),
+        ("Office - Flexible", "hybrid"),
+        ("Office Tech-Flexible", "hybrid"),
+        ("Office - Based", "onsite"),
+        ("Remote Home-Based", "remote"),
+        ("Fully Remote", "remote"),
+        ("On-site", "onsite"),
+        ("Non-Remote", ""),
+        ("Not Remote - Onsite", "onsite"),
+        ("No Remote / Hybrid", "hybrid"),
+        (None, ""),
+    ],
+)
+def test_workday_workplace_from_remote_type(monkeypatch, remote_type, workplace):
+    monkeypatch.setattr(workday, "get_json", FakeHTTP(wd_info(remoteType=remote_type)))
+    job = wd_job()
+    workday.describe(job, WD_PARAMS)
+    assert job.workplace == workplace
+
+
+def test_workday_country_falls_back_to_descriptor(monkeypatch):
+    info = wd_info(
+        location="Toronto, Canada",
+        additionalLocations=None,
+        country={"descriptor": "Canada", "id": "a30a"},
+        jobRequisitionLocation={"descriptor": "Toronto, CAN"},
+    )
+    monkeypatch.setattr(workday, "get_json", FakeHTTP(info))
+    job = wd_job()
+    workday.describe(job, WD_PARAMS)
+    assert (job.location, job.countries) == ("Toronto, Canada", ["CA"])
+    assert job.extra_locations == ["Boston, Massachusetts"]
+
+
+def test_workday_country_descriptor_beyond_common_names(monkeypatch):
+    info = wd_info(
+        location="Brussels",
+        country={"descriptor": "Belgium", "id": "x"},
+        jobRequisitionLocation={"descriptor": "Brussels"},
+    )
+    monkeypatch.setattr(workday, "get_json", FakeHTTP(info))
+    job = wd_job()
+    workday.describe(job, WD_PARAMS)
+    assert job.countries == ["BE"]
+
+
+def test_workday_describe_failure_leaves_job_alone(monkeypatch):
+    monkeypatch.setattr(workday, "get_json", FakeHTTP(FetchError("HTTP 500")))
+    job = wd_job()
+    assert workday.describe(job, WD_PARAMS) == ""
+    assert (job.location, job.countries) == ("3 Locations", [])
+
+
+# ---------------------------------------------------------------- amazon
+
+
+def amazon_loc(kind, location, iso2, iso3):
+    return json.dumps(
+        {"type": kind, "location": location, "countryIso2a": iso2, "countryIso3a": iso3}
+    )
+
+
+def amazon_job(**kw):
+    j = {
+        "id_icims": "10595562",
+        "title": "Machine Learning Engineer",
+        "job_path": "/en/jobs/10595562/machine-learning-engineer",
+        "location": "US, WA, Seattle",
+        "normalized_location": "Seattle, Washington, USA",
+        "country_code": "USA",
+        "description": "<p>Ads ML.</p>",
+        "basic_qualifications": "- 3+ years",
+        "preferred_qualifications": (
+            "<p>Our compensation reflects the cost of labor across several US geographic markets."
+            "</p><br/><br/>USA, NY, New York - 158,100.00 - 213,800.00 USD annually<br/>"
+            "USA, WA, SEATTLE - 143,700.00 - 194,400.00 USD annually"
+        ),
+        "locations": [
+            amazon_loc("ONSITE", "US, WA, Seattle", "US", "USA"),
+            amazon_loc("ONSITE", "US, NY, New York", "US", "USA"),
+            amazon_loc("ONSITE", "US, WA, SEATTLE", "US", "USA"),
+        ],
+    }
+    j.update(kw)
+    return j
+
+
+def test_amazon_reads_locations_country_workplace_and_pay(monkeypatch):
+    monkeypatch.setattr(amazon, "get_json", FakeHTTP({"jobs": [amazon_job()]}))
+    [job] = amazon.fetch({}, ["machine learning"])
+    assert job.location == "Seattle, Washington, USA"
+    assert job.extra_locations == ["US, NY, New York"]
+    assert job.countries == ["US"]
+    assert job.workplace == "onsite"
+    assert [(p.min, p.max, p.location) for p in job.pays] == [
+        (158100, 213800, "USA, NY, New York"),
+        (143700, 194400, "USA, WA, SEATTLE"),
+    ]
+    assert amazon.SOURCE.details is None  # search.json already carries the pay text
+
+
+@pytest.mark.parametrize(
+    ("kinds", "workplace"),
+    [(("VIRTUAL",), "remote"), (("VIRTUAL", "ONSITE"), ""), ((), "")],
+)
+def test_amazon_workplace_only_when_every_location_agrees(monkeypatch, kinds, workplace):
+    locs = [amazon_loc(k, f"CZ, Place {i}", "CZ", "CZE") for i, k in enumerate(kinds)]
+    raw = amazon_job(location="CZ, Virtual", country_code="CZE", locations=locs)
+    monkeypatch.setattr(amazon, "get_json", FakeHTTP({"jobs": [raw]}))
+    [job] = amazon.fetch({}, ["ml"])
+    assert job.workplace == workplace
+    assert job.countries == ["CZ"]
+
+
+# ---------------------------------------------------------------- oracle hcm
+
+
+def ohcm_req(**kw):
+    r = {
+        "Id": "210784638",
+        "Title": "Applied AI Engineer",
+        "PrimaryLocation": "Plano, TX, United States",
+        "PrimaryLocationCountry": "US",
+        "ShortDescriptionStr": "Short.",
+        "WorkplaceType": "",
+        "WorkplaceTypeCode": None,
+        "secondaryLocations": [
+            {"Name": "Columbus, OH, United States", "CountryCode": "US"},
+            {"Name": "London, United Kingdom", "CountryCode": "GB"},
+            {"Name": "Plano, TX, United States", "CountryCode": "US"},
+        ],
+    }
+    r.update(kw)
+    return r
+
+
+OHCM = {"host": "jpmc.fa.oraclecloud.com", "site": "CX_1001"}
+
+
+def test_oracle_reads_secondary_locations_and_countries(monkeypatch):
+    fake = FakeHTTP({"items": [{"requisitionList": [ohcm_req()]}]})
+    monkeypatch.setattr(oracle_hcm, "get_json", fake)
+    [job] = oracle_hcm.fetch(OHCM, ["ai"])
+    assert job.location == "Plano, TX, United States"
+    assert job.extra_locations == ["Columbus, OH, United States", "London, United Kingdom"]
+    assert job.countries == ["US", "GB"]
+    assert job.workplace == ""
+
+
+@pytest.mark.parametrize(
+    ("text", "code", "workplace"),
+    [
+        ("On-site", "ORA_ON_SITE", "onsite"),
+        ("Field", "ORA_REMOTE", "remote"),  # Dell labels its remote code "Field"
+        ("Hybrid", "ORA_HYBRID", "hybrid"),
+        ("Hybrid", None, "hybrid"),
+        ("", None, ""),
+    ],
+)
+def test_oracle_workplace_from_workplace_type(monkeypatch, text, code, workplace):
+    raw = ohcm_req(WorkplaceType=text, WorkplaceTypeCode=code)
+    monkeypatch.setattr(oracle_hcm, "get_json", FakeHTTP({"items": [{"requisitionList": [raw]}]}))
+    [job] = oracle_hcm.fetch(OHCM, ["ai"])
+    assert job.workplace == workplace
+
+
+def ohcm_job():
+    return Job("JPMC", "AI", "u", description="Short.", source="oracle_hcm",
+               job_id="ohcm:CX_1001:210784638")  # fmt: skip
+
+
+def test_oracle_details_replaces_short_description_with_full_one(monkeypatch):
+    full = {
+        "items": [
+            {
+                "ExternalDescriptionStr": "<p>Pay range $150,000 - $190,000.</p>",
+                "ExternalQualificationsStr": "<p>Active TS/SCI clearance.</p>",
+                "ExternalResponsibilitiesStr": None,
+            }
+        ]
+    }
+    fake = FakeHTTP(full)
+    monkeypatch.setattr(oracle_hcm, "get_json", fake)
+    job = ohcm_job()
+    assert oracle_hcm.details(job, OHCM) is None
+    assert len(fake.calls) == 1
+    assert "recruitingCEJobRequisitionDetails" in fake.calls[0][0]
+    assert "$150,000 - $190,000" in job.description
+    assert "TS/SCI" in job.description
+    assert oracle_hcm.SOURCE.details is oracle_hcm.details
+
+
+def test_oracle_details_failure_keeps_short_description(monkeypatch):
+    monkeypatch.setattr(oracle_hcm, "get_json", FakeHTTP(FetchError("HTTP 404")))
+    job = ohcm_job()
+    oracle_hcm.details(job, OHCM)
+    assert job.description == "Short."
+
+
+# ---------------------------------------------------------------- workable
+
+
+def workable_result(**kw):
+    r = {
+        "shortcode": "DB4D7C0EC8",
+        "title": "ML Engineer",
+        "remote": True,
+        "location": {"city": "Paris", "country": "France", "countryCode": "FR", "region": None},
+        "locations": [{"city": "Paris", "country": "France", "countryCode": "FR"}],
+        "workplace": "hybrid",
+    }
+    r.update(kw)
+    return r
+
+
+@pytest.mark.parametrize(
+    ("workplace", "remote", "location", "expected"),
+    [
+        ("hybrid", True, "Paris, France", "hybrid"),
+        ("remote", True, "Paris, France", "remote"),
+        ("on_site", False, "Paris, France", "onsite"),
+        (None, True, "Paris, France (Remote)", ""),
+    ],
+)
+def test_workable_workplace_and_country(monkeypatch, workplace, remote, location, expected):
+    raw = workable_result(workplace=workplace, remote=remote)
+    monkeypatch.setattr(workable, "post_json", FakeHTTP({"results": [raw]}))
+    [job] = workable.fetch({"account": "huggingface"}, [])
+    assert (job.location, job.workplace, job.countries) == (location, expected, ["FR"])
+
+
+BOSTON = {"city": "Boston", "country": "United States", "countryCode": "US"}
+
+
+def test_workable_secondary_locations_become_extra_locations(monkeypatch):
+    raw = workable_result(locations=[workable_result()["location"], BOSTON])
+    monkeypatch.setattr(workable, "post_json", FakeHTTP({"results": [raw]}))
+    [job] = workable.fetch({"account": "huggingface"}, [])
+    assert (job.location, job.extra_locations) == ("Paris, France", ["Boston, United States"])
+    assert job.countries == ["FR", "US"]
+    us_only = Prefs(filter_countries=frozenset({"US"}))
+    verdict = judge([job.location, *job.extra_locations], us_only, job.workplace, job.countries)
+    assert verdict.keep and verdict.best == "Boston, United States"
+
+
+def test_workable_secondary_locations_keep_the_remote_fallback(monkeypatch):
+    raw = workable_result(workplace=None, remote=True, locations=[BOSTON])
+    monkeypatch.setattr(workable, "post_json", FakeHTTP({"results": [raw]}))
+    [job] = workable.fetch({"account": "huggingface"}, [])
+    assert job.location == "Paris, France (Remote)"
+    assert job.extra_locations == ["Boston, United States (Remote)"]

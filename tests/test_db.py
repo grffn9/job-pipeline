@@ -1,8 +1,10 @@
+import json
 import sqlite3
 
 import pytest
 
-from job_scan.db import DBError, JobDB
+from job_scan.comp import Pay
+from job_scan.db import EDITABLE, DBError, JobDB
 from job_scan.models import Job
 
 
@@ -25,16 +27,19 @@ def make(title, company="Anthropic", url=None, category="AI Engineer", **kw):
 
 def test_add_skips_duplicate_url(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
-        assert db.add([make("ML Engineer", url="https://x/1")], "2026-11-14") == 1
-        assert db.add([make("Other title", url=" https://x/1 ")], "2026-11-14") == 0
+        assert db.add([make("ML Engineer", url="https://x/1")], "2026-11-14").added == 1
+        assert db.add([make("Other title", url=" https://x/1 ")], "2026-11-14").added == 0
         assert [r["title"] for r in db.list()] == ["ML Engineer"]
 
 
 def test_add_skips_duplicate_company_title_normalized(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         db.add([make("ML  Engineer", company="Acme ")], "2026-11-14")
-        assert db.add([make("ml engineer", company="ACME", url="https://other")], "2026-11-14") == 0
-        assert db.add([make("ML Engineer II", company="Acme")], "2026-11-14") == 1
+        res = db.add([make("ml engineer", company="ACME", url="https://other")], "2026-11-14")
+        assert res.added == 0
+        # A level variant is the same role now (dedup.group_key): it merges, not a new row.
+        assert db.add([make("ML Engineer II", company="Acme")], "2026-11-14").added == 0
+        assert len(db.list()) == 1
 
 
 def test_reopen_and_rerun_adds_nothing(tmp_path):
@@ -42,7 +47,7 @@ def test_reopen_and_rerun_adds_nothing(tmp_path):
     with JobDB(path) as db:
         db.add([make("ML Engineer")], "2026-11-14")
     with JobDB(path) as again:
-        assert again.add([make("ML Engineer")], "2026-11-15") == 0
+        assert again.add([make("ML Engineer")], "2026-11-15").added == 0
         assert len(again.list()) == 1
 
 
@@ -165,7 +170,7 @@ def test_a_broken_leftover_backup_file_does_not_block_writes(tmp_path):
     bak.unlink()
     (day / (bak.name + ".tmp")).write_bytes(b"garbage from an interrupted backup" * 50)
     with JobDB(path, backup_dir=day) as db:
-        assert db.add([make("ML Engineer")], "2026-11-14") == 1
+        assert db.add([make("ML Engineer")], "2026-11-14").added == 1
     assert bak.exists()
 
 
@@ -200,7 +205,7 @@ def test_a_failed_commit_is_rolled_back_not_saved_later(tmp_path):
             with pytest.raises(DBError, match="locked"):
                 db.add([make("Unsaved role")], "2026-11-14")
             reader.execute("COMMIT")
-            assert db.add([make("Saved role")], "2026-11-14") == 1
+            assert db.add([make("Saved role")], "2026-11-14").added == 1
             assert [r["title"] for r in db.list()] == ["Saved role"]
     finally:
         reader.close()
@@ -262,3 +267,485 @@ def test_locked_database_is_a_clear_error(tmp_path):
             db.add([make("ML Engineer")], "2026-11-14")
     finally:
         other.close()
+
+
+# --- schema v2: workplace, countries, pay, clearance, variants ---
+
+V1_SCHEMA = """
+CREATE TABLE schema_version (version INTEGER NOT NULL);
+CREATE TABLE jobs (
+    id          INTEGER PRIMARY KEY,
+    title       TEXT NOT NULL DEFAULT '',
+    company     TEXT NOT NULL DEFAULT '',
+    url         TEXT NOT NULL DEFAULT '',
+    title_key   TEXT NOT NULL DEFAULT '',
+    company_key TEXT NOT NULL DEFAULT '',
+    learned_via TEXT NOT NULL DEFAULT '',
+    deadline    TEXT,
+    materials   TEXT NOT NULL DEFAULT '',
+    category    TEXT NOT NULL DEFAULT '',
+    level       TEXT NOT NULL DEFAULT '',
+    locations   TEXT NOT NULL DEFAULT '[]',
+    reason      TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT '',
+    job_id      TEXT NOT NULL DEFAULT '',
+    scan_date   TEXT,
+    status      TEXT NOT NULL DEFAULT 'new',
+    submitted   TEXT,
+    network     TEXT,
+    interview   TEXT,
+    notes       TEXT
+);
+CREATE INDEX jobs_url ON jobs (url);
+CREATE INDEX jobs_company_title ON jobs (company_key, title_key);
+INSERT INTO schema_version VALUES (1);
+INSERT INTO jobs (title, company, url, title_key, company_key, learned_via, deadline, materials,
+                  category, level, locations, reason, source, job_id, scan_date, status,
+                  submitted, network, interview, notes)
+VALUES ('ML Engineer', 'Acme', 'https://acme/1', 'ml engineer', 'acme', 'Company careers site',
+        '2027-01-15', 'Resume, Cover Letter', 'ML Engineer', 'entry', '["NYC"]', 'ml role',
+        'greenhouse', '123', '2026-11-01', 'applied', '2026-11-02', 'Yes - Jane', NULL,
+        'cafe notes');
+"""
+NEW_COLUMNS = {"workplace", "countries", "pay", "clearance", "variants"}
+
+
+def v1_db(path, extra=""):
+    conn = sqlite3.connect(path)
+    conn.executescript(V1_SCHEMA + extra)
+    conn.close()
+    return path
+
+
+def raw(path, sql):
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(sql).fetchall()
+    finally:
+        conn.close()
+
+
+def version(path):
+    return raw(path, "SELECT version FROM schema_version")
+
+
+def columns(path):
+    return {r[1] for r in raw(path, "PRAGMA table_info(jobs)")}
+
+
+def test_new_database_is_version_2_with_all_columns(tmp_path):
+    path = tmp_path / "jobs.db"
+    JobDB(path).close()
+    assert version(path) == [(2,)]
+    assert NEW_COLUMNS <= columns(path)
+
+
+def test_v1_database_reads_without_changing_the_file(tmp_path):
+    path = v1_db(tmp_path / "jobs.db")
+    before = path.read_bytes()
+    for create in (True, False):
+        with JobDB(path, create=create) as db:
+            (row,) = db.list()
+            assert db.find(make("ML Engineer", company="Acme"))["id"] == row["id"]
+    assert (row["title"], row["locations"], row["status"]) == ("ML Engineer", ["NYC"], "applied")
+    assert (row["workplace"], row["countries"], row["pay"]) == ("", [], None)
+    assert (row["clearance"], row["variants"]) == ("", [])
+    assert path.read_bytes() == before
+    assert version(path) == [(1,)]
+
+
+def test_first_write_migrates_a_v1_database_and_keeps_a_v1_copy(tmp_path):
+    path = v1_db(tmp_path / "jobs.db")
+    old_cols = ", ".join(sorted(columns(path)))
+    before = raw(path, f"SELECT {old_cols} FROM jobs")
+    day = tmp_path / "backup"
+    with JobDB(path, backup_dir=day) as db:
+        assert db.add([make("AI Engineer", company="Beta")], "2026-11-15").added == 1
+    assert version(path) == [(2,)]
+    assert NEW_COLUMNS <= columns(path)
+    assert raw(path, f"SELECT {old_cols} FROM jobs WHERE id = 1") == before
+    (copy,) = day.glob("jobs-*-v1.db")
+    assert version(copy) == [(1,)]
+    assert not NEW_COLUMNS & columns(copy)
+    assert raw(copy, f"SELECT {old_cols} FROM jobs") == before
+
+
+def test_migration_copy_goes_next_to_the_database_without_a_backup_dir(tmp_path):
+    path = v1_db(tmp_path / "jobs.db")
+    with JobDB(path) as db:
+        (row,) = db.list()
+        db.update(row["id"], notes="later")
+    (copy,) = tmp_path.glob("jobs-*-v1.db")
+    assert raw(copy, "SELECT notes FROM jobs") == [("cafe notes",)]
+    assert version(path) == [(2,)]
+
+
+def test_migration_adds_only_missing_columns(tmp_path):
+    # As if another process got half way: one new column is already there.
+    half = "ALTER TABLE jobs ADD COLUMN workplace TEXT NOT NULL DEFAULT '';"
+    path = v1_db(tmp_path / "jobs.db", half)
+    with JobDB(path) as db:
+        db.add([make("AI Engineer", workplace="remote")], "2026-11-15")
+        assert {r["title"]: r["workplace"] for r in db.list()}["AI Engineer"] == "remote"
+    assert version(path) == [(2,)]
+
+
+def test_migration_is_a_no_op_on_v2(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path, backup_dir=tmp_path / "backup") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    with JobDB(path) as db:
+        db.add([make("AI Engineer")], "2026-11-15")
+    assert version(path) == [(2,)]
+    assert not list(tmp_path.rglob("*-v1*"))
+
+
+def test_a_newer_schema_version_refuses_to_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE schema_version SET version = 3")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert len(db.list()) == 1  # reading is fine
+        with pytest.raises(DBError, match="newer"):
+            db.add([make("AI Engineer")], "2026-11-15")
+        (row,) = db.list()
+        with pytest.raises(DBError, match="newer"):
+            db.update(row["id"], status="applied")
+    assert raw(path, "SELECT title, status FROM jobs") == [("ML Engineer", "new")]
+    assert version(path) == [(3,)]
+
+
+def test_repost_after_applying_keeps_hand_fields_and_adds_a_variant(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", location="NYC")], "2026-11-14")
+        (row,) = db.list()
+        hand = dict(
+            status="applied",
+            submitted="2026-11-20",
+            network="Yes - Jane",
+            interview="2026-12-01",
+            notes="referral",
+        )
+        db.update(row["id"], **hand)
+        repost = make("ML Engineer", url="https://acme/2", location="Boston, MA", level="mid")
+        res = db.add([repost], "2026-11-21")
+        assert (res.added, res.updated) == (0, [row["id"]])
+        (after,) = db.list()
+        assert {k: after[k] for k in EDITABLE} == hand
+        for k in ("title", "company", "url", "category", "level", "reason", "learned_via"):
+            assert after[k] == row[k]
+        assert after["variants"] == [
+            {"title": "ML Engineer", "url": "https://acme/2", "location": "Boston, MA"}
+        ]
+        assert after["locations"] == ["NYC", "Boston, MA"]
+
+        again = db.add([repost], "2026-11-22")  # a rerun changes nothing
+        assert (again.added, again.updated) == (0, [])
+        assert db.list() == [after]
+
+
+def test_folded_variants_are_kept_without_repeats(tmp_path):
+    folded = {"title": "ML Engineer II", "url": "https://acme/3", "location": "SF"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1")], "2026-11-14")
+        job = make("ML Engineer", url="https://acme/2", variants=[folded])
+        db.add([job], "2026-11-15")
+        db.add([job, make("ML Engineer I", url="https://acme/3")], "2026-11-16")
+        (row,) = db.list()
+    assert [v["url"] for v in row["variants"]] == ["https://acme/2", "https://acme/3"]
+
+
+def test_different_teams_stay_separate_rows(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert db.add([make("ML Engineer, Platform")], "2026-11-14").added == 1
+        assert db.add([make("ML Engineer, Ads")], "2026-11-14").added == 1
+        assert len(db.list()) == 2
+
+
+def test_a_directly_inserted_row_without_locations_is_matched_by_group_key(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db, db.write():
+        rid = db.insert(title="Machine Learning Engineer I", company="Acme", url="")
+    with JobDB(tmp_path / "jobs.db") as db:
+        job = make("MLE", company="ACME", url="https://acme/9", location="NYC")
+        assert db.find(job)["id"] == rid
+        assert db.has(job)
+        res = db.add([job], "2026-11-14")
+        assert (res.added, res.updated) == (0, [rid])
+        assert not db.has(make("Data Analyst", company="Acme"))
+        assert db.find(make("MLE", company="Other")) is None
+
+
+def test_empty_fields_are_filled_and_set_ones_never_overwritten(tmp_path):
+    pay = Pay(150_000, 200_000)
+    with JobDB(tmp_path / "jobs.db") as db:
+        with db.write():
+            rid = db.insert(title="ML Engineer", company="Acme", url="https://acme/1")
+        full = make(
+            "ML Engineer",
+            url="https://acme/1",
+            workplace="hybrid",
+            countries=["US"],
+            pay=pay,
+            clearance="none",
+            deadline="2027-01-15",
+            materials=["Resume", "Transcript"],
+        )
+        assert db.add([full], "2026-11-14").updated == [rid]
+        (row,) = db.list()
+        assert (row["workplace"], row["countries"], row["clearance"]) == ("hybrid", ["US"], "none")
+        assert row["pay"] == pay.to_dict()
+        assert (row["deadline"], row["materials"]) == ("2027-01-15", "Resume, Transcript")
+
+        other = make(
+            "ML Engineer",
+            url="https://acme/1",
+            category="FDE",
+            workplace="remote",
+            countries=["CA"],
+            pay=Pay(90_000, 100_000),
+            clearance="active",
+            deadline="2027-02-01",
+            materials=["Resume", "Cover Letter"],
+        )
+        assert db.add([other], "2026-11-15").updated == []
+        assert db.list() == [row]
+
+
+def test_pay_countries_and_variants_round_trip(tmp_path):
+    pay = Pay(120_000, 180_000, basis="structured", has_equity=True, location="NYC")
+    variants = [{"title": "ML Engineer II", "url": "https://acme/2", "location": "SF"}]
+    job = make("ML Engineer", pay=pay, countries=["US", "CA"], variants=variants)
+    job.workplace = "hybrid"
+    with JobDB(tmp_path / "jobs.db") as db:
+        assert db.add([job, make("No pay")], "2026-11-14").added == 2
+        rows = {r["title"]: r for r in db.list()}
+    got = rows["ML Engineer"]
+    assert Pay.from_dict(got["pay"]) == pay
+    assert (got["countries"], got["variants"]) == (["US", "CA"], variants)
+    assert got["workplace"] == "hybrid"
+    assert (rows["No pay"]["pay"], rows["No pay"]["countries"]) == (None, [])
+
+
+# --- edge cases found in review ---
+
+
+def test_new_databases_opened_at_once_get_one_version_row(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    real = JobDB._add_columns
+
+    def slow(self):  # widen the gap between "is it new?" and "make it v2"
+        time.sleep(0.05)
+        real(self)
+
+    monkeypatch.setattr(JobDB, "_add_columns", slow)
+    path = tmp_path / "jobs.db"
+    errors: list[Exception] = []
+    start = threading.Barrier(4)
+
+    def open_it():
+        start.wait()
+        try:
+            JobDB(path).close()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=open_it) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert version(path) == [(2,)]
+    assert NEW_COLUMNS <= columns(path)
+
+
+def test_an_unversioned_file_with_rows_is_upgraded_only_by_a_write(tmp_path):
+    path = v1_db(tmp_path / "jobs.db", "DELETE FROM schema_version;")
+    before = path.read_bytes()
+    with JobDB(path) as db:
+        assert [r["title"] for r in db.list()] == ["ML Engineer"]
+    assert path.read_bytes() == before
+    with JobDB(path) as db:
+        db.add([make("AI Engineer", company="Beta")], "2026-11-15")
+    assert version(path) == [(2,)]
+    (copy,) = tmp_path.glob("jobs-*-v1.db")
+    assert not NEW_COLUMNS & columns(copy)
+
+
+def test_two_handles_on_a_v1_file_migrate_it_once(tmp_path):
+    path = v1_db(tmp_path / "jobs.db")
+    with JobDB(path) as a, JobDB(path) as b:
+        assert len(a.list()) == len(b.list()) == 1
+        a.add([make("AI Engineer", company="Beta", workplace="remote")], "2026-11-15")
+        b.add([make("FDE", company="Gamma", workplace="hybrid")], "2026-11-15")
+        assert {r["company"]: r["workplace"] for r in b.list()} == {
+            "Acme": "",
+            "Beta": "remote",
+            "Gamma": "hybrid",
+        }
+    assert version(path) == [(2,)]
+    assert len(list(tmp_path.glob("jobs-*-v1.db"))) == 1
+
+
+def test_import_xlsx_rows_into_a_v1_database(tmp_path):
+    from job_scan.xlsx_io import import_rows
+
+    path = v1_db(tmp_path / "jobs.db")
+    rows = [
+        {"title": "ML Engineer", "company": "Acme", "url": "https://acme/1", "notes": "from xl"},
+        {"title": "Data Scientist", "company": "Acme", "url": "", "status": "new", "_where": "r3"},
+    ]
+    with JobDB(path) as db:
+        assert import_rows(rows, db) == (1, 1)
+        got = {r["title"]: r for r in db.list()}
+    assert got["ML Engineer"]["notes"] == "cafe notes\nfrom xl"
+    assert (got["Data Scientist"]["locations"], got["Data Scientist"]["variants"]) == ([], [])
+    assert version(path) == [(2,)]
+
+
+def test_odd_json_values_read_as_their_defaults(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer", url="https://acme/1"), make("AI Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)
+    variants = json.dumps([1, "x", {"title": "t", "url": "https://acme/2", "location": ""}])
+    conn.execute(  # as a database browser might leave them
+        "UPDATE jobs SET locations = 'NYC; Boston', countries = 'null', pay = '{\"min\": \"x\"}', "
+        "variants = ? WHERE url = 'https://acme/1'",
+        (variants,),
+    )
+    conn.execute(
+        "UPDATE jobs SET locations = '\"SF\"', countries = '\"US\"', pay = '[1, 2]', "
+        "variants = '{}' WHERE url != 'https://acme/1'"
+    )
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        rows = {r["title"]: r for r in db.list()}
+        odd, other = rows["ML Engineer"], rows["AI Engineer"]
+        assert (odd["locations"], odd["countries"], odd["pay"]) == (["NYC; Boston"], [], None)
+        assert [v["url"] for v in odd["variants"]] == ["https://acme/2"]
+        assert (other["locations"], other["countries"]) == (["SF"], ["US"])
+        assert (other["pay"], other["variants"]) == (None, [])
+        repost = make("ML Engineer", url="https://acme/3", location="Austin, TX")
+        res = db.add([repost], "2026-11-15")
+        assert res.updated == [odd["id"]]
+        (after,) = [r for r in db.list() if r["id"] == odd["id"]]
+    assert after["locations"] == ["NYC; Boston", "Austin, TX"]
+    assert [v["url"] for v in after["variants"]] == ["https://acme/2", "https://acme/3"]
+
+
+def test_a_posting_kept_as_a_variant_is_not_added_again(tmp_path):
+    folded = {"title": "ML Engineer, Platform Infra", "url": "https://acme/2", "location": ""}
+    with JobDB(tmp_path / "jobs.db") as db:
+        head = make("ML Engineer, Platform", url="https://acme/1", variants=[folded])
+        db.add([head], "2026-11-14")
+        alone = make("ML Engineer, Platform Infra", url="https://acme/2")
+        assert db.has(alone)
+        res = db.add([alone], "2026-11-15")
+        assert (res.added, res.updated) == (0, [])
+        assert len(db.list()) == 1
+
+
+def test_variant_countries_and_workplace_round_trip(tmp_path):
+    variants = [
+        {
+            "title": "ML Engineer",
+            "url": "https://acme/2",
+            "location": "London",
+            "countries": ["GB"],
+        },
+        {
+            "title": "ML Engineer",
+            "url": "https://acme/3",
+            "location": "Austin",
+            "workplace": "remote",
+        },
+    ]
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", variants=variants)], "2026-11-14")
+        (got,) = db.list()
+    assert got["variants"] == variants
+
+
+# --- review fixes: each posting's own metadata stays with that posting ---
+
+
+def test_rescanning_a_known_variant_fills_its_missing_fields(tmp_path):
+    austin = {"title": "ML Engineer", "url": "https://acme/2", "location": "Austin, TX"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", variants=[austin])], "2026-11-14")
+        (row,) = db.list()
+        seen = make(
+            "ML Engineer",
+            url="https://acme/2",
+            location="Austin, TX",
+            workplace="remote",
+            countries=["US"],
+        )
+        assert db.add([seen], "2026-11-15").updated == [row["id"]]
+        (after,) = db.list()
+        assert after["variants"] == [austin | {"countries": ["US"], "workplace": "remote"}]
+        assert (after["workplace"], after["countries"]) == ("", [])  # the row's own posting
+
+        # A set field is never overwritten, and a rerun changes nothing.
+        moved = make("ML Engineer", url="https://acme/2", location="Austin, TX", workplace="onsite")
+        assert db.add([seen, moved], "2026-11-16").updated == []
+        assert db.list() == [after]
+
+
+def test_rescanning_the_row_fills_its_folded_variants_missing_fields(tmp_path):
+    austin = {"title": "ML Engineer", "url": "https://acme/2", "location": ""}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", variants=[austin])], "2026-11-14")
+        known = austin | {"location": "Austin, TX", "workplace": "hybrid"}
+        head = make("ML Engineer", url="https://acme/1", variants=[known])
+        (row,) = db.list()
+        assert db.add([head], "2026-11-15").updated == [row["id"]]
+        (after,) = db.list()
+    assert after["variants"] == [known]
+
+
+def test_a_repost_elsewhere_never_fills_the_rows_own_place_fields(tmp_path):
+    from job_scan import rank
+    from job_scan.prefs import parse_prefs
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", location="Remote")], "2026-11-14")
+        london = make(
+            "ML Engineer",
+            url="https://acme/2",
+            location="London, UK",
+            countries=["GB"],
+            workplace="onsite",
+        )
+        db.add([london], "2026-11-15")
+        (row,) = db.list()
+    assert (row["workplace"], row["countries"]) == ("", [])
+    assert row["variants"] == [
+        {
+            "title": "ML Engineer",
+            "url": "https://acme/2",
+            "location": "London, UK",
+            "countries": ["GB"],
+            "workplace": "onsite",
+        }
+    ]
+    prefs = parse_prefs({"remote_from": ["US"], "rank": ["location"]})
+    assert rank.summary(row, prefs)["where"] == "remote"
+
+
+def test_variant_extra_locations_round_trip_and_fill(tmp_path):
+    nyc = {"title": "ML Engineer", "url": "https://acme/2", "location": "New York, NY"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", variants=[nyc])], "2026-11-14")
+        more = nyc | {"extra_locations": ["Portsmouth, NH"]}
+        db.add([make("ML Engineer", url="https://acme/1", variants=[more])], "2026-11-15")
+        (row,) = db.list()
+    assert row["variants"] == [more]

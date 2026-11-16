@@ -1,11 +1,18 @@
+import csv
+import json
+import os
 from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_scan import cli
+from job_scan import cli, llm
+from job_scan.comp import Pay
 from job_scan.db import JobDB
 from job_scan.models import Company, Job
+from job_scan.prefs import Prefs, load_prefs
 from job_scan.scan import Result
 
 HEADER = ["Position", "Company", "Link to Application", "How", "Deadline", "Materials",
@@ -13,20 +20,35 @@ HEADER = ["Position", "Company", "Link to Application", "How", "Deadline", "Mate
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch):
+def scanner():
+    """What the fake scanner returns per company, and the prefs each call received."""
+    return SimpleNamespace(
+        matches={
+            "Acme": [Job("Acme", "ML Engineer", "https://acme/1", category="ML Engineer")],
+            "Zeta": [Job("Zeta", "Forward Deployed Engineer", "https://zeta/1", category="FDE")],
+        },
+        filtered={},
+        prefs=[],
+    )
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch, scanner):
     """A checklist with two companies, their sources, and a fake scanner."""
     (tmp_path / "companies.md").write_text("## AI\n- [ ] Acme\n- [ ] Zeta\n", encoding="utf-8")
     (tmp_path / "sources.yaml").write_text(
         "Acme:\n  source: greenhouse\n  board: acme\nZeta:\n  source: greenhouse\n  board: zeta\n",
         encoding="utf-8",
     )
-    matches = {
-        "Acme": [Job("Acme", "ML Engineer", "https://acme/1", category="ML Engineer")],
-        "Zeta": [Job("Zeta", "Forward Deployed Engineer", "https://zeta/1", category="FDE")],
-    }
 
-    def fake_scan(company: Company, backend):
-        return Result(company, fetched=10, matches=matches[company.name])
+    def fake_scan(company: Company, backend, prefs=None):
+        scanner.prefs.append(prefs)
+        return Result(
+            company,
+            fetched=10,
+            matches=scanner.matches[company.name],
+            filtered=scanner.filtered.get(company.name, []),
+        )
 
     monkeypatch.setattr(cli, "scan_company", fake_scan)
     monkeypatch.setattr(cli, "ROOT", tmp_path)
@@ -203,3 +225,278 @@ def test_import_xlsx_command(tmp_path, capsys):
     with JobDB(db_path) as db:
         assert [r["title"] for r in db.list()] == ["Existing role"]
     assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path)]) == 2  # gone now
+
+
+# --- prefs: scan output, ranked list/export, build-commute ---
+
+NEAR_HOME = "commute:\n  A:\n    - Portsmouth, NH\nrank: [location, fde]\n"
+
+
+def write_prefs(tmp_path, text, name="my-prefs.yaml"):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_scan_loads_prefs_once_and_passes_them_to_every_company(project, scanner):
+    assert run(project, "scan", "--dry-run") == 0
+    assert scanner.prefs == [Prefs(), Prefs()]  # the empty file from conftest
+
+    scanner.prefs.clear()
+    path = write_prefs(project, NEAR_HOME)
+    assert run(project, "scan", "--dry-run", "--prefs", str(path)) == 0
+    assert [p.tier_names for p in scanner.prefs] == [("A",), ("A",)]
+
+
+@pytest.mark.parametrize("command", ["scan", "list", "export"])
+def test_a_bad_prefs_file_is_a_clean_exit_2(project, capsys, command):
+    path = write_prefs(project, "rank: [location, bogus]\n")
+    make_db(project)
+    argv = {
+        "scan": [
+            "scan",
+            "--companies",
+            str(project / "companies.md"),
+            "--sources",
+            str(project / "sources.yaml"),
+            "--dry-run",
+        ],
+        "list": ["list", "--db", str(project / "jobs.db")],
+        "export": ["export", str(project / "out.csv"), "--db", str(project / "jobs.db")],
+    }[command]
+    assert cli.main([*argv, "--prefs", str(path)]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("error: ") and "bogus" in out
+    assert not (project / "runs").exists() and not (project / "out.csv").exists()
+
+
+def test_a_missing_prefs_file_named_in_the_environment_is_exit_2(project, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_SCAN_PREFS", str(project / "nope.yaml"))
+    assert run(project, "scan", "--dry-run") == 2
+    assert "nope.yaml not found" in capsys.readouterr().out
+
+
+def test_dry_run_shows_tier_and_pay(project, scanner, capsys):
+    scanner.matches["Acme"] = [
+        Job(
+            "Acme",
+            "ML Engineer",
+            "https://acme/1",
+            category="ML Engineer",
+            location="Portsmouth, NH",
+            pay=Pay(150_000, 180_000),
+        )
+    ]
+    path = write_prefs(project, NEAR_HOME)
+    assert run(project, "scan", "--dry-run", "--prefs", str(path)) == 0
+    out = capsys.readouterr().out
+    assert "[ML Engineer] ML Engineer — Portsmouth, NH (A) — $150K — https://acme/1" in out
+
+
+def test_scan_summary_shows_filtered_counts_and_updated_ids(project, scanner, capsys):
+    toronto = Job("Acme", "AI Engineer", "https://acme/9", location="Toronto, ON")
+    scanner.filtered = {
+        "Acme": [(toronto, "no location in US"), (Job("Acme", "X", "u2"), "no location in US")],
+        "Zeta": [(Job("Zeta", "FDE, Defense", "https://zeta/7"), "active clearance required")],
+    }
+    db_path = project / "jobs.db"
+    assert run(project, "scan", "--db", str(db_path)) == 0
+    out = capsys.readouterr().out
+    assert "✓ Acme: 10 postings, 0 candidates, 1 matches, 2 filtered" in out
+    assert "Filtered out 3: 2 no location in US, 1 active clearance required" in out
+    assert "existing jobs updated" not in out
+
+    report = json.loads(
+        (project / "runs" / date.today().isoformat() / "Acme.json").read_text(encoding="utf-8")
+    )
+    assert report["filtered"][0] == {
+        "title": "AI Engineer",
+        "location": "Toronto, ON",
+        "extra_locations": [],
+        "reason": "no location in US",
+        "url": "https://acme/9",
+    }
+    assert report["matches"][0]["clearance"] == "" and "variants" in report["matches"][0]
+
+    scanner.filtered = {}
+    scanner.matches["Acme"][0].pay = Pay(150_000, 180_000)  # new on this scan
+    with JobDB(db_path) as db:
+        acme_id = next(r["id"] for r in db.list() if r["company"] == "Acme")
+    assert run(project, "scan", "--db", str(db_path), "--rescan") == 0
+    out = capsys.readouterr().out
+    assert f"0 new jobs, 1 existing jobs updated (#{acme_id})" in out
+    assert "Filtered out" not in out
+
+
+def make_ranked_db(tmp_path):
+    path = tmp_path / "ranked.db"
+    with JobDB(path) as db:
+        db.add(
+            [
+                Job("Zeta", "Forward Deployed Engineer", "https://zeta/1", category="FDE",
+                    location="Austin, TX"),
+                Job("Acme", "ML Engineer - Search Ranking", "https://acme/2",
+                    category="ML Engineer", location="Boston, MA"),
+                Job("Acme", "ML Engineer", "https://acme/1", category="ML Engineer",
+                    location="Portsmouth, NH", pay=Pay(150_000, 180_000)),
+                Job("Acme", "ML Engineer, Search Ranking Team", "https://acme/3",
+                    category="ML Engineer", location="Denver, CO"),
+            ],
+            "2026-11-14",
+        )  # fmt: skip
+        ids = {r["url"]: r["id"] for r in db.list()}
+    return path, ids
+
+
+def listed(out):
+    return [line for line in out.splitlines() if "https://" in line]
+
+
+def test_list_reorders_after_a_prefs_change_without_rescanning(tmp_path, capsys):
+    path, ids = make_ranked_db(tmp_path)
+    assert cli.main(["list", "--db", str(path)]) == 0
+    lines = listed(capsys.readouterr().out)
+    assert "Forward Deployed Engineer" in lines[0]
+
+    prefs = write_prefs(tmp_path, NEAR_HOME)
+    assert cli.main(["list", "--db", str(path), "--prefs", str(prefs)]) == 0
+    lines = listed(capsys.readouterr().out)
+    top = lines[0]
+    assert top.split()[0] == str(ids["https://acme/1"])
+    assert "[ML Engineer] ML Engineer — Acme — Portsmouth, NH (A) — $150K — https://acme/1" in top
+    marked = next(line for line in lines if "https://acme/3" in line)
+    assert marked.endswith(f"· similar to #{ids['https://acme/2']}")
+
+
+def test_list_max_per_company_keeps_the_best_and_respects_status(tmp_path, capsys):
+    path, ids = make_ranked_db(tmp_path)
+    prefs = write_prefs(tmp_path, NEAR_HOME)
+    base = ["list", "--db", str(path), "--prefs", str(prefs), "--max-per-company", "1"]
+    assert cli.main(base) == 0
+    lines = listed(capsys.readouterr().out)
+    assert [line.split("— ")[-1] for line in lines] == ["https://acme/1", "https://zeta/1"]
+
+    with JobDB(path) as db:
+        db.update(ids["https://acme/1"], status="applied")
+    assert cli.main([*base, "--status", "new"]) == 0
+    lines = listed(capsys.readouterr().out)
+    assert [line.split()[0] for line in lines] == [
+        str(ids["https://zeta/1"]),
+        str(ids["https://acme/2"]),
+    ]
+
+
+def test_export_follows_rank_order_with_the_new_columns(tmp_path):
+    path, _ = make_ranked_db(tmp_path)
+    prefs = write_prefs(tmp_path, NEAR_HOME)
+    out = tmp_path / "out.csv"
+    argv = ["export", str(out), "--db", str(path), "--prefs", str(prefs)]
+    assert cli.main([*argv, "--max-per-company", "2"]) == 0
+    with open(out, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["Link to Application"] for r in rows] == [
+        "https://acme/1",  # tier A
+        "https://zeta/1",  # elsewhere, FDE
+        "https://acme/2",  # elsewhere; acme/3 is past --max-per-company
+    ]
+    top = rows[0]
+    assert (top["Where"], top["Pay"], top["Effort"]) == ("Portsmouth, NH (A)", "$150K", "0")
+    assert {"Workplace", "Clearance", "Variants"} <= set(top)
+
+    assert cli.main(["export", str(tmp_path / "out.xlsx"), "--db", str(path)]) == 0
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    assert ws.cell(2, 2).value == "Forward Deployed Engineer"  # no prefs: FDE first
+
+
+TIERS = '{"A": ["Arden, ME", "Ashford, ME"], "B": ["Portsmouth, NH"], "C": []}'
+
+
+def fake_llm(monkeypatch, reply):
+    calls = []
+
+    def chain_run(self, prompt, web=False):
+        calls.append(web)
+        return reply
+
+    monkeypatch.setattr(llm.Chain, "run", chain_run)
+    return calls
+
+
+def build(path, *extra):
+    return cli.main(["prefs", "build-commute", "--home", "Arden, ME", "--prefs", str(path), *extra])
+
+
+def test_build_commute_writes_the_tiers(tmp_path, monkeypatch, capsys):
+    calls = fake_llm(monkeypatch, TIERS)
+    path = tmp_path / "prefs.yaml"
+    assert build(path) == 0
+    assert calls == [True]  # browsed the web
+    prefs = load_prefs(path)
+    assert prefs.home == "Arden, ME"
+    assert prefs.commute == (
+        ("A", ("Arden, ME", "Ashford, ME")),
+        ("B", ("Portsmouth, NH",)),
+        ("C", ()),
+    )
+    out = capsys.readouterr().out
+    assert "A: 2, B: 1, C: 0" in out and str(path) in out
+
+
+def test_build_commute_refuses_an_existing_table_without_force(tmp_path, monkeypatch, capsys):
+    calls = fake_llm(monkeypatch, TIERS)
+    text = (
+        "# mine\nrank: [location, fde]\ncommute:\n  A:\n    - Dover, NH\n"
+        "filters:\n  active_clearance: true\n"
+    )
+    path = write_prefs(tmp_path, text, "prefs.yaml")
+    assert build(path) == 2
+    assert "--force" in capsys.readouterr().out
+    assert path.read_text(encoding="utf-8") == text
+    assert calls == []  # refused before asking the LLM
+
+    assert build(path, "--force") == 0
+    prefs = load_prefs(path)
+    assert prefs.rank == ("location", "fde") and prefs.drop_active_clearance
+    assert prefs.tier_of("Ashford, ME") == "A" and prefs.tier_of("Dover, NH") is None
+    assert "# mine" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "reply", ['{"A": ["Arden"]}', '{"A": ["Arden, Maine"], "B": [], "C": []}', "no json"]
+)
+def test_build_commute_with_invalid_llm_output_writes_nothing(tmp_path, monkeypatch, capsys, reply):
+    fake_llm(monkeypatch, reply)
+    path = tmp_path / "prefs.yaml"
+    assert build(path) == 2
+    assert capsys.readouterr().out.startswith("error: ")
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("chain", ["gemini", "none"])
+def test_build_commute_needs_a_web_browsing_llm(tmp_path, capsys, chain):
+    path = tmp_path / "prefs.yaml"
+    assert build(path, "--llm", chain) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("error: ") and "copilot or claude" in out
+    assert not path.exists()
+
+
+def test_report_lists_a_clearance_filtered_match_once(tmp_path):
+    fde = Job("Acme", "Forward Deployed Engineer", "https://acme/1", category="FDE")
+    other = Job("Acme", "ML Engineer, Tools", "https://acme/2", reason="not entry level")
+    res = Result(
+        Company("Acme", source="greenhouse"),
+        fetched=2,
+        candidates=[fde, other],
+        filtered=[(fde, "active clearance required")],
+    )
+    cli._write_report(tmp_path, res)
+    report = json.loads((tmp_path / "Acme.json").read_text(encoding="utf-8"))
+    assert [f["title"] for f in report["filtered"]] == ["Forward Deployed Engineer"]
+    assert [r["title"] for r in report["rejected"]] == ["ML Engineer, Tools"]
+
+
+def test_tests_never_resolve_paths_against_the_real_project():
+    real = Path(__file__).resolve().parents[1]
+    assert Path(cli.ROOT).resolve() != real
+    assert "JOB_SCAN_DB" not in os.environ

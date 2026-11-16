@@ -1,0 +1,319 @@
+import json
+
+import pytest
+
+from job_scan import llm
+from job_scan.comp import Pay
+from job_scan.models import Job
+
+UNCLEAR = "Candidates may need a security clearance for some customer work."
+
+
+class FakeBackend:
+    """Stands in for a CLI: records every prompt and answers with one canned reply."""
+
+    def __init__(self, reply=None, error=None):
+        self.reply, self.error, self.prompts, self.web = reply, error, [], []
+
+    def run(self, prompt, web=False):
+        self.prompts.append(prompt)
+        self.web.append(web)
+        if self.error:
+            raise llm.LLMError(self.error)
+        return "```json\n" + json.dumps(self.reply) + "\n```"
+
+
+class Stub:
+    def __init__(self, name, reply="{}", web=True):
+        self.name, self.reply, self.supports_web, self.calls = name, reply, web, 0
+
+    def run(self, prompt, web=False):
+        self.calls += 1
+        return self.reply
+
+
+def job(desc="Build agents.", clearance="none", **kw):
+    return Job("Acme", "AI Engineer", "https://x/1", description=desc, clearance=clearance, **kw)
+
+
+# ---------------------------------------------------------------- enrich
+
+
+def test_enrich_prompt_no_longer_offers_security_clearance_as_material():
+    backend = FakeBackend([])
+    llm.enrich([job()], backend)
+    assert "Security Clearance" not in backend.prompts[0]
+
+
+def test_enrich_drops_security_clearance_from_returned_materials():
+    j = job(materials=["Resume"])
+    backend = FakeBackend([{"id": 0, "materials": ["Resume", "Security Clearance", "Transcript"]}])
+    llm.enrich([j], backend)
+    assert j.materials == ["Resume", "Transcript"]
+
+
+def test_enrich_drops_clearance_in_any_spelling_and_trims_names():
+    j = job(materials=["Resume"])
+    reply = ["Resume", "security clearance (active)", " Security Clearance ", " Transcript "]
+    llm.enrich([j], FakeBackend([{"id": 0, "materials": reply}]))
+    assert j.materials == ["Resume", "Transcript"]
+
+
+@pytest.mark.parametrize("bad_id", [-1, True, "-2"])
+def test_enrich_ignores_answers_with_out_of_range_ids(bad_id):
+    first, last = job(UNCLEAR, clearance="unclear"), job(UNCLEAR, clearance="unclear")
+    reply = [{"id": bad_id, "deadline": "2026-12-01", "clearance": "active"}]
+    llm.enrich([first, last], FakeBackend(reply))
+    assert [j.clearance for j in (first, last)] == ["unclear", "unclear"]
+    assert [j.deadline for j in (first, last)] == ["", ""]
+
+
+def test_enrich_asks_for_clearance_only_when_a_job_is_unclear():
+    backend = FakeBackend([])
+    llm.enrich([job(clearance="none")], backend)
+    assert '"clearance"' not in backend.prompts[0]
+
+    backend = FakeBackend([])
+    llm.enrich([job(UNCLEAR, clearance="unclear")], backend)
+    prompt = backend.prompts[0]
+    assert '"clearance"' in prompt
+    assert all(v in prompt for v in ("active", "obtainable", "none", "unclear"))
+
+
+def test_enrich_sends_clearance_snippets_past_3000_chars_for_unclear_jobs_only():
+    tail = " Candidates may need a security clearance for customer work at the far end."
+    long_desc = "Build agents with Python. " * 200 + tail
+    assert len(long_desc) > 3000 and "far end" not in long_desc[:3000]
+    unclear, clear = job(long_desc, clearance="unclear"), job(long_desc, clearance="obtainable")
+    backend = FakeBackend([])
+    llm.enrich([unclear, clear], backend)
+    block0, block1 = backend.prompts[0].split("### id 0")[1].split("### id 1")
+    assert "far end" in block0
+    assert long_desc[:3000] in block0
+    assert "far end" not in block1
+
+
+def test_enrich_applies_clearance_answer_only_while_rules_said_unclear():
+    unclear, ruled = job(UNCLEAR, clearance="unclear"), job(UNCLEAR, clearance="obtainable")
+    backend = FakeBackend(
+        [
+            {"id": 0, "materials": ["Resume"], "clearance": "active"},
+            {"id": 1, "materials": ["Resume"], "clearance": "active"},
+        ]
+    )
+    llm.enrich([unclear, ruled], backend)
+    assert unclear.clearance == "active"
+    assert ruled.clearance == "obtainable"  # rules win
+
+
+def test_enrich_ignores_an_invalid_clearance_answer():
+    j = job(UNCLEAR, clearance="unclear")
+    llm.enrich([j], FakeBackend([{"id": 0, "clearance": "probably"}]))
+    assert j.clearance == "unclear"
+
+
+def test_enrich_failure_leaves_clearance_unclear():
+    j = job(UNCLEAR, clearance="unclear")
+    llm.enrich([j], FakeBackend(error="copilot exited 1"))
+    assert j.clearance == "unclear"
+
+
+# ---------------------------------------------------------------- scan_site
+
+
+def site_item(**kw):
+    item = {
+        "title": "AI Engineer",
+        "location": "Boston, MA",
+        "url": "https://careers.acme.com/1",
+        "deadline": "",
+        "materials": ["Resume"],
+        "summary": "Build agents.",
+    }
+    return item | kw
+
+
+def scan(*items):
+    backend = FakeBackend(list(items))
+    jobs = llm.scan_site("Acme", "https://careers.acme.com", backend)
+    return jobs, backend
+
+
+def test_scan_site_prompt_asks_for_workplace_pay_and_clearance_while_browsing():
+    _, backend = scan()
+    prompt = backend.prompts[0]
+    for key in ('"workplace"', '"pay"', '"clearance"', '"interval"', '"currency"'):
+        assert key in prompt
+    assert backend.web == [True]
+
+
+def test_scan_site_sets_workplace_only_from_known_values():
+    jobs, _ = scan(
+        site_item(workplace="Remote"),
+        site_item(url="https://careers.acme.com/2", workplace="on the moon"),
+        site_item(url="https://careers.acme.com/3"),
+    )
+    assert [j.workplace for j in jobs] == ["remote", "", ""]
+
+
+def test_scan_site_reads_on_site_spellings_as_onsite():
+    jobs, _ = scan(
+        site_item(workplace="On-site"),
+        site_item(url="https://careers.acme.com/2", workplace="on site"),
+        site_item(url="https://careers.acme.com/3", workplace=" Hybrid "),
+    )
+    assert [j.workplace for j in jobs] == ["onsite", "onsite", "hybrid"]
+
+
+def test_scan_site_sets_llm_pay_when_valid():
+    jobs, _ = scan(
+        site_item(pay={"min": 120000, "max": "150,000", "currency": "usd", "interval": "year"}),
+        site_item(
+            url="https://careers.acme.com/2", pay={"min": 50, "max": 60, "interval": "hourly"}
+        ),
+    )
+    assert jobs[0].pays == [Pay(120000, 150000, "USD", "year", basis="llm")]
+    assert jobs[1].pays == [Pay(50, 60, "USD", "hour", basis="llm")]
+
+
+@pytest.mark.parametrize(
+    "pay",
+    [
+        None,
+        {},
+        {"min": "competitive", "max": None, "interval": "year"},
+        {"min": 150000, "max": 120000, "interval": "year"},  # backwards
+        {"min": 120, "max": 150, "interval": "year"},  # "120" meant 120K: implausible
+        {"min": 120000, "max": 150000, "interval": "fortnight"},
+        "about $150K",
+    ],
+)
+def test_scan_site_ignores_invalid_pay(pay):
+    jobs, _ = scan(site_item(pay=pay))
+    assert jobs[0].pays == []
+
+
+def test_scan_site_one_sided_pay_becomes_min_equals_max():
+    jobs, _ = scan(site_item(pay={"min": None, "max": 140000, "interval": "year"}))
+    assert jobs[0].pays == [Pay(140000, 140000, "USD", "year", basis="llm")]
+
+
+def test_scan_site_strips_security_clearance_from_materials():
+    jobs, _ = scan(
+        site_item(materials=["Resume", "Security Clearance", "Cover Letter"]),
+        site_item(url="https://careers.acme.com/2", materials=["Security Clearance"]),
+    )
+    assert jobs[0].materials == ["Resume", "Cover Letter"]
+    assert jobs[1].materials == ["Resume"]
+
+
+def test_scan_site_never_returns_a_clearance_material_in_any_spelling():
+    jobs, _ = scan(site_item(materials=["Resume", "Active Security Clearance", "TS/SCI Clearance"]))
+    assert jobs[0].materials == ["Resume"]
+
+
+def test_scan_site_clearance_rules_beat_the_model():
+    jobs, _ = scan(
+        site_item(summary="Must hold an active TS/SCI clearance at start.", clearance="none"),
+        site_item(
+            url="https://careers.acme.com/2",
+            summary="Ability to obtain a security clearance.",
+            clearance="active",
+        ),
+    )
+    assert [j.clearance for j in jobs] == ["active", "obtainable"]
+
+
+def test_scan_site_clearance_falls_back_to_the_model_when_rules_say_none_or_unclear():
+    jobs, _ = scan(
+        site_item(summary="Build agents.", clearance="active"),
+        site_item(url="https://careers.acme.com/2", summary=UNCLEAR, clearance="obtainable"),
+        site_item(url="https://careers.acme.com/3", summary=UNCLEAR, clearance="maybe"),
+        site_item(url="https://careers.acme.com/4", summary="Build agents."),
+    )
+    assert [j.clearance for j in jobs] == ["active", "obtainable", "unclear", "none"]
+
+
+# ---------------------------------------------------------------- draft_commute
+
+
+def test_draft_commute_browses_and_returns_validated_tiers():
+    backend = FakeBackend(
+        {"A": ["Portsmouth,  nh", "Arden, ME"], "B": ["Portland, ME"], "C": ["Boston, ma"]}
+    )
+    tiers = llm.draft_commute("Arden, ME", backend)
+    assert tiers == {
+        "A": ["Portsmouth, NH", "Arden, ME"],
+        "B": ["Portland, ME"],
+        "C": ["Boston, MA"],
+    }
+    assert backend.web == [True]
+    prompt = backend.prompts[0]
+    assert "Arden, ME" in prompt
+    assert all(s in prompt for s in ("35", "60", "90", "City, ST"))
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        [["Portsmouth, NH"]],  # not an object
+        {"A": ["Portsmouth, NH"], "B": []},  # tier C missing
+        {"A": "Portsmouth, NH", "B": [], "C": []},  # not a list
+        {"A": ["Boston"], "B": [], "C": []},  # no state
+        {"A": ["Dover, NH"], "B": ["Dover, NH"], "C": []},  # in two tiers
+    ],
+)
+def test_draft_commute_rejects_bad_output(reply):
+    with pytest.raises(llm.LLMError):
+        llm.draft_commute("Arden, ME", FakeBackend(reply))
+
+
+def test_draft_commute_rejects_an_empty_draft():
+    with pytest.raises(llm.LLMError, match="no places"):
+        llm.draft_commute("Arden, ME", FakeBackend({"A": [], "B": [], "C": []}))
+
+
+def test_draft_commute_needs_a_home():
+    backend = FakeBackend({"A": [], "B": [], "C": []})
+    with pytest.raises(llm.LLMError, match="home"):
+        llm.draft_commute("  ", backend)
+    assert backend.prompts == []
+
+
+def test_draft_commute_with_no_browsing_backend_raises_a_clear_error():
+    gemini = Stub("gemini", web=False)
+    with pytest.raises(llm.LLMError, match="browse"):
+        llm.draft_commute("Arden, ME", llm.Chain([gemini]))
+    assert gemini.calls == 0
+
+
+def test_web_call_after_the_only_browsing_cli_went_missing_says_why():
+    class Missing(Stub):
+        def run(self, prompt, web=False):
+            self.calls += 1
+            raise llm.LLMError("'copilot' CLI not found on PATH")
+
+    chain = llm.Chain([Missing("copilot"), Stub("gemini", web=False)])
+    with pytest.raises(llm.LLMError, match="not found"):
+        chain.run("p", web=True)
+    with pytest.raises(llm.LLMError, match="browse") as e:
+        llm.draft_commute("Arden, ME", chain)
+    assert "copilot" in str(e.value)
+
+
+def test_classify_ignores_a_negative_id_instead_of_wrapping_to_the_last_job():
+    jobs = [job(), Job("Acme", "ML Engineer", "https://x/2", description="Train models.")]
+    reply = [{"id": -1, "match": True, "level": "entry", "category": "FDE", "reason": "x"}]
+    assert llm.classify(jobs, FakeBackend(reply)) == []
+
+
+def test_scan_site_keeps_an_explicit_not_required_over_the_model():
+    jobs, _ = scan(
+        site_item(summary="No security clearance required. Build agents.", clearance="active"),
+        site_item(
+            url="https://careers.acme.com/2",
+            summary="This role does not require a clearance.",
+            clearance="obtainable",
+        ),
+    )
+    assert [j.clearance for j in jobs] == ["none", "none"]

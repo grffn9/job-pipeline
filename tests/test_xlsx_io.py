@@ -672,3 +672,55 @@ def test_import_rejects_a_file_that_is_not_xlsx(tmp_path):
     path.write_text("not a workbook", encoding="utf-8")
     with JobDB(tmp_path / "jobs.db") as db, pytest.raises(DBError, match="not an .xlsx"):
         import_xlsx(path, db)
+
+
+def test_export_adds_where_pay_effort_workplace_clearance_and_variants(tmp_path):
+    import csv
+
+    from openpyxl import load_workbook
+
+    from job_scan.comp import Pay
+    from job_scan.models import Job
+    from job_scan.prefs import parse_prefs
+    from job_scan.xlsx_io import export
+
+    variant = {"title": "ML Engineer - NYC", "url": "https://a/2", "location": "New York, NY"}
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job(
+                    "Acme",
+                    "ML Engineer",
+                    "https://a/1",
+                    location="Portsmouth, NH",
+                    materials=["Resume", "Cover Letter"],
+                    source="workday",
+                    workplace="hybrid",
+                    clearance="obtainable",
+                    pay=Pay(150_000, 180_000),
+                    variants=[variant],
+                )
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    prefs = parse_prefs({"commute": {"A": ["Portsmouth, NH"]}})
+    export(rows, tmp_path / "out.csv", prefs)
+    export(rows, tmp_path / "out.xlsx", prefs)
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        (row,) = list(csv.DictReader(f))
+    assert row["Where"] == "Portsmouth, NH (A)"
+    assert (row["Pay"], row["Effort"]) == ("$150K", "4")  # cover letter 2 + Workday form 2
+    assert (row["Workplace"], row["Clearance"]) == ("hybrid", "obtainable")
+    assert row["Variants"] == "https://a/2"
+
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    heads = [c.value for c in ws[1]]
+    assert ws.cell(2, heads.index("Effort") + 1).value == 4
+    assert ws.cell(2, heads.index("Where") + 1).value == "Portsmouth, NH (A)"
+
+    # Without prefs the columns still fill (no commute tiers to name).
+    export(rows, tmp_path / "plain.csv")
+    with open(tmp_path / "plain.csv", encoding="utf-8-sig", newline="") as f:
+        (row,) = list(csv.DictReader(f))
+    assert row["Pay"] == "$150K" and row["Where"] == "other"

@@ -1,0 +1,608 @@
+"""Job locations: parse the free-text strings career sites use, then judge them against prefs.
+
+parse() turns one location string (which may list several places) into Places. judge() takes
+every location of a job and returns the best Verdict: remote, a commute tier, unknown, other,
+or dropped. A job is dropped only on positive evidence; anything unparsed is kept as unknown.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, replace
+
+from .prefs import Prefs
+
+
+@dataclass(frozen=True)
+class Place:
+    """One place from a location string. region is the 2-letter state for US places, a
+    province/state name elsewhere, or a world area such as "EMEA"; country is ISO2 or ""."""
+
+    raw: str
+    city: str = ""
+    region: str = ""
+    country: str = ""
+    remote: bool = False
+    hybrid: bool = False
+
+
+def _key(text: str) -> str:
+    """Lowercase, accent-free, dot-free, single-spaced form used for every table lookup."""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(text.lower().replace(".", "").split())
+
+
+# ---------------------------------------------------------------------------------------------
+# Tables (built at import time, read-only afterwards)
+
+_US_STATES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
+    "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska", "NV": "Nevada",
+    "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York",
+    "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon",
+    "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota",
+    "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia",
+    "WA": "Washington", "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+    "PR": "Puerto Rico",
+}  # fmt: skip
+_STATE_NAMES = {_key(name): code for code, name in _US_STATES.items()}
+
+# Country names and codes seen in job boards -> ISO2.
+_COUNTRY_NAMES = {
+    _key(name): iso
+    for iso, names in {
+        "US": ["United States", "United States of America", "USA", "US", "U.S.", "U.S.A."],
+        "GB": ["United Kingdom", "UK", "Great Britain", "Britain", "Scotland", "Wales",
+               "Northern Ireland"],
+        "CA": ["Canada"], "MX": ["Mexico"], "BR": ["Brazil", "Brasil"], "AR": ["Argentina"],
+        "CL": ["Chile"], "CO": ["Colombia"], "CR": ["Costa Rica"], "PE": ["Peru"],
+        "IN": ["India"], "CN": ["China", "PRC"], "JP": ["Japan"], "TW": ["Taiwan"],
+        "KR": ["South Korea", "Korea", "Republic of Korea"], "SG": ["Singapore"],
+        "HK": ["Hong Kong"], "MY": ["Malaysia"], "PH": ["Philippines"], "ID": ["Indonesia"],
+        "TH": ["Thailand"], "VN": ["Vietnam"], "AU": ["Australia"], "NZ": ["New Zealand"],
+        "IE": ["Ireland"], "FR": ["France"], "DE": ["Germany"], "ES": ["Spain"],
+        "IT": ["Italy"], "PT": ["Portugal"], "NL": ["Netherlands", "The Netherlands"],
+        "BE": ["Belgium"], "LU": ["Luxembourg"], "CH": ["Switzerland"], "AT": ["Austria"],
+        "SE": ["Sweden"], "NO": ["Norway"], "DK": ["Denmark"], "FI": ["Finland"],
+        "PL": ["Poland"], "CZ": ["Czech Republic", "Czechia"], "SK": ["Slovakia"],
+        "HU": ["Hungary"], "RO": ["Romania"], "RS": ["Serbia"], "LT": ["Lithuania"],
+        "GR": ["Greece"], "TR": ["Turkey", "Türkiye"], "IL": ["Israel"], "EG": ["Egypt"],
+        "AE": ["United Arab Emirates", "UAE"], "SA": ["Saudi Arabia"], "QA": ["Qatar"],
+        "KW": ["Kuwait"], "ZA": ["South Africa"], "NG": ["Nigeria"], "KE": ["Kenya"],
+        "PK": ["Pakistan"], "UA": ["Ukraine"], "EE": ["Estonia"], "LV": ["Latvia"],
+        "BG": ["Bulgaria"], "HR": ["Croatia"],
+    }.items()
+    for name in names
+}  # fmt: skip
+# Upper-case ISO codes accepted as a country (ISO2 also needs to not be read as a US state).
+_ISO2 = frozenset(_COUNTRY_NAMES.values()) | {"UK"}
+_ISO3 = {
+    "USA": "US", "GBR": "GB", "CAN": "CA", "MEX": "MX", "BRA": "BR", "ARG": "AR", "CHL": "CL",
+    "COL": "CO", "CRI": "CR", "PER": "PE", "IND": "IN", "CHN": "CN", "JPN": "JP", "TWN": "TW",
+    "KOR": "KR", "SGP": "SG", "HKG": "HK", "MYS": "MY", "PHL": "PH", "IDN": "ID", "AUS": "AU",
+    "NZL": "NZ", "IRL": "IE", "FRA": "FR", "DEU": "DE", "ESP": "ES", "ITA": "IT", "PRT": "PT",
+    "NLD": "NL", "BEL": "BE", "LUX": "LU", "CHE": "CH", "AUT": "AT", "SWE": "SE", "NOR": "NO",
+    "DNK": "DK", "FIN": "FI", "POL": "PL", "CZE": "CZ", "SVK": "SK", "HUN": "HU", "ROU": "RO",
+    "SRB": "RS", "LTU": "LT", "GRC": "GR", "TUR": "TR", "ISR": "IL", "ARE": "AE", "SAU": "SA",
+    "QAT": "QA", "KWT": "KW", "ZAF": "ZA",
+}  # fmt: skip
+
+# Provinces/states outside the US -> ISO2 (names, plus upper-case Canadian codes).
+_FOREIGN_REGIONS = {
+    _key(name): iso
+    for iso, names in {
+        "CA": ["Ontario", "British Columbia", "Quebec", "Québec", "Alberta", "Manitoba",
+               "Nova Scotia", "ON", "BC", "QC", "AB"],
+        "GB": ["England", "Greater London"],
+        "IN": ["Karnataka", "Haryana", "Telangana", "Maharashtra", "Tamil Nadu", "Delhi",
+               "Uttar Pradesh", "Kerala"],
+        "CN": ["Guangdong", "Shaanxi", "Zhejiang", "Jiangsu"],
+        "MX": ["CDMX", "Baja California", "Distrito Federal"],
+        "DE": ["Bavaria", "Bayern", "Berlin"],
+        "AU": ["New South Wales", "NSW"],
+        "PL": ["Mazowieckie", "Woj Mazowieckie", "Pomeranian Voivodeship"],
+    }.items()
+    for name in names
+}  # fmt: skip
+_REGION_CODES = frozenset({"ON", "BC", "QC", "AB", "NSW"})
+
+# Well-known foreign cities that are safe to place from the bare name.
+_FOREIGN_CITIES = {
+    _key(name): iso
+    for iso, names in {
+        "GB": ["London", "Edinburgh", "Belfast", "Cheltenham"],
+        "FR": ["Paris", "Grenoble", "Lyon"],
+        "CA": ["Toronto", "Montreal", "Ottawa", "Mississauga", "Markham", "Calgary"],
+        "JP": ["Tokyo", "Osaka", "Kyoto", "Yokohama"],
+        "CN": ["Beijing", "Shanghai", "Shenzhen", "Hangzhou", "Xi'an"],
+        "IN": ["Bengaluru", "Bangalore", "Hyderabad", "Pune", "Chennai", "Mumbai", "New Delhi",
+               "Gurgaon", "Gurugram", "Noida"],
+        "SG": ["Singapore"], "HK": ["Hong Kong"], "KR": ["Seoul"],
+        "TW": ["Taipei", "Hsinchu", "Hsinchu City"],
+        "AU": ["Sydney", "Canberra", "Brisbane"], "NZ": ["Auckland"],
+        "DE": ["Munich", "Berlin", "Frankfurt", "Hamburg", "Freiburg"],
+        "CH": ["Zurich", "Geneva"], "NL": ["Amsterdam"], "ES": ["Madrid", "Barcelona"],
+        "IT": ["Milan", "Rome"], "PT": ["Lisbon"], "IE": [], "SE": ["Stockholm"],
+        "NO": ["Oslo"], "DK": ["Copenhagen"], "FI": ["Helsinki"],
+        "PL": ["Warsaw", "Warszawa", "Krakow", "Gdansk", "Wroclaw"],
+        "RO": ["Bucharest"], "RS": ["Belgrade"], "HU": ["Budapest"], "LT": ["Vilnius"],
+        "IL": ["Tel Aviv", "Tel Aviv-Yafo", "Haifa", "Herzliya", "Yokneam"],
+        "AE": ["Abu Dhabi", "Dubai"], "QA": ["Doha"], "SA": ["Riyadh"],
+        "BR": ["Sao Paulo"], "MX": ["Mexico City"], "AR": ["Buenos Aires"],
+        "CO": ["Bogota"], "ZA": ["Johannesburg", "Cape Town"],
+    }.items()
+    for name in names
+}  # fmt: skip
+
+# Well-known US cities that are safe to place from the bare name -> state.
+_US_CITIES = {
+    _key(name): state
+    for state, names in {
+        "CA": ["San Francisco", "San Jose", "San Mateo", "Palo Alto", "Mountain View",
+               "Sunnyvale", "Redwood City", "Menlo Park", "Foster City", "Fremont",
+               "Santa Clara", "Cupertino", "Los Angeles", "San Diego", "Oakland",
+               "San Francisco Bay Area", "Bay Area"],
+        "NY": ["New York", "New York City", "NYC"],
+        "WA": ["Seattle", "Redmond", "Bellevue"],
+        "TX": ["Austin", "Dallas", "Houston"],
+        "MA": ["Boston"], "IL": ["Chicago"], "PA": ["Pittsburgh", "Philadelphia"],
+        "UT": ["Lehi"], "CO": ["Denver"], "GA": ["Atlanta"], "FL": ["Miami"],
+    }.items()
+    for name in names
+}  # fmt: skip
+
+# World areas used as a remote scope -> whether the area includes the US.
+_AREAS = {
+    _key(name): (name, has_us)
+    for name, has_us in [
+        ("EMEA", False), ("Europe", False), ("Southern Europe", False),
+        ("Western Europe", False), ("Eastern Europe", False), ("Northern Europe", False),
+        ("Nordics", False), ("DACH", False), ("Asia", False), ("APAC", False),
+        ("Asia Pacific", False), ("Asia-Pacific", False), ("LATAM", False),
+        ("Latin America", False), ("South America", False), ("Middle East", False),
+        ("Africa", False), ("Oceania", False), ("North America", True), ("Americas", True),
+    ]
+}  # fmt: skip
+
+
+# ---------------------------------------------------------------------------------------------
+# Parsing
+
+_COMPONENT_SPLIT_RE = re.compile(r",|\s+[-–—]\s+")
+_SUFFIX_RE = re.compile(r"\s+(?:office|hq|headquarters|campus)$", re.I)
+# llm prose around a place: "description requires Boston", "sponsor location in Maryland".
+_PROSE_RE = re.compile(r"^(?:sponsor location in|based in|located in|location:)\s*", re.I)
+_LOWER_WORDS_RE = re.compile(r"^(?:[a-z]\S*(?:\s+|$))+")
+_PLACEHOLDER_RE = re.compile(
+    r"^(?:\d+|multiple|various|several|many|any|all)\s+locations?$|^(?:anywhere|worldwide)$",
+    re.I,
+)
+
+
+def _is_code(word: str) -> bool:
+    return word.isupper() and (word in _US_STATES or word in _ISO2 or word in _ISO3)
+
+
+def _known_whole(text: str) -> bool:
+    k = _key(text)
+    return (
+        k in _STATE_NAMES
+        or k in _COUNTRY_NAMES
+        or k in _FOREIGN_REGIONS
+        or k in _FOREIGN_CITIES
+        or k in _US_CITIES
+        or k in _AREAS
+    )
+
+
+def _peel(text: str) -> list[str]:
+    """Split a comma-free component like "MA USA" or "Jersey City New Jersey United States"
+    into its city/state/country parts by peeling known names off the ends."""
+    if _known_whole(text):
+        return [text]
+    words = text.split()
+    head: list[str] = []
+    while len(words) > 1 and _is_code(words[0]):
+        head.append(words.pop(0))
+    tail: list[str] = []
+    used: set[str] = set()  # at most one country, then one state/province, from the end
+    peeled = True
+    while peeled:
+        peeled = False
+        for n in (4, 3, 2, 1):
+            if len(words) <= n:
+                continue
+            end = " ".join(words[-n:])
+            kind = _tail_kind(end)
+            if kind and kind not in used and (len(end) > 3 or n == 1):
+                used.add(kind)
+                tail.insert(0, end)
+                words = words[:-n]
+                peeled = True
+                break
+    return head + ([" ".join(words)] if words else []) + tail
+
+
+def _tail_kind(end: str) -> str | None:
+    if _is_code(end):
+        return "region" if end in _US_STATES else "country"
+    if len(end) <= 3:
+        return None
+    k = _key(end)
+    if k in _COUNTRY_NAMES:
+        return "country"
+    if k in _STATE_NAMES or k in _FOREIGN_REGIONS:
+        return "region"
+    return None
+
+
+def _components(body: str) -> list[str]:
+    out: list[str] = []
+    for comp in _COMPONENT_SPLIT_RE.split(body):
+        comp = comp.strip()
+        if not comp:
+            continue
+        pieces = [comp]
+        if "-" in comp:
+            parts = [p.strip() for p in comp.split("-")]
+            if any(_is_code(p) or _key(p) in _COUNTRY_NAMES for p in parts):
+                pieces = [p for p in parts if p]
+        for piece in pieces:
+            piece = _LOWER_WORDS_RE.sub("", _PROSE_RE.sub("", piece))
+            piece = _SUFFIX_RE.sub("", piece).strip()
+            if piece:
+                out.extend(_peel(piece))
+    return out
+
+
+def _is_us_state(comp: str) -> bool:
+    return comp in _US_STATES or _key(comp) in _STATE_NAMES
+
+
+def _country_town(comps: list[str], i: int) -> bool:
+    """A foreign country name followed directly by a US state is a US town ("Norway, ME",
+    "Poland, Maine"), unless the state code is that country's own code ("Canada, CA")."""
+    comp = comps[i]
+    iso = _COUNTRY_NAMES.get(_key(comp))
+    if not iso or iso == "US" or (comp.isupper() and len(comp) <= 3) or i + 1 >= len(comps):
+        return False
+    state = comps[i + 1]
+    return _is_us_state(state) and state != iso
+
+
+def _resolve(comps: list[str]) -> tuple[str, str, str]:
+    """(city, region, country) from the components of one place, in any order."""
+    countries: list[str] = []
+    states: list[tuple[str, bool, int]] = []  # (code, written as a full name, position)
+    fregions: list[tuple[str, str]] = []  # (name, iso)
+    areas: list[str] = []
+    cities: list[str] = []
+    for i, comp in enumerate(comps):
+        k = _key(comp)
+        if _country_town(comps, i):
+            cities.append(comp)
+        elif k in _COUNTRY_NAMES and not comp.isupper():
+            countries.append(_COUNTRY_NAMES[k])
+        elif k in _US_CITIES or k in _FOREIGN_CITIES:
+            cities.append(comp)
+        elif comp in _US_STATES:
+            states.append((comp, False, i))
+        elif k in _STATE_NAMES:
+            states.append((_STATE_NAMES[k], True, i))
+        elif comp.isupper() and comp in _ISO3:
+            countries.append(_ISO3[comp])
+        elif comp.isupper() and comp in _ISO2:
+            countries.append("GB" if comp == "UK" else comp)
+        elif k in _COUNTRY_NAMES and len(comp) > 3:
+            countries.append(_COUNTRY_NAMES[k])
+        elif k in _FOREIGN_REGIONS and (comp in _REGION_CODES or not comp.isupper()):
+            fregions.append((comp, _FOREIGN_REGIONS[k]))
+        elif k in _AREAS:
+            areas.append(_AREAS[k][0])
+        elif not (comp.isupper() and len(comp) <= 3):
+            cities.append(comp)
+
+    city_iso = next((_FOREIGN_CITIES[_key(c)] for c in cities if _key(c) in _FOREIGN_CITIES), "")
+    # "Toronto, CA" / "Munich, DE": a well-known foreign city followed by its own country code,
+    # which happens to be a US state code too, is that country.
+    if city_iso and not countries and len(states) == 1 and states[0][0] == city_iso:
+        if not states[0][1]:
+            countries.append(states.pop(0)[0])
+    foreign = any(c != "US" for c in countries) or bool(fregions) or bool(city_iso)
+    # Workday "IN-KA-BENGALURU" / "CA-Ontario-Toronto": a leading code that is both a state
+    # and a country is the country when the rest of the place is foreign.
+    if states and states[0][2] == 0 and not states[0][1] and states[0][0] in _ISO2:
+        if foreign and "US" not in countries:
+            countries.insert(0, states.pop(0)[0])
+    # "New York, NY" / "Washington, DC": the first full state name is really the city.
+    if not cities and len(states) >= 2 and states[0][1]:
+        cities.append(_US_STATES[states.pop(0)[0]])
+    # "Ontario, CA" is Ontario, California.
+    if not cities and fregions and states:
+        cities.append(fregions.pop(0)[0])
+
+    city = cities[0] if cities else ""
+    country = countries[0] if countries else ""
+    region = ""
+    if states and country in ("", "US"):
+        region, country = states[0][0], "US"
+    elif fregions and country in ("", fregions[0][1]):
+        region, country = fregions[0]
+    elif areas and not country:
+        region = areas[0]
+    k = _key(city)
+    if city and not country:
+        if k in _FOREIGN_CITIES:
+            country = _FOREIGN_CITIES[k]
+        elif k in _US_CITIES:
+            region, country = _US_CITIES[k], "US"
+    elif city and country == "US" and not region and k in _US_CITIES:
+        region = _US_CITIES[k]
+    return city, region, country
+
+
+_PAREN_RE = re.compile(r"\(([^()]*)\)")
+_REMOTE_RE = re.compile(
+    r"\b(?:fully[- ])?remote(?:[- ](?:friendly|first|only|eligible|optional))?\b", re.I
+)
+_HYBRID_RE = re.compile(r"\bhybrid\b", re.I)
+_DC_RE = re.compile(r"\bD\.\s?C\b\.?")
+_ONLY_RE = re.compile(r"\s+only$", re.I)  # "Remote (UK only)"
+
+
+def _parse_part(text: str) -> list[Place]:
+    """One place (or several, for "Remote (MA, NH, ME)") from a part with no separators."""
+    raw = text.strip()
+    remote = hybrid = False
+    extra: list[str] = []  # place words found inside parentheses
+    states: list[str] = []  # "(MA, NH, ME)": a list of states only
+
+    def paren(m: re.Match[str]) -> str:
+        nonlocal remote, hybrid, states
+        inner = m.group(1)
+        remote = remote or bool(_REMOTE_RE.search(inner))
+        hybrid = hybrid or bool(_HYBRID_RE.search(inner))
+        inner = _HYBRID_RE.sub(" ", _REMOTE_RE.sub(" ", inner))
+        pieces = [_ONLY_RE.sub("", p).strip() for p in inner.split(",") if p.strip()]
+        if pieces and all(p in _US_STATES for p in pieces):
+            states = pieces
+        else:
+            extra.extend(p for p in pieces if _known_whole(p) and _key(p) not in _US_CITIES)
+        return " "
+
+    body = _PAREN_RE.sub(paren, _DC_RE.sub("DC", raw))
+    if _REMOTE_RE.search(body):
+        remote, body = True, _REMOTE_RE.sub(" ", body)
+    if _HYBRID_RE.search(body):
+        hybrid, body = True, _HYBRID_RE.sub(" ", body)
+    if _PLACEHOLDER_RE.match(body.strip()):  # Workday "2 Locations": nothing known
+        return [Place(raw, remote=remote, hybrid=hybrid)]
+    city, region, country = _resolve(_components(body) + extra)
+    if states and not city and not region and country in ("", "US"):
+        return [Place(raw, "", st, "US", remote, hybrid) for st in states]
+    return [Place(raw, city, region, country, remote, hybrid)]
+
+
+_SEGMENT_SPLIT_RE = re.compile(r"\s*[;|/]\s*")
+_OR_SPLIT_RE = re.compile(r",?\s+(?:or|and)\s+")  # lowercase only: "Portland, OR" is Oregon
+_ADDRESS_RE = re.compile(r"\s*~[^;|]*")  # Oracle "CITY ~ 1000 Blvd Marie-Victorin ~ BLDG"
+
+
+def _parse_alternatives(segment: str) -> list[Place]:
+    """Alternatives joined by " or "/" and". A bare city takes the state/country of the last
+    one ("Taipei or Hsinchu, Taiwan"), and a remote/hybrid marker on any applies to all."""
+    groups = [_parse_part(p) for p in _OR_SPLIT_RE.split(segment) if p.strip()]
+    if len(groups) < 2:
+        return groups[0] if groups else []
+    last = groups[-1][-1]
+    places: list[Place] = []
+    for group in groups[:-1]:
+        for p in group:
+            # Only a city takes them: "Remote or New York, NY" is not remote only in NY.
+            if p.city and not p.country and not p.region:
+                p = replace(p, region=last.region, country=last.country)
+            elif p.city and not p.country:
+                p = replace(p, country=last.country)
+            places.append(p)
+    places += groups[-1]
+    remote = any(p.remote for p in places)
+    hybrid = any(p.hybrid for p in places)
+    # Only an alternative with no marker of its own takes the others' marker, so
+    # "Boston, MA (hybrid) or remote" keeps a remote alternative.
+    return [p if p.remote or p.hybrid else replace(p, remote=remote, hybrid=hybrid) for p in places]
+
+
+def parse(text: str) -> list[Place]:
+    """Every place in one location string, split on ; | / and " or ". A string with nothing
+    recognisable gives one Place with only raw set."""
+    text = " ".join((text or "").split())
+    # Keep separators inside parentheses from splitting: "Boston (Remote/Hybrid)".
+    text = _PAREN_RE.sub(lambda m: "(" + re.sub(r"[;|/]", ",", m.group(1)) + ")", text)
+    text = _ADDRESS_RE.sub("", text)
+    places: list[Place] = []
+    for segment in _SEGMENT_SPLIT_RE.split(text):
+        if segment.strip():
+            places += _parse_alternatives(segment)
+    # An llm note like "...; hybrid, with remote work considered" covers every place listed,
+    # except one already marked remote on its own.
+    if any(p.hybrid and not p.city and not p.region for p in places):
+        places = [p if p.remote else replace(p, hybrid=True) for p in places]
+    return places or [Place(text)]
+
+
+# ---------------------------------------------------------------------------------------------
+# Judging
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """How a job's locations fit the prefs. bucket is "remote", "tier:<name>",
+    "tier:<name>:onsite" (a hybrid-only tier, onsite), "unknown", "other" or "dropped"; sort is
+    lower-is-better; reason says why it was dropped, or labels the winning place; best is the
+    location string (one of those passed in) that earned the verdict."""
+
+    bucket: str
+    sort: int
+    keep: bool
+    reason: str
+    best: str
+
+
+# Town names shared by several well-known places: a bare one never matches a commute tier.
+_AMBIGUOUS = frozenset(
+    _key(name)
+    for name in [
+        "Portland", "Manchester", "Cambridge", "Burlington", "Bedford", "Andover", "Dover",
+        "Durham", "Exeter", "York", "Lexington", "Concord", "Salem", "Quincy", "Washington",
+        "Rochester", "Hampton", "Wilmington", "Somerville", "Lawrence", "Westbrook", "Sanford",
+        "Scarborough", "Chelmsford", "Haverhill", "Springfield", "Arlington", "Newport",
+        "Worcester", "Medford", "Hudson", "Franklin", "Milford", "Windham", "Kingston", "Hanover",
+        "Lebanon", "Richmond", "Newington", "Berwick", "Bath", "Brunswick", "Auburn", "Lincoln",
+        "Columbia", "Georgetown", "Greenville", "Jackson", "Madison", "Clinton", "Marlborough",
+        "Waterloo", "Vancouver", "Melbourne", "Dublin", "Perth",
+    ]
+)  # fmt: skip
+_NORTH_AMERICA = frozenset({"US", "CA", "MX"})
+_WORKPLACES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite", "inoffice": "onsite"}
+
+
+def _outside(p: Place, allowed: frozenset[str]) -> bool:
+    """Positive evidence that p is outside the allowed countries (empty means anywhere)."""
+    if not allowed:
+        return False
+    if p.country:
+        return p.country not in allowed
+    area = _AREAS.get(_key(p.region))
+    return area is not None and not area[1] and allowed <= _NORTH_AMERICA
+
+
+class _Scale:
+    """The prefs commute table indexed for lookups, plus the sort value of every bucket:
+    remote, plain tiers, hybrid-only tiers when hybrid, unknown, hybrid-only tiers onsite,
+    other, dropped. Built per judge() call, so nothing shared is mutated."""
+
+    def __init__(self, prefs: Prefs) -> None:
+        self.prefs = prefs
+        self.exact: dict[tuple[str, str], tuple[str, str]] = {}  # (city, state) -> tier, label
+        self.bare: dict[str, set[tuple[str, str]]] = {}  # city -> {(tier, label)}
+        states: set[str] = set()
+        for tier, entries in prefs.commute:
+            for entry in entries:
+                p = parse(entry)[0]
+                k = _key(p.city)
+                if not k:
+                    continue
+                label = f"{p.city}, {p.region}" if p.region else p.city
+                self.exact.setdefault((k, p.region), (tier, label))
+                self.bare.setdefault(k, set()).add((tier, label))
+                if p.region:
+                    states.add(p.region)
+        self.states = frozenset(states)
+        tiers = [name for name, _ in prefs.commute]
+        self.normal = [t for t in tiers if t not in prefs.hybrid_only]
+        self.hybrid = [t for t in tiers if t in prefs.hybrid_only]
+        self.unknown = 1 + len(tiers)
+        self.other = self.unknown + 1 + len(self.hybrid)
+        self.dropped = self.other + 1
+
+    def tier_of(self, p: Place) -> tuple[str, str] | None:
+        """(tier, label) when p is commutable. Needs city + state, unless the bare city name
+        is unambiguous and appears once in the table."""
+        k = _key(p.city)
+        if not k or p.country not in ("", "US"):
+            return None
+        if p.region:
+            return self.exact.get((k, p.region)) or self.exact.get((k, ""))
+        hits = self.bare.get(k, set())
+        if k in _AMBIGUOUS or len(hits) != 1:
+            return None
+        return next(iter(hits))
+
+    def assess(self, p: Place) -> tuple[int, str, str] | tuple[None, str, str]:
+        """(sort, bucket, label) for a place that keeps the job, or (None, kind, state) for
+        one with positive evidence against it (kind: "state" | "remote" | "country")."""
+        prefs = self.prefs
+        if p.remote and not p.hybrid:
+            limited = p.region in _US_STATES and not p.city  # "Remote, CT"
+            if limited and self.states and p.region not in self.states:
+                return None, "state", p.region
+            if _outside(p, prefs.remote_from):
+                return None, "remote", ""
+            if _outside(p, prefs.filter_countries):
+                return None, "country", ""
+            where = p.region or p.country
+            return 0, "remote", f"remote ({where})" if where else "remote"
+        hit = self.tier_of(p)
+        if hit:
+            tier, label = hit
+            if tier in self.normal:
+                return 1 + self.normal.index(tier), f"tier:{tier}", f"{label} ({tier})"
+            if p.hybrid:
+                sort = 1 + len(self.normal) + self.hybrid.index(tier)
+                return sort, f"tier:{tier}", f"{label} ({tier})"
+            sort = self.unknown + 1 + self.hybrid.index(tier)
+            return sort, f"tier:{tier}:onsite", f"{label} ({tier}, onsite)"
+        if _outside(p, prefs.filter_countries):
+            return None, "country", ""
+        if p.country or p.region:
+            return self.other, "other", ""
+        return self.unknown, "unknown", ""
+
+
+def _drop_reason(prefs: Prefs, excluded: list[tuple[str, str]]) -> str:
+    kinds = {kind for kind, _ in excluded}
+    if kinds == {"state"}:
+        return "remote only in " + ", ".join(sorted({state for _, state in excluded}))
+    if "country" not in kinds:
+        return "remote only outside " + ", ".join(sorted(prefs.remote_from))
+    return "no location in " + ", ".join(sorted(prefs.filter_countries))
+
+
+def judge(
+    locations: list[str],
+    prefs: Prefs,
+    workplace: str = "",
+    countries: tuple[str, ...] = (),
+) -> Verdict:
+    """The best verdict across every place in locations (primary + extras).
+
+    workplace ("remote" | "hybrid" | "onsite" | "") and countries (ISO2) come from structured
+    API fields and beat what the text says. A job is dropped only when every place has positive
+    evidence against it; an unknown place always keeps it.
+    """
+    scale = _Scale(prefs)
+    mode = _WORKPLACES.get(re.sub(r"[\s_-]", "", (workplace or "").lower()), "")
+    codes = frozenset(c.strip().upper() for c in countries if c and c.strip())
+    fill = ""  # country for places the text leaves unplaced
+    if len(codes) == 1:
+        fill = next(iter(codes))
+    elif codes and prefs.filter_countries and not codes & prefs.filter_countries:
+        fill = min(codes)  # every structured country is outside the filter
+
+    locations = list(locations) or [""]
+    best: tuple[int, int, str, str, str] | None = None  # (sort, order, bucket, label, location)
+    excluded: list[tuple[str, str]] = []
+    order = 0
+    for loc in locations:
+        for p in parse(loc):
+            if mode:
+                p = replace(p, remote=mode == "remote", hybrid=mode == "hybrid")
+            if fill and not p.country:
+                p = replace(p, country=fill)
+            sort, bucket, label = scale.assess(p)
+            if sort is None:
+                excluded.append((bucket, label))
+            elif best is None or (sort, order) < best[:2]:
+                best = (sort, order, bucket, label, loc)
+            order += 1
+
+    if best is not None:
+        sort, _, bucket, label, loc = best
+        return Verdict(bucket, sort, True, label, loc)
+    return Verdict("dropped", scale.dropped, False, _drop_reason(prefs, excluded), locations[0])

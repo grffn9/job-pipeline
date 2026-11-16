@@ -1,9 +1,11 @@
 """LLM helpers that shell out to a logged-in CLI (Claude Code, Copilot or Gemini).
 
-Three jobs, each where a model beats regex:
+Jobs where a model beats regex:
 - classify(): decide which prefiltered titles really fit the target roles, and their level.
-- enrich(): read descriptions for deadlines and required application materials.
+- enrich(): read descriptions for deadlines, required application materials and, where the
+  clearance rules couldn't decide, the clearance requirement.
 - scan_site(): browse a careers site that has no public job API and list matching postings.
+- draft_commute(): browse for the towns in each commute tier around home, for prefs.yaml.
 """
 
 from __future__ import annotations
@@ -16,7 +18,10 @@ import subprocess
 import threading
 from dataclasses import dataclass
 
+from . import match
+from .comp import Pay, _plausible
 from .models import CATEGORIES, Job
+from .prefs import PrefsError, parse_prefs
 
 TARGET_ROLES = (
     "Forward-deployed engineer (highest priority; also deployment engineer/strategist, "
@@ -28,6 +33,11 @@ TARGET_ROLES = (
 
 class LLMError(RuntimeError):
     pass
+
+
+CLEARANCES = ("active", "obtainable", "none", "unclear")
+WORKPLACES = ("remote", "hybrid", "onsite")
+MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", "Writing Sample")
 
 
 BACKENDS = ("copilot", "gemini", "claude")
@@ -164,6 +174,10 @@ class Chain:
         return ",".join(b.name for b in self.backends)
 
     def run(self, prompt: str, web: bool = False) -> str:
+        if web and not any(b.supports_web for b in self.backends):
+            raise LLMError(
+                f"no backend in '{self.name}' can browse the web; add copilot or claude to --llm"
+            )
         errors = []
         for b in self.backends:
             if b.name in self._missing or (web and not b.supports_web):
@@ -180,6 +194,10 @@ class Chain:
                     if "not found" in str(e):
                         self._missing.add(b.name)
                 errors.append(f"{b.name}: {e}")
+        if not errors:  # every usable backend's CLI went missing earlier in the run
+            need = "browse the web" if web else "run"
+            missing = ", ".join(sorted(self._missing))
+            raise LLMError(f"no backend in '{self.name}' can {need}: CLI not found for {missing}")
         raise LLMError("all LLM backends failed: " + " | ".join(errors))
 
     def usage(self) -> str:
@@ -204,6 +222,17 @@ def extract_json(text: str):
     except json.JSONDecodeError as e:
         raise LLMError(f"Bad JSON from model: {e}") from e
     return obj
+
+
+def _pick(chunk: list[Job], answer) -> Job | None:
+    """The job an answer's "id" names, or None for a missing, non-integer or out-of-range id
+    (a negative id must not wrap around to another job)."""
+    try:
+        n = answer["id"]
+        n = None if isinstance(n, bool) else int(n)
+    except (KeyError, ValueError, TypeError):
+        return None
+    return chunk[n] if n is not None and 0 <= n < len(chunk) else None
 
 
 def classify(jobs: list[Job], backend: Backend | Chain, batch: int = 40) -> list[Job]:
@@ -235,9 +264,8 @@ def classify(jobs: list[Job], backend: Backend | Chain, batch: int = 40) -> list
         if isinstance(verdicts, dict):
             verdicts = verdicts.get("results") or verdicts.get("jobs") or []
         for v in verdicts:
-            try:
-                job = chunk[int(v["id"])]
-            except (KeyError, ValueError, IndexError, TypeError):
+            job = _pick(chunk, v)
+            if job is None:
                 continue
             job.level = str(v.get("level", "")).lower()
             job.category = v.get("category") if v.get("category") in CATEGORIES else "Similar"
@@ -247,43 +275,71 @@ def classify(jobs: list[Job], backend: Backend | Chain, batch: int = 40) -> list
     return kept
 
 
+def _materials(items: object) -> list[str]:
+    """The model's material names, minus any clearance: a requirement, not a document to
+    submit (see Job.clearance)."""
+    if not isinstance(items, list):
+        return []
+    names = (m.strip() for m in items if isinstance(m, str))
+    return [m for m in names if m and "clearance" not in m.lower()]
+
+
+def _clearance(value: object) -> str | None:
+    value = str(value or "").strip().lower()
+    return value if value in CLEARANCES else None
+
+
+_CLEARANCE_ASK = (
+    '- clearance, only for jobs marked "clearance: ask": "active" if a security clearance must '
+    'already be held at start, "obtainable" if it can be obtained after hire, is sponsored or '
+    'is only preferred, "none" if none is needed, "unclear" if the text does not say.\n'
+)
+
+
+def _enrich_block(n: int, job: Job) -> str:
+    block = f"### id {n}: {job.title} at {job.company}\n{job.description[:3000]}"
+    if job.clearance == "unclear":
+        snippets = match.clearance_snippets(job.description)
+        block += "\nclearance: ask" + (f"\nClearance mentions: {snippets}" if snippets else "")
+    return block
+
+
 def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
-    """Fill deadline and materials from descriptions, in place."""
+    """Fill deadline and materials from descriptions, in place. For jobs whose clearance the
+    rules left "unclear", also ask for the clearance requirement (a rule answer is never
+    replaced)."""
     todo = [j for j in jobs if j.description]
     for i in range(0, len(todo), batch):
         chunk = todo[i : i + batch]
-        blocks = [
-            f"### id {n}: {j.title} at {j.company}\n{j.description[:3000]}"
-            for n, j in enumerate(chunk)
-        ]
+        ask = any(j.clearance == "unclear" for j in chunk)
+        example = '"materials": ["Resume"]' + (', "clearance": "none"' if ask else "")
         prompt = (
             "For each job description below, extract:\n"
             "- deadline: the application deadline as YYYY-MM-DD if one is explicitly stated, "
             'else "" (do not guess; a start date is not a deadline).\n'
-            "- materials: documents the applicant must submit, from: Resume, Cover Letter, "
-            "References, Transcript, Portfolio, Writing Sample, Security Clearance. Always "
-            "include Resume. Only add others when the text asks for them (clearance only if "
-            "it must already be held or obtained).\n\n"
-            'Reply with ONLY a JSON array: [{"id": 0, "deadline": "", "materials": ["Resume"]}]'
-            "\n\n" + "\n\n".join(blocks)
+            f"- materials: documents the applicant must submit, from: {', '.join(MATERIALS)}. "
+            "Always include Resume. Only add others when the text asks for them.\n"
+            + (_CLEARANCE_ASK if ask else "")
+            + f'\nReply with ONLY a JSON array: [{{"id": 0, "deadline": "", {example}}}]\n\n'
+            + "\n\n".join(_enrich_block(n, j) for n, j in enumerate(chunk))
         )
         try:
             results = extract_json(backend.run(prompt))
         except LLMError:
             continue  # rule-based values already set stay in place
         for r in results if isinstance(results, list) else []:
-            try:
-                job = chunk[int(r["id"])]
-            except (KeyError, ValueError, IndexError, TypeError):
+            job = _pick(chunk, r)
+            if job is None:
                 continue
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(r.get("deadline", ""))):
                 job.deadline = r["deadline"]
-            mats = [m for m in r.get("materials") or [] if isinstance(m, str)]
-            if mats:
-                # Keep anything the ATS form already told us (e.g. Greenhouse), add the rest.
-                for m in mats:
-                    if not any(x.split(" (")[0] == m for x in job.materials):
-                        job.materials.append(m)
+            # Keep anything the ATS form already told us (e.g. Greenhouse), add the rest.
+            for m in _materials(r.get("materials")):
+                if not any(x.split(" (")[0] == m for x in job.materials):
+                    job.materials.append(m)
+            answer = _clearance(r.get("clearance"))
+            if answer and job.clearance == "unclear":  # only where the rules couldn't decide
+                job.clearance = answer
 
 
 def scan_site(
@@ -300,8 +356,19 @@ def scan_site(
         "domain. Only include postings you actually saw on the company's careers site or its "
         "ATS, with a direct link to the posting. Include entry and mid level; skip internships "
         "and senior/staff/principal/lead/manager roles. Return at most 40.\n\n"
+        "For each posting also give:\n"
+        '- workplace: "remote", "hybrid" or "onsite" as the posting states it, else "".\n'
+        '- pay: the stated base pay range as {"min": 120000, "max": 150000, "currency": "USD", '
+        '"interval": "year"} (interval is year, hour or month), or null when none is stated. '
+        "Never estimate pay.\n"
+        '- clearance: "active" if a security clearance must already be held at start, '
+        '"obtainable" if it can be obtained after hire or is only preferred, "none" if not '
+        'needed or not mentioned, "unclear" if mentioned without saying which.\n'
+        f"- materials: documents to submit, from: {', '.join(MATERIALS)}.\n"
+        "- summary: two sentences from the posting, including any clearance requirement.\n\n"
         "Reply with ONLY a JSON array (empty if none): "
         '[{"title": "", "location": "", "url": "", "deadline": "", "materials": ["Resume"], '
+        '"workplace": "", "pay": null, "clearance": "none", '
         '"summary": "two sentences from the posting"}]'
     )
     items = extract_json(backend.run(prompt, web=True))
@@ -314,18 +381,93 @@ def scan_site(
         if not str(it["url"]).startswith("http"):
             continue
         deadline = str(it.get("deadline") or "")
+        summary = str(it.get("summary") or "")
+        workplace = re.sub(r"[\s_-]+", "", str(it.get("workplace") or "").lower())  # On-site
+        pay = _llm_pay(it.get("pay"))
+        clearance = match.clearance_status(summary)
+        # Rules win whenever they decide, an explicit "not required" included: the model fills
+        # in only an unclear summary or one that never mentions a clearance.
+        if clearance == "unclear" or not match.mentions_clearance(summary):
+            clearance = _clearance(it.get("clearance")) or clearance
         jobs.append(
             Job(
                 company=company,
                 title=str(it["title"]).strip(),
                 url=str(it["url"]).strip(),
                 location=str(it.get("location") or ""),
-                description=str(it.get("summary") or ""),
+                description=summary,
                 source="llm",
                 job_id=f"llm:{it['url']}",
                 deadline=deadline if re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline) else "",
-                materials=[m for m in it.get("materials") or [] if isinstance(m, str)]
-                or ["Resume"],
+                materials=_materials(it.get("materials")) or ["Resume"],
+                workplace=workplace if workplace in WORKPLACES else "",
+                pays=[pay] if pay else [],
+                clearance=clearance,
             )
         )
     return jobs
+
+
+_INTERVAL_WORDS = {
+    "year": "year", "yearly": "year", "annual": "year", "annually": "year", "annum": "year",
+    "hour": "hour", "hourly": "hour", "hr": "hour",
+    "month": "month", "monthly": "month",
+}  # fmt: skip
+
+
+def _amount(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip().lstrip("$").replace(",", "")
+    try:
+        return None if value in (None, "") else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _llm_pay(value: object) -> Pay | None:
+    """The model's {"min", "max", "currency", "interval"}; None unless usable and plausible.
+    A one-sided range becomes min == max, as for the structured ATS fields."""
+    if not isinstance(value, dict):
+        return None
+    lo, hi = _amount(value.get("min")), _amount(value.get("max"))
+    lo, hi = (lo if lo is not None else hi), (hi if hi is not None else lo)
+    interval = _INTERVAL_WORDS.get(str(value.get("interval") or "year").strip().lower())
+    currency = str(value.get("currency") or "USD").strip().upper()
+    if lo is None or hi is None or interval is None or not re.fullmatch(r"[A-Z]{3}", currency):
+        return None
+    if lo <= 0 or not _plausible(lo, hi, interval):
+        return None
+    return Pay(lo, hi, currency=currency, interval=interval, basis="llm")
+
+
+COMMUTE_TIERS = (("A", "under about 35"), ("B", "35-60"), ("C", "60-90"))
+
+
+def draft_commute(home: str, backend: Backend | Chain) -> dict[str, list[str]]:
+    """Browse for the towns and cities in each commute tier around home (typical weekday drive):
+    {"A": ["City, ST", ...], "B": [...], "C": [...]}, checked by prefs.parse_prefs."""
+    home = home.strip()
+    if not home:
+        raise LLMError("draft_commute needs a home town like 'Arden, ME'")
+    bands = "\n".join(f"- {name}: {minutes} minutes" for name, minutes in COMMUTE_TIERS)
+    prompt = (
+        f"List the towns and cities within a typical weekday-morning drive of {home}, grouped "
+        f"by drive time:\n{bands}\n"
+        "Check drive times with maps or other web sources. Include every place with tech "
+        f"employers, and {home} itself in A. Write each place as 'City, ST' (two-letter state "
+        "or province code) and put each place in one tier only.\n\n"
+        'Reply with ONLY a JSON object: {"A": ["City, ST"], "B": [], "C": []}'
+    )
+    tiers = extract_json(backend.run(prompt, web=True))
+    names = [name for name, _ in COMMUTE_TIERS]
+    if not isinstance(tiers, dict) or any(not isinstance(tiers.get(n), list) for n in names):
+        raise LLMError(f"commute draft needs lists {names}, got: {str(tiers)[:200]}")
+    try:
+        checked = parse_prefs({"home": home, "commute": {n: tiers[n] for n in names}})
+    except PrefsError as e:
+        raise LLMError(f"commute draft didn't validate: {e}") from e
+    if not any(places for _, places in checked.commute):
+        raise LLMError(f"commute draft has no places around {home}")
+    return {name: list(places) for name, places in checked.commute}

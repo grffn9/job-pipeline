@@ -9,12 +9,15 @@ import re
 import sqlite3
 import tempfile
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
+from .comp import Pay
+from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SOURCE_LABEL = "Company careers site"
 
 SCHEMA = """
@@ -45,12 +48,22 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_url ON jobs (url);
 CREATE INDEX IF NOT EXISTS jobs_company_title ON jobs (company_key, title_key);
 """
+# Columns added after version 1. They are added by ALTER TABLE (on a new database at open, on a
+# v1 one at its first write), never by the script above, so opening a v1 file writes nothing.
+V2_COLUMNS = {
+    "workplace": "TEXT NOT NULL DEFAULT ''",
+    "countries": "TEXT NOT NULL DEFAULT '[]'",
+    "pay": "TEXT",  # JSON of comp.Pay.to_dict(); NULL = unknown
+    "clearance": "TEXT NOT NULL DEFAULT ''",
+    "variants": "TEXT NOT NULL DEFAULT '[]'",
+}
+JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
 
 COLUMNS = {
     "title", "company", "url", "learned_via", "deadline", "materials", "category", "level",
     "locations", "reason", "source", "job_id", "scan_date", "status", "submitted", "network",
-    "interview", "notes",
+    "interview", "notes", *V2_COLUMNS,
 }  # fmt: skip
 EDITABLE = {"status", "submitted", "network", "interview", "notes"}
 
@@ -88,10 +101,120 @@ def _iso(value) -> str | None:
     return d.isoformat() if d else None
 
 
+def _encode(rec: dict) -> dict:
+    """rec with its list/dict columns as JSON text (None stays NULL)."""
+    return {k: json.dumps(v) if k in JSON_COLUMNS and v is not None else v for k, v in rec.items()}
+
+
+def _load(text):
+    try:
+        return json.loads(text) if text else None
+    except (TypeError, ValueError):
+        return text  # typed in by hand (e.g. in a database browser), not JSON
+
+
+def _pay(value) -> dict | None:
+    """value if it is a stored Pay, else None (unknown)."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        Pay.from_dict(value)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value
+
+
 def _decode(row: sqlite3.Row) -> dict:
+    """A row as a dict, JSON columns decoded; columns a v1 file lacks get their defaults.
+
+    A value of the wrong shape (left by hand-editing) reads as its default, and a bare text
+    location or country as a list of one, so lists and merges never trip over it.
+    """
     rec = dict(row)
-    rec["locations"] = json.loads(rec["locations"] or "[]")
+    for k, item in (("locations", str), ("countries", str), ("variants", dict)):
+        v = _load(rec.get(k))
+        if isinstance(v, item) and item is str:
+            v = [v]
+        rec[k] = [x for x in v if isinstance(x, item) and x] if isinstance(v, list) else []
+    rec["pay"] = _pay(_load(rec.get("pay")))
+    rec.setdefault("workplace", "")
+    rec.setdefault("clearance", "")
     return rec
+
+
+@dataclass
+class AddResult:
+    added: int = 0
+    updated: list[int] = field(default_factory=list)  # ids of existing rows that changed
+
+
+def _variant(v: dict) -> dict:
+    """A folded-in posting: title, url, location, plus its own extra locations, countries and
+    workplace when known (so each posting's places are judged on its own fields)."""
+    out = {
+        "title": v.get("title") or "",
+        "url": str(v.get("url") or "").strip(),
+        "location": v.get("location") or "",
+    }
+    extras = v.get("extra_locations")
+    if isinstance(extras, list) and (places := [str(x) for x in extras if x]):
+        out["extra_locations"] = places
+    countries = v.get("countries")
+    if isinstance(countries, list) and (codes := [str(c) for c in countries if c]):
+        out["countries"] = codes
+    if v.get("workplace"):
+        out["workplace"] = str(v["workplace"])
+    return out
+
+
+def _own_extras(job: Job) -> list[str]:
+    """job's extra locations that are its own, not those of postings folded into it."""
+    folded = {v.get("location") for v in job.variants}
+    return [x for x in job.extra_locations if x not in folded]
+
+
+def _merge(cur: dict, job: Job) -> dict:
+    """Changes that fold a posting into its existing row: new variants and locations, and the
+    scanned fields the row has no value for. Hand-entered and identifying fields never change."""
+    changes: dict = {}
+    variants = [dict(v) for v in cur["variants"]]  # copies: cur stays the "before" state
+    by_url = {v.get("url"): v for v in variants if v.get("url")}
+    seen = {cur["url"], *by_url} - {""}
+    own = {
+        "title": job.title,
+        "url": job.url,
+        "location": job.location,
+        "extra_locations": _own_extras(job),
+        "countries": list(job.countries),
+        "workplace": job.workplace,
+    }
+    for v in map(_variant, (own, *job.variants)):
+        if v["url"] in by_url:  # a known posting: fill only what it is missing
+            known = by_url[v["url"]]
+            known |= {k: x for k, x in v.items() if x and not known.get(k)}
+            continue
+        if v["url"] in seen or (not v["url"] and v in variants):
+            continue
+        seen.add(v["url"])
+        variants.append(v)
+    if variants != cur["variants"]:
+        changes["variants"] = variants
+    locations = list(cur["locations"])
+    for loc in (job.location, *job.extra_locations):
+        if loc and norm(loc) not in {norm(x) for x in locations}:
+            locations.append(loc)
+    if locations != cur["locations"]:
+        changes["locations"] = locations
+    scanned = {
+        "pay": job.pay.to_dict() if job.pay else None,
+        "clearance": job.clearance,
+        "deadline": _iso(job.deadline),
+        "materials": ", ".join(job.materials),
+    }
+    if cur["url"] and job.url.strip() == cur["url"]:  # other postings' places stay on variants
+        scanned |= {"workplace": job.workplace, "countries": list(job.countries)}
+    changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
+    return changes
 
 
 class JobDB:
@@ -129,10 +252,20 @@ class JobDB:
             if create:
                 with self.conn:
                     self.conn.executescript(SCHEMA)
-                    if self.conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
-                        self.conn.execute(
-                            "INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,)
-                        )
+                if self._is_new():
+                    # A new database starts at the current version. Check again under the write
+                    # lock: another command may be creating the same file right now.
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        if self._is_new():
+                            self._add_columns()
+                            self.conn.execute(
+                                "INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,)
+                            )
+                        self.conn.commit()
+                    except BaseException:
+                        self.conn.rollback()
+                        raise
             else:  # read-only check: an empty or unrelated file is left exactly as it was
                 q = "SELECT name FROM sqlite_master WHERE type = 'table'"
                 tables = {r[0] for r in self.conn.execute(q)}
@@ -160,8 +293,14 @@ class JobDB:
         and publishes it without replacing a finished backup, so commands running at the same
         time can't clobber each other's copy. Returns the backup's path.
         """
+        return self._copy(Path(backup_dir) / self._name())
+
+    def _name(self, extra: str = "") -> str:
         tag = hashlib.sha1(str(self.path.resolve()).encode()).hexdigest()[:8]
-        bak = Path(backup_dir) / f"{self.path.stem}-{tag}{self.path.suffix}"
+        return f"{self.path.stem}-{tag}{extra}{self.path.suffix}"
+
+    def _copy(self, bak: Path) -> Path:
+        """Copy the database to bak unless bak exists (see backup). Returns bak."""
         if bak.exists():
             return bak
         bak.parent.mkdir(parents=True, exist_ok=True)
@@ -209,6 +348,7 @@ class JobDB:
                         f"writing: {e}"
                     ) from e
                 self._backed_up = True
+            self._migrate()
             yield
         except BaseException as e:
             self.conn.rollback()
@@ -220,6 +360,49 @@ class JobDB:
         except sqlite3.Error as e:
             self.conn.rollback()  # never leave unsaved rows for a later commit to save
             raise self._error(e) from e
+
+    def _is_new(self) -> bool:
+        """No version and no rows: a file this command just created. (A file with rows but no
+        version is an old one; write() upgrades it, keeping a copy first.)"""
+        q = "SELECT NOT EXISTS (SELECT 1 FROM schema_version) AND NOT EXISTS (SELECT 1 FROM jobs)"
+        return bool(self.conn.execute(q).fetchone()[0])
+
+    def _version(self) -> int:
+        row = self.conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+        return 1 if row is None or row[0] is None else row[0]
+
+    def _add_columns(self) -> None:
+        """Add the V2_COLUMNS this file lacks (so a half-done migration can be finished)."""
+        have = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+        for name, decl in V2_COLUMNS.items():
+            if name not in have:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {decl}")
+
+    def _migrate(self) -> None:
+        """Bring the file up to SCHEMA_VERSION. Runs inside write(), under the write lock.
+
+        A v1 file is first copied to <stem>-<tag>-v1<suffix> (in backup_dir, else next to the
+        database), then gains the new columns. No existing value is rewritten.
+        """
+        version = self._version()
+        if version > SCHEMA_VERSION:
+            raise DBError(
+                f"{self.path.name} was written by a newer job-scan (schema version {version}; "
+                f"this one knows {SCHEMA_VERSION}); upgrade job-scan before changing it"
+            )
+        if version == SCHEMA_VERSION:
+            return
+        folder = self.backup_dir or self.path.parent
+        try:
+            self._copy(folder / self._name(f"-v{version}"))
+        except (sqlite3.Error, OSError) as e:
+            raise DBError(
+                f"Couldn't save a copy of {self.path.name} in {folder} before upgrading it: {e}"
+            ) from e
+        self._add_columns()
+        cur = self.conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
+        if cur.rowcount == 0:
+            self.conn.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
 
     def _error(self, e: sqlite3.Error) -> DBError:
         if "locked" in str(e) or "busy" in str(e):
@@ -236,28 +419,50 @@ class JobDB:
             raise DBError(f"Unknown column(s): {', '.join(sorted(unknown))}")
         if not fields:
             return
-        if "locations" in fields:
-            fields["locations"] = json.dumps(fields["locations"])
+        fields = _encode(fields)
         sets = ", ".join(f"{k} = ?" for k in fields)
         cur = self.conn.execute(f"UPDATE jobs SET {sets} WHERE id = ?", [*fields.values(), job_id])
         if cur.rowcount == 0:
             raise JobNotFound(f"No job with id {job_id}")
 
-    def has(self, job: Job) -> bool:
-        """Same URL, or same company and title (ignoring case and spacing)."""
-        q = (
-            "SELECT 1 FROM jobs WHERE (url != '' AND url = ?)"
-            " OR (company_key = ? AND title_key = ?) LIMIT 1"
+    def find(self, job: Job) -> dict | None:
+        """The row this posting belongs to: same URL (the row's own, else one of its variants at
+        the same company), else same company and title (ignoring case and spacing), else same
+        company and dedup.group_key (each title with its stored locations), so a level or
+        location variant of a role finds it. None if there is none."""
+        url = job.url.strip()
+        q = "SELECT * FROM jobs WHERE url != '' AND url = ? ORDER BY id LIMIT 1"
+        row = self.conn.execute(q, (url,)).fetchone()
+        if row is not None:
+            return _decode(row)
+        q = "SELECT * FROM jobs WHERE company_key = ? ORDER BY id"
+        rows = [_decode(r) for r in self.conn.execute(q, (norm(job.company),))]
+        key = group_key(job.title, [x for x in (job.location, *job.extra_locations) if x])
+        checks = (
+            lambda r: bool(url) and any(v.get("url") == url for v in r["variants"]),
+            lambda r: r["title_key"] == norm(job.title),
+            lambda r: group_key(r["title"], r["locations"]) == key,
         )
-        args = (job.url.strip(), norm(job.company), norm(job.title))
-        return self.conn.execute(q, args).fetchone() is not None
+        return next((r for check in checks for r in rows if check(r)), None)
 
-    def add(self, jobs: list[Job], scan_date: str) -> int:
-        """Insert jobs not already in the log. Returns how many were added."""
-        added = 0
+    def has(self, job: Job) -> bool:
+        """Whether the posting already has a row (see find)."""
+        return self.find(job) is not None
+
+    def add(self, jobs: list[Job], scan_date: str) -> AddResult:
+        """Insert jobs not already in the log and fold the rest into their rows (see _merge).
+
+        Returns how many rows were added and the ids of existing rows that changed.
+        """
+        result = AddResult()
         with self.write():
             for job in jobs:
-                if self.has(job):
+                cur = self.find(job)
+                if cur is not None:
+                    if changes := _merge(cur, job):
+                        self.set_fields(cur["id"], **changes)
+                        if cur["id"] not in result.updated:
+                            result.updated.append(cur["id"])
                     continue
                 self.insert(
                     title=job.title,
@@ -273,9 +478,14 @@ class JobDB:
                     source=job.source,
                     job_id=job.job_id,
                     scan_date=scan_date,
+                    workplace=job.workplace,
+                    countries=list(job.countries),
+                    pay=job.pay.to_dict() if job.pay else None,
+                    clearance=job.clearance,
+                    variants=[_variant(v) for v in job.variants],
                 )
-                added += 1
-        return added
+                result.added += 1
+        return result
 
     def insert(self, **rec) -> int:
         """Insert one row as given (no duplicate check). Returns its id."""
@@ -286,8 +496,7 @@ class JobDB:
         rec["url"] = str(rec.get("url") or "").strip()
         rec["title_key"] = norm(rec.get("title"))
         rec["company_key"] = norm(rec.get("company"))
-        if "locations" in rec:
-            rec["locations"] = json.dumps(rec["locations"])
+        rec = _encode(rec)
         cols = ", ".join(rec)
         marks = ", ".join("?" for _ in rec)
         cur = self.conn.execute(f"INSERT INTO jobs ({cols}) VALUES ({marks})", list(rec.values()))

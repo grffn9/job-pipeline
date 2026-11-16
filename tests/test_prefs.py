@@ -1,0 +1,579 @@
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from job_scan.prefs import (
+    Prefs,
+    PrefsError,
+    dump_commute,
+    load,
+    load_prefs,
+    parse_prefs,
+    resolve_prefs_path,
+)
+
+
+def test_empty_prefs_are_the_defaults():
+    assert parse_prefs({}) == Prefs()
+    assert parse_prefs(None) == Prefs()  # an empty YAML file loads as None
+
+
+FULL = {
+    "home": "Arden, ME",
+    "commute": {
+        "A": ["Portsmouth, NH", "Ashford, ME"],
+        "B": ["Portland, ME"],
+        "C": ["Boston, MA", "Cambridge, MA"],
+    },
+    "hybrid_only": ["C"],
+    "remote_from": ["US"],
+    "filters": {"countries": ["US"], "active_clearance": True},
+    "rank": ["location", "fde", "comp", "effort"],
+    "comp_band": 5000,
+}
+
+
+def test_parse_full_prefs():
+    p = parse_prefs(FULL)
+    assert p.home == "Arden, ME"
+    assert p.commute == (
+        ("A", ("Portsmouth, NH", "Ashford, ME")),
+        ("B", ("Portland, ME",)),
+        ("C", ("Boston, MA", "Cambridge, MA")),
+    )
+    assert p.hybrid_only == frozenset({"C"})
+    assert p.remote_from == frozenset({"US"})
+    assert p.filter_countries == frozenset({"US"})
+    assert p.drop_active_clearance is True
+    assert p.rank == ("location", "fde", "comp", "effort")
+    assert p.comp_band == 5000
+
+
+def test_partial_prefs_fill_the_rest_from_defaults():
+    p = parse_prefs({"rank": ["comp"], "filters": {"countries": ["US"]}})
+    assert p.rank == ("comp",)
+    assert p.filter_countries == frozenset({"US"})
+    assert p.drop_active_clearance is False
+    assert p.commute == ()
+    assert p.comp_band == 10_000
+    # a key with nothing after it ("rank:") loads as None: the default
+    empty = {k: None for k in ("home", "commute", "hybrid_only", "remote_from", "filters", "rank")}
+    assert parse_prefs(empty) == Prefs()
+
+
+def test_values_are_normalised():
+    p = parse_prefs(
+        {
+            "home": "  Arden, ME ",
+            "commute": {"A": [" Portsmouth ,nh", "Ashford, ME", "Ashford, ME"], 1: ["Dover, NH"]},
+            "hybrid_only": [1],
+            "remote_from": ["us", "Ca"],
+            "filters": {"countries": "us"},  # a single code is fine
+            "rank": ["Location", "FDE"],
+        }
+    )
+    assert p.home == "Arden, ME"
+    assert p.commute == (("A", ("Portsmouth, NH", "Ashford, ME")), ("1", ("Dover, NH",)))
+    assert p.hybrid_only == frozenset({"1"})
+    assert p.remote_from == frozenset({"US", "CA"})
+    assert p.filter_countries == frozenset({"US"})
+    assert p.rank == ("location", "fde")
+
+
+def test_tier_of_looks_up_city_and_state():
+    p = parse_prefs(FULL)
+    assert p.tier_of("Portsmouth, NH") == "A"
+    assert p.tier_of("  cambridge ,ma ") == "C"
+    assert p.tier_of("Portland, OR") is None
+    assert p.tier_of("Portland") is None
+    assert p.tier_names == ("A", "B", "C")
+    assert Prefs().tier_of("Portsmouth, NH") is None
+    assert Prefs().tier_names == ()
+
+
+def test_defaults_match_the_spec():
+    p = Prefs()
+    assert (p.home, p.commute, p.hybrid_only) == ("", (), frozenset())
+    assert (p.remote_from, p.filter_countries) == (frozenset(), frozenset())
+    assert p.drop_active_clearance is False
+    assert p.rank == ("fde",)
+    assert p.comp_band == 10_000
+
+
+def test_prefs_are_immutable_and_errors_are_value_errors():
+    # prefs are shared with worker threads
+    with pytest.raises(AttributeError):
+        Prefs().rank = ()  # type: ignore[misc]
+    assert issubclass(PrefsError, ValueError)
+
+
+def test_empty_values_inside_filters_and_comp_band_keep_their_defaults():
+    # "active_clearance:" or "comp_band:" with nothing after loads as None
+    p = parse_prefs({"filters": {"countries": None, "active_clearance": None}, "comp_band": None})
+    assert p == Prefs()
+
+
+def test_place_spacing_is_normalised():
+    p = parse_prefs({"commute": {"A": ["Oakdale,  ME"], "B": ["Ashford,ME"]}})
+    assert p.commute == (("A", ("Oakdale, ME",)), ("B", ("Ashford, ME",)))
+    assert p.tier_of("Oakdale, ME") == "A"
+
+
+def test_the_same_place_spaced_differently_is_still_in_two_tiers():
+    with pytest.raises(PrefsError, match="both A and B"):
+        parse_prefs({"commute": {"A": ["Oakdale, ME"], "B": ["Oakdale, ME"]}})
+
+
+@pytest.mark.parametrize("place", ["Portsmouth, NH, US", "Cambridge, MA, USA", "Dover,, NH"])
+def test_a_place_with_more_than_city_and_state_is_rejected(place):
+    # otherwise "Portsmouth, NH, US" would be stored as city "Portsmouth, NH", state US
+    with pytest.raises(PrefsError, match="City, ST"):
+        parse_prefs({"commute": {"A": [place]}})
+
+
+def test_uk_means_gb():
+    assert parse_prefs({"remote_from": ["UK"]}).remote_from == frozenset({"GB"})
+
+
+def test_empty_rank_is_allowed():
+    assert parse_prefs({"rank": []}).rank == ()
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ([1, 2], "mapping"),
+        ({"comute": {}}, "comute.*did you mean 'commute'"),
+        ({"home": 3}, "home"),
+        ({"commute": ["Portsmouth, NH"]}, "commute.*tier"),
+        ({"commute": {"A": "Portsmouth, NH"}}, "commute.A.*list"),
+        # YAML flow list [Portsmouth, NH] splits into two items
+        ({"commute": {"A": ["Portsmouth", "NH"]}}, "'Portsmouth'.*City, ST"),
+        ({"commute": {"A": ["Portsmouth, New Hampshire"]}}, "two-letter"),
+        ({"commute": {"A": [", NH"]}}, "City, ST"),
+        ({"commute": {"A": [5]}}, "commute.A"),
+        ({"commute": {"A": ["Dover, NH"], "B": ["Dover, NH"]}}, "Dover, NH.*both A and B"),
+        ({"commute": {"A:x": ["Dover, NH"]}}, "':'"),
+        ({"commute": {True: ["Dover, NH"]}}, "quote"),
+        ({"commute": {"": ["Dover, NH"]}}, "empty"),
+        ({"commute": {"A": ["Dover, NH"]}, "hybrid_only": ["C"]}, "hybrid_only.*'C'"),
+        ({"hybrid_only": "C"}, "hybrid_only.*'C'"),
+        ({"remote_from": ["USA"]}, "remote_from.*'USA'.*two-letter"),
+        ({"remote_from": [False]}, "remote_from.*quote"),  # YAML reads NO (Norway) as false
+        ({"remote_from": {"US": 1}}, "remote_from.*list"),
+        ({"filters": ["US"]}, "filters.*mapping"),
+        ({"filters": {"country": ["US"]}}, "filters.*country.*did you mean 'countries'"),
+        ({"filters": {"countries": ["United States"]}}, "filters.countries"),
+        ({"filters": {"active_clearance": "yes please"}}, "active_clearance.*true or false"),
+        ({"rank": ["location", "salary"]}, "rank.*'salary'.*location, fde, comp, effort"),
+        ({"rank": ["fde", "fde"]}, "rank.*'fde'.*twice"),
+        ({"rank": "fde"}, "rank.*list"),
+        ({"comp_band": 0}, "comp_band.*positive"),
+        ({"comp_band": "10k"}, "comp_band"),
+        ({"comp_band": True}, "comp_band"),
+    ],
+)
+def test_invalid_prefs_raise_a_clear_error(data, message):
+    with pytest.raises(PrefsError, match=message):
+        parse_prefs(data)
+
+
+YAML = """\
+# my prefs
+home: Arden, ME
+commute:            # ordered tiers, best first
+  A: ["Portsmouth, NH", "Ashford, ME"]
+  B:
+    - Portland, ME
+  C: ["Boston, MA", "Cambridge, MA"]
+hybrid_only: [C]
+remote_from: [US]
+filters:
+  countries: [US]
+  active_clearance: true
+rank: [location, fde, comp, effort]
+comp_band: 5000
+"""
+
+
+def write(tmp_path, text, name="prefs.yaml"):
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_load_prefs_reads_yaml(tmp_path):
+    assert load_prefs(write(tmp_path, YAML)) == parse_prefs(FULL)
+
+
+def test_load_prefs_none_or_empty_file_is_default(tmp_path):
+    assert load_prefs(None) == Prefs()
+    assert load_prefs(write(tmp_path, "# nothing set yet\n")) == Prefs()
+
+
+def test_load_prefs_unquoted_flow_list_is_caught(tmp_path):
+    path = write(tmp_path, "commute:\n  A: [Portsmouth, NH]\n")
+    with pytest.raises(PrefsError, match="prefs.yaml.*quote"):
+        load_prefs(path)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("home: [unclosed\n", "prefs.yaml.*YAML"),
+        ("commute:\n  A: [Dover, NH]\n  A: [Ashford, ME]\n", "prefs.yaml.*'A'.*twice"),
+        ("rank: [fde]\nrank: [comp]\n", "'rank'.*twice"),
+        ("- home\n", "prefs.yaml.*mapping"),
+        ("rank: [speed]\n", "prefs.yaml.*speed"),
+    ],
+)
+def test_load_prefs_errors_name_the_file(tmp_path, text, message):
+    with pytest.raises(PrefsError, match=message):
+        load_prefs(write(tmp_path, text))
+
+
+def test_load_prefs_odd_yaml_keys_are_a_prefs_error(tmp_path):
+    # a complex (list) key used to crash the duplicate-key check with TypeError
+    with pytest.raises(PrefsError, match="prefs.yaml"):
+        load_prefs(write(tmp_path, "? [a, b]\n: 1\n"))
+
+
+def test_load_prefs_anchors_and_merge_keys_work_as_in_plain_yaml(tmp_path):
+    text = (
+        "remote_from: &us [US]\n"
+        "commute:\n"
+        "  <<: &near {A: ['Dover, NH']}\n"
+        "  B: ['Portland, ME']\n"
+        "filters:\n"
+        "  countries: *us\n"
+    )
+    p = load_prefs(write(tmp_path, text))
+    assert p.commute == (("A", ("Dover, NH",)), ("B", ("Portland, ME",)))
+    assert p.filter_countries == p.remote_from == frozenset({"US"})
+
+
+def test_load_prefs_empty_filter_values_in_yaml(tmp_path):
+    path = write(tmp_path, "filters:\n  countries:\n  active_clearance:\ncomp_band:\n")
+    assert load_prefs(path) == Prefs()
+
+
+def test_load_prefs_reads_a_file_saved_with_a_bom(tmp_path):
+    # Windows PowerShell 5.1 and Notepad write UTF-8 with a byte-order mark
+    path = tmp_path / "prefs.yaml"
+    path.write_bytes(b"\xef\xbb\xbf" + YAML.encode())
+    assert load_prefs(path) == parse_prefs(FULL)
+
+
+def test_load_prefs_unreadable_file(tmp_path):
+    with pytest.raises(PrefsError, match="Can't read"):
+        load_prefs(tmp_path)  # a folder, not a file
+    with pytest.raises(PrefsError, match="Can't read"):
+        load_prefs(tmp_path / "missing.yaml")
+
+
+def test_resolve_prefs_path(tmp_path):
+    root = tmp_path / "project"
+    # --prefs is relative to the current folder
+    assert resolve_prefs_path("mine.yaml", "env.yaml", root) == (Path("mine.yaml"), True)
+    # JOB_SCAN_PREFS is relative to the project; an absolute one wins
+    assert resolve_prefs_path(None, "conf/p.yaml", root) == (root / "conf" / "p.yaml", True)
+    absolute = tmp_path / "elsewhere.yaml"
+    assert resolve_prefs_path(None, str(absolute), root) == (absolute, True)
+    # neither: the project's prefs.yaml, not explicit; blank values count as unset
+    assert resolve_prefs_path(None, None, root) == (root / "prefs.yaml", False)
+    assert resolve_prefs_path("", "  ", root) == (root / "prefs.yaml", False)
+
+
+def test_load_default_file_missing_is_todays_behaviour(tmp_path):
+    assert load(None, None, tmp_path) == Prefs()
+
+
+def test_load_default_file_present(tmp_path):
+    write(tmp_path, YAML)
+    assert load(None, None, tmp_path) == parse_prefs(FULL)
+
+
+def test_load_explicit_file(tmp_path):
+    path = write(tmp_path, "rank: [comp]\n", name="other.yaml")
+    assert load(str(path), None, tmp_path / "nowhere").rank == ("comp",)
+    assert load(None, "other.yaml", tmp_path).rank == ("comp",)
+
+
+def test_load_relative_cli_path_is_from_the_current_folder(tmp_path, monkeypatch):
+    here = tmp_path / "here"
+    here.mkdir()
+    write(here, "rank: [effort]\n", name="mine.yaml")
+    write(tmp_path, "rank: [comp]\n", name="mine.yaml")  # the project's copy is not used
+    monkeypatch.chdir(here)
+    assert load("mine.yaml", None, tmp_path).rank == ("effort",)
+
+
+@pytest.mark.parametrize(("cli", "env"), [("missing.yaml", None), (None, "missing.yaml")])
+def test_load_explicit_missing_file_is_an_error(tmp_path, cli, env):
+    if cli:
+        cli = str(tmp_path / cli)
+    with pytest.raises(PrefsError, match="missing.yaml.*not found"):
+        load(cli, env, tmp_path)
+
+
+REPO_PREFS = Path(__file__).resolve().parents[1] / "prefs.yaml"
+
+
+def test_committed_prefs_file_loads():
+    p = load_prefs(REPO_PREFS)
+    assert p.home == "Arden, ME"
+    assert p.tier_names == ("A", "B", "C")
+    assert p.hybrid_only == frozenset({"C"})
+    assert p.remote_from == frozenset({"US"})
+    assert p.filter_countries == frozenset({"US"})
+    assert p.drop_active_clearance is True
+    assert p.rank == ("location", "fde", "comp", "effort")
+    assert p.comp_band == 10_000
+
+
+@pytest.mark.parametrize(
+    ("place", "tier"),
+    [
+        # tier A, from the commute report (<= 35 min)
+        ("Ashford, ME", "A"),
+        ("Arden, ME", "A"),
+        ("York, ME", "A"),
+        ("Oakdale, ME", "A"),
+        ("Portsmouth, NH", "A"),
+        ("Dover, NH", "A"),
+        ("Durham, NH", "A"),
+        ("Exeter, NH", "A"),
+        ("Newington, NH", "A"),
+        ("Somersworth, NH", "A"),
+        ("Rochester, NH", "A"),
+        ("Hampton, NH", "A"),
+        ("Newburyport, MA", "A"),
+        # tier B (35-60 min)
+        ("Portland, ME", "B"),
+        ("South Portland, ME", "B"),
+        ("Westbrook, ME", "B"),
+        ("Biddeford, ME", "B"),
+        ("Saco, ME", "B"),
+        ("Scarborough, ME", "B"),
+        ("Sanford, ME", "B"),
+        ("Manchester, NH", "B"),
+        ("Andover, MA", "B"),
+        ("North Andover, MA", "B"),
+        ("Haverhill, MA", "B"),
+        ("Methuen, MA", "B"),
+        ("Lawrence, MA", "B"),
+        ("Salem, NH", "B"),
+        # towns in runs/2026-11-14 matches: "North Reading, Massachusetts, USA",
+        # "Lexington, MA, US", "McLean, VA; Bedford, MA", "Burlington Massachusetts",
+        # "Quincy, Massachusetts", "Waltham, MA", "Cambridge, MA USA", "Boston, MA, US",
+        # "Nashua, New Hampshire, United States; remote", "Merrimack, New Hampshire, ..."
+        ("North Reading, MA", "B"),
+        ("Lexington, MA", "C"),
+        ("Bedford, MA", "C"),
+        ("Burlington, MA", "C"),
+        ("Quincy, MA", "C"),
+        ("Waltham, MA", "C"),
+        ("Cambridge, MA", "C"),
+        ("Boston, MA", "C"),
+        ("Nashua, NH", "C"),
+        ("Merrimack, NH", "C"),
+        # the rest of tier C (60-90 min, hybrid only)
+        ("Lowell, MA", "C"),
+        ("Woburn, MA", "C"),
+        ("Wilmington, MA", "C"),
+        ("Billerica, MA", "C"),
+        ("Chelmsford, MA", "C"),
+        ("Somerville, MA", "C"),
+        ("Concord, NH", "C"),
+        # same names elsewhere are not commutable
+        ("Portland, OR", None),
+        ("York, PA", None),
+        ("Cambridge, UK", None),
+        ("Manchester, UK", None),
+        ("Concord, CA", None),
+        # "Hopkinton, MA, United States" and "US-MA-Natick" are in the runs but past 90 min
+        ("Hopkinton, MA", None),
+        ("Natick, MA", None),
+    ],
+)
+def test_committed_prefs_tiers(place, tier):
+    assert load_prefs(REPO_PREFS).tier_of(place) == tier
+
+
+TIERS = {"A": ["Portsmouth, NH", "Ashford, ME"], "B": ["Portland, ME"], "C": ["Boston, MA"]}
+NO_COMMUTE = """\
+# My job-scan prefs
+home: Somewhere, NH   # replaced
+
+# Remote jobs must be based here
+remote_from: [US]
+filters:
+  countries: [US]     # drop jobs with no US location
+rank: [location, comp]
+"""
+
+
+def files_in(folder):
+    return sorted(p.name for p in folder.iterdir())
+
+
+def test_dump_commute_creates_a_new_file(tmp_path):
+    path = tmp_path / "prefs.yaml"
+    dump_commute(path, "Arden, ME", TIERS, force=False)
+    p = load_prefs(path)
+    assert p.home == "Arden, ME"
+    assert p.commute == (
+        ("A", ("Portsmouth, NH", "Ashford, ME")),
+        ("B", ("Portland, ME",)),
+        ("C", ("Boston, MA",)),
+    )
+    assert files_in(tmp_path) == ["prefs.yaml"]  # no temp file left behind
+
+
+def test_dump_commute_keeps_every_other_key_and_its_comments(tmp_path):
+    path = write(tmp_path, NO_COMMUTE)
+    dump_commute(path, "Arden, ME", TIERS, force=False)
+    text = path.read_text(encoding="utf-8")
+    p = load_prefs(path)
+    assert p.home == "Arden, ME"
+    assert [name for name, _ in p.commute] == ["A", "B", "C"]
+    assert p.remote_from == frozenset({"US"})
+    assert p.filter_countries == frozenset({"US"})
+    assert p.rank == ("location", "comp")
+    assert "Somewhere" not in text
+    for comment in ("# My job-scan prefs", "# Remote jobs must be based here", "# drop jobs"):
+        assert comment in text
+    # home and its table sit together where home was
+    assert text.index("# My job-scan") < text.index("home:") < text.index("commute:")
+    assert text.index("commute:") < text.index("# Remote jobs") < text.index("remote_from:")
+
+
+def test_dump_commute_over_the_committed_file_keeps_its_layout(tmp_path):
+    path = write(tmp_path, REPO_PREFS.read_text(encoding="utf-8"))
+    before = load_prefs(path)
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    after = load_prefs(path)
+    assert after.commute[0] == ("A", ("Portsmouth, NH", "Ashford, ME"))
+    assert (after.rank, after.filter_countries) == (before.rank, before.filter_countries)
+    text = path.read_text(encoding="utf-8")
+    # each key keeps the comment above it
+    assert text.index("# Where you live") < text.index("home:")
+    assert text.index("home:") < text.index("# Places you can commute to") < text.index("commute:")
+    assert text.index("commute:") < text.index("# Tiers that count") < text.index("hybrid_only:")
+
+
+def test_dump_commute_puts_a_new_home_above_the_table(tmp_path):
+    path = write(tmp_path, "rank: [fde]\n# my tiers\ncommute:\n  A:\n    - Dover, NH\n")
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    text = path.read_text(encoding="utf-8")
+    assert text.index("rank:") < text.index("home:") < text.index("# my tiers")
+    assert text.index("# my tiers") < text.index("commute:")
+
+
+def test_dump_commute_into_a_comments_only_file(tmp_path):
+    path = write(tmp_path, "# filled in by build-commute\n")
+    dump_commute(path, "Arden, ME", TIERS, force=False)
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("# filled in by build-commute\nhome: Arden, ME\ncommute:\n")
+
+
+def test_dump_commute_refuses_to_replace_a_table_without_force(tmp_path):
+    path = write(tmp_path, YAML)
+    with pytest.raises(PrefsError, match="already has a commute table.*force"):
+        dump_commute(path, "Arden, ME", TIERS, force=False)
+    assert path.read_text(encoding="utf-8") == YAML
+
+
+def test_dump_commute_force_replaces_the_table(tmp_path):
+    path = write(tmp_path, YAML)
+    tiers = {"A": ["Dover, NH"], "C": ["Lowell, MA"]}
+    dump_commute(path, "Ashford, ME", tiers, force=True)
+    p = load_prefs(path)
+    assert p.home == "Ashford, ME"
+    assert p.commute == (("A", ("Dover, NH",)), ("C", ("Lowell, MA",)))
+    old = parse_prefs(FULL)
+    assert (p.hybrid_only, p.rank, p.comp_band) == (old.hybrid_only, old.rank, old.comp_band)
+    assert (p.remote_from, p.filter_countries) == (old.remote_from, old.filter_countries)
+    text = path.read_text(encoding="utf-8")
+    assert "# my prefs" in text
+    assert "Portsmouth" not in text
+
+
+def test_dump_commute_an_empty_table_is_not_a_table(tmp_path):
+    path = write(tmp_path, "home:\ncommute:\nrank: [fde]\n")
+    dump_commute(path, "Arden, ME", TIERS, force=False)
+    assert load_prefs(path).commute[0][0] == "A"
+
+
+@pytest.mark.parametrize(
+    ("tiers", "message"),
+    [
+        ({"A": ["Portsmouth"]}, "City, ST"),
+        ({"A": ["Dover, NH"], "B": ["Dover, NH"]}, "both"),
+        ({"A": ["Dover, NH"]}, "hybrid_only.*'C'"),  # the file's hybrid_only names tier C
+    ],
+)
+def test_dump_commute_validates_before_writing(tmp_path, tiers, message):
+    path = write(tmp_path, YAML)
+    with pytest.raises(PrefsError, match=message):
+        dump_commute(path, "Arden, ME", tiers, force=True)
+    assert path.read_text(encoding="utf-8") == YAML
+    assert files_in(tmp_path) == ["prefs.yaml"]
+
+
+def test_dump_commute_refuses_an_unreadable_file(tmp_path):
+    path = write(tmp_path, "rank: [unclosed\n")
+    with pytest.raises(PrefsError, match="YAML"):
+        dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert path.read_text(encoding="utf-8") == "rank: [unclosed\n"
+
+
+def test_dump_commute_handles_a_flow_style_file(tmp_path):
+    path = write(tmp_path, '{rank: [comp], commute: {A: ["Dover, NH"]}}\n')
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    p = load_prefs(path)
+    assert p.rank == ("comp",)
+    assert p.home == "Arden, ME"
+    assert p.commute[0] == ("A", ("Portsmouth, NH", "Ashford, ME"))
+
+
+def test_dump_commute_keeps_a_bom_and_the_layout(tmp_path):
+    path = tmp_path / "prefs.yaml"
+    path.write_bytes(b"\xef\xbb\xbf" + NO_COMMUTE.split("\n", 1)[1].encode())  # home on line 1
+    dump_commute(path, "Arden, ME", TIERS, force=False)
+    data = path.read_bytes()
+    assert data.startswith(b"\xef\xbb\xbfhome: Arden, ME\ncommute:\n")
+    assert b"# Remote jobs must be based here" in data
+    assert load_prefs(path).rank == ("location", "comp")
+
+
+def test_dump_commute_failed_write_leaves_the_file_alone(tmp_path, monkeypatch):
+    path = write(tmp_path, YAML)
+
+    def locked(src, dst):
+        raise PermissionError("file is in use")
+
+    monkeypatch.setattr("os.replace", locked)
+    with pytest.raises(PrefsError, match="Can't write.*in use"):
+        dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert path.read_text(encoding="utf-8") == YAML
+    assert files_in(tmp_path) == ["prefs.yaml"]  # the temp file is cleaned up
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_dump_commute_keeps_the_file_mode(tmp_path):
+    path = write(tmp_path, YAML)
+    path.chmod(0o644)
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+
+
+def test_dump_commute_keeps_windows_line_endings(tmp_path):
+    path = tmp_path / "prefs.yaml"
+    path.write_bytes(NO_COMMUTE.replace("\n", "\r\n").encode())
+    dump_commute(path, "Arden, ME", TIERS, force=False)
+    data = path.read_bytes()
+    assert b"\r\n" in data
+    assert b"\n" not in data.replace(b"\r\n", b"")
