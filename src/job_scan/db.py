@@ -234,9 +234,10 @@ def _merge(cur: dict, job: Job) -> dict:
     changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
     if job.form_read and not cur.get("form_read"):
         # The form is what the board actually asks for: it replaces materials this scanner
-        # guessed from the description, never ones typed in (rows from elsewhere).
+        # guessed from the description, never ones typed in. Only scanned rows have a job_id:
+        # rows from the Excel log may still say "Company careers site".
         changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
-        if cur.get("learned_via") == SOURCE_LABEL:
+        if cur.get("learned_via") == SOURCE_LABEL and cur.get("job_id"):
             changes["materials"] = ", ".join(job.materials or ["Resume"])
     return changes
 

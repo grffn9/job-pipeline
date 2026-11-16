@@ -793,8 +793,9 @@ def test_add_stores_form_fields(tmp_path):
 
 def test_rescan_with_a_read_form_replaces_the_guessed_materials(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
-        db.add([make("AI Engineer", url="https://x/1", materials=["Resume", "Cover Letter"])],
-               "2026-11-14")  # fmt: skip
+        guessed = make("AI Engineer", url="https://x/1", materials=["Resume", "Cover Letter"],
+                       job_id="gh:anthropic:1")  # fmt: skip
+        db.add([guessed], "2026-11-14")
         read = make("AI Engineer", url="https://x/1", materials=["Resume"], form_read=True,
                     essays=2)  # fmt: skip
         assert db.add([read], "2026-11-15").updated == [1]
@@ -810,14 +811,16 @@ def test_rescan_with_a_read_form_replaces_the_guessed_materials(tmp_path):
         assert (row["materials"], row["essays"]) == ("Resume", 2)
 
 
-def test_rescan_with_a_read_form_keeps_hand_entered_materials(tmp_path):
+@pytest.mark.parametrize("learned_via", ["LinkedIn", SOURCE_LABEL])
+def test_rescan_with_a_read_form_keeps_hand_entered_materials(tmp_path, learned_via):
+    # An Excel log row (no job_id or scan date) may say "Company careers site" too.
     with JobDB(tmp_path / "jobs.db") as db:
         with db.write():
             db.insert(
                 title="AI Engineer",
                 company="Anthropic",
                 url="https://x/1",
-                learned_via="LinkedIn",
+                learned_via=learned_via,
                 materials="Resume, Cover Letter, Portfolio",
             )
         read = make("AI Engineer", url="https://x/1", materials=["Resume"], form_read=True,
@@ -829,7 +832,6 @@ def test_rescan_with_a_read_form_keeps_hand_entered_materials(tmp_path):
         True,
         1,
     )
-    assert row["learned_via"] != SOURCE_LABEL
 
 
 def test_hand_edited_form_values_read_as_defaults(tmp_path):
