@@ -743,3 +743,141 @@ def test_essays_push_a_match_down_the_effort_rank(monkeypatch):
     monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
     res = scan.scan_company(ACME, None, prefs=parse_prefs({"rank": ["effort"]}))
     assert titles(res.matches) == ["ML Engineer", "AI Engineer"]
+
+
+# --- PR #5 review: a clearance found only after details() must not drop the whole group ---
+
+
+def reveal_active(*urls):
+    """A details() hook that swaps in the full description, which needs an active clearance
+    for the given postings (like Oracle's short list description vs. its full one)."""
+
+    def details(job, params):
+        job.description = ACTIVE_TS if job.url in urls else job.description + " Full text."
+
+    return details
+
+
+def test_a_clearance_found_by_details_promotes_the_next_posting(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+        posting("Machine Learning Engineer", "Austin, TX", "Short."),
+    ]
+    calls = {}
+    details = reveal_active("https://x/0")
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details, calls=calls))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.clearance, job.category) == ("https://x/1", "none", "ML Engineer")
+    assert job.description == "Short. Full text."
+    assert job.extra_locations == ["Austin, TX"]  # the dropped posting's place is gone
+    assert [v["url"] for v in job.variants] == ["https://x/2"]
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/0", "active clearance required")
+    ]
+    assert calls["details"] == ["Machine Learning Engineer"] * 2  # the next posting only
+
+
+def test_a_near_duplicate_group_promotes_its_next_posting_too(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer - Portsmouth", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer - Boston", "Boston, MA", "Short."),
+    ]
+    details = reveal_active("https://x/0")
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.title, job.variants) == (
+        "https://x/1",
+        "Machine Learning Engineer - Boston",
+        [],
+    )
+
+
+def test_a_group_whose_every_posting_needs_active_clearance_is_dropped(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+    ]
+    details = reveal_active("https://x/0", "https://x/1")
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    assert res.matches == []
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/0", "active clearance required"),
+        ("https://x/1", "active clearance required"),
+    ]
+
+
+def test_without_the_filter_details_clearance_keeps_the_group(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+    ]
+    monkeypatch.setattr(
+        scan, "registry", fake_source(postings, details=reveal_active("https://x/0"))
+    )
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert (job.url, job.clearance, [v["url"] for v in job.variants]) == (
+        "https://x/0",
+        "active",
+        ["https://x/1"],
+    )
+
+
+def test_the_llm_settles_an_unclear_alternative_before_it_is_promoted(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+    ]
+
+    def details(job, params):
+        job.description = ACTIVE_TS if job.url == "https://x/0" else "Some clearance work."
+
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    backend = FakeBackend(
+        [{"id": 0, "match": True, "level": "entry", "category": "ML Engineer"}],
+        enrich=[{"id": 0, "materials": ["Resume"], "clearance": "active"}],
+    )
+    res = scan.scan_company(ACME, backend, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    assert res.matches == []  # the LLM found the Boston posting needs one too
+    assert [j.url for j, _ in res.filtered] == ["https://x/0", "https://x/1"]
+
+
+def test_a_promoted_posting_is_described_first_when_its_source_needs_it(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+        posting("Machine Learning Engineer", "Boston, MA"),
+    ]
+    calls = {}
+    texts = {"https://x/0": ACTIVE_TS, "https://x/1": "Build ML systems."}
+    monkeypatch.setattr(
+        scan, "registry",
+        fake_source(postings, describe=lambda job, params: texts[job.url], calls=calls),
+    )  # fmt: skip
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    # The list filter already sees Portsmouth's described text, so it never becomes the row.
+    (job,) = res.matches
+    assert (job.url, job.description) == ("https://x/1", "Build ML systems.")
+
+
+def test_a_promoted_undescribed_posting_gets_its_description(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH"),
+        posting("Machine Learning Engineer", "Boston, MA"),
+    ]
+    calls = {}
+
+    def describe(job, params):
+        return "Short."
+
+    monkeypatch.setattr(
+        scan, "registry",
+        fake_source(postings, describe=describe, details=reveal_active("https://x/0"),
+                    calls=calls),
+    )  # fmt: skip
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.description, job.clearance) == ("https://x/1", "Short. Full text.", "none")
+    assert calls["describe"] == ["Machine Learning Engineer"] * 2
