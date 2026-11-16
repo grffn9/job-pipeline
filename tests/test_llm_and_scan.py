@@ -881,3 +881,27 @@ def test_a_promoted_undescribed_posting_gets_its_description(monkeypatch):
     (job,) = res.matches
     assert (job.url, job.description, job.clearance) == ("https://x/1", "Short. Full text.", "none")
     assert calls["describe"] == ["Machine Learning Engineer"] * 2
+
+
+def test_a_promoted_posting_brings_its_own_application_form(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short. Send a cover letter."),
+    ]
+
+    def details(job, params):
+        if job.url == "https://x/0":
+            job.description = ACTIVE_TS
+            job.materials, job.form_read, job.essays = ["Resume"], True, 4
+        else:
+            job.materials, job.form_read, job.essays = ["Resume"], True, 1
+
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    (job,) = res.matches
+    assert (job.url, job.materials, job.form_read, job.essays) == (
+        "https://x/1",
+        ["Resume"],
+        True,
+        1,
+    )
