@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .. import forms
 from ..http import FetchError, get_json, html_to_text, post_json
 from ..models import Job
 from . import Source
@@ -71,4 +72,44 @@ def describe(job: Job, params: dict) -> str:
     )
 
 
-SOURCE = Source("workable", fetch, ("account",), describe=describe)
+# Workable field types as forms.Field kinds.
+_KINDS = {
+    "file": "file",
+    "paragraph": "long",
+    "text": "short",
+    "boolean": "choice",
+    "dropdown": "choice",
+    "multiple": "choice",
+}
+
+
+def _fields(items: object, required: bool = True) -> list[forms.Field]:
+    """The form's fields; a group's own fields count as required only if the group is."""
+    out: list[forms.Field] = []
+    for f in items if isinstance(items, list) else []:
+        if not isinstance(f, dict):
+            continue
+        req = required and f.get("required") is True
+        if f.get("type") == "group":
+            out += _fields(f.get("fields"), req)
+            continue
+        kind = _KINDS.get(str(f.get("type") or ""), "other")
+        out.append(forms.Field(str(f.get("label") or ""), kind, req, str(f.get("id") or "")))
+    return out
+
+
+def details(job: Job, params: dict) -> None:
+    """The application form's documents and required essays (one request, matches only)."""
+    code = job.job_id.rsplit(":", 1)[-1]
+    try:
+        data = get_json(f"https://apply.workable.com/api/v1/jobs/{code}/form")
+    except FetchError:
+        return
+    sections = [s for s in data if isinstance(s, dict)] if isinstance(data, list) else []
+    fields = [f for s in sections for f in _fields(s.get("fields"))]
+    if fields:
+        form = forms.summarize(fields)
+        job.materials, job.essays, job.form_read = form.materials, form.essays, True
+
+
+SOURCE = Source("workable", fetch, ("account",), describe=describe, details=details)

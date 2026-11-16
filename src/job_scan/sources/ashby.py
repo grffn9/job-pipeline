@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from .. import comp
-from ..http import get_json, html_to_text
+from .. import comp, forms
+from ..http import FetchError, get_json, html_to_text, post_json
 from ..location import _COUNTRY_NAMES, _key
 from ..models import Job
 from . import Source
@@ -58,4 +58,64 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
     return jobs
 
 
-SOURCE = Source("ashby", fetch, ("org",))
+# The posting API has no form, so details() asks the GraphQL API behind jobs.ashbyhq.com.
+# It is undocumented: any error or unexpected shape leaves the job as it was.
+GRAPHQL = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting"
+_FORM_QUERY = (
+    "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) "
+    "{ jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, "
+    "jobPostingId: $jobPostingId) { id applicationForm { sections { fieldEntries "
+    "{ isRequired field } } } } }"
+)
+# Ashby field types as forms.Field kinds. "String" is any free text, short or long.
+_KINDS = {
+    "File": "file",
+    "LongText": "long",
+    "String": "short",
+    "Url": "url",
+    "ValueSelect": "choice",
+    "MultiValueSelect": "choice",
+    "Boolean": "choice",
+}
+
+
+def _fields(data: object) -> list[forms.Field] | None:
+    """The form's fields, or None when the reply has no form in the expected shape."""
+    if not isinstance(data, dict) or data.get("errors"):
+        return None
+    posting = (data.get("data") or {}).get("jobPosting")
+    form = posting.get("applicationForm") if isinstance(posting, dict) else None
+    sections = form.get("sections") if isinstance(form, dict) else None
+    if not isinstance(sections, list):
+        return None
+    out = []
+    for section in sections:
+        for entry in (section.get("fieldEntries") or []) if isinstance(section, dict) else []:
+            field = entry.get("field") if isinstance(entry, dict) else None
+            if not isinstance(field, dict):
+                continue
+            kind = _KINDS.get(str(field.get("type") or ""), "other")
+            label = str(field.get("title") or "")
+            key = str(field.get("path") or "")
+            out.append(forms.Field(label, kind, entry.get("isRequired") is True, key))
+    return out or None
+
+
+def details(job: Job, params: dict) -> None:
+    """The application form's documents and required essays (one request, matches only)."""
+    posting_id = job.job_id.rsplit(":", 1)[-1]
+    body = {
+        "operationName": "ApiJobPosting",
+        "variables": {"organizationHostedJobsPageName": params["org"], "jobPostingId": posting_id},
+        "query": _FORM_QUERY,
+    }
+    try:
+        fields = _fields(post_json(GRAPHQL, body))
+    except FetchError:
+        return
+    if fields:
+        form = forms.summarize(fields)
+        job.materials, job.essays, job.form_read = form.materials, form.essays, True
+
+
+SOURCE = Source("ashby", fetch, ("org",), details=details)
