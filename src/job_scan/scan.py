@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import comp, dedup, llm, location, match, rank
 from .match import excluded_level, prefilter, rule_category, rule_deadline, rule_materials
@@ -124,20 +124,27 @@ def group(jobs: list[Job], prefs: Prefs) -> list[Job]:
     """Merge near-duplicate postings (same dedup.group_key). Each group keeps the member whose
     own posting has the best location, then the lowest level, then the first fetched; the
     others become its variants. Groups keep the order their first member was fetched in."""
+    return [rep for rep, _ in _groups(jobs, prefs)]
+
+
+def _best_first(jobs: list[Job], prefs: Prefs) -> list[Job]:
+    """jobs by their own place, then level; sorted() is stable, so ties keep fetch order."""
+    return sorted(jobs, key=lambda m: (_own(m, prefs).sort, dedup.level(m.title)))
+
+
+def _groups(jobs: list[Job], prefs: Prefs) -> list[tuple[Job, list[Job]]]:
+    """group(), with each representative's group members (itself included)."""
     groups: dict[str, list[Job]] = {}
     for j in jobs:
         key = dedup.group_key(j.title, [x for x in (j.location, *j.extra_locations) if x])
         groups.setdefault(key, []).append(j)
     out = []
     for members in groups.values():
-        ranked = sorted(  # sorted() is stable: ties keep fetch order
-            members, key=lambda m: (_own(m, prefs).sort, dedup.level(m.title))
-        )
-        rep = ranked[0]
+        rep = _best_first(members, prefs)[0]
         for m in members:
             if m is not rep:
                 _fold(rep, m)
-        out.append(rep)
+        out.append((rep, members))
     return out
 
 
@@ -205,6 +212,70 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
         pass
 
 
+def _fill(matches: list[Job], src: Source | None, params: dict, backend) -> None:
+    """Details, rule-based materials/deadline/clearance, pay and LLM enrichment, in place."""
+    own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda j: _details(src, j, params), own))
+    for j in own:
+        j.materials = j.materials or rule_materials(j.description)
+        j.deadline = j.deadline or rule_deadline(j.description)
+        j.clearance = match.clearance_status(j.description)
+    for j in matches:
+        if not j.pays:
+            j.pays = comp.parse_pay(j.description)
+    if backend is not None and own:
+        llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
+
+
+def _copy(job: Job) -> Job:
+    """job as fetched and described, with list fields of its own (merging mutates them)."""
+    return replace(
+        job,
+        extra_locations=list(job.extra_locations),
+        variants=[dict(v) for v in job.variants],
+        countries=list(job.countries),
+        pays=list(job.pays),
+        materials=list(job.materials),
+    )
+
+
+def _promote(
+    rep: Job,
+    members: list[Job],
+    src: Source | None,
+    params: dict,
+    backend,
+    prefs: Prefs,
+    res: Result,
+) -> Job | None:
+    """rep needs an active clearance that only its details showed: drop it, and make the next
+    best member of its group (fresh copies of the postings as merged) the row, filled the same
+    way and judged on its own clearance. The rest become the new row's variants. None when
+    every member needs one."""
+    res.filtered.append((rep, ACTIVE_CLEARANCE))
+    others = [m for m in members if m.url != rep.url]
+    for alt in _best_first(others, prefs):
+        alt.category, alt.level, alt.reason = rep.category, rep.level, rep.reason
+        if src is not None and src.describe and not alt.description:
+            alt.description = src.describe(alt, params)  # only the best one was described
+        _fill([alt], src, params, backend)
+        if alt.clearance == "active":
+            res.filtered.append((alt, ACTIVE_CLEARANCE))
+            others = [m for m in others if m is not alt]
+            continue
+        for m in others:
+            if m is alt:
+                continue
+            same_title = _title_key(m) == _title_key(alt)
+            if same_title and m.location and m.location != alt.location:
+                if m.location not in alt.extra_locations:
+                    alt.extra_locations.append(m.location)
+            _fold(alt, m)
+        return alt
+    return None
+
+
 def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | None = None) -> Result:
     """Fetch, filter, merge, classify and enrich one company's postings. Without prefs nothing
     is filtered and matches rank FDE first."""
@@ -249,11 +320,23 @@ def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | Non
             buckets = buckets[:MAX_CANDIDATES]
         if src is not None and src.describe:
             buckets, settled = _describe(buckets, src, company.params, prefs, res)
-            # Keep a described posting, so the row classified is one whose text we read.
-            cands = [_merge(b, prefs, [m for m in b if id(m) in settled]) for b in buckets]
         else:
-            cands = [_merge(b, prefs) for b in buckets]
-        cands = group(cands, prefs)
+            settled = {id(m) for b in buckets for m in b}
+        # Copies of every posting before merging, in case a row's clearance (known only after
+        # its details) needs another member of its group to take its place.
+        copies = {id(m): _copy(m) for b in buckets for m in b}
+        merged: list[Job] = []
+        bucket_of: dict[int, list[Job]] = {}
+        for b in buckets:
+            # Keep a described posting, so the row classified is one whose text we read.
+            rep = _merge(b, prefs, [m for m in b if id(m) in settled] or None)
+            merged.append(rep)
+            bucket_of[id(rep)] = b
+        members: dict[int, list[Job]] = {}
+        cands = []
+        for rep, grouped in _groups(merged, prefs):
+            cands.append(rep)
+            members[id(rep)] = [copies[id(m)] for g in grouped for m in bucket_of[id(g)]]
         res.candidates = cands
 
         if backend is not None:
@@ -271,26 +354,17 @@ def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | Non
                     j.category, j.level = cat, "unknown"
                     matches.append(j)
 
-        own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
-        with ThreadPoolExecutor(4) as pool:
-            list(pool.map(lambda j: _details(src, j, company.params), own))
-        for j in own:
-            j.materials = j.materials or rule_materials(j.description)
-            j.deadline = j.deadline or rule_deadline(j.description)
-            j.clearance = match.clearance_status(j.description)
-        for j in matches:
-            if not j.pays:
-                j.pays = comp.parse_pay(j.description)
-        if backend is not None and own:
-            llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
+        _fill(matches, src, company.params, backend)
 
         kept_matches = []
         for j in matches:
-            j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
             if prefs.drop_active_clearance and j.clearance == "active":
-                res.filtered.append((j, ACTIVE_CLEARANCE))
-            else:
-                kept_matches.append(j)
+                group_members = members.get(id(j), [])
+                j = _promote(j, group_members, src, company.params, backend, prefs, res)
+                if j is None:
+                    continue
+            j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
+            kept_matches.append(j)
         kept_matches.sort(key=lambda j: rank.sort_key(rank.record(j), prefs))
         res.matches = kept_matches
     except Exception as e:  # noqa: BLE001 - one company failing must not stop the run
