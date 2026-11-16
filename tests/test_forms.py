@@ -119,3 +119,81 @@ def test_resume_text_box_and_cover_letter_text_box_are_not_essays():
 def test_every_essay_counts():
     form = summarize([Field(f"Why us, part {n}?", "long", True) for n in range(6)])
     assert form.essays == 6  # rank.effort caps the cost, not the count
+
+
+# Review findings: each label below was misclassified by an earlier version.
+
+
+def test_an_essay_that_mentions_a_resume_or_cover_letter_is_still_an_essay():
+    form = summarize(
+        [
+            Field("Resume", "file", True, "_systemfield_resume"),
+            Field("What's something not on your resume that you're proud of?", "long", True),
+        ]
+    )
+    assert (form.materials, form.essays) == (["Resume"], 1)
+    form = summarize(
+        [
+            Field("Cover Letter", "file", False, "cover_letter"),
+            Field("In lieu of a cover letter, please tell us why you want to join.", "long", True),
+        ]
+    )
+    assert (form.materials, form.essays) == (["Cover Letter (optional)"], 1)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Why are you applying for this role?",
+        "Why are you interested in applying for this position at Cohere?",
+        "Describe a project you worked on at university.",
+        "Describe your graduate research.",
+        "What is your preferred programming language, and why?",
+        "Name one technical decision you'd reverse and why.",
+        "If you could work on any problem here, what would it be and why?",
+        "What is the highest-level problem you have owned end to end?",
+    ],
+)
+def test_essay_prompts_that_use_logistics_words_are_essays(label):
+    assert summarize([Field(label, "long", True)]).essays == 1
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Would you be willing to complete a take-home assignment?",
+        "Are you open to a contract assignment?",
+        "Have you completed the coding challenge?",
+    ],
+)
+def test_yes_no_questions_about_a_take_home_are_not_essays(label):
+    assert summarize([Field(label, "choice", True)]).essays == 0
+    assert summarize([Field(label, "short", True)]).essays == 0
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "What is your timezone?",
+        "What is your highest level of education?",
+        "What is your English level?",
+        "How would you rate your Python proficiency (1-10)?",
+        "What is your preferred name?",
+    ],
+)
+def test_short_factual_what_is_questions_are_not_essays(label):
+    assert summarize([Field(label, "short", True)]).essays == 0
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "What's the most impressive thing you've built?",
+        "What is the most impressive thing you have built?",
+        "What motivated you to apply to OpenAI?",
+        "What interests you about this role?",
+        "How would you approach debugging a flaky distributed test?",
+    ],
+)
+def test_short_prose_prompts_count_with_contractions_and_any_tense(label):
+    assert summarize([Field(label, "short", True)]).essays == 1
