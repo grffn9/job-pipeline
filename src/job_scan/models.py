@@ -39,6 +39,10 @@ class Job:
     job_id: str = ""
     deadline: str = ""  # ISO date (YYYY-MM-DD) or ""
     materials: list[str] = field(default_factory=list)
+    # Set when the board's application form was read: materials then come from the form and
+    # essays counts its required written answers (forms.summarize).
+    form_read: bool = False
+    essays: int = 0
     category: str = ""
     level: str = ""
     reason: str = ""
