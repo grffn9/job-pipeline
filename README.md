@@ -28,7 +28,8 @@ How it decides, per company:
    turn): is it really a target role, what level (entry/mid kept), which category.
 6. **Enrich** matches: required documents and essays from the job board's application form
    where it exposes one (Greenhouse, Ashby, Workable, Lever), otherwise documents guessed from
-   the description; pay from Greenhouse's detail call; the deadline only when the posting
+   the description; pay from the board's own data (Greenhouse's detail call, Ashby, Lever),
+   otherwise from the description; the deadline only when the posting
    states one; the security-clearance requirement (rules first, the LLM only where the rules
    can't tell). With `filters.active_clearance: true`, jobs that need an active clearance at
    start are dropped.
@@ -77,7 +78,8 @@ Done: 1 companies, 6 matches, 5 new jobs, 1 existing jobs updated (#41), 0 error
 Filtered out 12: 11 no location in US, 1 active clearance required
 ```
 
-`--dry-run` prints each match as `[category] title — where — pay — link`. `list` prints
+`--dry-run` prints each match as
+`[category] title — where — pay — effort N (materials; form: K essays | no form) — link`. `list` prints
 
 ```
    12  new          [FDE] Title — Company — Burlington, VT (A) — $150K — https://…
