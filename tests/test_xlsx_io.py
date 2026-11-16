@@ -711,6 +711,7 @@ def test_export_adds_where_pay_effort_workplace_clearance_and_variants(tmp_path)
         (row,) = list(csv.DictReader(f))
     assert row["Where"] == "Portsmouth, NH (A)"
     assert (row["Pay"], row["Effort"]) == ("$150K", "4")  # cover letter 2 + Workday form 2
+    assert row["Essays"] == ""  # Workday's form is never read
     assert (row["Workplace"], row["Clearance"]) == ("hybrid", "obtainable")
     assert row["Variants"] == "https://a/2"
 

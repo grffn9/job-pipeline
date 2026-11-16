@@ -194,7 +194,8 @@ def _places_best_first(job: Job, prefs: Prefs) -> list[str]:
 
 
 def _details(src: Source | None, job: Job, params: dict) -> None:
-    """Materials, pay and a fuller description from the source's own detail call, else its
+    """Materials (from the application form where the board exposes it, setting form_read and
+    essays), pay and a fuller description from the source's own detail call, else its
     application form lookup. Best-effort: a failed lookup leaves the job as it was."""
     try:
         if src and src.details:
@@ -275,7 +276,10 @@ def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | Non
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(lambda j: _details(src, j, company.params), own))
         for j in own:
-            j.materials = j.materials or rule_materials(j.description)
+            if j.form_read:  # the board's own form: no guessing from the description
+                j.materials = j.materials or ["Resume"]
+            else:
+                j.materials = j.materials or rule_materials(j.description)
             j.deadline = j.deadline or rule_deadline(j.description)
             j.clearance = match.clearance_status(j.description)
         for j in matches:

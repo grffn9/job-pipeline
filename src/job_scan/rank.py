@@ -21,6 +21,8 @@ _MATERIAL_EFFORT = {
 }
 # Extra work the application form itself costs: long multi-page forms, or a form we never saw.
 _SOURCE_EFFORT = {"workday": 2, "oracle_hcm": 1, "amazon": 1, "llm": 1}
+# Each required essay on a read application form costs 1, up to this much in all.
+MAX_ESSAY_EFFORT = 4
 # Stored lists are ", "-joined; hand-entered workbook cells may use ";" or one item per line.
 _MATERIAL_SPLIT_RE = re.compile(r"[,;\n]")
 
@@ -36,6 +38,8 @@ def record(job: Job) -> dict:
         "title_key": norm(job.title),
         "deadline": deadline.isoformat() if deadline else None,
         "materials": ", ".join(job.materials or ["Resume"]),
+        "form_read": job.form_read,
+        "essays": job.essays,
         "category": job.category,
         "level": job.level,
         "locations": [x for x in (job.location, *job.extra_locations) if x],
@@ -50,16 +54,32 @@ def record(job: Job) -> dict:
     }
 
 
-def effort(materials: str | list[str], source: str) -> int:
-    """How much work applying takes: required documents plus the application form's weight."""
+def effort(materials: str | list[str], source: str, essays: object = 0) -> int:
+    """How much work applying takes: required documents, the application form's weight and
+    the form's required essays (+1 each, at most MAX_ESSAY_EFFORT)."""
     items = _MATERIAL_SPLIT_RE.split(materials) if isinstance(materials, str) else materials
     score = _SOURCE_EFFORT.get((source or "").strip().lower(), 0)
+    score += min(max(_int(essays), 0), MAX_ESSAY_EFFORT)
     for item in items:
         name = " ".join(str(item).split()).lower()
         if "(optional)" in name:
             continue
         score += _MATERIAL_EFFORT.get(name, 0)
     return score
+
+
+def _int(value: object) -> int:
+    """A stored count; anything that is not a whole number reads as 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return int(value is True)
+    try:
+        return int(value)
+    except ValueError:
+        return 0
+
+
+def _effort(rec: dict) -> int:
+    return effort(rec.get("materials") or "", rec.get("source") or "", rec.get("essays"))
 
 
 def _strings(value: object) -> list[str]:
@@ -133,7 +153,7 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             band = max(int(prefs.comp_band), 1)
             parts.append((0, -int(pay.annual_min // band)) if pay else (1, 0))
         elif key == "effort":
-            parts.append(effort(rec.get("materials") or "", rec.get("source") or ""))
+            parts.append(_effort(rec))
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 
@@ -182,5 +202,5 @@ def summary(rec: dict, prefs: Prefs) -> dict:
     return {
         "where": best.reason or best.bucket,
         "pay": f"${int(pay.annual_min / 1000 + 0.5)}K" if pay else "",
-        "effort": effort(rec.get("materials") or "", rec.get("source") or ""),
+        "effort": _effort(rec),
     }

@@ -705,3 +705,41 @@ def test_an_active_clearance_posting_is_not_kept_as_a_variant(monkeypatch):
     # Without the filter every posting is kept.
     (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
     assert [v["url"] for v in job.variants] == ["https://x/1", "https://x/2"]
+
+
+def test_a_read_form_wins_over_the_description(monkeypatch):
+    def details(job, params):
+        if job.title == "AI Engineer":
+            job.materials, job.form_read, job.essays = ["Resume"], True, 2
+
+    postings = [
+        posting("AI Engineer", "Boston, MA", "Send a cover letter and transcript."),
+        posting("ML Engineer", "Boston, MA", "Send a cover letter."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None)
+    by_title = {j.title: j for j in res.matches}
+    read, guessed = by_title["AI Engineer"], by_title["ML Engineer"]
+    assert (read.materials, read.form_read, read.essays) == (["Resume"], True, 2)
+    assert (guessed.materials, guessed.form_read) == (["Resume", "Cover Letter"], False)
+
+
+def test_a_read_form_without_documents_still_lists_a_resume(monkeypatch):
+    def details(job, params):
+        job.materials, job.form_read = [], True
+
+    postings = [posting("AI Engineer", "Boston, MA", "Send a cover letter.")]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    (j,) = scan.scan_company(ACME, None).matches
+    assert j.materials == ["Resume"]
+
+
+def test_essays_push_a_match_down_the_effort_rank(monkeypatch):
+    def details(job, params):
+        job.form_read, job.materials = True, ["Resume"]
+        job.essays = 3 if job.title == "AI Engineer" else 0
+
+    postings = [posting("AI Engineer", "Boston, MA"), posting("ML Engineer", "Boston, MA")]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs({"rank": ["effort"]}))
+    assert titles(res.matches) == ["ML Engineer", "AI Engineer"]
