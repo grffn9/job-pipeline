@@ -71,7 +71,7 @@ def _fields(page: str) -> list[forms.Field] | None:
         try:
             card = json.loads(html.unescape(m.group(1)))
         except ValueError:
-            continue
+            return None  # a card we can't read: an incomplete form would be stored for good
         for f in card.get("fields") or [] if isinstance(card, dict) else []:
             if isinstance(f, dict):
                 kind = _KINDS.get(str(f.get("type") or ""), "other")

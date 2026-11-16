@@ -859,3 +859,12 @@ def test_lever_details_without_a_form_leaves_job_alone(monkeypatch, reply):
     job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:1")
     lever.details(job, {"site": "palantir"})
     assert (job.materials, job.form_read) == ([], False)
+
+
+def test_lever_details_leaves_job_alone_when_a_card_does_not_decode(monkeypatch):
+    broken = '<input type="hidden" value="{not json" name="cards[x][baseTemplate]">'
+    page = lever_page(lever_card("Questions", ("textarea", "Why Palantir?", True)), broken)
+    monkeypatch.setattr(lever, "get_text", FakeHTTP(page))
+    job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:1")
+    lever.details(job, {"site": "palantir"})
+    assert (job.materials, job.form_read, job.essays) == ([], False, 0)
