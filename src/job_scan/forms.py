@@ -1,0 +1,163 @@
+"""What an application form asks for: its required documents and the essays to write.
+
+Each source turns its board's form into Fields; summarize() decides which are documents
+(materials) and which are required written answers (essays). Name, contact, link, yes/no and
+logistics questions are neither.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+# Field kinds: "file" upload, "long" text area, "short" one-line text, "url", "choice" (select,
+# yes/no, checkbox) and "other" (email, phone, location, date, ...).
+TEXT_KINDS = ("long", "short")
+
+# (pattern, material name, kinds that count as submitting it). Uploads match on any mention;
+# a text field only counts as a typed-in document when it is little more than the document's
+# name or key ("Cover letter", cover_letter), so a prompt that mentions one is still an essay.
+_DOCUMENTS = (
+    (re.compile(r"\b(resume|résumé|cv)\b"), "Resume", ("file", "long", "short")),
+    (re.compile(r"\bcover[ _-]?letter\b"), "Cover Letter", ("file", "long", "short")),
+    (re.compile(r"\btranscript"), "Transcript", ("file",)),
+    (re.compile(r"\breferences?\b"), "References", ("file", "long")),
+    (re.compile(r"\bportfolio\b"), "Portfolio", ("file",)),
+    (re.compile(r"\bwriting[ _-]?sample"), "Writing Sample", ("file", "long")),
+)
+_DOCUMENT_LABEL_WORDS = 4  # "Resume/CV", "Cover letter (optional)", "Paste your resume"
+# A take-home handed in through the form is real work, when the field can carry it (not a
+# yes/no "Would you complete a take-home?").
+_EXERCISE_RE = re.compile(r"\b(exercise|assignment|take[- ]?home|coding challenge)\b")
+_YES_NO_RE = re.compile(r"^(are|would|will|have|has|had|do|does|did|can|could|is) (you|your)\b")
+_EXERCISE_KINDS = ("file", "url", "long", "short")
+# A question asking for a link: short labels naming a profile or site, or "where can we find".
+_LINK_RE = re.compile(
+    r"\b(linked ?in|git ?hub|website|web site|url|link|links|portfolio|profile|twitter|x\.com|"
+    r"scholar|blog|homepage|personal site)\b"
+)
+_WHERE_RE = re.compile(r"^where (can|do|should) (we|i)\b")
+# Follow-ups that only apply after an earlier answer ("If yes, ...", "If you selected other").
+_FOLLOW_UP_RE = re.compile(
+    r"^\(optional\)|^if (yes|no|so|not|other|applicable|relevant|"
+    r"you (selected|answered|checked|chose|picked|have|are|need|would need|do|did))\b"
+)
+# Asks for prose outright: these win over the logistics words below ("Why are you applying for
+# this role?", "Describe your graduate research").
+_STRONG_PROSE_RE = re.compile(
+    r"\b(why|describe|explain|tell us|tell me|share|elaborate|walk us|example|evidence|"
+    r"in a few (words|sentences)|sentences|paragraph)\b"
+)
+# Asks to explain something, not just hand it over ("share" alone may just want a link).
+_EXPLAIN_RE = re.compile(r"\b(why|describe|explain|tell us|tell me|elaborate|walk us)\b")
+# Facts and logistics.
+_FACTUAL_RE = re.compile(
+    r"\b(name|e-?mail|phone|pronouns?|address|city|location|zip|postal|salary|compensation|"
+    r"pay|hear about|heard about|referr\w*|referred|start|earliest|available|availability|"
+    r"notice period|visa|sponsor\w*|authori[sz]\w*|citizen\w*|clearance|relocat\w*|years of|"
+    r"gpa|graduat\w*|degree|school|university|major|current (company|employer|title|role)|"
+    r"applying for|deadlines?|timeline|pronounc\w*|preferred)\b"
+)
+# One-word answers that a long text box would never be for ("What is your English level?").
+_SHORT_FACTUAL_RE = re.compile(
+    r"\b(education|time ?zone|level|rate|rating|proficien\w*|fluen\w*)\b"
+)
+# Weaker cues that make a one-line text field an essay once it is not a logistics question.
+_PROSE_RE = re.compile(
+    r"\b(achievement|accomplishment|proud\w*|impressive|challenging|"
+    r"what (excit\w*|interest\w*|draw\w*|motivat\w*|makes|made|inspir\w*)|"
+    r"you have (built|made|created|shipped|led)|"
+    r"how (would|do|did|have|has|will) you)\b"
+)
+_CONTRACTIONS = (
+    ("what's", "what is"),
+    ("how'd", "how did"),
+    ("you've", "you have"),
+    ("you're", "you are"),
+    ("you'd", "you would"),
+    ("i've", "i have"),
+)
+
+
+@dataclass(frozen=True)
+class Field:
+    label: str
+    kind: str  # see TEXT_KINDS above
+    required: bool
+    key: str = ""  # the board's own field name, e.g. "cover_letter", "_systemfield_resume"
+
+
+@dataclass
+class Form:
+    materials: list[str] = field(default_factory=list)  # e.g. ["Resume", "Cover Letter (optional)"]
+    essays: int = 0  # required written answers
+
+
+def _clean(text: str) -> str:
+    text = " ".join(str(text or "").split()).lower().replace("\u2019", "'")
+    for short, full in _CONTRACTIONS:
+        text = text.replace(short, full)
+    return text
+
+
+def _document(f: Field) -> str | None:
+    """The material this field submits, if it is a document field."""
+    label, key = _clean(f.label), _clean(f.key).replace("_", " ")
+    for pattern, name, kinds in _DOCUMENTS:
+        if f.kind not in kinds:
+            continue
+        if pattern.search(key) or (
+            pattern.search(label)
+            and (f.kind == "file" or len(label.split()) <= _DOCUMENT_LABEL_WORDS)
+        ):
+            return name
+    return None
+
+
+def _is_link(label: str) -> bool:
+    """A request for a URL only: "LinkedIn", "Please share your GitHub", "Where can we find...".
+    A prompt that asks to explain the resource ("Describe your GitHub contributions") is not."""
+    if _EXPLAIN_RE.search(label):
+        return False
+    return bool(_WHERE_RE.search(label)) or (
+        len(label.split()) <= 6 and bool(_LINK_RE.search(label))
+    )
+
+
+def _first_sentence(label: str) -> str:
+    """The question itself: the rest of a long label is guidance ("Write it yourself...")."""
+    return re.split(r"(?<=[?.!:])\s", label, maxsplit=1)[0]
+
+
+def is_essay(f: Field) -> bool:
+    """A required written answer: a long text, a short text asking for prose, or a take-home."""
+    label = _first_sentence(_clean(f.label))
+    if not f.required or not label:
+        return False
+    if _FOLLOW_UP_RE.search(label):  # only for applicants who gave a certain earlier answer
+        return False
+    if f.kind in _EXERCISE_KINDS and _EXERCISE_RE.search(label) and not _YES_NO_RE.search(label):
+        return True
+    if f.kind not in TEXT_KINDS or _document(f) or _is_link(label):
+        return False
+    if _STRONG_PROSE_RE.search(label):  # "Can you describe a time...?" is still prose
+        return True
+    if _YES_NO_RE.search(label):  # "Do you have Python experience?" in a text box
+        return False
+    if _FACTUAL_RE.search(label) or (f.kind == "short" and _SHORT_FACTUAL_RE.search(label)):
+        return False
+    return f.kind == "long" or bool(_PROSE_RE.search(label))
+
+
+def summarize(fields: list[Field]) -> Form:
+    """The documents (required, or "X (optional)"; Resume is never marked optional, since
+    boards that make it optional still expect one) and the number of required essays."""
+    required: dict[str, bool] = {}
+    essays = 0
+    for f in fields:
+        if name := _document(f):
+            required[name] = required.get(name, False) or f.required
+        elif is_essay(f):
+            essays += 1
+    materials = [n if req or n == "Resume" else f"{n} (optional)" for n, req in required.items()]
+    return Form(materials, essays)

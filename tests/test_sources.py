@@ -1,5 +1,6 @@
 """Source parsers, fed payloads that copy each API's real field names (checked live)."""
 
+import html
 import json
 
 import pytest
@@ -151,9 +152,32 @@ def test_ashby_country_names_seen_on_live_boards(monkeypatch, country, code):
 GH_DETAIL = {
     "id": 5456619008,
     "questions": [
-        {"label": "Resume/CV", "required": True},
-        {"label": "Cover Letter", "required": False},
-        {"label": "LinkedIn Profile", "required": False},
+        {
+            "label": "First Name",
+            "required": True,
+            "fields": [{"name": "first_name", "type": "input_text"}],
+        },
+        {
+            "label": "Resume/CV",
+            "required": True,
+            "fields": [
+                {"name": "resume", "type": "input_file"},
+                {"name": "resume_text", "type": "textarea"},
+            ],
+        },
+        {
+            "label": "Cover Letter",
+            "required": False,
+            "fields": [
+                {"name": "cover_letter", "type": "input_file"},
+                {"name": "cover_letter_text", "type": "textarea"},
+            ],
+        },
+        {
+            "label": "LinkedIn Profile",
+            "required": False,
+            "fields": [{"name": "question_18658823008", "type": "input_text"}],
+        },
     ],
     "pay_input_ranges": [
         {
@@ -180,7 +204,38 @@ def test_greenhouse_details_reads_form_and_pay_in_one_request(monkeypatch):
     assert url == "https://boards-api.greenhouse.io/v1/boards/anthropic/jobs/5456619008"
     assert params == {"questions": "true", "pay_transparency": "true"}
     assert job.materials == ["Resume", "Cover Letter (optional)"]
+    assert (job.form_read, job.essays) == (True, 0)
     assert job.pays == [Pay(190000, 230000, basis="structured", location="Annual Salary:")]
+
+
+def gh_question(label, required, *fields):
+    return {
+        "label": label,
+        "required": required,
+        "fields": [{"name": n, "type": t} for n, t in fields],
+    }
+
+
+def test_greenhouse_details_counts_required_essays(monkeypatch):
+    questions = [
+        gh_question("Resume/CV", False, ("resume", "input_file"), ("resume_text", "textarea")),
+        gh_question("Website", False, ("question_18658814008", "input_text")),
+        gh_question("Why Anthropic?", True, ("question_18658819008", "textarea")),
+        gh_question("Additional Information", False, ("question_18658822008", "textarea")),
+        gh_question(
+            "Do you require visa sponsorship?",
+            True,
+            ("question_18658820008", "multi_value_single_select"),
+        ),
+        gh_question(
+            "Tell us about a system you built end to end.", True, ("question_1", "input_text")
+        ),
+        gh_question("LinkedIn Profile", True, ("question_18658823008", "input_text")),
+    ]
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP({"id": 1, "questions": questions}))
+    job = gh_job()
+    greenhouse.details(job, {"board": "anthropic"})
+    assert (job.materials, job.form_read, job.essays) == (["Resume"], True, 2)
 
 
 def test_greenhouse_details_without_form_or_pay_leaves_job_alone(monkeypatch):
@@ -188,7 +243,7 @@ def test_greenhouse_details_without_form_or_pay_leaves_job_alone(monkeypatch):
     job = gh_job()
     job.materials = ["Resume"]
     greenhouse.details(job, {"board": "anthropic"})
-    assert (job.materials, job.pays) == (["Resume"], [])
+    assert (job.materials, job.pays, job.form_read) == (["Resume"], [], False)
 
 
 def test_greenhouse_details_failure_leaves_job_alone(monkeypatch):
@@ -196,7 +251,7 @@ def test_greenhouse_details_failure_leaves_job_alone(monkeypatch):
     job = gh_job()
     job.materials = ["Resume"]
     assert greenhouse.details(job, {"board": "anthropic"}) is None
-    assert (job.materials, job.pays) == (["Resume"], [])
+    assert (job.materials, job.pays, job.form_read) == (["Resume"], [], False)
 
 
 def test_greenhouse_source_uses_details_hook_not_materials():
@@ -581,3 +636,235 @@ def test_workable_secondary_locations_keep_the_remote_fallback(monkeypatch):
     [job] = workable.fetch({"account": "huggingface"}, [])
     assert job.location == "Paris, France (Remote)"
     assert job.extra_locations == ["Boston, United States (Remote)"]
+
+
+def workable_field(id_, label, required, type_, **kw):
+    return {"id": id_, "label": label, "required": required, "type": type_, **kw}
+
+
+WORKABLE_FORM = [
+    {
+        "name": "Personal information",
+        "fields": [
+            workable_field("firstname", "First name", True, "text", maxLength=127),
+            workable_field("email", "Email", True, "email"),
+        ],
+    },
+    {
+        "name": "Profile",
+        "fields": [
+            workable_field(
+                "experience", "Experience", False, "group",
+                fields=[workable_field("summary", "Summary", True, "paragraph")],
+            ),
+            workable_field("resume", "Resume", True, "file", maxFileSize=12000000),
+            workable_field("CA_47143", "Github profile", True, "paragraph"),
+        ],
+    },
+    {
+        "name": "Details",
+        "fields": [
+            workable_field("cover_letter", "Cover letter", False, "paragraph", maxLength=200000),
+            workable_field("CA_10629", "How did you hear about us?", False, "text"),
+            workable_field("QA_11844066", "Did you start your first written answer below with "
+                           "the exact phrase we asked for?", True, "boolean"),
+            workable_field("QA_11844067", "Why Hugging Face, and where would you make the "
+                           "biggest difference in this role? Write it yourself.", True,
+                           "paragraph"),
+            workable_field("QA_11857992", "Share 2-3 of your open-source contributions with "
+                           "links (GitHub PRs, issues, or projects you maintain).", True,
+                           "paragraph"),
+        ],
+    },
+]  # fmt: skip
+
+
+def workable_job():
+    return Job("Hugging Face", "MLE", "u", source="workable", job_id="workable:huggingface:19A1")
+
+
+def test_workable_details_reads_the_application_form(monkeypatch):
+    fake = FakeHTTP(WORKABLE_FORM)
+    monkeypatch.setattr(workable, "get_json", fake)
+    job = workable_job()
+    workable.details(job, {"account": "huggingface"})
+    [(url, _)] = fake.calls
+    assert url == "https://apply.workable.com/api/v1/jobs/19A1/form"
+    # The optional Experience group's required Summary only applies once a row is added.
+    assert (job.materials, job.form_read, job.essays) == (
+        ["Resume", "Cover Letter (optional)"],
+        True,
+        2,
+    )
+
+
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), {"error": "x"}, []])
+def test_workable_details_without_a_form_leaves_job_alone(monkeypatch, reply):
+    monkeypatch.setattr(workable, "get_json", FakeHTTP(reply))
+    job = workable_job()
+    workable.details(job, {"account": "huggingface"})
+    assert (job.materials, job.form_read, job.essays) == ([], False, 0)
+
+
+def test_workable_source_has_describe_and_details():
+    assert workable.SOURCE.details is workable.details
+    assert workable.SOURCE.describe is workable.describe
+
+
+# ---------------------------------------------------------------- ashby application form
+
+
+def ashby_entry(path, title, type_, required):
+    return {
+        "id": f"entry-{path}",
+        "isRequired": required,
+        "field": {"id": f"id-{path}", "path": path, "humanReadablePath": title, "title": title,
+                  "type": type_, "isNullable": not required, "isPrivate": False,
+                  "__autoSerializationID": f"{type_}Field"},
+    }  # fmt: skip
+
+
+def ashby_form(*entries):
+    return {
+        "data": {
+            "jobPosting": {
+                "id": "240d459b",
+                "applicationForm": {"sections": [{"fieldEntries": list(entries)}]},
+            }
+        }
+    }
+
+
+ASHBY_FORM = ashby_form(
+    ashby_entry("_systemfield_name", "Name", "String", True),
+    ashby_entry("_systemfield_email", "Email", "Email", True),
+    ashby_entry("_systemfield_resume", "Resume", "File", True),
+    ashby_entry("cover_letter", "Cover Letter", "File", False),
+    ashby_entry("question_10174608004", "LinkedIn Profile", "String", False),
+    ashby_entry("question_10174611004",
+                "Please provide an example or evidence of your exceptional ability.", "String",
+                True),
+    ashby_entry("question_10174618004", "When can you start a new role?", "String", True),
+    ashby_entry("cbf961d9", "What are the most interesting aspects of Perplexity that you are "
+                "excited to work on?", "LongText", True),
+    ashby_entry("c2924ba3", "Exercise Submission (Shared URL)", "Url", True),
+    ashby_entry("question_10174617004", "Are you authorized to work lawfully in the US?",
+                "ValueSelect", True),
+)  # fmt: skip
+
+
+def ashby_listed():
+    return Job("OpenAI", "FDE", "u", source="ashby", job_id="ashby:openai:240d459b")
+
+
+def test_ashby_details_reads_the_application_form(monkeypatch):
+    fake = FakeHTTP(ASHBY_FORM)
+    monkeypatch.setattr(ashby, "post_json", fake)
+    job = ashby_listed()
+    ashby.details(job, {"org": "openai"})
+    [(url, body)] = fake.calls
+    assert url == "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting"
+    assert body["variables"] == {
+        "organizationHostedJobsPageName": "openai",
+        "jobPostingId": "240d459b",
+    }
+    assert "applicationForm" in body["query"] and "isRequired" in body["query"]
+    assert (job.materials, job.form_read, job.essays) == (
+        ["Resume", "Cover Letter (optional)"],
+        True,
+        3,
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        FetchError("HTTP 500"),
+        {"errors": [{"message": "Unknown field"}]},
+        {"data": {"jobPosting": None}},
+        {"data": {"jobPosting": {"applicationForm": None}}},
+        {"data": {"jobPosting": {"applicationForm": {"sections": "?"}}}},
+        "not json object",
+    ],
+)
+def test_ashby_details_fails_soft(monkeypatch, reply):
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(reply))
+    job = ashby_listed()
+    ashby.details(job, {"org": "openai"})
+    assert (job.materials, job.form_read, job.essays) == ([], False, 0)
+
+
+def test_ashby_source_has_details():
+    assert ashby.SOURCE.details is ashby.details
+
+
+# ---------------------------------------------------------------- lever application form
+
+
+def lever_card(text, *fields):
+    template = {
+        "text": text,
+        "fields": [
+            {"type": t, "text": label, "description": "", "required": req, "id": f"f{n}"}
+            for n, (t, label, req) in enumerate(fields)
+        ],
+        "id": "a69a985a",
+    }
+    value = html.escape(json.dumps(template), quote=True)
+    return f'<input type="hidden" value="{value}" name="cards[a69a985a][baseTemplate]"><ul></ul>'
+
+
+def lever_page(*cards):
+    return (
+        '<form><input class="application-file-input" data-qa="input-resume" '
+        'id="resume-upload-input" name="resume" type="file">'
+        + "".join(cards)
+        + '<button data-qa="btn-submit">Submit</button></form>'
+    )
+
+
+def test_lever_details_reads_custom_question_cards(monkeypatch):
+    page = lever_page(
+        lever_card(
+            "Additional Questions",
+            ("textarea", "Why do you want to work at Palantir?", True),
+            ("textarea", "What has been your favorite project? Why?", False),
+            ("text", "Preferred Name | What would you like us to call you?", True),
+        ),
+        lever_card(
+            "Work Authorization",
+            ("multiple-choice", "Are you legally authorized to work here?", True),
+        ),
+    )
+    fake = FakeHTTP(page)
+    monkeypatch.setattr(lever, "get_text", fake)
+    job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:6940fc9a")
+    lever.details(job, {"site": "palantir"})
+    assert fake.calls[0][0] == "https://jobs.lever.co/palantir/6940fc9a/apply"
+    assert (job.materials, job.form_read, job.essays) == (["Resume"], True, 1)
+
+
+def test_lever_details_uses_the_eu_host(monkeypatch):
+    fake = FakeHTTP(lever_page())
+    monkeypatch.setattr(lever, "get_text", fake)
+    job = Job("X", "FDE", "u", source="lever", job_id="lever:x:1")
+    lever.details(job, {"site": "x", "region": "eu"})
+    assert fake.calls[0][0] == "https://jobs.eu.lever.co/x/1/apply"
+    assert (job.form_read, job.essays) == (True, 0)
+
+
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), "<html>Page not found</html>"])
+def test_lever_details_without_a_form_leaves_job_alone(monkeypatch, reply):
+    monkeypatch.setattr(lever, "get_text", FakeHTTP(reply))
+    job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:1")
+    lever.details(job, {"site": "palantir"})
+    assert (job.materials, job.form_read) == ([], False)
+
+
+def test_lever_details_leaves_job_alone_when_a_card_does_not_decode(monkeypatch):
+    broken = '<input type="hidden" value="{not json" name="cards[x][baseTemplate]">'
+    page = lever_page(lever_card("Questions", ("textarea", "Why Palantir?", True)), broken)
+    monkeypatch.setattr(lever, "get_text", FakeHTTP(page))
+    job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:1")
+    lever.details(job, {"site": "palantir"})
+    assert (job.materials, job.form_read, job.essays) == ([], False, 0)

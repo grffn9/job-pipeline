@@ -290,7 +290,20 @@ def test_dry_run_shows_tier_and_pay(project, scanner, capsys):
     path = write_prefs(project, NEAR_HOME)
     assert run(project, "scan", "--dry-run", "--prefs", str(path)) == 0
     out = capsys.readouterr().out
-    assert "[ML Engineer] ML Engineer — Portsmouth, NH (A) — $150K — https://acme/1" in out
+    assert (
+        "[ML Engineer] ML Engineer — Portsmouth, NH (A) — $150K — "
+        "effort 0 (Resume; no form) — https://acme/1"
+    ) in out
+
+
+def test_dry_run_shows_effort_with_the_forms_essays(project, scanner, capsys):
+    scanner.matches["Acme"] = [
+        Job("Acme", "ML Engineer", "https://acme/1", category="ML Engineer", source="ashby",
+            materials=["Resume", "Cover Letter"], form_read=True, essays=2)
+    ]  # fmt: skip
+    assert run(project, "scan", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "effort 4 (Resume, Cover Letter; form: 2 essays) — https://acme/1" in out
 
 
 def test_scan_summary_shows_filtered_counts_and_updated_ids(project, scanner, capsys):
@@ -500,3 +513,37 @@ def test_tests_never_resolve_paths_against_the_real_project():
     real = Path(__file__).resolve().parents[1]
     assert Path(cli.ROOT).resolve() != real
     assert "JOB_SCAN_DB" not in os.environ
+
+
+def probe_source(details):
+    from job_scan.sources import Source
+
+    def fetch(params, queries):
+        return [Job("", "Machine Learning Engineer", "https://x/1", source="fake", job_id="f:1")]
+
+    return Source("fake", fetch, ("board",), details=details)
+
+
+def test_probe_shows_what_the_application_form_asks_for(monkeypatch, capsys):
+    def details(job, params):
+        job.materials, job.form_read, job.essays = ["Resume", "Cover Letter (optional)"], True, 2
+
+    monkeypatch.setattr(cli, "registry", lambda: {"fake": probe_source(details)})
+    assert cli.main(["probe", "fake", "board=x"]) == 0
+    out = capsys.readouterr().out
+    assert "Form for Machine Learning Engineer: Resume, Cover Letter (optional); 2 required" in out
+
+
+def test_probe_says_when_the_form_was_not_read(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "registry", lambda: {"fake": probe_source(lambda job, params: None)})
+    assert cli.main(["probe", "fake", "board=x"]) == 0
+    assert "not read" in capsys.readouterr().out
+
+
+def test_probe_reports_a_failing_form_lookup(monkeypatch, capsys):
+    def details(job, params):
+        raise ValueError("bad shape")
+
+    monkeypatch.setattr(cli, "registry", lambda: {"fake": probe_source(details)})
+    assert cli.main(["probe", "fake", "board=x"]) == 0
+    assert "Form: FAIL ValueError: bad shape" in capsys.readouterr().out

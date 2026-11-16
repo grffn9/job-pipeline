@@ -17,7 +17,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SOURCE_LABEL = "Company careers site"
 
 SCHEMA = """
@@ -57,13 +57,19 @@ V2_COLUMNS = {
     "clearance": "TEXT NOT NULL DEFAULT ''",
     "variants": "TEXT NOT NULL DEFAULT '[]'",
 }
+# Columns added in version 3: what the board's application form showed (see Job.form_read).
+V3_COLUMNS = {
+    "form_read": "INTEGER NOT NULL DEFAULT 0",
+    "essays": "INTEGER NOT NULL DEFAULT 0",
+}
+ADDED_COLUMNS = {**V2_COLUMNS, **V3_COLUMNS}  # in the order they were added
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
 
 COLUMNS = {
     "title", "company", "url", "learned_via", "deadline", "materials", "category", "level",
     "locations", "reason", "source", "job_id", "scan_date", "status", "submitted", "network",
-    "interview", "notes", *V2_COLUMNS,
+    "interview", "notes", *ADDED_COLUMNS,
 }  # fmt: skip
 EDITABLE = {"status", "submitted", "network", "interview", "notes"}
 
@@ -139,7 +145,19 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["pay"] = _pay(_load(rec.get("pay")))
     rec.setdefault("workplace", "")
     rec.setdefault("clearance", "")
+    rec["form_read"] = _count(rec.get("form_read")) > 0
+    rec["essays"] = _count(rec.get("essays"))
     return rec
+
+
+def _count(value) -> int:
+    """A stored count (or 0/1 flag); text typed in by hand reads as 0 unless it is a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return int(value is True)
+    try:
+        return max(int(value), 0)
+    except ValueError:
+        return 0
 
 
 @dataclass
@@ -214,6 +232,15 @@ def _merge(cur: dict, job: Job) -> dict:
     if cur["url"] and job.url.strip() == cur["url"]:  # other postings' places stay on variants
         scanned |= {"workplace": job.workplace, "countries": list(job.countries)}
     changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
+    own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
+    if job.form_read and own_posting and not cur.get("form_read"):
+        # The form is what the board actually asks for: it replaces materials this scanner
+        # guessed from the description, never ones typed in. Only the row's own posting
+        # counts: find() also matches other postings by title, and their forms may differ.
+        # Only scanned rows have a job_id: Excel log rows may say "Company careers site".
+        changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
+        if cur.get("learned_via") == SOURCE_LABEL and cur.get("job_id"):
+            changes["materials"] = ", ".join(job.materials or ["Resume"])
     return changes
 
 
@@ -372,17 +399,17 @@ class JobDB:
         return 1 if row is None or row[0] is None else row[0]
 
     def _add_columns(self) -> None:
-        """Add the V2_COLUMNS this file lacks (so a half-done migration can be finished)."""
+        """Add the ADDED_COLUMNS this file lacks (so a half-done migration can be finished)."""
         have = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
-        for name, decl in V2_COLUMNS.items():
+        for name, decl in ADDED_COLUMNS.items():
             if name not in have:
                 self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {decl}")
 
     def _migrate(self) -> None:
         """Bring the file up to SCHEMA_VERSION. Runs inside write(), under the write lock.
 
-        A v1 file is first copied to <stem>-<tag>-v1<suffix> (in backup_dir, else next to the
-        database), then gains the new columns. No existing value is rewritten.
+        An older file is first copied to <stem>-<tag>-v<N><suffix> (in backup_dir, else next to
+        the database), then gains the new columns. No existing value is rewritten.
         """
         version = self._version()
         if version > SCHEMA_VERSION:
@@ -471,6 +498,8 @@ class JobDB:
                     learned_via=SOURCE_LABEL,
                     deadline=_iso(job.deadline),
                     materials=", ".join(job.materials or ["Resume"]),
+                    form_read=int(job.form_read),
+                    essays=max(int(job.essays), 0),
                     category=job.category,
                     level=job.level,
                     locations=[x for x in (job.location, *job.extra_locations) if x],

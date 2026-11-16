@@ -317,3 +317,21 @@ def test_scan_site_keeps_an_explicit_not_required_over_the_model():
         ),
     )
     assert [j.clearance for j in jobs] == ["none", "none"]
+
+
+def test_enrich_adds_no_materials_once_the_form_was_read():
+    j = job(materials=["Resume"], form_read=True, essays=1)
+    backend = FakeBackend(
+        [{"id": 0, "deadline": "2027-01-15", "materials": ["Resume", "Cover Letter"]}]
+    )
+    llm.enrich([j], backend)
+    assert (j.materials, j.deadline) == (["Resume"], "2027-01-15")
+    assert "materials" not in backend.prompts[0].split("###")[0]
+
+
+def test_enrich_still_asks_for_materials_when_a_chunk_mixes_read_and_unread_forms():
+    read = job(materials=["Resume"], form_read=True)
+    unread = job(materials=["Resume"])
+    reply = [{"id": n, "materials": ["Resume", "Transcript"]} for n in (0, 1)]
+    llm.enrich([read, unread], FakeBackend(reply))
+    assert (read.materials, unread.materials) == (["Resume"], ["Resume", "Transcript"])

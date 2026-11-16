@@ -60,6 +60,15 @@ def get_json(url: str, params: dict | None = None, headers: dict | None = None):
     return json.loads(_request(url, headers=headers))
 
 
+def get_text(url: str, params: dict | None = None, headers: dict | None = None) -> str:
+    """A page's HTML as text."""
+    if params:
+        url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params, doseq=True)}"
+    hdrs = {"Accept": "text/html, */*;q=0.8"}
+    hdrs.update(headers or {})
+    return _request(url, headers=hdrs).decode("utf-8", errors="replace")
+
+
 def post_json(url: str, body: dict, headers: dict | None = None):
     hdrs = {"Content-Type": "application/json"}
     hdrs.update(headers or {})

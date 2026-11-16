@@ -7,7 +7,9 @@ and may also fill the Job's location fields (workplace, countries, location, ext
 from the same detail response. materials() returns the application's required documents when
 the ATS exposes its form; otherwise None and the description is used instead. details() runs on
 matches only and may fill materials, pays and a fuller description in place (one extra request
-per match at most).
+per match at most). A details() that reads the application form also sets Job.form_read and
+Job.essays (see forms.summarize); the form's materials then replace any guess from the
+description.
 """
 
 from __future__ import annotations

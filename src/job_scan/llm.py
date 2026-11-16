@@ -305,22 +305,29 @@ def _enrich_block(n: int, job: Job) -> str:
 
 
 def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
-    """Fill deadline and materials from descriptions, in place. For jobs whose clearance the
-    rules left "unclear", also ask for the clearance requirement (a rule answer is never
-    replaced)."""
+    """Fill deadline and materials from descriptions, in place. Jobs whose application form
+    was read (form_read) keep the form's materials, so a chunk of only those is not asked for
+    materials. For jobs whose clearance the rules left "unclear", also ask for the clearance
+    requirement (a rule answer is never replaced)."""
     todo = [j for j in jobs if j.description]
     for i in range(0, len(todo), batch):
         chunk = todo[i : i + batch]
         ask = any(j.clearance == "unclear" for j in chunk)
-        example = '"materials": ["Resume"]' + (', "clearance": "none"' if ask else "")
+        want_materials = any(not j.form_read for j in chunk)
+        example = '"deadline": ""'
+        example += ', "materials": ["Resume"]' if want_materials else ""
+        example += ', "clearance": "none"' if ask else ""
+        materials_ask = (
+            f"- materials: documents the applicant must submit, from: {', '.join(MATERIALS)}. "
+            "Always include Resume. Only add others when the text asks for them.\n"
+        )
         prompt = (
             "For each job description below, extract:\n"
             "- deadline: the application deadline as YYYY-MM-DD if one is explicitly stated, "
             'else "" (do not guess; a start date is not a deadline).\n'
-            f"- materials: documents the applicant must submit, from: {', '.join(MATERIALS)}. "
-            "Always include Resume. Only add others when the text asks for them.\n"
+            + (materials_ask if want_materials else "")
             + (_CLEARANCE_ASK if ask else "")
-            + f'\nReply with ONLY a JSON array: [{{"id": 0, "deadline": "", {example}}}]\n\n'
+            + f'\nReply with ONLY a JSON array: [{{"id": 0, {example}}}]\n\n'
             + "\n\n".join(_enrich_block(n, j) for n, j in enumerate(chunk))
         )
         try:
@@ -333,8 +340,8 @@ def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
                 continue
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(r.get("deadline", ""))):
                 job.deadline = r["deadline"]
-            # Keep anything the ATS form already told us (e.g. Greenhouse), add the rest.
-            for m in _materials(r.get("materials")):
+            # A read form is the board's own list; otherwise keep what we have, add the rest.
+            for m in [] if job.form_read else _materials(r.get("materials")):
                 if not any(x.split(" (")[0] == m for x in job.materials):
                     job.materials.append(m)
             answer = _clearance(r.get("clearance"))

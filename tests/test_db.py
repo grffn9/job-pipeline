@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from job_scan.comp import Pay
-from job_scan.db import EDITABLE, DBError, JobDB
+from job_scan.db import EDITABLE, SCHEMA_VERSION, SOURCE_LABEL, DBError, JobDB
 from job_scan.models import Job
 
 
@@ -307,7 +307,8 @@ VALUES ('ML Engineer', 'Acme', 'https://acme/1', 'ml engineer', 'acme', 'Company
         'greenhouse', '123', '2026-11-01', 'applied', '2026-11-02', 'Yes - Jane', NULL,
         'cafe notes');
 """
-NEW_COLUMNS = {"workplace", "countries", "pay", "clearance", "variants"}
+V2_ONLY = {"workplace", "countries", "pay", "clearance", "variants"}
+NEW_COLUMNS = V2_ONLY | {"form_read", "essays"}
 
 
 def v1_db(path, extra=""):
@@ -333,10 +334,10 @@ def columns(path):
     return {r[1] for r in raw(path, "PRAGMA table_info(jobs)")}
 
 
-def test_new_database_is_version_2_with_all_columns(tmp_path):
+def test_new_database_is_the_current_version_with_all_columns(tmp_path):
     path = tmp_path / "jobs.db"
     JobDB(path).close()
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
     assert NEW_COLUMNS <= columns(path)
 
 
@@ -361,7 +362,7 @@ def test_first_write_migrates_a_v1_database_and_keeps_a_v1_copy(tmp_path):
     day = tmp_path / "backup"
     with JobDB(path, backup_dir=day) as db:
         assert db.add([make("AI Engineer", company="Beta")], "2026-11-15").added == 1
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
     assert NEW_COLUMNS <= columns(path)
     assert raw(path, f"SELECT {old_cols} FROM jobs WHERE id = 1") == before
     (copy,) = day.glob("jobs-*-v1.db")
@@ -377,7 +378,7 @@ def test_migration_copy_goes_next_to_the_database_without_a_backup_dir(tmp_path)
         db.update(row["id"], notes="later")
     (copy,) = tmp_path.glob("jobs-*-v1.db")
     assert raw(copy, "SELECT notes FROM jobs") == [("cafe notes",)]
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
 
 
 def test_migration_adds_only_missing_columns(tmp_path):
@@ -387,16 +388,16 @@ def test_migration_adds_only_missing_columns(tmp_path):
     with JobDB(path) as db:
         db.add([make("AI Engineer", workplace="remote")], "2026-11-15")
         assert {r["title"]: r["workplace"] for r in db.list()}["AI Engineer"] == "remote"
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
 
 
-def test_migration_is_a_no_op_on_v2(tmp_path):
+def test_migration_is_a_no_op_on_the_current_version(tmp_path):
     path = tmp_path / "jobs.db"
     with JobDB(path, backup_dir=tmp_path / "backup") as db:
         db.add([make("ML Engineer")], "2026-11-14")
     with JobDB(path) as db:
         db.add([make("AI Engineer")], "2026-11-15")
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
     assert not list(tmp_path.rglob("*-v1*"))
 
 
@@ -405,7 +406,7 @@ def test_a_newer_schema_version_refuses_to_write(tmp_path):
     with JobDB(path) as db:
         db.add([make("ML Engineer")], "2026-11-14")
     conn = sqlite3.connect(path)
-    conn.execute("UPDATE schema_version SET version = 3")
+    conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION + 1,))
     conn.commit()
     conn.close()
     with JobDB(path) as db:
@@ -416,7 +417,7 @@ def test_a_newer_schema_version_refuses_to_write(tmp_path):
         with pytest.raises(DBError, match="newer"):
             db.update(row["id"], status="applied")
     assert raw(path, "SELECT title, status FROM jobs") == [("ML Engineer", "new")]
-    assert version(path) == [(3,)]
+    assert version(path) == [(SCHEMA_VERSION + 1,)]
 
 
 def test_repost_after_applying_keeps_hand_fields_and_adds_a_variant(tmp_path):
@@ -561,7 +562,7 @@ def test_new_databases_opened_at_once_get_one_version_row(tmp_path, monkeypatch)
     for t in threads:
         t.join()
     assert errors == []
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
     assert NEW_COLUMNS <= columns(path)
 
 
@@ -573,7 +574,7 @@ def test_an_unversioned_file_with_rows_is_upgraded_only_by_a_write(tmp_path):
     assert path.read_bytes() == before
     with JobDB(path) as db:
         db.add([make("AI Engineer", company="Beta")], "2026-11-15")
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
     (copy,) = tmp_path.glob("jobs-*-v1.db")
     assert not NEW_COLUMNS & columns(copy)
 
@@ -589,7 +590,7 @@ def test_two_handles_on_a_v1_file_migrate_it_once(tmp_path):
             "Beta": "remote",
             "Gamma": "hybrid",
         }
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
     assert len(list(tmp_path.glob("jobs-*-v1.db"))) == 1
 
 
@@ -606,7 +607,7 @@ def test_import_xlsx_rows_into_a_v1_database(tmp_path):
         got = {r["title"]: r for r in db.list()}
     assert got["ML Engineer"]["notes"] == "cafe notes\nfrom xl"
     assert (got["Data Scientist"]["locations"], got["Data Scientist"]["variants"]) == ([], [])
-    assert version(path) == [(2,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
 
 
 def test_odd_json_values_read_as_their_defaults(tmp_path):
@@ -749,3 +750,121 @@ def test_variant_extra_locations_round_trip_and_fill(tmp_path):
         db.add([make("ML Engineer", url="https://acme/1", variants=[more])], "2026-11-15")
         (row,) = db.list()
     assert row["variants"] == [more]
+
+
+# --- schema v3: form_read, essays ---
+
+
+def v2_db(path):
+    cols = "".join(
+        f"ALTER TABLE jobs ADD COLUMN {c};"
+        for c in ("workplace TEXT NOT NULL DEFAULT ''", "countries TEXT NOT NULL DEFAULT '[]'",
+                  "pay TEXT", "clearance TEXT NOT NULL DEFAULT ''",
+                  "variants TEXT NOT NULL DEFAULT '[]'")
+    )  # fmt: skip
+    return v1_db(path, cols + "UPDATE schema_version SET version = 2;")
+
+
+def test_v2_database_reads_with_form_defaults_and_migrates_on_first_write(tmp_path):
+    path = v2_db(tmp_path / "jobs.db")
+    with JobDB(path, create=False) as db:
+        (row,) = db.list()
+        assert (row["form_read"], row["essays"]) == (False, 0)
+    assert version(path) == [(2,)]
+    with JobDB(path, backup_dir=tmp_path / "backup") as db:
+        db.add([make("AI Engineer", company="Beta", form_read=True, essays=2)], "2026-11-15")
+        rows = {r["title"]: r for r in db.list()}
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert {"form_read", "essays"} <= columns(path)
+    (copy,) = (tmp_path / "backup").glob("jobs-*-v2.db")
+    assert version(copy) == [(2,)]
+    assert (rows["AI Engineer"]["form_read"], rows["AI Engineer"]["essays"]) == (True, 2)
+    assert (rows["ML Engineer"]["form_read"], rows["ML Engineer"]["essays"]) == (False, 0)
+
+
+def test_add_stores_form_fields(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("AI Engineer", form_read=True, essays=3, materials=["Resume"]),
+                make("ML Engineer")], "2026-11-15")  # fmt: skip
+        rows = {r["title"]: r for r in db.list()}
+    assert (rows["AI Engineer"]["form_read"], rows["AI Engineer"]["essays"]) == (True, 3)
+    assert (rows["ML Engineer"]["form_read"], rows["ML Engineer"]["essays"]) == (False, 0)
+
+
+def test_rescan_with_a_read_form_replaces_the_guessed_materials(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        guessed = make("AI Engineer", url="https://x/1", materials=["Resume", "Cover Letter"],
+                       job_id="gh:anthropic:1")  # fmt: skip
+        db.add([guessed], "2026-11-14")
+        read = make("AI Engineer", url="https://x/1", materials=["Resume"], form_read=True,
+                    essays=2)  # fmt: skip
+        assert db.add([read], "2026-11-15").updated == [1]
+        (row,) = db.list()
+        assert (row["materials"], row["form_read"], row["essays"]) == ("Resume", True, 2)
+        # Once read, a later scan (form now unreadable, or changed) leaves the row alone.
+        again = make("AI Engineer", url="https://x/1", materials=["Resume", "Transcript"])
+        assert db.add([again], "2026-11-16").updated == []
+        again = make("AI Engineer", url="https://x/1", materials=["Resume"], form_read=True,
+                     essays=4)  # fmt: skip
+        assert db.add([again], "2026-11-16").updated == []
+        (row,) = db.list()
+        assert (row["materials"], row["essays"]) == ("Resume", 2)
+
+
+@pytest.mark.parametrize("learned_via", ["LinkedIn", SOURCE_LABEL])
+def test_rescan_with_a_read_form_keeps_hand_entered_materials(tmp_path, learned_via):
+    # An Excel log row (no job_id or scan date) may say "Company careers site" too.
+    with JobDB(tmp_path / "jobs.db") as db:
+        with db.write():
+            db.insert(
+                title="AI Engineer",
+                company="Anthropic",
+                url="https://x/1",
+                learned_via=learned_via,
+                materials="Resume, Cover Letter, Portfolio",
+            )
+        read = make("AI Engineer", url="https://x/1", materials=["Resume"], form_read=True,
+                    essays=1)  # fmt: skip
+        db.add([read], "2026-11-15")
+        (row,) = db.list()
+    assert (row["materials"], row["form_read"], row["essays"]) == (
+        "Resume, Cover Letter, Portfolio",
+        True,
+        1,
+    )
+
+
+def test_hand_edited_form_values_read_as_defaults(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("AI Engineer")], "2026-11-15")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE jobs SET form_read = 'yes', essays = 'two'")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        (row,) = db.list()
+    assert (row["form_read"], row["essays"]) == (False, 0)
+
+
+def test_a_similar_postings_form_never_fills_the_rows_form_fields(tmp_path):
+    # find() matches the same title at another URL: that posting's form is not this row's.
+    with JobDB(tmp_path / "jobs.db") as db:
+        own = make("AI Engineer", url="https://x/1", materials=["Resume", "Cover Letter"],
+                   job_id="gh:anthropic:1")  # fmt: skip
+        db.add([own], "2026-11-14")
+        other = make("AI Engineer", url="https://x/2", materials=["Resume"], form_read=True,
+                     essays=3, job_id="gh:anthropic:2")  # fmt: skip
+        db.add([other], "2026-11-15")
+        (row,) = db.list()
+        assert (row["materials"], row["form_read"], row["essays"]) == (
+            "Resume, Cover Letter",
+            False,
+            0,
+        )
+        # The row's own form is still read later.
+        mine = make("AI Engineer", url="https://x/1", materials=["Resume"], form_read=True,
+                    essays=1, job_id="gh:anthropic:1")  # fmt: skip
+        db.add([mine], "2026-11-16")
+        (row,) = db.list()
+    assert (row["materials"], row["form_read"], row["essays"]) == ("Resume", True, 1)

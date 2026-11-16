@@ -449,3 +449,27 @@ def test_a_variants_extra_locations_in_the_rows_locations_stay_with_the_variant(
         variants=[london],
     )
     assert summary(rec, p)["where"] == "other"
+
+
+# Required essays from a read application form: +1 each, at most +4 in all.
+
+
+@pytest.mark.parametrize(("essays", "extra"), [(0, 0), (1, 1), (3, 3), (4, 4), (9, 4), (-2, 0)])
+def test_effort_adds_one_per_required_essay_capped_at_four(essays, extra):
+    assert effort("Resume", "ashby", essays) == extra
+    assert effort("Resume, Cover Letter", "workday", essays) == 4 + extra
+
+
+def test_record_carries_the_form_fields():
+    job = Job("Acme", "AI Engineer", "u", source="ashby", form_read=True, essays=2)
+    rec = record(job)
+    assert (rec["form_read"], rec["essays"]) == (True, 2)
+
+
+def test_essays_rank_and_show_in_summary():
+    easy = row("Acme", id=1, essays=0)
+    essays = row("Acme", id=2, essays=3, form_read=True)
+    assert [r["id"] for r in rank_rows([essays, easy], prefs("effort"))] == [1, 2]
+    assert summary(essays, Prefs())["effort"] == 3
+    assert summary(row("Acme", essays="2"), Prefs())["effort"] == 2  # hand-typed text
+    assert summary(row("Acme", essays="lots"), Prefs())["effort"] == 0

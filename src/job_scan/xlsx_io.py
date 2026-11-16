@@ -450,6 +450,7 @@ EXPORT_COLUMNS = [
     ("Workplace", "workplace"),
     ("Clearance", "clearance"),
     ("Effort", "effort"),
+    ("Essays", "essays"),
     ("Variants", "variants"),
     ("Reason", "reason"),
     ("Notes", "notes"),
@@ -465,6 +466,8 @@ def _cell(rec: dict, field: str, summary: dict):
     if field in SUMMARY_FIELDS:
         return summary[field]
     v = rec.get(field)
+    if field == "essays":  # blank when the application form was never read
+        return v if rec.get("form_read") else ""
     if field == "locations":
         return "; ".join(v or [])
     if field == "variants":  # each folded-in posting's link
