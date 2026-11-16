@@ -46,7 +46,9 @@ def _prefs(args) -> Prefs:
 
 def _dry_run_line(job, prefs: Prefs) -> str:
     s = rank.summary(rank.record(job), prefs)
-    parts = [f"[{job.category}] {job.title}", s["where"], s["pay"], job.url]
+    form = f"form: {job.essays} essays" if job.form_read else "no form"
+    effort = f"effort {s['effort']} ({', '.join(job.materials or ['Resume'])}; {form})"
+    parts = [f"[{job.category}] {job.title}", s["where"], s["pay"], effort, job.url]
     return " — ".join(p for p in parts if p)
 
 
@@ -210,7 +212,23 @@ def cmd_probe(args) -> int:
     _print(f"OK {len(jobs)} postings, {len(cands)} pass the AI/ML title filter")
     for j in (cands or jobs)[:10]:
         _print(f"  {j.title} — {j.location} — {j.url}")
+    if src.details and (cands or jobs):
+        _probe_form(src, (cands or jobs)[0], params)
     return 0
+
+
+def _probe_form(src, job, params: dict) -> None:
+    """Run the detail lookup on one posting and show what its application form asks for."""
+    try:
+        src.details(job, params)
+    except Exception as e:  # noqa: BLE001
+        _print(f"Form: FAIL {type(e).__name__}: {e}")
+        return
+    if job.form_read:
+        materials = ", ".join(job.materials) or "no documents"
+        _print(f"Form for {job.title}: {materials}; {job.essays} required essay(s)")
+    else:
+        _print(f"Form for {job.title}: not read (the description is used instead)")
 
 
 def cmd_check(args) -> int:

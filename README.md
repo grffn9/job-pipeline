@@ -26,8 +26,9 @@ How it decides, per company:
    its variants. Only these jobs go on to the LLM, so merging never adds LLM calls.
 5. **Classify** them with an LLM (`--llm copilot,gemini,claude` by default, each tried in
    turn): is it really a target role, what level (entry/mid kept), which category.
-6. **Enrich** matches: required materials and pay from the job board's detail call where it
-   has one (Greenhouse), otherwise from the description; the deadline only when the posting
+6. **Enrich** matches: required documents and essays from the job board's application form
+   where it exposes one (Greenhouse, Ashby, Workable, Lever), otherwise documents guessed from
+   the description; pay from Greenhouse's detail call; the deadline only when the posting
    states one; the security-clearance requirement (rules first, the LLM only where the rules
    can't tell). With `filters.active_clearance: true`, jobs that need an active clearance at
    start are dropped.
@@ -86,7 +87,7 @@ Filtered out 12: 11 no location in US, 1 active clearance required
 where "where" is the place that ranks the job best and its commute tier (or `remote`,
 `unknown`, `other`), and `· similar to #12` marks a job whose title is close to a better-ranked
 one at the same company (it is only marked, never hidden). `export` adds Where, Pay,
-Workplace, Clearance, Effort and Variants columns.
+Workplace, Clearance, Effort, Essays (blank when the form wasn't read) and Variants columns.
 
 The database lives in the project folder (`jobs.db`, or `JOB_SCAN_DB`; a relative path is
 relative to the project, `--db` to the current folder). Before the first change each day
@@ -133,7 +134,11 @@ comma.
 - `comp`: higher base pay first, compared in `comp_band` steps; unknown or non-USD pay last.
   When a posting lists several ranges, the one for its best place counts, else the lowest.
 - `effort`: less work to apply first. A cover letter or writing sample costs 2; a transcript,
-  references or portfolio 1; a Workday form 2; an Oracle, Amazon or unseen (`llm`) form 1.
+  references or portfolio 1; each required essay on the application form 1 (at most 4 in
+  all); a Workday form 2; an Oracle, Amazon or unseen (`llm`) form 1. Essays are counted
+  only where the form was read: required long-text answers and short ones that ask for prose
+  ("Why us?", "Describe a project"), plus take-home submissions. Names, links, yes/no and
+  logistics questions don't count.
 
 Changing prefs re-orders `list` and `export` straight away, without a rescan. Filters apply
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
@@ -155,7 +160,8 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-scan 
 | `title`, `company`, `url` | from the posting |
 | `learned_via` | `Company careers site` for scanned jobs |
 | `deadline` | stated deadline (YYYY-MM-DD), else empty (`N/A` in exports) |
-| `materials` | e.g. `Resume, Cover Letter` |
+| `materials` | e.g. `Resume, Cover Letter`: from the application form when it was read, else guessed from the description |
+| `form_read`, `essays` | whether the board's application form was read, and how many essays it requires |
 | `category`, `level`, `reason` | the classifier's verdict (FDE, Applied AI/ML, …) |
 | `locations`, `source`, `job_id`, `scan_date` | where, which job board, its id, when found |
 | `workplace` | `remote`, `hybrid` or `onsite`; empty when the posting doesn't say |
@@ -166,8 +172,10 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-scan 
 | `status` | `new`, `applied`, `interviewing`, `offer` or `rejected` |
 | `submitted`, `network`, `interview`, `notes` | yours to fill in |
 
-A database from before the workplace/pay/clearance/variants fields (v1) is upgraded to v2 the
-first time a command writes to it, and a `-v1` copy is kept in `runs/<date>/backup/` first.
+An older database is upgraded the first time a command writes to it (v1 lacks the
+workplace/pay/clearance/variants fields, v2 the form fields), and a `-v1` or `-v2` copy is
+kept in `runs/<date>/backup/` first. Rescanning a job whose form wasn't read before fills
+`form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added.
 
 ### Moving from the Excel log
 
