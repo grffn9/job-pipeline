@@ -232,10 +232,12 @@ def _merge(cur: dict, job: Job) -> dict:
     if cur["url"] and job.url.strip() == cur["url"]:  # other postings' places stay on variants
         scanned |= {"workplace": job.workplace, "countries": list(job.countries)}
     changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
-    if job.form_read and not cur.get("form_read"):
+    own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
+    if job.form_read and own_posting and not cur.get("form_read"):
         # The form is what the board actually asks for: it replaces materials this scanner
-        # guessed from the description, never ones typed in. Only scanned rows have a job_id:
-        # rows from the Excel log may still say "Company careers site".
+        # guessed from the description, never ones typed in. Only the row's own posting
+        # counts: find() also matches other postings by title, and their forms may differ.
+        # Only scanned rows have a job_id: Excel log rows may say "Company careers site".
         changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
         if cur.get("learned_via") == SOURCE_LABEL and cur.get("job_id"):
             changes["materials"] = ", ".join(job.materials or ["Resume"])

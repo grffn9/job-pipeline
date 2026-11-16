@@ -845,3 +845,26 @@ def test_hand_edited_form_values_read_as_defaults(tmp_path):
     with JobDB(path) as db:
         (row,) = db.list()
     assert (row["form_read"], row["essays"]) == (False, 0)
+
+
+def test_a_similar_postings_form_never_fills_the_rows_form_fields(tmp_path):
+    # find() matches the same title at another URL: that posting's form is not this row's.
+    with JobDB(tmp_path / "jobs.db") as db:
+        own = make("AI Engineer", url="https://x/1", materials=["Resume", "Cover Letter"],
+                   job_id="gh:anthropic:1")  # fmt: skip
+        db.add([own], "2026-11-14")
+        other = make("AI Engineer", url="https://x/2", materials=["Resume"], form_read=True,
+                     essays=3, job_id="gh:anthropic:2")  # fmt: skip
+        db.add([other], "2026-11-15")
+        (row,) = db.list()
+        assert (row["materials"], row["form_read"], row["essays"]) == (
+            "Resume, Cover Letter",
+            False,
+            0,
+        )
+        # The row's own form is still read later.
+        mine = make("AI Engineer", url="https://x/1", materials=["Resume"], form_read=True,
+                    essays=1, job_id="gh:anthropic:1")  # fmt: skip
+        db.add([mine], "2026-11-16")
+        (row,) = db.list()
+    assert (row["materials"], row["form_read"], row["essays"]) == ("Resume", True, 1)
