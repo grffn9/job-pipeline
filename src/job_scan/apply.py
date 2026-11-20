@@ -9,12 +9,25 @@ letter is wanted, spot a posting's rules on AI use, read .docx text and parse th
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import time
 import unicodedata
+import webbrowser
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from xml.etree import ElementTree
+
+from . import agent, forms, posting, prompts
+from .agent import AgentSpec, RunResult
+from .db import DBError, JobDB
+from .prefs import Prefs
 
 # Where a title's qualifiers start: "Engineer, Applied AI", "Engineer (LLM)", "Engineer - NYC",
 # "Engineer / Scientist". A slash glued between words joins them instead ("AI/ML Engineer").
@@ -334,3 +347,497 @@ def parse_summary(reply: str) -> dict:
             return _summary(found)
     found = _last_object(reply)
     return _summary(found) if found is not None else {}
+
+
+# --- The pipeline: one job's packet ---------------------------------------------------------
+
+MIN_POSTING = 200  # posting text shorter than this isn't worth tailoring to: ask for a paste
+STUB_MARKER = "<!-- job-scan: paste the posting below this line"
+LOCK = ".lock"
+RESUME_COPY = "resume"
+WORK = ".work"
+NOTES = "notes.md"
+DESCRIPTION = "job_description.md"
+MTIME_SLACK = 2.0  # seconds: file systems with coarse timestamps (FAT keeps 2 s)
+# The opening line of an interactive session: the full prompt is too long, and has characters
+# `cmd /c` would mangle, to pass on the command line.
+INTERACTIVE_LINE = f"Read {WORK}/prompt.md in this folder and follow it."
+
+
+def _env_dir(root: Path, var: str, default: str, environ: Mapping[str, str] | None) -> Path:
+    env = os.environ if environ is None else environ
+    value = (env.get(var) or "").strip()
+    return root / Path(value).expanduser() if value else root / default
+
+
+def applications_root(root: Path, environ: Mapping[str, str] | None = None) -> Path:
+    """Where packets are built: JOB_SCAN_APPLICATIONS (relative to the project unless
+    absolute), else applications/ in the project."""
+    return _env_dir(root, "JOB_SCAN_APPLICATIONS", "applications", environ)
+
+
+def resume_root(root: Path, environ: Mapping[str, str] | None = None) -> Path:
+    """The applicant's resume sources: JOB_SCAN_RESUME_DIR (relative to the project unless
+    absolute), else resume/ in the project."""
+    return _env_dir(root, "JOB_SCAN_RESUME_DIR", "resume", environ)
+
+
+def ensure_root(path: Path) -> None:
+    """Create the applications folder with a .gitignore of "*", so packets (your resume and
+    the agent's logs) are never committed, wherever the folder lives."""
+    path.mkdir(parents=True, exist_ok=True)
+    ignore = path / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n", encoding="utf-8")
+
+
+@dataclass
+class Options:
+    agent: AgentSpec
+    interactive: bool = False
+    optional_letters: bool = False
+    force: bool = False  # build even when the posting asks applicants not to use AI
+    rebuild: bool = False
+    timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
+
+
+class Runner:
+    """Runs the agent; the seam tests replace."""
+
+    def headless(
+        self, spec: AgentSpec, prompt: str, cwd: Path, log_dir: Path, timeout: float | None
+    ) -> RunResult:
+        return agent.run_headless(agent.headless_argv(spec), prompt, cwd, log_dir, timeout)
+
+    def interactive(self, spec: AgentSpec, line: str, cwd: Path) -> int:
+        return agent.run_interactive(agent.interactive_argv(spec, line), cwd)
+
+
+@dataclass
+class Outcome:
+    job_id: int
+    status: str  # built | failed | skipped | opened
+    packet: str = ""  # the packet folder's name inside the applications folder
+    message: str = ""  # why it failed or was skipped
+    flags: list[str] = field(default_factory=list)  # what to review before submitting
+    files: list[str] = field(default_factory=list)  # the documents written, to upload
+
+
+class _Failed(Exception):
+    """A step that stops this job's build; the message says why, for the person."""
+
+
+_KINDS = {"resume": "resume", "letter": "cover letter"}
+
+
+def _line(text: str) -> str:
+    """Text on one line, whitespace tidied."""
+    return " ".join(str(text or "").split())
+
+
+def _blank(placeholder: str) -> str:
+    """A placeholder compared loosely: "[Start Date]" and "start date" are one blank."""
+    return _line(placeholder.strip("[] ")).lower()
+
+
+def _last_line(text: str) -> str:
+    """The last non-blank line, tidied and cut to a readable length."""
+    line = next((s.strip() for s in reversed((text or "").splitlines()) if s.strip()), "")
+    return line if len(line) <= 200 else line[:197] + "..."
+
+
+def _other_materials(materials: str | list[str]) -> list[str]:
+    """The documents the job asks for besides the resume and cover letter ("Transcript")."""
+    items = _MATERIAL_SPLIT_RE.split(materials) if isinstance(materials, str) else materials
+    names = [_line(m) for m in items or []]
+    return [m for m in names if m and not re.search(r"resume|résumé|\bcv\b|cover letter", m, re.I)]
+
+
+def _letter_status(materials: str | list[str], want: bool) -> str:
+    need = letter_need(materials)
+    if want:
+        return f"written ({need})"
+    if need == "optional":
+        return "optional and not written (use --optional-letters)"
+    return "not needed"
+
+
+def packet_for(row: dict) -> str:
+    """The packet folder name for a job: a ready job's stored packet when it is a plain
+    folder name, else a new one from its id, company and title."""
+    stored = str(row.get("packet") or "")
+    if row.get("status") == "ready" and stored and Path(stored).name == stored != "..":
+        return stored
+    return packet_name(row["id"], row.get("company") or "", row.get("title") or "")
+
+
+def build(
+    db: JobDB,
+    row: dict,
+    entry: dict | None,
+    *,
+    prefs: Prefs,
+    applications: Path,
+    resume_dir: Path,
+    prompts_dir: Path | None,
+    opts: Options,
+    runner: Runner | None = None,
+    today: date | None = None,
+) -> Outcome:
+    """Build one job's packet in applications/<packet> and mark the job ready.
+
+    entry is the company's sources.yaml entry (posting.lookup). A .lock file keeps a second
+    run out of the folder meanwhile. On failure the folder is kept as it is, with the agent's
+    logs in .work/, and the job keeps its status; a failed rebuild also gets its last packet
+    back.
+    """
+    job = _Job(
+        db=db,
+        row=row,
+        name=packet_for(row),
+        applications=applications,
+        prefs=prefs,
+        resume_dir=resume_dir,
+        prompts_dir=prompts_dir,
+        opts=opts,
+        runner=runner or Runner(),
+        today=today or date.today(),
+    )
+    out = Outcome(job.id, "failed", job.name)
+    try:
+        ensure_root(applications)
+        job.folder.mkdir(exist_ok=True)
+    except OSError as e:
+        out.message = f"couldn't create the packet folder {job.folder}: {e}"
+        return out
+    lock = job.folder / LOCK
+    try:  # O_EXCL: of two runs building one packet, only one creates the lock
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        out.message = f"another job-scan run is building it (delete {lock} if not)"
+        return out
+    except OSError as e:
+        out.message = f"couldn't create {lock}: {e}"
+        return out
+    try:
+        job.move_aside()
+        out = job.run(entry)
+    except (_Failed, OSError) as e:
+        out.message = str(e)
+    finally:  # also on Ctrl+C or an error that ends the whole command
+        if job.rebuilding and out.status != "built":
+            job.put_back()
+        lock.unlink(missing_ok=True)
+    return out
+
+
+_OLD_RE = re.compile(r"old-(\d+)")
+
+
+@dataclass
+class _Job:
+    db: JobDB
+    row: dict
+    name: str
+    applications: Path
+    prefs: Prefs
+    resume_dir: Path
+    prompts_dir: Path | None
+    opts: Options
+    runner: Runner
+    today: date
+    flags: list[str] = field(default_factory=list)
+    used: list[prompts.Prompt] = field(default_factory=list)  # prompt files, in run order
+    replies: list[tuple[str, str | None]] = field(default_factory=list)  # (kind, reply)
+    moved: list[tuple[Path, Path]] = field(default_factory=list)  # (was, now in old-N)
+    form_read: bool = False
+    essays: list[forms.Field] = field(default_factory=list)  # the form's required essays
+
+    @property
+    def id(self) -> int:
+        return self.row["id"]
+
+    @property
+    def folder(self) -> Path:
+        return self.applications / self.name
+
+    @property
+    def rebuilding(self) -> bool:
+        return self.row.get("status") == "ready"
+
+    def put_back(self) -> None:
+        """Undo move_aside after a rebuild that didn't finish, so the job's packet is the one
+        it had. This run's failed documents go to .work/ for inspection. Best effort."""
+        try:
+            for was, now in self.moved:
+                if was.exists():
+                    (self.folder / WORK).mkdir(exist_ok=True)
+                    os.replace(was, self.folder / WORK / was.name)
+                os.replace(now, was)
+            if self.moved:
+                self.moved[0][1].parent.rmdir()
+        except OSError:
+            pass
+
+    def move_aside(self) -> None:
+        """Move an earlier attempt's documents and notes into the next old-N folder, so only
+        what this run writes can pass the checks (and a rebuild keeps the last packet)."""
+        files = sorted(
+            p
+            for p in self.folder.iterdir()
+            if p.is_file()
+            and not p.name.startswith("~$")  # Word's lock file for an open document
+            and (p.suffix.lower() == ".docx" or p.name == NOTES)
+        )
+        if not files:
+            return
+        numbers = (int(m[1]) for p in self.folder.iterdir() if (m := _OLD_RE.fullmatch(p.name)))
+        old = self.folder / f"old-{max(numbers, default=0) + 1}"
+        old.mkdir()
+        for p in files:
+            try:
+                os.replace(p, old / p.name)
+            except OSError as e:
+                raise _Failed(f"couldn't move {p.name} aside (is it open in Word?): {e}") from e
+            self.moved.append((p, old / p.name))
+
+    def run(self, entry: dict | None) -> Outcome:
+        p = posting.read(self.row, entry)
+        text = self._posting_text(p)
+        rule = ai_rule(text, [(f.label, f.description) for f in p.fields or []])
+        if rule and not self.opts.force:
+            why = f'the posting asks applicants not to use AI: "{rule}" (--force builds it anyway)'
+            return Outcome(self.id, "skipped", self.name, why)
+        if rule:
+            self.flags.append(f'built with --force, but the posting asks not to use AI: "{rule}"')
+        self.form_read = p.fields is not None
+        if not self.form_read:
+            self.flags.append("application form not read: AI rule and essay questions not checked")
+        self.essays = [f for f in p.fields or [] if forms.is_essay(f)]
+        materials = forms.summarize(p.fields).materials if p.fields else self.row["materials"]
+        want = wants_letter(materials, self.opts.optional_letters)
+        self._copy_resume()
+        resume = f"{self.name}_Resume.docx"
+        docs = [("resume", resume, self._make("resume", self.prefs.resume_prompt, resume))]
+        if want:
+            letter = f"{self.name}_Cover_Letter.docx"
+            written = self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
+            docs.append(("letter", letter, written))
+        self._review(docs)
+        files = [file for _, file, _ in docs]
+        self._write_notes(files, materials, want)  # before the job is marked ready
+        flagged = len(self.flags)
+        self._mark_ready()
+        self._clean_up()
+        if len(self.flags) > flagged:
+            try:
+                self._write_notes(files, materials, want)
+            except OSError:
+                pass  # the first notes.md stands; the outcome still carries every flag
+        return Outcome(self.id, "built", self.name, flags=self.flags, files=files)
+
+    def _posting_text(self, p: posting.Posting) -> str:
+        """The posting's text, saved as job_description.md. A file already there is the
+        user's (pasted or edited), so it is kept, unless it is the stub asking for a paste."""
+        row = self.row
+        path = self.folder / DESCRIPTION
+        header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
+        stub = False
+        if path.is_file():
+            existing = path.read_text(encoding="utf-8", errors="replace")
+            if STUB_MARKER not in existing:
+                return existing
+            stub = True
+            pasted = existing.split(STUB_MARKER, 1)[1].partition("\n")[2].strip()
+            if len(pasted) >= MIN_POSTING:
+                path.write_text(f"{header}{pasted}\n", encoding="utf-8")
+                return pasted
+        text = p.text.strip()
+        if len(text) >= MIN_POSTING:
+            path.write_text(f"{header}{text}\n", encoding="utf-8")
+            return text
+        if not stub:  # an existing stub keeps whatever was pasted into it so far
+            again = f"then run `job-scan apply {self.id}` again. -->"
+            path.write_text(f"{header}{STUB_MARKER}, {again}\n", encoding="utf-8")
+        raise _Failed(
+            f"couldn't read the posting: paste it into {path} and run `job-scan apply {self.id}` "
+            "again"
+        )
+
+    def _copy_resume(self) -> None:
+        dest = self.folder / RESUME_COPY
+        try:
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(self.resume_dir, dest, ignore=shutil.ignore_patterns("~$*", ".git"))
+        except OSError as e:
+            raise _Failed(f"couldn't copy the resume sources into {dest}: {e}") from e
+
+    def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> str:
+        """Run the agent for one document, then check it saved a readable .docx this run."""
+        found = prompts.find(prompt_name, self.prompts_dir)
+        self.used.append(found)
+        note = run_note(kind, output=output, resume=resume, interactive=self.opts.interactive)
+        text = prompts.render(found, {"name": self.name}) + "\n\n" + note
+        work = self.folder / WORK
+        start = time.time()
+        if self.opts.interactive:
+            work.mkdir(exist_ok=True)
+            (work / "prompt.md").write_text(text, encoding="utf-8")
+            self.runner.interactive(self.opts.agent, INTERACTIVE_LINE, self.folder)  # any exit
+            self.replies.append((kind, None))
+        else:
+            res = self.runner.headless(self.opts.agent, text, self.folder, work, self.opts.timeout)
+            logs = f"(logs in {work})"
+            if res.timed_out:
+                minutes = f"{round((self.opts.timeout or 0) / 60, 1):g}"
+                raise _Failed(f"the {_KINDS[kind]} run timed out after {minutes} min {logs}")
+            if res.returncode != 0:
+                last = _last_line(res.err) or _last_line(res.out)
+                code = f"{res.returncode}{last and ': ' + last}"
+                raise _Failed(f"the agent exited with code {code} {logs}")
+            self.replies.append((kind, res.out))
+        self._lift()
+        path = self.folder / output
+        if not path.is_file() or path.stat().st_mtime < start - MTIME_SLACK:
+            raise _Failed(f"the agent didn't save {output}")
+        try:
+            return docx_text(path)
+        except ValueError:
+            raise _Failed(f"{output} isn't a readable Word file") from None
+
+    def _review(self, docs: list[tuple[str, str, str]]) -> None:
+        """Flag what the person must check: blanks left in each document (found in it or
+        reported by the agent), the questions the agent would have asked, posting requirements
+        it says the documents don't cover, and the form's essays."""
+        said = {kind: parse_summary(reply) for kind, reply in self.replies if reply is not None}
+        flag = self.flags.append
+        for kind, file, text in docs:
+            found = placeholders(text)
+            if found:
+                flag(f"{file} has blanks to fill: {', '.join(found)}")
+            seen = {_blank(x) for x in found}
+            reported = [
+                x for x in said.get(kind, {}).get("placeholders", []) if _blank(x) not in seen
+            ]
+            if reported:
+                flag(f"the agent reports blanks in the {_KINDS[kind]}: {', '.join(reported)}")
+        for kind, summary in said.items():
+            for question in summary.get("questions", []):
+                flag(f"would have asked: {_line(question)}")
+            for requirement in summary.get("uncovered", []):
+                flag(f"not covered by the {_KINDS[kind]}: {_line(requirement)}")
+        if n := len(self.essays):
+            questions = "question" if n == 1 else "questions"
+            flag(f"the form has {n} required essay {questions} to write yourself (see below)")
+
+    def _lift(self) -> None:
+        """Move .docx files a prompt saved under applications/<name>/ (as a prompt written to
+        run from a projects folder does) up into the packet folder, and drop the emptied
+        folders. A newer file already in the packet folder wins."""
+        nested = self.folder / "applications"
+        if not nested.is_dir():
+            return
+        for src in sorted(nested.glob("*/*.docx")):
+            dest = self.folder / src.name
+            if src.name.startswith("~$") or (
+                dest.exists() and dest.stat().st_mtime >= src.stat().st_mtime
+            ):
+                continue
+            os.replace(src, dest)
+        for d in [*nested.iterdir(), nested]:
+            try:
+                d.rmdir()  # only when empty
+            except OSError:
+                pass
+
+    def _write_notes(self, files: list[str], materials: str | list[str], want: bool) -> None:
+        """notes.md: what to upload, what to review, the form's essays and the agent's
+        replies, for the person who submits the application."""
+        row, spec = self.row, self.opts.agent
+        agent_name = f"{spec.name} ({spec.model})" if spec.model else spec.name
+        mode = "interactive" if self.opts.interactive else "headless"
+        used = [f"{u.name} ({'bundled: ' if u.bundled else ''}{u.path})" for u in self.used]
+        lines = [
+            f"# {row['title']} at {row['company']}",
+            "",
+            f"- Job #{self.id}, built {self.today.isoformat()} with {agent_name} ({mode})",
+            f"- Apply: {row['url'] or '(no link stored)'}",
+            f"- Upload: {', '.join(files)}",
+        ]
+        if others := _other_materials(materials):
+            lines.append(f"- The application also asks for: {', '.join(others)}")
+        lines += [
+            f"- Cover letter: {_letter_status(materials, want)}",
+            f"- Prompts: {'; '.join(used)}",
+            "",
+            "## Review before you submit",
+            "",
+            *([f"- {f}" for f in self.flags] or ["Nothing flagged."]),
+            "",
+            "## Questions the application asks",
+            "",
+        ]
+        if not self.form_read:
+            lines.append("The application form wasn't read: check the apply page for questions.")
+        elif self.essays:
+            lines += ["Write these yourself: job-scan doesn't draft them.", ""]
+            for f in self.essays:
+                about = _line(f.description)
+                lines.append(f"- {_line(f.label)}" + (f": {about}" if about else ""))
+        else:
+            lines.append("No required essay questions on the form.")
+        lines += ["", "## What the agent said", ""]
+        if self.opts.interactive:
+            lines.append("(interactive session)")
+        else:
+            for kind, reply in self.replies:
+                said = (reply or "").strip() or "(no reply)"
+                lines += [f"### {_KINDS[kind].capitalize()}", "", said, ""]
+        (self.folder / NOTES).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+    def _mark_ready(self) -> None:
+        """Its own short write: no transaction is open while the agent runs. Only a job still
+        "new" (or "ready", for a rebuild) changes: you may have marked it applied meanwhile."""
+        expect = ("ready",) if self.rebuilding else ("new",)
+        try:
+            changed = self.db.mark_ready(self.id, self.name, expect=expect)
+        except DBError as e:
+            self.flags.append(f"couldn't mark it ready in the database: {e}")
+            return
+        if not changed:
+            self.flags.append(
+                "its status changed while building, so the database was left as it was"
+            )
+
+    def _clean_up(self) -> None:
+        """Remove the resume copy and the agent's scratch folder, best effort: a file Word
+        still has open can't be deleted on Windows."""
+        for name in (RESUME_COPY, WORK):
+            if not _remove(self.folder / name):
+                self.flags.append(f"couldn't remove {name} (a file is in use, e.g. by Word)")
+
+
+def _remove(path: Path) -> bool:
+    """Delete a folder tree as far as possible; whether it all went."""
+    failed: list[str] = []
+    if path.exists():
+        shutil.rmtree(path, onexc=lambda _fn, p, _exc: failed.append(p))
+    return not failed
+
+
+def open_packet(url: str, folder: Path) -> None:
+    """Open the job's apply page in the browser (when it has a link) and its packet folder in
+    the file manager, without waiting for either."""
+    if url:
+        webbrowser.open(url)
+    _reveal(folder)
+
+
+def _reveal(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(path)  # type: ignore[attr-defined]  # Windows only
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])

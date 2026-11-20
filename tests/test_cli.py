@@ -560,9 +560,22 @@ def test_report_lists_a_clearance_filtered_match_once(tmp_path):
 
 
 def test_tests_never_resolve_paths_against_the_real_project():
+    from job_scan import apply, prompts
+
     real = Path(__file__).resolve().parents[1]
     assert Path(cli.ROOT).resolve() != real
     assert "JOB_SCAN_DB" not in os.environ
+    for var in (
+        "JOB_SCAN_PROMPTS_DIR",
+        "PROMPTS_DIR",
+        "JOB_SCAN_RESUME_DIR",
+        "JOB_SCAN_APPLICATIONS",
+    ):
+        assert var not in os.environ, var
+    for path in (apply.applications_root(cli.ROOT), apply.resume_root(cli.ROOT)):
+        assert not path.resolve().is_relative_to(real)
+        assert path.resolve().is_relative_to(Path(cli.ROOT).resolve())
+    assert prompts.prompts_dir(cli.ROOT) is None  # the bundled prompts, never your own
 
 
 def probe_source(details):
@@ -597,3 +610,271 @@ def test_probe_reports_a_failing_form_lookup(monkeypatch, capsys):
     monkeypatch.setattr(cli, "registry", lambda: {"fake": probe_source(details)})
     assert cli.main(["probe", "fake", "board=x"]) == 0
     assert "Form: FAIL ValueError: bad shape" in capsys.readouterr().out
+
+
+# --- apply ---
+
+
+@pytest.fixture
+def applying(tmp_path, monkeypatch):
+    """make_db's jobs, resume sources and a sources.yaml for `apply`, with apply.build faked: it
+    records what it was given and returns results[id], else a built Outcome."""
+    from job_scan import apply
+
+    (tmp_path / "resume").mkdir()
+    monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(tmp_path / "resume"))
+    (tmp_path / "sources.yaml").write_text(
+        "Acme:\n  source: greenhouse\n  board: acme\n", encoding="utf-8"
+    )
+    ns = SimpleNamespace(
+        db=make_db(tmp_path), tmp=tmp_path, built=[], results={}, real_build=apply.build
+    )
+
+    def fake_build(db, row, entry, **kw):
+        ns.built.append(SimpleNamespace(row=row, entry=entry, **kw))
+        name = apply.packet_for(row)
+        return ns.results.get(row["id"]) or apply.Outcome(
+            row["id"], "built", name, files=[f"{name}_Resume.docx"]
+        )
+
+    monkeypatch.setattr(apply, "build", fake_build)
+    return ns
+
+
+def run_apply(ns, *argv):
+    return cli.main(["apply", *argv, "--db", str(ns.db), "--sources", str(ns.tmp / "sources.yaml")])
+
+
+def test_apply_needs_ids_or_top_and_refuses_unknown_ids(applying, capsys):
+    assert run_apply(applying) == 2
+    assert "--top" in capsys.readouterr().out
+    assert run_apply(applying, "1", "--top", "2") == 2
+    assert run_apply(applying, "1", "--company", "Acme") == 2
+    assert "--top" in capsys.readouterr().out
+    assert run_apply(applying, "1", "--max-per-company", "1") == 2
+    assert run_apply(applying, "1", "999") == 1
+    assert "error: No job with id 999" in capsys.readouterr().out
+    assert run_apply(applying, "1", "--llm", "gemini") == 2
+    assert capsys.readouterr().out.startswith("error: apply runs claude or copilot")
+    with pytest.raises(SystemExit):
+        run_apply(applying, "1", "--timeout", "0")
+    assert applying.built == []
+    with JobDB(applying.db) as db:
+        assert {r["status"] for r in db.list()} == {"new"}
+
+
+def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
+    path, ids = make_ranked_db(applying.tmp)
+    with JobDB(path) as db:
+        db.add([Job("Acme", "AI Engineer", "https://acme/9", location="Toronto, ON")], "2026-11-14")
+        toronto = next(r["id"] for r in db.list() if r["url"] == "https://acme/9")
+    applying.db = path
+    prefs = write_prefs(applying.tmp, NEAR_HOME + "filters:\n  countries: [US]\n")
+    assert run_apply(applying, "--top", "4", "--prefs", str(prefs)) == 0
+    picked = [b.row["id"] for b in applying.built]
+    assert picked == [ids["https://acme/1"], ids["https://zeta/1"], ids["https://acme/2"]]
+    out = capsys.readouterr().out
+    assert "Passed over 2 new jobs: filtered out by your prefs, similar to a better one" in out
+    assert toronto not in picked and ids["https://acme/3"] not in picked  # dropped; similar
+    assert "Done: 3 built, 0 failed, 0 skipped." in out
+
+    applying.built.clear()
+    argv = ["--prefs", str(prefs), "--max-per-company", "1"]
+    assert run_apply(applying, "--top", "2", *argv) == 0
+    assert [b.row["id"] for b in applying.built] == [ids["https://acme/1"], ids["https://zeta/1"]]
+
+    applying.built.clear()
+    with JobDB(path) as db:
+        db.update(ids["https://acme/1"], status="applied")
+    assert run_apply(applying, "--top", "1", "--company", "acme", "--prefs", str(prefs)) == 0
+    assert [b.row["id"] for b in applying.built] == [ids["https://acme/2"]]
+
+
+def test_apply_top_with_nothing_new_builds_nothing(applying, capsys):
+    with JobDB(applying.db) as db:
+        for r in db.list():
+            db.update(r["id"], status="applied")
+    assert run_apply(applying, "--top", "3") == 0
+    assert applying.built == [] and "No new jobs to apply to" in capsys.readouterr().out
+
+
+def test_apply_dry_run_shows_the_plan_and_touches_nothing(applying, monkeypatch, capsys):
+    from job_scan import apply, posting
+
+    def no(*a, **kw):
+        raise AssertionError("dry run must not read postings or run an agent")
+
+    monkeypatch.setattr(posting, "read", no)
+    monkeypatch.setattr(apply.Runner, "headless", no)
+    monkeypatch.setattr(apply, "open_packet", no)
+    with JobDB(applying.db) as db:
+        db.conn.execute("UPDATE jobs SET materials = 'Resume, Cover Letter' WHERE id = 2")
+        db.conn.commit()
+        db.mark_ready(1, "1_Acme_MLEngineer")
+    (cli.ROOT / "applications" / "1_Acme_MLEngineer").mkdir(parents=True)
+    before = applying.db.read_bytes()
+    assert run_apply(applying, "1", "2", "--dry-run", "--open") == 0
+    out = capsys.readouterr().out
+    assert applying.built == [] and applying.db.read_bytes() == before
+    assert [p.name for p in (cli.ROOT / "applications").iterdir()] == ["1_Acme_MLEngineer"]
+    assert not (cli.ROOT / "runs").exists()  # no backup: nothing is written
+    assert "Resume prompt: tailor-resume — bundled (" in out
+    assert "Letter prompt: cover-letter — bundled (" in out
+    assert "  #2 Zeta — Forward Deployed Engineer -> 2_Zeta_ForwardDeployedEngineer " in out
+    assert "(cover letter: required)" in out
+    assert "  #1 Acme — ML Engineer: would open its packet 1_Acme_MLEngineer" in out
+    assert "form and AI-rule checks run only when building" in out
+
+    assert run_apply(applying, "1", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "  - #1 Acme — ML Engineer: already ready (packet 1_Acme_MLEngineer)" in out
+    assert run_apply(applying, "1", "--dry-run", "--rebuild") == 0
+    assert "  #1 Acme — ML Engineer -> 1_Acme_MLEngineer (cover letter: none)" in (
+        capsys.readouterr().out
+    )
+
+
+def test_apply_open_opens_a_built_packet_and_a_ready_one_without_rebuilding(
+    applying, monkeypatch, capsys
+):
+    from job_scan import apply
+
+    opened = []
+    monkeypatch.setattr(apply.webbrowser, "open", lambda url: opened.append(url))
+    monkeypatch.setattr(apply, "_reveal", lambda path: opened.append(path))
+    apps = cli.ROOT / "applications"
+    assert run_apply(applying, "1", "--open") == 0
+    assert opened == ["https://acme/1", apps / "1_Acme_MLEngineer"]
+
+    opened.clear()
+    with JobDB(applying.db) as db:
+        db.mark_ready(2, "2_Zeta_ForwardDeployedEngineer")
+    (apps / "2_Zeta_ForwardDeployedEngineer").mkdir(parents=True)
+    capsys.readouterr()
+    assert run_apply(applying, "2", "--open") == 0
+    assert opened == ["https://zeta/1", apps / "2_Zeta_ForwardDeployedEngineer"]
+    assert [b.row["id"] for b in applying.built] == [1]  # not rebuilt
+    out = capsys.readouterr().out
+    assert "#2 Zeta — Forward Deployed Engineer: opened 2_Zeta_ForwardDeployedEngineer" in out
+    assert "Building" not in out
+
+
+def test_apply_skips_ready_and_later_jobs_with_the_reason(applying, capsys):
+    with JobDB(applying.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")
+        db.update(2, status="applied")
+    assert run_apply(applying, "1", "2") == 0
+    out = capsys.readouterr().out
+    assert (
+        "  - #1 Acme — ML Engineer: already ready (packet 1_Acme_MLEngineer): --rebuild builds "
+        "it again, --open opens it"
+    ) in out
+    assert "  - #2 Zeta — Forward Deployed Engineer: status is applied" in out
+    assert "Done: 0 built, 0 failed, 2 skipped." in out and applying.built == []
+
+    assert run_apply(applying, "1", "--rebuild") == 0
+    assert [b.row["id"] for b in applying.built] == [1]
+
+
+def test_apply_needs_the_resume_folder_before_building(applying, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(applying.tmp / "nope"))
+    assert run_apply(applying, "1") == 2
+    out = capsys.readouterr().out
+    assert (
+        f"error: resume folder not found: {applying.tmp / 'nope'} (set JOB_SCAN_RESUME_DIR)" in out
+    )
+    assert applying.built == []
+
+
+def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):
+    from job_scan import apply
+
+    with JobDB(applying.db) as db:
+        db.add([Job("Acme", "Research Engineer", "https://acme/7")], "2026-11-14")
+    long_flag = "would have asked: " + "should the resume lead with the agents work? " * 3
+    applying.results = {
+        1: apply.Outcome(1, "failed", "1_Acme_MLEngineer", "the agent didn't save X.docx"),
+        2: apply.Outcome(
+            2, "built", "2_Zeta_FDE", flags=["Y.docx has blanks to fill: [N]", long_flag],
+            files=["2_Zeta_FDE_Resume.docx", "2_Zeta_FDE_Cover_Letter.docx"],
+        ),
+        3: apply.Outcome(3, "skipped", "3_Acme_ResearchEngineer", "the posting asks..."),
+    }  # fmt: skip
+    assert run_apply(applying, "1", "2", "3") == 1
+    out = capsys.readouterr().out
+    assert "Building 3 packets with claude (headless, 30 min timeout) in " in out
+    assert "Resume prompt: tailor-resume — bundled (" in out
+    assert "  ✗ #1 Acme — ML Engineer: the agent didn't save X.docx" in out
+    assert (
+        "  ✓ #2 Zeta — Forward Deployed Engineer -> 2_Zeta_FDE (cover letter) · review: "
+        "Y.docx has blanks to fill: [N]; would have asked: should the resume lead with the "
+        "agents ...\n"
+    ) in out
+    assert "  - #3 Acme — Research Engineer: the posting asks..." in out
+    assert "Done: 1 built, 1 failed, 1 skipped. Review each packet's notes.md" in out
+    assert "`job-scan update <id> --status applied`" in out
+    kw = applying.built[0]
+    assert kw.entry == {"source": "greenhouse", "board": "acme"}  # sources.yaml, by company
+    assert applying.built[1].entry is None  # no entry for Zeta
+    assert kw.opts.agent.name == "claude" and kw.opts.timeout == 1800.0
+    assert kw.applications == cli.ROOT / "applications" and kw.prompts_dir is None
+
+
+def test_apply_passes_the_options_through(applying):
+    assert run_apply(applying, "1", "--llm", "copilot", "--model", "gpt-5", "--timeout", "1.5",
+                     "--interactive", "--optional-letters", "--force") == 0  # fmt: skip
+    opts = applying.built[0].opts
+    assert (opts.agent.name, opts.agent.model, opts.timeout) == ("copilot", "gpt-5", 90.0)
+    assert opts.interactive and opts.optional_letters and opts.force and not opts.rebuild
+
+
+def test_apply_stops_cleanly_on_ctrl_c(applying, monkeypatch, capsys):
+    from job_scan import apply
+
+    def interrupted(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(apply, "build", interrupted)
+    assert run_apply(applying, "1", "2") == 130
+    assert capsys.readouterr().out.rstrip().endswith("Stopped.")
+
+
+def test_apply_builds_packets_end_to_end_with_a_fake_agent(applying, monkeypatch, capsys):
+    import re
+    import zipfile
+
+    from job_scan import apply, posting
+    from job_scan.agent import RunResult
+    from job_scan.posting import Posting
+
+    monkeypatch.setattr(apply, "build", applying.real_build)
+    text = "Build agents for customers in Python. " * 10
+    monkeypatch.setattr(posting, "read", lambda row, entry: Posting(text, None, "page"))
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+    def headless(self, spec, prompt, cwd, log_dir, timeout):
+        if cwd.name.startswith("1_"):  # job 2's agent saves nothing
+            output = re.search(r"Save the result as exactly `([^`]+)`", prompt).group(1)
+            with zipfile.ZipFile(cwd / output, "w") as z:
+                z.writestr("word/document.xml", f"<w:document {w}><w:body/></w:document>")
+        return RunResult(0, False, "Done.", "")
+
+    monkeypatch.setattr(apply.Runner, "headless", headless)
+    (applying.tmp / "resume" / "profile.md").write_text("Jane", encoding="utf-8")
+    assert run_apply(applying, "1", "2") == 1
+    out = capsys.readouterr().out
+    assert "  ✓ #1 Acme — ML Engineer -> 1_Acme_MLEngineer · review: application form not" in out
+    assert "  ✗ #2 Zeta — Forward Deployed Engineer: the agent didn't save " in out
+    with JobDB(applying.db) as db:
+        assert (db.get(1)["status"], db.get(1)["packet"]) == ("ready", "1_Acme_MLEngineer")
+        assert db.get(2)["status"] == "new"
+    packet = cli.ROOT / "applications" / "1_Acme_MLEngineer"
+    assert (packet / "notes.md").is_file() and not (packet / "resume").exists()
+    assert list((cli.ROOT / "runs").glob("*/backup/jobs-*.db"))  # backed up before marking
+
+
+def test_update_help_says_applied_fills_in_todays_date(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["update", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--status applied fills in today when it's empty" in help_text

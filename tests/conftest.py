@@ -17,10 +17,18 @@ def empty_prefs(tmp_path_factory, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolated_root(tmp_path_factory, monkeypatch):
-    """Resolve the project folder (runs/, backups, jobs.db, .env) to an empty temp folder, so
-    no test writes backups or reports into the real project. Tests that need their own root
-    still patch cli.ROOT themselves."""
+    """Resolve the project folder (runs/, backups, jobs.db, .env, applications/, resume/) to an
+    empty temp folder, so no test writes backups, reports or packets into the real project or
+    reads your resume or prompts. Tests that need their own root still patch cli.ROOT
+    themselves."""
     root = tmp_path_factory.mktemp("root")
     monkeypatch.setattr(cli, "ROOT", root)
-    monkeypatch.delenv("JOB_SCAN_DB", raising=False)
+    for var in (
+        "JOB_SCAN_DB",
+        "JOB_SCAN_PROMPTS_DIR",
+        "PROMPTS_DIR",
+        "JOB_SCAN_RESUME_DIR",
+        "JOB_SCAN_APPLICATIONS",
+    ):
+        monkeypatch.delenv(var, raising=False)
     return root
