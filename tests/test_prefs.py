@@ -109,6 +109,9 @@ def test_apply_names_the_prompts_to_use():
     assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "my-letter")
     p = parse_prefs({"apply": {"letter_prompt": "short-letter"}})
     assert (p.resume_prompt, p.letter_prompt) == ("tailor-resume", "short-letter")
+    # the prompt library lists "My  Cover Letter" as My-Cover-Letter, so whitespace is a "-"
+    p = parse_prefs({"apply": {"resume_prompt": " My  Resume\t", "letter_prompt": "a\tb c"}})
+    assert (p.resume_prompt, p.letter_prompt) == ("My-Resume", "a-b-c")
     # "apply:" or "resume_prompt:" with nothing after it loads as None: the default
     assert parse_prefs({"apply": None}) == Prefs()
     assert parse_prefs({"apply": {"resume_prompt": None, "letter_prompt": None}}) == Prefs()
@@ -609,7 +612,7 @@ apply:
 
 def test_load_prefs_reads_the_apply_block(tmp_path):
     p = load_prefs(write(tmp_path, NO_COMMUTE + APPLY))
-    assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short letter")
+    assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short-letter")
     assert p.rank == ("location", "comp")
 
 
@@ -619,5 +622,5 @@ def test_dump_commute_leaves_the_apply_block_alone(tmp_path):
     text = path.read_text(encoding="utf-8")
     assert text.endswith(APPLY)  # comments, quoting and position as written
     p = load_prefs(path)
-    assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short letter")
+    assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short-letter")
     assert p.tier_names == ("A", "B", "C")

@@ -482,14 +482,30 @@ def _agent_line(opts: apply.Options) -> str:
     return f"{name} (headless, {(opts.timeout or 0) / 60:g} min timeout)"
 
 
-def _prompt_lines(setup: dict) -> list[str]:
-    prefs, prompts_dir = setup["prefs"], setup["prompts_dir"]
+def _preflight(setup: dict) -> tuple[list[str], str]:
+    """Find and fill in both prompts and find the agent's CLI once, before any posting is read
+    or agent run, so a mistake stops the run up front instead of failing every job after its
+    posting was fetched. The lines naming each prompt's file, and the problem ("" if none)."""
+    prefs, opts = setup["prefs"], setup["opts"]
     lines = []
-    for kind, name in (("Resume", prefs.resume_prompt), ("Letter", prefs.letter_prompt)):
-        found = prompts.find(name, prompts_dir)
-        where = f"bundled ({found.path})" if found.bundled else str(found.path)
-        lines.append(f"{kind} prompt: {found.name} — {where}")
-    return lines
+    try:
+        for kind, name in (("Resume", prefs.resume_prompt), ("Letter", prefs.letter_prompt)):
+            found = prompts.find(name, setup["prompts_dir"])
+            where = f"bundled ({found.path})" if found.bundled else str(found.path)
+            lines.append(f"{kind} prompt: {found.name} — {where}")
+            try:
+                prompts.render(found, {"name": "x"})  # what apply.build gives it
+            except prompts.PromptError as e:
+                raise prompts.PromptError(
+                    f"{found.path}: {e} (apply fills in only {{{{name}}}})"
+                ) from e
+        if opts.interactive:
+            agent.interactive_argv(opts.agent, apply.INTERACTIVE_LINE)
+        else:
+            agent.headless_argv(opts.agent)
+    except (prompts.PromptError, llm.LLMError) as e:
+        return lines, str(e)
+    return lines, ""
 
 
 def _build_packets(db: JobDB, rows: list[dict], args, setup: dict) -> int:
@@ -503,12 +519,16 @@ def _build_packets(db: JobDB, rows: list[dict], args, setup: dict) -> int:
         return _dry_run(plan, todo, setup)
     sources: dict[str, dict] = {}
     if todo:
+        prompt_lines, problem = _preflight(setup)
+        if problem:
+            _print(f"error: {problem}")
+            return 2
         if not resume_dir.is_dir():
             _print(f"error: resume folder not found: {resume_dir} (set JOB_SCAN_RESUME_DIR)")
             return 2
         sources = load_sources(Path(args.sources))
         _print(f"Building {todo} {packets} {where}")
-        for line in _prompt_lines(setup):
+        for line in prompt_lines:
             _print(line)
     try:
         return _run_plan(db, plan, args, setup, sources)
@@ -544,19 +564,17 @@ def _run_plan(db: JobDB, plan: list, args, setup: dict, sources: dict) -> int:
     return 1 if counts["failed"] else 0
 
 
-FLAG_CHARS = 60  # each review flag on the summary line; notes.md has them in full
-
-
 def _outcome_line(row: dict, out: apply.Outcome) -> str:
+    """One line per job. A built job's flags are counted, not listed: on a real posting they
+    run to thousands of characters, and notes.md has them in full."""
     if out.status == "failed":
         return f"  ✗ {_label(row)}: {out.message}"
     if out.status == "skipped":
         return f"  - {_label(row)}: {out.message}"
     letter = " (cover letter)" if any("_Cover_Letter" in f for f in out.files) else ""
     line = f"  ✓ {_label(row)} -> {out.packet}{letter}"
-    if out.flags:
-        short = [f if len(f) <= FLAG_CHARS else f[: FLAG_CHARS - 3] + "..." for f in out.flags]
-        line += f" · review: {'; '.join(short)}"
+    if n := len(out.flags):
+        line += f" · review {n} {'item' if n == 1 else 'items'} in {apply.NOTES}"
     return line
 
 
@@ -568,16 +586,31 @@ def _open_packet(row: dict, folder: Path) -> None:
         _print(f"    couldn't open {folder}: {e}")
 
 
+def _dry_letter(materials: str, optional_letters: bool) -> str:
+    """The dry run's cover-letter column, from the stored materials."""
+    need = apply.letter_need(materials)
+    if need != "optional":
+        return need
+    if optional_letters:
+        return "optional, will be written"
+    return "optional, not written (add --optional-letters)"
+
+
 def _dry_run(plan: list, todo: int, setup: dict) -> int:
     """Say what apply would do, from the database alone: no posting is read, no agent run,
-    nothing written or opened."""
-    for line in _prompt_lines(setup):
+    nothing written or opened. A problem the real run would stop on is still exit 2 (only
+    when something would be built: opening a ready packet needs no prompts or agent)."""
+    prompt_lines, problem = _preflight(setup) if todo else ([], "")
+    for line in prompt_lines:
         _print(line)
+    if problem:
+        _print(f"error: {problem}")
     if todo and not setup["resume_dir"].is_dir():
         _print(f"Resume folder not found: {setup['resume_dir']} (set JOB_SCAN_RESUME_DIR)")
+    optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
         if action == "build":
-            letter = apply.letter_need(row["materials"])
+            letter = _dry_letter(row["materials"], optional_letters)
             _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
         elif action == "open":
             _print(f"  {_label(row)}: would open its packet {apply.packet_for(row)}")
@@ -587,7 +620,7 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         "The application form and AI-rule checks run only when building, so a packet may "
         "still be skipped or get a cover letter."
     )
-    return 0
+    return 2 if problem else 0
 
 
 DB_HELP = "job database (default: JOB_SCAN_DB from .env, else jobs.db)"
@@ -707,7 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--optional-letters", action="store_true", help="write cover letters marked optional too"
     )
     a.add_argument(
-        "--force", action="store_true", help="build even when the posting asks not to use AI"
+        "--force", action="store_true", help="build even when the posting has a rule on using AI"
     )
     a.add_argument("--rebuild", action="store_true", help="build packets of ready jobs again")
     a.add_argument(

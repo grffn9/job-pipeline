@@ -618,9 +618,11 @@ def test_probe_reports_a_failing_form_lookup(monkeypatch, capsys):
 @pytest.fixture
 def applying(tmp_path, monkeypatch):
     """make_db's jobs, resume sources and a sources.yaml for `apply`, with apply.build faked: it
-    records what it was given and returns results[id], else a built Outcome."""
-    from job_scan import apply
+    records what it was given and returns results[id], else a built Outcome. Every agent CLI
+    is "on PATH", so no test depends on what this machine has installed."""
+    from job_scan import agent, apply
 
+    monkeypatch.setattr(agent.shutil, "which", lambda name: str(tmp_path / "bin" / name))
     (tmp_path / "resume").mkdir()
     monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(tmp_path / "resume"))
     (tmp_path / "sources.yaml").write_text(
@@ -806,9 +808,8 @@ def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):
     assert "Resume prompt: tailor-resume — bundled (" in out
     assert "  ✗ #1 Acme — ML Engineer: the agent didn't save X.docx" in out
     assert (
-        "  ✓ #2 Zeta — Forward Deployed Engineer -> 2_Zeta_FDE (cover letter) · review: "
-        "Y.docx has blanks to fill: [N]; would have asked: should the resume lead with the "
-        "agents ...\n"
+        "  ✓ #2 Zeta — Forward Deployed Engineer -> 2_Zeta_FDE (cover letter) · review 2 items "
+        "in notes.md\n"
     ) in out
     assert "  - #3 Acme — Research Engineer: the posting asks..." in out
     assert "Done: 1 built, 1 failed, 1 skipped. Review each packet's notes.md" in out
@@ -818,6 +819,94 @@ def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):
     assert applying.built[1].entry is None  # no entry for Zeta
     assert kw.opts.agent.name == "claude" and kw.opts.timeout == 1800.0
     assert kw.applications == cli.ROOT / "applications" and kw.prompts_dir is None
+
+
+def test_apply_summary_line_counts_what_to_review_instead_of_listing_it():
+    from job_scan import apply
+
+    row = {"id": 2, "company": "Zeta", "title": "FDE"}
+
+    def line(flags, files=("2_Zeta_FDE_Resume.docx",)):
+        return cli._outcome_line(row, apply.Outcome(2, "built", "2_Zeta_FDE", flags=flags,
+                                                    files=list(files)))  # fmt: skip
+
+    assert line([]) == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE"
+    # a real job's flags run to thousands of characters: notes.md has them in full
+    assert line(["x" * 5000]) == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE · review 1 item in notes.md"
+    letter = line(["a", "b", "c"], ["2_Zeta_FDE_Resume.docx", "2_Zeta_FDE_Cover_Letter.docx"])
+    assert letter == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE (cover letter) · review 3 items in notes.md"
+
+
+def test_apply_dry_run_says_whether_an_optional_letter_is_written(applying, capsys):
+    with JobDB(applying.db) as db:
+        db.conn.execute(
+            "UPDATE jobs SET materials = 'Resume, Cover Letter (optional)' WHERE id = 1"
+        )
+        db.conn.commit()
+    assert run_apply(applying, "1", "2", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert (
+        "  #1 Acme — ML Engineer -> 1_Acme_MLEngineer "
+        "(cover letter: optional, not written (add --optional-letters))\n"
+    ) in out
+    assert "-> 2_Zeta_ForwardDeployedEngineer (cover letter: none)\n" in out
+    assert run_apply(applying, "1", "--dry-run", "--optional-letters") == 0
+    assert "-> 1_Acme_MLEngineer (cover letter: optional, will be written)\n" in (
+        capsys.readouterr().out
+    )
+
+
+LETTER_WITH_AN_ARGUMENT = """\
+---
+arguments:
+  - name: company
+    required: true
+---
+Write to {{company}}.
+"""
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("problem", ["required argument", "missing folder"])
+def test_apply_checks_the_prompts_before_reading_any_posting(
+    applying, monkeypatch, capsys, problem, dry_run
+):
+    from job_scan import posting
+
+    def no(*a, **kw):
+        raise AssertionError("no posting may be read once a prompt is known to be unusable")
+
+    monkeypatch.setattr(posting, "read", no)
+    folder = applying.tmp / "prompts"
+    if problem == "required argument":  # apply fills in only {{name}}
+        folder.mkdir()
+        (folder / "cover-letter.md").write_text(LETTER_WITH_AN_ARGUMENT, encoding="utf-8")
+    monkeypatch.setenv("JOB_SCAN_PROMPTS_DIR", str(folder))
+    assert run_apply(applying, "1", "2", *(["--dry-run"] if dry_run else [])) == 2
+    out = capsys.readouterr().out
+    expected = {
+        "required argument": f"error: {folder / 'cover-letter.md'}: Missing required argument(s): "
+        "company (apply fills in only {{name}})",
+        "missing folder": f"error: the prompts folder {folder} doesn't exist",
+    }[problem]
+    assert expected in out
+    assert applying.built == [] and "Building" not in out
+    assert not (cli.ROOT / "applications").exists()
+    with JobDB(applying.db) as db:
+        assert {r["status"] for r in db.list()} == {"new"}
+    if dry_run:  # the plan is still shown, so the run says what it would have done
+        assert "  #1 Acme — ML Engineer -> 1_Acme_MLEngineer (cover letter: none)" in out
+
+
+@pytest.mark.parametrize("extra", [[], ["--interactive"], ["--dry-run"]])
+def test_apply_needs_the_agent_cli_before_building_anything(applying, monkeypatch, capsys, extra):
+    from job_scan import agent
+
+    monkeypatch.setattr(agent.shutil, "which", lambda name: None)
+    assert run_apply(applying, "1", "2", "--llm", "copilot", *extra) == 2
+    out = capsys.readouterr().out
+    assert "error: 'copilot' CLI not found on PATH" in out
+    assert applying.built == [] and "Building" not in out
 
 
 def test_apply_passes_the_options_through(applying):
@@ -863,7 +952,7 @@ def test_apply_builds_packets_end_to_end_with_a_fake_agent(applying, monkeypatch
     (applying.tmp / "resume" / "profile.md").write_text("Jane", encoding="utf-8")
     assert run_apply(applying, "1", "2") == 1
     out = capsys.readouterr().out
-    assert "  ✓ #1 Acme — ML Engineer -> 1_Acme_MLEngineer · review: application form not" in out
+    assert "  ✓ #1 Acme — ML Engineer -> 1_Acme_MLEngineer · review 1 item in notes.md\n" in out
     assert "  ✗ #2 Zeta — Forward Deployed Engineer: the agent didn't save " in out
     with JobDB(applying.db) as db:
         assert (db.get(1)["status"], db.get(1)["packet"]) == ("ready", "1_Acme_MLEngineer")

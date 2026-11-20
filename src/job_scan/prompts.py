@@ -52,9 +52,14 @@ def load(path: Path, bundled: bool = False) -> Prompt:
         meta = {}
     # node's basename(file, ".md") strips only a lowercase ".md", and never the whole name
     stem = path.name.removesuffix(".md") or path.name
-    name = re.sub(r"\s+", "-", str(meta.get("name") or stem).strip())
+    name = _name(meta.get("name") or stem)
     body = body.strip()
     return Prompt(name, path, body, _arguments(meta.get("arguments"), body), bundled)
+
+
+def _name(value: object) -> str:
+    """A prompt name as the server lists it: trimmed, each run of whitespace a "-"."""
+    return re.sub(r"\s+", "-", str(value).strip())
 
 
 def _arguments(declared: object, body: str) -> tuple[Argument, ...]:
@@ -77,6 +82,12 @@ def scan(folder: Path, bundled: bool = False) -> dict[str, Prompt]:
     """Every prompt under folder by name: .md files in any case, at any depth, except those
     whose file name starts with "_". The first by path wins a name; unreadable files are
     skipped."""
+    return _scan(folder, bundled)[0]
+
+
+def _scan(folder: Path, bundled: bool) -> tuple[dict[str, Prompt], dict[str, PromptError]]:
+    """scan's prompts, plus why each skipped file failed to load, by the name its file name
+    gives it (its frontmatter, which may name it otherwise, is what couldn't be read)."""
     files = [
         Path(dirpath, f)
         for dirpath, _, filenames in os.walk(folder)
@@ -84,13 +95,15 @@ def scan(folder: Path, bundled: bool = False) -> dict[str, Prompt]:
         if f.lower().endswith(".md") and not f.startswith("_")
     ]
     found: dict[str, Prompt] = {}
+    failed: dict[str, PromptError] = {}
     for path in sorted(files, key=str):  # by full path, like the server's sort()
         try:
             prompt = load(path, bundled)
-        except PromptError:
+        except PromptError as e:
+            failed.setdefault(_name(path.name.removesuffix(".md") or path.name), e)
             continue
         found.setdefault(prompt.name, prompt)
-    return found
+    return found, failed
 
 
 def bundled_prompts() -> dict[str, Prompt]:
@@ -101,16 +114,25 @@ def bundled_prompts() -> dict[str, Prompt]:
 
 def find(name: str, folder: Path | None) -> Prompt:
     """The prompt called name: from your prompts folder when it has one, else the bundled
-    one of that name."""
-    if folder is not None and folder.is_dir() and (prompt := scan(folder).get(name)):
-        return prompt
+    one of that name. A folder that is set must exist, and a file in it that would be the
+    prompt but can't be loaded is an error: either way the bundled prompt would hide a
+    mistake behind a generic letter or resume."""
+    if folder is not None:
+        if not folder.is_dir():
+            what = "isn't a folder" if folder.exists() else "doesn't exist"
+            raise PromptError(
+                f"the prompts folder {folder} {what} (JOB_SCAN_PROMPTS_DIR or PROMPTS_DIR)"
+            )
+        found, failed = _scan(folder, bundled=False)
+        if prompt := found.get(name):
+            return prompt
+        if error := failed.get(name):
+            raise PromptError(f"Prompt '{name}' in {folder} can't be loaded: {error}")
     shipped = bundled_prompts()
     if prompt := shipped.get(name):
         return prompt
     if folder is None:
         where = "no prompts folder set (JOB_SCAN_PROMPTS_DIR or PROMPTS_DIR)"
-    elif not folder.is_dir():
-        where = f"the prompts folder {folder} doesn't exist"
     else:
         where = f"it isn't in {folder}"
     raise PromptError(

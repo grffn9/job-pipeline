@@ -142,15 +142,44 @@ def test_find_prefers_your_folder(tmp_path):
     assert (prompt.body, prompt.bundled) == ("My own resume prompt", False)
 
 
-@pytest.mark.parametrize("where", ["none", "missing", "without the name"])
+@pytest.mark.parametrize("where", ["none", "without the name"])
 def test_find_falls_back_to_the_bundled_prompts(tmp_path, where):
     write(tmp_path, "other.md", "Not the one")
-    folder = {"none": None, "missing": tmp_path / "nope", "without the name": tmp_path}[where]
+    write(tmp_path, "broken-other.md", "---\nname: [unclosed\n---\nBody")  # not these names
+    folder = {"none": None, "without the name": tmp_path}[where]
     for name in BUNDLED:
         prompt = find(name, folder)
         assert prompt.bundled is True
         assert prompt.name == name
         assert prompt.path.name == f"{name}.md"
+
+
+def test_find_refuses_a_prompts_folder_that_is_set_but_missing(tmp_path):
+    # a typo in JOB_SCAN_PROMPTS_DIR must not quietly swap in the generic bundled prompts
+    missing = tmp_path / "nope"
+    expected = (
+        f"the prompts folder {re.escape(str(missing))} doesn't exist "
+        r"\(JOB_SCAN_PROMPTS_DIR or PROMPTS_DIR\)"
+    )
+    for name in BUNDLED:
+        with pytest.raises(PromptError, match=f"^{expected}$"):
+            find(name, missing)
+    not_a_folder = write(tmp_path, "file.md", "A file")
+    with pytest.raises(PromptError, match="isn't a folder"):
+        find("tailor-resume", not_a_folder)
+
+
+def test_find_names_a_prompt_file_that_failed_to_load(tmp_path):
+    # the server skips a broken file, but falling back to the bundled prompt would hide it
+    write(tmp_path, "deep/cover-letter.md", "---\nname: [unclosed\n---\nBody")
+    with pytest.raises(PromptError, match=r"'cover-letter'.*Can't read prompt .*cover-letter\.md"):
+        find("cover-letter", tmp_path)
+    write(tmp_path, "my  letter.md", "---\nupdated: 2026-02-30\n---\nBody")  # named my-letter
+    with pytest.raises(PromptError, match=r"my  letter\.md"):
+        find("my-letter", tmp_path)
+    # a readable file of that name still wins, as on the server
+    write(tmp_path, "z/cover-letter.md", "Mine")
+    assert find("cover-letter", tmp_path).body == "Mine"
 
 
 def test_find_names_where_it_looked(tmp_path):

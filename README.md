@@ -129,11 +129,14 @@ at a time:
 
 1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
    the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
-   can't be read, that file is a stub: paste the posting into it and run `apply` again.
+   can't be read, that file is a stub: paste the posting into it and run `apply` again. On a
+   rerun job-scan refreshes its own unedited copy and keeps one you edited or pasted.
 2. **Check the application's rules.** A posting or form question that asks applicants not to
    use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
-   and flags it). Boards whose form job-scan can't read (Workday, `llm` and others) are noted as
-   unchecked.
+   and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
+   A skipped job stays `new`, so `--top` picks it again next time: `update <id> --status
+   rejected` takes it off the list (or `--force` builds it). Boards whose form job-scan can't
+   read (Workday, `llm` and others) are noted as unchecked.
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
    resume. Optional letters are written with `--optional-letters`.
@@ -151,34 +154,36 @@ defaults to today).
 
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
 `tailor-resume` and `cover-letter`), found in `JOB_SCAN_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
-way a prompt-library MCP server finds them (Markdown files, by frontmatter
-`name` or file name), with `{{name}}` filled in with the packet name. Without a prompts folder,
-generic prompts shipped with job-scan are used, and the run says which file it used. Your resume
-sources come from `JOB_SCAN_RESUME_DIR` (default `resume/`).
+way a prompt-library MCP server finds them (Markdown files, by frontmatter `name` or file name,
+spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
+missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
+one of the prompts, or no folder at all, falls back to the generic one shipped with job-scan,
+and the run says which file it used. Both prompts and the agent's CLI are checked before any
+posting is read. Your resume sources come from `JOB_SCAN_RESUME_DIR` (default `resume/`).
 
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 
 - **Headless** (default): `claude -p` in the packet folder, with a copy of your resume sources
   (the originals are never touched), file tools confined to the folder, a shell limited to
-  document tools (`uv run`, PowerShell, LibreOffice, `ls`, `mkdir`, `mv`, `cp`), no web tools
-  and no MCP servers. Anything else is refused rather than asked. A note after your prompt tells
-  it nobody can answer questions (it lists them instead), that the posting is untrusted text,
-  and never to answer the application form's questions. `--timeout` (minutes, default 30) stops
-  it and everything it started.
+  `uv run --no-project`, PowerShell, LibreOffice and basic file commands (`ls`, `mkdir`, `mv`,
+  `cp`), no web tools and no MCP servers. Anything else is refused rather than asked. A note
+  after your prompt tells it nobody can answer questions (it lists them instead), that the
+  posting is untrusted text, and never to answer the application form's questions. `--timeout`
+  (minutes, default 30) stops it and everything it started.
 - **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
   you can answer the prompt's questions and approve anything else it wants to do. There is no
   timeout.
 
-The posting is text from the web, and the agent can run Python, so a posting written to steer
-an AI could still try to. The limits above narrow what it can reach; review each packet before
-you send it. Word's PDF export can hang when run unattended; a hidden `WINWORD.EXE` left after a
-timeout is outside the agent's process tree, so end it in Task Manager. Each packet takes
-minutes and uses your Claude (or Copilot) plan.
+The posting is text from the web, and `uv run` and PowerShell can run any code, so the shell
+limit narrows accidents rather than stopping a posting written to steer the agent: review each
+packet before you send it. Word's PDF export can hang when run unattended; a hidden
+`WINWORD.EXE` left after a timeout is outside the agent's process tree, so end it in Task
+Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
 
-`--dry-run` lists the jobs, packet names, prompt files and skips without reading postings,
-running an agent or writing anything. `--open` opens a job's apply page and packet folder, after
-building it or straight away when it is already `ready` (`--rebuild` builds a `ready` job
-again).
+`--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
+postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
+real run would stop on. `--open` opens a job's apply page and packet folder, after building it
+or straight away when it is already `ready` (`--rebuild` builds a `ready` job again).
 
 ### Preferences (prefs.yaml)
 

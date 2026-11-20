@@ -192,12 +192,14 @@ def _rank(value: object) -> tuple[str, ...]:
 
 
 def _prompt_name(value: object, default: str, where: str) -> str:
-    """A prompt's name as the prompt library lists it; missing/null is the default."""
+    """A prompt's name as the prompt library lists it, whitespace runs turned into "-" as it
+    does ("short letter" is short-letter), so a spaced name still matches; missing/null is
+    the default."""
     if value is None:
         return default
     if not isinstance(value, str) or not value.strip():
         raise PrefsError(f"{where} must name a prompt, such as '{default}', not {value!r}")
-    return value.strip()
+    return re.sub(r"\s+", "-", value.strip())
 
 
 def parse_prefs(data: dict | None) -> Prefs:
