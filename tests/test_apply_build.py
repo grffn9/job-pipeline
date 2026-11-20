@@ -5,8 +5,10 @@ prompts: the agent is a FakeRunner, the posting is a canned Posting, and everyth
 tmp_path.
 """
 
+import hashlib
 import os
 import re
+import stat
 import zipfile
 from dataclasses import dataclass, field
 from datetime import date
@@ -14,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import apply, posting
+from job_scan import agent, apply, posting
 from job_scan.agent import AgentSpec, RunResult
 from job_scan.db import JobDB
 from job_scan.forms import Field
@@ -23,6 +25,8 @@ from job_scan.posting import Posting
 from job_scan.prefs import Prefs
 
 POSTING = " ".join(["Ship agents to enterprise customers with Python and LLMs."] * 8)
+BAN = "Applicants must not use AI tools to write their resume."
+RESUME = "1_Acme_MLEngineer_Resume.docx"
 RESUME_FORM = [Field("Resume/CV", "file", True, "resume")]
 LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", True, "cover_letter")]
 OPTIONAL_LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", False, "cover_letter")]
@@ -132,12 +136,13 @@ class Env:
     posting: Posting
     reads: list = field(default_factory=list)
 
-    def build(self, runner=None, job_id=1, prompts_dir=None, prefs=None, **opts):
+    def build(self, runner=None, job_id=1, prompts_dir=None, prefs=None, row=None, **opts):
+        """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
         runner = FakeRunner() if runner is None else runner
         with JobDB(self.db_path, create=False) as db:
             out = apply.build(
                 db,
-                db.get(job_id),
+                row or db.get(job_id),
                 {"source": "greenhouse", "board": "acme"},
                 prefs=prefs or Prefs(),
                 applications=self.apps,
@@ -161,6 +166,15 @@ def tree(path: Path) -> dict[str, bytes]:
     return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
 
 
+def fetched(body: str, day: str = "2026-11-20") -> str:
+    """job_description.md as job-scan writes it: header, the fetched marker, then the body."""
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return (
+        "# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n"
+        f"<!-- job-scan: fetched {day} sha256={digest} -->\n\n{body}\n"
+    )
+
+
 def test_a_build_writes_the_packet_and_marks_the_job_ready(env):
     before = tree(env.resume)
     folder = env.folder()
@@ -170,8 +184,7 @@ def test_a_build_writes_the_packet_and_marks_the_job_ready(env):
     assert seen == [["profile.md", "template.docx"]]  # no Word lock file, no .git
     assert (out.status, out.packet, out.message) == ("built", "1_Acme_MLEngineer", "")
     assert out.files == ["1_Acme_MLEngineer_Resume.docx"]
-    desc = (folder / "job_description.md").read_text(encoding="utf-8")
-    assert desc == f"# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n{POSTING}\n"
+    assert (folder / "job_description.md").read_text(encoding="utf-8") == fetched(POSTING)
     assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx").startswith("Jane Doe")
     notes = (folder / "notes.md").read_text(encoding="utf-8")
     assert notes.startswith("# ML Engineer, Agents at Acme\n")
@@ -357,9 +370,7 @@ def test_an_unreadable_posting_writes_a_stub_to_paste_into(env):
     desc.write_text(stub + "\n" + POSTING + "\n", encoding="utf-8")
     out, runner = env.build()
     assert out.status == "built", out.message
-    assert desc.read_text(encoding="utf-8") == (
-        f"# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n{POSTING}\n"
-    )
+    assert desc.read_text(encoding="utf-8") == fetched(POSTING)
 
 
 def test_a_stub_is_replaced_once_the_posting_can_be_read(env):
@@ -377,13 +388,75 @@ def test_an_existing_job_description_is_kept_and_used(env):
     mine = "# Pasted by hand\n\nApplicants must not use AI tools to write their resume.\n"
     desc.write_text(mine, encoding="utf-8")
     out, _ = env.build()
-    assert out.status == "skipped"  # its text, not the board's, was checked for an AI rule
+    assert out.status == "skipped"  # its text was checked for an AI rule, not just the board's
     assert desc.read_text(encoding="utf-8") == mine
 
     desc.write_text("# Edited\n\n" + POSTING, encoding="utf-8")
     out, _ = env.build()
     assert out.status == "built"
     assert desc.read_text(encoding="utf-8") == "# Edited\n\n" + POSTING
+
+
+def test_a_rebuild_checks_the_posting_as_it_reads_now(env):
+    env.build(FakeRunner([Run(("First",))]))
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")  # a rule added since
+    out, runner = env.build(rebuild=True)
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []
+    assert apply.docx_text(env.folder() / RESUME) == "First"
+    assert (env.folder() / "job_description.md").read_text(encoding="utf-8") == fetched(
+        f"{POSTING} {BAN}"
+    )
+
+
+def test_an_untouched_fetched_posting_is_refreshed_unless_it_now_reads_short(env):
+    env.build()
+    desc = env.folder() / "job_description.md"
+    newer = POSTING.replace("Python", "Go")
+    env.posting = Posting(newer, RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built" and desc.read_text(encoding="utf-8") == fetched(newer)
+
+    env.posting = Posting("Apply on our site.", RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)  # too short to tailor to: the last copy stays
+    assert out.status == "built" and desc.read_text(encoding="utf-8") == fetched(newer)
+
+
+def test_a_fetched_posting_you_edited_is_kept_but_the_fresh_one_is_still_checked(env):
+    env.build()
+    desc = env.folder() / "job_description.md"
+    edited = desc.read_text(encoding="utf-8").replace("enterprise", "public-sector", 1)
+    desc.write_text(edited, encoding="utf-8")
+    env.posting = Posting(POSTING.replace("Python", "Go"), RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built" and desc.read_text(encoding="utf-8") == edited
+
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)
+    assert out.status == "skipped" and BAN in out.message
+    assert desc.read_text(encoding="utf-8") == edited
+
+
+@pytest.mark.parametrize(("codec", "bom"), [("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")])
+def test_a_utf16_posting_is_checked_and_saved_back_as_utf8(env, codec, bom):
+    desc = env.folder() / "job_description.md"
+    desc.parent.mkdir(parents=True)
+    mine = f"# Pasted by hand\n\n{POSTING} {BAN}\n"
+    desc.write_bytes(bom + mine.encode(codec))  # PowerShell 5.1's > or Notepad's "Unicode"
+    out, runner = env.build()
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []
+    assert desc.read_text(encoding="utf-8") == mine  # the agent reads what was checked
+
+
+def test_a_posting_that_still_has_nuls_fails_with_a_hint(env):
+    desc = env.folder() / "job_description.md"
+    desc.parent.mkdir(parents=True)
+    raw = f"# Pasted\n\n{POSTING} {BAN}\n".encode("utf-16-le")  # no BOM to go by
+    desc.write_bytes(raw)
+    out, runner = env.build()
+    assert out.status == "failed" and "save job_description.md as UTF-8" in out.message
+    assert runner.prompts == [] and desc.read_bytes() == raw
 
 
 AI_FORM = [*RESUME_FORM, Field("Use of AI", "choice", True, "q1", "Did you use AI to apply?")]
@@ -394,16 +467,19 @@ def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
     out, runner = env.build()
     assert out.status == "skipped"
     assert out.message == (
-        'the posting asks applicants not to use AI: "Use of AI: Did you use AI to apply?" '
-        "(--force builds it anyway)"
+        'the posting has a rule on applicants using AI: "Use of AI: Did you use AI to apply?". '
+        "--force builds it anyway; `job-scan update 1 --status rejected` takes it off the list."
     )
     assert runner.prompts == [] and env.row()["status"] == "new"
     assert not (env.folder() / "resume").exists()
 
     out, runner = env.build(force=True)
     assert out.status == "built"
-    flag = next(f for f in out.flags if "not to use AI" in f)
-    assert '"Use of AI: Did you use AI to apply?"' in flag and "--force" in flag
+    flag = next(f for f in out.flags if "rule on applicants using AI" in f)
+    assert flag == (
+        "built with --force despite the posting's rule on applicants using AI: "
+        '"Use of AI: Did you use AI to apply?"'
+    )
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     review = notes.split("## Review before you submit", 1)[1].split("\n## ", 1)[0]
     assert flag in review
@@ -505,6 +581,81 @@ def test_a_failed_rebuild_puts_the_last_packet_back(env):
     assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx") == "First"
 
 
+def test_a_failed_rebuild_puts_back_what_it_can_when_word_holds_a_file(env, monkeypatch):
+    env.build(FakeRunner([Run(("First",))]))
+    folder = env.folder()
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    real = os.replace
+
+    def replace(src, dst):
+        if Path(src).name == RESUME and Path(dst).parent.name == ".work":
+            raise PermissionError("in use")  # Word has this run's new resume open
+        return real(src, dst)
+
+    monkeypatch.setattr(apply.os, "replace", replace)
+    out, _ = env.build(FakeRunner([Run(broken=True)]), rebuild=True)
+    assert (out.status, out.message) == (
+        "failed",
+        f"{RESUME} isn't a readable Word file; the last packet is still in old-1/: couldn't "
+        f"restore {RESUME} (is it open in Word?)",
+    )
+    assert (folder / "notes.md").read_text(encoding="utf-8") == notes  # restored regardless
+    assert apply.docx_text(folder / "old-1" / RESUME) == "First"
+    assert (folder / RESUME).read_text(encoding="utf-8") == "not a docx"
+    assert not (folder / ".lock").exists()
+
+
+def test_a_stale_snapshot_of_a_job_built_since_is_skipped(env):
+    stale = env.row()  # "new" when the command read it, before building earlier jobs
+    env.build(FakeRunner([Run(("First",))]))  # another run built it meanwhile
+    before = tree(env.folder())
+    out, runner = env.build(row=stale)
+    assert (out.status, out.message) == ("skipped", "its status is now ready")
+    assert runner.prompts == [] and len(env.reads) == 1
+    assert tree(env.folder()) == before
+
+
+def test_a_ready_snapshot_of_a_job_applied_since_is_not_rebuilt(env):
+    env.build(FakeRunner([Run(("First",))]))
+    stale = env.row()
+    with JobDB(env.db_path) as db:
+        db.update(1, status="applied", submitted="2026-11-20")
+    before = tree(env.folder())
+    out, runner = env.build(row=stale, rebuild=True)
+    assert (out.status, out.message) == ("skipped", "its status is now applied")
+    assert runner.prompts == [] and tree(env.folder()) == before
+    assert env.row()["status"] == "applied"
+
+
+def test_a_job_deleted_since_it_was_read_fails(env):
+    stale = env.row()
+    with JobDB(env.db_path) as db:
+        db.conn.execute("DELETE FROM jobs WHERE id = 1")
+        db.conn.commit()
+    out, runner = env.build(row=stale)
+    assert (out.status, out.message) == ("failed", "the job is no longer in the database")
+    assert runner.prompts == [] and not (env.folder() / ".lock").exists()
+
+
+def test_a_missing_prompt_fails_the_job_and_puts_a_rebuild_back(env):
+    env.build(FakeRunner([Run(("First",))]))
+    empty = env.tmp / "prompts"
+    empty.mkdir()
+    out, runner = env.build(prompts_dir=empty, prefs=Prefs(resume_prompt="missing"), rebuild=True)
+    assert out.status == "failed" and out.message.startswith("No prompt named 'missing'")
+    folder = env.folder()
+    assert apply.docx_text(folder / RESUME) == "First" and not (folder / "old-1").exists()
+    assert runner.prompts == [] and not (folder / ".lock").exists()
+    assert env.row()["status"] == "ready"
+
+
+def test_an_agent_cli_that_is_not_installed_fails_just_that_job(env, monkeypatch):
+    monkeypatch.setattr(agent.shutil, "which", lambda name: None)
+    out, _ = env.build(apply.Runner())
+    assert (out.status, out.message) == ("failed", "'claude' CLI not found on PATH")
+    assert not (env.folder() / ".lock").exists() and env.row()["status"] == "new"
+
+
 def test_a_build_already_running_on_the_packet_is_left_alone(env):
     lock = env.folder() / ".lock"
     lock.parent.mkdir(parents=True)
@@ -593,10 +744,49 @@ def test_a_work_file_still_in_use_is_flagged_not_fatal(env, monkeypatch):
 
     monkeypatch.setattr(apply.shutil, "rmtree", rmtree)
     out, _ = env.build()
-    flag = "couldn't remove .work (a file is in use, e.g. by Word)"
+    flag = "couldn't remove .work (a file is in use or read-only)"
     assert out.status == "built" and out.flags == [flag]
     assert env.row()["status"] == "ready" and not (env.folder() / "resume").exists()
     assert f"- {flag}" in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def read_only(request):
+    """Make paths read-only (files, and folders on POSIX); writable again after the test."""
+    made: list[Path] = []
+
+    def make(path: Path) -> Path:
+        mode = stat.S_IREAD | (stat.S_IEXEC if path.is_dir() else 0)
+        os.chmod(path, mode)
+        made.append(path)
+        return path
+
+    yield make
+    for path in reversed(made):
+        if path.exists():
+            os.chmod(path, stat.S_IRWXU)
+
+
+def test_read_only_resume_sources_are_copied_and_cleaned_up_every_time(env, read_only):
+    read_only(env.resume / "profile.md")
+    (env.resume / "assets").mkdir()
+    read_only(write_docx(env.resume / "assets" / "logo.docx", ["Logo"]))
+    read_only(env.resume / "assets")  # copytree copies a folder's mode as well
+    for rebuild in (False, True):
+        out, _ = env.build(rebuild=rebuild)
+        assert (out.status, out.flags) == ("built", []), out.message
+        assert not (env.folder() / "resume").exists()
+
+
+def test_remove_clears_read_only_bits_and_retries(tmp_path, read_only):
+    top = tmp_path / "copy"
+    (top / "sub").mkdir(parents=True)
+    (top / "a.md").write_text("a", encoding="utf-8")
+    (top / "sub" / "b.md").write_text("b", encoding="utf-8")
+    read_only(top / "a.md")
+    read_only(top / "sub" / "b.md")
+    read_only(top / "sub")
+    assert apply._remove(top) and not top.exists()
 
 
 @pytest.mark.parametrize(

@@ -8,10 +8,12 @@ letter is wanted, spot a posting's rules on AI use, read .docx text and parse th
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -26,7 +28,8 @@ from xml.etree import ElementTree
 
 from . import agent, forms, posting, prompts
 from .agent import AgentSpec, RunResult
-from .db import DBError, JobDB
+from .db import DBError, JobDB, JobNotFound
+from .llm import LLMError
 from .prefs import Prefs
 
 # Where a title's qualifiers start: "Engineer, Applied AI", "Engineer (LLM)", "Engineer - NYC",
@@ -353,6 +356,11 @@ def parse_summary(reply: str) -> dict:
 
 MIN_POSTING = 200  # posting text shorter than this isn't worth tailoring to: ask for a paste
 STUB_MARKER = "<!-- job-scan: paste the posting below this line"
+# The line after the header of a job_description.md job-scan wrote, with the hash of the body
+# below it: while the body still matches, the file is job-scan's own copy, not yours.
+_FETCHED_RE = re.compile(
+    r"^<!-- job-scan: fetched \d{4}-\d{2}-\d{2} sha256=([0-9a-f]{64}) -->[ \t]*$", re.M
+)
 LOCK = ".lock"
 RESUME_COPY = "resume"
 WORK = ".work"
@@ -396,7 +404,7 @@ class Options:
     agent: AgentSpec
     interactive: bool = False
     optional_letters: bool = False
-    force: bool = False  # build even when the posting asks applicants not to use AI
+    force: bool = False  # build even when the posting has a rule on applicants using AI
     rebuild: bool = False
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
 
@@ -462,6 +470,25 @@ def _letter_status(materials: str | list[str], want: bool) -> str:
     return "not needed"
 
 
+def _tidy(text: str) -> str:
+    """Newlines as "\\n", however the file or the board wrote them, so hashes compare."""
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _digest(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _own_copy(text: str) -> str | None:
+    """The body of a job_description.md job-scan wrote and nobody has edited since (its hash
+    still matches the fetched marker's), else None: a file without the marker, or edited."""
+    m = _FETCHED_RE.search(text)
+    if m is None:
+        return None
+    body = text[m.end() :].strip()
+    return body if _digest(body) == m[1] else None
+
+
 def packet_for(row: dict) -> str:
     """The packet folder name for a job: a ready job's stored packet when it is a plain
     folder name, else a new one from its id, company and title."""
@@ -487,9 +514,10 @@ def build(
     """Build one job's packet in applications/<packet> and mark the job ready.
 
     entry is the company's sources.yaml entry (posting.lookup). A .lock file keeps a second
-    run out of the folder meanwhile. On failure the folder is kept as it is, with the agent's
-    logs in .work/, and the job keeps its status; a failed rebuild also gets its last packet
-    back.
+    run out of the folder meanwhile, and row is read again once it is held, so a job built or
+    marked applied since the command read it is skipped. On failure the folder is kept as it
+    is, with the agent's logs in .work/, and the job keeps its status; a failed rebuild also
+    gets its last packet back.
     """
     job = _Job(
         db=db,
@@ -520,13 +548,20 @@ def build(
         out.message = f"couldn't create {lock}: {e}"
         return out
     try:
-        job.move_aside()
-        out = job.run(entry)
-    except (_Failed, OSError) as e:
+        if why := job.recheck():
+            out = Outcome(job.id, "skipped", job.name, why)
+        else:
+            job.move_aside()
+            out = job.run(entry)
+    except (_Failed, OSError, prompts.PromptError, LLMError) as e:  # e.g. no agent CLI
         out.message = str(e)
     finally:  # also on Ctrl+C or an error that ends the whole command
-        if job.rebuilding and out.status != "built":
-            job.put_back()
+        if job.rebuilding and out.status != "built" and (stuck := job.put_back()):
+            old = job.moved[0][1].parent.name
+            out.message = (
+                f"{out.message}; the last packet is still in {old}/: couldn't restore "
+                f"{', '.join(stuck)} (is it open in Word?)"
+            ).removeprefix("; ")
         lock.unlink(missing_ok=True)
     return out
 
@@ -565,19 +600,40 @@ class _Job:
     def rebuilding(self) -> bool:
         return self.row.get("status") == "ready"
 
-    def put_back(self) -> None:
-        """Undo move_aside after a rebuild that didn't finish, so the job's packet is the one
-        it had. This run's failed documents go to .work/ for inspection. Best effort."""
+    def recheck(self) -> str:
+        """Read the row again now the folder is locked: the command read it before building
+        the jobs ahead of this one, and another run may have built it, or you marked it
+        applied, meanwhile. Why to skip it now, or "" to build from the fresh row. The packet
+        keeps the locked folder's name even if the fresh row would name it differently."""
         try:
-            for was, now in self.moved:
+            self.row = self.db.get(self.id)
+        except JobNotFound:
+            raise _Failed("the job is no longer in the database") from None
+        status = self.row.get("status")
+        if status == "new" or (status == "ready" and self.opts.rebuild):
+            return ""
+        return f"its status is now {status}"
+
+    def put_back(self) -> list[str]:
+        """Undo move_aside after a rebuild that didn't finish, so the job's packet is the one
+        it had. This run's failed documents go to .work/ for inspection. Each file is tried on
+        its own, since Word may hold one open, and old-N goes only once all are back. The
+        names that couldn't be restored."""
+        stuck = []
+        for was, now in self.moved:
+            try:
                 if was.exists():
                     (self.folder / WORK).mkdir(exist_ok=True)
                     os.replace(was, self.folder / WORK / was.name)
                 os.replace(now, was)
-            if self.moved:
+            except OSError:
+                stuck.append(was.name)
+        if self.moved and not stuck:
+            try:
                 self.moved[0][1].parent.rmdir()
-        except OSError:
-            pass
+            except OSError:
+                pass
+        return stuck
 
     def move_aside(self) -> None:
         """Move an earlier attempt's documents and notes into the next old-N folder, so only
@@ -604,12 +660,19 @@ class _Job:
     def run(self, entry: dict | None) -> Outcome:
         p = posting.read(self.row, entry)
         text = self._posting_text(p)
-        rule = ai_rule(text, [(f.label, f.description) for f in p.fields or []])
+        # The kept file and the posting as it reads now: a rule added since is caught either way.
+        both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip()) if t))
+        rule = ai_rule(both, [(f.label, f.description) for f in p.fields or []])
         if rule and not self.opts.force:
-            why = f'the posting asks applicants not to use AI: "{rule}" (--force builds it anyway)'
+            why = (
+                f'the posting has a rule on applicants using AI: "{rule}". --force builds it '
+                f"anyway; `job-scan update {self.id} --status rejected` takes it off the list."
+            )
             return Outcome(self.id, "skipped", self.name, why)
         if rule:
-            self.flags.append(f'built with --force, but the posting asks not to use AI: "{rule}"')
+            self.flags.append(
+                f'built with --force despite the posting\'s rule on applicants using AI: "{rule}"'
+            )
         self.form_read = p.fields is not None
         if not self.form_read:
             self.flags.append("application form not read: AI rule and essay questions not checked")
@@ -637,26 +700,29 @@ class _Job:
         return Outcome(self.id, "built", self.name, flags=self.flags, files=files)
 
     def _posting_text(self, p: posting.Posting) -> str:
-        """The posting's text, saved as job_description.md. A file already there is the
-        user's (pasted or edited), so it is kept, unless it is the stub asking for a paste."""
-        row = self.row
+        """The posting's text, saved as job_description.md. job-scan's own untouched copy is
+        replaced by the posting as it reads now (unless that is too short); a file you pasted
+        or edited is kept, unless it is the stub asking for a paste."""
         path = self.folder / DESCRIPTION
-        header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
+        fresh = _tidy(p.text).strip()
         stub = False
         if path.is_file():
-            existing = path.read_text(encoding="utf-8", errors="replace")
-            if STUB_MARKER not in existing:
-                return existing
-            stub = True
-            pasted = existing.split(STUB_MARKER, 1)[1].partition("\n")[2].strip()
-            if len(pasted) >= MIN_POSTING:
-                path.write_text(f"{header}{pasted}\n", encoding="utf-8")
-                return pasted
-        text = p.text.strip()
-        if len(text) >= MIN_POSTING:
-            path.write_text(f"{header}{text}\n", encoding="utf-8")
-            return text
+            existing = self._read_description(path)
+            own = _own_copy(existing)
+            if STUB_MARKER in existing:
+                stub = True
+                pasted = existing.split(STUB_MARKER, 1)[1].partition("\n")[2].strip()
+                if len(pasted) >= MIN_POSTING:
+                    return self._save_posting(path, pasted)
+            elif own is None:
+                return existing  # pasted by hand, or a copy you edited
+            elif len(fresh) < MIN_POSTING:
+                return own  # the posting reads too short now: keep the last copy
+        if len(fresh) >= MIN_POSTING:
+            return self._save_posting(path, fresh)
         if not stub:  # an existing stub keeps whatever was pasted into it so far
+            row = self.row
+            header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
             again = f"then run `job-scan apply {self.id}` again. -->"
             path.write_text(f"{header}{STUB_MARKER}, {again}\n", encoding="utf-8")
         raise _Failed(
@@ -664,12 +730,47 @@ class _Job:
             "again"
         )
 
+    def _save_posting(self, path: Path, body: str) -> str:
+        """Write job_description.md with the fetched marker, so a later run can tell its own
+        copy (refreshed then) from one you edited (kept). The body, as written."""
+        row = self.row
+        header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
+        marker = f"<!-- job-scan: fetched {self.today.isoformat()} sha256={_digest(body)} -->"
+        path.write_text(f"{header}{marker}\n\n{body}\n", encoding="utf-8")
+        return body
+
+    def _read_description(self, path: Path) -> str:
+        """job_description.md's text. A UTF-16 file (PowerShell 5.1's `>`, Notepad's
+        "Unicode") is decoded by its BOM and saved back as UTF-8, so the agent reads the text
+        the AI-rule check read; one still full of NULs would slip past that check."""
+        raw = path.read_bytes()
+        utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+        text = _tidy(raw.decode("utf-16" if utf16 else "utf-8-sig", errors="replace"))
+        if "\x00" in text:
+            raise _Failed(
+                f"couldn't read {path}: save job_description.md as UTF-8 and run "
+                f"`job-scan apply {self.id}` again"
+            )
+        if utf16:
+            path.write_text(text, encoding="utf-8")
+        return text
+
     def _copy_resume(self) -> None:
+        """Copy the sources into resume/, contents only: a read-only source's bit, copied
+        too, would make the copy undeletable on Windows and fail every later build."""
         dest = self.folder / RESUME_COPY
+        if not _remove(dest):
+            raise _Failed(
+                f"couldn't copy the resume sources into {dest}: the last copy couldn't be "
+                "removed (a file is in use or read-only)"
+            )
         try:
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(self.resume_dir, dest, ignore=shutil.ignore_patterns("~$*", ".git"))
+            shutil.copytree(
+                self.resume_dir,
+                dest,
+                ignore=shutil.ignore_patterns("~$*", ".git"),
+                copy_function=shutil.copyfile,
+            )
         except OSError as e:
             raise _Failed(f"couldn't copy the resume sources into {dest}: {e}") from e
 
@@ -815,15 +916,43 @@ class _Job:
         still has open can't be deleted on Windows."""
         for name in (RESUME_COPY, WORK):
             if not _remove(self.folder / name):
-                self.flags.append(f"couldn't remove {name} (a file is in use, e.g. by Word)")
+                self.flags.append(f"couldn't remove {name} (a file is in use or read-only)")
+
+
+_DELETES = (os.unlink, os.remove, os.rmdir)
 
 
 def _remove(path: Path) -> bool:
-    """Delete a folder tree as far as possible; whether it all went."""
+    """Delete a folder tree as far as possible; whether it all went. What won't go for want
+    of write permission (Windows won't delete a read-only file; POSIX won't delete from a
+    read-only folder) is made writable and tried once more. Links are never chmod-ed: that
+    would change what they point to."""
     failed: list[str] = []
+    root = os.path.abspath(path)
+
+    def retry(fn, p, _exc) -> None:
+        if fn in _DELETES and not os.path.islink(p):
+            parent = os.path.dirname(os.path.abspath(p))
+            try:
+                _writable(p)
+                if parent == root or parent.startswith(root + os.sep):
+                    _writable(parent)
+                fn(p)
+                return
+            except OSError:
+                pass
+        failed.append(p)
+
     if path.exists():
-        shutil.rmtree(path, onexc=lambda _fn, p, _exc: failed.append(p))
+        shutil.rmtree(path, onexc=retry)
     return not failed
+
+
+def _writable(path: str) -> None:
+    """Add owner write (and search, for a folder) to path's mode; on Windows, clears its
+    read-only bit."""
+    mode = stat.S_IMODE(os.stat(path).st_mode) | stat.S_IWRITE
+    os.chmod(path, mode | (stat.S_IEXEC if os.path.isdir(path) else 0))
 
 
 def open_packet(url: str, folder: Path) -> None:
