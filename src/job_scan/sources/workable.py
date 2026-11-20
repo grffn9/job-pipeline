@@ -98,18 +98,22 @@ def _fields(items: object, required: bool = True) -> list[forms.Field]:
     return out
 
 
-def details(job: Job, params: dict) -> None:
-    """The application form's documents and required essays (one request, matches only)."""
+def form(job: Job, params: dict) -> list[forms.Field] | None:
+    """The application form's fields (one request), or None when there is none to read."""
     code = job.job_id.rsplit(":", 1)[-1]
     try:
         data = get_json(f"https://apply.workable.com/api/v1/jobs/{code}/form")
     except FetchError:
-        return
+        return None
     sections = [s for s in data if isinstance(s, dict)] if isinstance(data, list) else []
-    fields = [f for s in sections for f in _fields(s.get("fields"))]
-    if fields:
-        form = forms.summarize(fields)
-        job.materials, job.essays, job.form_read = form.materials, form.essays, True
+    return [f for s in sections for f in _fields(s.get("fields"))] or None
 
 
-SOURCE = Source("workable", fetch, ("account",), describe=describe, details=details)
+def details(job: Job, params: dict) -> None:
+    """The application form's documents and required essays (one request, matches only)."""
+    if fields := form(job, params):
+        summary = forms.summarize(fields)
+        job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
+
+
+SOURCE = Source("workable", fetch, ("account",), describe=describe, details=details, form=form)

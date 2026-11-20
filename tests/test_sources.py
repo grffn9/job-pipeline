@@ -6,6 +6,7 @@ import json
 import pytest
 
 from job_scan.comp import Pay
+from job_scan.forms import Field
 from job_scan.http import FetchError
 from job_scan.location import judge
 from job_scan.models import Job
@@ -257,6 +258,41 @@ def test_greenhouse_details_failure_leaves_job_alone(monkeypatch):
 def test_greenhouse_source_uses_details_hook_not_materials():
     assert greenhouse.SOURCE.details is greenhouse.details
     assert greenhouse.SOURCE.materials is None
+
+
+def test_greenhouse_form_returns_the_fields_with_their_help_text(monkeypatch):
+    why = gh_question("Why Anthropic?", True, ("question_1", "textarea"))
+    why["description"] = "&lt;p&gt;A few sentences &amp;amp; no more.&lt;/p&gt;"
+    fake = FakeHTTP({**GH_DETAIL, "questions": [*GH_DETAIL["questions"], why]})
+    monkeypatch.setattr(greenhouse, "get_json", fake)
+    fields = greenhouse.form(gh_job(), {"board": "anthropic"})
+    assert fake.calls == [
+        (
+            "https://boards-api.greenhouse.io/v1/boards/anthropic/jobs/5456619008",
+            {"questions": "true", "pay_transparency": "true"},
+        )
+    ]
+    assert fields[1] == Field("Resume/CV", "file", True, "resume")
+    assert [f.key for f in fields] == [
+        "first_name",
+        "resume",
+        "cover_letter",
+        "question_18658823008",
+        "question_1",
+    ]
+    assert fields[-1] == Field(
+        "Why Anthropic?", "long", True, "question_1", "A few sentences & no more."
+    )
+
+
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), {"id": 1, "questions": []}, {"id": 1}])
+def test_greenhouse_form_is_none_without_a_form(monkeypatch, reply):
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(reply))
+    assert greenhouse.form(gh_job(), {"board": "anthropic"}) is None
+
+
+def test_greenhouse_source_reads_the_form():
+    assert greenhouse.SOURCE.form is greenhouse.form
 
 
 @pytest.mark.parametrize(
@@ -802,12 +838,19 @@ def test_ashby_source_has_details():
 
 
 def lever_card(text, *fields):
+    """fields: (type, text, required) or (type, text, required, description) each."""
     template = {
         "text": text,
         "fields": [
-            {"type": t, "text": label, "description": "", "required": req, "id": f"f{n}"}
-            for n, (t, label, req) in enumerate(fields)
-        ],
+            {
+                "type": t,
+                "text": label,
+                "description": (desc or [""])[0],
+                "required": req,
+                "id": f"f{n}",
+            }
+            for n, (t, label, req, *desc) in enumerate(fields)
+        ],  # fmt: skip
         "id": "a69a985a",
     }
     value = html.escape(json.dumps(template), quote=True)
@@ -868,3 +911,70 @@ def test_lever_details_leaves_job_alone_when_a_card_does_not_decode(monkeypatch)
     job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:1")
     lever.details(job, {"site": "palantir"})
     assert (job.materials, job.form_read, job.essays) == ([], False, 0)
+
+
+def test_lever_form_returns_the_resume_and_each_card_field(monkeypatch):
+    page = lever_page(
+        lever_card(
+            "Additional Questions",
+            ("textarea", "Why Palantir?", True, "  Keep it under 300 words.  "),
+            ("multiple-choice", "Are you legally authorized to work here?", False),
+        )
+    )
+    fake = FakeHTTP(page)
+    monkeypatch.setattr(lever, "get_text", fake)
+    job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:6940fc9a")
+    assert lever.form(job, {"site": "palantir"}) == [
+        Field("Resume", "file", True, "resume"),
+        Field("Why Palantir?", "long", True, "f0", "Keep it under 300 words."),
+        Field("Are you legally authorized to work here?", "choice", False, "f1"),
+    ]
+    assert fake.calls[0][0] == "https://jobs.lever.co/palantir/6940fc9a/apply"
+    assert lever.SOURCE.form is lever.form
+
+
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), "<html>Page not found</html>"])
+def test_lever_form_is_none_without_a_form(monkeypatch, reply):
+    monkeypatch.setattr(lever, "get_text", FakeHTTP(reply))
+    job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:1")
+    assert lever.form(job, {"site": "palantir"}) is None
+
+
+def test_ashby_form_returns_every_field_in_order(monkeypatch):
+    fake = FakeHTTP(ASHBY_FORM)
+    monkeypatch.setattr(ashby, "post_json", fake)
+    fields = ashby.form(ashby_listed(), {"org": "openai"})
+    assert len(fake.calls) == 1
+    assert fields[:3] == [
+        Field("Name", "short", True, "_systemfield_name"),
+        Field("Email", "other", True, "_systemfield_email"),
+        Field("Resume", "file", True, "_systemfield_resume"),
+    ]
+    assert [f.key for f in fields][-2:] == ["c2924ba3", "question_10174617004"]
+    assert ashby.SOURCE.form is ashby.form
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [FetchError("HTTP 500"), {"errors": [{"message": "x"}]}, {"data": {"jobPosting": None}}],
+)
+def test_ashby_form_is_none_without_a_form(monkeypatch, reply):
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(reply))
+    assert ashby.form(ashby_listed(), {"org": "openai"}) is None
+
+
+def test_workable_form_flattens_groups_into_fields(monkeypatch):
+    fake = FakeHTTP(WORKABLE_FORM)
+    monkeypatch.setattr(workable, "get_json", fake)
+    fields = workable.form(workable_job(), {"account": "huggingface"})
+    assert fake.calls == [("https://apply.workable.com/api/v1/jobs/19A1/form", None)]
+    assert [f.key for f in fields][:4] == ["firstname", "email", "summary", "resume"]
+    assert fields[2] == Field("Summary", "long", False, "summary")  # its group is optional
+    assert fields[3] == Field("Resume", "file", True, "resume")
+    assert workable.SOURCE.form is workable.form
+
+
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), {"error": "x"}, []])
+def test_workable_form_is_none_without_a_form(monkeypatch, reply):
+    monkeypatch.setattr(workable, "get_json", FakeHTTP(reply))
+    assert workable.form(workable_job(), {"account": "huggingface"}) is None

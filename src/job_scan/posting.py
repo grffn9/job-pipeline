@@ -1,0 +1,98 @@
+"""Re-read one stored job's posting at apply time: its full text and its application form.
+
+The database keeps only what ranking needs, so `apply` asks the board again. Every step is
+best-effort: one that fails moves on to the next, ending with the posting's own page.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from . import forms
+from .http import get_text, html_to_text
+from .models import Job
+from .sources import Source, registry
+
+# Board text shorter than this is a stub ("Apply on our careers site"), so the posting's own
+# page is read too and kept when it says more.
+MIN_TEXT = 300
+
+
+@dataclass
+class Posting:
+    text: str = ""
+    fields: list[forms.Field] | None = None  # the application form; None when none was read
+    via: str = ""  # where text came from: "describe" | "board" | "page" | "" (nowhere)
+
+
+def lookup(sources: dict[str, dict], company: str) -> dict | None:
+    """company's sources.yaml entry, matched case-insensitively as companies.attach_sources
+    does; None when it has none."""
+    lowered = {k.lower(): v for k, v in sources.items()}
+    return lowered.get(str(company or "").lower()) or None
+
+
+def _job(row: dict, source: str) -> Job:
+    locations = row.get("locations") or []
+    return Job(
+        company=row.get("company") or "",
+        title=row.get("title") or "",
+        url=row.get("url") or "",
+        location=locations[0] if locations else "",
+        source=source,
+        job_id=row.get("job_id") or "",
+    )
+
+
+def _board(job: Job, entry: dict, params: dict) -> Source | None:
+    """job's registered source, when its row and sources.yaml entry say enough to ask it: not
+    for llm/none/unknown sources, a missing entry or params, or a row without a board id."""
+    src = registry().get(job.source)
+    if src is None or not entry or not job.job_id:
+        return None
+    return None if any(k not in params for k in src.required) else src
+
+
+def _form(src: Source, job: Job, params: dict) -> list[forms.Field] | None:
+    try:
+        return src.form(job, params) if src.form else None
+    except Exception:  # noqa: BLE001 - the form is best-effort; apply works without it
+        return None
+
+
+def _board_text(src: Source, job: Job, params: dict) -> tuple[str, str]:
+    """The posting's text and where it came from: describe() where the source has it, else the
+    board's own listing of it (searched by title on boards too large to list)."""
+    try:
+        if src.describe:
+            text, via = src.describe(job, params), "describe"
+        else:
+            listed = src.fetch(params, [job.title] if src.searchable else [])
+            found = next((j for j in listed if j.key() == job.job_id), None)
+            text, via = (found.description if found else ""), "board"
+    except Exception:  # noqa: BLE001 - a board that changed or failed falls back to the page
+        return "", ""
+    text = (text or "").strip()
+    return text, via if text else ""
+
+
+def _page_text(url: str) -> str:
+    try:
+        return html_to_text(get_text(url))
+    except Exception:  # noqa: BLE001 - the page is the last resort
+        return ""
+
+
+def read(row: dict, entry: dict | None) -> Posting:
+    """row's posting (a decoded DB row) read again: the form and text from its board through
+    the company's sources.yaml entry, then the posting's own page if the text is still short."""
+    entry = entry or {}
+    params = {k: v for k, v in entry.items() if k not in ("source", "ai_native", "notes")}
+    job = _job(row, row.get("source") or entry.get("source") or "")
+    out = Posting()
+    if src := _board(job, entry, params):
+        out.fields = _form(src, job, params)
+        out.text, out.via = _board_text(src, job, params)
+    if len(out.text) < MIN_TEXT and job.url and len(text := _page_text(job.url)) > len(out.text):
+        out.text, out.via = text, "page"
+    return out

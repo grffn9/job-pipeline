@@ -101,8 +101,8 @@ def _fields(data: object) -> list[forms.Field] | None:
     return out or None
 
 
-def details(job: Job, params: dict) -> None:
-    """The application form's documents and required essays (one request, matches only)."""
+def form(job: Job, params: dict) -> list[forms.Field] | None:
+    """The application form's fields (one request), or None when there is none to read."""
     posting_id = job.job_id.rsplit(":", 1)[-1]
     body = {
         "operationName": "ApiJobPosting",
@@ -110,12 +110,16 @@ def details(job: Job, params: dict) -> None:
         "query": _FORM_QUERY,
     }
     try:
-        fields = _fields(post_json(GRAPHQL, body))
+        return _fields(post_json(GRAPHQL, body))
     except FetchError:
-        return
-    if fields:
-        form = forms.summarize(fields)
-        job.materials, job.essays, job.form_read = form.materials, form.essays, True
+        return None
 
 
-SOURCE = Source("ashby", fetch, ("org",), details=details)
+def details(job: Job, params: dict) -> None:
+    """The application form's documents and required essays (one request, matches only)."""
+    if fields := form(job, params):
+        summary = forms.summarize(fields)
+        job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
+
+
+SOURCE = Source("ashby", fetch, ("org",), details=details, form=form)
