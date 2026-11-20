@@ -20,6 +20,7 @@ import time
 import unicodedata
 import webbrowser
 import zipfile
+import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
@@ -157,10 +158,15 @@ def _asks_not_to_use_ai(sentence: str) -> bool:
     return False
 
 
-def _is_ai_rule(sentence: str) -> bool:
+def _is_ai_rule(sentence: str, before: str = "") -> bool:
     """Asks applicants not to use AI, or points them to an AI policy, while talking about
-    applying (so "build AI assistants" or "join our AI Policy team" are not rules)."""
-    if not _APPLYING_RE.search(sentence):
+    applying (so "build AI assistants" or "join our AI Policy team" are not rules). A request
+    or ban may take that context from the sentence or line just before it, as under an
+    "Application instructions" heading; a policy pointer needs its own."""
+    here = bool(_APPLYING_RE.search(sentence))
+    if here and _AI_POLICY_RE.search(sentence):
+        return True
+    if not (here or _APPLYING_RE.search(before)):
         return False
     return bool(
         _asks_not_to_use_ai(sentence)
@@ -168,7 +174,6 @@ def _is_ai_rule(sentence: str) -> bool:
             (_MADE_WITH_AI_RE.search(sentence) or _USE_OF_AI_RE.search(sentence))
             and _BANNED_RE.search(sentence)
         )
-        or _AI_POLICY_RE.search(sentence)
     )
 
 
@@ -202,9 +207,11 @@ def ai_rule(text: str, questions: Iterable[tuple[str, str]] = ()) -> str | None:
         label, description = label or "", description or ""
         if _is_ai_question(label, description):
             return _trim(f"{label}: {description}" if description.strip() else label)
+    before = ""
     for sentence in _sentences(text or ""):
-        if _is_ai_rule(sentence):
+        if _is_ai_rule(sentence, before):
             return _trim(sentence)
+        before = sentence
     return None
 
 
@@ -231,15 +238,35 @@ def _read_paragraphs(elem: ElementTree.Element, line: list[str], lines: list[lis
             _read_paragraphs(child, line, lines)
 
 
+# Everything a damaged or unusual zip can raise while reading: a truncated or corrupt deflate
+# stream (zlib.error, EOFError), an encrypted member (RuntimeError) or an unsupported
+# compression method (NotImplementedError), besides the obvious ones.
+_UNREADABLE = (
+    OSError,
+    zipfile.BadZipFile,
+    KeyError,
+    ElementTree.ParseError,
+    zlib.error,
+    EOFError,
+    RuntimeError,
+    NotImplementedError,
+)
+
+
 def docx_text(path: Path) -> str:
     """The text of a .docx, one line per paragraph, read with the standard library alone so
-    the agent's documents can be checked (for placeholders) without Word or extra packages."""
+    the agent's documents can be checked (for placeholders) without Word or extra packages.
+    It must be an Office package ([Content_Types].xml) whose document part is a w:document:
+    any zip holding some word/document.xml is not a file Word opens."""
     try:
         with zipfile.ZipFile(path) as z:
+            z.getinfo("[Content_Types].xml")
             xml = z.read("word/document.xml")
         root = ElementTree.fromstring(xml)
-    except (OSError, zipfile.BadZipFile, KeyError, ElementTree.ParseError) as e:
+    except _UNREADABLE as e:
         raise ValueError(f"Not a readable .docx: {path} ({e})") from e
+    if root.tag != f"{_W}document":
+        raise ValueError(f"Not a readable .docx: {path} (its document part is <{root.tag}>)")
     lines: list[list[str]] = []
     _read_paragraphs(root, [], lines)
     return "\n".join("".join(line) for line in lines)
@@ -366,6 +393,7 @@ RESUME_COPY = "resume"
 WORK = ".work"
 NOTES = "notes.md"
 DESCRIPTION = "job_description.md"
+NESTED = "applications"  # where a prompt written for a projects folder saves (<name>/ below)
 MTIME_SLACK = 2.0  # seconds: file systems with coarse timestamps (FAT keeps 2 s)
 # The opening line of an interactive session: the full prompt is too long, and has characters
 # `cmd /c` would mangle, to pass on the command line.
@@ -623,8 +651,11 @@ class _Job:
         for was, now in self.moved:
             try:
                 if was.exists():
+                    failed = self.folder / WORK / was.name
                     (self.folder / WORK).mkdir(exist_ok=True)
-                    os.replace(was, self.folder / WORK / was.name)
+                    if failed.is_dir() and not failed.is_symlink():
+                        _remove(failed)  # an earlier failed run's: os.replace won't overwrite it
+                    os.replace(was, failed)
                 os.replace(now, was)
             except OSError:
                 stuck.append(was.name)
@@ -636,21 +667,24 @@ class _Job:
         return stuck
 
     def move_aside(self) -> None:
-        """Move an earlier attempt's documents and notes into the next old-N folder, so only
-        what this run writes can pass the checks (and a rebuild keeps the last packet)."""
-        files = sorted(
+        """Move an earlier attempt's documents and notes, and the applications/ folder a prompt
+        may have saved some under, into the next old-N folder, so only what this run writes
+        can pass the checks (and a rebuild keeps the last packet)."""
+        items = sorted(
             p
             for p in self.folder.iterdir()
             if p.is_file()
             and not p.name.startswith("~$")  # Word's lock file for an open document
             and (p.suffix.lower() == ".docx" or p.name == NOTES)
         )
-        if not files:
+        if (self.folder / NESTED).is_dir():  # else a quick retry could lift what it left there
+            items.append(self.folder / NESTED)
+        if not items:
             return
         numbers = (int(m[1]) for p in self.folder.iterdir() if (m := _OLD_RE.fullmatch(p.name)))
         old = self.folder / f"old-{max(numbers, default=0) + 1}"
         old.mkdir()
-        for p in files:
+        for p in items:
             try:
                 os.replace(p, old / p.name)
             except OSError as e:
@@ -681,13 +715,14 @@ class _Job:
         want = wants_letter(materials, self.opts.optional_letters)
         self._copy_resume()
         resume = f"{self.name}_Resume.docx"
-        docs = [("resume", resume, self._make("resume", self.prefs.resume_prompt, resume))]
+        self._make("resume", self.prefs.resume_prompt, resume)
+        docs = [("resume", resume)]
         if want:
             letter = f"{self.name}_Cover_Letter.docx"
-            written = self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
-            docs.append(("letter", letter, written))
-        self._review(docs)
-        files = [file for _, file, _ in docs]
+            self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
+            docs.append(("letter", letter))
+        self._review([(kind, file, self._final_text(file)) for kind, file in docs])
+        files = [file for _, file in docs]
         self._write_notes(files, materials, want)  # before the job is marked ready
         flagged = len(self.flags)
         self._mark_ready()
@@ -702,7 +737,8 @@ class _Job:
     def _posting_text(self, p: posting.Posting) -> str:
         """The posting's text, saved as job_description.md. job-scan's own untouched copy is
         replaced by the posting as it reads now (unless that is too short); a file you pasted
-        or edited is kept, unless it is the stub asking for a paste."""
+        or edited is kept. A paste into the stub is saved as yours, without the stub line or
+        the fetched marker, so no later run replaces it with the board's text."""
         path = self.folder / DESCRIPTION
         fresh = _tidy(p.text).strip()
         stub = False
@@ -713,7 +749,7 @@ class _Job:
                 stub = True
                 pasted = existing.split(STUB_MARKER, 1)[1].partition("\n")[2].strip()
                 if len(pasted) >= MIN_POSTING:
-                    return self._save_posting(path, pasted)
+                    return self._save_posting(path, pasted, fetched=False)
             elif own is None:
                 return existing  # pasted by hand, or a copy you edited
             elif len(fresh) < MIN_POSTING:
@@ -730,13 +766,16 @@ class _Job:
             "again"
         )
 
-    def _save_posting(self, path: Path, body: str) -> str:
-        """Write job_description.md with the fetched marker, so a later run can tell its own
-        copy (refreshed then) from one you edited (kept). The body, as written."""
+    def _save_posting(self, path: Path, body: str, *, fetched: bool = True) -> str:
+        """Write job_description.md: the header, then the body. A fetched body gets the
+        fetched marker, so a later run can tell its own copy (refreshed then) from one you
+        edited (kept); one you pasted gets none, so it is kept too. The body, as written."""
         row = self.row
         header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
-        marker = f"<!-- job-scan: fetched {self.today.isoformat()} sha256={_digest(body)} -->"
-        path.write_text(f"{header}{marker}\n\n{body}\n", encoding="utf-8")
+        if fetched:
+            day = self.today.isoformat()
+            header += f"<!-- job-scan: fetched {day} sha256={_digest(body)} -->\n\n"
+        path.write_text(f"{header}{body}\n", encoding="utf-8")
         return body
 
     def _read_description(self, path: Path) -> str:
@@ -774,8 +813,9 @@ class _Job:
         except OSError as e:
             raise _Failed(f"couldn't copy the resume sources into {dest}: {e}") from e
 
-    def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> str:
-        """Run the agent for one document, then check it saved a readable .docx this run."""
+    def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> None:
+        """Run the agent for one document, then check it saved a readable .docx this run, so a
+        bad resume stops the build before the letter run."""
         found = prompts.find(prompt_name, self.prompts_dir)
         self.used.append(found)
         note = run_note(kind, output=output, resume=resume, interactive=self.opts.interactive)
@@ -787,9 +827,10 @@ class _Job:
             (work / "prompt.md").write_text(text, encoding="utf-8")
             self.runner.interactive(self.opts.agent, INTERACTIVE_LINE, self.folder)  # any exit
             self.replies.append((kind, None))
-        else:
-            res = self.runner.headless(self.opts.agent, text, self.folder, work, self.opts.timeout)
-            logs = f"(logs in {work})"
+        else:  # a folder per document, so the letter run keeps the resume run's logs
+            log_dir, timeout = work / kind, self.opts.timeout
+            res = self.runner.headless(self.opts.agent, text, self.folder, log_dir, timeout)
+            logs = f"(logs in {log_dir})"
             if res.timed_out:
                 minutes = f"{round((self.opts.timeout or 0) / 60, 1):g}"
                 raise _Failed(f"the {_KINDS[kind]} run timed out after {minutes} min {logs}")
@@ -803,9 +844,20 @@ class _Job:
         if not path.is_file() or path.stat().st_mtime < start - MTIME_SLACK:
             raise _Failed(f"the agent didn't save {output}")
         try:
-            return docx_text(path)
+            docx_text(path)
         except ValueError:
             raise _Failed(f"{output} isn't a readable Word file") from None
+
+    def _final_text(self, output: str) -> str:
+        """A document's text once every run is done: the letter run can delete or rewrite the
+        resume checked before it, so the files as they are now are checked and reviewed."""
+        path = self.folder / output
+        if not path.is_file():
+            raise _Failed(f"{output} was deleted by a later run")
+        try:
+            return docx_text(path)
+        except ValueError:
+            raise _Failed(f"{output} isn't a readable Word file: a later run changed it") from None
 
     def _review(self, docs: list[tuple[str, str, str]]) -> None:
         """Flag what the person must check: blanks left in each document (found in it or
@@ -836,7 +888,7 @@ class _Job:
         """Move .docx files a prompt saved under applications/<name>/ (as a prompt written to
         run from a projects folder does) up into the packet folder, and drop the emptied
         folders. A newer file already in the packet folder wins."""
-        nested = self.folder / "applications"
+        nested = self.folder / NESTED
         if not nested.is_dir():
             return
         for src in sorted(nested.glob("*/*.docx")):

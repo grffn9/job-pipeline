@@ -199,7 +199,7 @@ def run_headless(
             **_own_group(),
         )
         try:
-            with _hangup_interrupts():
+            with hangup_interrupts():  # also when the caller holds them already
                 timed_out = _wait(proc, timeout)
         except KeyboardInterrupt:
             _kill_tree(proc)
@@ -233,12 +233,14 @@ def _interrupt(signum: int, frame: object) -> None:
 
 
 @contextmanager
-def _hangup_interrupts() -> Iterator[None]:
+def hangup_interrupts() -> Iterator[None]:
     """On POSIX, make SIGHUP (an SSH drop) and SIGTERM raise KeyboardInterrupt for the block.
 
     The agent runs in a session of its own, so a hangup never reaches it: dying of the signal
-    would leave it running and skip callers' finally blocks (lock removal). A signal already
-    ignored (nohup) stays ignored, and only the main thread may set handlers.
+    would leave it running and skip callers' finally blocks (lock removal). apply holds this
+    for its whole run, since a signal while a posting is read or between runs would skip them
+    too. Blocks nest, each giving back the handlers it found. A signal already ignored (nohup)
+    stays ignored, and only the main thread may set handlers (elsewhere this does nothing).
     """
     if WINDOWS or threading.current_thread() is not threading.main_thread():
         yield

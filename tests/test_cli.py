@@ -928,6 +928,72 @@ def test_apply_stops_cleanly_on_ctrl_c(applying, monkeypatch, capsys):
     assert capsys.readouterr().out.rstrip().endswith("Stopped.")
 
 
+@pytest.mark.parametrize(("extra", "held"), [([], True), (["--interactive"], False)])
+def test_apply_holds_hangup_interrupts_for_a_whole_headless_run(applying, monkeypatch, extra, held):
+    """Interactive sessions share the terminal, and Ctrl+C there is the agent's to handle."""
+    import contextlib
+
+    from job_scan import agent, apply
+
+    holding = []
+
+    @contextlib.contextmanager
+    def hangup_interrupts():
+        holding.append(True)
+        yield
+        holding.pop()
+
+    def fake_build(db, row, entry, **kw):
+        applying.built.append(bool(holding))
+        return apply.Outcome(row["id"], "built", apply.packet_for(row))
+
+    monkeypatch.setattr(agent, "hangup_interrupts", hangup_interrupts)
+    monkeypatch.setattr(apply, "build", fake_build)
+    assert run_apply(applying, "1", "2", *extra) == 0
+    assert applying.built == [held, held] and holding == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGTERM handling is POSIX-only")
+def test_apply_stops_cleanly_on_sigterm_before_the_agent_runs(applying, monkeypatch, capsys):
+    """A kill (or an SSH drop) while the posting is read, not only while the agent runs, ends
+    like Ctrl+C: build()'s cleanup runs, so no stale .lock is left behind."""
+    import signal
+
+    from job_scan import apply, posting
+    from job_scan.agent import RunResult
+    from job_scan.posting import Posting
+
+    def killed_while_reading(row, entry):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return Posting("Build agents for customers in Python. " * 10, None, "page")
+
+    ran = []
+
+    def headless(self, spec, prompt, cwd, log_dir, timeout):
+        ran.append(cwd)
+        return RunResult(1, False, "", "the agent must not run")
+
+    monkeypatch.setattr(apply, "build", applying.real_build)
+    monkeypatch.setattr(posting, "read", killed_while_reading)
+    monkeypatch.setattr(apply.Runner, "headless", headless)
+    (applying.tmp / "resume" / "profile.md").write_text("Jane", encoding="utf-8")
+    got = []
+
+    def previous(sig, frame):  # stands in for whatever was there, and keeps pytest alive
+        got.append(sig)
+
+    old = signal.signal(signal.SIGTERM, previous)
+    try:
+        assert run_apply(applying, "1", "2") == 130
+        assert signal.getsignal(signal.SIGTERM) is previous and got == []
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
+    assert capsys.readouterr().out.rstrip().endswith("Stopped.")
+    assert ran == [] and not (cli.ROOT / "applications" / "1_Acme_MLEngineer" / ".lock").exists()
+    with JobDB(applying.db) as db:
+        assert {r["status"] for r in db.list()} == {"new"}
+
+
 def test_apply_builds_packets_end_to_end_with_a_fake_agent(applying, monkeypatch, capsys):
     import re
     import zipfile
@@ -939,13 +1005,26 @@ def test_apply_builds_packets_end_to_end_with_a_fake_agent(applying, monkeypatch
     monkeypatch.setattr(apply, "build", applying.real_build)
     text = "Build agents for customers in Python. " * 10
     monkeypatch.setattr(posting, "read", lambda row, entry: Posting(text, None, "page"))
-    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    ns = "http://schemas.openxmlformats.org"
+    package = {  # a minimal valid .docx
+        "[Content_Types].xml": f'<Types xmlns="{ns}/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
+        'relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.'
+        'openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+        "_rels/.rels": f'<Relationships xmlns="{ns}/package/2006/relationships">'
+        f'<Relationship Id="rId1" Target="word/document.xml" Type="{ns}/officeDocument/2006/'
+        'relationships/officeDocument"/></Relationships>',
+        "word/document.xml": f'<w:document xmlns:w="{ns}/wordprocessingml/2006/main">'
+        "<w:body/></w:document>",
+    }
 
     def headless(self, spec, prompt, cwd, log_dir, timeout):
         if cwd.name.startswith("1_"):  # job 2's agent saves nothing
             output = re.search(r"Save the result as exactly `([^`]+)`", prompt).group(1)
             with zipfile.ZipFile(cwd / output, "w") as z:
-                z.writestr("word/document.xml", f"<w:document {w}><w:body/></w:document>")
+                for name, xml in package.items():
+                    z.writestr(name, xml)
         return RunResult(0, False, "Done.", "")
 
     monkeypatch.setattr(apply.Runner, "headless", headless)

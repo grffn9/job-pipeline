@@ -32,13 +32,31 @@ LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", True, "cover_letter")
 OPTIONAL_LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", False, "cover_letter")]
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 SAVE_RE = re.compile(r"Save the result as exactly `([^`]+)`")
+CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="rels" '
+    'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    '<Override PartName="/word/document.xml" ContentType="application/'
+    'vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+)
+RELS = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Target="word/document.xml" Type="http://schemas.openxmlformats.org/'
+    'officeDocument/2006/relationships/officeDocument"/></Relationships>'
+)
 
 
 def write_docx(path: Path, paragraphs) -> Path:
-    """A minimal valid .docx: a zip whose word/document.xml holds the paragraphs."""
+    """A minimal valid .docx: content types, the package relationships and a
+    word/document.xml holding the paragraphs."""
     body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs)
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w") as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
         z.writestr(
             "word/document.xml",
             f'<?xml version="1.0"?><w:document {W}><w:body>{body}</w:body></w:document>',
@@ -69,6 +87,7 @@ class FakeRunner:
     prompts: list[str] = field(default_factory=list)  # the full prompt of each run
     lines: list[str] = field(default_factory=list)  # interactive opening lines
     calls: list[tuple] = field(default_factory=list)  # (mode, spec, cwd, timeout)
+    logs: list[Path] = field(default_factory=list)  # each headless run's log folder
 
     def _do(self, prompt: str, cwd: Path) -> Run:
         run = self.runs.pop(0) if self.runs else Run()
@@ -88,6 +107,7 @@ class FakeRunner:
 
     def headless(self, spec, prompt, cwd, log_dir, timeout):
         self.calls.append(("headless", spec, cwd, timeout))
+        self.logs.append(log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)  # as agent.run_headless does
         (log_dir / "prompt.md").write_text(prompt, encoding="utf-8")
         run = self._do(prompt, cwd)
@@ -290,14 +310,56 @@ def test_a_stale_docx_from_an_earlier_attempt_is_moved_aside_not_accepted(env):
 
 def test_an_old_file_the_agent_did_not_touch_this_run_is_rejected(env):
     folder = env.folder()
-    old = write_docx(folder / "applications" / "x" / "1_Acme_MLEngineer_Resume.docx", ["Old"])
-    os.utime(old, (1_000_000_000, 1_000_000_000))  # saved long before this run
-    out, _ = env.build(FakeRunner([Run(save=False)]))
+
+    def move_in_an_old_file():  # as `mv` keeps a file's time
+        old = write_docx(folder / "applications" / "x" / RESUME, ["Old"])
+        os.utime(old, (1_000_000_000, 1_000_000_000))  # saved long before this run
+
+    out, _ = env.build(FakeRunner([Run(save=False, during=move_in_an_old_file)]))
     assert (out.status, out.message) == (
         "failed",
         "the agent didn't save 1_Acme_MLEngineer_Resume.docx",
     )
     assert (folder / "1_Acme_MLEngineer_Resume.docx").is_file()  # lifted, then judged too old
+
+
+def test_a_nested_document_from_an_earlier_attempt_is_moved_aside_not_lifted(env):
+    folder = env.folder()
+    left = write_docx(folder / "applications" / folder.name / RESUME, ["Earlier attempt"])
+    out, _ = env.build(FakeRunner([Run(save=False)]))  # a quick retry whose agent writes nothing
+    assert (out.status, out.message) == ("failed", f"the agent didn't save {RESUME}")
+    assert not left.exists() and not (folder / RESUME).exists()
+    moved = folder / "old-1" / "applications" / folder.name / RESUME
+    assert apply.docx_text(moved) == "Earlier attempt"
+    assert env.row()["status"] == "new"
+
+
+def test_a_failed_rebuild_puts_a_nested_folder_back_too(env):
+    folder = env.folder()
+    pdf = folder / "applications" / folder.name / "1_Acme_MLEngineer_Resume.pdf"
+
+    def export_pdf():  # left behind: only .docx files are lifted
+        pdf.parent.mkdir(parents=True)
+        pdf.write_text("PDF", encoding="utf-8")
+
+    out, _ = env.build(FakeRunner([Run(("First",), nested=True, during=export_pdf)]))
+    assert out.status == "built" and pdf.read_text(encoding="utf-8") == "PDF"
+    out, _ = env.build(FakeRunner([Run(broken=True)]), rebuild=True)
+    assert out.status == "failed"
+    assert pdf.read_text(encoding="utf-8") == "PDF" and apply.docx_text(folder / RESUME) == "First"
+    assert not (folder / "old-1").exists()
+
+    for attempt in ("Second", "Third"):  # failed rebuilds that leave a nested folder of their own
+
+        def export_bad_pdf(attempt=attempt):
+            pdf.parent.mkdir(parents=True)
+            pdf.write_text(attempt, encoding="utf-8")
+
+        out, _ = env.build(FakeRunner([Run(broken=True, during=export_bad_pdf)]), rebuild=True)
+        assert (out.status, out.message) == ("failed", f"{RESUME} isn't a readable Word file")
+        assert pdf.read_text(encoding="utf-8") == "PDF" and not (folder / "old-1").exists()
+        failed = folder / ".work" / "applications" / folder.name / pdf.name
+        assert failed.read_text(encoding="utf-8") == attempt  # this run's, for inspection
 
 
 def test_a_file_that_is_not_a_word_document_fails_the_build(env):
@@ -321,10 +383,26 @@ def test_a_timeout_or_an_agent_error_fails_and_keeps_the_folder(env, run, messag
     out, _ = env.build(FakeRunner([run]))
     folder = env.folder()
     assert out.status == "failed" and out.message.startswith(message)
-    assert str(folder / ".work") in out.message  # where the logs are
+    assert out.message.endswith(f"(logs in {folder / '.work' / 'resume'})")
     assert env.row()["status"] == "new"
-    assert (folder / ".work" / "agent.err.log").is_file() and (folder / "resume").is_dir()
+    assert (folder / ".work" / "resume" / "agent.err.log").is_file()
+    assert (folder / "resume").is_dir()
     assert (folder / "job_description.md").is_file() and not (folder / "notes.md").exists()
+
+
+def test_each_headless_run_keeps_its_prompt_and_logs_in_its_own_folder(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    runner = FakeRunner([Run(err="resume run log"), Run(returncode=1, err="Error: letter broke")])
+    out, _ = env.build(runner)
+    work = env.folder() / ".work"
+    assert runner.logs == [work / "resume", work / "letter"]
+    assert out.message == (
+        f"the agent exited with code 1: Error: letter broke (logs in {work / 'letter'})"
+    )
+    errs = {"resume": "resume run log", "letter": "Error: letter broke"}
+    for i, (kind, err) in enumerate(errs.items()):
+        assert (work / kind / "prompt.md").read_text(encoding="utf-8") == runner.prompts[i]
+        assert (work / kind / "agent.err.log").read_text(encoding="utf-8") == err
 
 
 def test_an_agent_error_without_stderr_says_its_exit_code(env):
@@ -367,10 +445,17 @@ def test_an_unreadable_posting_writes_a_stub_to_paste_into(env):
     assert out.status == "failed"
     assert desc.read_text(encoding="utf-8") == stub + "Short paste.\n"
 
-    desc.write_text(stub + "\n" + POSTING + "\n", encoding="utf-8")
+    pasted = POSTING.replace("enterprise", "public-sector")
+    desc.write_text(stub + "\n" + pasted + "\n", encoding="utf-8")
     out, runner = env.build()
     assert out.status == "built", out.message
-    assert desc.read_text(encoding="utf-8") == fetched(POSTING)
+    mine = f"# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n{pasted}\n"
+    assert desc.read_text(encoding="utf-8") == mine  # yours: no fetched marker, no stub line
+
+    env.posting = Posting(POSTING, RESUME_FORM, "describe")  # the board reads fine now
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built", out.message
+    assert desc.read_text(encoding="utf-8") == mine  # what you pasted is never replaced
 
 
 def test_a_stub_is_replaced_once_the_posting_can_be_read(env):
@@ -539,6 +624,33 @@ def test_review_flags_come_from_the_documents_the_reply_and_the_form(env):
     assert "- Why do you want to work at Acme?: In 200 words or fewer." in questions
     said = notes.split("## What the agent said\n\n", 1)[1]
     assert "### Resume\n\nTailored it." in said and "### Cover letter\n\n```json" in said
+
+
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [
+        (Path.unlink, f"{RESUME} was deleted by a later run"),
+        (
+            lambda p: p.write_text("not a docx", encoding="utf-8"),
+            f"{RESUME} isn't a readable Word file: a later run changed it",
+        ),
+    ],
+)
+def test_a_resume_the_letter_run_deletes_or_breaks_fails_the_build(env, damage, message):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    resume = env.folder() / RESUME
+    out, runner = env.build(FakeRunner([Run(), Run(during=lambda: damage(resume))]))
+    assert (out.status, out.message) == ("failed", message)
+    assert len(runner.prompts) == 2  # the resume passed its own check first
+    assert env.row()["status"] == "new" and not (env.folder() / "notes.md").exists()
+
+
+def test_review_flags_read_the_documents_as_they_are_once_every_run_is_done(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    rewrite = lambda: write_docx(env.folder() / RESUME, ["Led a team of [N] engineers."])  # noqa: E731
+    out, _ = env.build(FakeRunner([Run(), Run(during=rewrite)]))
+    assert out.status == "built"
+    assert out.flags == [f"{RESUME} has blanks to fill: [N]"]
 
 
 def test_a_resume_with_a_blank_is_flagged_too(env):

@@ -1,6 +1,7 @@
 """apply helpers: packet names, letter needs, AI-use rules, .docx text, run notes, summaries."""
 
 import zipfile
+import zlib
 
 import pytest
 
@@ -139,6 +140,33 @@ def test_ai_rule_ignores_ai_in_the_job_itself(text):
     assert apply.ai_rule(text) is None
 
 
+@pytest.mark.parametrize(
+    ("before", "sentence"),
+    [
+        ("Application instructions", "Please do not use AI tools such as ChatGPT."),
+        ("How to apply:", "AI-generated answers will be rejected."),
+        ("We read every application ourselves.", "Please don't use ChatGPT."),
+    ],
+)
+def test_ai_rule_takes_the_applying_context_from_the_heading_or_sentence_before(before, sentence):
+    text = f"About the role\nYou will ship agents to customers.\n\n{before}\n{sentence}\nThanks!"
+    assert apply.ai_rule(text) == sentence
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Responsibilities\nAvoid using AI where rules-based systems suffice.",
+        "What you'll do:\nAvoid using AI where rules-based systems suffice.",
+        # context two lines up is too far, and a policy pointer needs its own
+        "How to apply\nSend us your work.\nPlease do not use AI tools such as ChatGPT.",
+        "Applications are reviewed weekly.\nJoin our AI Policy team to shape regulation.",
+    ],
+)
+def test_ai_rule_ignores_a_directive_whose_heading_is_about_the_job(text):
+    assert apply.ai_rule(text) is None
+
+
 def test_ai_rule_flags_an_ai_policy_question_on_the_form():
     # Anthropic's Greenhouse form (paraphrased): the question points to its candidate guidance.
     label = "AI Policy for Application"
@@ -187,14 +215,31 @@ def test_ai_rule_trims_a_long_question_and_tidies_its_whitespace():
 
 
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="rels" '
+    'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    '<Override PartName="/word/document.xml" ContentType="application/'
+    'vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+)
+RELS = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Target="word/document.xml" Type="http://schemas.openxmlformats.org/'
+    'officeDocument/2006/relationships/officeDocument"/></Relationships>'
+)
 
 
-def make_docx(path, body, name="word/document.xml"):
-    """A minimal .docx: just a zip holding the document part, which is all docx_text reads."""
+def make_docx(path, body, name="word/document.xml", *, types=True, root="w:document"):
+    """A minimal valid .docx: content types, the package relationships and the document part
+    (named `name`, with root element `root`), holding body."""
     with zipfile.ZipFile(path, "w") as z:
-        z.writestr(
-            name, f'<?xml version="1.0"?><w:document {W}><w:body>{body}</w:body></w:document>'
-        )
+        if types:
+            z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
+        z.writestr(name, f'<?xml version="1.0"?><{root} {W}><w:body>{body}</w:body></{root}>')
     return path
 
 
@@ -215,6 +260,35 @@ def test_docx_text_rejects_missing_non_zip_and_partless_files(tmp_path):
     for name in ("missing.docx", "notes.docx", "empty.docx", "broken.docx", "."):
         with pytest.raises(ValueError):
             apply.docx_text(tmp_path / name)
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"types": False},  # a zip with a document part, but not an Office package
+        {"root": "w:body"},  # not a WordprocessingML document
+        {"root": "document"},  # the right name in no namespace
+    ],
+)
+def test_docx_text_rejects_a_zip_that_is_not_a_word_package(tmp_path, kw):
+    path = make_docx(tmp_path / "fake.docx", "<w:p><w:r><w:t>Jane</w:t></w:r></w:p>", **kw)
+    with pytest.raises(ValueError, match="Not a readable .docx"):
+        apply.docx_text(path)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [zlib.error("bad deflate"), EOFError(), RuntimeError("encrypted"), NotImplementedError("lzma")],
+)
+def test_docx_text_turns_a_damaged_zip_into_a_value_error(tmp_path, monkeypatch, error):
+    path = make_docx(tmp_path / "broken.docx", "<w:p><w:r><w:t>Jane</w:t></w:r></w:p>")
+
+    def damaged(self, name, *args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", damaged)
+    with pytest.raises(ValueError, match="Not a readable .docx"):
+        apply.docx_text(path)
 
 
 def test_docx_text_keeps_tabs_breaks_and_text_boxes_once(tmp_path):

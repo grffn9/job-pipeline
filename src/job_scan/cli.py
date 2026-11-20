@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
@@ -530,8 +531,12 @@ def _build_packets(db: JobDB, rows: list[dict], args, setup: dict) -> int:
         _print(f"Building {todo} {packets} {where}")
         for line in prompt_lines:
             _print(line)
+    # Headless, a hangup or kill at any point (a posting being read, between runs) ends the run
+    # like Ctrl+C. Not interactive: the agent shares the terminal, and Ctrl+C is meant for it.
+    interactive = setup["opts"].interactive
     try:
-        return _run_plan(db, plan, args, setup, sources)
+        with contextlib.nullcontext() if interactive else agent.hangup_interrupts():
+            return _run_plan(db, plan, args, setup, sources)
     except KeyboardInterrupt:  # the agent's process tree is killed, the packet's lock removed
         _print("Stopped.")
         return 130

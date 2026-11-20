@@ -533,6 +533,44 @@ def test_run_headless_leaves_an_ignored_hangup_ignored(tmp_path, packet, pid_dir
         signal.signal(signal.SIGHUP, signal.SIG_DFL if old is None else old)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="SIGHUP and SIGTERM handling is POSIX-only")
+def test_hangup_interrupts_nest_and_give_back_the_handlers_they_found():
+    """apply wraps its whole run in it, and run_headless wraps each wait in it again: leaving
+    the inner block must keep the outer one's interrupt, and an ignored hangup stays ignored."""
+    got = []
+
+    def previous(sig, frame):  # stands in for whatever was there, and keeps pytest alive
+        got.append(sig)
+
+    old_term = signal.signal(signal.SIGTERM, previous)
+    old_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with agent.hangup_interrupts():
+                with agent.hangup_interrupts():
+                    assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+                signal.raise_signal(signal.SIGTERM)  # after the inner block: still interrupts
+        assert signal.getsignal(signal.SIGTERM) is previous and got == []
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if old_term is None else old_term)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL if old_hup is None else old_hup)
+
+
+def test_hangup_interrupts_do_nothing_off_the_main_thread():
+    """Only the main thread may set signal handlers: elsewhere the block just runs."""
+    ran = []
+
+    def work():
+        with agent.hangup_interrupts():
+            ran.append(threading.current_thread().name)
+
+    thread = threading.Thread(target=work, name="worker")
+    thread.start()
+    thread.join(10)
+    assert ran == ["worker"]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="cmd.exe shims are Windows-only")
 def test_run_headless_runs_a_cmd_shim_from_a_folder_with_a_space(tmp_path, packet):
     """npm puts claude.cmd beside node, often under C:\\Program Files."""
