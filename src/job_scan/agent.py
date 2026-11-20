@@ -7,7 +7,10 @@ import re
 import shutil
 import signal
 import subprocess
-from collections.abc import Mapping
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,12 +18,13 @@ from .llm import LLMError
 
 WINDOWS = os.name == "nt"
 AGENT_BACKENDS = ("claude", "copilot")
-# Shell command prefixes the agent may run without asking: the user's document scripts and
-# converters, and moving files around. Nothing whose job is fetching (curl, wget, git, pip) and
-# no bare python. uv run/uvx can still install packages: the price of running those scripts.
+# Shell command prefixes the agent may run without asking: its document scripts (only as the
+# run note spells them, `uv run --no-project --with <pkg> python <script>`), Word export through
+# PowerShell, LibreOffice, and moving files around. Nothing whose job is fetching (curl, wget,
+# git, pip), no uvx and no bare python. This narrows accidents, not a determined attacker: uv run
+# installs packages and runs any script, and PowerShell runs anything.
 SHELL_ALLOW = (
-    "uv run",
-    "uvx",
+    "uv run --no-project",
     "powershell",
     "pwsh",
     "soffice",
@@ -34,6 +38,7 @@ CLAUDE_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"  # no WebFetch/WebSearch, no sub
 LINE_UNSAFE = '"%^&|<>'
 LINE_LIMIT = 2000
 KILL_WAIT = 10  # seconds to wait for a killed agent to be reaped
+WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
 MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
 
 
@@ -76,7 +81,7 @@ def _claude_allow() -> list[str]:
 
 def _copilot_allow() -> list[str]:
     """Copilot's lockdown flags. Its shell rules match a command's first word only, so
-    'uv run' becomes shell(uv:*)."""
+    'uv run --no-project' becomes shell(uv:*)."""
     shells = dict.fromkeys(c.split()[0] for c in SHELL_ALLOW)
     return ["--no-custom-instructions", "--disable-builtin-mcps", "--disallow-temp-dir",
             "--deny-tool=url", "--allow-tool=write",
@@ -127,15 +132,20 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     return [exe, line, "--restricted", "--strict-mcp-config", *_claude_allow(), *_model(spec)]
 
 
-def _launch(argv: list[str]) -> list[str]:
-    """npm installs Windows CLIs as .cmd/.ps1 shims, which can't be exec'd directly (mirrors
-    llm.Backend.run)."""
+def _launch(argv: list[str]) -> str | list[str]:
+    """npm installs Windows CLIs as .cmd/.ps1 shims, which can't be exec'd directly.
+
+    A .cmd goes to cmd as one string, wrapped in a pair of quotes that /s strips: given a list,
+    `cmd /c` strips the first and last quote of the whole line, which breaks a quoted shim path
+    (C:\\Program Files) and a quoted argument such as Bash(uv run --no-project:*). /d skips
+    the registry's AutoRun commands.
+    """
     exe = argv[0].lower()
     if not WINDOWS or not exe.endswith((".cmd", ".bat", ".ps1")):
         return list(argv)
     if exe.endswith(".ps1"):
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *argv]
-    return ["cmd", "/c", *argv]
+    return f'cmd.exe /d /s /c "{subprocess.list2cmdline(argv)}"'
 
 
 def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -171,13 +181,13 @@ def run_headless(
 
     Every stream is a file, never a pipe: a grandchild the agent leaves running (a stuck
     converter, say) would keep a pipe open and block us forever. The agent gets its own
-    process group/session so a timeout or Ctrl+C can kill everything it started.
+    process group/session so a timeout or Ctrl+C (or, on POSIX, a hangup or SIGTERM) can kill
+    everything it started.
     """
     log_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = log_dir / "prompt.md"
     out_path, err_path = log_dir / "agent.out.log", log_dir / "agent.err.log"
     prompt_path.write_text(prompt, encoding="utf-8", newline="")
-    timed_out = False
     with prompt_path.open("rb") as stdin, out_path.open("wb") as out, err_path.open("wb") as err:
         proc = subprocess.Popen(
             _launch(argv),
@@ -189,14 +199,61 @@ def run_headless(
             **_own_group(),
         )
         try:
-            proc.wait(timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
+            with _hangup_interrupts():
+                timed_out = _wait(proc, timeout)
         except KeyboardInterrupt:
             _kill_tree(proc)
             raise
+        if timed_out:
+            _kill_tree(proc)
     return RunResult(proc.returncode, timed_out, _read(out_path), _read(err_path))
+
+
+def _wait(proc: subprocess.Popen, timeout: float | None) -> bool:
+    """Wait for the agent to exit (no deadline if `timeout` is None); True if it timed out.
+
+    Waits in short slices: on Windows one long wait is a single call Ctrl+C can't interrupt,
+    so it would only land once the agent exited, and the agent's own process group ignores
+    Ctrl+C.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        left = WAIT_SLICE if deadline is None else min(WAIT_SLICE, deadline - time.monotonic())
+        if left <= 0:
+            return proc.poll() is None
+        try:
+            proc.wait(left)
+            return False
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _interrupt(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+@contextmanager
+def _hangup_interrupts() -> Iterator[None]:
+    """On POSIX, make SIGHUP (an SSH drop) and SIGTERM raise KeyboardInterrupt for the block.
+
+    The agent runs in a session of its own, so a hangup never reaches it: dying of the signal
+    would leave it running and skip callers' finally blocks (lock removal). A signal already
+    ignored (nohup) stays ignored, and only the main thread may set handlers.
+    """
+    if WINDOWS or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {}
+    try:
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            handler = signal.getsignal(sig)
+            if handler != signal.SIG_IGN:
+                previous[sig] = handler
+                signal.signal(sig, _interrupt)
+        yield
+    finally:
+        for sig, handler in previous.items():  # None: set outside Python, so the default
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
 def _own_group() -> dict:
@@ -209,19 +266,77 @@ def _kill_tree(proc: subprocess.Popen) -> None:
     """Kill the agent and everything it started, then reap it (bounded)."""
     if WINDOWS:
         try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-        except OSError:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=KILL_WAIT,
+            )
+        except (OSError, subprocess.SubprocessError):
             pass
-        proc.kill()  # no-op if taskkill got it; covers a missing taskkill
+        finally:
+            proc.kill()  # no-op if taskkill got it; covers a missing or interrupted taskkill
     else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)  # start_new_session made its pid the group id
-        except ProcessLookupError:
-            pass
+        _kill_posix_tree(proc.pid)
     try:
         proc.wait(KILL_WAIT)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _kill_posix_tree(pid: int) -> None:
+    """SIGKILL every descendant of the agent and each one's process group, then the agent's.
+
+    Claude Code runs each Bash command detached, in a session of its own, so the agent's group
+    alone misses them: descendants are found by parent pid from a ps snapshot taken before
+    anything dies. Without ps, only the agent's group.
+    """
+    ours = os.getpgrp()
+    done = {ours, pid}  # pid: start_new_session made it the agent's group id, killed last
+    for child in _descendants(pid, _process_table() or ""):
+        try:
+            group = os.getpgid(child)
+        except (ProcessLookupError, PermissionError):
+            group = ours
+        if group not in done:
+            done.add(group)
+            _sigkill(os.killpg, group)
+        _sigkill(os.kill, child)
+    _sigkill(os.killpg, pid)
+
+
+def _sigkill(send: Callable[[int, int], None], target: int) -> None:
+    """send(target, SIGKILL), ignoring a target that is gone or not ours to kill."""
+    try:
+        send(target, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _process_table() -> str | None:
+    """`ps -A -o pid=,ppid=` output (macOS and Linux), or None without a working ps."""
+    try:
+        done = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=KILL_WAIT
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _descendants(pid: int, table: str) -> list[int]:
+    """Pids below `pid` in a `pid ppid` table, parents before their children."""
+    children: dict[int, list[int]] = {}
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and all(f.isdigit() for f in fields):
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    tree, seen = [pid], {pid}
+    for parent in tree:  # grows while we walk it: breadth first
+        for child in children.get(parent, ()):
+            if child not in seen:
+                seen.add(child)
+                tree.append(child)
+    return tree[1:]
 
 
 def _read(path: Path) -> str:

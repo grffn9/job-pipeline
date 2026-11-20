@@ -1,11 +1,13 @@
 """agent: argv for a locked-down Claude Code / Copilot agent, and running it inside one folder."""
 
+import contextlib
 import json
 import os
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -71,8 +73,7 @@ CLAUDE_ALLOW = [
     "Edit",
     "Glob",
     "Grep",
-    "Bash(uv run:*)",
-    "Bash(uvx:*)",
+    "Bash(uv run --no-project:*)",
     "Bash(powershell:*)",
     "Bash(pwsh:*)",
     "Bash(soffice:*)",
@@ -85,10 +86,23 @@ CLAUDE_ALLOW = [
 
 
 def test_shell_allow_covers_document_tools_and_nothing_that_fetches():
-    for needed in ("uv run", "uvx", "powershell", "pwsh", "soffice", "libreoffice", "ls"):
+    for needed in ("uv run --no-project", "powershell", "pwsh", "soffice", "libreoffice", "ls"):
         assert needed in agent.SHELL_ALLOW
     words = {c.split()[0] for c in agent.SHELL_ALLOW}
     assert not words & {"curl", "wget", "git", "pip", "npm", "npx", "python", "python3", "ssh"}
+    assert "uvx" not in words  # runs any published tool, no script of ours needed
+
+
+def test_shell_allow_runs_uv_only_in_the_form_the_run_note_asks_for():
+    """`uv run --no-project --with <pkg> python <script>` is all the agent needs; a bare
+    `uv run` would also run a pyproject's scripts and sync its environment."""
+    assert "uv run" not in agent.SHELL_ALLOW
+    allowed = ("uv run --no-project --with python-docx python .work/build.py",)
+    refused = ("uv run python x.py", "uv run --with httpx python x.py", "uvx some-tool")
+    for command in allowed:
+        assert any(command.startswith(f"{p} ") for p in agent.SHELL_ALLOW), command
+    for command in refused:
+        assert not any(command.startswith(f"{p} ") for p in agent.SHELL_ALLOW), command
 
 
 @pytest.mark.parametrize("build", [agent.headless_argv, lambda s: agent.interactive_argv(s, "Go.")])
@@ -128,7 +142,6 @@ COPILOT_LOCKDOWN = [
     "--deny-tool=url",
     "--allow-tool=write",
     "--allow-tool=shell(uv:*)",
-    "--allow-tool=shell(uvx:*)",
     "--allow-tool=shell(powershell:*)",
     "--allow-tool=shell(pwsh:*)",
     "--allow-tool=shell(soffice:*)",
@@ -196,10 +209,26 @@ def test_interactive_rejects_a_line_cmd_exe_or_the_cli_would_mangle(on_path, bac
 
 
 @pytest.mark.parametrize(
+    ("exe", "want"),
+    [
+        (r"C:\npm\claude.cmd", r'cmd.exe /d /s /c "C:\npm\claude.cmd -p "Bash(uv run:*)""'),
+        (r"C:\npm\COPILOT.BAT", r'cmd.exe /d /s /c "C:\npm\COPILOT.BAT -p "Bash(uv run:*)""'),
+        (
+            r"C:\Program Files\nodejs\claude.cmd",
+            r'cmd.exe /d /s /c ""C:\Program Files\nodejs\claude.cmd" -p "Bash(uv run:*)""',
+        ),
+    ],
+)
+def test_launch_runs_cmd_shims_as_one_quoted_cmd_line(monkeypatch, exe, want):
+    """/s makes cmd strip only the outer pair of quotes, so a quoted exe path (a space in it)
+    and quoted arguments survive; a list would let cmd strip the wrong ones."""
+    monkeypatch.setattr(agent, "WINDOWS", True)
+    assert agent._launch([exe, "-p", "Bash(uv run:*)"]) == want
+
+
+@pytest.mark.parametrize(
     ("exe", "prefix"),
     [
-        (r"C:\npm\claude.cmd", ["cmd", "/c"]),
-        (r"C:\npm\COPILOT.BAT", ["cmd", "/c"]),
         (
             r"C:\npm\copilot.ps1",
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
@@ -207,7 +236,7 @@ def test_interactive_rejects_a_line_cmd_exe_or_the_cli_would_mangle(on_path, bac
         (r"C:\bin\claude.exe", []),
     ],
 )
-def test_launch_runs_windows_script_shims_through_their_shell(monkeypatch, exe, prefix):
+def test_launch_runs_other_windows_exes_as_a_list(monkeypatch, exe, prefix):
     monkeypatch.setattr(agent, "WINDOWS", True)
     assert agent._launch([exe, "-p"]) == [*prefix, exe, "-p"]
 
@@ -391,21 +420,270 @@ def test_run_headless_timeout_kills_the_whole_process_tree(tmp_path, packet, pid
     assert [role for role, pid in pids.items() if not wait_gone(pid)] == []
 
 
+@contextlib.contextmanager
+def send_once_up(ready: Path, send):
+    """Call send() from another thread once `ready` exists (the stand-in agent is up), unless
+    the block has already ended; yields the list the send time is appended to."""
+    done, sent = threading.Event(), []
+
+    def run():
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline and not done.is_set():
+            time.sleep(0.05)
+        if not done.is_set():
+            sent.append(time.monotonic())
+            send()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        yield sent
+    finally:
+        done.set()
+        thread.join(15)
+
+
+def test_run_headless_ctrl_c_mid_wait_kills_the_tree_promptly(tmp_path, packet, pid_dir):
+    """On Windows one long wait can't be interrupted, so Ctrl+C would only land once the agent
+    exited (its own process group ignores Ctrl+C, so it never would)."""
+    assert threading.current_thread() is threading.main_thread()  # where signals land
+    argv = [*script(tmp_path, "tree.py", TREE), str(pid_dir)]
+    ctrl_c = lambda: signal.raise_signal(signal.SIGINT)  # noqa: E731
+    with send_once_up(pid_dir / "grandchild.pid", ctrl_c) as sent:
+        with pytest.raises(KeyboardInterrupt):
+            agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=60)
+    assert sent and time.monotonic() - sent[0] < 5
+    pids = {f.stem: int(f.read_text()) for f in pid_dir.glob("*.pid")}
+    assert set(pids) == {"parent", "spawned", "grandchild"}
+    assert [role for role, pid in pids.items() if not wait_gone(pid)] == []
+
+
+# What Claude Code does with each Bash command: run it detached, in a session of its own.
+DETACHED = """
+    import os, subprocess, sys, time
+    from pathlib import Path
+    pids = Path(sys.argv[1])
+    (pids / "parent.pid").write_text(str(os.getpid()))
+    sleeper = ("import os, sys, time; from pathlib import Path; os.setsid(); "
+               "Path(sys.argv[1], 'detached.pid').write_text(str(os.getpid())); time.sleep(120)")
+    subprocess.Popen([sys.executable, "-c", sleeper, str(pids)])
+    time.sleep(120)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sessions and process groups are POSIX")
+def test_run_headless_timeout_kills_a_descendant_in_a_session_of_its_own(tmp_path, packet, pid_dir):
+    argv = [*script(tmp_path, "detached.py", DETACHED), str(pid_dir)]
+    with send_once_up(pid_dir / "detached.pid", lambda: None):  # just wait till it's up
+        res = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=3)
+    assert res.timed_out
+    pids = {f.stem: int(f.read_text()) for f in pid_dir.glob("*.pid")}
+    assert set(pids) == {"parent", "detached"}
+    assert [role for role, pid in pids.items() if not wait_gone(pid)] == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGHUP and SIGTERM handling is POSIX-only")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_run_headless_hangup_or_terminate_kills_the_tree_like_ctrl_c(
+    tmp_path, packet, pid_dir, name
+):
+    """An SSH drop (SIGHUP) or a kill (SIGTERM) surfaces as KeyboardInterrupt, so the agent's
+    tree dies and the caller's finally blocks (lock removal) run; the previous handler is back
+    afterwards."""
+    signum = getattr(signal, name)
+    got = []
+
+    def previous(sig, frame):  # stands in for whatever was there, and keeps pytest alive
+        got.append(sig)
+
+    old = signal.signal(signum, previous)
+    try:
+        argv = [*script(tmp_path, "tree.py", TREE), str(pid_dir)]
+        with send_once_up(pid_dir / "grandchild.pid", lambda: os.kill(os.getpid(), signum)):
+            with pytest.raises(KeyboardInterrupt):
+                agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=20)
+        assert signal.getsignal(signum) is previous and got == []
+    finally:
+        signal.signal(signum, signal.SIG_DFL if old is None else old)
+    pids = {f.stem: int(f.read_text()) for f in pid_dir.glob("*.pid")}
+    assert set(pids) == {"parent", "spawned", "grandchild"}
+    assert [role for role, pid in pids.items() if not wait_gone(pid)] == []
+
+
+NAP = """
+    import os, sys, time
+    from pathlib import Path
+    Path(sys.argv[1], "agent.pid").write_text(str(os.getpid()))
+    time.sleep(2)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGHUP handling is POSIX-only")
+def test_run_headless_leaves_an_ignored_hangup_ignored(tmp_path, packet, pid_dir):
+    """Under nohup the person asked for the run to outlive the terminal."""
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        argv = [*script(tmp_path, "nap.py", NAP), str(pid_dir)]
+        hangup = lambda: os.kill(os.getpid(), signal.SIGHUP)  # noqa: E731
+        with send_once_up(pid_dir / "agent.pid", hangup) as sent:
+            res = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=60)
+        assert sent and (res.returncode, res.timed_out) == (0, False)
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL if old is None else old)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe shims are Windows-only")
+def test_run_headless_runs_a_cmd_shim_from_a_folder_with_a_space(tmp_path, packet):
+    """npm puts claude.cmd beside node, often under C:\\Program Files."""
+    folder = tmp_path / "Program Files" / "nodejs"
+    folder.mkdir(parents=True)
+    shim = folder / "claude.cmd"
+    shim.write_bytes(b"@echo off\r\necho %*\r\n")
+    argv = [str(shim), "-p", "Bash(uv run --no-project:*)"]
+    res = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=60)
+    assert (res.returncode, res.err) == (0, "")
+    assert res.out.strip() == '-p "Bash(uv run --no-project:*)"'
+
+
+# ---------------------------------------------------------------- _kill_tree off Windows (fakes)
+
+# `ps -A -o pid=,ppid=`: the agent is 600; 601 and 602 are its Bash commands, 700 a converter
+# one of them started; 800 and 900 belong to someone else.
+PS = """\
+    1     0
+  500     1
+  600   500
+  601   600
+  602   600
+  700   601
+  800     1
+  900   800
+ junk
+"""
+
+
+def test_descendants_walks_ppid_links_parents_first():
+    assert agent._descendants(600, PS) == [601, 602, 700]
+    assert agent._descendants(601, PS) == [700]
+    assert agent._descendants(700, PS) == []
+    assert agent._descendants(600, "") == []
+
+
+class Reaped:
+    pid = 600
+
+    def __init__(self):
+        self.waits = []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        return -9
+
+
+@pytest.fixture
+def posix_kills(monkeypatch):
+    """_kill_tree's POSIX branch with fake os calls (on any OS): every kill is recorded."""
+    monkeypatch.setattr(agent, "WINDOWS", False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    # 601 kept the agent's group; 602 and 700 started sessions of their own; 100 is ours.
+    groups = {601: 600, 602: 602, 700: 700}
+    calls = []
+
+    def getpgid(pid):
+        if pid not in groups:
+            raise ProcessLookupError(pid)
+        return groups[pid]
+
+    def send(kind):
+        def kill(target, sig):
+            calls.append((kind, target, sig))
+
+        return kill
+
+    monkeypatch.setattr(agent.os, "getpgid", getpgid, raising=False)
+    monkeypatch.setattr(agent.os, "getpgrp", lambda: 100, raising=False)
+    monkeypatch.setattr(agent.os, "killpg", send("killpg"), raising=False)
+    monkeypatch.setattr(agent.os, "kill", send("kill"))
+    return groups, calls
+
+
+def test_kill_tree_on_posix_kills_every_descendant_and_its_group(monkeypatch, posix_kills):
+    groups, calls = posix_kills
+    groups[700] = 100  # can't happen across sessions, but never our own group
+    monkeypatch.setattr(agent, "_process_table", lambda: PS)
+    proc = Reaped()
+    agent._kill_tree(proc)
+    assert calls == [
+        ("kill", 601, 9),
+        ("killpg", 602, 9),
+        ("kill", 602, 9),
+        ("kill", 700, 9),
+        ("killpg", 600, 9),  # the agent's own group, once, last
+    ]
+    assert proc.waits == [agent.KILL_WAIT]
+
+
+def test_kill_tree_on_posix_skips_what_is_gone_or_not_ours(monkeypatch, posix_kills):
+    groups, calls = posix_kills
+    del groups[601]  # exited since the snapshot
+    monkeypatch.setattr(agent, "_process_table", lambda: PS)
+
+    def refuse(target, sig):
+        raise PermissionError(target) if target == 602 else ProcessLookupError(target)
+
+    def kill(target, sig):
+        if target == 601:
+            raise ProcessLookupError(target)
+        calls.append(("kill", target, sig))
+
+    monkeypatch.setattr(agent.os, "killpg", refuse, raising=False)
+    monkeypatch.setattr(agent.os, "kill", kill)
+    proc = Reaped()
+    agent._kill_tree(proc)  # nothing raises
+    assert calls == [("kill", 602, 9), ("kill", 700, 9)]
+    assert proc.waits == [agent.KILL_WAIT]
+
+
+def test_kill_tree_on_posix_without_ps_kills_the_agents_group(monkeypatch, posix_kills):
+    _, calls = posix_kills
+    monkeypatch.setattr(agent, "_process_table", lambda: None)
+    agent._kill_tree(Reaped())
+    assert calls == [("killpg", 600, 9)]
+
+
+def test_process_table_is_none_without_a_working_ps(monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("ps")
+
+    monkeypatch.setattr(agent.subprocess, "run", missing)
+    assert agent._process_table() is None
+    failed = subprocess.CompletedProcess(["ps"], 1, stdout="", stderr="ps: bad option")
+    monkeypatch.setattr(agent.subprocess, "run", lambda *a, **k: failed)
+    assert agent._process_table() is None
+
+
 class FakePopen:
-    """Records how it was started; wait() raises the queued exceptions, then returns 0."""
+    """Records how it was started and each wait's timeout; wait() raises the queued
+    exceptions, then returns 0."""
 
     raises: list = []
     started: list = []
 
     def __init__(self, argv, **kwargs):
         self.argv, self.kwargs, self.pid, self.returncode = argv, kwargs, 4242, None
+        self.waits = []
         FakePopen.started.append(self)
 
     def wait(self, timeout=None):
+        self.waits.append(timeout)
         if FakePopen.raises:
             raise FakePopen.raises.pop(0)
         self.returncode = 0
         return 0
+
+    def poll(self):
+        return self.returncode
 
 
 @pytest.fixture
@@ -426,6 +704,19 @@ def test_run_headless_ctrl_c_kills_the_tree_and_propagates(monkeypatch, tmp_path
     kw = proc.kwargs
     assert kw["start_new_session"] if os.name != "nt" else kw["creationflags"]
     assert all(hasattr(kw[s], "fileno") for s in ("stdin", "stdout", "stderr"))  # files
+
+
+@pytest.mark.parametrize("timeout", [None, 60])
+def test_run_headless_waits_in_short_slices(monkeypatch, tmp_path, fake_popen, timeout):
+    """One long wait on Windows is a single call Ctrl+C can't interrupt."""
+    killed = []
+    monkeypatch.setattr(agent, "_kill_tree", killed.append)
+    fake_popen.raises = [subprocess.TimeoutExpired("claude", 0.25)] * 3
+    res = agent.run_headless(["/bin/claude", "-p"], "Go.", tmp_path, tmp_path / "logs", timeout)
+    (proc,) = fake_popen.started
+    assert (res.returncode, res.timed_out, killed) == (0, False, [])
+    assert len(proc.waits) == 4
+    assert all(t is not None and 0 < t <= 1 for t in proc.waits)  # a second at most
 
 
 # ---------------------------------------------------------------- run_interactive
