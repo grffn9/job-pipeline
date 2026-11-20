@@ -102,6 +102,18 @@ def test_defaults_match_the_spec():
     assert p.comp_band == 10_000
 
 
+def test_apply_names_the_prompts_to_use():
+    # by default the apply command uses the prompts named like the bundled ones
+    assert (Prefs().resume_prompt, Prefs().letter_prompt) == ("tailor-resume", "cover-letter")
+    p = parse_prefs({"apply": {"resume_prompt": " my-resume ", "letter_prompt": "my-letter"}})
+    assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "my-letter")
+    p = parse_prefs({"apply": {"letter_prompt": "short-letter"}})
+    assert (p.resume_prompt, p.letter_prompt) == ("tailor-resume", "short-letter")
+    # "apply:" or "resume_prompt:" with nothing after it loads as None: the default
+    assert parse_prefs({"apply": None}) == Prefs()
+    assert parse_prefs({"apply": {"resume_prompt": None, "letter_prompt": None}}) == Prefs()
+
+
 def test_prefs_are_immutable_and_errors_are_value_errors():
     # prefs are shared with worker threads
     with pytest.raises(AttributeError):
@@ -173,6 +185,14 @@ def test_empty_rank_is_allowed():
         ({"comp_band": 0}, "comp_band.*positive"),
         ({"comp_band": "10k"}, "comp_band"),
         ({"comp_band": True}, "comp_band"),
+        ({"aply": {}}, "aply.*did you mean 'apply'"),
+        ({"apply": ["tailor-resume"]}, "apply.*mapping"),
+        ({"apply": {"resume": "x"}}, "apply: unknown key 'resume'.*did you mean 'resume_prompt'"),
+        ({"apply": {"letter": "x"}}, "did you mean 'letter_prompt'"),
+        ({"apply": {"cover_letter": "x"}}, "Known: resume_prompt, letter_prompt"),
+        ({"apply": {"resume_prompt": "  "}}, "apply.resume_prompt must name a prompt"),
+        ({"apply": {"letter_prompt": True}}, "apply.letter_prompt.*True"),  # YAML's yes
+        ({"apply": {"letter_prompt": ["a"]}}, "apply.letter_prompt"),
     ],
 )
 def test_invalid_prefs_raise_a_clear_error(data, message):
@@ -577,3 +597,27 @@ def test_dump_commute_keeps_windows_line_endings(tmp_path):
     data = path.read_bytes()
     assert b"\r\n" in data
     assert b"\n" not in data.replace(b"\r\n", b"")
+
+
+APPLY = """\
+# Prompts for job-scan apply
+apply:
+  resume_prompt: my-resume   # from my prompt library
+  letter_prompt: 'short letter'
+"""
+
+
+def test_load_prefs_reads_the_apply_block(tmp_path):
+    p = load_prefs(write(tmp_path, NO_COMMUTE + APPLY))
+    assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short letter")
+    assert p.rank == ("location", "comp")
+
+
+def test_dump_commute_leaves_the_apply_block_alone(tmp_path):
+    path = write(tmp_path, NO_COMMUTE + APPLY)
+    dump_commute(path, "Arden, ME", TIERS, force=False)
+    text = path.read_text(encoding="utf-8")
+    assert text.endswith(APPLY)  # comments, quoting and position as written
+    p = load_prefs(path)
+    assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short letter")
+    assert p.tier_names == ("A", "B", "C")

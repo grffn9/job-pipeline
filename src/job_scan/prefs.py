@@ -1,4 +1,5 @@
-"""Your search preferences: home, commute tiers, filters and rank order (prefs.yaml)."""
+"""Your search preferences: home, commute tiers, filters, rank order and the prompts `apply`
+runs (prefs.yaml)."""
 
 from __future__ import annotations
 
@@ -33,6 +34,9 @@ class Prefs:
     rank: tuple[str, ...] = ("fde",)
     # Pay is compared in bands of this many dollars of annual base.
     comp_band: int = 10_000
+    # Prompts `apply` runs, by name: your prompts folder first, else job-scan's bundled ones.
+    resume_prompt: str = "tailor-resume"
+    letter_prompt: str = "cover-letter"
 
     @property
     def tier_names(self) -> tuple[str, ...]:
@@ -57,8 +61,18 @@ class PrefsError(ValueError):
 
 
 RANK_KEYS = ("location", "fde", "comp", "effort")
-_TOP_KEYS = ("home", "commute", "hybrid_only", "remote_from", "filters", "rank", "comp_band")
+_TOP_KEYS = (
+    "home",
+    "commute",
+    "hybrid_only",
+    "remote_from",
+    "filters",
+    "rank",
+    "comp_band",
+    "apply",
+)
 _FILTER_KEYS = ("countries", "active_clearance")
+_APPLY_KEYS = ("resume_prompt", "letter_prompt")
 _COUNTRY_ALIASES = {"UK": "GB"}  # people write UK; ISO 3166 says GB
 _PLACE = re.compile(r"^([^,]*[^,\s][^,]*),\s*([A-Za-z]{2})$")
 
@@ -177,6 +191,15 @@ def _rank(value: object) -> tuple[str, ...]:
     return tuple(keys)
 
 
+def _prompt_name(value: object, default: str, where: str) -> str:
+    """A prompt's name as the prompt library lists it; missing/null is the default."""
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise PrefsError(f"{where} must name a prompt, such as '{default}', not {value!r}")
+    return value.strip()
+
+
 def parse_prefs(data: dict | None) -> Prefs:
     """Validate loaded YAML and build Prefs; missing keys keep their defaults."""
     if data is None:
@@ -222,6 +245,13 @@ def parse_prefs(data: dict | None) -> Prefs:
     if comp_band <= 0:
         raise PrefsError(f"comp_band must be positive, not {comp_band}")
 
+    apply = data.get("apply")
+    if apply is None:
+        apply = {}
+    if not isinstance(apply, dict):
+        raise PrefsError("apply must be a mapping with resume_prompt and/or letter_prompt")
+    _check_keys(apply, _APPLY_KEYS, "apply")
+
     return Prefs(
         home=home.strip(),
         commute=commute,
@@ -231,6 +261,12 @@ def parse_prefs(data: dict | None) -> Prefs:
         drop_active_clearance=active,
         rank=d.rank if data.get("rank") is None else _rank(data["rank"]),
         comp_band=comp_band,
+        resume_prompt=_prompt_name(
+            apply.get("resume_prompt"), d.resume_prompt, "apply.resume_prompt"
+        ),
+        letter_prompt=_prompt_name(
+            apply.get("letter_prompt"), d.letter_prompt, "apply.letter_prompt"
+        ),
     )
 
 
