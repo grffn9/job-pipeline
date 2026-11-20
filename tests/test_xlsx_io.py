@@ -725,3 +725,56 @@ def test_export_adds_where_pay_effort_workplace_clearance_and_variants(tmp_path)
     with open(tmp_path / "plain.csv", encoding="utf-8-sig", newline="") as f:
         (row,) = list(csv.DictReader(f))
     assert row["Pay"] == "$150K" and row["Where"] == "other"
+
+
+# --- application packets (job-scan apply) ---
+
+
+def test_export_shows_each_jobs_packet_after_its_status(tmp_path):
+    import csv
+
+    from openpyxl import load_workbook
+
+    from job_scan.models import Job
+    from job_scan.xlsx_io import export
+
+    jobs = [Job("Acme", "ML Engineer", "https://a/1"), Job("Zeta", "AI Engineer", "https://z/1")]
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(jobs, "2026-11-14")
+        acme = next(r["id"] for r in db.list() if r["company"] == "Acme")
+        db.mark_ready(acme, "0001-acme-ml-engineer")
+        rows = db.list()
+    export(rows, tmp_path / "out.csv")
+    export(rows, tmp_path / "out.xlsx")
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        table = {r["Company"]: r for r in csv.DictReader(f)}
+    assert (table["Acme"]["Status"], table["Acme"]["Packet"]) == ("ready", "0001-acme-ml-engineer")
+    assert (table["Zeta"]["Status"], table["Zeta"]["Packet"]) == ("new", "")
+
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    heads = [c.value for c in ws[1]]
+    assert heads.index("Packet") == heads.index("Status") + 1
+    assert "0001-acme-ml-engineer" in [ws.cell(r, heads.index("Packet") + 1).value for r in (2, 3)]
+
+
+def test_import_moves_a_ready_row_on_when_the_workbook_says_you_applied(tmp_path):
+    from job_scan.models import Job
+
+    rows = [
+        ["FDE", "Acme", "https://acme/1", None, None, None, datetime(2026, 11, 18), None, None,
+         None],
+        ["MLE", "Acme", "https://acme/2", None, None, None, None, None, None, "draft looks good"],
+    ]  # fmt: skip
+    path = make_workbook(tmp_path / "log.xlsx", rows)
+    jobs = [Job("Acme", "FDE", "https://acme/1"), Job("Acme", "MLE", "https://acme/2")]
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(jobs, "2026-11-14")
+        ids = {r["url"]: r["id"] for r in db.list()}
+        for rid in ids.values():
+            db.mark_ready(rid, f"packet-{rid}")
+        result = import_xlsx(path, db, delete=True)
+        applied, waiting = db.get(ids["https://acme/1"]), db.get(ids["https://acme/2"])
+    assert (result.merged, result.deleted) == (2, True)
+    assert (applied["status"], applied["submitted"]) == ("applied", "2026-11-18")
+    assert applied["packet"] == f"packet-{ids['https://acme/1']}"  # the packet stays on record
+    assert (waiting["status"], waiting["notes"]) == ("ready", "draft looks good")

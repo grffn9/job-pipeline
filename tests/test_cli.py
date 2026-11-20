@@ -170,6 +170,39 @@ def test_update_backs_up_the_database_first(tmp_path, monkeypatch):
         assert {r["status"] for r in b.list()} == {"new"}
 
 
+def update(path, job_id, *argv):
+    return cli.main(["update", str(job_id), "--db", str(path), *argv])
+
+
+def test_update_to_applied_sets_submitted_to_today(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert update(path, 1, "--status", "applied") == 0
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert (row["status"], row["submitted"]) == ("applied", date.today().isoformat())
+    assert f"submitted {date.today().isoformat()}" in capsys.readouterr().out
+
+
+def test_update_to_applied_keeps_a_given_or_recorded_submitted_date(tmp_path):
+    path = make_db(tmp_path)
+    assert update(path, 1, "--status", "applied", "--submitted", "2026-11-02") == 0
+    assert update(path, 1, "--status", "applied") == 0  # already has a date: kept
+    assert update(path, 2, "--status", "applied", "--submitted", "") == 0  # '' clears
+    assert update(path, 1, "--status", "interviewing") == 0
+    with JobDB(path) as db:
+        assert (db.get(1)["status"], db.get(1)["submitted"]) == ("interviewing", "2026-11-02")
+        assert (db.get(2)["status"], db.get(2)["submitted"]) == ("applied", None)
+
+
+def test_update_to_other_statuses_leaves_submitted_empty(tmp_path):
+    path = make_db(tmp_path)
+    for status in ("ready", "interviewing", "rejected"):
+        assert update(path, 1, "--status", status) == 0
+    assert update(path, 2, "--notes", "later") == 0
+    with JobDB(path) as db:
+        assert [db.get(i)["submitted"] for i in (1, 2)] == [None, None]
+
+
 def test_find_root_walks_up_to_the_project(tmp_path):
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "job-scan"\n', encoding="utf-8")
     deep = tmp_path / "src" / "job_scan"
@@ -397,6 +430,23 @@ def test_list_max_per_company_keeps_the_best_and_respects_status(tmp_path, capsy
         str(ids["https://zeta/1"]),
         str(ids["https://acme/2"]),
     ]
+
+
+def test_list_shows_a_jobs_packet_after_its_other_marks(tmp_path, capsys):
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        assert db.mark_ready(1, "0001-acme-ml-engineer")
+    assert cli.main(["list", "--db", str(path), "--status", "ready"]) == 0
+    (line,) = listed(capsys.readouterr().out)
+    assert line.split()[:2] == ["1", "ready"]
+    assert line.endswith("https://acme/1 · packet 0001-acme-ml-engineer")
+
+    assert update(path, 1, "--status", "applied", "--submitted", "2026-11-20") == 0
+    capsys.readouterr()
+    assert cli.main(["list", "--db", str(path)]) == 0
+    acme, zeta = sorted(listed(capsys.readouterr().out), key=lambda s: "zeta" in s)
+    assert acme.endswith(" · submitted 2026-11-20 · packet 0001-acme-ml-engineer")
+    assert "packet" not in zeta
 
 
 def test_export_follows_rank_order_with_the_new_columns(tmp_path):

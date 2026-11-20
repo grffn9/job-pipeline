@@ -297,6 +297,8 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · similar to #{similar}"
     if r["submitted"]:
         line += f" · submitted {r['submitted']}"
+    if r.get("packet"):  # the folder `job-scan apply` built, inside the applications folder
+        line += f" · packet {r['packet']}"
     return line
 
 
@@ -328,11 +330,15 @@ def cmd_update(args) -> int:
         return 2
     with _open_db(args, backup=True, create=False) as db:
         try:
+            # Marking it applied records when, unless you gave the date (or '' to clear it).
+            if fields.get("status") == "applied" and args.submitted is None:
+                if not db.get(args.id)["submitted"]:
+                    fields["submitted"] = date.today().isoformat()
             db.update(args.id, **fields)
         except JobNotFound as e:
             _print(f"error: {e}")
             return 1
-        row = next(r for r in db.list() if r["id"] == args.id)
+        row = db.get(args.id)
     _print(_fmt(row))
     return 0
 

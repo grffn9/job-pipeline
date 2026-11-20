@@ -49,6 +49,9 @@ LABELS = {f: label for f, label, _ in IMPORT_COLUMNS} | {"category": "Category"}
 IMPORT_DATES = {"deadline", "submitted", "interview"}
 # Fields merged into a row that is already in the database (e.g. found by a scan).
 MERGE_FIELDS = ("learned_via", "deadline", "materials", "submitted", "network", "interview")
+# Statuses of a row nobody has applied to yet ("ready": its packet waits to be submitted), so
+# a workbook row saying you applied or interviewed moves it on.
+_NOT_SENT = ("new", "ready")
 _NONE = {"", "n/a", "na", "none", "-"}
 _YES = {"yes", "y", "x", "done", "applied", "true", "✓", "✔"}
 _URL = re.compile(r"^https?://\S+$", re.I)
@@ -371,8 +374,8 @@ def _merge(rec: dict, cur: dict) -> dict:
         changes["notes"] = "\n".join([notes, *add] if notes else add)
     if not cur.get("category") and rec.get("category"):
         changes["category"] = rec["category"]
-    if cur.get("status") == "new" and rec.get("status") != "new":
-        changes["status"] = rec["status"]
+    if cur.get("status") in _NOT_SENT and rec.get("status") not in _NOT_SENT:
+        changes["status"] = rec["status"]  # the workbook records progress the row doesn't
     return changes
 
 
@@ -439,6 +442,7 @@ EXPORT_COLUMNS = [
     ("Deadline", "deadline"),
     ("Materials Needed to apply", "materials"),
     ("Status", "status"),
+    ("Packet", "packet"),  # folder name inside the applications folder (job-scan apply)
     ("Date Application Submitted", "submitted"),
     ("Network?", "network"),
     ("Date of Interview", "interview"),
