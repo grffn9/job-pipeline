@@ -5,7 +5,8 @@ Instructions for every AI coding agent in this repo: Claude Code, GitHub Copilot
 ## Project
 
 `job-scan`: a Python CLI (uv, openpyxl, PyYAML) that scans company career sites for
-early-career AI/ML and forward-deployed roles and adds matches to the user's SQLite job database.
+early-career AI/ML and forward-deployed roles, adds matches to the user's SQLite job database,
+and builds per-job application packets (tailored resume and cover letter) for the user to submit.
 
 ## Commands
 
@@ -22,6 +23,10 @@ early-career AI/ML and forward-deployed roles and adds matches to the user's SQL
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `rank.py` rank order shared by scan/list/export, `scan.py` per-company pipeline, `db.py` SQLite
   job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+- Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
+  helpers), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
+  runs claude/copilot locked down to one folder (headless or interactive).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow
