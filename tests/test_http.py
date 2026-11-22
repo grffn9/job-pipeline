@@ -1,0 +1,146 @@
+"""The shared HTTP helpers, against a real server on localhost."""
+
+from __future__ import annotations
+
+import gzip
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from job_scan.http import FetchError, get_json, get_text, post_json
+
+_PAGE = gzip.compress(b"<p>page</p>" * 50)
+_BAD_GZIP = {
+    "not-gzip": b"this was never gzip",
+    "corrupt-stream": _PAGE[:10] + b"\xff" * 20,
+    "truncated": _PAGE[:-12],
+}
+
+
+class Site:
+    """A local server that plays back canned replies and records each request."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.replies: list[tuple[bytes, str | None]] = []
+        self.requests: list[tuple[dict, bytes]] = []
+
+    def next_reply(self) -> tuple[bytes, str | None]:
+        """The next canned (body, Content-Encoding); the last one repeats."""
+        return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+
+
+@pytest.fixture
+def site(monkeypatch):
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            sent = self.rfile.read(length)
+            server.site.requests.append(({k.lower(): v for k, v in self.headers.items()}, sent))
+            body, encoding = server.site.next_reply()
+            self.send_response(200)
+            if encoding:
+                self.send_header("Content-Encoding", encoding)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = _reply
+        do_POST = _reply
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.site = Site(f"http://127.0.0.1:{server.server_port}/")
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    # Skip any proxy on the developer's machine, and don't wait out retry backoff.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    monkeypatch.setattr(urllib.request, "urlopen", opener.open)
+    monkeypatch.setattr("job_scan.http.time.sleep", lambda _: None)
+    yield server.site
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def test_get_text_requests_gzip_and_returns_the_decoded_page(site):
+    site.replies = [(gzip.compress("<p>Café</p>".encode()), "gzip")]
+
+    assert get_text(site.url) == "<p>Café</p>"
+    assert site.requests[0][0]["accept-encoding"] == "gzip"
+
+
+def test_get_json_decodes_a_gzip_reply(site):
+    site.replies = [(gzip.compress(b'{"jobs": [1, 2]}'), "gzip")]
+
+    assert get_json(site.url) == {"jobs": [1, 2]}
+
+
+def test_post_json_decodes_a_gzip_reply_and_sends_its_body_uncompressed(site):
+    site.replies = [(gzip.compress(b'{"ok": true}'), "gzip")]
+
+    assert post_json(site.url, {"q": "ai"}) == {"ok": True}
+    headers, sent = site.requests[0]
+    assert headers["accept-encoding"] == "gzip"
+    assert "content-encoding" not in headers
+    assert sent == b'{"q": "ai"}'
+
+
+def test_a_server_that_ignores_gzip_still_works(site):
+    site.replies = [(b'{"plain": true}', None)]
+
+    assert get_json(site.url) == {"plain": True}
+
+
+@pytest.mark.parametrize("encoding", ["GZIP", "x-gzip", " Gzip "])
+def test_gzip_header_variants_are_decoded(site, encoding):
+    site.replies = [(gzip.compress(b"<p>page</p>"), encoding)]
+
+    assert get_text(site.url) == "<p>page</p>"
+
+
+def test_a_callers_accept_encoding_is_respected(site):
+    site.replies = [(b"<p>page</p>", None)]
+
+    get_text(site.url, headers={"Accept-Encoding": "identity"})
+
+    assert site.requests[0][0]["accept-encoding"] == "identity"
+
+
+@pytest.mark.parametrize("bad", _BAD_GZIP.values(), ids=_BAD_GZIP.keys())
+def test_bad_gzip_is_retried_and_recovers(site, bad):
+    site.replies = [(bad, "gzip"), (_PAGE, "gzip")]
+
+    assert get_text(site.url) == "<p>page</p>" * 50
+    assert len(site.requests) == 2
+
+
+@pytest.mark.parametrize("bad", _BAD_GZIP.values(), ids=_BAD_GZIP.keys())
+def test_gzip_that_stays_bad_raises_fetch_error(site, bad):
+    site.replies = [(bad, "gzip")]
+
+    with pytest.raises(FetchError):
+        get_text(site.url)
+    assert len(site.requests) == 3
+
+
+def test_a_reply_at_the_size_limit_is_returned(site, monkeypatch):
+    monkeypatch.setattr("job_scan.http.MAX_DECODED", 1000)
+    site.replies = [(gzip.compress(b"x" * 1000), "gzip")]
+
+    assert get_text(site.url) == "x" * 1000
+
+
+def test_a_reply_that_expands_past_the_limit_fails_without_retrying(site, monkeypatch):
+    monkeypatch.setattr("job_scan.http.MAX_DECODED", 1000)
+    site.replies = [(gzip.compress(b"x" * 1001), "gzip")]
+
+    with pytest.raises(FetchError, match="1000"):
+        get_text(site.url)
+    assert len(site.requests) == 1

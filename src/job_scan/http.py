@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from html import unescape
 from html.parser import HTMLParser
 
@@ -19,10 +22,23 @@ truststore.inject_into_ssl()
 
 USER_AGENT = "Mozilla/5.0 (compatible; job-scan/0.1)"
 TIMEOUT = 30
+MAX_DECODED = 64 * 1024 * 1024  # a few KB of gzip can expand to gigabytes
+_BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: worth another try
 
 
 class FetchError(RuntimeError):
     pass
+
+
+def _decode(body: bytes, encoding: str | None, url: str) -> bytes:
+    """A response body with any gzip removed, refusing one that expands past MAX_DECODED."""
+    if (encoding or "").strip().lower() not in ("gzip", "x-gzip"):
+        return body
+    with gzip.GzipFile(fileobj=io.BytesIO(body)) as f:
+        decoded = f.read(MAX_DECODED + 1)
+    if len(decoded) > MAX_DECODED:
+        raise FetchError(f"Response from {url} expands past {MAX_DECODED} bytes")
+    return decoded
 
 
 def _request(
@@ -32,21 +48,25 @@ def _request(
     method: str | None = None,
     retries: int = 3,
 ) -> bytes:
-    hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json, text/html;q=0.9, */*;q=0.8"}
+    hdrs = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+        "Accept-Encoding": "gzip",
+    }
     hdrs.update(headers or {})
     last: Exception | None = None
     for attempt in range(retries):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                return resp.read()
+                return _decode(resp.read(), resp.headers.get("Content-Encoding"), url)
         except urllib.error.HTTPError as e:
             last = e
             if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))
                 continue
             raise FetchError(f"HTTP {e.code} for {url}") from e
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, *_BAD_GZIP) as e:
             last = e
             if attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))
