@@ -44,6 +44,7 @@ BACKENDS = ("copilot", "gemini", "claude")
 DEFAULT_CHAIN = "copilot,gemini,claude"  # Claude last: only used when the others fail
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 ARGV_PROMPT_LIMIT = 30_000  # Windows caps a command line at 32,767 characters
+WINDOWS = os.name == "nt"
 
 
 def _find_gemini() -> tuple[str, str] | None:
@@ -60,6 +61,26 @@ def _find_gemini() -> tuple[str, str] | None:
         return "agy", agy
     gem = shutil.which("gemini")
     return ("gemini-cli", gem) if gem else None
+
+
+def launch_command(argv: list[str]) -> str | list[str]:
+    """What to hand subprocess to run `argv`: npm installs Windows CLIs as .cmd/.ps1 shims,
+    which can't be exec'd directly.
+
+    A .cmd goes to cmd as one string, wrapped in a pair of quotes that /s strips: given a list,
+    `cmd /c` strips the first and last quote of the whole line, which breaks a quoted shim path
+    (C:\\Program Files) and a quoted argument such as Bash(uv run --no-project:*). /d skips
+    the registry's AutoRun commands.
+    """
+    if _runs_through_cmd(argv[0]):
+        return f'cmd.exe /d /s /c "{subprocess.list2cmdline(argv)}"'
+    if WINDOWS and argv[0].lower().endswith(".ps1"):
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *argv]
+    return list(argv)
+
+
+def _runs_through_cmd(exe: str) -> bool:
+    return WINDOWS and exe.lower().endswith((".cmd", ".bat"))
 
 
 @dataclass
@@ -115,16 +136,9 @@ class Backend:
                 raise LLMError(f"prompt too long for {self.name} ({len(prompt)} chars)")
             cmd.append(prompt)
             stdin = None
-        exe = cmd[0]
-        if os.name == "nt" and exe.lower().endswith((".cmd", ".bat", ".ps1")):
-            cmd = (
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *cmd]
-                if exe.lower().endswith(".ps1")
-                else ["cmd", "/c", *cmd]
-            )
         try:
             proc = subprocess.run(
-                cmd,
+                launch_command(cmd),
                 input=stdin,
                 capture_output=True,
                 text=True,

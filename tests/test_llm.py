@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 
 import pytest
 
@@ -335,3 +337,44 @@ def test_enrich_still_asks_for_materials_when_a_chunk_mixes_read_and_unread_form
     reply = [{"id": n, "materials": ["Resume", "Transcript"]} for n in (0, 1)]
     llm.enrich([read, unread], FakeBackend(reply))
     assert (read.materials, unread.materials) == (["Resume"], ["Resume", "Transcript"])
+
+
+# ---------------------------------------------------------------- launching Windows CLI shims
+
+
+@pytest.fixture
+def launched(monkeypatch):
+    """Backend.run as on Windows, with a fake subprocess.run that records each launch."""
+    calls = []
+
+    def fake_run(command, **kw):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
+
+    monkeypatch.setattr(llm, "WINDOWS", True)
+    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    return calls
+
+
+def test_backend_launches_a_cmd_shim_as_one_quoted_cmd_line(monkeypatch, launched):
+    exe = r"C:\Program Files\nodejs\claude.cmd"
+    monkeypatch.setattr(llm.shutil, "which", lambda name: exe)
+    llm.Backend("claude", model="opus").run("Classify these.")
+    assert launched == [
+        f'cmd.exe /d /s /c ""{exe}" -p --output-format text --no-session-persistence '
+        '--tools "" --model opus"'
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe shims are Windows-only")
+def test_backend_runs_a_real_cmd_shim_from_a_folder_with_a_space(monkeypatch, tmp_path):
+    """Arguments with spaces and parentheses come back from %* as the shim was given them."""
+    folder = tmp_path / "Program Files" / "nodejs"
+    folder.mkdir(parents=True)
+    shim = folder / "claude.cmd"
+    shim.write_bytes(b"@echo off\r\necho %*\r\n")
+    monkeypatch.setattr(llm.shutil, "which", lambda name: str(shim))
+    out = llm.Backend("claude", model="opus (1 m)").run("Classify these.")
+    assert out.strip() == (
+        '-p --output-format text --no-session-persistence --tools "" --model "opus (1 m)"'
+    )
