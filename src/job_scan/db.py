@@ -20,6 +20,8 @@ from .models import CATEGORIES, STATUSES, Job
 
 SCHEMA_VERSION = 4
 SOURCE_LABEL = "Company careers site"
+MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-scan add`
+MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -477,6 +479,23 @@ class JobDB:
         )
         return next((r for check in checks for r in rows if check(r)), None)
 
+    def find_exact(self, url: str, company: str, title: str) -> dict | None:
+        """The row that is this very job: same link (the row's own, or a variant's at the same
+        company), else same company and title ignoring case and spacing. Unlike find, a merely
+        similar title is no match: someone entering a job by hand means that job."""
+        url = (url or "").strip()
+        if url:
+            q = "SELECT * FROM jobs WHERE url = ? ORDER BY id LIMIT 1"
+            if (row := self.conn.execute(q, (url,)).fetchone()) is not None:
+                return _decode(row)
+        q = "SELECT * FROM jobs WHERE company_key = ? ORDER BY id"
+        rows = [_decode(r) for r in self.conn.execute(q, (norm(company),))]
+        checks = (
+            lambda r: bool(url) and any(v.get("url") == url for v in r["variants"]),
+            lambda r: bool(norm(title)) and r["title_key"] == norm(title),
+        )
+        return next((r for check in checks for r in rows if check(r)), None)
+
     def has(self, job: Job) -> bool:
         """Whether the posting already has a row (see find)."""
         return self.find(job) is not None
@@ -496,30 +515,42 @@ class JobDB:
                         if cur["id"] not in result.updated:
                             result.updated.append(cur["id"])
                     continue
-                self.insert(
-                    title=job.title,
-                    company=job.company,
-                    url=job.url,
-                    learned_via=SOURCE_LABEL,
-                    deadline=_iso(job.deadline),
-                    materials=", ".join(job.materials or ["Resume"]),
-                    form_read=int(job.form_read),
-                    essays=max(int(job.essays), 0),
-                    category=job.category,
-                    level=job.level,
-                    locations=[x for x in (job.location, *job.extra_locations) if x],
-                    reason=job.reason,
-                    source=job.source,
-                    job_id=job.job_id,
-                    scan_date=scan_date,
-                    workplace=job.workplace,
-                    countries=list(job.countries),
-                    pay=job.pay.to_dict() if job.pay else None,
-                    clearance=job.clearance,
-                    variants=[_variant(v) for v in job.variants],
-                )
+                self._insert_job(job, scan_date, SOURCE_LABEL, job.source)
                 result.added += 1
         return result
+
+    def add_manual(self, job: Job, entered: str) -> tuple[int, bool]:
+        """Save a job entered by hand unless it is already there (see find_exact), in one
+        transaction. Returns its id and whether it was added; an existing row is not changed."""
+        with self.write():
+            cur = self.find_exact(job.url, job.company, job.title)
+            if cur is not None:
+                return cur["id"], False
+            return self._insert_job(job, entered, MANUAL_LABEL, job.source or MANUAL_SOURCE), True
+
+    def _insert_job(self, job: Job, scan_date: str, learned_via: str, source: str) -> int:
+        return self.insert(
+            title=job.title,
+            company=job.company,
+            url=job.url,
+            learned_via=learned_via,
+            deadline=_iso(job.deadline),
+            materials=", ".join(job.materials or ["Resume"]),
+            form_read=int(job.form_read),
+            essays=max(int(job.essays), 0),
+            category=job.category,
+            level=job.level,
+            locations=[x for x in (job.location, *job.extra_locations) if x],
+            reason=job.reason,
+            source=source,
+            job_id=job.job_id,
+            scan_date=scan_date,
+            workplace=job.workplace,
+            countries=list(job.countries),
+            pay=job.pay.to_dict() if job.pay else None,
+            clearance=job.clearance,
+            variants=[_variant(v) for v in job.variants],
+        )
 
     def insert(self, **rec) -> int:
         """Insert one row as given (no duplicate check). Returns its id."""

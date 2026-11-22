@@ -10,6 +10,9 @@ An application pipeline in two steps:
    sources. You review the packet and submit it yourself
    ([why](#applying-job-scan-apply)).
 
+Found a job yourself? [`job-scan add`](#adding-a-job-yourself-job-scan-add) puts it in the same
+database and can build its packet straight away.
+
 How `scan` decides, per company:
 
 1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
@@ -70,6 +73,10 @@ uv run job-scan list --max-per-company 3   # only each company's best 3
 uv run job-scan update 12 --status applied --network "Jane (alum)"   # submitted: today
 uv run job-scan export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
 
+uv run job-scan add                        # enter one job, guided; offers to build its packet
+uv run job-scan add https://example.com/jobs/1 --apply   # from a link, then build the packet
+uv run job-scan add --file links.txt       # add every link in a file, one per line
+
 uv run job-scan apply 12 15                # build application packets for jobs 12 and 15
 uv run job-scan apply --top 3 --category FDE --dry-run   # which packets would be built
 uv run job-scan apply 12 --open            # open job 12's apply page and packet folder
@@ -77,7 +84,7 @@ uv run job-scan apply 12 --open            # open job 12's apply page and packet
 uv run job-scan prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 ```
 
-`scan`, `list`, `export`, `apply` and `prefs build-commute` take `--prefs PATH` to use another
+`scan`, `list`, `export`, `add`, `apply` and `prefs build-commute` take `--prefs PATH` to use another
 prefs file; `export` also takes `--max-per-company`.
 
 Example output:
@@ -106,13 +113,59 @@ Essays (blank when the form wasn't read), Packet and Variants columns.
 
 The database lives in the project folder (`jobs.db`, or `JOB_SCAN_DB`; a relative path is
 relative to the project, `--db` to the current folder). Before the first change each day
-(`scan`, `update`, `apply` or `import-xlsx`) it is copied to `runs/<date>/backup/`. `list`,
+(`scan`, `add`, `update`, `apply` or `import-xlsx`) it is copied to `runs/<date>/backup/`. `list`,
 `update`, `apply` and `export` never create a database, so a mistyped path is an error, not an
 empty log.
 
 Each run writes `runs/<date>/<Company>.json` with the matches, every posting the prefs
 filters dropped and why, and every rejected candidate with the model's reason, so you can audit
 what was filtered out.
+
+### Adding a job yourself (job-scan add)
+
+`job-scan add` walks you through one job:
+
+```
+$ uv run job-scan add
+Link (or Enter to paste the posting): https://example.com/jobs/123
+Reading the posting...
+Company [Example AI]:
+Title [Applied AI Engineer]:
+Location (optional) [Boston, MA]:
+Category (optional) [Applied AI/ML]:
+Saved as job #128: ...
+Build application packet now? [Y/n]:
+```
+
+- **Posting.** It reads the link. If the page can't be read, is too short or isn't a posting
+  (many career sites need JavaScript), it asks you to paste the posting and end with a line
+  saying `END`. Press Enter to skip it, or use `--posting-file PATH`. A pasted posting is saved
+  as the packet's `job_description.md`, and `apply` keeps it.
+- **Job boards.** A Greenhouse, Lever, Ashby or Workable posting link is read from that board,
+  with no `sources.yaml` entry needed. Its title and location become the draft's defaults, and
+  `apply` also reads its application form for essay questions and AI rules. A company-site link with `gh_jid` in it gets the same at `apply` when
+  the company has a Greenhouse board in `sources.yaml`. Any other link, or a board that can't be
+  read, uses the page as above.
+- **Details.** An AI step drafts the company, title, location, category, workplace, pay,
+  deadline, materials and clearance, and you confirm the first four with Enter or type over them.
+  The rule-based parsers win where they can tell, as in a scan. Any category text is fine, so
+  this works for roles outside AI/ML. `--llm` picks the AI (default `copilot,claude`); Gemini is
+  refused because job-scan can't run it without tools and a posting is untrusted text.
+  With `--llm none`, or if the AI fails, you type the details yourself.
+- **No filters.** You picked this job, so the title, level and location filters don't apply.
+- **Duplicates.** The same link, or the same company and title, shows the job already saved
+  instead of adding another. A merely similar title is a new job.
+- **Packet.** It asks before building. `--apply` builds without asking, `--no-apply` doesn't
+  build, and `--agent`, `--interactive`, `--force`, `--optional-letters`, `--timeout` and `--open`
+  work as they do for `apply`. You still review and submit the application yourself.
+
+Pass `--company`, `--title`, `--location` and `--category` to skip those questions. Without a
+terminal (in a script), a missing company or title is an error and nothing is saved.
+
+`add --file links.txt` adds one link per line (blank lines and `#` comments are skipped). Nobody
+confirms these drafts, so each saved job is printed: check them with `list --status new`. A link
+that fails is reported and the rest still run, and the command then exits 1. Packets are built
+only with `--apply`.
 
 ### Applying (job-scan apply)
 
@@ -225,7 +278,7 @@ comma.
   When a posting lists several ranges, the one for its best place counts, else the lowest.
 - `effort`: less work to apply first. A cover letter or writing sample costs 2; a transcript,
   references or portfolio 1; each required essay on the application form 1 (at most 4 in
-  all); a Workday form 2; an Oracle, Amazon or unseen (`llm`) form 1. Essays are counted
+  all); a Workday form 2; an Oracle, Amazon or unseen (`llm` or `add`) form 1. Essays are counted
   only where the form was read: required long-text answers and short ones that ask for prose
   ("Why us?", "Describe a project"), plus take-home submissions. Names, links, yes/no and
   logistics questions don't count.
@@ -248,7 +301,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-scan 
 | --- | --- |
 | `id` | stable id shown by `list`, used by `update` |
 | `title`, `company`, `url` | from the posting |
-| `learned_via` | `Company careers site` for scanned jobs |
+| `learned_via` | `Company careers site` for scanned jobs, `Manual entry` for jobs from `add` |
 | `deadline` | stated deadline (YYYY-MM-DD), else empty (`N/A` in exports) |
 | `materials` | e.g. `Resume, Cover Letter`: from the application form when it was read, else guessed from the description |
 | `form_read`, `essays` | whether the board's application form was read, and how many essays it requires |

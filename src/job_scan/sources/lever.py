@@ -7,7 +7,7 @@ import re
 from .. import comp, forms
 from ..http import FetchError, get_json, get_text
 from ..models import Job
-from . import Source
+from . import SLUG_RE, UUID_RE, Source
 
 _WORKPLACES = {"onsite": "onsite", "remote": "remote", "hybrid": "hybrid"}  # else "unspecified"
 
@@ -98,4 +98,15 @@ def details(job: Job, params: dict) -> None:
         job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
 
 
-SOURCE = Source("lever", fetch, ("site",), details=details, form=form)
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """The site and posting from a posting's link or its apply page's."""
+    region = {"jobs.lever.co": {}, "jobs.eu.lever.co": {"region": "eu"}}.get(host)
+    if region is None or len(path) < 2 or path[2:] not in ([], ["apply"]):
+        return None
+    site, posting_id = path[0], path[1].lower()
+    if not SLUG_RE.fullmatch(site) or not UUID_RE.fullmatch(posting_id):
+        return None
+    return {"site": site, **region}, f"lever:{site}:{posting_id}"
+
+
+SOURCE = Source("lever", fetch, ("site",), details=details, form=form, link=link)

@@ -4,7 +4,15 @@ import sqlite3
 import pytest
 
 from job_scan.comp import Pay
-from job_scan.db import EDITABLE, SCHEMA_VERSION, SOURCE_LABEL, DBError, JobDB, JobNotFound
+from job_scan.db import (
+    EDITABLE,
+    MANUAL_LABEL,
+    SCHEMA_VERSION,
+    SOURCE_LABEL,
+    DBError,
+    JobDB,
+    JobNotFound,
+)
 from job_scan.models import STATUSES, Job
 
 
@@ -986,3 +994,59 @@ def test_mark_ready_upgrades_a_v3_database_first(tmp_path):
         assert db.mark_ready(row["id"], "0001-acme-ml-engineer") is True
         assert db.get(row["id"])["packet"] == "0001-acme-ml-engineer"
     assert version(path) == [(SCHEMA_VERSION,)]
+
+
+# --- manual entry ---
+
+
+def test_find_exact_matches_a_link_a_variant_or_company_and_title_only(tmp_path):
+    variant = {"title": "ML Engineer - NYC", "url": "https://x/2", "location": "NYC"}
+    job = make("ML Engineer", company="Acme", url="https://x/1", variants=[variant])
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([job], "2026-11-14")
+        assert db.find_exact(" https://x/1 ", "Other", "Other role")["id"] == 1
+        assert db.find_exact("https://x/2", "acme", "Other role")["id"] == 1
+        assert db.find_exact("", " ACME ", "ml  engineer")["id"] == 1
+        assert db.find_exact("https://x/3", "Acme", "ML Engineer II") is None  # only similar
+        assert db.find_exact("https://x/2", "Other", "Other role") is None  # another company
+
+
+def test_add_manual_saves_a_new_job_marked_as_entered_by_hand(tmp_path):
+    pay = Pay(120000, 150000)
+    job = Job(
+        "Acme", "Data Platform Engineer", " https://x/1 ", location="Boston, MA",
+        category="Data Platform", materials=["Resume", "Cover Letter"], workplace="hybrid",
+        clearance="none", deadline="12/01/2026", pay=pay,
+    )  # fmt: skip
+    with JobDB(tmp_path / "jobs.db") as db:
+        job_id, added = db.add_manual(job, "2026-11-22")
+        row = db.get(job_id)
+    assert added is True
+    assert (row["learned_via"], row["source"], row["status"]) == (MANUAL_LABEL, "manual", "new")
+    assert (row["company"], row["title"], row["url"]) == (
+        "Acme", "Data Platform Engineer", "https://x/1",
+    )  # fmt: skip
+    assert (row["category"], row["locations"]) == ("Data Platform", ["Boston, MA"])
+    assert (row["materials"], row["workplace"], row["clearance"]) == (
+        "Resume, Cover Letter", "hybrid", "none",
+    )  # fmt: skip
+    assert (row["deadline"], row["scan_date"]) == ("2026-12-01", "2026-11-22")
+    assert Pay.from_dict(row["pay"]).min == 120000
+
+
+def test_add_manual_returns_the_existing_job_and_changes_nothing(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        first, _ = db.add_manual(Job("Acme", "ML Engineer", "https://x/1"), "2026-11-20")
+        before = db.get(first)
+        again, added = db.add_manual(
+            Job("ACME", "ml engineer", "https://x/2", location="NYC"), "2026-11-22"
+        )
+        assert (again, added) == (first, False)
+        assert db.get(first) == before and len(db.list()) == 1
+
+
+def test_find_exact_with_only_a_link_ignores_rows_without_a_company_or_title(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        with db.write():
+            db.insert(title="", company="", url="https://x/old")
+        assert db.find_exact("https://x/new", "", "") is None
