@@ -378,3 +378,29 @@ def test_backend_runs_a_real_cmd_shim_from_a_folder_with_a_space(monkeypatch, tm
     assert out.strip() == (
         '-p --output-format text --no-session-persistence --tools "" --model "opus (1 m)"'
     )
+
+
+def test_backend_will_not_put_a_prompt_on_a_cmd_shim_command_line(monkeypatch, launched):
+    """cmd.exe ignores the \\" escaping, so a quote in a scraped posting would end the quoted
+    argument and leave what follows (& calc) as a live command."""
+    exe = r"C:\Program Files\nodejs\gemini.cmd"
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", exe))
+    with pytest.raises(llm.LLMError, match="command line"):
+        llm.Backend("gemini").run('Fit? " & calc & "')
+    assert launched == []
+
+
+def test_chain_moves_past_a_gemini_cmd_shim_to_the_next_backend(monkeypatch, launched):
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", r"C:\npm\gemini.cmd"))
+    monkeypatch.setattr(llm.shutil, "which", lambda name: rf"C:\npm\{name}.cmd")
+    chain = llm.Chain.parse("gemini,claude")
+    assert json.loads(chain.run("Fit?")) == {"ok": True}
+    assert len(launched) == 1 and "claude.cmd" in launched[0]
+    assert chain.failures == {"gemini": 1, "claude": 0}
+
+
+def test_backend_still_passes_a_prompt_to_a_real_exe(monkeypatch, launched):
+    exe = r"C:\agy\bin\agy.exe"
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", exe))
+    llm.Backend("gemini").run("Fit?")
+    assert (launched[0][0], launched[0][-1]) == (exe, "Fit?")

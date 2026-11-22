@@ -134,6 +134,12 @@ class Backend:
         if not via_stdin:
             if len(prompt) > ARGV_PROMPT_LIMIT:
                 raise LLMError(f"prompt too long for {self.name} ({len(prompt)} chars)")
+            # Prompts carry scraped postings, and cmd.exe would run what a stray quote exposes.
+            if _runs_through_cmd(cmd[0]):
+                raise LLMError(
+                    f"{self.name} is a .cmd/.bat shim that takes its prompt on the command line, "
+                    "which cmd.exe can't quote safely"
+                )
             cmd.append(prompt)
             stdin = None
         try:
