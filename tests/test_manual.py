@@ -46,13 +46,13 @@ LONG_POSTING = " ".join(["Build and ship production machine learning systems."] 
 
 def test_a_readable_link_gives_the_posting_text(monkeypatch):
     monkeypatch.setattr(posting, "get_text", lambda url: f"<main><p>{LONG_POSTING}</p></main>")
-    assert manual.read_link("https://example.com/1") == LONG_POSTING
+    assert manual.read_link("https://example.com/1").text == LONG_POSTING
 
 
 @pytest.mark.parametrize("page", ["<p>Enable JavaScript to view this job.</p>", ""])
 def test_a_page_too_short_to_be_a_posting_reads_as_nothing(monkeypatch, page):
     monkeypatch.setattr(posting, "get_text", lambda url: page)
-    assert manual.read_link("https://example.com/1") == ""
+    assert manual.read_link("https://example.com/1").text == ""
 
 
 def test_a_link_that_fails_reads_as_nothing(monkeypatch):
@@ -60,12 +60,12 @@ def test_a_link_that_fails_reads_as_nothing(monkeypatch):
         raise FetchError("HTTP 403")
 
     monkeypatch.setattr(posting, "get_text", fail)
-    assert manual.read_link("https://example.com/1") == ""
+    assert manual.read_link("https://example.com/1").text == ""
 
 
 def test_no_link_reads_as_nothing_without_a_request(monkeypatch):
     monkeypatch.setattr(posting, "get_text", lambda url: pytest.fail("no request expected"))
-    assert manual.read_link("") == ""
+    assert manual.read_link("").text == ""
 
 
 def test_a_links_file_skips_blanks_comments_and_repeats():
