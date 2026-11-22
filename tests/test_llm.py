@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -342,13 +343,22 @@ def test_enrich_still_asks_for_materials_when_a_chunk_mixes_read_and_unread_form
 # ---------------------------------------------------------------- launching Windows CLI shims
 
 
+class Launches(list):
+    """The commands launched, in order, plus what each was sent on stdin."""
+
+    def __init__(self):
+        super().__init__()
+        self.stdin = []
+
+
 @pytest.fixture
 def launched(monkeypatch):
     """Backend.run as on Windows, with a fake subprocess.run that records each launch."""
-    calls = []
+    calls = Launches()
 
     def fake_run(command, **kw):
         calls.append(command)
+        calls.stdin.append(kw.get("input"))
         return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
 
     monkeypatch.setattr(llm, "WINDOWS", True)
@@ -374,35 +384,71 @@ def test_backend_runs_a_real_cmd_shim_from_a_folder_with_a_space(monkeypatch, tm
     shim = folder / "claude.cmd"
     shim.write_bytes(b"@echo off\r\necho %*\r\n")
     argv = [str(shim), "-p", "--tools", "Web Fetch (read only)"]
-    monkeypatch.setattr(llm.Backend, "_cmd", lambda self, web: (list(argv), True))
+    monkeypatch.setattr(llm.Backend, "_cmd", lambda self, web: list(argv))
     out = llm.Backend("claude").run("Classify these.")
     assert out.strip() == '-p --tools "Web Fetch (read only)"'
 
 
-def test_backend_will_not_put_a_prompt_on_a_cmd_shim_command_line(monkeypatch, launched):
+@pytest.mark.parametrize(
+    "kind, exe",
+    [
+        ("gemini-cli", r"C:\Program Files\nodejs\gemini.cmd"),
+        ("agy", r"C:\Program Files\agy\agy.cmd"),
+        ("agy", r"C:\agy\bin\agy.exe"),
+    ],
+)
+def test_gemini_sends_its_prompt_on_stdin_never_the_command_line(monkeypatch, launched, kind, exe):
     """cmd.exe ignores the \\" escaping, so a quote in a scraped posting would end the quoted
-    argument and leave what follows (& calc) as a live command."""
-    exe = r"C:\Program Files\nodejs\gemini.cmd"
-    monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", exe))
-    with pytest.raises(llm.LLMError, match="command line"):
-        llm.Backend("gemini").run('Fit? " & calc & "')
-    assert launched == []
+    argument and leave what follows (& calc) as a live command. No -p either: agy requires it
+    to carry the prompt, and refuses an empty one."""
+    prompt = 'Fit? " & calc & "\n100% %PATH%'
+    monkeypatch.setattr(llm, "_find_gemini", lambda: (kind, exe))
+    llm.Backend("gemini").run(prompt)
+    line = launched[0] if isinstance(launched[0], str) else " ".join(launched[0])
+    assert launched.stdin == [prompt]
+    assert "calc" not in line and "-p" not in line.split()
 
 
-def test_chain_moves_past_a_gemini_cmd_shim_to_the_next_backend(monkeypatch, launched):
+def test_gemini_takes_a_prompt_too_long_for_a_command_line(monkeypatch, launched):
+    prompt = "x" * 40_000  # Windows caps a command line at 32,767 characters
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", r"C:\npm\gemini.cmd"))
+    llm.Backend("gemini").run(prompt)
+    assert launched.stdin == [prompt]
+
+
+def test_chain_uses_a_gemini_cmd_shim_instead_of_skipping_it(monkeypatch, launched):
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", r"C:\npm\gemini.cmd"))
     monkeypatch.setattr(llm.shutil, "which", lambda name: rf"C:\npm\{name}.cmd")
     chain = llm.Chain.parse("gemini,claude")
     assert json.loads(chain.run("Fit?")) == {"ok": True}
-    assert len(launched) == 1 and "claude.cmd" in launched[0]
-    assert chain.failures == {"gemini": 1, "claude": 0}
+    assert len(launched) == 1 and "gemini.cmd" in launched[0]
+    assert chain.failures == {"gemini": 0, "claude": 0}
 
 
-def test_backend_still_passes_a_prompt_to_a_real_exe(monkeypatch, launched):
-    exe = r"C:\agy\bin\agy.exe"
-    monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", exe))
-    llm.Backend("gemini").run("Fit?")
-    assert (launched[0][0], launched[0][-1]) == (exe, "Fit?")
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe shims are Windows-only")
+def test_gemini_cmd_shim_gets_a_multiline_prompt_intact_on_stdin(monkeypatch, tmp_path):
+    folder = tmp_path / "Program Files" / "nodejs"
+    folder.mkdir(parents=True)
+    (folder / "stub.py").write_text(
+        "import pathlib, sys\n"
+        "here = pathlib.Path(__file__).parent\n"
+        "(here / 'stdin.bin').write_bytes(sys.stdin.buffer.read())\n"
+        "(here / 'args.txt').write_text(repr(sys.argv[1:]), encoding='utf-8')\n"
+        "print('{\"ok\": true}')\n",
+        encoding="utf-8",
+    )
+    shim = folder / "gemini.cmd"
+    shim.write_bytes(b'@echo off\r\n"%STUB_PYTHON%" "%~dp0stub.py" %*\r\n')
+    monkeypatch.setenv("STUB_PYTHON", sys.executable)
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", str(shim)))
+    prompt = 'Senior "AI" role & calc\n100% of %PATH% paid\n\nlast ^ line | > <\n'
+
+    assert json.loads(llm.Backend("gemini").run(prompt)) == {"ok": True}
+
+    # Python's text-mode stdin writes \n as \r\n on Windows; every other byte must match.
+    received = (folder / "stdin.bin").read_bytes().decode("utf-8")
+    assert received.replace("\r\n", "\n") == prompt
+    assert "calc" not in (folder / "args.txt").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
