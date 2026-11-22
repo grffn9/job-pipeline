@@ -433,3 +433,10 @@ def test_posting_chain_uses_only_backends_that_run_without_tools():
     assert llm.posting_chain(" NONE ") is None
     with pytest.raises(llm.LLMError, match="copilot or claude"):
         llm.posting_chain("copilot,gemini")
+
+
+def test_read_posting_lets_a_role_outside_ai_keep_its_own_category():
+    backend = PostingLLM({"is_posting": True, "category": "Data Engineering"})
+    assert llm.read_posting("We are hiring.", backend).category == "Data Engineering"
+    assert "'Applied AI/ML'" in backend.prompts[0]
+    assert "'Similar'" not in backend.prompts[0]  # a catch-all would swallow every other role

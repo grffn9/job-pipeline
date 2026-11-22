@@ -496,20 +496,19 @@ def test_a_missing_or_empty_links_file_is_an_error(batch, capsys, content):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
 def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
-    """macOS cuts a line typed into a plain terminal read at 1,024 bytes."""
+    """The real command in a pseudo-terminal: macOS cuts a line typed into a plain terminal
+    read at 1,024 bytes and loses its Enter, so the paste would never finish."""
     import pty
     import select
 
-    long_line = "x" * 3000
-    out_file = tmp_path / "pasted.txt"
-    code = (
-        "import pathlib, sys; from job_scan import manual; "
-        "text = manual._paste(print); "
-        f"pathlib.Path({str(out_file)!r}).write_text(text, encoding='utf-8')"
-    )
+    long_line = "x" * 1500 + "\t" + "y" * 1500
+    db_path = tmp_path / "jobs.db"
     fd, child_end = pty.openpty()
     child = subprocess.Popen(
-        [sys.executable, "-c", code],
+        [sys.executable, "-m", "job_scan.cli", "add", "--db", str(db_path)]
+        + ["--llm", "none", "--no-apply"],
+        cwd=tmp_path,
+        env={**os.environ, "JOB_SCAN_APPLICATIONS": str(tmp_path / "apps")},
         stdin=child_end,
         stdout=child_end,
         stderr=child_end,
@@ -517,45 +516,42 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
     )
     os.close(child_end)
     os.set_blocking(fd, False)
-    deadline = time.monotonic() + 15
-    seen = b""
+    deadline = time.monotonic() + 20
+    seen = bytearray()
 
-    def pump(data: bytes = b"") -> bool:
-        """Like a terminal window: send data while reading the echo, so neither side blocks.
-        False once the child has closed the terminal."""
-        nonlocal seen
+    def pump(data: bytes = b"") -> int:
+        """Like a terminal window: read the echo while sending, so neither side blocks."""
         ready, writable, _ = select.select([fd], [fd] if data else [], [], 0.05)
-        sent = 0
         try:
             if ready:
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    return False
-                seen += chunk
-            if writable:
-                sent = os.write(fd, data[:256])
-        except BlockingIOError:
-            pass
-        except OSError:  # EIO: the child closed the terminal
-            return False
-        pending[0] = data[sent:]
-        return True
+                seen.extend(os.read(fd, 4096))
+            return os.write(fd, data[:256]) if writable else 0
+        except (BlockingIOError, OSError):  # OSError: the child closed the terminal
+            return 0
 
-    pending = [b""]
-    try:
-        while b"Paste the posting" not in seen and time.monotonic() < deadline:
+    def answer(prompt: bytes, reply: bytes) -> None:
+        while prompt not in seen and time.monotonic() < deadline:
             pump()
-        for line in (long_line.encode() + b"\r", b"END\r"):
-            pending[0] = line
-            while pending[0] and time.monotonic() < deadline:
-                pump(pending[0])
-            time.sleep(0.1)
-        while time.monotonic() < deadline and pump():
-            if out_file.exists():
-                break
+        del seen[: seen.find(prompt) + len(prompt)]
+        while reply and time.monotonic() < deadline:
+            reply = reply[pump(reply) :]
+
+    try:
+        answer(b"Link", b"\r")
+        answer(b"Paste the posting", long_line.encode() + b"\r")
+        time.sleep(0.1)
+        answer(b"", b"END\r")
+        answer(b"Company", b"Acme\r")
+        answer(b"Title", b"ML Engineer\r")
+        answer(b"Location", b"\r")
+        answer(b"Category", b"\r")
+        while child.poll() is None and time.monotonic() < deadline:
+            pump()
     finally:
         child.kill()
         child.wait()
         os.close(fd)
-    assert out_file.exists(), "the paste never finished"
-    assert out_file.read_text(encoding="utf-8") == long_line
+    with JobDB(db_path, create=False) as db:
+        (row,) = db.list()
+    saved = tmp_path / "apps" / apply.packet_for(row) / apply.DESCRIPTION
+    assert long_line in saved.read_text(encoding="utf-8")

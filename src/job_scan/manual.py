@@ -87,7 +87,7 @@ def draft(link: str, text: str, backend: llm.Backend | llm.Chain | None) -> tupl
         except llm.NotAPosting:
             raise
         except llm.LLMError as e:
-            note = str(e)
+            note = llm.one_line(str(e))[:200]  # a CLI's error output, for one line on screen
     return _with_rules(job, text), note
 
 
@@ -172,7 +172,6 @@ def _allow_long_lines() -> None:
 
 def _paste(say: Callable[[str], None]) -> str:
     """The posting, pasted, or "" if you skip it."""
-    _allow_long_lines()
     say(f"Paste the posting, then type {PASTE_END} on its own line (or press Enter to skip).")
     while True:
         text = _read_paste()
@@ -235,6 +234,8 @@ def enter(
 ) -> Entry:
     """Gather one job: the link, its posting, a draft of its fields, then your corrections.
     known(link) finds a job already saved with that link, which ends the entry early."""
+    if interactive():
+        _allow_long_lines()
     link = clean_link(given.link)
     if not link and not given.posting and interactive():
         link = _ask_link()

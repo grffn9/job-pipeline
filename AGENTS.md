@@ -26,7 +26,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
-  runs claude/copilot locked down to one folder (headless or interactive).
+  runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
+  and checks a job entered with `job-scan add` (link, pasted posting, AI draft, batch files).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow

@@ -501,8 +501,8 @@ def read_posting(text: str, backend: Backend | Chain) -> Job:
         "- is_posting: false if the text is not a job posting (a sign-in page, an error, a "
         "list of jobs), else true.\n"
         "- company, title, location (the main place, like 'Boston, MA').\n"
-        f"- category: one of {list(CATEGORIES)} when it fits, else a short label of your own "
-        "for the kind of role.\n"
+        f"- category: one of {[c for c in CATEGORIES if c != 'Similar']} for an AI/ML role, "
+        "else a short label of your own for the kind of role, like 'Data Engineering'.\n"
         '- workplace: "remote", "hybrid" or "onsite".\n'
         "- deadline: the application deadline as YYYY-MM-DD if explicitly stated.\n"
         f"- materials: documents the applicant must submit, from: {', '.join(MATERIALS)}. "
