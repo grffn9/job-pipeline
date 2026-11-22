@@ -13,7 +13,7 @@ import urllib.request
 import zlib
 from html import unescape
 from html.parser import HTMLParser
-from http.client import IncompleteRead
+from http.client import BadStatusLine, IncompleteRead
 
 import truststore
 
@@ -78,6 +78,10 @@ def _request(
             if attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))
                 continue
+        # Must follow the clause above: RemoteDisconnected is a BadStatusLine and a ConnectionError,
+        # and a hang-up is worth retrying. The name alone, as these carry raw server bytes.
+        except BadStatusLine as e:
+            raise FetchError(f"Malformed reply from {url}: {type(e).__name__}") from e
     raise FetchError(f"Could not reach {url}: {last}")
 
 

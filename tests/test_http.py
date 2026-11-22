@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import threading
 import urllib.request
@@ -21,6 +22,10 @@ _BAD_GZIP = {
 
 class _Short(bytes):
     """A body cut off mid-send: Content-Length promises more, then the connection closes."""
+
+
+class _Raw(bytes):
+    """Bytes sent as the whole reply, for responses a well-behaved server would never write."""
 
 
 class Site:
@@ -44,6 +49,11 @@ def site(monkeypatch):
             sent = self.rfile.read(length)
             server.site.requests.append(({k.lower(): v for k, v in self.headers.items()}, sent))
             body, encoding = server.site.next_reply()
+            if isinstance(body, _Raw):
+                with contextlib.suppress(OSError):  # the client may hang up mid-send
+                    self.wfile.write(body)
+                self.close_connection = True
+                return
             self.send_response(200)
             if encoding:
                 self.send_header("Content-Encoding", encoding)
@@ -164,3 +174,19 @@ def test_a_body_that_stays_short_raises_fetch_error(site):
     with pytest.raises(FetchError, match="IncompleteRead"):
         get_text(site.url)
     assert len(site.requests) == 3
+
+
+def test_a_garbage_status_line_fails_without_retrying(site):
+    site.replies = [(_Raw(b"NOT HTTP AT ALL\r\n\r\n"), None)]
+
+    with pytest.raises(FetchError, match="BadStatusLine") as caught:
+        get_text(site.url)
+    assert len(site.requests) == 1
+    assert "NOT HTTP" not in str(caught.value)  # server bytes stay out of logs and terminals
+
+
+def test_a_hang_up_before_any_reply_is_still_retried(site):
+    site.replies = [(_Raw(b""), None), (b"<p>page</p>", None)]
+
+    assert get_text(site.url) == "<p>page</p>"
+    assert len(site.requests) == 2
