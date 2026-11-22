@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -14,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .llm import LLMError, launch_command
+from .llm import LLMError, check_model, launch_command
 
 WINDOWS = os.name == "nt"
 AGENT_BACKENDS = ("claude", "copilot")
@@ -39,7 +38,6 @@ LINE_UNSAFE = '"%^&|<>'
 LINE_LIMIT = 2000
 KILL_WAIT = 10  # seconds to wait for a killed agent to be reaped
 WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
-MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
 
 
 @dataclass(frozen=True)
@@ -58,10 +56,7 @@ def parse(spec: str, model: str | None = None) -> AgentSpec:
     if name not in AGENT_BACKENDS or "," in spec:
         raise LLMError(f"apply runs claude or copilot, not '{spec}'")
     model = m or model
-    # The model lands in argv (through `cmd /c` on Windows), so it must not carry a flag or
-    # shell syntax that would loosen the lockdown.
-    if model and not MODEL_RE.fullmatch(model):
-        raise LLMError(f"bad model name '{model}'")
+    check_model(model)  # a flag or shell syntax here would loosen the lockdown
     return AgentSpec(name, model)
 
 

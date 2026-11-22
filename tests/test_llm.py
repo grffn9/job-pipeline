@@ -373,11 +373,10 @@ def test_backend_runs_a_real_cmd_shim_from_a_folder_with_a_space(monkeypatch, tm
     folder.mkdir(parents=True)
     shim = folder / "claude.cmd"
     shim.write_bytes(b"@echo off\r\necho %*\r\n")
-    monkeypatch.setattr(llm.shutil, "which", lambda name: str(shim))
-    out = llm.Backend("claude", model="opus (1 m)").run("Classify these.")
-    assert out.strip() == (
-        '-p --output-format text --no-session-persistence --tools "" --model "opus (1 m)"'
-    )
+    argv = [str(shim), "-p", "--tools", "Web Fetch (read only)"]
+    monkeypatch.setattr(llm.Backend, "_cmd", lambda self, web: (list(argv), True))
+    out = llm.Backend("claude").run("Classify these.")
+    assert out.strip() == '-p --tools "Web Fetch (read only)"'
 
 
 def test_backend_will_not_put_a_prompt_on_a_cmd_shim_command_line(monkeypatch, launched):
@@ -404,3 +403,29 @@ def test_backend_still_passes_a_prompt_to_a_real_exe(monkeypatch, launched):
     monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", exe))
     llm.Backend("gemini").run("Fit?")
     assert (launched[0][0], launched[0][-1]) == (exe, "Fit?")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "opus&whoami",
+        'opus"&whoami',
+        "a|b",
+        "a^b",
+        "%PATH%",
+        "x y",
+        "--dangerously-skip-permissions",
+    ],
+)
+def test_chain_rejects_a_model_cmd_exe_or_the_cli_would_mangle(launched, model):
+    """--model and --llm name:model reach a shim's command line, unquoted if they have no space."""
+    with pytest.raises(llm.LLMError, match="bad model name"):
+        llm.Chain.parse("claude", model)
+    with pytest.raises(llm.LLMError, match="bad model name"):
+        llm.Chain.parse(f"copilot:{model}")
+    assert launched == []
+
+
+@pytest.mark.parametrize("model", [*llm.DEFAULT_MODELS.values(), "opus", "claude-opus-4-6[1m]"])
+def test_chain_accepts_the_usual_model_names(model):
+    assert llm.Chain.parse("claude", model).backends[0].model == model

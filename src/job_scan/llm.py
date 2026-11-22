@@ -45,6 +45,14 @@ DEFAULT_CHAIN = "copilot,gemini,claude"  # Claude last: only used when the other
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 ARGV_PROMPT_LIMIT = 30_000  # Windows caps a command line at 32,767 characters
 WINDOWS = os.name == "nt"
+MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
+
+
+def check_model(model: str | None) -> None:
+    """The model lands in argv (through `cmd /c` on Windows), so it must not carry a flag or
+    shell syntax."""
+    if model and not MODEL_RE.fullmatch(model):
+        raise LLMError(f"bad model name '{model}'")
 
 
 def _find_gemini() -> tuple[str, str] | None:
@@ -88,6 +96,9 @@ class Backend:
     name: str  # copilot | gemini | claude
     model: str | None = None
     timeout: int = 600
+
+    def __post_init__(self) -> None:
+        check_model(self.model)
 
     @property
     def supports_web(self) -> bool:
