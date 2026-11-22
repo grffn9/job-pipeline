@@ -18,6 +18,12 @@ _BAD_GZIP = {
     "corrupt-stream": _PAGE[:10] + b"\xff" * 20,
     "truncated": _PAGE[:-12],
 }
+_HUGE = b"a" * 70_000  # past http.client's 65,536-byte line limit
+_LONG_LINES = {
+    "status": b"HTTP/1.1 200 " + _HUGE + b"\r\n\r\n",
+    "header": b"HTTP/1.1 200 OK\r\nX-Long: " + _HUGE + b"\r\n\r\n",
+    "chunk-size": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + _HUGE + b"\r\n",
+}
 
 
 class _Short(bytes):
@@ -183,6 +189,15 @@ def test_a_garbage_status_line_fails_without_retrying(site):
         get_text(site.url)
     assert len(site.requests) == 1
     assert "NOT HTTP" not in str(caught.value)  # server bytes stay out of logs and terminals
+
+
+@pytest.mark.parametrize("reply", _LONG_LINES.values(), ids=_LONG_LINES.keys())
+def test_an_oversized_line_fails_without_retrying(site, reply):
+    site.replies = [(_Raw(reply), None)]
+
+    with pytest.raises(FetchError, match="LineTooLong"):
+        get_text(site.url)
+    assert len(site.requests) == 1
 
 
 def test_a_hang_up_before_any_reply_is_still_retried(site):
