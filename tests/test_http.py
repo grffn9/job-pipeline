@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import threading
 import urllib.request
+from http.client import InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -17,10 +19,26 @@ _BAD_GZIP = {
     "corrupt-stream": _PAGE[:10] + b"\xff" * 20,
     "truncated": _PAGE[:-12],
 }
+_HUGE = b"a" * 70_000  # past http.client's 65,536-byte line limit
+_CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+_LONG_LINES = {
+    "status": b"HTTP/1.1 200 " + _HUGE + b"\r\n\r\n",
+    "header": b"HTTP/1.1 200 OK\r\nX-Long: " + _HUGE + b"\r\n\r\n",
+    "chunk-size": _CHUNKED + _HUGE + b"\r\n",
+}
+_TOO_MANY = {  # past http.client's limit of 100 of each; valid replies apart from the count
+    "headers": b"HTTP/1.1 200 OK\r\n" + b"X-A: 1\r\n" * 200 + b"\r\n",
+    "trailers": _CHUNKED + b"0\r\n" + b"X-T: 1\r\n" * 200 + b"\r\n",
+    "interim-responses": b"HTTP/1.1 100 Continue\r\n\r\n" * 200 + b"HTTP/1.1 200 OK\r\n\r\n",
+}
 
 
 class _Short(bytes):
     """A body cut off mid-send: Content-Length promises more, then the connection closes."""
+
+
+class _Raw(bytes):
+    """Bytes sent as the whole reply, for responses a well-behaved server would never write."""
 
 
 class Site:
@@ -44,6 +62,11 @@ def site(monkeypatch):
             sent = self.rfile.read(length)
             server.site.requests.append(({k.lower(): v for k, v in self.headers.items()}, sent))
             body, encoding = server.site.next_reply()
+            if isinstance(body, _Raw):
+                with contextlib.suppress(OSError):  # the client may hang up mid-send
+                    self.wfile.write(body)
+                self.close_connection = True
+                return
             self.send_response(200)
             if encoding:
                 self.send_header("Content-Encoding", encoding)
@@ -164,3 +187,57 @@ def test_a_body_that_stays_short_raises_fetch_error(site):
     with pytest.raises(FetchError, match="IncompleteRead"):
         get_text(site.url)
     assert len(site.requests) == 3
+
+
+def test_a_garbage_status_line_fails_without_retrying(site):
+    site.replies = [(_Raw(b"NOT HTTP AT ALL\r\n\r\n"), None)]
+
+    with pytest.raises(FetchError, match="BadStatusLine") as caught:
+        get_text(site.url)
+    assert len(site.requests) == 1
+    assert "NOT HTTP" not in str(caught.value)  # server bytes stay out of logs and terminals
+
+
+@pytest.mark.parametrize("reply", _LONG_LINES.values(), ids=_LONG_LINES.keys())
+def test_an_oversized_line_fails_without_retrying(site, reply):
+    site.replies = [(_Raw(reply), None)]
+
+    with pytest.raises(FetchError, match="LineTooLong"):
+        get_text(site.url)
+    assert len(site.requests) == 1
+
+
+def test_an_unknown_http_version_fails_without_retrying(site):
+    site.replies = [(_Raw(b"HTTP/9.9 200 OK\r\n\r\n"), None)]
+
+    with pytest.raises(FetchError, match="UnknownProtocol"):
+        get_text(site.url)
+    assert len(site.requests) == 1
+
+
+@pytest.mark.parametrize("reply", _TOO_MANY.values(), ids=_TOO_MANY.keys())
+def test_a_reply_past_a_count_limit_fails_without_retrying(site, reply):
+    site.replies = [(_Raw(reply), None)]
+
+    try:
+        get_text(site.url)
+    except FetchError as e:
+        assert "got more than 100" in str(e)
+    else:
+        pytest.skip("this Python release does not enforce this limit")
+    assert len(site.requests) == 1
+
+
+def test_an_invalid_url_stays_a_caller_error(site):
+    site.replies = [(b"<p>page</p>", None)]
+
+    with pytest.raises(InvalidURL):
+        get_text(f"{site.url}not a path")
+    assert site.requests == []
+
+
+def test_a_hang_up_before_any_reply_is_still_retried(site):
+    site.replies = [(_Raw(b""), None), (b"<p>page</p>", None)]
+
+    assert get_text(site.url) == "<p>page</p>"
+    assert len(site.requests) == 2
