@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import subprocess
@@ -544,6 +545,63 @@ def test_agy_folder_is_removed_after_a_timeout(monkeypatch):
     with pytest.raises(llm.LLMError, match="timed out"):
         llm.Backend("gemini").run("Fit?")
     assert folders and not folders[0].exists()
+
+
+@pytest.fixture
+def agy_setup_fails(monkeypatch, tmp_path):
+    """Returns fail(step), which breaks one setup step, and records every CLI launch. The error
+    text says "not found", which Chain.run would read as a missing CLI if it were passed on."""
+    launches = []
+
+    def fake_run(command, **kw):
+        launches.append(command)
+        return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
+
+    def fail(step):
+        def refuse(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "temp volume not found")
+
+        real_write = Path.write_text
+
+        def write_text(self, *args, **kwargs):
+            if self.name.endswith(step):
+                refuse()
+            return real_write(self, *args, **kwargs)
+
+        if step == "folder":
+            monkeypatch.setattr(llm.tempfile, "TemporaryDirectory", refuse)
+        elif step == "mkdir":
+            monkeypatch.setattr(llm.Path, "mkdir", refuse)
+        else:
+            monkeypatch.setattr(llm.Path, "write_text", write_text)
+
+    monkeypatch.setattr(llm.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", "/opt/bin/agy"))
+    monkeypatch.setattr(llm.shutil, "which", lambda name: f"/opt/bin/{name}")
+    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    fail.launches = launches
+    return fail
+
+
+@pytest.mark.parametrize("step", ["folder", "mkdir", ".md", "agy-settings.json"])
+def test_agy_setup_failure_is_an_llm_error_and_never_launches(agy_setup_fails, tmp_path, step):
+    agy_setup_fails(step)
+    with pytest.raises(llm.LLMError, match="ENOSPC") as caught:
+        llm.Backend("gemini").run("Fit?")
+    assert "not found" not in str(caught.value)
+    assert agy_setup_fails.launches == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_chain_moves_on_from_an_agy_setup_failure_and_keeps_agy(agy_setup_fails):
+    """A full temp volume can clear, so agy is tried again rather than dropped as missing."""
+    agy_setup_fails("folder")
+    chain = llm.Chain.parse("gemini,claude")
+    for _ in range(2):
+        assert json.loads(chain.run("Fit?")) == {"ok": True}
+    assert [command[0] for command in agy_setup_fails.launches] == ["/opt/bin/claude"] * 2
+    assert chain.calls == {"gemini": 2, "claude": 2}
+    assert chain.failures == {"gemini": 2, "claude": 0}
 
 
 def test_chain_falls_through_when_agy_cannot_load_the_no_tools_agent(monkeypatch):

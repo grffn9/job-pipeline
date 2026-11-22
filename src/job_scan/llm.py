@@ -10,6 +10,7 @@ Jobs where a model beats regex:
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -98,17 +99,29 @@ def _agy_workspace() -> Iterator[str]:
 
     agy's print mode runs tools without asking, and prompts carry scraped postings. The settings
     file sits one level up, outside the workspace, and is passed by relative path so that no
-    temp-folder characters reach a cmd.exe command line.
+    temp-folder characters reach a cmd.exe command line. A failed setup is an LLMError, so agy
+    never launches without them and the chain moves on.
     """
-    with tempfile.TemporaryDirectory(prefix="job-scan-agy-", ignore_cleanup_errors=True) as root:
-        work = Path(root) / "work"
-        agents = work / ".agents" / "agents"
-        agents.mkdir(parents=True)
-        (agents / f"{AGY_AGENT}.md").write_text(AGY_AGENT_FILE, encoding="utf-8", newline="\n")
-        (Path(root) / "agy-settings.json").write_text(
-            json.dumps({"permissions": {"deny": AGY_DENY}}), encoding="utf-8"
-        )
-        yield str(work)
+    ready = False
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="job-scan-agy-", ignore_cleanup_errors=True
+        ) as root:
+            work = Path(root) / "work"
+            agents = work / ".agents" / "agents"
+            agents.mkdir(parents=True)
+            (agents / f"{AGY_AGENT}.md").write_text(AGY_AGENT_FILE, encoding="utf-8", newline="\n")
+            (Path(root) / "agy-settings.json").write_text(
+                json.dumps({"permissions": {"deny": AGY_DENY}}), encoding="utf-8"
+            )
+            ready = True
+            yield str(work)
+    except OSError as e:
+        if ready:  # raised while running agy, not by this setup
+            raise
+        # Only the code: OSError text can say "not found", which Chain reads as a missing CLI.
+        code = errno.errorcode.get(e.errno, type(e).__name__)
+        raise LLMError(f"could not set up agy's no-tools folder ({code})") from e
 
 
 def launch_command(argv: list[str]) -> str | list[str]:
