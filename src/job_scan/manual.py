@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-from . import posting
+from . import comp, llm, match, posting
 from .apply import MIN_POSTING
+from .db import parse_date
+from .models import Job
 
 
 class EntryError(ValueError):
@@ -38,6 +40,43 @@ def read_link(link: str) -> str:
         return ""
     text = posting.page_text(link).strip()
     return text if len(text) >= MIN_POSTING else ""
+
+
+def _with_rules(job: Job, text: str) -> Job:
+    """job with what the rule-based parsers read from the posting: they win over the model
+    wherever they can tell, as in a scan, and the model's materials only add to theirs."""
+    materials = match.rule_materials(text)
+    for m in job.materials:
+        if not any(x.split(" (")[0] == m for x in materials):
+            materials.append(m)
+    job.materials = materials
+    if not text:
+        return job
+    if deadline := parse_date(match.rule_deadline(text)):
+        job.deadline = deadline.isoformat()
+    rule = match.clearance_status(text)
+    if (rule != "unclear" and match.mentions_clearance(text)) or not job.clearance:
+        job.clearance = rule
+    pays = comp.parse_pay(text)
+    if pay := comp.choose(pays, [job.location] if job.location else []):
+        job.pays, job.pay = pays, pay
+    return job
+
+
+def draft(link: str, text: str, backend: llm.Backend | llm.Chain | None) -> tuple[Job, str]:
+    """A job drafted from its posting text, and why the AI step gave nothing ("" if it ran or
+    was off). The rules still fill what they can without it. llm.NotAPosting passes through,
+    so the caller can ask for the posting instead."""
+    job, note = Job("", "", link), ""
+    if text and backend is not None:
+        try:
+            job = llm.read_posting(text, backend)
+            job.url = link
+        except llm.NotAPosting:
+            raise
+        except llm.LLMError as e:
+            note = str(e)
+    return _with_rules(job, text), note
 
 
 def parse_links(text: str) -> list[str]:
