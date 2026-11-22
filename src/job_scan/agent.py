@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -14,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .llm import LLMError
+from .llm import LLMError, check_model, launch_command
 
 WINDOWS = os.name == "nt"
 AGENT_BACKENDS = ("claude", "copilot")
@@ -39,7 +38,6 @@ LINE_UNSAFE = '"%^&|<>'
 LINE_LIMIT = 2000
 KILL_WAIT = 10  # seconds to wait for a killed agent to be reaped
 WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
-MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
 
 
 @dataclass(frozen=True)
@@ -58,10 +56,7 @@ def parse(spec: str, model: str | None = None) -> AgentSpec:
     if name not in AGENT_BACKENDS or "," in spec:
         raise LLMError(f"apply runs claude or copilot, not '{spec}'")
     model = m or model
-    # The model lands in argv (through `cmd /c` on Windows), so it must not carry a flag or
-    # shell syntax that would loosen the lockdown.
-    if model and not MODEL_RE.fullmatch(model):
-        raise LLMError(f"bad model name '{model}'")
+    check_model(model)  # a flag or shell syntax here would loosen the lockdown
     return AgentSpec(name, model)
 
 
@@ -132,22 +127,6 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     return [exe, line, "--restricted", "--strict-mcp-config", *_claude_allow(), *_model(spec)]
 
 
-def _launch(argv: list[str]) -> str | list[str]:
-    """npm installs Windows CLIs as .cmd/.ps1 shims, which can't be exec'd directly.
-
-    A .cmd goes to cmd as one string, wrapped in a pair of quotes that /s strips: given a list,
-    `cmd /c` strips the first and last quote of the whole line, which breaks a quoted shim path
-    (C:\\Program Files) and a quoted argument such as Bash(uv run --no-project:*). /d skips
-    the registry's AutoRun commands.
-    """
-    exe = argv[0].lower()
-    if not WINDOWS or not exe.endswith((".cmd", ".bat", ".ps1")):
-        return list(argv)
-    if exe.endswith(".ps1"):
-        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *argv]
-    return f'cmd.exe /d /s /c "{subprocess.list2cmdline(argv)}"'
-
-
 def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The agent's environment: ours minus JOB_SCAN_* and PROMPTS_DIR, so nothing points it at
     the real job database, prefs or prompt files outside its folder. (Case-insensitive, since
@@ -190,7 +169,7 @@ def run_headless(
     prompt_path.write_text(prompt, encoding="utf-8", newline="")
     with prompt_path.open("rb") as stdin, out_path.open("wb") as out, err_path.open("wb") as err:
         proc = subprocess.Popen(
-            _launch(argv),
+            launch_command(argv),
             cwd=cwd,
             env=child_env() if env is None else dict(env),
             stdin=stdin,
@@ -353,7 +332,9 @@ def run_interactive(argv: list[str], cwd: Path, env: Mapping[str, str] | None = 
     us as well as the agent, which uses it to interrupt its current turn, so we keep waiting
     instead of dying and leaving the session orphaned.
     """
-    proc = subprocess.Popen(_launch(argv), cwd=cwd, env=child_env() if env is None else dict(env))
+    proc = subprocess.Popen(
+        launch_command(argv), cwd=cwd, env=child_env() if env is None else dict(env)
+    )
     while True:
         try:
             return proc.wait()

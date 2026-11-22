@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import subprocess
 
 import pytest
 
@@ -336,6 +338,98 @@ def test_enrich_still_asks_for_materials_when_a_chunk_mixes_read_and_unread_form
     reply = [{"id": n, "materials": ["Resume", "Transcript"]} for n in (0, 1)]
     llm.enrich([read, unread], FakeBackend(reply))
     assert (read.materials, unread.materials) == (["Resume"], ["Resume", "Transcript"])
+
+
+# ---------------------------------------------------------------- launching Windows CLI shims
+
+
+@pytest.fixture
+def launched(monkeypatch):
+    """Backend.run as on Windows, with a fake subprocess.run that records each launch."""
+    calls = []
+
+    def fake_run(command, **kw):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
+
+    monkeypatch.setattr(llm, "WINDOWS", True)
+    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    return calls
+
+
+def test_backend_launches_a_cmd_shim_as_one_quoted_cmd_line(monkeypatch, launched):
+    exe = r"C:\Program Files\nodejs\claude.cmd"
+    monkeypatch.setattr(llm.shutil, "which", lambda name: exe)
+    llm.Backend("claude", model="opus").run("Classify these.")
+    assert launched == [
+        f'cmd.exe /d /s /c ""{exe}" -p --output-format text --no-session-persistence '
+        '--tools "" --model opus"'
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe shims are Windows-only")
+def test_backend_runs_a_real_cmd_shim_from_a_folder_with_a_space(monkeypatch, tmp_path):
+    """Arguments with spaces and parentheses come back from %* as the shim was given them."""
+    folder = tmp_path / "Program Files" / "nodejs"
+    folder.mkdir(parents=True)
+    shim = folder / "claude.cmd"
+    shim.write_bytes(b"@echo off\r\necho %*\r\n")
+    argv = [str(shim), "-p", "--tools", "Web Fetch (read only)"]
+    monkeypatch.setattr(llm.Backend, "_cmd", lambda self, web: (list(argv), True))
+    out = llm.Backend("claude").run("Classify these.")
+    assert out.strip() == '-p --tools "Web Fetch (read only)"'
+
+
+def test_backend_will_not_put_a_prompt_on_a_cmd_shim_command_line(monkeypatch, launched):
+    """cmd.exe ignores the \\" escaping, so a quote in a scraped posting would end the quoted
+    argument and leave what follows (& calc) as a live command."""
+    exe = r"C:\Program Files\nodejs\gemini.cmd"
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", exe))
+    with pytest.raises(llm.LLMError, match="command line"):
+        llm.Backend("gemini").run('Fit? " & calc & "')
+    assert launched == []
+
+
+def test_chain_moves_past_a_gemini_cmd_shim_to_the_next_backend(monkeypatch, launched):
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("gemini-cli", r"C:\npm\gemini.cmd"))
+    monkeypatch.setattr(llm.shutil, "which", lambda name: rf"C:\npm\{name}.cmd")
+    chain = llm.Chain.parse("gemini,claude")
+    assert json.loads(chain.run("Fit?")) == {"ok": True}
+    assert len(launched) == 1 and "claude.cmd" in launched[0]
+    assert chain.failures == {"gemini": 1, "claude": 0}
+
+
+def test_backend_still_passes_a_prompt_to_a_real_exe(monkeypatch, launched):
+    exe = r"C:\agy\bin\agy.exe"
+    monkeypatch.setattr(llm, "_find_gemini", lambda: ("agy", exe))
+    llm.Backend("gemini").run("Fit?")
+    assert (launched[0][0], launched[0][-1]) == (exe, "Fit?")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "opus&whoami",
+        'opus"&whoami',
+        "a|b",
+        "a^b",
+        "%PATH%",
+        "x y",
+        "--dangerously-skip-permissions",
+    ],
+)
+def test_chain_rejects_a_model_cmd_exe_or_the_cli_would_mangle(launched, model):
+    """--model and --llm name:model reach a shim's command line, unquoted if they have no space."""
+    with pytest.raises(llm.LLMError, match="bad model name"):
+        llm.Chain.parse("claude", model)
+    with pytest.raises(llm.LLMError, match="bad model name"):
+        llm.Chain.parse(f"copilot:{model}")
+    assert launched == []
+
+
+@pytest.mark.parametrize("model", [*llm.DEFAULT_MODELS.values(), "opus", "claude-opus-4-6[1m]"])
+def test_chain_accepts_the_usual_model_names(model):
+    assert llm.Chain.parse("claude", model).backends[0].model == model
 
 
 # --- read_posting: the fields of one pasted or linked posting (`job-scan add`) ---

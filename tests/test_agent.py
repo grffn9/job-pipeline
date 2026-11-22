@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import agent
+from job_scan import agent, llm
 from job_scan.llm import LLMError
 
 # ---------------------------------------------------------------- parse
@@ -222,8 +222,8 @@ def test_interactive_rejects_a_line_cmd_exe_or_the_cli_would_mangle(on_path, bac
 def test_launch_runs_cmd_shims_as_one_quoted_cmd_line(monkeypatch, exe, want):
     """/s makes cmd strip only the outer pair of quotes, so a quoted exe path (a space in it)
     and quoted arguments survive; a list would let cmd strip the wrong ones."""
-    monkeypatch.setattr(agent, "WINDOWS", True)
-    assert agent._launch([exe, "-p", "Bash(uv run:*)"]) == want
+    monkeypatch.setattr(llm, "WINDOWS", True)
+    assert llm.launch_command([exe, "-p", "Bash(uv run:*)"]) == want
 
 
 @pytest.mark.parametrize(
@@ -237,13 +237,13 @@ def test_launch_runs_cmd_shims_as_one_quoted_cmd_line(monkeypatch, exe, want):
     ],
 )
 def test_launch_runs_other_windows_exes_as_a_list(monkeypatch, exe, prefix):
-    monkeypatch.setattr(agent, "WINDOWS", True)
-    assert agent._launch([exe, "-p"]) == [*prefix, exe, "-p"]
+    monkeypatch.setattr(llm, "WINDOWS", True)
+    assert llm.launch_command([exe, "-p"]) == [*prefix, exe, "-p"]
 
 
 def test_launch_leaves_argv_alone_off_windows(monkeypatch):
-    monkeypatch.setattr(agent, "WINDOWS", False)
-    assert agent._launch(["/usr/bin/claude.cmd", "-p"]) == ["/usr/bin/claude.cmd", "-p"]
+    monkeypatch.setattr(llm, "WINDOWS", False)
+    assert llm.launch_command(["/usr/bin/claude.cmd", "-p"]) == ["/usr/bin/claude.cmd", "-p"]
 
 
 def test_child_env_hides_job_scan_settings_and_the_prompts_folder():

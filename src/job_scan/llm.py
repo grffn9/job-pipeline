@@ -46,6 +46,15 @@ BACKENDS = ("copilot", "gemini", "claude")
 DEFAULT_CHAIN = "copilot,gemini,claude"  # Claude last: only used when the others fail
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 ARGV_PROMPT_LIMIT = 30_000  # Windows caps a command line at 32,767 characters
+WINDOWS = os.name == "nt"
+MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
+
+
+def check_model(model: str | None) -> None:
+    """The model lands in argv (through `cmd /c` on Windows), so it must not carry a flag or
+    shell syntax."""
+    if model and not MODEL_RE.fullmatch(model):
+        raise LLMError(f"bad model name '{model}'")
 
 
 def _find_gemini() -> tuple[str, str] | None:
@@ -64,11 +73,34 @@ def _find_gemini() -> tuple[str, str] | None:
     return ("gemini-cli", gem) if gem else None
 
 
+def launch_command(argv: list[str]) -> str | list[str]:
+    """What to hand subprocess to run `argv`: npm installs Windows CLIs as .cmd/.ps1 shims,
+    which can't be exec'd directly.
+
+    A .cmd goes to cmd as one string, wrapped in a pair of quotes that /s strips: given a list,
+    `cmd /c` strips the first and last quote of the whole line, which breaks a quoted shim path
+    (C:\\Program Files) and a quoted argument such as Bash(uv run --no-project:*). /d skips
+    the registry's AutoRun commands.
+    """
+    if _runs_through_cmd(argv[0]):
+        return f'cmd.exe /d /s /c "{subprocess.list2cmdline(argv)}"'
+    if WINDOWS and argv[0].lower().endswith(".ps1"):
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *argv]
+    return list(argv)
+
+
+def _runs_through_cmd(exe: str) -> bool:
+    return WINDOWS and exe.lower().endswith((".cmd", ".bat"))
+
+
 @dataclass
 class Backend:
     name: str  # copilot | gemini | claude
     model: str | None = None
     timeout: int = 600
+
+    def __post_init__(self) -> None:
+        check_model(self.model)
 
     @property
     def supports_web(self) -> bool:
@@ -115,18 +147,17 @@ class Backend:
         if not via_stdin:
             if len(prompt) > ARGV_PROMPT_LIMIT:
                 raise LLMError(f"prompt too long for {self.name} ({len(prompt)} chars)")
+            # Prompts carry scraped postings, and cmd.exe would run what a stray quote exposes.
+            if _runs_through_cmd(cmd[0]):
+                raise LLMError(
+                    f"{self.name} is a .cmd/.bat shim that takes its prompt on the command line, "
+                    "which cmd.exe can't quote safely"
+                )
             cmd.append(prompt)
             stdin = None
-        exe = cmd[0]
-        if os.name == "nt" and exe.lower().endswith((".cmd", ".bat", ".ps1")):
-            cmd = (
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *cmd]
-                if exe.lower().endswith(".ps1")
-                else ["cmd", "/c", *cmd]
-            )
         try:
             proc = subprocess.run(
-                cmd,
+                launch_command(cmd),
                 input=stdin,
                 capture_output=True,
                 text=True,
