@@ -660,7 +660,9 @@ def _wants_packet(args) -> bool:
         return False
 
 
-def _add_link(db: JobDB, link: str, args, setup: dict, backend) -> tuple[str, dict | None]:
+def _add_link(
+    db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings
+) -> tuple[str, dict | None]:
     """Add one link of a batch: ("added", its row), ("known", None) or ("failed", None)."""
     shown = llm.one_line(link)
     try:
@@ -668,7 +670,7 @@ def _add_link(db: JobDB, link: str, args, setup: dict, backend) -> tuple[str, di
         if (row := db.find_exact(link, "", "")) is not None:
             _print(f"  = {shown}: already saved as job #{row['id']}")
             return "known", None
-        entry = manual.from_link(link, backend)
+        entry = manual.from_link(link, backend, listings)
     except manual.EntryError as e:
         _print(f"  ✗ {shown}: {e}")
         return "failed", None
@@ -701,10 +703,11 @@ def _add_batch(args, setup: dict, backend) -> int:
     links = manual.read_links_file(Path(args.file))
     counts: Counter[str] = Counter()
     rows: list[dict] = []
+    listings = posting.Listings()
     with _open_db(args, backup=True) as db:
         try:
             for link in links:
-                result, row = _add_link(db, link, args, setup, backend)
+                result, row = _add_link(db, link, args, setup, backend, listings)
                 counts[result] += 1
                 rows += [row] if row else []
         except KeyboardInterrupt:

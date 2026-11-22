@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import re
+from urllib.parse import quote, unquote
+
 from .. import comp, forms
 from ..http import FetchError, get_json, html_to_text, post_json
 from ..location import _COUNTRY_NAMES, _key
 from ..models import Job
-from . import Source
+from . import UUID_RE, Source
 
 _WORKPLACES = {"Remote": "remote", "Hybrid": "hybrid", "OnSite": "onsite"}
+_ORG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]*")  # a board's name may have spaces
 
 
 def _country(address: dict | None) -> str:
@@ -104,9 +108,11 @@ def _fields(data: object) -> list[forms.Field] | None:
 def form(job: Job, params: dict) -> list[forms.Field] | None:
     """The application form's fields (one request), or None when there is none to read."""
     posting_id = job.job_id.rsplit(":", 1)[-1]
+    # org is URL-encoded for fetch() ("Acme%20AI"); this API wants the plain name.
+    org = unquote(params["org"])
     body = {
         "operationName": "ApiJobPosting",
-        "variables": {"organizationHostedJobsPageName": params["org"], "jobPostingId": posting_id},
+        "variables": {"organizationHostedJobsPageName": org, "jobPostingId": posting_id},
         "query": _FORM_QUERY,
     }
     try:
@@ -122,4 +128,16 @@ def details(job: Job, params: dict) -> None:
         job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
 
 
-SOURCE = Source("ashby", fetch, ("org",), details=details, form=form)
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """The org and posting from a posting's link or its application page's. The org is kept
+    URL-encoded, as in sources.yaml, so the job id matches what fetch() gives it."""
+    if host != "jobs.ashbyhq.com" or len(path) < 2 or path[2:] not in ([], ["application"]):
+        return None
+    name, posting_id = path[0], path[1].lower()
+    if not _ORG_RE.fullmatch(name) or not UUID_RE.fullmatch(posting_id):
+        return None
+    org = quote(name, safe="")
+    return {"org": org}, f"ashby:{org}:{posting_id}"
+
+
+SOURCE = Source("ashby", fetch, ("org",), details=details, form=form, link=link)
