@@ -526,6 +526,35 @@ def packet_for(row: dict) -> str:
     return packet_name(row["id"], row.get("company") or "", row.get("title") or "")
 
 
+def _write_posting(path: Path, row: dict, body: str, fetched_on: date | None) -> None:
+    """job_description.md: the header, the fetched marker when job-scan read the body itself
+    (a later run may refresh that copy; one without the marker is yours and is kept), the body."""
+    header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
+    if fetched_on is not None:
+        day = fetched_on.isoformat()
+        header += f"<!-- job-scan: fetched {day} sha256={_digest(body)} -->\n\n"
+    path.write_text(f"{header}{body}\n", encoding="utf-8")
+
+
+def save_posting(
+    row: dict,
+    text: str,
+    applications: Path,
+    *,
+    fetched: bool = False,
+    today: date | None = None,
+) -> Path:
+    """Save a job's posting in its packet folder before any build, for `job-scan add`: text
+    you pasted is kept by every later build; with fetched, it is job-scan's own copy of the
+    page, refreshed when the page still reads. Returns the file's path."""
+    ensure_root(applications)
+    folder = applications / packet_for(row)
+    folder.mkdir(exist_ok=True)
+    path = folder / DESCRIPTION
+    _write_posting(path, row, _tidy(text).strip(), (today or date.today()) if fetched else None)
+    return path
+
+
 def build(
     db: JobDB,
     row: dict,
@@ -770,12 +799,7 @@ class _Job:
         """Write job_description.md: the header, then the body. A fetched body gets the
         fetched marker, so a later run can tell its own copy (refreshed then) from one you
         edited (kept); one you pasted gets none, so it is kept too. The body, as written."""
-        row = self.row
-        header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
-        if fetched:
-            day = self.today.isoformat()
-            header += f"<!-- job-scan: fetched {day} sha256={_digest(body)} -->\n\n"
-        path.write_text(f"{header}{body}\n", encoding="utf-8")
+        _write_posting(path, self.row, body, self.today if fetched else None)
         return body
 
     def _read_description(self, path: Path) -> str:

@@ -969,3 +969,39 @@ def test_a_packet_folder_that_cannot_be_made_fails_just_that_job(env):
     out, runner = env.build()
     assert out.status == "failed" and out.message.startswith("couldn't create the packet folder")
     assert runner.prompts == [] and env.folder().read_text(encoding="utf-8") == "a file in the way"
+
+
+# --- postings saved by `job-scan add` ---
+
+PASTED = " ".join(["Pasted posting: build agents for customers in Python."] * 8)
+PAGE = " ".join(["Text the page shows when it is read again by apply."] * 8)
+
+
+def test_a_pasted_posting_is_kept_over_what_the_page_says(env):
+    path = apply.save_posting(env.row(), PASTED, env.apps)
+    assert path == env.folder() / "job_description.md"
+    assert (env.apps / ".gitignore").is_file()  # packets are never committed
+    env.posting = Posting(PAGE, None, "page")
+    out, _ = env.build()
+    assert out.status == "built"
+    text = path.read_text(encoding="utf-8")
+    assert PASTED in text and PAGE not in text
+
+
+def test_a_pasted_posting_still_gets_the_ai_rule_check(env):
+    apply.save_posting(env.row(), f"{PASTED} {BAN}", env.apps)
+    env.posting = Posting("", None, "")
+    out, runner = env.build()
+    assert out.status == "skipped" and "rule on applicants using AI" in out.message
+    assert runner.calls == []
+
+
+def test_a_posting_read_from_the_link_is_refreshed_but_survives_a_dead_page(env):
+    path = apply.save_posting(env.row(), PASTED, env.apps, fetched=True, today=date(2026, 11, 20))
+    assert "job-scan: fetched 2026-11-20" in path.read_text(encoding="utf-8")
+    env.posting = Posting("", None, "")  # the page no longer reads
+    assert env.build()[0].status == "built"
+    assert PASTED in path.read_text(encoding="utf-8")
+    env.posting = Posting(PAGE, None, "page")
+    assert env.build(rebuild=True)[0].status == "built"
+    assert PAGE in path.read_text(encoding="utf-8")
