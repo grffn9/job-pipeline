@@ -418,6 +418,38 @@ def test_input_ending_at_the_link_question_stops_cleanly(adding, capsys):
     assert "nothing saved" in capsys.readouterr().out and not adding.db.exists()
 
 
+TWO_CITY_PAY = (
+    f"{LONG_POSTING}\nSalary ranges:\n"
+    "Seattle, WA: $143,700 - $180,000 per year\n"
+    "New York, NY: $158,100 - $198,000 per year\n"
+)
+
+
+def test_a_location_flag_picks_that_places_pay(adding, monkeypatch):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    adding.pages[LINK] = TWO_CITY_PAY
+    adding.ai = FakeLLM({"company": "Acme", "title": "ML Engineer", "location": "Seattle, WA"})
+    assert run_add(adding, LINK, "--location", "New York, NY") == 0
+    row = only_row(adding)
+    assert row["locations"] == ["New York, NY"] and row["pay"]["min"] == 158100
+
+
+def test_a_typed_location_correction_picks_that_places_pay(adding):
+    adding.pages[LINK] = TWO_CITY_PAY
+    adding.ai = FakeLLM({"company": "Acme", "title": "ML Engineer", "location": "Seattle, WA"})
+    adding.answers = [LINK, "", "", "New York, NY", "", "n"]
+    assert run_add(adding) == 0
+    assert only_row(adding)["pay"]["min"] == 158100
+
+
+def test_keeping_the_drafted_location_keeps_its_pay(adding):
+    adding.pages[LINK] = TWO_CITY_PAY
+    adding.ai = FakeLLM({"company": "Acme", "title": "ML Engineer", "location": "Seattle, WA"})
+    adding.answers = [LINK, "", "", "", "", "n"]
+    assert run_add(adding) == 0
+    assert only_row(adding)["pay"]["min"] == 143700
+
+
 # --- a file of links ---
 
 GOOD_1, GOOD_2 = "https://example.com/jobs/1", "https://example.com/jobs/2"

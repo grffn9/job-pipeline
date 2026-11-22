@@ -260,6 +260,9 @@ def enter(
     job.company = _field("Company", given.company, job.company, required=True)
     job.title = _field("Title", given.title, job.title, required=True)
     job.location = _field("Location", given.location, job.location)
+    # The draft chose its pay for the drafted place: a corrected place may have its own range.
+    if pay := comp.choose(job.pays, [job.location] if job.location else []):
+        job.pay = pay
     job.category = _field("Category", given.category, job.category)
     return Entry(job, text, fetched)
 
