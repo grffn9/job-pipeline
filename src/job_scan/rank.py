@@ -20,7 +20,7 @@ _MATERIAL_EFFORT = {
     "portfolio": 1,
 }
 # Extra work the application form itself costs: long multi-page forms, or a form we never saw.
-_SOURCE_EFFORT = {"workday": 2, "oracle_hcm": 1, "amazon": 1, "llm": 1}
+_SOURCE_EFFORT = {"workday": 2, "oracle_hcm": 1, "amazon": 1, "llm": 1, "manual": 1}
 # Each required essay on a read application form costs 1, up to this much in all.
 MAX_ESSAY_EFFORT = 4
 # Stored lists are ", "-joined; hand-entered workbook cells may use ";" or one item per line.
