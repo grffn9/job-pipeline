@@ -10,13 +10,13 @@ from types import SimpleNamespace
 import pytest
 from test_apply_build import FakeRunner, write_docx
 
-from job_scan import agent, apply, cli, http, manual, posting
+from job_scan import agent, apply, cli, http, llm, manual, posting
 from job_scan.agent import AgentSpec
 from job_scan.db import MANUAL_LABEL, SOURCE_LABEL, JobDB
 from job_scan.http import FetchError
 from job_scan.models import Job
 from job_scan.prefs import Prefs
-from job_scan.sources import Link, parse_link
+from job_scan.sources import Link, parse_link, workable
 
 UUID = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
 POSTING = " ".join(["Build and ship production machine learning systems."] * 8)
@@ -186,27 +186,30 @@ BOARDS = {
     GREENHOUSE: {
         "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true": {
             "jobs": [{"id": 123, "title": "ML Engineer", "absolute_url": GREENHOUSE,
-                      "content": f"<p>{POSTING}</p>"}]
+                      "location": {"name": "Boston, MA"}, "content": f"<p>{POSTING}</p>"}]
         },
         "https://boards-api.greenhouse.io/v1/boards/acme/jobs/123"
         "?questions=true&pay_transparency=true": _greenhouse_form(),
     },
     LEVER: {
         "https://api.lever.co/v0/postings/acme?mode=json": [
-            {"id": UUID, "text": "ML Engineer", "hostedUrl": LEVER, "descriptionPlain": POSTING}
+            {"id": UUID, "text": "ML Engineer", "hostedUrl": LEVER, "descriptionPlain": POSTING,
+             "categories": {"location": "Boston, MA"}}
         ],
         f"{LEVER}/apply": _lever_form(),
     },
     ASHBY: {
         "https://api.ashbyhq.com/posting-api/job-board/Acme%20AI?includeCompensation=true": {
             "jobs": [{"id": UUID, "title": "ML Engineer", "jobUrl": ASHBY,
-                      "descriptionPlain": POSTING}]
+                      "location": "Boston, MA", "descriptionPlain": POSTING}]
         },
         "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting": _ashby_form(),
     },
     WORKABLE: {
         "https://apply.workable.com/api/v2/accounts/acme/jobs/ABC123DEF": {
-            "description": f"<p>{POSTING}</p>"
+            "title": "ML Engineer",
+            "location": {"city": "Boston, MA"},
+            "description": f"<p>{POSTING}</p>",
         },
         "https://apply.workable.com/api/v1/jobs/ABC123DEF/form": _workable_form(),
     },
@@ -305,7 +308,7 @@ def test_ashby_gets_the_org_name_decoded_for_its_form(web):
 @pytest.mark.parametrize("link", list(BOARDS))
 def test_a_page_that_needs_javascript_is_read_from_its_board(web, link):
     web.replies = {link: STUB_PAGE, **BOARDS[link]}
-    assert manual.read_link(link) == POSTING
+    assert manual.read_link(link).text == POSTING
 
 
 def test_reading_a_link_for_add_does_not_fetch_its_form(web):
@@ -442,6 +445,115 @@ def test_a_company_site_job_without_a_readable_board_uses_its_page(adding, entry
 
     assert out.status == "built", out.message
     assert "application form not read: AI rule and essay questions not checked" in out.flags
+
+
+class Drafts:
+    """Plays llm.Chain for read_posting: the next canned answer, then the last one again."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+
+    def run(self, prompt, web=False):
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        return json.dumps(reply)
+
+
+GREENHOUSE_2 = "https://boards.greenhouse.io/acme/jobs/456"
+GREENHOUSE_LIST = "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true"
+
+
+def add_batch(ns, monkeypatch, links, *replies):
+    monkeypatch.setattr(llm, "posting_chain", lambda spec, model=None: Drafts(*replies))
+    path = ns.tmp / "links.txt"
+    path.write_text("\n".join(links), encoding="utf-8")
+    return cli.main(
+        ["add", "--file", str(path), "--db", str(ns.db), "--sources", str(ns.tmp / "sources.yaml")]
+    )
+
+
+def test_a_batch_downloads_each_board_once(adding, monkeypatch):
+    listing = json.loads(json.dumps(BOARDS[GREENHOUSE][GREENHOUSE_LIST]))
+    listing["jobs"].append(
+        {"id": 456, "title": "AI Engineer", "absolute_url": GREENHOUSE_2,
+         "location": {"name": "Remote"}, "content": f"<p>{POSTING}</p>"}
+    )  # fmt: skip
+    adding.web.replies = {GREENHOUSE_LIST: listing}
+
+    assert add_batch(adding, monkeypatch, [GREENHOUSE, GREENHOUSE_2], {"company": "Acme"}) == 0
+
+    assert adding.web.asked.count(GREENHOUSE_LIST) == 1
+    with JobDB(adding.db, create=False) as db:
+        saved = {(r["title"], r["locations"][0]) for r in db.list()}
+    assert saved == {("ML Engineer", "Boston, MA"), ("AI Engineer", "Remote")}
+
+
+def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch):
+    adding.web.replies = {
+        GREENHOUSE: f"<p>{POSTING}</p>",
+        GREENHOUSE_2: f"<p>{POSTING}</p>",
+    }
+    one, two = {"company": "Acme", "title": "One"}, {"company": "Acme", "title": "Two"}
+
+    assert add_batch(adding, monkeypatch, [GREENHOUSE, GREENHOUSE_2], one, two) == 0
+
+    assert adding.web.asked.count(GREENHOUSE_LIST) == 1
+    with JobDB(adding.db, create=False) as db:
+        assert {r["title"] for r in db.list()} == {"One", "Two"}
+
+
+@pytest.mark.parametrize("link", list(BOARDS))
+def test_the_boards_title_and_location_fill_what_the_ai_left_out(web, link):
+    web.replies = {link: STUB_PAGE, **BOARDS[link]}
+    entry = manual.from_link(link, Drafts({"company": "Acme"}))
+    assert (entry.job.title, entry.job.location) == ("ML Engineer", "Boston, MA")
+
+
+def test_the_boards_title_and_location_beat_the_ais_reading(web):
+    web.replies = {GREENHOUSE: STUB_PAGE, **BOARDS[GREENHOUSE]}
+    ai = Drafts({"company": "Acme", "title": "Engineer", "location": "Somewhere"})
+    entry = manual.from_link(GREENHOUSE, ai)
+    assert (entry.job.title, entry.job.location) == ("ML Engineer", "Boston, MA")
+
+
+def test_a_title_you_give_beats_the_boards(adding):
+    adding.web.replies = {GREENHOUSE: STUB_PAGE, **BOARDS[GREENHOUSE]}
+    code = cli.main(
+        ["add", GREENHOUSE, "--company", "Acme", "--title", "My Title", "--no-apply",
+         "--llm", "none", "--db", str(adding.db), "--sources", str(adding.tmp / "sources.yaml")]
+    )  # fmt: skip
+    assert code == 0
+    row = only_row(adding)
+    assert (row["title"], row["locations"]) == ("My Title", ["Boston, MA"])
+
+
+def test_a_pasted_posting_is_drafted_without_the_boards_fields(adding, monkeypatch):
+    path = adding.tmp / "posting.txt"
+    path.write_text(POSTING, encoding="utf-8")
+    adding.web.replies = {GREENHOUSE: STUB_PAGE, **BOARDS[GREENHOUSE]}
+    reply = {"company": "Acme", "title": "From The Paste", "location": "Paste City"}
+    monkeypatch.setattr(llm, "posting_chain", lambda spec, model=None: Drafts(reply))
+    code = cli.main(
+        ["add", GREENHOUSE, "--posting-file", str(path), "--no-apply",
+         "--db", str(adding.db), "--sources", str(adding.tmp / "sources.yaml")]
+    )  # fmt: skip
+    assert code == 0
+    row = only_row(adding)
+    assert (row["title"], row["locations"]) == ("From The Paste", ["Paste City"])
+    assert GREENHOUSE_LIST not in adding.web.asked
+
+
+def test_a_boards_title_cannot_reach_the_terminals_escape_codes():
+    listed = Job("", "ML\x1b[31m Engineer\nNext", GREENHOUSE, location="Boston\x07, MA")
+    job, _ = manual.draft(GREENHOUSE, POSTING, None, listed)
+    assert (job.title, job.location) == ("ML[31m Engineer Next", "Boston, MA")
+
+
+def test_workable_fills_only_what_a_job_lacks(web):
+    url = "https://apply.workable.com/api/v2/accounts/acme/jobs/ABC123DEF"
+    web.replies = {url: BOARDS[WORKABLE][url]}
+    scanned = Job("", "Scanned Title", WORKABLE, "Scanned Place", job_id="workable:acme:ABC123DEF")
+    workable.describe(scanned, {"account": "acme"})
+    assert (scanned.title, scanned.location) == ("Scanned Title", "Scanned Place")
 
 
 def test_a_draft_records_the_board_only_for_its_own_link():

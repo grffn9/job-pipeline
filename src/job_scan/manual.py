@@ -46,13 +46,14 @@ def clean_link(text: str | None) -> str:
     return link
 
 
-def read_link(link: str) -> str:
-    """The posting's text from its job board or page, or "" when there is no link, neither can
-    be read or it says too little to be a posting (a page that needs JavaScript, say)."""
+def read_link(link: str, listings: posting.Listings | None = None) -> posting.Posting:
+    """The posting from its job board or page, or an empty one when there is no link, neither
+    can be read or it says too little to be a posting (a page that needs JavaScript, say)."""
     if not link:
-        return ""
-    text = posting.link_text(link).strip()
-    return text if len(text) >= MIN_POSTING else ""
+        return posting.Posting()
+    found = posting.from_link(link, listings)
+    found.text = found.text.strip()
+    return found if len(found.text) >= MIN_POSTING else posting.Posting()
 
 
 def _with_rules(job: Job, text: str) -> Job:
@@ -76,10 +77,16 @@ def _with_rules(job: Job, text: str) -> Job:
     return job
 
 
-def draft(link: str, text: str, backend: llm.Backend | llm.Chain | None) -> tuple[Job, str]:
+def draft(
+    link: str,
+    text: str,
+    backend: llm.Backend | llm.Chain | None,
+    listed: Job | None = None,
+) -> tuple[Job, str]:
     """A job drafted from its posting text, and why the AI step gave nothing ("" if it ran or
-    was off). The rules still fill what they can without it. llm.NotAPosting passes through,
-    so the caller can ask for the posting instead."""
+    was off). The rules still fill what they can without it, and listed, the board's record of
+    a posting read from it, gives the title and location. llm.NotAPosting passes through, so
+    the caller can ask for the posting instead."""
     job, note = Job("", "", link), ""
     if text and backend is not None:
         try:
@@ -91,6 +98,9 @@ def draft(link: str, text: str, backend: llm.Backend | llm.Chain | None) -> tupl
             note = llm.one_line(str(e))[:200]  # a CLI's error output, for one line on screen
     if board := parse_link(link):  # `apply` reads this board's application form
         job.source, job.job_id = board.source, board.job_id
+    if listed:  # the board's own fields, before the rules choose the pay for this place
+        job.title = llm.one_line(listed.title) or job.title
+        job.location = llm.one_line(listed.location) or job.location
     return _with_rules(job, text), note
 
 
@@ -244,15 +254,15 @@ def enter(
         link = _ask_link()
     if link and (row := known(link)):
         return Entry(Job(row["company"], row["title"], link), existing=row)
-    text, fetched = given.posting, False
+    text, fetched, listed = given.posting, False, None  # a pasted posting is drafted on its own
     if not text and link:
         say("Reading the posting...")
-        text = read_link(link)
-        fetched = bool(text)
+        found = read_link(link)
+        text, fetched, listed = found.text, bool(found.text), found.listed
     if not text and interactive():
         text = _paste(say)
     try:
-        job, note = draft(link, text, backend)
+        job, note = draft(link, text, backend, listed)
     except llm.NotAPosting:
         say("That doesn't look like a job posting.")
         if fetched:  # the page was something else: its text is no use to the packet
@@ -270,14 +280,20 @@ def enter(
     return Entry(job, text, fetched)
 
 
-def from_link(link: str, backend: llm.Backend | llm.Chain | None) -> Entry:
-    """A job from its link alone, for a batch: nobody is there to paste or correct it, so a
-    page that can't be read or a draft without a company and title is an EntryError."""
-    text = read_link(link)
+def from_link(
+    link: str,
+    backend: llm.Backend | llm.Chain | None,
+    listings: posting.Listings | None = None,
+) -> Entry:
+    """A job from its link alone, for a batch (listings keeps each board's download for the
+    next link): nobody is there to paste or correct it, so a page that can't be read or a
+    draft without a company and title is an EntryError."""
+    found = read_link(link, listings)
+    text = found.text
     if not text:
         raise EntryError("couldn't read the posting: run `job-scan add` on it to paste it")
     try:
-        job, note = draft(link, text, backend)
+        job, note = draft(link, text, backend, found.listed)
     except llm.NotAPosting:
         raise EntryError("the page doesn't look like a job posting") from None
     if not (job.company and job.title):

@@ -6,7 +6,7 @@ best-effort: one that fails moves on to the next, ending with the posting's own 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import forms
 from .db import MANUAL_LABEL
@@ -24,6 +24,26 @@ class Posting:
     text: str = ""
     fields: list[forms.Field] | None = None  # the application form; None when none was read
     via: str = ""  # where text came from: "describe" | "board" | "page" | "" (nowhere)
+    # The board's own record of it (title, location), when read: a side result of the read.
+    listed: Job | None = field(default=None, compare=False)
+
+
+class Listings:
+    """Board listings already read, so a batch of links downloads each board once. A board
+    that failed stays empty for the batch instead of being retried for every link."""
+
+    def __init__(self) -> None:
+        self._read: dict[tuple, dict[str, Job]] = {}
+
+    def find(self, src: Source, params: dict, queries: list[str], job_id: str) -> Job | None:
+        key = (src.name, tuple(sorted((k, str(v)) for k, v in params.items())), tuple(queries))
+        if key not in self._read:
+            try:
+                listed = src.fetch(params, queries)
+            except Exception:  # noqa: BLE001 - a board that failed falls back to the page
+                listed = []
+            self._read[key] = {j.key(): j for j in reversed(listed)}  # the first of any repeat
+        return self._read[key].get(job_id)
 
 
 def lookup(sources: dict[str, dict], company: str) -> dict | None:
@@ -61,20 +81,23 @@ def _form(src: Source, job: Job, params: dict) -> list[forms.Field] | None:
         return None
 
 
-def _board_text(src: Source, job: Job, params: dict) -> tuple[str, str]:
-    """The posting's text and where it came from: describe() where the source has it, else the
-    board's own listing of it (searched by title on boards too large to list)."""
+def _board_text(
+    src: Source, job: Job, params: dict, listings: Listings | None = None
+) -> tuple[str, str, Job | None]:
+    """The posting's text, where it came from and the board's record of it: describe() where
+    the source has it, else the board's own listing of it (searched by title on boards too
+    large to list), reused from listings when given."""
     try:
         if src.describe:
-            text, via = src.describe(job, params), "describe"
+            text, via, found = src.describe(job, params), "describe", job
         else:
-            listed = src.fetch(params, [job.title] if src.searchable else [])
-            found = next((j for j in listed if j.key() == job.job_id), None)
+            queries = [job.title] if src.searchable else []
+            found = (listings or Listings()).find(src, params, queries, job.job_id)
             text, via = (found.description if found else ""), "board"
     except Exception:  # noqa: BLE001 - a board that changed or failed falls back to the page
-        return "", ""
+        return "", "", None
     text = (text or "").strip()
-    return text, via if text else ""
+    return text, via if text else "", found if text else None
 
 
 def page_text(url: str) -> str:
@@ -94,7 +117,9 @@ def _entered_link(row: dict, entry: dict | None) -> Link | None:
     return parse_link(row.get("url") or "", entry)
 
 
-def read(row: dict, entry: dict | None, *, form: bool = True) -> Posting:
+def read(
+    row: dict, entry: dict | None, *, form: bool = True, listings: Listings | None = None
+) -> Posting:
     """row's posting (a decoded DB row) read again: the form (unless form=False) and text from
     its board, through the link of a job entered by hand or else the company's sources.yaml
     entry, then the posting's own page if the text is still short."""
@@ -107,13 +132,14 @@ def read(row: dict, entry: dict | None, *, form: bool = True) -> Posting:
     out = Posting()
     if src := _board(job, entry, params):
         out.fields = _form(src, job, params) if form else None
-        out.text, out.via = _board_text(src, job, params)
+        out.text, out.via, out.listed = _board_text(src, job, params, listings)
     if len(out.text) < MIN_TEXT and job.url and len(text := page_text(job.url)) > len(out.text):
         out.text, out.via = text, "page"
     return out
 
 
-def link_text(url: str) -> str:
-    """The text of a posting at a link being entered: from its board when the link names one
-    (many hosted pages need JavaScript), else from its page."""
-    return read({"url": url, "learned_via": MANUAL_LABEL}, None, form=False).text
+def from_link(url: str, listings: Listings | None = None) -> Posting:
+    """The posting at a link being entered: from its board when the link names one (many
+    hosted pages need JavaScript), else from its page."""
+    row = {"url": url, "learned_via": MANUAL_LABEL}
+    return read(row, None, form=False, listings=listings)

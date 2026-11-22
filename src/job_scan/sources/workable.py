@@ -69,6 +69,9 @@ def describe(job: Job, params: dict) -> str:
         )
     except FetchError:
         return ""
+    job.title = job.title or str(data.get("title") or "").strip()  # for a job entered by link
+    if not job.location and isinstance(data.get("location"), dict):
+        job.location = _name(data["location"])
     return "\n".join(
         html_to_text(data.get(k, "")) for k in ("description", "requirements", "benefits")
     )
