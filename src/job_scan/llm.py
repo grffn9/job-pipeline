@@ -45,7 +45,6 @@ MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", 
 BACKENDS = ("copilot", "gemini", "claude")
 DEFAULT_CHAIN = "copilot,gemini,claude"  # Claude last: only used when the others fail
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
-ARGV_PROMPT_LIMIT = 30_000  # Windows caps a command line at 32,767 characters
 WINDOWS = os.name == "nt"
 MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
 
@@ -82,15 +81,11 @@ def launch_command(argv: list[str]) -> str | list[str]:
     (C:\\Program Files) and a quoted argument such as Bash(uv run --no-project:*). /d skips
     the registry's AutoRun commands.
     """
-    if _runs_through_cmd(argv[0]):
+    if WINDOWS and argv[0].lower().endswith((".cmd", ".bat")):
         return f'cmd.exe /d /s /c "{subprocess.list2cmdline(argv)}"'
     if WINDOWS and argv[0].lower().endswith(".ps1"):
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *argv]
     return list(argv)
-
-
-def _runs_through_cmd(exe: str) -> bool:
-    return WINDOWS and exe.lower().endswith((".cmd", ".bat"))
 
 
 @dataclass
@@ -107,8 +102,9 @@ class Backend:
         # agy can't be limited to web tools only, so it never browses.
         return self.name in ("copilot", "claude")
 
-    def _cmd(self, web: bool) -> tuple[list[str], bool]:
-        """Return (argv, prompt_via_stdin)."""
+    def _cmd(self, web: bool) -> list[str]:
+        """The CLI's argv, which never holds the prompt: prompts carry scraped postings, and
+        cmd.exe would run what a stray quote exposes on a .cmd shim's command line."""
         model = self.model or DEFAULT_MODELS.get(self.name)
         if self.name == "claude":
             exe = shutil.which("claude")
@@ -117,7 +113,7 @@ class Backend:
             cmd = [exe, "-p", "--output-format", "text", "--no-session-persistence"]
             tools = "WebFetch,WebSearch" if web else ""
             cmd += ["--tools", tools] + (["--allowedTools", tools] if web else [])
-            return cmd + (["--model", model] if model else []), True
+            return cmd + (["--model", model] if model else [])
         if self.name == "copilot":
             exe = shutil.which("copilot")
             if not exe:
@@ -128,37 +124,26 @@ class Backend:
                         "--allow-all-urls"]  # fmt: skip
             else:
                 cmd += ["--available-tools="]  # no tools at all
-            return cmd + (["--model", model] if model else []), True
+            return cmd + (["--model", model] if model else [])
         if self.name == "gemini":
             found = _find_gemini()
             if not found:
                 raise LLMError("no Gemini CLI found (agy or gemini)")
             kind, exe = found
+            # No -p: both run headless on a piped prompt, and agy's -p demands the prompt text.
             if kind == "agy":
-                return [exe, "--model", model, "--print-timeout", f"{self.timeout}s", "-p"], False
-            return [exe, "--output-format", "text", "--model", model, "-p"], False
+                return [exe, "--model", model, "--print-timeout", f"{self.timeout}s"]
+            return [exe, "--output-format", "text", "--model", model]
         raise LLMError(f"Unknown LLM backend '{self.name}'")
 
     def run(self, prompt: str, web: bool = False) -> str:
         if web and not self.supports_web:
             raise LLMError(f"{self.name} backend doesn't browse")
-        cmd, via_stdin = self._cmd(web)
-        stdin = prompt
-        if not via_stdin:
-            if len(prompt) > ARGV_PROMPT_LIMIT:
-                raise LLMError(f"prompt too long for {self.name} ({len(prompt)} chars)")
-            # Prompts carry scraped postings, and cmd.exe would run what a stray quote exposes.
-            if _runs_through_cmd(cmd[0]):
-                raise LLMError(
-                    f"{self.name} is a .cmd/.bat shim that takes its prompt on the command line, "
-                    "which cmd.exe can't quote safely"
-                )
-            cmd.append(prompt)
-            stdin = None
+        cmd = self._cmd(web)
         try:
             proc = subprocess.run(
                 launch_command(cmd),
-                input=stdin,
+                input=prompt,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
