@@ -85,17 +85,20 @@ def page_text(url: str) -> str:
         return ""
 
 
-def _entered_link(row: dict) -> Link | None:
-    """The board named by the link of a job entered by hand. Its link decides, not sources.yaml:
-    the company name typed in may match an entry for a different board."""
-    return parse_link(row.get("url") or "") if row.get("learned_via") == MANUAL_LABEL else None
+def _entered_link(row: dict, entry: dict | None) -> Link | None:
+    """The board of a job entered by hand. A link that names its board decides, since the
+    company name typed in may match an entry for a different board; entry only fills in the
+    board for a link on the company's own site."""
+    if row.get("learned_via") != MANUAL_LABEL:
+        return None
+    return parse_link(row.get("url") or "", entry)
 
 
 def read(row: dict, entry: dict | None, *, form: bool = True) -> Posting:
     """row's posting (a decoded DB row) read again: the form (unless form=False) and text from
     its board, through the link of a job entered by hand or else the company's sources.yaml
     entry, then the posting's own page if the text is still short."""
-    if link := _entered_link(row):
+    if link := _entered_link(row, entry):
         row = {**row, "source": link.source, "job_id": link.job_id}
         entry = {"source": link.source, **link.params}
     entry = entry or {}

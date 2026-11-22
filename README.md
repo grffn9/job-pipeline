@@ -143,7 +143,9 @@ Build application packet now? [Y/n]:
   as the packet's `job_description.md`, and `apply` keeps it.
 - **Job boards.** A Greenhouse, Lever, Ashby or Workable posting link is read from that board,
   with no `sources.yaml` entry needed, so `apply` also reads its application form for essay
-  questions and AI rules. Any other link, or a board that can't be read, uses the page as above.
+  questions and AI rules. A company-site link with `gh_jid` in it gets the same at `apply` when
+  the company has a Greenhouse board in `sources.yaml`. Any other link, or a board that can't be
+  read, uses the page as above.
 - **Details.** An AI step drafts the company, title, location, category, workplace, pay,
   deadline, materials and clearance, and you confirm the first four with Enter or type over them.
   The rule-based parsers win where they can tell, as in a scan. Any category text is fine, so

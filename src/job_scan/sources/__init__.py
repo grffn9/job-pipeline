@@ -14,7 +14,8 @@ description. form() reads the posting's application form and returns its fields 
 help text), or None when the board shows none; `apply` uses it to see what the application
 asks. A source's details() reads the same form, so the two never disagree. link() reads a
 posting's own link (host, decoded path parts, query) into the params and job id fetch() would
-give it, or None when the link isn't one of this board's postings.
+give it, or None when the link isn't one of this board's postings. site_link() does the same
+for a link on the company's own site, from its query and the company's sources.yaml entry.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ class Source:
     details: Callable[[Job, dict], None] | None = None
     form: Callable[[Job, dict], list[forms.Field] | None] | None = None
     link: Callable[[str, list[str], dict[str, list[str]]], tuple[dict, str] | None] | None = None
+    site_link: Callable[[dict[str, list[str]], dict], tuple[dict, str] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -55,9 +57,10 @@ class Link:
     job_id: str
 
 
-def parse_link(url: str) -> Link | None:
+def parse_link(url: str, entry: dict | None = None) -> Link | None:
     """The board and job a posting's link names, None for any other link. Only a board's own
-    hosts count, so a look-alike address is never treated as that board."""
+    hosts count, so a look-alike address is never treated as that board. A link on a company's
+    own site doesn't name its board: entry, its sources.yaml entry, supplies it."""
     try:
         parts = urlsplit(str(url or "").strip())
         host = (parts.hostname or "").lower()
@@ -67,9 +70,14 @@ def parse_link(url: str) -> Link | None:
         return None
     path = [unquote(p) for p in parts.path.split("/") if p]
     query = parse_qs(parts.query)
-    for src in registry().values():
+    sources = registry()
+    for src in sources.values():
         if src.link and (found := src.link(host, path, query)):
             return Link(src.name, *found)
+    entry = entry or {}
+    src = sources.get(str(entry.get("source") or ""))
+    if src and src.site_link and (found := src.site_link(query, entry)):
+        return Link(src.name, *found)
     return None
 
 

@@ -117,4 +117,15 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"board": board}, f"gh:{board}:{job}"
 
 
-SOURCE = Source("greenhouse", fetch, ("board",), details=details, form=form, link=link)
+def site_link(query: dict[str, list[str]], entry: dict) -> tuple[dict, str] | None:
+    """The job from a company site's link to its Greenhouse posting (?gh_jid=123), on the board
+    in the company's sources.yaml entry."""
+    ids, board = query.get("gh_jid", []), str(entry.get("board") or "")
+    if len(ids) != 1 or not re.fullmatch(r"[0-9]+", ids[0]) or not SLUG_RE.fullmatch(board):
+        return None
+    return {"board": board}, f"gh:{board}:{ids[0]}"
+
+
+SOURCE = Source(
+    "greenhouse", fetch, ("board",), details=details, form=form, link=link, site_link=site_link
+)

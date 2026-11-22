@@ -380,6 +380,70 @@ def test_a_board_that_cannot_be_read_falls_back_to_the_page(adding, link):
     assert "application form not read: AI rule and essay questions not checked" in out.flags
 
 
+COMPANY_SITE = "https://careers.acme.example/jobs/123?gh_jid=123"
+ACME_ENTRY = {"source": "greenhouse", "board": "acme"}
+
+
+def test_a_company_site_link_uses_the_board_in_sources():
+    assert parse_link(COMPANY_SITE, ACME_ENTRY) == Link(
+        "greenhouse", {"board": "acme"}, "gh:acme:123"
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "entry"),
+    [
+        (COMPANY_SITE, None),
+        (COMPANY_SITE, {}),
+        (COMPANY_SITE, {"source": "lever", "site": "acme"}),
+        (COMPANY_SITE, {"source": "greenhouse"}),
+        (COMPANY_SITE, {"source": "greenhouse", "board": "../other"}),
+        ("https://careers.acme.example/jobs/123", ACME_ENTRY),
+        ("https://careers.acme.example/?gh_jid=abc", ACME_ENTRY),
+        ("https://careers.acme.example/?gh_jid=1&gh_jid=2", ACME_ENTRY),
+        ("ftp://careers.acme.example/?gh_jid=123", ACME_ENTRY),
+    ],
+)
+def test_a_company_site_link_needs_one_job_id_and_a_greenhouse_entry(url, entry):
+    assert parse_link(url, entry) is None
+
+
+def test_a_boards_own_link_wins_over_the_board_in_sources():
+    found = parse_link(GREENHOUSE, {"source": "greenhouse", "board": "someone-else"})
+    assert found.params == {"board": "acme"}
+
+
+def test_a_company_site_job_reaches_apply_with_its_form_read(adding, monkeypatch):
+    (adding.tmp / "sources.yaml").write_text(
+        "Acme:\n  source: greenhouse\n  board: acme\n", encoding="utf-8"
+    )
+    adding.web.replies = {COMPANY_SITE: f"<p>{POSTING}</p>", **BOARDS[GREENHOUSE]}
+    monkeypatch.setattr(apply, "Runner", FakeRunner)
+
+    code = cli.main(
+        ["add", COMPANY_SITE, "--company", "Acme", "--title", "ML Engineer", "--apply",
+         "--llm", "none", "--db", str(adding.db), "--sources", str(adding.tmp / "sources.yaml")]
+    )  # fmt: skip
+
+    assert code == 0
+    row = only_row(adding)
+    assert (row["status"], row["learned_via"]) == ("ready", MANUAL_LABEL)
+    notes = (adding.apps / row["packet"] / apply.NOTES).read_text(encoding="utf-8")
+    assert ESSAY in notes
+    assert "application form not read" not in notes
+
+
+@pytest.mark.parametrize("entry", [None, ACME_ENTRY])
+def test_a_company_site_job_without_a_readable_board_uses_its_page(adding, entry):
+    adding.web.replies = {COMPANY_SITE: f"<p>{POSTING}</p>"}  # the board's API is a 404
+    assert add(adding, COMPANY_SITE) == 0
+
+    out = build(adding, only_row(adding), entry)
+
+    assert out.status == "built", out.message
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+
+
 def test_a_draft_records_the_board_only_for_its_own_link():
     job, _ = manual.draft(GREENHOUSE, POSTING, None)
     assert (job.source, job.job_id) == ("greenhouse", "gh:acme:123")
