@@ -12,16 +12,25 @@ per match at most). A details() that reads the application form also sets Job.fo
 Job.essays (see forms.summarize); the form's materials then replace any guess from the
 description. form() reads the posting's application form and returns its fields (labels, kinds,
 help text), or None when the board shows none; `apply` uses it to see what the application
-asks. A source's details() reads the same form, so the two never disagree.
+asks. A source's details() reads the same form, so the two never disagree. link() reads a
+posting's own link (host, decoded path parts, query) into the params and job id fetch() would
+give it, or None when the link isn't one of this board's postings.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import forms
 from ..models import Job
+
+# What a link may put into a board's API address: no "/", "..", or anything else that would
+# send the request somewhere other than this board's posting.
+SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+UUID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 @dataclass
@@ -34,6 +43,34 @@ class Source:
     searchable: bool = False  # True when fetch() uses the queries instead of listing everything
     details: Callable[[Job, dict], None] | None = None
     form: Callable[[Job, dict], list[forms.Field] | None] | None = None
+    link: Callable[[str, list[str], dict[str, list[str]]], tuple[dict, str] | None] | None = None
+
+
+@dataclass(frozen=True)
+class Link:
+    """The board a posting's link points to: enough to ask it without a sources.yaml entry."""
+
+    source: str
+    params: dict
+    job_id: str
+
+
+def parse_link(url: str) -> Link | None:
+    """The board and job a posting's link names, None for any other link. Only a board's own
+    hosts count, so a look-alike address is never treated as that board."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:  # e.g. a malformed [IPv6] host
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    path = [unquote(p) for p in parts.path.split("/") if p]
+    query = parse_qs(parts.query)
+    for src in registry().values():
+        if src.link and (found := src.link(host, path, query)):
+            return Link(src.name, *found)
+    return None
 
 
 def registry() -> dict[str, Source]:

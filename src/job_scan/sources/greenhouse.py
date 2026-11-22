@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
+
 from .. import comp, forms
 from ..http import FetchError, get_json, html_to_text
 from ..models import Job
-from . import Source
+from . import SLUG_RE, Source
 
 API = "https://boards-api.greenhouse.io/v1/boards/{board}"
 
@@ -100,4 +102,19 @@ def details(job: Job, params: dict) -> None:
         job.pays = pays
 
 
-SOURCE = Source("greenhouse", fetch, ("board",), details=details, form=form)
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """The board and job from a hosted posting's link or its embedded form's."""
+    if host not in ("boards.greenhouse.io", "job-boards.greenhouse.io"):
+        return None
+    if path == ["embed", "job_app"]:
+        board, job = query.get("for", [""])[0], query.get("token", [""])[0]
+    elif len(path) == 3 and path[1] == "jobs" and path[0] != "embed":
+        board, job = path[0], path[2]
+    else:
+        return None
+    if not SLUG_RE.fullmatch(board) or not re.fullmatch(r"[0-9]+", job):
+        return None
+    return {"board": board}, f"gh:{board}:{job}"
+
+
+SOURCE = Source("greenhouse", fetch, ("board",), details=details, form=form, link=link)

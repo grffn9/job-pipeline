@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
+
 from .. import forms
 from ..http import FetchError, get_json, html_to_text, post_json
 from ..models import Job
-from . import Source
+from . import SLUG_RE, Source
 
 _WORKPLACES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite"}  # "on_site" too
 
@@ -116,4 +118,27 @@ def details(job: Job, params: dict) -> None:
         job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
 
 
-SOURCE = Source("workable", fetch, ("account",), describe=describe, details=details, form=form)
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """The account and shortcode from apply.workable.com/<account>/j/<code>/, with or without
+    /apply, or the older <account>.workable.com/j/<code>."""
+    if host == "apply.workable.com" and len(path) >= 3 and path[1] == "j":
+        account, code, rest = path[0], path[2], path[3:]
+    elif (
+        (m := re.fullmatch(r"([^.]+)\.workable\.com", host))
+        and m[1] not in ("www", "apply", "jobs")
+        and len(path) >= 2
+        and path[0] == "j"
+    ):
+        account, code, rest = m[1], path[1], path[2:]
+    else:
+        return None
+    if rest not in ([], ["apply"]) or not SLUG_RE.fullmatch(account):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9]+", code):
+        return None
+    return {"account": account}, f"workable:{account}:{code}"
+
+
+SOURCE = Source(
+    "workable", fetch, ("account",), describe=describe, details=details, form=form, link=link
+)
