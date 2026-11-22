@@ -200,6 +200,14 @@ def test_an_oversized_line_fails_without_retrying(site, reply):
     assert len(site.requests) == 1
 
 
+def test_an_unknown_http_version_fails_without_retrying(site):
+    site.replies = [(_Raw(b"HTTP/9.9 200 OK\r\n\r\n"), None)]
+
+    with pytest.raises(FetchError, match="UnknownProtocol"):
+        get_text(site.url)
+    assert len(site.requests) == 1
+
+
 def test_a_hang_up_before_any_reply_is_still_retried(site):
     site.replies = [(_Raw(b""), None), (b"<p>page</p>", None)]
 
