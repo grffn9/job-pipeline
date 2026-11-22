@@ -13,6 +13,7 @@ from . import comp, llm, match, posting
 from .apply import MIN_POSTING
 from .db import parse_date
 from .models import Job
+from .sources import parse_link
 
 PASTE_END = "END"  # the line that ends a pasted posting
 
@@ -46,11 +47,11 @@ def clean_link(text: str | None) -> str:
 
 
 def read_link(link: str) -> str:
-    """The posting's text from its page, or "" when there is no link, the page can't be read
-    or it says too little to be a posting (a page that needs JavaScript, say)."""
+    """The posting's text from its job board or page, or "" when there is no link, neither can
+    be read or it says too little to be a posting (a page that needs JavaScript, say)."""
     if not link:
         return ""
-    text = posting.page_text(link).strip()
+    text = posting.link_text(link).strip()
     return text if len(text) >= MIN_POSTING else ""
 
 
@@ -88,6 +89,8 @@ def draft(link: str, text: str, backend: llm.Backend | llm.Chain | None) -> tupl
             raise
         except llm.LLMError as e:
             note = llm.one_line(str(e))[:200]  # a CLI's error output, for one line on screen
+    if board := parse_link(link):  # `apply` reads this board's application form
+        job.source, job.job_id = board.source, board.job_id
     return _with_rules(job, text), note
 
 

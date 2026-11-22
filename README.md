@@ -141,6 +141,9 @@ Build application packet now? [Y/n]:
   (many career sites need JavaScript), it asks you to paste the posting and end with a line
   saying `END`. Press Enter to skip it, or use `--posting-file PATH`. A pasted posting is saved
   as the packet's `job_description.md`, and `apply` keeps it.
+- **Job boards.** A Greenhouse, Lever, Ashby or Workable posting link is read from that board,
+  with no `sources.yaml` entry needed, so `apply` also reads its application form for essay
+  questions and AI rules. Any other link, or a board that can't be read, uses the page as above.
 - **Details.** An AI step drafts the company, title, location, category, workplace, pay,
   deadline, materials and clearance, and you confirm the first four with Enter or type over them.
   The rule-based parsers win where they can tell, as in a scan. Any category text is fine, so

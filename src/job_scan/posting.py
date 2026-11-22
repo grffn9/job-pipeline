@@ -9,9 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from . import forms
+from .db import MANUAL_LABEL
 from .http import get_text, html_to_text
 from .models import Job
-from .sources import Source, registry
+from .sources import Link, Source, parse_link, registry
 
 # Board text shorter than this is a stub ("Apply on our careers site"), so the posting's own
 # page is read too and kept when it says more.
@@ -84,16 +85,32 @@ def page_text(url: str) -> str:
         return ""
 
 
-def read(row: dict, entry: dict | None) -> Posting:
-    """row's posting (a decoded DB row) read again: the form and text from its board through
-    the company's sources.yaml entry, then the posting's own page if the text is still short."""
+def _entered_link(row: dict) -> Link | None:
+    """The board named by the link of a job entered by hand. Its link decides, not sources.yaml:
+    the company name typed in may match an entry for a different board."""
+    return parse_link(row.get("url") or "") if row.get("learned_via") == MANUAL_LABEL else None
+
+
+def read(row: dict, entry: dict | None, *, form: bool = True) -> Posting:
+    """row's posting (a decoded DB row) read again: the form (unless form=False) and text from
+    its board, through the link of a job entered by hand or else the company's sources.yaml
+    entry, then the posting's own page if the text is still short."""
+    if link := _entered_link(row):
+        row = {**row, "source": link.source, "job_id": link.job_id}
+        entry = {"source": link.source, **link.params}
     entry = entry or {}
     params = {k: v for k, v in entry.items() if k not in ("source", "ai_native", "notes")}
     job = _job(row, row.get("source") or entry.get("source") or "")
     out = Posting()
     if src := _board(job, entry, params):
-        out.fields = _form(src, job, params)
+        out.fields = _form(src, job, params) if form else None
         out.text, out.via = _board_text(src, job, params)
     if len(out.text) < MIN_TEXT and job.url and len(text := page_text(job.url)) > len(out.text):
         out.text, out.via = text, "page"
     return out
+
+
+def link_text(url: str) -> str:
+    """The text of a posting at a link being entered: from its board when the link names one
+    (many hosted pages need JavaScript), else from its page."""
+    return read({"url": url, "learned_via": MANUAL_LABEL}, None, form=False).text

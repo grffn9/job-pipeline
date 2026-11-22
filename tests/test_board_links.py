@@ -1,0 +1,401 @@
+"""`job-scan add` on a job board's own link: the board's form is read at apply, with no
+sources.yaml entry. HTTP is faked at job_scan.http._request, the agent is a FakeRunner and
+everything lives in tmp_path."""
+
+import html
+import json
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+from test_apply_build import FakeRunner, write_docx
+
+from job_scan import agent, apply, cli, http, manual, posting
+from job_scan.agent import AgentSpec
+from job_scan.db import MANUAL_LABEL, SOURCE_LABEL, JobDB
+from job_scan.http import FetchError
+from job_scan.models import Job
+from job_scan.prefs import Prefs
+from job_scan.sources import Link, parse_link
+
+UUID = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
+POSTING = " ".join(["Build and ship production machine learning systems."] * 8)
+ESSAY = "Why do you want to work here?"
+STUB_PAGE = "<p>Enable JavaScript to view this job.</p>"
+
+
+@pytest.mark.parametrize(
+    ("url", "source", "params", "job_id"),
+    [
+        (
+            "https://boards.greenhouse.io/acme/jobs/123",
+            "greenhouse",
+            {"board": "acme"},
+            "gh:acme:123",
+        ),
+        (
+            "https://job-boards.greenhouse.io/acme/jobs/123/?gh_src=x#app",
+            "greenhouse",
+            {"board": "acme"},
+            "gh:acme:123",
+        ),
+        (
+            "https://boards.greenhouse.io/embed/job_app?for=acme&token=123",
+            "greenhouse",
+            {"board": "acme"},
+            "gh:acme:123",
+        ),
+        (
+            f"https://jobs.lever.co/acme/{UUID}",
+            "lever",
+            {"site": "acme"},
+            f"lever:acme:{UUID}",
+        ),
+        (
+            f"https://jobs.lever.co/acme/{UUID.upper()}/apply?lever-source=x",
+            "lever",
+            {"site": "acme"},
+            f"lever:acme:{UUID}",
+        ),
+        (
+            f"https://jobs.eu.lever.co/acme/{UUID}",
+            "lever",
+            {"site": "acme", "region": "eu"},
+            f"lever:acme:{UUID}",
+        ),
+        (
+            f"https://jobs.ashbyhq.com/acme/{UUID}",
+            "ashby",
+            {"org": "acme"},
+            f"ashby:acme:{UUID}",
+        ),
+        (
+            f"https://jobs.ashbyhq.com/Acme%20AI/{UUID}/application",
+            "ashby",
+            {"org": "Acme%20AI"},
+            f"ashby:Acme%20AI:{UUID}",
+        ),
+        (
+            "https://apply.workable.com/acme/j/ABC123DEF/",
+            "workable",
+            {"account": "acme"},
+            "workable:acme:ABC123DEF",
+        ),
+        (
+            "https://apply.workable.com/acme/j/ABC123DEF/apply/",
+            "workable",
+            {"account": "acme"},
+            "workable:acme:ABC123DEF",
+        ),
+        (
+            "https://acme.workable.com/j/ABC123DEF",
+            "workable",
+            {"account": "acme"},
+            "workable:acme:ABC123DEF",
+        ),
+    ],
+)
+def test_a_board_link_names_its_board_and_job(url, source, params, job_id):
+    assert parse_link(url) == Link(source, params, job_id)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "not a link",
+        "https://[bad",
+        "ftp://boards.greenhouse.io/acme/jobs/123",
+        "https://example.com/acme/jobs/123",
+        "https://boards.greenhouse.io.evil.example/acme/jobs/123",
+        "https://boards.greenhouse.io@evil.example/acme/jobs/123",
+        "https://boards.greenhouse.io/acme",
+        "https://boards.greenhouse.io/acme/jobs/not-a-number",
+        "https://boards.greenhouse.io/embed/job_board?for=acme",
+        "https://boards.greenhouse.io/embed/jobs/123",
+        "https://boards.greenhouse.io/..%2F..%2Fother/jobs/123",
+        "https://jobs.lever.co/acme",
+        "https://jobs.lever.co/acme/not-a-uuid",
+        f"https://jobs.lever.co/acme/{UUID}/other",
+        f"https://jobs.lever.co/..%2Fother/{UUID}",
+        "https://jobs.ashbyhq.com/acme",
+        f"https://jobs.ashbyhq.com/..%2Fother/{UUID}",
+        f"https://jobs.ashbyhq.com/acme/{UUID}/other",
+        "https://apply.workable.com/acme",
+        "https://apply.workable.com/acme/j/",
+        "https://apply.workable.com/j/ABC123DEF",
+        "https://www.workable.com/j/ABC123DEF",
+        "https://jobs.workable.com/view/ABC123DEF",
+    ],
+)
+def test_any_other_link_names_no_board(url):
+    assert parse_link(url) is None
+
+
+def _greenhouse_form() -> dict:
+    return {
+        "questions": [
+            {
+                "label": "Resume/CV",
+                "required": True,
+                "fields": [{"name": "resume", "type": "input_file"}],
+            },
+            {
+                "label": ESSAY,
+                "required": True,
+                "fields": [{"name": "question_1", "type": "textarea"}],
+            },
+        ]
+    }
+
+
+def _lever_form() -> str:
+    card = {"fields": [{"id": "q1", "text": ESSAY, "type": "textarea", "required": True}]}
+    value = html.escape(json.dumps(card), quote=True)
+    return (
+        '<input name="resume" type="file">'
+        f'<input type="hidden" value="{value}" name="cards[abc][baseTemplate]">'
+    )
+
+
+def _ashby_form() -> dict:
+    fields = [
+        {"isRequired": True, "field": {"title": "Resume", "type": "File", "path": "resume"}},
+        {"isRequired": True, "field": {"title": ESSAY, "type": "LongText", "path": "q1"}},
+    ]
+    sections = [{"fieldEntries": fields}]
+    return {"data": {"jobPosting": {"id": UUID, "applicationForm": {"sections": sections}}}}
+
+
+def _workable_form() -> list:
+    return [
+        {
+            "fields": [
+                {"id": "resume", "label": "Resume", "type": "file", "required": True},
+                {"id": "q1", "label": ESSAY, "type": "paragraph", "required": True},
+            ]
+        }
+    ]
+
+
+GREENHOUSE = "https://boards.greenhouse.io/acme/jobs/123"
+LEVER = f"https://jobs.lever.co/acme/{UUID}"
+ASHBY = f"https://jobs.ashbyhq.com/Acme%20AI/{UUID}"
+WORKABLE = "https://apply.workable.com/acme/j/ABC123DEF/"
+BOARDS = {
+    GREENHOUSE: {
+        "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true": {
+            "jobs": [{"id": 123, "title": "ML Engineer", "absolute_url": GREENHOUSE,
+                      "content": f"<p>{POSTING}</p>"}]
+        },
+        "https://boards-api.greenhouse.io/v1/boards/acme/jobs/123"
+        "?questions=true&pay_transparency=true": _greenhouse_form(),
+    },
+    LEVER: {
+        "https://api.lever.co/v0/postings/acme?mode=json": [
+            {"id": UUID, "text": "ML Engineer", "hostedUrl": LEVER, "descriptionPlain": POSTING}
+        ],
+        f"{LEVER}/apply": _lever_form(),
+    },
+    ASHBY: {
+        "https://api.ashbyhq.com/posting-api/job-board/Acme%20AI?includeCompensation=true": {
+            "jobs": [{"id": UUID, "title": "ML Engineer", "jobUrl": ASHBY,
+                      "descriptionPlain": POSTING}]
+        },
+        "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting": _ashby_form(),
+    },
+    WORKABLE: {
+        "https://apply.workable.com/api/v2/accounts/acme/jobs/ABC123DEF": {
+            "description": f"<p>{POSTING}</p>"
+        },
+        "https://apply.workable.com/api/v1/jobs/ABC123DEF/form": _workable_form(),
+    },
+}  # fmt: skip
+
+
+@pytest.fixture
+def web(monkeypatch):
+    """The web as a dict of URL -> reply: anything else is a 404, and every request is logged."""
+    ns = SimpleNamespace(replies={}, asked=[], bodies=[])
+
+    def fake_request(url, data=None, headers=None, method=None, retries=3):
+        ns.asked.append(url)
+        if data:
+            ns.bodies.append(json.loads(data))
+        if url not in ns.replies:
+            raise FetchError(f"HTTP 404 for {url}")
+        reply = ns.replies[url]
+        return (reply if isinstance(reply, str) else json.dumps(reply)).encode()
+
+    monkeypatch.setattr(http, "_request", fake_request)
+    return ns
+
+
+@pytest.fixture
+def adding(tmp_path, monkeypatch, web):
+    """`job-scan add` with nobody at the terminal, an empty sources.yaml and a résumé folder."""
+    monkeypatch.setattr(agent.shutil, "which", lambda name: str(tmp_path / "bin" / name))
+    resume = tmp_path / "resume"
+    resume.mkdir()
+    (resume / "profile.md").write_text("Jane Doe, ML engineer.", encoding="utf-8")
+    write_docx(resume / "template.docx", ["Jane Doe"])
+    monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(resume))
+    monkeypatch.setenv("JOB_SCAN_APPLICATIONS", str(tmp_path / "apps"))
+    (tmp_path / "sources.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    return SimpleNamespace(tmp=tmp_path, db=tmp_path / "jobs.db", apps=tmp_path / "apps", web=web)
+
+
+def add(ns, link, *argv):
+    return cli.main(
+        ["add", link, "--company", "Acme", "--title", "ML Engineer", "--no-apply",
+         "--llm", "none", *argv, "--db", str(ns.db), "--sources", str(ns.tmp / "sources.yaml")]
+    )  # fmt: skip
+
+
+def only_row(ns):
+    with JobDB(ns.db, create=False) as db:
+        (row,) = db.list()
+    return row
+
+
+def build(ns, row, entry=None):
+    runner = FakeRunner()
+    with JobDB(ns.db, create=False) as db:
+        out = apply.build(
+            db,
+            row,
+            entry,
+            prefs=Prefs(),
+            applications=ns.apps,
+            resume_dir=ns.tmp / "resume",
+            prompts_dir=None,
+            opts=apply.Options(AgentSpec("claude")),
+            runner=runner,
+            today=date(2026, 11, 22),
+        )
+    return out
+
+
+@pytest.mark.parametrize("link", list(BOARDS))
+def test_an_added_board_job_reaches_apply_with_its_form_read(adding, link):
+    adding.web.replies = {link: STUB_PAGE, **BOARDS[link]}
+    assert add(adding, link) == 0
+    row = only_row(adding)
+    found = parse_link(link)
+    assert (row["source"], row["job_id"]) == (found.source, found.job_id)
+    assert row["learned_via"] == MANUAL_LABEL
+
+    out = build(adding, row)
+
+    assert out.status == "built", out.message
+    assert not any("application form not read" in flag for flag in out.flags)
+    assert any("1 required essay" in flag for flag in out.flags)
+    notes = (adding.apps / out.packet / apply.NOTES).read_text(encoding="utf-8")
+    assert ESSAY in notes
+
+
+def test_ashby_gets_the_org_name_decoded_for_its_form(web):
+    web.replies = BOARDS[ASHBY]
+    fields = posting.read({"url": ASHBY, "learned_via": MANUAL_LABEL}, None).fields
+    assert [f.label for f in fields] == ["Resume", ESSAY]
+    assert web.bodies[0]["variables"]["organizationHostedJobsPageName"] == "Acme AI"
+
+
+@pytest.mark.parametrize("link", list(BOARDS))
+def test_a_page_that_needs_javascript_is_read_from_its_board(web, link):
+    web.replies = {link: STUB_PAGE, **BOARDS[link]}
+    assert manual.read_link(link) == POSTING
+
+
+def test_reading_a_link_for_add_does_not_fetch_its_form(web):
+    web.replies = {LEVER: STUB_PAGE, **BOARDS[LEVER]}
+    manual.read_link(LEVER)
+    assert f"{LEVER}/apply" not in web.asked
+
+
+def test_a_pasted_posting_stays_while_the_board_form_is_read(adding):
+    pasted = " ".join(["This is the posting exactly as I pasted it for this role."] * 6)
+    path = adding.tmp / "posting.txt"
+    path.write_text(pasted, encoding="utf-8")
+    adding.web.replies = {GREENHOUSE: STUB_PAGE, **BOARDS[GREENHOUSE]}
+    assert add(adding, GREENHOUSE, "--posting-file", str(path)) == 0
+
+    out = build(adding, only_row(adding))
+
+    assert out.status == "built", out.message
+    assert not any("application form not read" in flag for flag in out.flags)
+    saved = (adding.apps / out.packet / apply.DESCRIPTION).read_text(encoding="utf-8")
+    assert pasted in saved
+    assert POSTING not in saved
+
+
+def test_the_link_beats_a_sources_entry_for_another_board(web):
+    web.replies = BOARDS[GREENHOUSE]
+    row = {"url": GREENHOUSE, "learned_via": MANUAL_LABEL, "source": "greenhouse"}
+    read = posting.read(row, {"source": "greenhouse", "board": "someone-else"})
+    assert read.fields
+    assert not any("someone-else" in url for url in web.asked)
+
+
+def test_a_job_added_before_links_were_recognized_gets_its_form(web):
+    web.replies = BOARDS[WORKABLE]
+    row = {"url": WORKABLE, "learned_via": MANUAL_LABEL, "source": "manual", "job_id": ""}
+    assert posting.read(row, None).fields
+
+
+def test_a_scanned_job_still_uses_its_sources_entry(web):
+    web.replies = BOARDS[GREENHOUSE]
+    row = {
+        "url": "https://boards.greenhouse.io/other/jobs/123",
+        "learned_via": SOURCE_LABEL,
+        "source": "greenhouse",
+        "job_id": "gh:acme:123",
+    }
+    assert posting.read(row, {"source": "greenhouse", "board": "acme"}).fields
+    assert not any("/boards/other/" in url for url in web.asked)
+
+
+def test_an_unknown_link_stays_a_manual_job_read_from_its_page(adding):
+    link = "https://example.com/careers/1"
+    adding.web.replies = {link: f"<p>{POSTING}</p>"}
+    assert add(adding, link) == 0
+    row = only_row(adding)
+    assert (row["source"], row["job_id"], row["learned_via"]) == ("manual", "", MANUAL_LABEL)
+
+    out = build(adding, row)
+
+    assert out.status == "built", out.message
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+
+
+@pytest.mark.parametrize("link", list(BOARDS))
+def test_a_board_that_cannot_be_read_falls_back_to_the_page(adding, link):
+    adding.web.replies = {link: f"<p>{POSTING}</p>"}  # every board API call is a 404
+    assert add(adding, link) == 0
+
+    out = build(adding, only_row(adding))
+
+    assert out.status == "built", out.message
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+
+
+def test_a_draft_records_the_board_only_for_its_own_link():
+    job, _ = manual.draft(GREENHOUSE, POSTING, None)
+    assert (job.source, job.job_id) == ("greenhouse", "gh:acme:123")
+    other, _ = manual.draft("https://example.com/1", POSTING, None)
+    assert (other.source, other.job_id) == ("", "")
+
+
+def test_add_manual_keeps_the_manual_source_without_a_board(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        plain, _ = db.add_manual(Job("Acme", "One", "https://example.com/1"), "2026-11-22")
+        board, _ = db.add_manual(
+            Job("Acme", "Two", GREENHOUSE, source="greenhouse", job_id="gh:acme:123"),
+            "2026-11-22",
+        )
+        assert db.get(plain)["source"] == "manual"
+        assert (db.get(board)["source"], db.get(board)["learned_via"]) == (
+            "greenhouse",
+            MANUAL_LABEL,
+        )
