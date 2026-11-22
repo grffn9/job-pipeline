@@ -6,6 +6,7 @@ import contextlib
 import gzip
 import threading
 import urllib.request
+from http.client import InvalidURL
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -19,10 +20,16 @@ _BAD_GZIP = {
     "truncated": _PAGE[:-12],
 }
 _HUGE = b"a" * 70_000  # past http.client's 65,536-byte line limit
+_CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
 _LONG_LINES = {
     "status": b"HTTP/1.1 200 " + _HUGE + b"\r\n\r\n",
     "header": b"HTTP/1.1 200 OK\r\nX-Long: " + _HUGE + b"\r\n\r\n",
-    "chunk-size": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + _HUGE + b"\r\n",
+    "chunk-size": _CHUNKED + _HUGE + b"\r\n",
+}
+_TOO_MANY = {  # past http.client's limit of 100 of each; valid replies apart from the count
+    "headers": b"HTTP/1.1 200 OK\r\n" + b"X-A: 1\r\n" * 200 + b"\r\n",
+    "trailers": _CHUNKED + b"0\r\n" + b"X-T: 1\r\n" * 200 + b"\r\n",
+    "interim-responses": b"HTTP/1.1 100 Continue\r\n\r\n" * 200 + b"HTTP/1.1 200 OK\r\n\r\n",
 }
 
 
@@ -206,6 +213,27 @@ def test_an_unknown_http_version_fails_without_retrying(site):
     with pytest.raises(FetchError, match="UnknownProtocol"):
         get_text(site.url)
     assert len(site.requests) == 1
+
+
+@pytest.mark.parametrize("reply", _TOO_MANY.values(), ids=_TOO_MANY.keys())
+def test_a_reply_past_a_count_limit_fails_without_retrying(site, reply):
+    site.replies = [(_Raw(reply), None)]
+
+    try:
+        get_text(site.url)
+    except FetchError as e:
+        assert "got more than 100" in str(e)
+    else:
+        pytest.skip("this Python release does not enforce this limit")
+    assert len(site.requests) == 1
+
+
+def test_an_invalid_url_stays_a_caller_error(site):
+    site.replies = [(b"<p>page</p>", None)]
+
+    with pytest.raises(InvalidURL):
+        get_text(f"{site.url}not a path")
+    assert site.requests == []
 
 
 def test_a_hang_up_before_any_reply_is_still_retried(site):
