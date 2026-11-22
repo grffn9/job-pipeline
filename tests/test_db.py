@@ -4,8 +4,8 @@ import sqlite3
 import pytest
 
 from job_scan.comp import Pay
-from job_scan.db import EDITABLE, SCHEMA_VERSION, SOURCE_LABEL, DBError, JobDB
-from job_scan.models import Job
+from job_scan.db import EDITABLE, SCHEMA_VERSION, SOURCE_LABEL, DBError, JobDB, JobNotFound
+from job_scan.models import STATUSES, Job
 
 
 def test_open_creates_schema(tmp_path):
@@ -136,6 +136,15 @@ def test_update_sets_hand_fields_and_rejects_bad_status_or_id(tmp_path):
             db.update(row["id"], submitted="next week")
         with pytest.raises(DBError, match="No job with id 999"):
             db.update(999, status="offer")
+
+
+def test_statuses_run_new_ready_applied_and_on(tmp_path):
+    assert STATUSES == ("new", "ready", "applied", "interviewing", "offer", "rejected")
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        db.update(row["id"], status="ready")
+        assert db.list(status="ready")[0]["id"] == row["id"]
 
 
 def test_first_write_of_the_day_backs_up_the_state_before_it(tmp_path):
@@ -308,7 +317,7 @@ VALUES ('ML Engineer', 'Acme', 'https://acme/1', 'ml engineer', 'acme', 'Company
         'cafe notes');
 """
 V2_ONLY = {"workplace", "countries", "pay", "clearance", "variants"}
-NEW_COLUMNS = V2_ONLY | {"form_read", "essays"}
+NEW_COLUMNS = V2_ONLY | {"form_read", "essays", "packet"}
 
 
 def v1_db(path, extra=""):
@@ -868,3 +877,112 @@ def test_a_similar_postings_form_never_fills_the_rows_form_fields(tmp_path):
         db.add([mine], "2026-11-16")
         (row,) = db.list()
     assert (row["materials"], row["form_read"], row["essays"]) == ("Resume", True, 1)
+
+
+# --- schema v4: packet ---
+
+
+def v3_db(path):
+    v2_db(path)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "ALTER TABLE jobs ADD COLUMN form_read INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE jobs ADD COLUMN essays INTEGER NOT NULL DEFAULT 0;"
+        "UPDATE schema_version SET version = 3;"
+    )
+    conn.close()
+    return path
+
+
+def test_v3_database_reads_with_no_packet_without_being_written(tmp_path):
+    path = v3_db(tmp_path / "jobs.db")
+    before = path.read_bytes()
+    for create in (True, False):
+        with JobDB(path, create=create) as db:
+            (row,) = db.list()
+            assert row["packet"] == ""
+    assert path.read_bytes() == before
+    assert version(path) == [(3,)]
+
+
+def test_first_write_upgrades_a_v3_database_to_v4_and_keeps_a_v3_copy(tmp_path):
+    path = v3_db(tmp_path / "jobs.db")
+    day = tmp_path / "backup"
+    with JobDB(path, backup_dir=day) as db:
+        (row,) = db.list()
+        db.update(row["id"], notes="later")
+        (row,) = db.list()
+    assert version(path) == [(4,)] == [(SCHEMA_VERSION,)]
+    assert "packet" in columns(path)
+    assert (row["packet"], row["notes"], row["status"]) == ("", "later", "applied")
+    (copy,) = day.glob("jobs-*-v3.db")
+    assert version(copy) == [(3,)]
+    assert "packet" not in columns(copy)
+    assert raw(copy, "SELECT notes FROM jobs") == [("cafe notes",)]
+
+
+# --- get and mark_ready (job-scan apply) ---
+
+
+def test_get_returns_one_decoded_row_or_raises_job_not_found(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", location="NYC"), make("AI Engineer")], "2026-11-14")
+        rows = {r["id"]: r for r in db.list()}
+        for rid, row in rows.items():
+            assert db.get(rid) == row
+        assert db.get(min(rows))["locations"] == ["NYC"]
+        with pytest.raises(JobNotFound, match="No job with id 999"):
+            db.get(999)
+
+
+def test_mark_ready_sets_status_and_packet_on_a_new_row(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer"), make("AI Engineer")], "2026-11-14")
+        ml, ai = sorted(db.list(), key=lambda r: r["id"])
+        assert db.mark_ready(ml["id"], "0001-anthropic-ml-engineer") is True
+        assert (db.get(ml["id"])["status"], db.get(ml["id"])["packet"]) == (
+            "ready",
+            "0001-anthropic-ml-engineer",
+        )
+        assert db.get(ai["id"]) == ai  # only that row changes
+
+
+def test_mark_ready_raises_job_not_found_for_a_missing_id(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        with pytest.raises(JobNotFound, match="No job with id 999"):
+            db.mark_ready(999, "0999-x")
+        assert db.list() == [row]
+
+
+def test_mark_ready_leaves_a_row_whose_status_moved_on_meanwhile(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        db.update(row["id"], status="applied", submitted="2026-11-20")
+        before = db.get(row["id"])
+        assert db.mark_ready(row["id"], "0001-x") is False
+        assert db.get(row["id"]) == before
+        assert before["packet"] == ""
+
+
+def test_mark_ready_expect_lets_a_ready_row_take_a_rebuilt_packet(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        assert db.mark_ready(row["id"], "first") is True
+        assert db.mark_ready(row["id"], "second") is False  # default expect: only "new"
+        assert db.get(row["id"])["packet"] == "first"
+        assert db.mark_ready(row["id"], "second", expect=("new", "ready")) is True
+        assert db.get(row["id"])["packet"] == "second"
+
+
+def test_mark_ready_upgrades_a_v3_database_first(tmp_path):
+    path = v3_db(tmp_path / "jobs.db")
+    with JobDB(path) as db:
+        (row,) = db.list()
+        db.update(row["id"], status="new")
+        assert db.mark_ready(row["id"], "0001-acme-ml-engineer") is True
+        assert db.get(row["id"])["packet"] == "0001-acme-ml-engineer"
+    assert version(path) == [(SCHEMA_VERSION,)]

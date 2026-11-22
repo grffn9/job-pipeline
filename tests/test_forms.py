@@ -232,3 +232,9 @@ def test_a_yes_no_opening_that_asks_for_prose_is_an_essay():
     assert (
         summarize([Field("Can you describe a time you led a project?", "long", True)]).essays == 1
     )
+
+
+def test_a_field_keeps_its_help_text_last_so_positional_calls_still_work():
+    f = Field("Why us?", "long", True, "q1", "In 200 words or fewer.")
+    assert (f.key, f.description) == ("q1", "In 200 words or fewer.")
+    assert Field("Why us?", "long", True).description == ""

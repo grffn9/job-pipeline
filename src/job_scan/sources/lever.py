@@ -75,22 +75,27 @@ def _fields(page: str) -> list[forms.Field] | None:
         for f in card.get("fields") or [] if isinstance(card, dict) else []:
             if isinstance(f, dict):
                 kind = _KINDS.get(str(f.get("type") or ""), "other")
-                text = str(f.get("text") or "")
-                out.append(forms.Field(text, kind, f.get("required") is True, str(f.get("id"))))
+                text, help_text = str(f.get("text") or ""), str(f.get("description") or "").strip()
+                required, key = f.get("required") is True, str(f.get("id"))
+                out.append(forms.Field(text, kind, required, key, help_text))
     return out
+
+
+def form(job: Job, params: dict) -> list[forms.Field] | None:
+    """The application form's fields, from the posting's apply page; None when it has none."""
+    host = "jobs.eu.lever.co" if params.get("region") == "eu" else "jobs.lever.co"
+    posting_id = job.job_id.rsplit(":", 1)[-1]
+    try:
+        return _fields(get_text(f"https://{host}/{params['site']}/{posting_id}/apply"))
+    except FetchError:
+        return None
 
 
 def details(job: Job, params: dict) -> None:
     """The application form's custom questions, from the posting's apply page."""
-    host = "jobs.eu.lever.co" if params.get("region") == "eu" else "jobs.lever.co"
-    posting_id = job.job_id.rsplit(":", 1)[-1]
-    try:
-        fields = _fields(get_text(f"https://{host}/{params['site']}/{posting_id}/apply"))
-    except FetchError:
-        return
-    if fields:
-        form = forms.summarize(fields)
-        job.materials, job.essays, job.form_read = form.materials, form.essays, True
+    if fields := form(job, params):
+        summary = forms.summarize(fields)
+        job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
 
 
-SOURCE = Source("lever", fetch, ("site",), details=details)
+SOURCE = Source("lever", fetch, ("site",), details=details, form=form)

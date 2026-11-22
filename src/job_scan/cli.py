@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
@@ -13,7 +14,7 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
-from . import llm, rank
+from . import agent, apply, llm, posting, prompts, rank
 from . import prefs as prefs_file
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .db import DBError, JobDB, JobNotFound
@@ -297,6 +298,8 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · similar to #{similar}"
     if r["submitted"]:
         line += f" · submitted {r['submitted']}"
+    if r.get("packet"):  # the folder `job-scan apply` built, inside the applications folder
+        line += f" · packet {r['packet']}"
     return line
 
 
@@ -328,11 +331,15 @@ def cmd_update(args) -> int:
         return 2
     with _open_db(args, backup=True, create=False) as db:
         try:
+            # Marking it applied records when, unless you gave the date (or '' to clear it).
+            if fields.get("status") == "applied" and args.submitted is None:
+                if not db.get(args.id)["submitted"]:
+                    fields["submitted"] = date.today().isoformat()
             db.update(args.id, **fields)
         except JobNotFound as e:
             _print(f"error: {e}")
             return 1
-        row = next(r for r in db.list() if r["id"] == args.id)
+        row = db.get(args.id)
     _print(_fmt(row))
     return 0
 
@@ -385,6 +392,242 @@ def cmd_build_commute(args) -> int:
     return 0
 
 
+def cmd_apply(args) -> int:
+    """Build application packets for the jobs picked by id or with --top."""
+    if bool(args.ids) == (args.top is not None):
+        _print("Pick jobs by id or with --top N, not both: `apply 12 15` or `apply --top 3`")
+        return 2
+    if args.ids and (args.company or args.category or args.max_per_company):
+        _print("--company, --category and --max-per-company pick jobs for --top, not ids")
+        return 2
+    opts = apply.Options(
+        agent.parse(args.llm, args.model),
+        interactive=args.interactive,
+        optional_letters=args.optional_letters,
+        force=args.force,
+        rebuild=args.rebuild,
+        timeout=args.timeout * 60,
+    )
+    prefs = _prefs(args)
+    setup = {  # apply.build's keyword arguments, the same for every job
+        "prefs": prefs,
+        "applications": apply.applications_root(ROOT),
+        "resume_dir": apply.resume_root(ROOT),
+        "prompts_dir": prompts.prompts_dir(ROOT),
+        "opts": opts,
+    }
+    with _open_db(args, backup=not args.dry_run, create=False) as db:
+        rows = []
+        for job_id in dict.fromkeys(args.ids):
+            try:
+                rows.append(db.get(job_id))
+            except JobNotFound as e:
+                _print(f"error: {e}")
+                return 1
+        if args.top is not None:
+            rows = _top(db, args, prefs)
+            if not rows:
+                _print("No new jobs to apply to.")
+                return 0
+        return _build_packets(db, rows, args, setup)
+
+
+def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
+    """The best-ranked --top new jobs, passing over jobs the prefs filter out, jobs similar to
+    a better one and jobs past --max-per-company. A pick skipped later is not replaced."""
+    ranked = rank.rank_rows(db.list(args.company, args.category, status="new"), prefs)
+    kept = [r for r in ranked if rank.verdict(r, prefs).keep]
+    similar = rank.similar_to(kept)
+    kept = [r for r in kept if r["id"] not in similar]
+    picks = rank.rank_rows(kept, prefs, args.max_per_company)[: args.top]
+    chosen = {r["id"] for r in picks}
+    last = max(i for i, r in enumerate(ranked) if r["id"] in chosen) if picks else -1
+    if len(picks) < args.top:
+        last = len(ranked) - 1  # every job left was passed over
+    if passed := sum(1 for r in ranked[: last + 1] if r["id"] not in chosen):
+        jobs = "job" if passed == 1 else "jobs"
+        _print(
+            f"Passed over {passed} new {jobs}: filtered out by your prefs, similar to a better "
+            "one, or past --max-per-company."
+        )
+    return picks
+
+
+def _plan(row: dict, args, applications: Path) -> tuple[str, str]:
+    """What apply does with one job: ("build" | "open" | "skip", why it is skipped)."""
+    status = row["status"]
+    if status == "ready" and not args.rebuild:
+        packet = apply.packet_for(row)
+        if args.open and row.get("packet") and (applications / packet).is_dir():
+            return "open", ""
+        if args.open:
+            return "skip", "already ready, but its packet folder isn't there: --rebuild builds it"
+        return (
+            "skip",
+            f"already ready (packet {packet}): --rebuild builds it again, --open opens it",
+        )
+    if status not in ("new", "ready"):
+        return "skip", f"status is {status}"
+    return "build", ""
+
+
+def _label(row: dict) -> str:
+    return f"#{row['id']} {row['company']} — {row['title']}"
+
+
+def _agent_line(opts: apply.Options) -> str:
+    spec = opts.agent
+    name = f"{spec.name}:{spec.model}" if spec.model else spec.name
+    if opts.interactive:
+        return f"{name} (interactive)"
+    return f"{name} (headless, {(opts.timeout or 0) / 60:g} min timeout)"
+
+
+def _preflight(setup: dict) -> tuple[list[str], str]:
+    """Find and fill in both prompts and find the agent's CLI once, before any posting is read
+    or agent run, so a mistake stops the run up front instead of failing every job after its
+    posting was fetched. The lines naming each prompt's file, and the problem ("" if none)."""
+    prefs, opts = setup["prefs"], setup["opts"]
+    lines = []
+    try:
+        for kind, name in (("Resume", prefs.resume_prompt), ("Letter", prefs.letter_prompt)):
+            found = prompts.find(name, setup["prompts_dir"])
+            where = f"bundled ({found.path})" if found.bundled else str(found.path)
+            lines.append(f"{kind} prompt: {found.name} — {where}")
+            try:
+                prompts.render(found, {"name": "x"})  # what apply.build gives it
+            except prompts.PromptError as e:
+                raise prompts.PromptError(
+                    f"{found.path}: {e} (apply fills in only {{{{name}}}})"
+                ) from e
+        if opts.interactive:
+            agent.interactive_argv(opts.agent, apply.INTERACTIVE_LINE)
+        else:
+            agent.headless_argv(opts.agent)
+    except (prompts.PromptError, llm.LLMError) as e:
+        return lines, str(e)
+    return lines, ""
+
+
+def _build_packets(db: JobDB, rows: list[dict], args, setup: dict) -> int:
+    applications, resume_dir = setup["applications"], setup["resume_dir"]
+    plan = [(row, *_plan(row, args, applications)) for row in rows]
+    todo = sum(1 for _, action, _ in plan if action == "build")
+    packets = "packet" if todo == 1 else "packets"
+    where = f"with {_agent_line(setup['opts'])} in {applications}"
+    if args.dry_run:
+        _print(f"Dry run: would build {todo} {packets} {where}")
+        return _dry_run(plan, todo, setup)
+    sources: dict[str, dict] = {}
+    if todo:
+        prompt_lines, problem = _preflight(setup)
+        if problem:
+            _print(f"error: {problem}")
+            return 2
+        if not resume_dir.is_dir():
+            _print(f"error: resume folder not found: {resume_dir} (set JOB_SCAN_RESUME_DIR)")
+            return 2
+        sources = load_sources(Path(args.sources))
+        _print(f"Building {todo} {packets} {where}")
+        for line in prompt_lines:
+            _print(line)
+    # Headless, a hangup or kill at any point (a posting being read, between runs) ends the run
+    # like Ctrl+C. Not interactive: the agent shares the terminal, and Ctrl+C is meant for it.
+    interactive = setup["opts"].interactive
+    try:
+        with contextlib.nullcontext() if interactive else agent.hangup_interrupts():
+            return _run_plan(db, plan, args, setup, sources)
+    except KeyboardInterrupt:  # the agent's process tree is killed, the packet's lock removed
+        _print("Stopped.")
+        return 130
+
+
+def _run_plan(db: JobDB, plan: list, args, setup: dict, sources: dict) -> int:
+    applications = setup["applications"]
+    counts: Counter[str] = Counter()
+    for row, action, why in plan:
+        if action == "skip":
+            counts["skipped"] += 1
+            _print(f"  - {_label(row)}: {why}")
+            continue
+        if action == "open":
+            counts["opened"] += 1
+            _print(f"  ↗ {_label(row)}: opened {apply.packet_for(row)}")
+            _open_packet(row, applications / apply.packet_for(row))
+            continue
+        out = apply.build(db, row, posting.lookup(sources, row["company"]), **setup)
+        counts[out.status] += 1
+        _print(_outcome_line(row, out))
+        if out.status == "built" and args.open:
+            _open_packet(row, applications / out.packet)
+    opened = f", {counts['opened']} opened" if counts["opened"] else ""
+    _print(
+        f"Done: {counts['built']} built, {counts['failed']} failed, {counts['skipped']} skipped"
+        f"{opened}. Review each packet's notes.md, submit it yourself, then run "
+        "`job-scan update <id> --status applied`."
+    )
+    return 1 if counts["failed"] else 0
+
+
+def _outcome_line(row: dict, out: apply.Outcome) -> str:
+    """One line per job. A built job's flags are counted, not listed: on a real posting they
+    run to thousands of characters, and notes.md has them in full."""
+    if out.status == "failed":
+        return f"  ✗ {_label(row)}: {out.message}"
+    if out.status == "skipped":
+        return f"  - {_label(row)}: {out.message}"
+    letter = " (cover letter)" if any("_Cover_Letter" in f for f in out.files) else ""
+    line = f"  ✓ {_label(row)} -> {out.packet}{letter}"
+    if n := len(out.flags):
+        line += f" · review {n} {'item' if n == 1 else 'items'} in {apply.NOTES}"
+    return line
+
+
+def _open_packet(row: dict, folder: Path) -> None:
+    """Open the apply page and packet folder; a desktop that can't is no reason to stop."""
+    try:
+        apply.open_packet(row["url"], folder)
+    except OSError as e:
+        _print(f"    couldn't open {folder}: {e}")
+
+
+def _dry_letter(materials: str, optional_letters: bool) -> str:
+    """The dry run's cover-letter column, from the stored materials."""
+    need = apply.letter_need(materials)
+    if need != "optional":
+        return need
+    if optional_letters:
+        return "optional, will be written"
+    return "optional, not written (add --optional-letters)"
+
+
+def _dry_run(plan: list, todo: int, setup: dict) -> int:
+    """Say what apply would do, from the database alone: no posting is read, no agent run,
+    nothing written or opened. A problem the real run would stop on is still exit 2 (only
+    when something would be built: opening a ready packet needs no prompts or agent)."""
+    prompt_lines, problem = _preflight(setup) if todo else ([], "")
+    for line in prompt_lines:
+        _print(line)
+    if problem:
+        _print(f"error: {problem}")
+    if todo and not setup["resume_dir"].is_dir():
+        _print(f"Resume folder not found: {setup['resume_dir']} (set JOB_SCAN_RESUME_DIR)")
+    optional_letters = setup["opts"].optional_letters
+    for row, action, why in plan:
+        if action == "build":
+            letter = _dry_letter(row["materials"], optional_letters)
+            _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
+        elif action == "open":
+            _print(f"  {_label(row)}: would open its packet {apply.packet_for(row)}")
+        else:
+            _print(f"  - {_label(row)}: {why}")
+    _print(
+        "The application form and AI-rule checks run only when building, so a packet may "
+        "still be skipped or get a cover letter."
+    )
+    return 2 if problem else 0
+
+
 DB_HELP = "job database (default: JOB_SCAN_DB from .env, else jobs.db)"
 PREFS_HELP = "prefs file (default: JOB_SCAN_PREFS from .env, else prefs.yaml if present)"
 
@@ -393,6 +636,16 @@ def _positive(text: str) -> int:
     n = int(text)
     if n < 1:
         raise argparse.ArgumentTypeError(f"must be 1 or more, not {n}")
+    return n
+
+
+def _minutes(text: str) -> float:
+    try:
+        n = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number of minutes: {text!r}") from None
+    if not (0 < n < float("inf")):
+        raise argparse.ArgumentTypeError(f"must be more than 0 minutes, not {text}")
     return n
 
 
@@ -444,12 +697,71 @@ def build_parser() -> argparse.ArgumentParser:
     u = sub.add_parser("update", help="record progress on one job, e.g. update 12 --status applied")
     u.add_argument("id", type=int, help="job id from `job-scan list`")
     u.add_argument("--status", help=f"one of: {', '.join(STATUSES)}")
-    u.add_argument("--submitted", metavar="DATE", help="date you applied (YYYY-MM-DD); '' clears")
+    u.add_argument(
+        "--submitted",
+        metavar="DATE",
+        help="date you applied (YYYY-MM-DD; --status applied fills in today when it's empty); "
+        "'' clears",
+    )
     u.add_argument("--network", help="who you know there, or Yes/No")
     u.add_argument("--interview", metavar="DATE", help="interview date (YYYY-MM-DD); '' clears")
     u.add_argument("--notes")
     u.add_argument("--db", help=DB_HELP)
     u.set_defaults(func=cmd_update)
+
+    a = sub.add_parser(
+        "apply",
+        help="build application packets (tailored resume, cover letter, notes) for jobs",
+        description="Build an application packet for each job: re-read its posting, have an "
+        "agent tailor your resume (and a cover letter when one is asked for) with your prompts, "
+        "and mark it ready for you to review and submit. Give ids first, then flags.",
+    )
+    a.add_argument("ids", nargs="*", type=int, metavar="ID", help="job ids from `job-scan list`")
+    a.add_argument("--top", type=_positive, metavar="N", help="the best-ranked N new jobs")
+    a.add_argument("--company", help="with --top: company name contains this text")
+    a.add_argument("--category", help="with --top: category contains this text, e.g. FDE")
+    a.add_argument(
+        "--max-per-company", type=_positive, metavar="N", help="with --top: at most N per company"
+    )
+    a.add_argument(
+        "--llm",
+        default="claude",
+        help="the agent: claude (default) or copilot (experimental), optionally name:model",
+    )
+    a.add_argument("--model", help="model for the agent")
+    a.add_argument(
+        "--timeout",
+        type=_minutes,
+        default=30.0,
+        metavar="MIN",
+        help="minutes each headless agent run may take (default 30)",
+    )
+    a.add_argument(
+        "--interactive",
+        action="store_true",
+        help="drive the agent yourself in this terminal, so it can ask you questions",
+    )
+    a.add_argument(
+        "--optional-letters", action="store_true", help="write cover letters marked optional too"
+    )
+    a.add_argument(
+        "--force", action="store_true", help="build even when the posting has a rule on using AI"
+    )
+    a.add_argument("--rebuild", action="store_true", help="build packets of ready jobs again")
+    a.add_argument(
+        "--open", action="store_true", help="open each job's apply page and packet folder"
+    )
+    a.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show the jobs, packets and prompts; read, run and write nothing",
+    )
+    a.add_argument("--db", help=DB_HELP)
+    a.add_argument("--prefs", help=PREFS_HELP)
+    a.add_argument(
+        "--sources", default="sources.yaml", help="company sources (default sources.yaml)"
+    )
+    a.set_defaults(func=cmd_apply)
 
     e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
     e.add_argument("file")

@@ -1,0 +1,971 @@
+"""apply.build: one job's packet, end to end, with a fake agent and a canned posting.
+
+Nothing here runs an LLM CLI, reads the network or touches the real database, resume or
+prompts: the agent is a FakeRunner, the posting is a canned Posting, and everything lives in
+tmp_path.
+"""
+
+import hashlib
+import os
+import re
+import stat
+import zipfile
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from job_scan import agent, apply, posting
+from job_scan.agent import AgentSpec, RunResult
+from job_scan.db import JobDB
+from job_scan.forms import Field
+from job_scan.models import Job
+from job_scan.posting import Posting
+from job_scan.prefs import Prefs
+
+POSTING = " ".join(["Ship agents to enterprise customers with Python and LLMs."] * 8)
+BAN = "Applicants must not use AI tools to write their resume."
+RESUME = "1_Acme_MLEngineer_Resume.docx"
+RESUME_FORM = [Field("Resume/CV", "file", True, "resume")]
+LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", True, "cover_letter")]
+OPTIONAL_LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", False, "cover_letter")]
+W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+SAVE_RE = re.compile(r"Save the result as exactly `([^`]+)`")
+CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="rels" '
+    'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    '<Override PartName="/word/document.xml" ContentType="application/'
+    'vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+)
+RELS = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Target="word/document.xml" Type="http://schemas.openxmlformats.org/'
+    'officeDocument/2006/relationships/officeDocument"/></Relationships>'
+)
+
+
+def write_docx(path: Path, paragraphs) -> Path:
+    """A minimal valid .docx: content types, the package relationships and a
+    word/document.xml holding the paragraphs."""
+    body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
+        z.writestr(
+            "word/document.xml",
+            f'<?xml version="1.0"?><w:document {W}><w:body>{body}</w:body></w:document>',
+        )
+    return path
+
+
+@dataclass
+class Run:
+    """What one fake agent run does: save the file the run note asks for (or not), and reply."""
+
+    paragraphs: tuple[str, ...] = ("Jane Doe", "Built agents at Acme.")
+    save: bool = True
+    nested: bool = False  # under applications/<name>/, as the user's own prompt saves it
+    broken: bool = False  # not a Word file
+    reply: str = "Done."
+    err: str = ""
+    returncode: int = 0
+    timed_out: bool = False
+    during: object = None  # called while the agent "runs"
+
+
+@dataclass
+class FakeRunner:
+    """Plays apply.Runner: each call takes the next Run (a default one when none are left)."""
+
+    runs: list[Run] = field(default_factory=list)
+    prompts: list[str] = field(default_factory=list)  # the full prompt of each run
+    lines: list[str] = field(default_factory=list)  # interactive opening lines
+    calls: list[tuple] = field(default_factory=list)  # (mode, spec, cwd, timeout)
+    logs: list[Path] = field(default_factory=list)  # each headless run's log folder
+
+    def _do(self, prompt: str, cwd: Path) -> Run:
+        run = self.runs.pop(0) if self.runs else Run()
+        self.prompts.append(prompt)
+        if run.during:
+            run.during()
+        if run.save:
+            output = SAVE_RE.search(prompt).group(1)
+            where = cwd / "applications" / cwd.name if run.nested else cwd
+            path = where / output
+            if run.broken:
+                where.mkdir(parents=True, exist_ok=True)
+                path.write_text("not a docx", encoding="utf-8")
+            else:
+                write_docx(path, run.paragraphs)
+        return run
+
+    def headless(self, spec, prompt, cwd, log_dir, timeout):
+        self.calls.append(("headless", spec, cwd, timeout))
+        self.logs.append(log_dir)
+        log_dir.mkdir(parents=True, exist_ok=True)  # as agent.run_headless does
+        (log_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+        run = self._do(prompt, cwd)
+        (log_dir / "agent.err.log").write_text(run.err, encoding="utf-8")
+        return RunResult(run.returncode, run.timed_out, run.reply, run.err)
+
+    def interactive(self, spec, line, cwd):
+        self.calls.append(("interactive", spec, cwd, None))
+        self.lines.append(line)
+        prompt = (cwd / ".work" / "prompt.md").read_text(encoding="utf-8")
+        return self._do(prompt, cwd).returncode
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """A job database with one new job, resume sources, an applications folder and a canned
+    posting (set env.posting to change what posting.read returns)."""
+    db_path = tmp_path / "jobs.db"
+    with JobDB(db_path) as db:
+        db.add(
+            [Job("Acme", "ML Engineer, Agents", "https://acme/jobs/1", category="ML Engineer",
+                 source="greenhouse", job_id="gh:1", materials=["Resume"])],
+            "2026-11-14",
+        )  # fmt: skip
+    resume = tmp_path / "resume"
+    resume.mkdir()
+    (resume / "profile.md").write_text("Jane Doe, ML engineer.", encoding="utf-8")
+    write_docx(resume / "template.docx", ["Jane Doe"])
+    (resume / "~$template.docx").write_text("Word lock", encoding="utf-8")
+    (resume / ".git").mkdir()
+    (resume / ".git" / "HEAD").write_text("ref", encoding="utf-8")
+    ns = Env(
+        tmp_path, db_path, resume, tmp_path / "apps", Posting(POSTING, RESUME_FORM, "describe")
+    )
+    reads = ns.reads
+    monkeypatch.setattr(posting, "read", lambda row, entry: reads.append(entry) or ns.posting)
+    return ns
+
+
+@dataclass
+class Env:
+    tmp: Path
+    db_path: Path
+    resume: Path
+    apps: Path
+    posting: Posting
+    reads: list = field(default_factory=list)
+
+    def build(self, runner=None, job_id=1, prompts_dir=None, prefs=None, row=None, **opts):
+        """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
+        runner = FakeRunner() if runner is None else runner
+        with JobDB(self.db_path, create=False) as db:
+            out = apply.build(
+                db,
+                row or db.get(job_id),
+                {"source": "greenhouse", "board": "acme"},
+                prefs=prefs or Prefs(),
+                applications=self.apps,
+                resume_dir=self.resume,
+                prompts_dir=prompts_dir,
+                opts=apply.Options(AgentSpec("claude"), **opts),
+                runner=runner,
+                today=date(2026, 11, 20),
+            )
+        return out, runner
+
+    def row(self, job_id=1):
+        with JobDB(self.db_path, create=False) as db:
+            return db.get(job_id)
+
+    def folder(self, name="1_Acme_MLEngineer"):
+        return self.apps / name
+
+
+def tree(path: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+
+def fetched(body: str, day: str = "2026-11-20") -> str:
+    """job_description.md as job-scan writes it: header, the fetched marker, then the body."""
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return (
+        "# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n"
+        f"<!-- job-scan: fetched {day} sha256={digest} -->\n\n{body}\n"
+    )
+
+
+def test_a_build_writes_the_packet_and_marks_the_job_ready(env):
+    before = tree(env.resume)
+    folder = env.folder()
+    seen = []
+    copied = Run(during=lambda: seen.append(sorted(p.name for p in (folder / "resume").iterdir())))
+    out, runner = env.build(FakeRunner([copied]))
+    assert seen == [["profile.md", "template.docx"]]  # no Word lock file, no .git
+    assert (out.status, out.packet, out.message) == ("built", "1_Acme_MLEngineer", "")
+    assert out.files == ["1_Acme_MLEngineer_Resume.docx"]
+    assert (folder / "job_description.md").read_text(encoding="utf-8") == fetched(POSTING)
+    assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx").startswith("Jane Doe")
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    assert notes.startswith("# ML Engineer, Agents at Acme\n")
+    assert "https://acme/jobs/1" in notes and "1_Acme_MLEngineer_Resume.docx" in notes
+    row = env.row()
+    assert (row["status"], row["packet"]) == ("ready", "1_Acme_MLEngineer")
+    assert not (folder / "resume").exists() and not (folder / ".work").exists()
+    assert not (folder / ".lock").exists()
+    assert tree(env.resume) == before
+    assert (env.apps / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert [c[0] for c in runner.calls] == ["headless"]
+    assert runner.calls[0][2] == folder and runner.calls[0][3] == 1800.0
+
+
+def test_the_runner_gets_the_rendered_prompt_then_the_run_note(env):
+    prompts_dir = env.tmp / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "tailor-resume.md").write_text(
+        "---\nname: tailor-resume\n---\nTailor the resume for {{name}}.\n", encoding="utf-8"
+    )
+    out, runner = env.build(prompts_dir=prompts_dir)
+    assert out.status == "built"
+    note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx")
+    assert runner.prompts == [f"Tailor the resume for 1_Acme_MLEngineer.\n\n{note}"]
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert str(prompts_dir / "tailor-resume.md") in notes and "bundled" not in notes
+
+
+def test_bundled_prompts_are_used_without_a_prompts_folder(env):
+    from job_scan import prompts
+
+    out, runner = env.build(prompts_dir=None)
+    assert out.status == "built"
+    bundled = prompts.find("tailor-resume", None)
+    assert bundled.bundled
+    assert runner.prompts[0].startswith(prompts.render(bundled, {"name": "1_Acme_MLEngineer"}))
+    assert "Application name: 1_Acme_MLEngineer" in runner.prompts[0]
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "tailor-resume (bundled" in notes
+
+
+def test_a_cover_letter_is_written_when_the_form_requires_one(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, runner = env.build()
+    letter = "1_Acme_MLEngineer_Cover_Letter.docx"
+    assert out.status == "built"
+    assert out.files == ["1_Acme_MLEngineer_Resume.docx", letter]
+    assert (env.folder() / letter).is_file()
+    assert len(runner.prompts) == 2
+    assert runner.prompts[1].startswith("You are an experienced technical recruiter")
+    assert "The resume being sent is `1_Acme_MLEngineer_Resume.docx`" in runner.prompts[1]
+    assert f"Save the result as exactly `{letter}`" in runner.prompts[1]
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "- Cover letter: written (required)" in notes and "cover-letter (bundled" in notes
+
+
+@pytest.mark.parametrize(
+    ("form", "optional_letters", "letter", "status"),
+    [
+        (OPTIONAL_LETTER_FORM, False, False, "optional and not written (use --optional-letters)"),
+        (OPTIONAL_LETTER_FORM, True, True, "written (optional)"),
+        (RESUME_FORM, True, False, "not needed"),
+    ],
+)
+def test_an_optional_letter_is_written_only_when_asked(env, form, optional_letters, letter, status):
+    env.posting = Posting(POSTING, form, "describe")
+    out, runner = env.build(optional_letters=optional_letters)
+    assert out.status == "built"
+    assert len(runner.prompts) == (2 if letter else 1)
+    assert (env.folder() / "1_Acme_MLEngineer_Cover_Letter.docx").exists() is letter
+    assert f"- Cover letter: {status}" in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
+def test_without_a_form_the_stored_materials_decide_the_letter(env):
+    with JobDB(env.db_path) as db:
+        db.conn.execute("UPDATE jobs SET materials = 'Resume, Cover Letter' WHERE id = 1")
+        db.conn.commit()
+    env.posting = Posting(POSTING, None, "page")
+    out, runner = env.build()
+    assert out.status == "built" and len(runner.prompts) == 2
+
+
+def test_a_stale_docx_from_an_earlier_attempt_is_moved_aside_not_accepted(env):
+    folder = env.folder()
+    stale = write_docx(folder / "1_Acme_MLEngineer_Resume.docx", ["Old attempt"])
+    (folder / "notes.md").write_text("old notes", encoding="utf-8")
+    out, runner = env.build(FakeRunner([Run(save=False)]))
+    assert out.status == "failed"
+    assert out.message == "the agent didn't save 1_Acme_MLEngineer_Resume.docx"
+    assert env.row()["status"] == "new" and env.row()["packet"] == ""
+    assert not stale.exists()
+    old = folder / "old-1"
+    assert apply.docx_text(old / "1_Acme_MLEngineer_Resume.docx") == "Old attempt"
+    assert (old / "notes.md").read_text(encoding="utf-8") == "old notes"
+    assert not (folder / "notes.md").exists()
+
+    out, _ = env.build(FakeRunner([Run(save=False)]))  # nothing new to move: no old-2
+    assert out.status == "failed" and not (folder / "old-2").exists()
+    write_docx(folder / "1_Acme_MLEngineer_Resume.docx", ["Second attempt"])
+    env.build(FakeRunner([Run(save=False)]))
+    assert (folder / "old-2" / "1_Acme_MLEngineer_Resume.docx").is_file()
+
+
+def test_an_old_file_the_agent_did_not_touch_this_run_is_rejected(env):
+    folder = env.folder()
+
+    def move_in_an_old_file():  # as `mv` keeps a file's time
+        old = write_docx(folder / "applications" / "x" / RESUME, ["Old"])
+        os.utime(old, (1_000_000_000, 1_000_000_000))  # saved long before this run
+
+    out, _ = env.build(FakeRunner([Run(save=False, during=move_in_an_old_file)]))
+    assert (out.status, out.message) == (
+        "failed",
+        "the agent didn't save 1_Acme_MLEngineer_Resume.docx",
+    )
+    assert (folder / "1_Acme_MLEngineer_Resume.docx").is_file()  # lifted, then judged too old
+
+
+def test_a_nested_document_from_an_earlier_attempt_is_moved_aside_not_lifted(env):
+    folder = env.folder()
+    left = write_docx(folder / "applications" / folder.name / RESUME, ["Earlier attempt"])
+    out, _ = env.build(FakeRunner([Run(save=False)]))  # a quick retry whose agent writes nothing
+    assert (out.status, out.message) == ("failed", f"the agent didn't save {RESUME}")
+    assert not left.exists() and not (folder / RESUME).exists()
+    moved = folder / "old-1" / "applications" / folder.name / RESUME
+    assert apply.docx_text(moved) == "Earlier attempt"
+    assert env.row()["status"] == "new"
+
+
+def test_a_failed_rebuild_puts_a_nested_folder_back_too(env):
+    folder = env.folder()
+    pdf = folder / "applications" / folder.name / "1_Acme_MLEngineer_Resume.pdf"
+
+    def export_pdf():  # left behind: only .docx files are lifted
+        pdf.parent.mkdir(parents=True)
+        pdf.write_text("PDF", encoding="utf-8")
+
+    out, _ = env.build(FakeRunner([Run(("First",), nested=True, during=export_pdf)]))
+    assert out.status == "built" and pdf.read_text(encoding="utf-8") == "PDF"
+    out, _ = env.build(FakeRunner([Run(broken=True)]), rebuild=True)
+    assert out.status == "failed"
+    assert pdf.read_text(encoding="utf-8") == "PDF" and apply.docx_text(folder / RESUME) == "First"
+    assert not (folder / "old-1").exists()
+
+    for attempt in ("Second", "Third"):  # failed rebuilds that leave a nested folder of their own
+
+        def export_bad_pdf(attempt=attempt):
+            pdf.parent.mkdir(parents=True)
+            pdf.write_text(attempt, encoding="utf-8")
+
+        out, _ = env.build(FakeRunner([Run(broken=True, during=export_bad_pdf)]), rebuild=True)
+        assert (out.status, out.message) == ("failed", f"{RESUME} isn't a readable Word file")
+        assert pdf.read_text(encoding="utf-8") == "PDF" and not (folder / "old-1").exists()
+        failed = folder / ".work" / "applications" / folder.name / pdf.name
+        assert failed.read_text(encoding="utf-8") == attempt  # this run's, for inspection
+
+
+def test_a_file_that_is_not_a_word_document_fails_the_build(env):
+    out, _ = env.build(FakeRunner([Run(broken=True)]))
+    assert out.status == "failed"
+    assert out.message == "1_Acme_MLEngineer_Resume.docx isn't a readable Word file"
+    assert env.row()["status"] == "new"
+
+
+@pytest.mark.parametrize(
+    ("run", "message"),
+    [
+        (Run(save=True, timed_out=True, returncode=None), "the resume run timed out after 30 min"),
+        (
+            Run(save=True, returncode=1, err="starting\nError: not logged in\n\n"),
+            "the agent exited with code 1: Error: not logged in",
+        ),
+    ],
+)
+def test_a_timeout_or_an_agent_error_fails_and_keeps_the_folder(env, run, message):
+    out, _ = env.build(FakeRunner([run]))
+    folder = env.folder()
+    assert out.status == "failed" and out.message.startswith(message)
+    assert out.message.endswith(f"(logs in {folder / '.work' / 'resume'})")
+    assert env.row()["status"] == "new"
+    assert (folder / ".work" / "resume" / "agent.err.log").is_file()
+    assert (folder / "resume").is_dir()
+    assert (folder / "job_description.md").is_file() and not (folder / "notes.md").exists()
+
+
+def test_each_headless_run_keeps_its_prompt_and_logs_in_its_own_folder(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    runner = FakeRunner([Run(err="resume run log"), Run(returncode=1, err="Error: letter broke")])
+    out, _ = env.build(runner)
+    work = env.folder() / ".work"
+    assert runner.logs == [work / "resume", work / "letter"]
+    assert out.message == (
+        f"the agent exited with code 1: Error: letter broke (logs in {work / 'letter'})"
+    )
+    errs = {"resume": "resume run log", "letter": "Error: letter broke"}
+    for i, (kind, err) in enumerate(errs.items()):
+        assert (work / kind / "prompt.md").read_text(encoding="utf-8") == runner.prompts[i]
+        assert (work / kind / "agent.err.log").read_text(encoding="utf-8") == err
+
+
+def test_an_agent_error_without_stderr_says_its_exit_code(env):
+    out, _ = env.build(FakeRunner([Run(returncode=3, reply="")]), timeout=90.0)
+    assert out.message.startswith("the agent exited with code 3 (logs in ")
+    out, _ = env.build(FakeRunner([Run(returncode=1, reply="Credit balance is too low\n")]))
+    assert out.message.startswith("the agent exited with code 1: Credit balance is too low (")
+    out, _ = env.build(FakeRunner([Run(timed_out=True)]), timeout=90.0)
+    assert out.message.startswith("the resume run timed out after 1.5 min")
+
+
+def test_output_saved_under_applications_name_is_moved_up_and_accepted(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, _ = env.build(FakeRunner([Run(nested=True), Run(nested=True)]))
+    folder = env.folder()
+    assert out.status == "built", out.message
+    assert (folder / "1_Acme_MLEngineer_Resume.docx").is_file()
+    assert (folder / "1_Acme_MLEngineer_Cover_Letter.docx").is_file()
+    assert not (folder / "applications").exists()  # emptied, so removed
+
+
+def test_an_unreadable_posting_writes_a_stub_to_paste_into(env):
+    env.posting = Posting("Apply on our site.", None, "page")
+    out, runner = env.build()
+    desc = env.folder() / "job_description.md"
+    assert out.status == "failed"
+    assert out.message == (
+        f"couldn't read the posting: paste it into {desc} and run `job-scan apply 1` again"
+    )
+    assert desc.read_text(encoding="utf-8") == (
+        "# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n"
+        "<!-- job-scan: paste the posting below this line, then run `job-scan apply 1` "
+        "again. -->\n"
+    )
+    assert runner.prompts == [] and env.row()["status"] == "new"
+
+    stub = desc.read_text(encoding="utf-8")
+    desc.write_text(stub + "Short paste.\n", encoding="utf-8")
+    out, _ = env.build()  # still too short: the stub and what was pasted stay as they are
+    assert out.status == "failed"
+    assert desc.read_text(encoding="utf-8") == stub + "Short paste.\n"
+
+    pasted = POSTING.replace("enterprise", "public-sector")
+    desc.write_text(stub + "\n" + pasted + "\n", encoding="utf-8")
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    mine = f"# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n{pasted}\n"
+    assert desc.read_text(encoding="utf-8") == mine  # yours: no fetched marker, no stub line
+
+    env.posting = Posting(POSTING, RESUME_FORM, "describe")  # the board reads fine now
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built", out.message
+    assert desc.read_text(encoding="utf-8") == mine  # what you pasted is never replaced
+
+
+def test_a_stub_is_replaced_once_the_posting_can_be_read(env):
+    env.posting = Posting("", None, "")
+    env.build()
+    env.posting = Posting(POSTING, RESUME_FORM, "describe")
+    out, _ = env.build()
+    assert out.status == "built"
+    assert POSTING in (env.folder() / "job_description.md").read_text(encoding="utf-8")
+
+
+def test_an_existing_job_description_is_kept_and_used(env):
+    desc = env.folder() / "job_description.md"
+    desc.parent.mkdir(parents=True)
+    mine = "# Pasted by hand\n\nApplicants must not use AI tools to write their resume.\n"
+    desc.write_text(mine, encoding="utf-8")
+    out, _ = env.build()
+    assert out.status == "skipped"  # its text was checked for an AI rule, not just the board's
+    assert desc.read_text(encoding="utf-8") == mine
+
+    desc.write_text("# Edited\n\n" + POSTING, encoding="utf-8")
+    out, _ = env.build()
+    assert out.status == "built"
+    assert desc.read_text(encoding="utf-8") == "# Edited\n\n" + POSTING
+
+
+def test_a_rebuild_checks_the_posting_as_it_reads_now(env):
+    env.build(FakeRunner([Run(("First",))]))
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")  # a rule added since
+    out, runner = env.build(rebuild=True)
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []
+    assert apply.docx_text(env.folder() / RESUME) == "First"
+    assert (env.folder() / "job_description.md").read_text(encoding="utf-8") == fetched(
+        f"{POSTING} {BAN}"
+    )
+
+
+def test_an_untouched_fetched_posting_is_refreshed_unless_it_now_reads_short(env):
+    env.build()
+    desc = env.folder() / "job_description.md"
+    newer = POSTING.replace("Python", "Go")
+    env.posting = Posting(newer, RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built" and desc.read_text(encoding="utf-8") == fetched(newer)
+
+    env.posting = Posting("Apply on our site.", RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)  # too short to tailor to: the last copy stays
+    assert out.status == "built" and desc.read_text(encoding="utf-8") == fetched(newer)
+
+
+def test_a_fetched_posting_you_edited_is_kept_but_the_fresh_one_is_still_checked(env):
+    env.build()
+    desc = env.folder() / "job_description.md"
+    edited = desc.read_text(encoding="utf-8").replace("enterprise", "public-sector", 1)
+    desc.write_text(edited, encoding="utf-8")
+    env.posting = Posting(POSTING.replace("Python", "Go"), RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built" and desc.read_text(encoding="utf-8") == edited
+
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
+    out, _ = env.build(rebuild=True)
+    assert out.status == "skipped" and BAN in out.message
+    assert desc.read_text(encoding="utf-8") == edited
+
+
+@pytest.mark.parametrize(("codec", "bom"), [("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")])
+def test_a_utf16_posting_is_checked_and_saved_back_as_utf8(env, codec, bom):
+    desc = env.folder() / "job_description.md"
+    desc.parent.mkdir(parents=True)
+    mine = f"# Pasted by hand\n\n{POSTING} {BAN}\n"
+    desc.write_bytes(bom + mine.encode(codec))  # PowerShell 5.1's > or Notepad's "Unicode"
+    out, runner = env.build()
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []
+    assert desc.read_text(encoding="utf-8") == mine  # the agent reads what was checked
+
+
+def test_a_posting_that_still_has_nuls_fails_with_a_hint(env):
+    desc = env.folder() / "job_description.md"
+    desc.parent.mkdir(parents=True)
+    raw = f"# Pasted\n\n{POSTING} {BAN}\n".encode("utf-16-le")  # no BOM to go by
+    desc.write_bytes(raw)
+    out, runner = env.build()
+    assert out.status == "failed" and "save job_description.md as UTF-8" in out.message
+    assert runner.prompts == [] and desc.read_bytes() == raw
+
+
+AI_FORM = [*RESUME_FORM, Field("Use of AI", "choice", True, "q1", "Did you use AI to apply?")]
+
+
+def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
+    env.posting = Posting(POSTING, AI_FORM, "describe")
+    out, runner = env.build()
+    assert out.status == "skipped"
+    assert out.message == (
+        'the posting has a rule on applicants using AI: "Use of AI: Did you use AI to apply?". '
+        "--force builds it anyway; `job-scan update 1 --status rejected` takes it off the list."
+    )
+    assert runner.prompts == [] and env.row()["status"] == "new"
+    assert not (env.folder() / "resume").exists()
+
+    out, runner = env.build(force=True)
+    assert out.status == "built"
+    flag = next(f for f in out.flags if "rule on applicants using AI" in f)
+    assert flag == (
+        "built with --force despite the posting's rule on applicants using AI: "
+        '"Use of AI: Did you use AI to apply?"'
+    )
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    review = notes.split("## Review before you submit", 1)[1].split("\n## ", 1)[0]
+    assert flag in review
+
+
+def test_an_unread_form_is_flagged_as_unchecked(env):
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build()
+    assert out.status == "built"
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "application form not read" in notes
+    assert "The application form wasn't read" in notes.split("## Questions the application asks")[1]
+
+
+def test_a_clean_build_has_nothing_flagged(env):
+    out, _ = env.build()
+    assert out.flags == []
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "## Review before you submit\n\nNothing flagged.\n" in notes
+
+
+ESSAY = Field("Why do you want to work at Acme?", "long", True, "q2", "In 200 words or fewer.")
+
+
+def test_review_flags_come_from_the_documents_the_reply_and_the_form(env):
+    env.posting = Posting(POSTING, [*LETTER_FORM, ESSAY], "describe")
+    resume_reply = (
+        'Tailored it.\n```json\n{"output": "1_Acme_MLEngineer_Resume.docx", '
+        '"questions": ["Lead with the Kaggle win?"], "uncovered": ["Go experience"], '
+        '"placeholders": [], "summary": "Led with agents."}\n```'
+    )
+    letter_reply = (
+        '```json\n{"output": "x", "questions": [], "uncovered": [], '
+        '"placeholders": ["[start date]", "[footer note]"], "summary": "Wrote it."}\n```'
+    )
+    runner = FakeRunner(
+        [
+            Run(reply=resume_reply),
+            Run(("Dear [Hiring Manager],", "I can start [start date]."), reply=letter_reply),
+        ]
+    )
+    out, _ = env.build(runner)
+    assert out.status == "built"
+    letter = "1_Acme_MLEngineer_Cover_Letter.docx"
+    assert out.flags == [
+        f"{letter} has blanks to fill: [Hiring Manager], [start date]",
+        "the agent reports blanks in the cover letter: [footer note]",
+        "would have asked: Lead with the Kaggle win?",
+        "not covered by the resume: Go experience",
+        "the form has 1 required essay question to write yourself (see below)",
+    ]
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    review = notes.split("## Review before you submit\n\n", 1)[1].split("\n## ", 1)[0]
+    assert review.strip().splitlines() == [f"- {f}" for f in out.flags]
+    questions = notes.split("## Questions the application asks\n\n", 1)[1].split("\n## ", 1)[0]
+    assert "- Why do you want to work at Acme?: In 200 words or fewer." in questions
+    said = notes.split("## What the agent said\n\n", 1)[1]
+    assert "### Resume\n\nTailored it." in said and "### Cover letter\n\n```json" in said
+
+
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [
+        (Path.unlink, f"{RESUME} was deleted by a later run"),
+        (
+            lambda p: p.write_text("not a docx", encoding="utf-8"),
+            f"{RESUME} isn't a readable Word file: a later run changed it",
+        ),
+    ],
+)
+def test_a_resume_the_letter_run_deletes_or_breaks_fails_the_build(env, damage, message):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    resume = env.folder() / RESUME
+    out, runner = env.build(FakeRunner([Run(), Run(during=lambda: damage(resume))]))
+    assert (out.status, out.message) == ("failed", message)
+    assert len(runner.prompts) == 2  # the resume passed its own check first
+    assert env.row()["status"] == "new" and not (env.folder() / "notes.md").exists()
+
+
+def test_review_flags_read_the_documents_as_they_are_once_every_run_is_done(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    rewrite = lambda: write_docx(env.folder() / RESUME, ["Led a team of [N] engineers."])  # noqa: E731
+    out, _ = env.build(FakeRunner([Run(), Run(during=rewrite)]))
+    assert out.status == "built"
+    assert out.flags == [f"{RESUME} has blanks to fill: [N]"]
+
+
+def test_a_resume_with_a_blank_is_flagged_too(env):
+    out, _ = env.build(FakeRunner([Run(("Jane Doe", "Led a team of [N] engineers."))]))
+    assert out.flags == ["1_Acme_MLEngineer_Resume.docx has blanks to fill: [N]"]
+
+
+def test_a_rebuild_moves_the_last_packet_aside_and_keeps_its_folder(env):
+    out, _ = env.build(FakeRunner([Run(("First",))]))
+    assert out.status == "built"
+    with JobDB(env.db_path) as db:  # renamed since: the stored packet folder is still used
+        db.conn.execute("UPDATE jobs SET title = 'Staff Engineer' WHERE id = 1")
+        db.conn.commit()
+    out, _ = env.build(FakeRunner([Run(("Second",))]), rebuild=True)
+    folder = env.folder()
+    assert (out.status, out.packet, out.flags) == ("built", "1_Acme_MLEngineer", [])
+    assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx") == "Second"
+    assert apply.docx_text(folder / "old-1" / "1_Acme_MLEngineer_Resume.docx") == "First"
+    assert (folder / "old-1" / "notes.md").is_file()
+    assert (env.row()["status"], env.row()["packet"]) == ("ready", "1_Acme_MLEngineer")
+    assert not (env.apps / "1_Acme_StaffEngineer").exists()
+
+
+def test_a_failed_rebuild_puts_the_last_packet_back(env):
+    env.build(FakeRunner([Run(("First",))]))
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    out, _ = env.build(FakeRunner([Run(broken=True)]), rebuild=True)
+    folder = env.folder()
+    assert out.status == "failed"
+    assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx") == "First"
+    assert (folder / "notes.md").read_text(encoding="utf-8") == notes
+    assert not (folder / "old-1").exists()
+    bad = folder / ".work" / "1_Acme_MLEngineer_Resume.docx"  # the failed one, for inspection
+    assert bad.read_text(encoding="utf-8") == "not a docx"
+    assert (env.row()["status"], env.row()["packet"]) == ("ready", "1_Acme_MLEngineer")
+
+    env.posting = Posting(POSTING, AI_FORM, "describe")
+    out, _ = env.build(rebuild=True)  # skipped now: the packet stays as it was too
+    assert out.status == "skipped"
+    assert apply.docx_text(folder / "1_Acme_MLEngineer_Resume.docx") == "First"
+
+
+def test_a_failed_rebuild_puts_back_what_it_can_when_word_holds_a_file(env, monkeypatch):
+    env.build(FakeRunner([Run(("First",))]))
+    folder = env.folder()
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    real = os.replace
+
+    def replace(src, dst):
+        if Path(src).name == RESUME and Path(dst).parent.name == ".work":
+            raise PermissionError("in use")  # Word has this run's new resume open
+        return real(src, dst)
+
+    monkeypatch.setattr(apply.os, "replace", replace)
+    out, _ = env.build(FakeRunner([Run(broken=True)]), rebuild=True)
+    assert (out.status, out.message) == (
+        "failed",
+        f"{RESUME} isn't a readable Word file; the last packet is still in old-1/: couldn't "
+        f"restore {RESUME} (is it open in Word?)",
+    )
+    assert (folder / "notes.md").read_text(encoding="utf-8") == notes  # restored regardless
+    assert apply.docx_text(folder / "old-1" / RESUME) == "First"
+    assert (folder / RESUME).read_text(encoding="utf-8") == "not a docx"
+    assert not (folder / ".lock").exists()
+
+
+def test_a_stale_snapshot_of_a_job_built_since_is_skipped(env):
+    stale = env.row()  # "new" when the command read it, before building earlier jobs
+    env.build(FakeRunner([Run(("First",))]))  # another run built it meanwhile
+    before = tree(env.folder())
+    out, runner = env.build(row=stale)
+    assert (out.status, out.message) == ("skipped", "its status is now ready")
+    assert runner.prompts == [] and len(env.reads) == 1
+    assert tree(env.folder()) == before
+
+
+def test_a_ready_snapshot_of_a_job_applied_since_is_not_rebuilt(env):
+    env.build(FakeRunner([Run(("First",))]))
+    stale = env.row()
+    with JobDB(env.db_path) as db:
+        db.update(1, status="applied", submitted="2026-11-20")
+    before = tree(env.folder())
+    out, runner = env.build(row=stale, rebuild=True)
+    assert (out.status, out.message) == ("skipped", "its status is now applied")
+    assert runner.prompts == [] and tree(env.folder()) == before
+    assert env.row()["status"] == "applied"
+
+
+def test_a_job_deleted_since_it_was_read_fails(env):
+    stale = env.row()
+    with JobDB(env.db_path) as db:
+        db.conn.execute("DELETE FROM jobs WHERE id = 1")
+        db.conn.commit()
+    out, runner = env.build(row=stale)
+    assert (out.status, out.message) == ("failed", "the job is no longer in the database")
+    assert runner.prompts == [] and not (env.folder() / ".lock").exists()
+
+
+def test_a_missing_prompt_fails_the_job_and_puts_a_rebuild_back(env):
+    env.build(FakeRunner([Run(("First",))]))
+    empty = env.tmp / "prompts"
+    empty.mkdir()
+    out, runner = env.build(prompts_dir=empty, prefs=Prefs(resume_prompt="missing"), rebuild=True)
+    assert out.status == "failed" and out.message.startswith("No prompt named 'missing'")
+    folder = env.folder()
+    assert apply.docx_text(folder / RESUME) == "First" and not (folder / "old-1").exists()
+    assert runner.prompts == [] and not (folder / ".lock").exists()
+    assert env.row()["status"] == "ready"
+
+
+def test_an_agent_cli_that_is_not_installed_fails_just_that_job(env, monkeypatch):
+    monkeypatch.setattr(agent.shutil, "which", lambda name: None)
+    out, _ = env.build(apply.Runner())
+    assert (out.status, out.message) == ("failed", "'claude' CLI not found on PATH")
+    assert not (env.folder() / ".lock").exists() and env.row()["status"] == "new"
+
+
+def test_a_build_already_running_on_the_packet_is_left_alone(env):
+    lock = env.folder() / ".lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("", encoding="utf-8")
+    out, runner = env.build()
+    assert out.status == "failed"
+    assert out.message == f"another job-scan run is building it (delete {lock} if not)"
+    assert lock.exists() and runner.prompts == [] and env.reads == []
+    assert sorted(p.name for p in lock.parent.iterdir()) == [".lock"]
+
+
+def test_the_lock_is_held_during_the_run_and_removed_even_on_failure(env):
+    lock = env.folder() / ".lock"
+    held = []
+    out, _ = env.build(FakeRunner([Run(save=False, during=lambda: held.append(lock.exists()))]))
+    assert out.status == "failed" and held == [True] and not lock.exists()
+
+
+def test_the_lock_is_removed_when_the_run_is_interrupted(env):
+    def interrupt():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        env.build(FakeRunner([Run(during=interrupt)]))
+    assert not (env.folder() / ".lock").exists()
+    assert env.row()["status"] == "new"
+
+
+def test_an_interactive_build_opens_a_session_on_the_prompt_file(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, runner = env.build(FakeRunner([Run(returncode=1), Run()]), interactive=True)
+    assert out.status == "built", out.message  # a session's exit code doesn't decide it
+    assert [c[0] for c in runner.calls] == ["interactive", "interactive"]
+    line = "Read .work/prompt.md in this folder and follow it."
+    assert runner.lines == [line, line]
+    resume_note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx", interactive=True)
+    assert runner.prompts[0].endswith("\n\n" + resume_note)  # what .work/prompt.md held
+    assert "The resume being sent is `1_Acme_MLEngineer_Resume.docx`" in runner.prompts[1]
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "with claude (interactive)" in notes and "(interactive session)" in notes
+    assert not (env.folder() / ".work").exists()
+
+
+def test_an_interactive_session_that_saves_nothing_fails(env):
+    out, runner = env.build(FakeRunner([Run(save=False)]), interactive=True)
+    assert runner.calls[0][0] == "interactive"
+    assert (out.status, out.message) == (
+        "failed",
+        "the agent didn't save 1_Acme_MLEngineer_Resume.docx",
+    )
+    assert env.row()["status"] == "new"
+
+
+def test_a_status_changed_while_building_is_left_as_it_is(env):
+    def applied_meanwhile():
+        with JobDB(env.db_path) as other:  # you, in another terminal
+            other.update(1, status="applied", submitted="2026-11-20")
+
+    out, _ = env.build(FakeRunner([Run(during=applied_meanwhile)]))
+    flag = "its status changed while building, so the database was left as it was"
+    assert out.status == "built" and out.flags == [flag]
+    assert (env.row()["status"], env.row()["packet"]) == ("applied", "")
+    assert f"- {flag}" in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
+def test_a_row_deleted_while_building_is_flagged(env):
+    def deleted_meanwhile():
+        with JobDB(env.db_path) as other:
+            other.conn.execute("DELETE FROM jobs WHERE id = 1")
+            other.conn.commit()
+
+    out, _ = env.build(FakeRunner([Run(during=deleted_meanwhile)]))
+    assert out.status == "built"
+    assert out.flags == ["couldn't mark it ready in the database: No job with id 1"]
+
+
+def test_a_work_file_still_in_use_is_flagged_not_fatal(env, monkeypatch):
+    import shutil
+
+    real = shutil.rmtree
+
+    def rmtree(path, *args, onexc=None, **kw):
+        if Path(path).name == ".work" and onexc:  # Word still has a file in it open
+            return onexc(os.unlink, str(Path(path) / "draft.docx"), PermissionError())
+        return real(path, *args, onexc=onexc, **kw)
+
+    monkeypatch.setattr(apply.shutil, "rmtree", rmtree)
+    out, _ = env.build()
+    flag = "couldn't remove .work (a file is in use or read-only)"
+    assert out.status == "built" and out.flags == [flag]
+    assert env.row()["status"] == "ready" and not (env.folder() / "resume").exists()
+    assert f"- {flag}" in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def read_only(request):
+    """Make paths read-only (files, and folders on POSIX); writable again after the test."""
+    made: list[Path] = []
+
+    def make(path: Path) -> Path:
+        mode = stat.S_IREAD | (stat.S_IEXEC if path.is_dir() else 0)
+        os.chmod(path, mode)
+        made.append(path)
+        return path
+
+    yield make
+    for path in reversed(made):
+        if path.exists():
+            os.chmod(path, stat.S_IRWXU)
+
+
+def test_read_only_resume_sources_are_copied_and_cleaned_up_every_time(env, read_only):
+    read_only(env.resume / "profile.md")
+    (env.resume / "assets").mkdir()
+    read_only(write_docx(env.resume / "assets" / "logo.docx", ["Logo"]))
+    read_only(env.resume / "assets")  # copytree copies a folder's mode as well
+    for rebuild in (False, True):
+        out, _ = env.build(rebuild=rebuild)
+        assert (out.status, out.flags) == ("built", []), out.message
+        assert not (env.folder() / "resume").exists()
+
+
+def test_remove_clears_read_only_bits_and_retries(tmp_path, read_only):
+    top = tmp_path / "copy"
+    (top / "sub").mkdir(parents=True)
+    (top / "a.md").write_text("a", encoding="utf-8")
+    (top / "sub" / "b.md").write_text("b", encoding="utf-8")
+    read_only(top / "a.md")
+    read_only(top / "sub" / "b.md")
+    read_only(top / "sub")
+    assert apply._remove(top) and not top.exists()
+
+
+@pytest.mark.parametrize(
+    ("func", "var", "default"),
+    [
+        (apply.applications_root, "JOB_SCAN_APPLICATIONS", "applications"),
+        (apply.resume_root, "JOB_SCAN_RESUME_DIR", "resume"),
+    ],
+)
+def test_roots_come_from_the_environment_relative_to_the_project(tmp_path, func, var, default):
+    root = tmp_path / "project"
+    assert func(root, {}) == root / default
+    assert func(root, {var: "  "}) == root / default
+    assert func(root, {var: "data/x"}) == root / "data" / "x"
+    elsewhere = tmp_path / "elsewhere"
+    assert func(root, {var: str(elsewhere)}) == elsewhere
+    assert func(root, {var: "~/x"}) == Path("~/x").expanduser()
+
+
+def test_roots_read_os_environ_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("JOB_SCAN_APPLICATIONS", "packets")
+    assert apply.applications_root(tmp_path) == tmp_path / "packets"
+
+
+def test_ensure_root_keeps_packets_out_of_git(tmp_path):
+    root = tmp_path / "a" / "applications"
+    apply.ensure_root(root)
+    assert (root / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    (root / ".gitignore").write_text("*\n!keep.md\n", encoding="utf-8")
+    apply.ensure_root(root)  # an existing one is the user's
+    assert (root / ".gitignore").read_text(encoding="utf-8") == "*\n!keep.md\n"
+
+
+def test_open_packet_opens_the_link_and_reveals_the_folder(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(apply.webbrowser, "open", lambda url: calls.append(("browser", url)))
+    monkeypatch.setattr(apply, "_reveal", lambda path: calls.append(("folder", path)))
+    apply.open_packet("https://acme/jobs/1", tmp_path)
+    apply.open_packet("", tmp_path)  # no link stored: just the folder
+    assert calls == [("browser", "https://acme/jobs/1"), ("folder", tmp_path), ("folder", tmp_path)]
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [("darwin", ["open"]), ("linux", ["xdg-open"]), ("win32", "startfile")],
+)
+def test_reveal_uses_the_platforms_file_manager(tmp_path, monkeypatch, platform, expected):
+    calls = []
+    monkeypatch.setattr(apply.sys, "platform", platform)
+    monkeypatch.setattr(apply.subprocess, "Popen", lambda argv: calls.append(argv))
+    monkeypatch.setattr(apply.os, "startfile", lambda p: calls.append("startfile"), raising=False)
+    apply._reveal(tmp_path)
+    assert calls == [[*expected, str(tmp_path)] if isinstance(expected, list) else expected]
+
+
+def test_notes_name_other_documents_the_application_asks_for(env):
+    form = [*RESUME_FORM, Field("Unofficial transcript", "file", True, "transcript")]
+    env.posting = Posting(POSTING, form, "describe")
+    env.build()
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "- The application also asks for: Transcript\n" in notes
+    assert "- Job #1, built 2026-11-20 with claude (headless)\n" in notes
+
+
+def test_a_packet_folder_that_cannot_be_made_fails_just_that_job(env):
+    env.apps.mkdir()
+    env.folder().write_text("a file in the way", encoding="utf-8")
+    out, runner = env.build()
+    assert out.status == "failed" and out.message.startswith("couldn't create the packet folder")
+    assert runner.prompts == [] and env.folder().read_text(encoding="utf-8") == "a file in the way"

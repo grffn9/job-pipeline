@@ -22,3 +22,6 @@ runs/
 # The job database holds your applications: keep it out of git
 *.db
 *.db-journal
+
+# Application packets from `job-scan apply`: tailored resumes, letters and agent logs
+applications/

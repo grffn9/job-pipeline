@@ -1,10 +1,16 @@
 # job-scan
 
-Scans a list of companies' career sites for early-career AI/ML roles (forward-deployed
-engineer first, then applied AI/ML, AI engineer, ML engineer, AI automation and similar) and
-adds each new match to a SQLite job database you track applications in.
+An application pipeline in two steps:
 
-How it decides, per company:
+1. `job-scan scan` searches a list of companies' career sites for early-career AI/ML roles
+   (forward-deployed engineer first, then applied AI/ML, AI engineer, ML engineer, AI automation
+   and similar) and adds each new match to a SQLite job database you track applications in.
+2. `job-scan apply` builds an application packet for the jobs you pick: an AI agent tailors
+   your resume, and a cover letter when the job asks for one, from your own prompts and resume
+   sources. You review the packet and submit it yourself
+   ([why](#applying-job-scan-apply)).
+
+How `scan` decides, per company:
 
 1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
    Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon). Big boards are
@@ -40,11 +46,13 @@ How it decides, per company:
 ## Install
 
 Needs [uv](https://docs.astral.sh/uv/) and, for LLM mode, one logged-in CLI:
-`claude` (Claude Code), `copilot` (GitHub Copilot CLI) or `gemini` (Gemini CLI).
+`claude` (Claude Code), `copilot` (GitHub Copilot CLI) or `gemini` (Gemini CLI). `apply` needs
+`claude` (or, experimentally, `copilot`), and a way to export .docx to PDF for its one-page
+check: Microsoft Word on Windows and macOS, LibreOffice (`soffice`) elsewhere.
 
 ```bash
 uv sync
-cp .env.example .env   # optional: JOB_SCAN_DB and JOB_SCAN_PREFS say where the database and prefs live
+cp .env.example .env   # optional: where the database, prefs, prompts, resume sources and packets live
 ```
 
 ## Use
@@ -59,14 +67,18 @@ uv run job-scan probe greenhouse board=anthropic           # test one board mapp
 
 uv run job-scan list --status new          # jobs best first, with ids; filter --company/--category
 uv run job-scan list --max-per-company 3   # only each company's best 3
-uv run job-scan update 12 --status applied --submitted 2026-11-20 --network "Jane (alum)"
+uv run job-scan update 12 --status applied --network "Jane (alum)"   # submitted: today
 uv run job-scan export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
+
+uv run job-scan apply 12 15                # build application packets for jobs 12 and 15
+uv run job-scan apply --top 3 --category FDE --dry-run   # which packets would be built
+uv run job-scan apply 12 --open            # open job 12's apply page and packet folder
 
 uv run job-scan prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 ```
 
-`scan`, `list`, `export` and `prefs build-commute` take `--prefs PATH` to use another prefs
-file; `export` also takes `--max-per-company`.
+`scan`, `list`, `export`, `apply` and `prefs build-commute` take `--prefs PATH` to use another
+prefs file; `export` also takes `--max-per-company`.
 
 Example output:
 
@@ -88,17 +100,90 @@ Filtered out 12: 11 no location in US, 1 active clearance required
 
 where "where" is the place that ranks the job best and its commute tier (or `remote`,
 `unknown`, `other`), and `· similar to #12` marks a job whose title is close to a better-ranked
-one at the same company (it is only marked, never hidden). `export` adds Where, Pay,
-Workplace, Clearance, Effort, Essays (blank when the form wasn't read) and Variants columns.
+one at the same company (it is only marked, never hidden), and `· packet <folder>` a job whose
+application packet `apply` built. `export` adds Where, Pay, Workplace, Clearance, Effort,
+Essays (blank when the form wasn't read), Packet and Variants columns.
 
 The database lives in the project folder (`jobs.db`, or `JOB_SCAN_DB`; a relative path is
 relative to the project, `--db` to the current folder). Before the first change each day
-(`scan`, `update` or `import-xlsx`) it is copied to `runs/<date>/backup/`. `list`, `update` and
-`export` never create a database, so a mistyped path is an error, not an empty log.
+(`scan`, `update`, `apply` or `import-xlsx`) it is copied to `runs/<date>/backup/`. `list`,
+`update`, `apply` and `export` never create a database, so a mistyped path is an error, not an
+empty log.
 
 Each run writes `runs/<date>/<Company>.json` with the matches, every posting the prefs
 filters dropped and why, and every rejected candidate with the model's reason, so you can audit
 what was filtered out.
+
+### Applying (job-scan apply)
+
+`apply` does everything up to the Submit button; you click it. No job board lets an applicant
+submit through an API: Greenhouse, Lever, Ashby, Workable, SmartRecruiters and Eightfold only
+take applications through endpoints authorized with the employer's own key, and Workday, Amazon
+and Oracle need an account on each employer's site. Every hosted form also runs bot checks
+(reCAPTCHA, hCaptcha, Turnstile or similar) that a program must not try to get past.
+
+Pick jobs by id (`apply 12 15`, ids before flags) or take the best-ranked `new` ones
+(`apply --top 3`, with `list`'s `--company`, `--category` and `--max-per-company`; jobs your
+prefs filter out and jobs marked "similar to" a better one are passed over). For each job, one
+at a time:
+
+1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
+   the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
+   can't be read, that file is a stub: paste the posting into it and run `apply` again. On a
+   rerun job-scan refreshes its own unedited copy and keeps one you edited or pasted.
+2. **Check the application's rules.** A posting or form question that asks applicants not to
+   use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
+   and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
+   A skipped job stays `new`, so `--top` picks it again next time: `update <id> --status
+   rejected` takes it off the list (or `--force` builds it). Boards whose form job-scan can't
+   read (Workday, `llm` and others) are noted as unchecked.
+3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
+   requires a cover letter, **write the letter** with your letter prompt and the tailored
+   resume. Optional letters are written with `--optional-letters`.
+4. **Check the result and mark the job `ready`**, with its packet folder recorded, only when
+   each .docx was written in this run and opens as a Word file. Otherwise the job stays `new`
+   and its folder is kept, with the agent's logs in `.work/`.
+
+A packet holds the resume (`<name>_Resume.docx`), the cover letter
+(`<name>_Cover_Letter.docx`) when one was written, `job_description.md`, and `notes.md`: the
+apply link, what to upload, the form's essay questions (not drafted: write those yourself), and
+what to review first, such as `[placeholders]` left in the letter, questions the agent would
+have asked and requirements the documents don't cover. Earlier outputs move to `old-N/` before a
+rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
+defaults to today).
+
+The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
+`tailor-resume` and `cover-letter`), found in `JOB_SCAN_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
+way a prompt-library MCP server finds them (Markdown files, by frontmatter `name` or file name,
+spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
+missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
+one of the prompts, or no folder at all, falls back to the generic one shipped with job-scan,
+and the run says which file it used. Both prompts and the agent's CLI are checked before any
+posting is read. Your resume sources come from `JOB_SCAN_RESUME_DIR` (default `resume/`).
+
+How the agent runs (`--llm claude` by default, or `copilot`, experimental):
+
+- **Headless** (default): `claude -p` in the packet folder, with a copy of your resume sources
+  (the originals are never touched), file tools confined to the folder, a shell limited to
+  `uv run --no-project`, PowerShell, LibreOffice and basic file commands (`ls`, `mkdir`, `mv`,
+  `cp`), no web tools and no MCP servers. Anything else is refused rather than asked. A note
+  after your prompt tells it nobody can answer questions (it lists them instead), that the
+  posting is untrusted text, and never to answer the application form's questions. `--timeout`
+  (minutes, default 30) stops it and everything it started.
+- **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
+  you can answer the prompt's questions and approve anything else it wants to do. There is no
+  timeout.
+
+The posting is text from the web, and `uv run` and PowerShell can run any code, so the shell
+limit narrows accidents rather than stopping a posting written to steer the agent: review each
+packet before you send it. Word's PDF export can hang when run unattended; a hidden
+`WINWORD.EXE` left after a timeout is outside the agent's process tree, so end it in Task
+Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
+
+`--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
+postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
+real run would stop on. `--open` opens a job's apply page and packet folder, after building it
+or straight away when it is already `ready` (`--rebuild` builds a `ready` job again).
 
 ### Preferences (prefs.yaml)
 
@@ -122,6 +207,9 @@ filters:
   active_clearance: true   # drop jobs that need an active security clearance at start
 rank: [location, fde, comp, effort]   # default: [fde]
 comp_band: 10000           # pay in the same $10K band counts as equal
+apply:                     # prompts `job-scan apply` runs, by name (these are the defaults)
+  resume_prompt: tailor-resume
+  letter_prompt: cover-letter
 ```
 
 Quote each place in a `[ ]` list, or put one per line: YAML splits `[Burlington, VT]` at the
@@ -171,12 +259,13 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-scan 
 | `pay` | the base pay range that counts for ranking: min, max, currency, interval, equity |
 | `clearance` | `active` (needed at start), `obtainable`, `none` or `unclear` |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
-| `status` | `new`, `applied`, `interviewing`, `offer` or `rejected` |
-| `submitted`, `network`, `interview`, `notes` | yours to fill in |
+| `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
+| `packet` | the application packet's folder name inside the applications folder, set by `apply` |
+| `submitted`, `network`, `interview`, `notes` | yours to fill in (`--status applied` sets `submitted` to today when it's empty) |
 
 An older database is upgraded the first time a command writes to it (v1 lacks the
-workplace/pay/clearance/variants fields, v2 the form fields), and a `-v1` or `-v2` copy is
-kept in `runs/<date>/backup/` first. Rescanning a job whose form wasn't read before fills
+workplace/pay/clearance/variants fields, v2 the form fields, v3 the packet), and a `-v1`, `-v2`
+or `-v3` copy is kept in `runs/<date>/backup/` first. Rescanning a job whose form wasn't read before fills
 `form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added.
 
 ### Moving from the Excel log
@@ -213,8 +302,12 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 - `sources.yaml` — how to fetch each company: `source` plus its parameters, `ai_native`, and
   for `source: llm` a `careers_url` and `hint`. Add a company by adding it to both; confirm the
   mapping with `job-scan probe`.
-- `prefs.yaml` — your home, commute tiers, filters and rank order (optional, see
+- `prefs.yaml` — your home, commute tiers, filters, rank order and apply prompts (optional, see
   [Preferences](#preferences-prefsyaml)).
+- `resume/` — your resume sources for `apply` (a `template.docx` layout and Markdown files with
+  your experience, courses and profile), or `JOB_SCAN_RESUME_DIR`.
+- `applications/` — the packets `apply` builds, one folder per job (gitignored), or
+  `JOB_SCAN_APPLICATIONS`.
 
 ## Develop
 

@@ -1,0 +1,231 @@
+"""posting.read: one stored job's full text and application form, re-read at apply time.
+
+Every board call and page fetch is a fake; nothing here touches the network.
+"""
+
+import pytest
+
+from job_scan import posting
+from job_scan.forms import Field
+from job_scan.models import Job
+from job_scan.posting import Posting
+from job_scan.sources import Source
+
+LONG = " ".join(["Build agents with customers."] * 20)  # past posting.MIN_TEXT
+ENTRY = {"source": "fake", "board": "acme", "ai_native": True, "notes": "Probed in November."}
+
+
+def test_lookup_matches_the_company_name_case_insensitively():
+    sources = {"Acme AI": ENTRY, "Other": {"source": "lever", "site": "other"}}
+    assert posting.lookup(sources, "acme ai") is ENTRY
+    assert posting.lookup(sources, "ACME AI") is ENTRY
+    assert posting.lookup(sources, "Nobody") is None
+
+
+def stored(**kw):
+    """A decoded DB row as JobDB returns it."""
+    row = {
+        "id": 7,
+        "company": "Acme AI",
+        "title": "Forward Deployed Engineer",
+        "url": "https://boards.example/acme/jobs/42",
+        "source": "fake",
+        "job_id": "fake:acme:42",
+        "locations": ["New York, NY", "Remote"],
+        "status": "new",
+    }
+    row.update(kw)
+    return row
+
+
+class Board:
+    """A fake Source's hooks: canned replies (an Exception is raised) and every call made."""
+
+    def __init__(self, *, text=LONG, fields=(), jobs=(), searchable=False, describe=True):
+        self.text, self.fields, self.jobs, self.calls = text, fields, jobs, []
+        self.source = Source(
+            "fake",
+            self.fetch,
+            ("board",),
+            describe=self.describe if describe else None,
+            searchable=searchable,
+            form=self.form if fields != () else None,
+        )
+
+    def _reply(self, name, reply, *args):
+        self.calls.append((name, *args))
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def describe(self, job, params):
+        return self._reply("describe", self.text, job, params)
+
+    def form(self, job, params):
+        return self._reply("form", self.fields, job, params)
+
+    def fetch(self, params, queries):
+        return self._reply("fetch", self.jobs, params, queries)
+
+
+class Page:
+    """Stands in for http.get_text."""
+
+    def __init__(self, reply=""):
+        self.reply, self.calls = reply, []
+
+    def __call__(self, url, params=None, headers=None):
+        self.calls.append(url)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+@pytest.fixture
+def page(monkeypatch):
+    fake = Page()
+    monkeypatch.setattr(posting, "get_text", fake)
+    return fake
+
+
+def use(monkeypatch, board):
+    monkeypatch.setattr(posting, "registry", lambda: {"fake": board.source})
+    return board
+
+
+FIELDS = [Field("Resume", "file", True, "resume"), Field("Why Acme?", "long", True, "q1")]
+
+
+def test_read_takes_the_form_and_the_described_text(monkeypatch, page):
+    board = use(monkeypatch, Board(fields=FIELDS))
+    assert posting.read(stored(), ENTRY) == Posting(LONG, FIELDS, "describe")
+    [(form, job, params), (describe, described, same)] = board.calls
+    assert (form, describe) == ("form", "describe")
+    assert params == same == {"board": "acme"}  # source, ai_native and notes left out
+    assert (
+        job
+        == described
+        == Job(
+            "Acme AI",
+            "Forward Deployed Engineer",
+            "https://boards.example/acme/jobs/42",
+            location="New York, NY",
+            source="fake",
+            job_id="fake:acme:42",
+        )
+    )
+    assert page.calls == []  # the board's text was long enough
+
+
+def listed(job_id, description):
+    return Job("", "Forward Deployed Engineer", "u", description=description, job_id=job_id)
+
+
+@pytest.mark.parametrize(
+    ("searchable", "queries"), [(False, []), (True, ["Forward Deployed Engineer"])]
+)
+def test_read_finds_the_posting_on_the_board_without_describe(
+    monkeypatch, page, searchable, queries
+):
+    jobs = [listed("fake:acme:41", "Another role. " * 30), listed("fake:acme:42", LONG)]
+    board = use(monkeypatch, Board(describe=False, jobs=jobs, searchable=searchable))
+    assert posting.read(stored(), ENTRY) == Posting(LONG, None, "board")
+    assert board.calls == [("fetch", {"board": "acme"}, queries)]
+
+
+PAGE = (
+    "<html><head><style>p { color: red }</style><script>track()</script></head><body>"
+    "<h1>Forward Deployed Engineer</h1><p>You will build agents with our customers &amp; ship "
+    "them to production.</p>"
+    + "<p>Work closely with research and product.</p>" * 10
+    + "</body></html>"
+)
+
+
+def test_read_falls_back_to_the_page_without_its_html_when_the_board_text_is_short(
+    monkeypatch, page
+):
+    use(monkeypatch, Board(text="Apply on our site."))
+    page.reply = PAGE
+    got = posting.read(stored(), ENTRY)
+    assert page.calls == ["https://boards.example/acme/jobs/42"]
+    assert got.via == "page"
+    assert got.text.startswith(
+        "Forward Deployed Engineer\nYou will build agents with our customers & ship"
+    )
+    assert not any(s in got.text for s in ("<", "track()", "color: red"))
+
+
+def test_read_keeps_the_short_board_text_when_the_page_has_less(monkeypatch, page):
+    use(monkeypatch, Board(text="A short but real description."))
+    page.reply = "<html><p>Loading…</p></html>"
+    assert posting.read(stored(), ENTRY) == Posting(
+        "A short but real description.", None, "describe"
+    )
+
+
+def test_read_skips_the_page_when_the_row_has_no_url(monkeypatch, page):
+    use(monkeypatch, Board(text="Short."))
+    assert posting.read(stored(url=""), ENTRY) == Posting("Short.", None, "describe")
+    assert page.calls == []
+
+
+def test_a_form_that_fails_still_leaves_the_text(monkeypatch, page):
+    use(monkeypatch, Board(fields=RuntimeError("unexpected shape")))
+    assert posting.read(stored(), ENTRY) == Posting(LONG, None, "describe")
+
+
+@pytest.mark.parametrize(
+    "board",
+    [
+        pytest.param(lambda: Board(text=KeyError("board")), id="describe raises"),
+        pytest.param(lambda: Board(describe=False, jobs=ValueError("bad json")), id="fetch raises"),
+        pytest.param(
+            lambda: Board(describe=False, jobs=[listed("fake:acme:41", LONG)]), id="not listed"
+        ),
+    ],
+)
+def test_a_board_that_fails_falls_back_to_the_page(monkeypatch, page, board):
+    use(monkeypatch, board())
+    page.reply = PAGE
+    got = posting.read(stored(), ENTRY)
+    assert (got.via, got.fields) == ("page", None)
+    assert got.text.startswith("Forward Deployed Engineer")
+
+
+def test_a_page_that_fails_keeps_what_the_board_gave(monkeypatch, page):
+    use(monkeypatch, Board(text="Short.", fields=FIELDS))
+    page.reply = OSError("connection reset")
+    assert posting.read(stored(), ENTRY) == Posting("Short.", FIELDS, "describe")
+
+
+@pytest.mark.parametrize(
+    ("row", "entry"),
+    [
+        pytest.param(
+            stored(source="llm", job_id=""), {"source": "llm", "careers_url": "x"}, id="llm"
+        ),
+        pytest.param(stored(source="none"), {"source": "none"}, id="none"),
+        pytest.param(stored(source="smoke-signals"), ENTRY, id="unknown source"),
+        pytest.param(stored(), None, id="no sources.yaml entry"),
+        pytest.param(stored(), {"source": "fake", "site": "acme"}, id="params missing"),
+        pytest.param(stored(job_id=""), ENTRY, id="no board id"),
+    ],
+)
+def test_rows_the_board_cannot_serve_read_only_the_page(monkeypatch, page, row, entry):
+    board = use(monkeypatch, Board(fields=FIELDS))
+    page.reply = PAGE
+    got = posting.read(row, entry)
+    assert (got.via, got.fields, board.calls) == ("page", None, [])
+    assert page.calls == ["https://boards.example/acme/jobs/42"]
+
+
+def test_nothing_to_read_gives_an_empty_posting(monkeypatch, page):
+    use(monkeypatch, Board())
+    assert posting.read(stored(source="llm", url=""), None) == Posting()
+
+
+def test_the_entry_names_the_source_when_the_row_does_not(monkeypatch, page):
+    board = use(monkeypatch, Board())
+    assert posting.read(stored(source=""), ENTRY).via == "describe"
+    assert board.calls[0][1].source == "fake"

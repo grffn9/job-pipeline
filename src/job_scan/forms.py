@@ -85,6 +85,9 @@ class Field:
     kind: str  # see TEXT_KINDS above
     required: bool
     key: str = ""  # the board's own field name, e.g. "cover_letter", "_systemfield_resume"
+    # The board's help text under the question ("In 200 words or fewer"), as plain text. Not
+    # used by summarize(); apply shows it to whoever writes the answer.
+    description: str = ""
 
 
 @dataclass

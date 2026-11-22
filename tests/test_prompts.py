@@ -1,0 +1,206 @@
+import re
+from pathlib import Path
+
+import pytest
+
+from job_scan import prompts
+from job_scan.prompts import Argument, PromptError, find, load, render
+
+BUNDLED = ("cover-letter", "tailor-resume")
+
+
+def write(folder, name, text, bom=False):
+    """A prompt file written as raw bytes, so tests control BOMs and line endings."""
+    path = folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
+    return path
+
+
+def test_render_strips_frontmatter_and_fills_placeholders(tmp_path):
+    path = write(
+        tmp_path,
+        "greet.md",
+        "---\ndescription: Say hi\n---\n\n  Hello {{name}}, meet {{ friend }}.\n\n",
+        bom=True,
+    )
+    prompt = load(path)
+    assert prompt.name == "greet"
+    assert prompt.path == path
+    assert prompt.body == "Hello {{name}}, meet {{ friend }}."
+    assert render(prompt, {"name": "Ada", "friend": "Grace"}) == "Hello Ada, meet Grace."
+    assert issubclass(PromptError, ValueError)
+
+
+def test_render_blanks_unknown_placeholders_and_keeps_crlf(tmp_path):
+    # no frontmatter: the whole file (minus its BOM) is the body; Windows line endings stay
+    path = write(tmp_path, "note.md", "Dear {{who}},\r\n\r\nFrom {{me}} {{ nobody }}\r\n", bom=True)
+    prompt = load(path)
+    assert prompt.body == "Dear {{who}},\r\n\r\nFrom {{me}} {{ nobody }}"
+    assert render(prompt, {"who": "Ada"}) == "Dear Ada,\r\n\r\nFrom  "
+    assert render(prompt) == "Dear ,\r\n\r\nFrom  "
+    # a CRLF frontmatter is recognised too
+    crlf = write(tmp_path, "crlf.md", "---\r\nname: crlf-named\r\n---\r\nBody\r\n")
+    assert (load(crlf).name, load(crlf).body) == ("crlf-named", "Body")
+
+
+ARGS = """\
+---
+arguments:
+  - name: company
+    description: Who it's for
+    required: true
+  - name: role
+    required: true
+  - name: tone
+---
+Write to {{company}} about {{ role }} in a {{tone}} way, signed {{me}} and {{company}}.
+"""
+
+
+def test_arguments_are_declared_ones_then_placeholders(tmp_path):
+    prompt = load(write(tmp_path, "letter.md", ARGS))
+    assert prompt.arguments == (
+        Argument("company", required=True, description="Who it's for"),
+        Argument("role", required=True),
+        Argument("tone"),
+        Argument("me"),  # undeclared placeholders are optional, once each
+    )
+
+
+def test_render_requires_required_arguments(tmp_path):
+    prompt = load(write(tmp_path, "letter.md", ARGS))
+    with pytest.raises(PromptError, match=r"^Missing required argument\(s\): company, role$"):
+        render(prompt, {"company": "  ", "tone": "warm"})  # blank counts as missing
+    with pytest.raises(PromptError, match=r"argument\(s\): role$"):
+        render(prompt, {"company": "Acme"})
+    assert render(prompt, {"company": "Acme", "role": "FDE"}) == (
+        "Write to Acme about FDE in a  way, signed  and Acme."
+    )
+
+
+def test_scan_names_and_skips_like_the_prompt_server(tmp_path):
+    write(tmp_path, "plain.md", "Plain body")
+    write(tmp_path, "renamed.md", "---\nname: '  My  Cover\tLetter '\n---\nBody")
+    write(tmp_path, "deep/er/nested.md", "Nested")
+    write(tmp_path, "_drafts/kept.md", "Only file names starting with _ are skipped")
+    write(tmp_path, "_ignored.md", "Ignored")
+    write(tmp_path, "Shout.MD", "Any case of .md counts")
+    write(tmp_path, "notes.txt", "Not a prompt")
+    write(tmp_path, "broken.md", "---\nname: [unclosed\n---\nBody")
+    (tmp_path / "latin1.md").write_bytes(b"Caf\xe9")  # not UTF-8: decoded with U+FFFD, as node does
+    found = prompts.scan(tmp_path)
+    assert sorted(found) == ["My-Cover-Letter", "Shout.MD", "kept", "latin1", "nested", "plain"]
+    assert found["nested"].path == tmp_path / "deep" / "er" / "nested.md"
+    assert found["latin1"].body == "Caf�"
+    assert not any(p.bundled for p in found.values())
+
+
+def test_scan_keeps_the_first_file_by_path_on_a_duplicate_name(tmp_path):
+    write(tmp_path, "b/dup.md", "From b")
+    write(tmp_path, "a/dup.md", "From a")
+    write(tmp_path, "c.md", "---\nname: dup\n---\nFrom c")
+    assert prompts.scan(tmp_path)["dup"].body == "From a"
+
+
+def test_load_a_bad_file_is_a_prompt_error(tmp_path):
+    with pytest.raises(PromptError, match="broken.md"):
+        load(write(tmp_path, "broken.md", "---\nname: [unclosed\n---\nBody"))
+    with pytest.raises(PromptError, match="missing.md"):
+        load(tmp_path / "missing.md")
+    # PyYAML raises a bare ValueError for an impossible date; one such file mustn't sink a scan
+    write(tmp_path, "dated.md", "---\nupdated: 2026-02-30\n---\nBody")
+    with pytest.raises(PromptError, match="dated.md"):
+        load(tmp_path / "dated.md")
+    assert "dated" not in prompts.scan(tmp_path)
+
+
+def test_prompts_dir_from_the_environment(tmp_path):
+    root = tmp_path / "project"
+    elsewhere = tmp_path / "library"
+    assert prompts.prompts_dir(root, {}) is None
+    assert prompts.prompts_dir(root, {"JOB_SCAN_PROMPTS_DIR": " ", "PROMPTS_DIR": ""}) is None
+    # job-scan's own variable wins over the prompt server's
+    env = {"JOB_SCAN_PROMPTS_DIR": str(elsewhere), "PROMPTS_DIR": "ignored"}
+    assert prompts.prompts_dir(root, env) == elsewhere
+    assert prompts.prompts_dir(root, {"PROMPTS_DIR": f" {elsewhere} "}) == elsewhere
+    # relative is from the project; ~ is your home folder
+    assert prompts.prompts_dir(root, {"PROMPTS_DIR": "my/prompts"}) == root / "my" / "prompts"
+    home = prompts.prompts_dir(root, {"JOB_SCAN_PROMPTS_DIR": "~/prompts"})
+    assert home == Path.home() / "prompts"
+
+
+def test_prompts_dir_reads_os_environ_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("JOB_SCAN_PROMPTS_DIR", raising=False)
+    monkeypatch.setenv("PROMPTS_DIR", "lib")
+    assert prompts.prompts_dir(tmp_path) == tmp_path / "lib"
+
+
+def test_find_prefers_your_folder(tmp_path):
+    write(tmp_path, "tailor-resume.md", "My own resume prompt")
+    prompt = find("tailor-resume", tmp_path)
+    assert (prompt.body, prompt.bundled) == ("My own resume prompt", False)
+
+
+@pytest.mark.parametrize("where", ["none", "without the name"])
+def test_find_falls_back_to_the_bundled_prompts(tmp_path, where):
+    write(tmp_path, "other.md", "Not the one")
+    write(tmp_path, "broken-other.md", "---\nname: [unclosed\n---\nBody")  # not these names
+    folder = {"none": None, "without the name": tmp_path}[where]
+    for name in BUNDLED:
+        prompt = find(name, folder)
+        assert prompt.bundled is True
+        assert prompt.name == name
+        assert prompt.path.name == f"{name}.md"
+
+
+def test_find_refuses_a_prompts_folder_that_is_set_but_missing(tmp_path):
+    # a typo in JOB_SCAN_PROMPTS_DIR must not quietly swap in the generic bundled prompts
+    missing = tmp_path / "nope"
+    expected = (
+        f"the prompts folder {re.escape(str(missing))} doesn't exist "
+        r"\(JOB_SCAN_PROMPTS_DIR or PROMPTS_DIR\)"
+    )
+    for name in BUNDLED:
+        with pytest.raises(PromptError, match=f"^{expected}$"):
+            find(name, missing)
+    not_a_folder = write(tmp_path, "file.md", "A file")
+    with pytest.raises(PromptError, match="isn't a folder"):
+        find("tailor-resume", not_a_folder)
+
+
+def test_find_names_a_prompt_file_that_failed_to_load(tmp_path):
+    # the server skips a broken file, but falling back to the bundled prompt would hide it
+    write(tmp_path, "deep/cover-letter.md", "---\nname: [unclosed\n---\nBody")
+    with pytest.raises(PromptError, match=r"'cover-letter'.*Can't read prompt .*cover-letter\.md"):
+        find("cover-letter", tmp_path)
+    write(tmp_path, "my  letter.md", "---\nupdated: 2026-02-30\n---\nBody")  # named my-letter
+    with pytest.raises(PromptError, match=r"my  letter\.md"):
+        find("my-letter", tmp_path)
+    # a readable file of that name still wins, as on the server
+    write(tmp_path, "z/cover-letter.md", "Mine")
+    assert find("cover-letter", tmp_path).body == "Mine"
+
+
+def test_find_names_where_it_looked(tmp_path):
+    with pytest.raises(PromptError, match="'resume'.*no prompts folder set") as e:
+        find("resume", None)
+    assert ", ".join(BUNDLED) in str(e.value)
+    with pytest.raises(PromptError, match=f"'resume'.*{re.escape(str(tmp_path))}"):
+        find("resume", tmp_path)
+    with pytest.raises(PromptError, match="doesn't exist"):
+        find("resume", tmp_path / "nope")
+
+
+def test_bundled_prompts_render_without_a_prompt_library():
+    shipped = prompts.bundled_prompts()
+    assert tuple(sorted(shipped)) == BUNDLED
+    for prompt in shipped.values():
+        assert prompt.bundled is True
+        assert not any(a.required for a in prompt.arguments)
+        text = render(prompt, {"name": "X"})
+        assert "{{" not in text and "}}" not in text
+        assert "run note" in text  # the apply command's note may override names and paths
+    assert "X_Resume.docx" in render(shipped["tailor-resume"], {"name": "X"})
+    assert [a.name for a in shipped["tailor-resume"].arguments] == ["name"]
+    assert "_Cover_Letter.docx" in render(shipped["cover-letter"])

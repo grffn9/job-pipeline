@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -17,7 +18,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SOURCE_LABEL = "Company careers site"
 
 SCHEMA = """
@@ -62,7 +63,10 @@ V3_COLUMNS = {
     "form_read": "INTEGER NOT NULL DEFAULT 0",
     "essays": "INTEGER NOT NULL DEFAULT 0",
 }
-ADDED_COLUMNS = {**V2_COLUMNS, **V3_COLUMNS}  # in the order they were added
+# Column added in version 4: the application packet folder `job-scan apply` built, by its name
+# inside the applications folder ("" = none). Only apply sets it, so it is not in EDITABLE.
+V4_COLUMNS = {"packet": "TEXT NOT NULL DEFAULT ''"}
+ADDED_COLUMNS = {**V2_COLUMNS, **V3_COLUMNS, **V4_COLUMNS}  # in the order they were added
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
 
@@ -131,7 +135,7 @@ def _pay(value) -> dict | None:
 
 
 def _decode(row: sqlite3.Row) -> dict:
-    """A row as a dict, JSON columns decoded; columns a v1 file lacks get their defaults.
+    """A row as a dict, JSON columns decoded; columns an older file lacks get their defaults.
 
     A value of the wrong shape (left by hand-editing) reads as its default, and a bare text
     location or country as a list of one, so lists and merges never trip over it.
@@ -147,6 +151,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec.setdefault("clearance", "")
     rec["form_read"] = _count(rec.get("form_read")) > 0
     rec["essays"] = _count(rec.get("essays"))
+    rec.setdefault("packet", "")
     return rec
 
 
@@ -553,6 +558,29 @@ class JobDB:
             if self.conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone() is None:
                 raise JobNotFound(f"No job with id {job_id}")
             self.set_fields(job_id, **fields)
+
+    def mark_ready(self, job_id: int, packet: str, expect: Iterable[str] = ("new",)) -> bool:
+        """Mark one job "ready" with its packet folder's name, only while its status is one of
+        expect: building a packet takes minutes, and you may mark the job applied meanwhile.
+
+        Returns whether the row changed. JobNotFound if there is no such job.
+        """
+        expect = tuple(expect)
+        marks = ", ".join("?" for _ in expect)
+        q = f"UPDATE jobs SET status = 'ready', packet = ? WHERE id = ? AND status IN ({marks})"
+        with self.write():  # one short transaction: the check and the change can't be split
+            if self.conn.execute(q, (packet, job_id, *expect)).rowcount:
+                return True
+            if self.conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone() is None:
+                raise JobNotFound(f"No job with id {job_id}")
+        return False
+
+    def get(self, job_id: int) -> dict:
+        """One job's row, decoded as list() gives it. JobNotFound if there is none."""
+        row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise JobNotFound(f"No job with id {job_id}")
+        return _decode(row)
 
     def list(
         self, company: str | None = None, category: str | None = None, status: str | None = None

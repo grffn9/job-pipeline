@@ -1,4 +1,5 @@
-"""Job sources. Each module exposes a `Source` with fetch() and optional describe()/materials().
+"""Job sources. Each module exposes a `Source` with fetch() and optional describe()/materials()/
+details()/form().
 
 fetch(params, queries) returns every posting the board lists (small boards) or the union of
 keyword searches (large boards), filling workplace, countries and pays when the list endpoint
@@ -9,7 +10,9 @@ the ATS exposes its form; otherwise None and the description is used instead. de
 matches only and may fill materials, pays and a fuller description in place (one extra request
 per match at most). A details() that reads the application form also sets Job.form_read and
 Job.essays (see forms.summarize); the form's materials then replace any guess from the
-description.
+description. form() reads the posting's application form and returns its fields (labels, kinds,
+help text), or None when the board shows none; `apply` uses it to see what the application
+asks. A source's details() reads the same form, so the two never disagree.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .. import forms
 from ..models import Job
 
 
@@ -29,6 +33,7 @@ class Source:
     materials: Callable[[Job, dict], list[str] | None] | None = None
     searchable: bool = False  # True when fetch() uses the queries instead of listing everything
     details: Callable[[Job, dict], None] | None = None
+    form: Callable[[Job, dict], list[forms.Field] | None] | None = None
 
 
 def registry() -> dict[str, Source]:

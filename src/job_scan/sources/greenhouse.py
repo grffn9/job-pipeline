@@ -59,27 +59,45 @@ def _fields(questions: list) -> list[forms.Field]:
         kinds = [_KINDS.get(str(f.get("type") or ""), "other") for f in parts]
         kind = next((k for k in ("file", "long", "short", "choice") if k in kinds), "other")
         key = str(parts[0].get("name") or "") if parts else ""
-        out.append(forms.Field(str(q.get("label") or ""), kind, bool(q.get("required")), key))
+        label, help_text = str(q.get("label") or ""), html_to_text(str(q.get("description") or ""))
+        out.append(forms.Field(label, kind, bool(q.get("required")), key, help_text))
     return out
+
+
+def _posting(job: Job, params: dict) -> dict:
+    """The posting with its application questions and posted pay ranges, in one request."""
+    job_id = job.job_id.rsplit(":", 1)[-1]
+    return get_json(
+        f"{API.format(board=params['board'])}/jobs/{job_id}",
+        {"questions": "true", "pay_transparency": "true"},
+    )
+
+
+def _form(data: dict) -> list[forms.Field] | None:
+    questions = data.get("questions")
+    return _fields(questions) if isinstance(questions, list) and questions else None
+
+
+def form(job: Job, params: dict) -> list[forms.Field] | None:
+    """The application form's fields, or None when the posting has none."""
+    try:
+        return _form(_posting(job, params))
+    except FetchError:
+        return None
 
 
 def details(job: Job, params: dict) -> None:
     """One request for the application form (its documents and required essays) and the
     posted pay ranges."""
-    job_id = job.job_id.rsplit(":", 1)[-1]
     try:
-        data = get_json(
-            f"{API.format(board=params['board'])}/jobs/{job_id}",
-            {"questions": "true", "pay_transparency": "true"},
-        )
+        data = _posting(job, params)
     except FetchError:
         return
-    questions = data.get("questions")
-    if isinstance(questions, list) and questions:
-        form = forms.summarize(_fields(questions))
-        job.materials, job.essays, job.form_read = form.materials, form.essays, True
+    if (fields := _form(data)) is not None:
+        summary = forms.summarize(fields)
+        job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
     if pays := comp.from_greenhouse(data.get("pay_input_ranges")):
         job.pays = pays
 
 
-SOURCE = Source("greenhouse", fetch, ("board",), details=details)
+SOURCE = Source("greenhouse", fetch, ("board",), details=details, form=form)
