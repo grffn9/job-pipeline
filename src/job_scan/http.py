@@ -13,6 +13,7 @@ import urllib.request
 import zlib
 from html import unescape
 from html.parser import HTMLParser
+from http.client import IncompleteRead
 
 import truststore
 
@@ -66,7 +67,13 @@ def _request(
                 time.sleep(2 * (attempt + 1))
                 continue
             raise FetchError(f"HTTP {e.code} for {url}") from e
-        except (urllib.error.URLError, TimeoutError, ConnectionError, *_BAD_GZIP) as e:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            IncompleteRead,
+            *_BAD_GZIP,
+        ) as e:
             last = e
             if attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))

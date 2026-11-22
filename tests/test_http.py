@@ -19,6 +19,10 @@ _BAD_GZIP = {
 }
 
 
+class _Short(bytes):
+    """A body cut off mid-send: Content-Length promises more, then the connection closes."""
+
+
 class Site:
     """A local server that plays back canned replies and records each request."""
 
@@ -43,7 +47,8 @@ def site(monkeypatch):
             self.send_response(200)
             if encoding:
                 self.send_header("Content-Encoding", encoding)
-            self.send_header("Content-Length", str(len(body)))
+            missing = 90 if isinstance(body, _Short) else 0
+            self.send_header("Content-Length", str(len(body) + missing))
             self.end_headers()
             self.wfile.write(body)
 
@@ -144,3 +149,18 @@ def test_a_reply_that_expands_past_the_limit_fails_without_retrying(site, monkey
     with pytest.raises(FetchError, match="1000"):
         get_text(site.url)
     assert len(site.requests) == 1
+
+
+def test_a_short_body_is_retried_and_recovers(site):
+    site.replies = [(_Short(b"<p>partial"), None), (b"<p>page</p>", None)]
+
+    assert get_text(site.url) == "<p>page</p>"
+    assert len(site.requests) == 2
+
+
+def test_a_body_that_stays_short_raises_fetch_error(site):
+    site.replies = [(_Short(b"<p>partial"), None)]
+
+    with pytest.raises(FetchError, match="IncompleteRead"):
+        get_text(site.url)
+    assert len(site.requests) == 3
