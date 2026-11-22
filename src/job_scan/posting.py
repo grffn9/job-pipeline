@@ -76,7 +76,8 @@ def _board_text(src: Source, job: Job, params: dict) -> tuple[str, str]:
     return text, via if text else ""
 
 
-def _page_text(url: str) -> str:
+def page_text(url: str) -> str:
+    """The text of a posting's own page, "" when it can't be read."""
     try:
         return html_to_text(get_text(url))
     except Exception:  # noqa: BLE001 - the page is the last resort
@@ -93,6 +94,6 @@ def read(row: dict, entry: dict | None) -> Posting:
     if src := _board(job, entry, params):
         out.fields = _form(src, job, params)
         out.text, out.via = _board_text(src, job, params)
-    if len(out.text) < MIN_TEXT and job.url and len(text := _page_text(job.url)) > len(out.text):
+    if len(out.text) < MIN_TEXT and job.url and len(text := page_text(job.url)) > len(out.text):
         out.text, out.via = text, "page"
     return out
