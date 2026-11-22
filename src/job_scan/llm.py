@@ -476,13 +476,15 @@ def posting_chain(spec: str, model: str | None = None) -> Chain | None:
     return chain
 
 
+def one_line(text: str) -> str:
+    """text as one printable line, so a posting can't reach the terminal's escape codes."""
+    return " ".join("".join(ch for ch in text if ch.isprintable() or ch.isspace()).split())
+
+
 def _short(value: object) -> str:
-    """value as one printable line (a posting must not reach the terminal's escape codes), or
-    "" if it isn't text or is too long to be the short field it claims to be."""
-    if not isinstance(value, str):
-        return ""
-    kept = "".join(ch for ch in value if ch.isprintable() or ch.isspace())
-    line = " ".join(kept.split())
+    """value as one line, or "" if it isn't text or is too long to be the short field it
+    claims to be."""
+    line = one_line(value) if isinstance(value, str) else ""
     return line if len(line) <= SHORT_FIELD else ""
 
 
