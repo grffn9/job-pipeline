@@ -21,7 +21,7 @@ from .models import CATEGORIES, STATUSES, Job
 SCHEMA_VERSION = 4
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-scan add`
-MANUAL_SOURCE = "manual"  # its source: no job board, so `apply` reads only its page
+MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -526,7 +526,7 @@ class JobDB:
             cur = self.find_exact(job.url, job.company, job.title)
             if cur is not None:
                 return cur["id"], False
-            return self._insert_job(job, entered, MANUAL_LABEL, MANUAL_SOURCE), True
+            return self._insert_job(job, entered, MANUAL_LABEL, job.source or MANUAL_SOURCE), True
 
     def _insert_job(self, job: Job, scan_date: str, learned_via: str, source: str) -> int:
         return self.insert(
