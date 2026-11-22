@@ -473,3 +473,7 @@ def test_essays_rank_and_show_in_summary():
     assert summary(essays, Prefs())["effort"] == 3
     assert summary(row("Acme", essays="2"), Prefs())["effort"] == 2  # hand-typed text
     assert summary(row("Acme", essays="lots"), Prefs())["effort"] == 0
+
+
+def test_a_manual_job_counts_as_a_form_nobody_has_seen():
+    assert effort("Resume", "manual") == effort("Resume", "llm") == 1
