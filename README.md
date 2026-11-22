@@ -53,6 +53,11 @@ Needs [uv](https://docs.astral.sh/uv/) and, for LLM mode, one logged-in CLI:
 `claude` (or, experimentally, `copilot`), and a way to export .docx to PDF for its one-page
 check: Microsoft Word on Windows and macOS, LibreOffice (`soffice`) elsewhere.
 
+Postings are untrusted text, so scans run every LLM with no tools. Gemini runs through `agy` with
+a no-tools agent, or else the Gemini CLI with a deny-all policy and an empty tool allowlist from a
+throwaway folder (checked against Gemini CLI 0.70.0). A CLI too old for those options fails, and
+the next LLM in the chain takes over.
+
 ```bash
 uv sync
 cp .env.example .env   # optional: where the database, prefs, prompts, resume sources and packets live
@@ -149,8 +154,8 @@ Build application packet now? [Y/n]:
 - **Details.** An AI step drafts the company, title, location, category, workplace, pay,
   deadline, materials and clearance, and you confirm the first four with Enter or type over them.
   The rule-based parsers win where they can tell, as in a scan. Any category text is fine, so
-  this works for roles outside AI/ML. `--llm` picks the AI (default `copilot,claude`); Gemini is
-  refused because job-scan can't run it without tools and a posting is untrusted text.
+  this works for roles outside AI/ML. `--llm` picks the AI (default `copilot,claude`); this step
+  uses only those two, whose no-tools mode is built in, because a posting is untrusted text.
   With `--llm none`, or if the AI fails, you type the details yourself.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved

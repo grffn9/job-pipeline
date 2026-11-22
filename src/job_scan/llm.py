@@ -70,6 +70,32 @@ AGY_DENY = [
     for rule in ("command", "write_file", "read_file", "read_url", "execute_url", "download_url",
                  "mcp")
 ]  # fmt: skip
+AGY_FILES = {
+    f"work/.agents/agents/{AGY_AGENT}.md": AGY_AGENT_FILE,
+    "agy-settings.json": json.dumps({"permissions": {"deny": AGY_DENY}}),
+}
+
+# The Gemini CLI has no no-tools switch, and headless it can still read files, search the web and
+# start subagents. Two layers, because it carries on with its tools if a policy file is invalid:
+# a deny-all policy, and folder settings whose allowlists name no real tool or MCP server.
+GEMINI_POLICY = "../job-scan-deny.toml"
+GEMINI_POLICY_FILE = """[[rule]]
+toolName = "*"
+decision = "deny"
+priority = 999
+
+[[rule]]
+toolName = "*"
+mcpName = "*"
+decision = "deny"
+priority = 999
+"""
+GEMINI_FILES = {
+    "job-scan-deny.toml": GEMINI_POLICY_FILE,
+    "work/.gemini/settings.json": json.dumps(
+        {"tools": {"core": ["job_scan_no_tools"]}, "mcp": {"allowed": ["job_scan_no_mcp"]}}
+    ),
+}
 
 
 def check_model(model: str | None) -> None:
@@ -90,40 +116,40 @@ def _find_gemini() -> tuple[str, str] | None:
                 agy = cand
                 break
     if agy:
-        return "agy", os.path.abspath(agy)  # it runs from its own folder, see _agy_workspace
+        return "agy", os.path.abspath(agy)  # both run from their own folder, see below
     gem = shutil.which("gemini")
-    return ("gemini-cli", gem) if gem else None
+    return ("gemini-cli", os.path.abspath(gem)) if gem else None
 
 
 @contextmanager
-def _agy_workspace() -> Iterator[str]:
-    """An empty throwaway folder for agy, holding only its no-tools agent.
+def _no_tools_workspace(files: dict[str, str]) -> Iterator[str]:
+    """An empty throwaway folder for a Gemini CLI, holding only what takes its tools away. files
+    maps paths, relative to the folder above the workspace, to their text.
 
-    agy's print mode runs tools without asking, and prompts carry scraped postings. The settings
-    file sits one level up, outside the workspace, and is passed by relative path so that no
-    temp-folder characters reach a cmd.exe command line. A failed setup is an LLMError, so agy
-    never launches without them and the chain moves on.
+    Prompts carry scraped postings, and these CLIs have tools on by default. A file passed on
+    the command line sits one level up, outside the workspace, and goes by relative path so that
+    no temp-folder characters reach a cmd.exe command line. A failed setup is an LLMError, so
+    the CLI never launches without them and the chain moves on.
     """
     ready = False
     try:
         with tempfile.TemporaryDirectory(
-            prefix="job-scan-agy-", ignore_cleanup_errors=True
+            prefix="job-scan-llm-", ignore_cleanup_errors=True
         ) as root:
             work = Path(root) / "work"
-            agents = work / ".agents" / "agents"
-            agents.mkdir(parents=True)
-            (agents / f"{AGY_AGENT}.md").write_text(AGY_AGENT_FILE, encoding="utf-8", newline="\n")
-            (Path(root) / "agy-settings.json").write_text(
-                json.dumps({"permissions": {"deny": AGY_DENY}}), encoding="utf-8"
-            )
+            work.mkdir()
+            for name, text in files.items():
+                path = Path(root) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8", newline="\n")
             ready = True
             yield str(work)
     except OSError as e:
-        if ready:  # raised while running agy, not by this setup
+        if ready:  # raised while running the CLI, not by this setup
             raise
         # Only the code: OSError text can say "not found", which Chain reads as a missing CLI.
         code = errno.errorcode.get(e.errno, type(e).__name__)
-        raise LLMError(f"could not set up agy's no-tools folder ({code})") from e
+        raise LLMError(f"could not set up the Gemini no-tools folder ({code})") from e
 
 
 def launch_command(argv: list[str]) -> str | list[str]:
@@ -188,15 +214,22 @@ class Backend:
             if kind == "agy":
                 return [exe, "--model", model, "--print-timeout", f"{self.timeout}s",
                         "--agent", AGY_AGENT, "--settings", "../agy-settings.json"]  # fmt: skip
-            return [exe, "--output-format", "text", "--model", model]
+            return [exe, "--output-format", "text", "--model", model,
+                    "--policy", GEMINI_POLICY, "--admin-policy", GEMINI_POLICY,
+                    "--extensions", "none"]  # fmt: skip
         raise LLMError(f"Unknown LLM backend '{self.name}'")
 
     def run(self, prompt: str, web: bool = False) -> str:
         if web and not self.supports_web:
             raise LLMError(f"{self.name} backend doesn't browse")
         cmd = self._cmd(web)
+        files = AGY_FILES if AGY_AGENT in cmd else GEMINI_FILES if GEMINI_POLICY in cmd else None
+        # In the environment because --skip-trust comes too late to load the folder's settings.
+        env = (
+            {**os.environ, "GEMINI_CLI_TRUST_WORKSPACE": "true"} if files is GEMINI_FILES else None
+        )
         try:
-            with _agy_workspace() if AGY_AGENT in cmd else nullcontext() as cwd:
+            with _no_tools_workspace(files) if files else nullcontext() as cwd:
                 proc = subprocess.run(
                     launch_command(cmd),
                     input=prompt,
@@ -206,6 +239,7 @@ class Backend:
                     errors="replace",
                     timeout=self.timeout,
                     cwd=cwd,
+                    env=env,
                 )
         except subprocess.TimeoutExpired as e:
             raise LLMError(f"{self.name} timed out after {self.timeout}s") from e
@@ -530,8 +564,7 @@ class NotAPosting(LLMError):
 
 POSTING_CHARS = 12_000  # postings run long; the fields read_posting asks for come early
 SHORT_FIELD = 200  # longer than this, a company, title, place or category is not one
-# The backends Backend._cmd runs with no tools at all: read_posting feeds them untrusted text,
-# and agy and the Gemini CLI aren't limited that way here.
+# The backends with a built-in no-tools mode, the only ones read_posting feeds untrusted text.
 POSTING_BACKENDS = ("copilot", "claude")
 POSTING_CHAIN = ",".join(POSTING_BACKENDS)
 
@@ -542,10 +575,7 @@ def posting_chain(spec: str, model: str | None = None) -> Chain | None:
         return None
     chain = Chain.parse(spec, model)
     if other := [b.name for b in chain.backends if b.name not in POSTING_BACKENDS]:
-        raise LLMError(
-            f"reading a posting needs copilot or claude, which run without tools; "
-            f"not {', '.join(other)}"
-        )
+        raise LLMError(f"reading a posting needs copilot or claude, not {', '.join(other)}")
     return chain
 
 
