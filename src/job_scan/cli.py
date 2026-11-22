@@ -641,27 +641,119 @@ def _known(args, link: str) -> dict | None:
         return db.find_exact(link, "", "")
 
 
+def _already_saved(row: dict, prefs: Prefs) -> int:
+    _print(f"Already saved as job #{row['id']}: {_fmt(row, prefs)}")
+    _print(f"Build its packet with `job-scan apply {row['id']}`.")
+    return 0
+
+
+def _wants_packet(args) -> bool:
+    """--apply or --no-apply, else your answer; nobody at the terminal means not now."""
+    if args.apply is not None:
+        return args.apply
+    if not manual.interactive():
+        return False
+    try:
+        return manual.ask_yes("Build application packet now?")
+    except KeyboardInterrupt:  # the job is saved: Ctrl+C here only declines the build
+        _print("")
+        return False
+
+
+def _add_link(db: JobDB, link: str, args, setup: dict, backend) -> tuple[str, dict | None]:
+    """Add one link of a batch: ("added", its row), ("known", None) or ("failed", None)."""
+    shown = llm.one_line(link)
+    try:
+        link = manual.clean_link(link)
+        if (row := db.find_exact(link, "", "")) is not None:
+            _print(f"  = {shown}: already saved as job #{row['id']}")
+            return "known", None
+        entry = manual.from_link(link, backend)
+    except manual.EntryError as e:
+        _print(f"  ✗ {shown}: {e}")
+        return "failed", None
+    if args.category:
+        entry.job.category = llm.one_line(args.category)
+    job_id, added = db.add_manual(entry.job, date.today().isoformat())
+    row = db.get(job_id)
+    if not added:
+        _print(f"  = {shown}: already saved as job #{job_id}")
+        return "known", None
+    try:
+        apply.save_posting(row, entry.text, setup["applications"], fetched=True)
+    except OSError as e:
+        _print(f"  ✗ {_label(row)}: saved, but its posting couldn't be: {e}")
+        return "failed", None
+    _print(f"  ✓ {_label(row)}: {link}")
+    return "added", row
+
+
+def _add_batch(args, setup: dict, backend) -> int:
+    """Add every link in --file. Nobody confirms these drafts, so each is printed."""
+    one_job = (args.link, args.company, args.title, args.location, args.posting_file)
+    if any(one_job):
+        _print("error: --file adds many jobs: a link, --company, --title, --location and "
+               "--posting-file are for one job")  # fmt: skip
+        return 2
+    if backend is None:
+        _print("error: --file needs AI to read each posting; drop --llm none")
+        return 2
+    links = manual.read_links_file(Path(args.file))
+    counts: Counter[str] = Counter()
+    rows: list[dict] = []
+    with _open_db(args, backup=True) as db:
+        try:
+            for link in links:
+                result, row = _add_link(db, link, args, setup, backend)
+                counts[result] += 1
+                rows += [row] if row else []
+        except KeyboardInterrupt:
+            _print(f"Stopped: {counts['added']} added before that.")
+            return 130
+        _print(
+            f"Done: {counts['added']} added, {counts['known']} already saved, "
+            f"{counts['failed']} failed. Check them with `job-scan list --status new`."
+        )
+        built = _build_packets(db, rows, args, setup) if args.apply and rows else 0
+    return built or (1 if counts["failed"] else 0)
+
+
 def cmd_add(args) -> int:
-    """Enter one job by hand, save it and offer to build its packet."""
+    """Enter one job by hand, or a file of links, save it and offer to build its packet."""
     spec = agent.parse(args.agent)
     prefs = _prefs(args)
+    setup = _apply_setup(args, prefs, spec)  # a bad setting stops here, before any typing
     backend = llm.posting_chain(args.llm, args.model)
+    if args.file:
+        return _add_batch(args, setup, backend)
+    text = manual.read_posting_file(Path(args.posting_file)) if args.posting_file else ""
     given = manual.Given(
         args.link or "", args.company or "", args.title or "", args.location or "",
-        args.category or "",
+        args.category or "", text,
     )  # fmt: skip
-    entry = manual.enter(given, backend, _print, lambda link: _known(args, link))
+    try:
+        entry = manual.enter(given, backend, _print, lambda link: _known(args, link))
+    except KeyboardInterrupt:
+        _print("\nStopped: nothing saved.")
+        return 130
+    if entry.existing is not None:
+        return _already_saved(entry.existing, prefs)
     with _open_db(args, backup=True) as db:
-        job_id, _ = db.add_manual(entry.job, date.today().isoformat())
+        job_id, added = db.add_manual(entry.job, date.today().isoformat())
         row = db.get(job_id)
-        if entry.text:
-            apply.save_posting(
-                row, entry.text, _apply_setup(args, prefs, spec)["applications"],
-                fetched=entry.fetched,
-            )  # fmt: skip
+        if not added:
+            return _already_saved(row, prefs)
         _print(f"Saved as job #{job_id}: {_fmt(row, prefs)}")
-        manual.ask_yes("Build application packet now?")
-    return 0
+        if entry.text:
+            try:
+                apply.save_posting(row, entry.text, setup["applications"], fetched=entry.fetched)
+            except OSError as e:
+                _print(f"error: job #{job_id} is saved, but its posting couldn't be: {e}")
+                return 1
+        if not _wants_packet(args):
+            _print(f"Build its packet later with `job-scan apply {job_id}`.")
+            return 0
+        return _build_packets(db, [row], args, setup)
 
 
 DB_HELP = "job database (default: JOB_SCAN_DB from .env, else jobs.db)"
@@ -815,6 +907,14 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument("--title")
     ad.add_argument("--location")
     ad.add_argument("--category", help="any label for the kind of role")
+    ad.add_argument("--posting-file", metavar="PATH", help="a text file with the posting")
+    ad.add_argument("--file", metavar="PATH", help="add every link in this file, one per line")
+    ad.add_argument(
+        "--apply",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="build the packet after saving, or don't (default: ask)",
+    )
     ad.add_argument(
         "--llm",
         default=llm.POSTING_CHAIN,

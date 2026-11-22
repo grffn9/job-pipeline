@@ -492,7 +492,7 @@ class JobDB:
         rows = [_decode(r) for r in self.conn.execute(q, (norm(company),))]
         checks = (
             lambda r: bool(url) and any(v.get("url") == url for v in r["variants"]),
-            lambda r: r["title_key"] == norm(title),
+            lambda r: bool(norm(title)) and r["title_key"] == norm(title),
         )
         return next((r for check in checks for r in rows if check(r)), None)
 

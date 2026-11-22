@@ -1043,3 +1043,10 @@ def test_add_manual_returns_the_existing_job_and_changes_nothing(tmp_path):
         )
         assert (again, added) == (first, False)
         assert db.get(first) == before and len(db.list()) == 1
+
+
+def test_find_exact_with_only_a_link_ignores_rows_without_a_company_or_title(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        with db.write():
+            db.insert(title="", company="", url="https://x/old")
+        assert db.find_exact("https://x/new", "", "") is None

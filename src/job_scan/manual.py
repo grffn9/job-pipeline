@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import comp, llm, match, posting
 from .apply import MIN_POSTING
 from .db import parse_date
 from .models import Job
-
 
 PASTE_END = "END"  # the line that ends a pasted posting
 
@@ -137,8 +138,9 @@ def ask_yes(question: str) -> bool:
 
 def _ask_link() -> str:
     while True:
+        answer = _ask("Link (or Enter to paste the posting)")  # input ending stops the entry
         try:
-            return clean_link(_ask("Link (or Enter to paste the posting)"))
+            return clean_link(answer)
         except EntryError as e:
             print(e, flush=True)
 
@@ -161,8 +163,16 @@ def _read_paste() -> str:
     return "\n".join(lines).strip()
 
 
+def _allow_long_lines() -> None:
+    """Have input() read the terminal through readline: a plain read stops at the terminal's
+    line limit (1,024 bytes on macOS), and a posting's paragraph can be longer."""
+    with contextlib.suppress(ImportError):  # not on Windows, whose console has no such limit
+        import readline  # noqa: F401
+
+
 def _paste(say: Callable[[str], None]) -> str:
     """The posting, pasted, or "" if you skip it."""
+    _allow_long_lines()
     say(f"Paste the posting, then type {PASTE_END} on its own line (or press Enter to skip).")
     while True:
         text = _read_paste()
@@ -172,10 +182,49 @@ def _paste(say: Callable[[str], None]) -> str:
             "or press Enter to skip.")  # fmt: skip
 
 
-def _required(label: str, value: str) -> str:
-    while not value:
+def _field(label: str, given: str, drafted: str, *, required: bool = False) -> str:
+    """A field's value: what the command line gave, else your answer with the draft as its
+    default; with nobody at the terminal, the draft (a required field must have one)."""
+    if value := llm.one_line(given):
+        return value
+    name = label.lower()
+    if not interactive():
+        if required and not drafted:
+            raise EntryError(f"Missing the job's {name}: pass --{name}")
+        return drafted
+    value = _ask(label if required else f"{label} (optional)", drafted)
+    while required and not value:
         value = _ask(label)
     return value
+
+
+def _read_text(path: Path, what: str) -> str:
+    """A text file in UTF-8 or the UTF-16 Windows tools write."""
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise EntryError(f"Can't read the {what} file {path}: {e}") from e
+    utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = raw.decode("utf-16" if utf16 else "utf-8-sig", errors="replace").strip()
+    if "\x00" in text:
+        raise EntryError(f"Can't read the {what} file {path}: save it as UTF-8 text")
+    return text
+
+
+def read_links_file(path: Path) -> list[str]:
+    """The links in a batch file; an error if it has none."""
+    links = parse_links(_read_text(path, "links"))
+    if not links:
+        raise EntryError(f"No links in {path}: put one link on each line")
+    return links
+
+
+def read_posting_file(path: Path) -> str:
+    """A posting saved as a text file."""
+    text = _read_text(path, "posting")
+    if len(text) < MIN_POSTING:
+        raise EntryError(f"The posting file {path} is too short to be the posting")
+    return text
 
 
 def enter(
@@ -186,7 +235,9 @@ def enter(
 ) -> Entry:
     """Gather one job: the link, its posting, a draft of its fields, then your corrections.
     known(link) finds a job already saved with that link, which ends the entry early."""
-    link = clean_link(given.link) or _ask_link()
+    link = clean_link(given.link)
+    if not link and not given.posting and interactive():
+        link = _ask_link()
     if link and (row := known(link)):
         return Entry(Job(row["company"], row["title"], link), existing=row)
     text, fetched = given.posting, False
@@ -205,8 +256,24 @@ def enter(
         job, note = draft(link, text, None)
     if note:
         say(f"AI autofill didn't work ({note}): enter the details yourself.")
-    job.company = given.company or _required("Company", _ask("Company", job.company))
-    job.title = given.title or _required("Title", _ask("Title", job.title))
-    job.location = given.location or _ask("Location (optional)", job.location)
-    job.category = given.category or _ask("Category (optional)", job.category)
+    job.company = _field("Company", given.company, job.company, required=True)
+    job.title = _field("Title", given.title, job.title, required=True)
+    job.location = _field("Location", given.location, job.location)
+    job.category = _field("Category", given.category, job.category)
     return Entry(job, text, fetched)
+
+
+def from_link(link: str, backend: llm.Backend | llm.Chain | None) -> Entry:
+    """A job from its link alone, for a batch: nobody is there to paste or correct it, so a
+    page that can't be read or a draft without a company and title is an EntryError."""
+    text = read_link(link)
+    if not text:
+        raise EntryError("couldn't read the posting: run `job-scan add` on it to paste it")
+    try:
+        job, note = draft(link, text, backend)
+    except llm.NotAPosting:
+        raise EntryError("the page doesn't look like a job posting") from None
+    if not (job.company and job.title):
+        why = f" ({note})" if note else ""
+        raise EntryError(f"no company and title found{why}: run `job-scan add` on it")
+    return Entry(job, text, fetched=True)

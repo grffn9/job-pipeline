@@ -2,6 +2,10 @@
 runs an LLM or agent CLI, or touches the real database: everything lives in tmp_path."""
 
 import json
+import os
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +13,7 @@ import pytest
 from job_scan import agent, apply, cli, llm, manual, posting
 from job_scan.db import MANUAL_LABEL, JobDB
 from job_scan.http import FetchError
+from job_scan.models import Job
 
 
 @pytest.mark.parametrize(
@@ -279,3 +284,278 @@ def test_an_ai_failure_falls_back_to_typing_the_details(adding, capsys):
     assert run_add(adding) == 0
     assert "AI autofill didn't work (no CLI)" in capsys.readouterr().out
     assert only_row(adding)["company"] == "Acme"
+
+
+def saved_job(ns, url="https://example.com/other"):
+    with JobDB(ns.db) as db:
+        return db.add_manual(Job("Acme", "ML Engineer", url), "2026-11-20")[0]
+
+
+def test_a_link_already_saved_shows_that_job_and_asks_nothing_more(adding, capsys):
+    job_id = saved_job(adding, LINK)
+    adding.answers = [LINK]
+    assert run_add(adding) == 0
+    out = capsys.readouterr().out
+    assert f"Already saved as job #{job_id}" in out and f"job-scan apply {job_id}" in out
+    assert adding.ai.calls == 0 and len(adding.prompts) == 1 and adding.built == []
+
+
+def test_the_same_company_and_title_adds_no_row_and_writes_no_posting(adding, capsys):
+    job_id = saved_job(adding)
+    adding.answers = [LINK, "", "", "", ""]
+    assert run_add(adding) == 0
+    assert f"Already saved as job #{job_id}" in capsys.readouterr().out
+    assert only_row(adding)["url"] == "https://example.com/other"
+    assert not adding.apps.exists() and adding.built == []
+
+
+@pytest.mark.parametrize("answer, builds", [("", True), ("y", True), ("YES", True), ("n", False)])
+def test_the_packet_is_offered_after_saving(adding, capsys, answer, builds):
+    adding.answers = [LINK, "", "", "", "", answer]
+    assert run_add(adding) == 0
+    assert any("Build application packet now? [Y/n]" in p for p in adding.prompts)
+    assert adding.built == ([1] if builds else [])
+    if not builds:
+        assert "job-scan apply 1" in capsys.readouterr().out
+
+
+def test_the_apply_flags_skip_the_question(adding):
+    adding.answers = ["", "", "", ""]
+    assert run_add(adding, LINK, "--apply") == 0
+    assert adding.built == [1]
+    assert not any("Build application packet" in p for p in adding.prompts)
+    adding.built.clear()
+    adding.answers = ["Beta", "Data Engineer", "", ""]
+    adding.pages["https://example.com/jobs/2"] = LONG_POSTING
+    assert run_add(adding, "https://example.com/jobs/2", "--no-apply") == 0
+    assert adding.built == []
+    assert not any("Build application packet" in p for p in adding.prompts)
+
+
+def test_a_failed_build_keeps_the_job_and_reports_it(adding, monkeypatch, capsys):
+    monkeypatch.setattr(
+        apply, "build", lambda db, row, entry, **kw: apply.Outcome(row["id"], "failed", "x", "bad")
+    )
+    adding.answers = [LINK, "", "", "", ""]
+    assert run_add(adding, "--apply") == 1
+    assert only_row(adding)["status"] == "new"
+    assert "1 failed" in capsys.readouterr().out
+
+
+def test_flags_alone_add_a_job_without_a_terminal(adding, monkeypatch):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    argv = [LINK, "--company", "Acme", "--title", "ML Engineer", "--category", "Anything"]
+    assert run_add(adding, *argv, "--llm", "none") == 0
+    assert adding.prompts == [] and adding.built == []
+    row = only_row(adding)
+    assert (row["company"], row["category"]) == ("Acme", "Anything")
+
+
+def test_the_ai_draft_is_enough_without_a_terminal(adding, monkeypatch):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    assert run_add(adding, LINK) == 0
+    assert adding.prompts == [] and only_row(adding)["title"] == "ML Engineer"
+
+
+@pytest.mark.parametrize(
+    "argv, missing",
+    [
+        ([LINK, "--title", "ML Engineer"], "--company"),
+        ([LINK, "--company", "Acme"], "--title"),
+        ([], "--company"),
+    ],
+)
+def test_missing_details_without_a_terminal_are_an_error(
+    adding, monkeypatch, capsys, argv, missing
+):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    assert run_add(adding, *argv, "--llm", "none") == 2
+    assert missing in capsys.readouterr().out
+    assert adding.prompts == [] and not adding.db.exists()
+
+
+def test_an_unsafe_link_is_refused_before_anything_is_saved(adding, capsys):
+    assert run_add(adding, "file:///etc/passwd", "--company", "Acme", "--title", "X") == 2
+    assert "Not a web link" in capsys.readouterr().out and not adding.db.exists()
+
+
+def test_a_posting_file_is_saved_as_yours(adding, monkeypatch):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    path = adding.tmp / "posting.txt"
+    path.write_text(LONG_POSTING, encoding="utf-16")
+    assert run_add(adding, "--posting-file", str(path)) == 0
+    row = only_row(adding)
+    saved = (adding.apps / apply.packet_for(row) / apply.DESCRIPTION).read_text(encoding="utf-8")
+    assert LONG_POSTING in saved and "job-scan: fetched" not in saved
+
+
+@pytest.mark.parametrize("content", [None, "Too short."])
+def test_a_bad_posting_file_is_an_error(adding, capsys, content):
+    path = adding.tmp / "posting.txt"
+    if content:
+        path.write_text(content, encoding="utf-8")
+    assert run_add(adding, "--posting-file", str(path)) == 2
+    assert "posting" in capsys.readouterr().out and not adding.db.exists()
+
+
+def test_ctrl_c_before_saving_writes_nothing(adding, capsys):
+    adding.answers = [LINK, KeyboardInterrupt]
+    assert run_add(adding) == 130
+    assert "nothing saved" in capsys.readouterr().out.lower()
+    assert not adding.db.exists() and not adding.apps.exists()
+
+
+def test_ctrl_c_at_the_packet_question_keeps_the_job_unbuilt(adding, capsys):
+    adding.answers = [LINK, "", "", "", "", KeyboardInterrupt]
+    assert run_add(adding) == 0
+    assert only_row(adding)["status"] == "new" and adding.built == []
+    assert "job-scan apply 1" in capsys.readouterr().out
+
+
+def test_input_ending_at_the_link_question_stops_cleanly(adding, capsys):
+    adding.answers = ["not a link"]  # then end of input: this must not ask forever
+    assert run_add(adding) == 2
+    assert "nothing saved" in capsys.readouterr().out and not adding.db.exists()
+
+
+# --- a file of links ---
+
+GOOD_1, GOOD_2 = "https://example.com/jobs/1", "https://example.com/jobs/2"
+UNREADABLE = "https://example.com/jobs/gone"
+
+
+class TwoJobs(FakeLLM):
+    """A different job for each posting read."""
+
+    def run(self, prompt, web=False):
+        self.calls += 1
+        return json.dumps({"company": "Acme", "title": f"ML Engineer {self.calls}"})
+
+
+@pytest.fixture
+def batch(adding, monkeypatch):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    adding.ai = TwoJobs()
+    adding.pages = {GOOD_1: LONG_POSTING, GOOD_2: LONG_POSTING}
+    adding.file = adding.tmp / "links.txt"
+    adding.file.write_text(
+        f"# to apply to\n{GOOD_1}\nfile:///etc/passwd\n{UNREADABLE}\n{GOOD_2}\n", encoding="utf-8"
+    )
+    return adding
+
+
+def test_a_batch_saves_good_links_reports_bad_ones_and_exits_with_an_error(batch, capsys):
+    assert run_add(batch, "--file", str(batch.file), "--category", "Any label") == 1
+    out = capsys.readouterr().out
+    assert "Not a web link" in out and UNREADABLE in out
+    assert "Done: 2 added, 0 already saved, 2 failed." in out
+    with JobDB(batch.db, create=False) as db:
+        rows = db.list()
+    assert sorted(r["url"] for r in rows) == [GOOD_1, GOOD_2]
+    assert {r["category"] for r in rows} == {"Any label"}
+    assert batch.prompts == [] and batch.built == []
+    for row in rows:
+        assert (batch.apps / apply.packet_for(row) / apply.DESCRIPTION).is_file()
+
+
+def test_a_batch_skips_saved_links_and_builds_only_with_apply(batch, capsys):
+    known = saved_job(batch, GOOD_1)
+    batch.file.write_text(f"{GOOD_1}\n{GOOD_2}\n", encoding="utf-8")
+    assert run_add(batch, "--file", str(batch.file), "--apply") == 0
+    assert "Done: 1 added, 1 already saved, 0 failed." in capsys.readouterr().out
+    assert len(batch.built) == 1 and known not in batch.built
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [LINK],
+        ["--company", "Acme"],
+        ["--title", "ML Engineer"],
+        ["--location", "Boston, MA"],
+        ["--posting-file", "posting.txt"],
+        ["--llm", "none"],
+    ],
+)
+def test_a_batch_refuses_options_that_are_for_one_job(batch, capsys, argv):
+    assert run_add(batch, "--file", str(batch.file), *argv) == 2
+    assert "--file" in capsys.readouterr().out and not batch.db.exists()
+
+
+@pytest.mark.parametrize("content", [None, "# nothing yet\n\n"])
+def test_a_missing_or_empty_links_file_is_an_error(batch, capsys, content):
+    batch.file.unlink()
+    if content:
+        batch.file.write_text(content, encoding="utf-8")
+    assert run_add(batch, "--file", str(batch.file)) == 2
+    assert "links" in capsys.readouterr().out.lower() and not batch.db.exists()
+
+
+# --- a real terminal ---
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
+def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
+    """macOS cuts a line typed into a plain terminal read at 1,024 bytes."""
+    import pty
+    import select
+
+    long_line = "x" * 3000
+    out_file = tmp_path / "pasted.txt"
+    code = (
+        "import pathlib, sys; from job_scan import manual; "
+        "text = manual._paste(print); "
+        f"pathlib.Path({str(out_file)!r}).write_text(text, encoding='utf-8')"
+    )
+    fd, child_end = pty.openpty()
+    child = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=child_end,
+        stdout=child_end,
+        stderr=child_end,
+        start_new_session=True,
+    )
+    os.close(child_end)
+    os.set_blocking(fd, False)
+    deadline = time.monotonic() + 15
+    seen = b""
+
+    def pump(data: bytes = b"") -> bool:
+        """Like a terminal window: send data while reading the echo, so neither side blocks.
+        False once the child has closed the terminal."""
+        nonlocal seen
+        ready, writable, _ = select.select([fd], [fd] if data else [], [], 0.05)
+        sent = 0
+        try:
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    return False
+                seen += chunk
+            if writable:
+                sent = os.write(fd, data[:256])
+        except BlockingIOError:
+            pass
+        except OSError:  # EIO: the child closed the terminal
+            return False
+        pending[0] = data[sent:]
+        return True
+
+    pending = [b""]
+    try:
+        while b"Paste the posting" not in seen and time.monotonic() < deadline:
+            pump()
+        for line in (long_line.encode() + b"\r", b"END\r"):
+            pending[0] = line
+            while pending[0] and time.monotonic() < deadline:
+                pump(pending[0])
+            time.sleep(0.1)
+        while time.monotonic() < deadline and pump():
+            if out_file.exists():
+                break
+    finally:
+        child.kill()
+        child.wait()
+        os.close(fd)
+    assert out_file.exists(), "the paste never finished"
+    assert out_file.read_text(encoding="utf-8") == long_line
