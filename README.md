@@ -11,7 +11,9 @@ An application pipeline in two steps:
    ([why](#applying-job-scan-apply)).
 
 Found a job yourself? [`job-scan add`](#adding-a-job-yourself-job-scan-add) puts it in the same
-database and can build its packet straight away.
+database and can build its packet straight away. Rather click than type?
+[`job-scan ui`](#browsing-in-a-web-page-job-scan-ui) shows every job and command in a local web
+page, with an Apply button per job.
 
 How `scan` decides, per company:
 
@@ -87,10 +89,12 @@ uv run job-scan apply --top 3 --category FDE --dry-run   # which packets would b
 uv run job-scan apply 12 --open            # open job 12's apply page and packet folder
 
 uv run job-scan prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
+
+uv run job-scan ui                         # every job and command in a web page, Apply buttons
 ```
 
-`scan`, `list`, `export`, `add`, `apply` and `prefs build-commute` take `--prefs PATH` to use another
-prefs file; `export` also takes `--max-per-company`.
+`scan`, `list`, `export`, `add`, `apply`, `ui` and `prefs build-commute` take `--prefs PATH` to use
+another prefs file; `export` also takes `--max-per-company`.
 
 Example output:
 
@@ -125,6 +129,37 @@ empty log.
 Each run writes `runs/<date>/<Company>.json` with the matches, every posting the prefs
 filters dropped and why, and every rejected candidate with the model's reason, so you can audit
 what was filtered out.
+
+### Browsing in a web page (job-scan ui)
+
+`job-scan ui` serves a page on this computer (`http://127.0.0.1:8737/`, `--port` to change it,
+`--no-browser` to not open it) with three tabs:
+
+- **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
+  stored property as a column (status, category, where, pay, effort, materials, essays,
+  locations, variants, notes, …). Click a header to sort (Where sorts by how well the place
+  suits you, Pay by its annual USD minimum), filter by any text or by status, hide jobs your
+  prefs filter out, and show or hide columns. Click a cell to read all of it in the bar above
+  the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
+  similar to a better one start with ≈.
+- **Commands**: every `job-scan` command with what it does, its usage and each argument with
+  its default, read from the CLI itself so it never goes stale. You run these in a terminal.
+- **Runs**: each apply run the page started, with its output as it builds.
+
+Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
+run. It asks first, then runs `job-scan apply <ids>` in the background exactly as you would,
+one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
+`--optional-letters`, `--db`, `--prefs` and `--sources` (the agent is headless: `--interactive`
+needs a terminal). The job turns `ready` when its packet is built. **Open** opens a built
+packet's folder and apply page, like `apply --open`. Only `new` jobs can be built from the page;
+rebuild a `ready` one with `job-scan apply <id> --rebuild`. Each run's output is also saved in
+`runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
+
+The page only answers requests to `127.0.0.1` or `localhost` on its own port, and only the page
+itself can start a build: it carries a secret token made each time `ui` starts, and requests
+from other sites are refused. Job titles and notes come from scraped postings and are always
+shown as text. The page reads the database and prefs again each time it loads, so Refresh
+shows changes made in a terminal meanwhile. It never creates a database.
 
 ### Adding a job yourself (job-scan add)
 
