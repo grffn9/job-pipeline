@@ -103,7 +103,7 @@ def _clean(text: str) -> str:
     return text
 
 
-def _document(f: Field) -> str | None:
+def document(f: Field) -> str | None:
     """The material this field submits, if it is a document field."""
     label, key = _clean(f.label), _clean(f.key).replace("_", " ")
     for pattern, name, kinds in _DOCUMENTS:
@@ -117,7 +117,7 @@ def _document(f: Field) -> str | None:
     return None
 
 
-def _is_link(label: str) -> bool:
+def is_link(label: str) -> bool:
     """A request for a URL only: "LinkedIn", "Please share your GitHub", "Where can we find...".
     A prompt that asks to explain the resource ("Describe your GitHub contributions") is not."""
     if _EXPLAIN_RE.search(label):
@@ -132,16 +132,21 @@ def _first_sentence(label: str) -> str:
     return re.split(r"(?<=[?.!:])\s", label, maxsplit=1)[0]
 
 
+def question(label: str) -> str:
+    """A label's question, tidied and lowercased for matching: its first sentence."""
+    return _first_sentence(_clean(label))
+
+
 def is_essay(f: Field) -> bool:
     """A required written answer: a long text, a short text asking for prose, or a take-home."""
-    label = _first_sentence(_clean(f.label))
+    label = question(f.label)
     if not f.required or not label:
         return False
     if _FOLLOW_UP_RE.search(label):  # only for applicants who gave a certain earlier answer
         return False
     if f.kind in _EXERCISE_KINDS and _EXERCISE_RE.search(label) and not _YES_NO_RE.search(label):
         return True
-    if f.kind not in TEXT_KINDS or _document(f) or _is_link(label):
+    if f.kind not in TEXT_KINDS or document(f) or is_link(label):
         return False
     if _STRONG_PROSE_RE.search(label):  # "Can you describe a time...?" is still prose
         return True
@@ -189,7 +194,7 @@ def summarize(fields: list[Field]) -> Form:
     required: dict[str, bool] = {}
     essays = 0
     for f in fields:
-        if name := _document(f):
+        if name := document(f):
             required[name] = required.get(name, False) or f.required
         elif is_essay(f):
             essays += 1

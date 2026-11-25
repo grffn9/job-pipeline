@@ -926,8 +926,11 @@ def test_lever_form_returns_the_resume_and_each_card_field(monkeypatch):
     job = Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:6940fc9a")
     assert lever.form(job, {"site": "palantir"}) == [
         Field("Resume", "file", True, "resume"),
-        Field("Why Palantir?", "long", True, "f0", "Keep it under 300 words."),
-        Field("Are you legally authorized to work here?", "choice", False, "f1"),
+        # A card's field is keyed by its input's name on the form, for `apply --fill`.
+        Field("Why Palantir?", "long", True, "cards[a69a985a][field0]", "Keep it under 300 words."),
+        Field(
+            "Are you legally authorized to work here?", "choice", False, "cards[a69a985a][field1]"
+        ),
     ]
     assert fake.calls[0][0] == "https://jobs.lever.co/palantir/6940fc9a/apply"
     assert lever.SOURCE.form is lever.form
@@ -978,3 +981,54 @@ def test_workable_form_flattens_groups_into_fields(monkeypatch):
 def test_workable_form_is_none_without_a_form(monkeypatch, reply):
     monkeypatch.setattr(workable, "get_json", FakeHTTP(reply))
     assert workable.form(workable_job(), {"account": "huggingface"}) is None
+
+
+# ---------------------------------------------------------------- apply pages
+
+
+@pytest.mark.parametrize(
+    ("source", "params", "job_id", "page"),
+    [
+        (
+            "greenhouse",
+            {"board": "acme"},
+            "gh:acme:123",
+            "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=123",
+        ),
+        (
+            "lever",
+            {"site": "palantir"},
+            "lever:palantir:6ed76ce8",
+            "https://jobs.lever.co/palantir/6ed76ce8/apply",
+        ),
+        (
+            "lever",
+            {"site": "x", "region": "eu"},
+            "lever:x:1",
+            "https://jobs.eu.lever.co/x/1/apply",
+        ),
+        (
+            "ashby",
+            {"org": "Acme%20AI"},
+            "ashby:Acme%20AI:8fb1615c",
+            "https://jobs.ashbyhq.com/Acme%20AI/8fb1615c/application",
+        ),
+        (
+            "workable",
+            {"account": "huggingface"},
+            "workable:huggingface:2F83B48969",
+            "https://apply.workable.com/huggingface/j/2F83B48969/apply/",
+        ),
+    ],
+)
+def test_a_boards_apply_page_is_its_hosted_form(source, params, job_id, page):
+    from job_pipeline.sources import registry
+
+    assert registry()[source].apply_page(params, job_id) == page
+
+
+def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
+    from job_pipeline.sources import registry
+
+    without = {name for name, src in registry().items() if src.apply_page is None}
+    assert without == {"workday", "smartrecruiters", "eightfold", "oracle_hcm", "amazon"}

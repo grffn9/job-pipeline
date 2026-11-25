@@ -16,6 +16,9 @@ asks. A source's details() reads the same form, so the two never disagree. link(
 posting's own link (host, decoded path parts, query) into the params and job id fetch() would
 give it, or None when the link isn't one of this board's postings. site_link() does the same
 for a link on the company's own site, from its query and the company's sources.yaml entry.
+apply_page() gives the address of a posting's hosted application form, where the keys form()
+returns name its fields (as element ids or names), for `apply --fill`; None for boards whose
+form job-pipeline can't read.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ class Source:
     form: Callable[[Job, dict], list[forms.Field] | None] | None = None
     link: Callable[[str, list[str], dict[str, list[str]]], tuple[dict, str] | None] | None = None
     site_link: Callable[[dict[str, list[str]], dict], tuple[dict, str] | None] | None = None
+    apply_page: Callable[[dict, str], str] | None = None  # (params, job_id) -> the form's URL
 
 
 @dataclass(frozen=True)

@@ -25,3 +25,7 @@ runs/
 
 # Application packets from `job-pipeline apply`: tailored resumes, letters and agent logs
 applications/
+
+# `job-pipeline apply --fill`: your applicant profile and the browser profile it fills forms in
+applicant.yaml
+browser-profile/

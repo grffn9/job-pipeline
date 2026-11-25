@@ -1,0 +1,627 @@
+"""`apply --fill`: type a ready packet into its hosted application form, in a visible browser,
+and hand it over before Submit.
+
+Only Greenhouse, Lever, Ashby and Workable forms, whose fields job-pipeline reads with their board
+keys (the element ids or names on the hosted form). plan() decides, from the form and the
+applicant profile, what goes into which field and what is left for the person: contact fields,
+links, the packet's resume and letter, and the work-authorization answers the profile states.
+EEO, demographic and self-identification questions are never touched; legal and attestation
+questions, essays and everything else are left. blocker() spots a CAPTCHA or bot check, a
+sign-in or account step, or a verification code, which stop the fill: it never tries one.
+run() does the typing with Playwright (the optional "fill" extra) in a dedicated browser
+profile, then hands the browser over. Nothing here ever clicks Submit, and while it fills, any
+form submission the page would make is blocked.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import forms
+from .applicant import Applicant
+
+SUPPORTED = ("greenhouse", "lever", "ashby", "workable")
+
+# Each board's standard contact inputs, by key: (label, what to type). A read form lists the
+# ones it has, except Lever's, whose standard section form() leaves out. "link:a|b" is the
+# profile's link a, else b.
+_STANDARD: dict[str, dict[str, tuple[str, str]]] = {
+    "greenhouse": {
+        "first_name": ("First name", "first_name"),
+        "last_name": ("Last name", "last_name"),
+        "preferred_name": ("Preferred name", "preferred_name"),
+        "email": ("Email", "email"),
+        "phone": ("Phone", "phone"),
+    },
+    "lever": {
+        "name": ("Full name", "full_name"),
+        "email": ("Email", "email"),
+        "phone": ("Phone", "phone"),
+        "urls[LinkedIn]": ("LinkedIn", "link:linkedin"),
+        "urls[GitHub]": ("GitHub", "link:github"),
+        "urls[Twitter]": ("Twitter", "link:twitter"),
+        "urls[Portfolio]": ("Portfolio", "link:portfolio|website"),
+    },
+    "ashby": {
+        "_systemfield_name": ("Name", "full_name"),
+        "_systemfield_email": ("Email", "email"),
+    },
+    "workable": {
+        "firstname": ("First name", "first_name"),
+        "lastname": ("Last name", "last_name"),
+        "email": ("Email", "email"),
+        "phone": ("Phone", "phone"),
+    },
+}
+_RESUME_KEY = {
+    "greenhouse": "resume",
+    "lever": "resume",
+    "ashby": "_systemfield_resume",
+    "workable": "resume",
+}
+_TEXT_KINDS = ("short", "long", "url", "other")
+
+# Voluntary self-identification: never filled, never listed.
+_EEO_RE = re.compile(
+    r"\b(gender|sex|sexual orientation|race|racial|ethnic\w*|hispanic|latin[aox]|veteran\w*|"
+    r"disabilit\w*|demographic\w*|self[- ]identif\w*|voluntary|eeo\w*|pronouns?|transgender|"
+    r"lgbt\w*)\b"
+)
+# Legal and attestation questions: left for the person, whatever the profile says.
+_LEGAL_RE = re.compile(
+    r"\b(certif\w*|attest\w*|acknowledg\w*|agree\w*|consent\w*|privacy|terms|polic(?:y|ies)|"
+    r"arbitrat\w*|true|accurate|convict\w*|criminal|felony|background (?:check|screening)|"
+    r"non-?compete|non-?solicit\w*|signature|e-?sign\w*|initials|export control\w*|itar|"
+    r"government official|conflict of interest|confirm\w*|withh[eo]ld\w*|declar\w*)\b"
+)
+_AUTHORIZED_RE = re.compile(
+    r"\b(authori[sz]ed|eligible|entitled|permitted|legally able|right) to work\b|"
+    r"\bwork (authori[sz]ation|permit)\b"
+)
+_SPONSORSHIP_RE = re.compile(r"\bsponsor\w*")
+_LINK_KINDS = (
+    ("linkedin", re.compile(r"linked ?in")),
+    ("github", re.compile(r"git ?hub")),
+    ("twitter", re.compile(r"twitter|\bx\.com\b|\bx profile\b")),
+    ("portfolio", re.compile(r"portfolio")),
+    ("website", re.compile(r"web ?site|personal site|home ?page|blog")),
+)
+_OTHER_LINK = {"portfolio": "website", "website": "portfolio"}
+_PHONE_RE = re.compile(r"(mobile |cell |primary )?(phone|telephone|mobile|cell)( phone)?( number)?")
+_PREFERRED_RE = re.compile(r"preferred (first )?name\b")
+
+LEGAL = "legal or attestation question: yours to answer"
+NOT_STATED = "not in your profile"
+YOURS = "yours to answer"
+
+
+@dataclass(frozen=True)
+class Step:
+    key: str  # the board's field key: the element's id, name or data-ui on the form
+    label: str
+    action: str  # "text" | "file" | "choice"
+    value: str  # the text, the file's path, or the option to pick ("Yes"/"No")
+
+
+@dataclass
+class Plan:
+    steps: list[Step] = field(default_factory=list)
+    left: list[tuple[str, str]] = field(default_factory=list)  # (label, why), required ones
+
+
+def _link(person: Applicant, kinds: str) -> str:
+    return next((person.links[k] for k in kinds.split("|") if person.links.get(k)), "")
+
+
+def _value(person: Applicant, what: str) -> str:
+    if what.startswith("link:"):
+        return _link(person, what.removeprefix("link:"))
+    return str(getattr(person, what) or "")
+
+
+def _link_kinds(question: str) -> str:
+    """The profile links a link question asks for, "" when it names none."""
+    for kind, pattern in _LINK_KINDS:
+        if pattern.search(question):
+            return f"{kind}|{_OTHER_LINK[kind]}" if kind in _OTHER_LINK else kind
+    return ""
+
+
+def _answer(question: str, person: Applicant) -> tuple[str, str]:
+    """A choice question's (option, why left): the work-authorization answer the profile
+    states, or ("", why) for anything else."""
+    authorized = bool(_AUTHORIZED_RE.search(question))
+    sponsorship = bool(_SPONSORSHIP_RE.search(question))
+    if authorized and sponsorship:
+        return "", "two questions in one (authorization and sponsorship): yours to answer"
+    stated = person.authorized if authorized else person.sponsorship if sponsorship else None
+    if not (authorized or sponsorship):
+        return "", YOURS
+    if stated is None:
+        return "", f"work authorization: {NOT_STATED}"
+    return ("Yes" if stated else "No"), ""
+
+
+def _step(f: forms.Field, person: Applicant, resume: Path, letter: Path | None) -> Step | str:
+    """What to do with one of the form's own fields: a Step, or why it is left ("" when it
+    is left without a word, as voluntary questions are)."""
+    q = forms.question(f.label)
+    if _EEO_RE.search(q) or _EEO_RE.search(f.key.replace("_", " ").lower()):
+        return ""
+    if _LEGAL_RE.search(q):
+        return LEGAL
+    if f.kind == "file":
+        doc = forms.document(f)
+        if doc == "Resume":
+            return Step(f.key, f.label, "file", str(resume))
+        if doc == "Cover Letter":
+            return (
+                Step(f.key, f.label, "file", str(letter))
+                if letter
+                else "no cover letter in the packet"
+            )
+        return "yours to upload"
+    if f.kind == "choice":
+        option, why = _answer(q, person)
+        return Step(f.key, f.label, "choice", option) if option else why
+    if f.kind in _TEXT_KINDS and forms.is_link(q) and (kinds := _link_kinds(q)):
+        value = _link(person, kinds)
+        return Step(f.key, f.label, "text", value) if value else NOT_STATED
+    if f.kind in ("short", "other") and _PHONE_RE.fullmatch(q.rstrip(" *:")):
+        return Step(f.key, f.label, "text", person.phone) if person.phone else NOT_STATED
+    if f.kind == "short" and _PREFERRED_RE.match(q):
+        name = person.preferred_name
+        return Step(f.key, f.label, "text", name) if name else NOT_STATED
+    return YOURS
+
+
+def plan(
+    board: str,
+    fields: list[forms.Field] | None,
+    person: Applicant,
+    resume: Path,
+    letter: Path | None,
+) -> Plan:
+    """What to fill on board's form (fields, None when it couldn't be read) from person's
+    profile and the packet's resume and letter, and the required questions left for them."""
+    standard = _STANDARD[board]
+    out = Plan()
+    seen: set[str] = set()
+
+    def add(step: Step) -> None:
+        if step.key not in seen:
+            seen.add(step.key)
+            out.steps.append(step)
+
+    if fields is None or board == "lever":  # the standard fields the form doesn't list
+        for key, (label, what) in standard.items():
+            if value := _value(person, what):
+                add(Step(key, label, "text", value))
+        if fields is None:
+            add(Step(_RESUME_KEY[board], "Resume", "file", str(resume)))
+    for f in fields or []:
+        if f.key in seen:
+            continue
+        if f.key in standard:
+            got: Step | str = NOT_STATED
+            if value := _value(person, standard[f.key][1]):
+                got = Step(f.key, f.label, "text", value)
+        else:
+            got = _step(f, person, resume, letter)
+        if isinstance(got, Step):
+            add(got)
+        elif got and f.required:
+            out.left.append((f.label, got))
+    return out
+
+
+# --- What stops the fill --------------------------------------------------------------------
+
+_CAPTCHA_RE = re.compile(
+    r"captcha|challenges\.cloudflare\.com|turnstile|arkoselabs|funcaptcha", re.IGNORECASE
+)
+_BOT_CHECK_TITLE_RE = re.compile(r"^\s*(just a moment|attention required)", re.IGNORECASE)
+_BOT_CHECK_RE = re.compile(
+    r"verify (that )?you are (a )?human|are you a robot|"
+    r"checking (if the site connection is secure|your browser)",
+    re.IGNORECASE,
+)
+_SIGN_IN_RE = re.compile(
+    r"\b(sign|log) ?in to (apply|continue)\b|\bcreate (an|your) account\b", re.IGNORECASE
+)
+_CODE_RE = re.compile(
+    r"\b(verification|security|confirmation|one[- ]time|access) code\b|"
+    r"\bcode (we|we've|we have|that was|that we) (just )?sent\b",
+    re.IGNORECASE,
+)
+
+
+def blocker(page: dict) -> str | None:
+    """What on the page needs the person, from a snapshot of it (see _SNAPSHOT): a visible
+    CAPTCHA, a bot check, a sign-in or account step, or a verification code. None when the
+    form is clear to fill. The invisible reCAPTCHA and hCaptcha most boards load don't count."""
+    for frame in page.get("frames") or []:
+        if _CAPTCHA_RE.search(frame) and "size=invisible" not in frame:
+            return "a CAPTCHA (a bot check for you to complete)"
+    text = str(page.get("text") or "")
+    if _BOT_CHECK_TITLE_RE.search(str(page.get("title") or "")) or _BOT_CHECK_RE.search(text):
+        return "a bot check for you to complete"
+    if page.get("passwords") or _SIGN_IN_RE.search(text):
+        return "a sign-in or account step"
+    if page.get("codes") or _CODE_RE.search(text):
+        return "a verification code"
+    return None
+
+
+def option_matches(text: str, answer: str) -> bool:
+    """An option for answer ("Yes"): the word itself, or it opening a longer option ("Yes, I
+    am authorized"), never another word that starts with it ("Yesterday")."""
+    t, a = " ".join(str(text).split()).lower(), answer.lower()
+    return t == a or (t.startswith(a) and not t[len(a)].isalnum())
+
+
+# --- The browser ----------------------------------------------------------------------------
+
+
+class FillError(Exception):
+    """A browser fill that can't start: no Playwright, or no browser it can open."""
+
+
+@dataclass
+class Result:
+    filled: list[Step] = field(default_factory=list)
+    missing: list[Step] = field(default_factory=list)  # not on the page, or wouldn't take it
+    stopped: str | None = None  # the blocker that stopped the fill, None when it ran through
+    loaded: bool = True  # False when the form's page didn't load (stopped says why)
+
+
+_CHANNELS = {"chrome": "chrome", "msedge": "msedge", "edge": "msedge", "chromium": None}
+_DEFAULT_CHANNELS = ("chrome", "msedge", "chromium")
+_INSTALL = "uv sync --extra fill` (or `pip install 'job-pipeline[fill]'`"
+_NAVIGATE_MS = 60_000
+_FORM_MS = 20_000  # Ashby and Workable draw their forms with JavaScript after the page loads
+_ACTION_MS = 5_000
+_OPTIONS_MS = 3_000
+_POLL_MS = 250
+_SETTLE_MS = 5_000  # a server-drawn form is typed into only once its scripts run
+_SUBMIT_WORDS_RE = re.compile(r"submit|apply|send", re.IGNORECASE)
+
+# What blocker() reads: the page's title and text, the visible iframes (a challenge shows in
+# one), and visible password and one-time-code inputs.
+_SNAPSHOT = """() => {
+  const shown = el => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 20 || r.height < 20 || r.bottom <= 0 || r.right <= 0) return false;
+    for (let n = el; n; n = n.parentElement) {
+      const s = getComputedStyle(n);
+      if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const all = sel => [...document.querySelectorAll(sel)].filter(shown);
+  return {
+    title: document.title,
+    text: ((document.body && document.body.innerText) || '').slice(0, 50000),
+    frames: all('iframe').map(f => `${f.src} ${f.title || ''}`),
+    passwords: all('input[type=password]').length,
+    codes: all('input[autocomplete="one-time-code"]').length,
+  };
+}"""
+# While job-pipeline fills, block every form submission (a yes/no button of type submit, an Enter
+# in a text box): the person submits, once they have the browser.
+_GUARD = """on => {
+  if (!window.__jobPipelineGuard) {
+    const guard = { on: true };
+    window.__jobPipelineGuard = guard;
+    window.addEventListener('submit', e => {
+      if (guard.on) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+  }
+  window.__jobPipelineGuard.on = on;
+}"""
+_LABEL = """e => ((e.labels && e.labels[0] && e.labels[0].innerText)
+  || (e.closest('label') && e.closest('label').innerText)
+  || e.value || e.getAttribute('aria-label') || '').trim()"""
+# The yes/no buttons next to a field (Ashby's Boolean questions), marked for a click.
+_NEAR_BUTTONS = """e => {
+  for (let n = e.parentElement, depth = 0; n && depth < 4; n = n.parentElement, depth++) {
+    const buttons = [...n.querySelectorAll('button, [role=button], [role=radio]')];
+    if (buttons.length >= 2) {
+      buttons.forEach((b, i) => b.setAttribute('data-job-pipeline-option', String(i)));
+      return buttons.map(b => (b.innerText || b.getAttribute('aria-label') || '').trim());
+    }
+  }
+  return [];
+}"""
+_UNMARK = """() => document.querySelectorAll('[data-job-pipeline-option]')
+  .forEach(b => b.removeAttribute('data-job-pipeline-option'))"""
+
+
+def profile_dir(root: Path, environ: Mapping[str, str] | None = None) -> Path:
+    """The browser profile --fill uses (its cookies and sign-ins, nothing else's):
+    JOB_PIPELINE_BROWSER_PROFILE (relative to the project unless absolute), else browser-profile/
+    in the project."""
+    env = os.environ if environ is None else environ
+    value = (env.get("JOB_PIPELINE_BROWSER_PROFILE") or "").strip()
+    return root / Path(value).expanduser() if value else root / "browser-profile"
+
+
+def check() -> None:
+    """FillError unless Playwright is installed."""
+    try:
+        import playwright.sync_api  # noqa: F401
+    except ImportError:
+        raise FillError(f"--fill needs Playwright: run `{_INSTALL}`") from None
+
+
+def _css(value: str) -> str:
+    """value as a quoted CSS string, for an attribute selector."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _find(page: Any, key: str, kind: str = "") -> Any | None:
+    """The element a board key names: by id, then name, then data-ui (Workable's uploads)."""
+    q = _css(key)
+    for attr in ("id", "name", "data-ui"):
+        found = page.locator(f"{kind}[{attr}={q}]")
+        if found.count():
+            return found.first
+    return None
+
+
+def _type(page: Any, key: str, value: str) -> bool:
+    el = _find(page, key)
+    if el is None:
+        return False
+    if el.evaluate("e => e.tagName") not in ("INPUT", "TEXTAREA"):
+        inner = el.locator("input:not([type=hidden]):not([type=file]), textarea")
+        if not inner.count():
+            return False
+        el = inner.first
+    el.fill(value, timeout=_ACTION_MS)
+    return True
+
+
+def _upload(page: Any, key: str, path: str) -> bool:
+    el = _find(page, key, "input[type=file]")
+    if el is None:
+        return False
+    el.set_input_files(path, timeout=_ACTION_MS)
+    return True
+
+
+def _choose(page: Any, key: str, answer: str) -> bool:
+    """Pick answer in a choice question, whichever way the board draws it: a select, radio
+    buttons, a combobox, or yes/no buttons beside a hidden input. False when none of them
+    offers exactly one option for it."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    q = _css(key)
+    select = page.locator(f"select[id={q}], select[name={q}]")
+    if select.count():
+        labels = select.first.evaluate("e => [...e.options].map(o => o.label)")
+        picks = [label for label in labels if option_matches(label, answer)]
+        if len(picks) != 1:
+            return False
+        select.first.select_option(label=picks[0], timeout=_ACTION_MS)
+        return True
+    radios = page.locator(f"input[type=radio][name={q}]")
+    if radios.count():
+        texts = [radios.nth(i).evaluate(_LABEL) for i in range(radios.count())]
+        picks = [i for i, text in enumerate(texts) if option_matches(text, answer)]
+        if len(picks) != 1:
+            return False
+        radio = radios.nth(picks[0])
+        try:
+            radio.check(timeout=_ACTION_MS)
+        except Exception:  # noqa: BLE001 - a radio drawn over: click it as the page would
+            radio.evaluate("e => e.click()")
+        return radio.is_checked()
+    combo = page.locator(f"[id={q}][role=combobox], [name={q}][role=combobox]")
+    if combo.count():
+        box = combo.first
+        box.click(timeout=_ACTION_MS)
+        box.fill(answer, timeout=_ACTION_MS)
+        options = page.locator("[role=option]:visible")
+        for key in ("", "ArrowDown"):  # a menu that didn't open on the click opens on ArrowDown
+            if key:
+                box.press(key)
+            try:
+                options.first.wait_for(state="visible", timeout=_OPTIONS_MS)
+                break
+            except PlaywrightTimeout:
+                continue
+        else:
+            box.fill("")
+            box.press("Escape")
+            return False
+        texts = options.all_inner_texts()
+        picks = [i for i, text in enumerate(texts) if option_matches(text, answer)]
+        if len(picks) != 1:
+            box.fill("")
+            box.press("Escape")
+            return False
+        options.nth(picks[0]).click(timeout=_ACTION_MS)
+        return True
+    el = _find(page, key)
+    if el is None:
+        return False
+    try:
+        texts = el.evaluate(_NEAR_BUTTONS)
+        picks = [
+            i
+            for i, text in enumerate(texts)
+            if option_matches(text, answer) and not _SUBMIT_WORDS_RE.search(text)
+        ]
+        if len(picks) != 1:
+            return False
+        page.locator(f'[data-job-pipeline-option="{picks[0]}"]').click(timeout=_ACTION_MS)
+        return True
+    finally:
+        page.evaluate(_UNMARK)
+
+
+def _do(page: Any, step: Step) -> bool:
+    if step.action == "file":
+        return _upload(page, step.key, step.value)
+    if step.action == "choice":
+        return _choose(page, step.key, step.value)
+    return _type(page, step.key, step.value)
+
+
+def _blocked(page: Any) -> str | None:
+    try:
+        return blocker(page.evaluate(_SNAPSHOT))
+    except Exception:  # noqa: BLE001 - e.g. the page navigated away mid-read
+        return "a different page than the form (it navigated away)"
+
+
+def _wait_for_form(page: Any, plan: Plan) -> None:
+    """Wait until one of the planned fields is on the page, or something blocks it; a page
+    that shows neither in time is handed over as it is."""
+    selector = ", ".join(
+        f"[{attr}={_css(s.key)}]" for s in plan.steps[:5] for attr in ("id", "name", "data-ui")
+    )
+    deadline = time.monotonic() + _FORM_MS / 1000
+    while time.monotonic() < deadline:
+        if (selector and page.locator(selector).count()) or _blocked(page):
+            return
+        page.wait_for_timeout(_POLL_MS)
+
+
+def _settle(page: Any) -> None:
+    """Let the page load and its scripts take over the form, so nothing typed is lost when
+    they do; a page that never goes quiet is filled anyway once the wait is up."""
+    for state, timeout in (("load", _NAVIGATE_MS), ("networkidle", _SETTLE_MS)):
+        try:
+            page.wait_for_load_state(state, timeout=timeout)
+        except Exception:  # noqa: BLE001 - a timeout: go on
+            pass
+
+
+def _launch(p: Any, profile: Path, channel: str | None, headless: bool) -> Any:
+    """A persistent browser context in profile: channel if given (chrome, msedge, chromium),
+    else the first of Chrome, Edge and Playwright's own Chromium that starts."""
+    names = [channel.lower()] if channel else list(_DEFAULT_CHANNELS)
+    unknown = [n for n in names if n not in _CHANNELS]
+    if unknown:
+        raise FillError(
+            f"JOB_PIPELINE_BROWSER must be chrome, msedge or chromium, not {unknown[0]}"
+        )
+    profile.mkdir(parents=True, exist_ok=True)
+    problems = []
+    for name in names:
+        try:
+            return p.chromium.launch_persistent_context(
+                str(profile),
+                channel=_CHANNELS[name],
+                headless=headless,
+                no_viewport=not headless,
+                accept_downloads=False,
+            )
+        except Exception as e:  # noqa: BLE001 - try the next browser
+            problems.append(f"{name}: {_first_line(e)}")
+    raise FillError(
+        "couldn't start a browser (" + "; ".join(problems) + "). Install Chrome or Edge, or run "
+        "`uv run playwright install chromium`; JOB_PIPELINE_BROWSER picks one."
+    )
+
+
+def _wait_for_close(page: Any, context: Any) -> None:
+    """Leave the browser to the person until they close every tab of it, or the browser (on
+    macOS, closing the window leaves the browser running)."""
+    try:
+        while context.pages:
+            context.pages[0].wait_for_event("close", timeout=0)
+    except Exception:  # noqa: BLE001 - the browser itself went away
+        pass
+
+
+def _first_line(e: Exception) -> str:
+    return (str(e).strip().splitlines() or [type(e).__name__])[0]
+
+
+def _report(plan: Plan, result: Result, say: Callable[[str], None]) -> None:
+    if not result.loaded:
+        say(f"  {result.stopped[:1].upper()}{result.stopped[1:]}. Nothing was filled.")
+    elif result.stopped and not result.filled:
+        say(f"  Stopped: the page shows {result.stopped}. Nothing was filled.")
+    elif result.stopped:
+        n = len(result.filled)
+        say(f"  Stopped: the page shows {result.stopped}, after {n} of {len(plan.steps)} fields.")
+    else:
+        say(f"  Filled {len(result.filled)} of {len(plan.steps)} fields.")
+    for step in result.missing:
+        say(f"  Couldn't fill {step.label} ({step.key}): fill it yourself")
+    if plan.left:
+        say("  Left for you:")
+        for label, why in plan.left:
+            say(f"    - {' '.join(label.split())} ({why})")
+    if result.stopped:
+        say("  Take it from here in the browser: complete that step yourself, finish the form,")
+        say("  then Submit it yourself. Close the browser when you're done.")
+    else:
+        say("  Check every field and answer what's left, then Submit it yourself. Close the")
+        say("  browser when you're done.")
+
+
+def run(
+    url: str,
+    plan: Plan,
+    *,
+    profile_dir: Path,
+    channel: str | None = None,
+    headless: bool = False,
+    say: Callable[[str], None] = print,
+    hand_over: Callable[[Any, Any], None] | None = None,
+) -> Result:
+    """Open url in a browser on profile_dir, carry out plan's steps, report, and hand the
+    browser over (by default: wait for the person to close it). A blocker on the page, before
+    or after any step, stops the fill there. FillError when no browser can start."""
+    check()
+    from playwright.sync_api import sync_playwright
+
+    result = Result()
+    with sync_playwright() as p:
+        context = _launch(p, profile_dir, channel, headless)
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
+            except Exception as e:  # noqa: BLE001 - offline, or the board is down: hand it over
+                result.stopped, result.loaded = f"the form didn't load: {_first_line(e)}", False
+            else:
+                _settle(page)
+                _wait_for_form(page, plan)
+                result.stopped = _blocked(page)
+            if not result.stopped:
+                page.evaluate(_GUARD, True)
+                for step in plan.steps:
+                    try:
+                        done = _do(page, step)
+                    except Exception:  # noqa: BLE001 - hidden, disabled or redrawn: skip it
+                        done = False
+                    (result.filled if done else result.missing).append(step)
+                    result.stopped = _blocked(page)
+                    if result.stopped:
+                        break
+                try:
+                    page.evaluate(_GUARD, False)  # the person's own Submit must work
+                except Exception:  # noqa: BLE001 - the page went away: nothing to release
+                    pass
+            _report(plan, result, say)
+            (hand_over or _wait_for_close)(page, context)
+        finally:
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001 - the person already closed it
+                pass
+    return result

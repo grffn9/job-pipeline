@@ -63,6 +63,7 @@ the next LLM in the chain takes over.
 ```bash
 uv sync
 cp .env.example .env   # optional: where the database, prefs, prompts, resume sources and packets live
+uv sync --extra fill   # optional: Playwright, for `apply --fill`
 ```
 
 ## Use
@@ -87,6 +88,7 @@ uv run job-pipeline add --file links.txt       # add every link in a file, one p
 uv run job-pipeline apply 12 15                # build application packets for jobs 12 and 15
 uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets would be built
 uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
+uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 
@@ -288,6 +290,64 @@ or straight away when it is already `ready` (`--rebuild` builds a `ready` job ag
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
 
+### Filling the form (apply --fill)
+
+`apply 12 --fill` opens job 12's hosted application form in a visible browser, types in your
+details and the packet, and stops before Submit. It works on Greenhouse, Lever, Ashby and
+Workable forms, the ones job-pipeline reads with each field's own key; for any other board use
+`--open`. Like `--open`, it builds a `new` job's packet first and fills a `ready` one straight
+away. One job per run.
+
+Setup, once: `uv sync --extra fill` (Playwright is an optional extra; with pip,
+`pip install 'job-pipeline[fill]'`). It uses Chrome, else Edge, else Playwright's own Chromium
+(`uv run playwright install chromium`); `JOB_PIPELINE_BROWSER` (`chrome`, `msedge` or `chromium`)
+picks one. The browser runs on its own profile in `browser-profile/` (or
+`JOB_PIPELINE_BROWSER_PROFILE`), so a board you sign in to stays signed in there and your everyday
+browser is never touched.
+
+Your details go in `applicant.yaml` in the project (or `JOB_PIPELINE_APPLICANT`), which is
+gitignored. Only what you state is filled:
+
+```yaml
+first_name: Ada
+last_name: Lovelace
+preferred_name: Ada          # optional
+email: ada@example.com
+phone: "+1 802 555 0100"     # quoted
+links:                       # any of linkedin, github, website, portfolio, twitter
+  linkedin: https://www.linkedin.com/in/your-name
+  github: https://github.com/your-name
+work_authorization:          # optional: leave one out to answer it yourself on each form
+  authorized: yes            # legally authorized to work in the job's country
+  sponsorship: no            # will need visa sponsorship, now or later
+```
+
+What it fills:
+
+- Name, email, phone and links, by the board's own field keys (Greenhouse `first_name`, Lever
+  `name` and `urls[LinkedIn]`, Ashby `_systemfield_name`, Workable `firstname`, ...) and, for a
+  board's custom questions, by label ("LinkedIn Profile", "Phone Number").
+- The packet's resume, and its cover letter where the form has a cover-letter upload.
+- A yes/no question on work authorization or on sponsorship, only with the answer your profile
+  states, and never one that asks both at once. The answers are for the job's country: check
+  them on each form.
+
+What it never does:
+
+- Click Submit. While it fills, the page can't submit the form at all. You submit, after
+  checking every field.
+- Touch EEO, demographic or voluntary self-identification questions.
+- Answer legal or attestation questions (certifications, agreements, consents, policies,
+  background checks), essays, or anything your profile doesn't state. It lists the required
+  ones for you at the end; `--essays` drafts are in the packet's `answers.md`.
+- Get past a CAPTCHA, bot check, sign-in, account creation or verification code. When one
+  shows, before or during the fill, it stops there and hands the browser to you.
+
+Then it prints what it filled and what's left and waits until you close the browser. Record the
+application with `update <id> --status applied`. It exits 0 when every field it planned was
+tried, 1 when the page stopped it or the board can't be filled, and 2 on a setup problem (no
+profile, Playwright or browser).
+
 ### Preferences (prefs.yaml)
 
 Optional. Without a prefs file nothing is filtered and jobs rank FDE first. The file is
@@ -411,6 +471,10 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
   your experience, courses and profile), or `JOB_PIPELINE_RESUME_DIR`.
 - `applications/` — the packets `apply` builds, one folder per job (gitignored), or
   `JOB_PIPELINE_APPLICATIONS`.
+- `applicant.yaml` — your details for `apply --fill` (gitignored, see
+  [Filling the form](#filling-the-form-apply---fill)), or `JOB_PIPELINE_APPLICANT`.
+- `browser-profile/` — the browser profile `apply --fill` uses (gitignored), or
+  `JOB_PIPELINE_BROWSER_PROFILE`.
 
 ## Develop
 

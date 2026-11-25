@@ -81,6 +81,33 @@ def _form(src: Source, job: Job, params: dict) -> list[forms.Field] | None:
         return None
 
 
+@dataclass(frozen=True)
+class Board:
+    """The board a stored job is on, with what its source needs to ask about it."""
+
+    source: Source
+    job: Job
+    params: dict
+
+
+def board(row: dict, entry: dict | None) -> Board | None:
+    """row's board (a decoded DB row): through the link of a job entered by hand, else the
+    company's sources.yaml entry. None when they don't say enough to ask it."""
+    if link := _entered_link(row, entry):
+        row = {**row, "source": link.source, "job_id": link.job_id}
+        entry = {"source": link.source, **link.params}
+    entry = entry or {}
+    params = {k: v for k, v in entry.items() if k not in ("source", "ai_native", "notes")}
+    job = _job(row, row.get("source") or entry.get("source") or "")
+    src = _board(job, entry, params)
+    return Board(src, job, params) if src else None
+
+
+def form(b: Board) -> list[forms.Field] | None:
+    """The board's application form for the job, None when it can't be read."""
+    return _form(b.source, b.job, b.params)
+
+
 def _board_text(
     src: Source, job: Job, params: dict, listings: Listings | None = None
 ) -> tuple[str, str, Job | None]:
@@ -123,17 +150,12 @@ def read(
     """row's posting (a decoded DB row) read again: the form (unless form=False) and text from
     its board, through the link of a job entered by hand or else the company's sources.yaml
     entry, then the posting's own page if the text is still short."""
-    if link := _entered_link(row, entry):
-        row = {**row, "source": link.source, "job_id": link.job_id}
-        entry = {"source": link.source, **link.params}
-    entry = entry or {}
-    params = {k: v for k, v in entry.items() if k not in ("source", "ai_native", "notes")}
-    job = _job(row, row.get("source") or entry.get("source") or "")
     out = Posting()
-    if src := _board(job, entry, params):
-        out.fields = _form(src, job, params) if form else None
-        out.text, out.via, out.listed = _board_text(src, job, params, listings)
-    if len(out.text) < MIN_TEXT and job.url and len(text := page_text(job.url)) > len(out.text):
+    if b := board(row, entry):
+        out.fields = _form(b.source, b.job, b.params) if form else None
+        out.text, out.via, out.listed = _board_text(b.source, b.job, b.params, listings)
+    url = row.get("url") or ""
+    if len(out.text) < MIN_TEXT and url and len(text := page_text(url)) > len(out.text):
         out.text, out.via = text, "page"
     return out
 

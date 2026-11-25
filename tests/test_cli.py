@@ -1074,3 +1074,192 @@ def test_update_help_says_applied_fills_in_todays_date(capsys):
         cli.main(["update", "--help"])
     help_text = " ".join(capsys.readouterr().out.split())
     assert "--status applied fills in today when it's empty" in help_text
+
+
+# --- apply --fill ---
+
+PROFILE = "first_name: Ada\nlast_name: Lovelace\nemail: ada@example.com\n"
+
+
+@pytest.fixture
+def filling(applying, monkeypatch):
+    """applying, plus job #3 on Acme's Greenhouse board (gh:acme:77), applicant.yaml in the
+    project, a canned form for every board, and fill.run faked: it records each call and
+    returns ns.fill_result."""
+    from job_pipeline import fill, posting
+    from job_pipeline.forms import Field
+
+    with JobDB(applying.db) as db:
+        db.add(
+            [
+                Job(
+                    "Acme",
+                    "AI Engineer",
+                    "https://acme/3",
+                    source="greenhouse",
+                    job_id="gh:acme:77",
+                )
+            ],
+            "2026-11-14",
+        )
+    (cli.ROOT / "applicant.yaml").write_text(PROFILE, encoding="utf-8")
+    applying.fields = [
+        Field("First Name", "short", True, "first_name"),
+        Field("Resume/CV", "file", True, "resume"),
+        Field("Cover Letter", "file", False, "cover_letter"),
+        Field("Why Acme?", "long", True, "question_1"),
+    ]
+    applying.forms = []
+    monkeypatch.setattr(fill, "check", lambda: None)
+
+    def fake_form(board):
+        applying.forms.append(board)
+        return applying.fields
+
+    monkeypatch.setattr(posting, "form", fake_form)
+    applying.fills, applying.fill_result = [], fill.Result()
+
+    def fake_run(url, plan, **kw):
+        applying.fills.append(SimpleNamespace(url=url, plan=plan, **kw))
+        return applying.fill_result
+
+    monkeypatch.setattr(fill, "run", fake_run)
+    return applying
+
+
+def packet_files(name, letter=True):
+    folder = cli.ROOT / "applications" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{name}_Resume.docx").write_bytes(b"docx")
+    if letter:
+        (folder / f"{name}_Cover_Letter.docx").write_bytes(b"docx")
+    return folder
+
+
+def test_apply_fill_fills_a_ready_jobs_form_from_its_packet(filling, capsys):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    folder = packet_files("3_Acme_AIEngineer")
+    assert run_apply(filling, "3", "--fill") == 0
+    assert filling.built == []  # ready: filled straight away, not rebuilt
+    [call] = filling.fills
+    assert call.url == "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=77"
+    assert call.profile_dir == cli.ROOT / "browser-profile"
+    assert {s.key: s.value for s in call.plan.steps} == {
+        "first_name": "Ada",
+        "resume": str(folder / "3_Acme_AIEngineer_Resume.docx"),
+        "cover_letter": str(folder / "3_Acme_AIEngineer_Cover_Letter.docx"),
+    }
+    assert call.plan.left == [("Why Acme?", "yours to answer")]
+    out = capsys.readouterr().out
+    assert "#3 Acme — AI Engineer: filling https://job-boards.greenhouse.io/embed/" in out
+    with JobDB(filling.db) as db:
+        assert db.get(3)["status"] == "ready"  # the person submits, then marks it applied
+
+
+def test_apply_fill_builds_a_new_job_first_then_fills_it(filling):
+    packet_files("3_Acme_AIEngineer", letter=False)
+    assert run_apply(filling, "3", "--fill") == 0
+    assert [b.row["id"] for b in filling.built] == [3]
+    [call] = filling.fills
+    assert "cover_letter" not in {s.key for s in call.plan.steps}  # no letter in the packet
+
+
+def test_apply_fill_does_not_fill_a_failed_build(filling):
+    from job_pipeline import apply
+
+    filling.results[3] = apply.Outcome(3, "failed", "3_Acme_AIEngineer", "the agent broke")
+    assert run_apply(filling, "3", "--fill") == 1
+    assert filling.fills == []
+
+
+def test_apply_fill_returns_1_when_the_page_stopped_it(filling, capsys):
+    from job_pipeline import fill
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    packet_files("3_Acme_AIEngineer")
+    filling.fill_result = fill.Result(stopped="a CAPTCHA")
+    assert run_apply(filling, "3", "--fill") == 1
+
+
+def test_apply_fill_names_boards_it_cannot_fill(filling, capsys):
+    with JobDB(filling.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")  # make_db's job: no board id stored
+    packet_files("1_Acme_MLEngineer")
+    assert run_apply(filling, "1", "--fill") == 1
+    assert filling.fills == []
+    out = capsys.readouterr().out
+    assert "--fill works on Greenhouse, Lever, Ashby and Workable forms" in out
+    assert "--open" in out
+
+
+def test_apply_fill_needs_the_packets_resume(filling, capsys):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    (cli.ROOT / "applications" / "3_Acme_AIEngineer").mkdir(parents=True)
+    assert run_apply(filling, "3", "--fill") == 1
+    assert filling.fills == []
+    assert "3_Acme_AIEngineer_Resume.docx isn't in its packet" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["1", "2", "--fill"],
+        ["--top", "1", "--fill"],
+        ["3", "--fill", "--open"],
+        ["3", "--fill", "--dry-run"],
+    ],
+)
+def test_apply_fill_takes_one_job_and_no_open_or_dry_run(filling, capsys, argv):
+    assert run_apply(filling, *argv) == 2
+    assert "--fill" in capsys.readouterr().out
+    assert filling.built == [] and filling.fills == []
+
+
+def test_apply_fill_needs_the_profile_and_playwright_before_building(filling, monkeypatch, capsys):
+    from job_pipeline import fill
+
+    (cli.ROOT / "applicant.yaml").unlink()
+    assert run_apply(filling, "3", "--fill") == 2
+    assert "applicant.yaml not found" in capsys.readouterr().out
+
+    (cli.ROOT / "applicant.yaml").write_text(PROFILE, encoding="utf-8")
+
+    def missing():
+        raise fill.FillError("--fill needs Playwright: run `uv sync --extra fill`")
+
+    monkeypatch.setattr(fill, "check", missing)
+    assert run_apply(filling, "3", "--fill") == 2
+    assert "error: --fill needs Playwright" in capsys.readouterr().out
+    assert filling.built == [] and filling.fills == []
+
+
+def test_apply_fill_reports_a_browser_that_will_not_start(filling, monkeypatch, capsys):
+    from job_pipeline import fill
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    packet_files("3_Acme_AIEngineer")
+
+    def no_browser(url, plan, **kw):
+        raise fill.FillError("couldn't start a browser (chrome: not found)")
+
+    monkeypatch.setattr(fill, "run", no_browser)
+    assert run_apply(filling, "3", "--fill") == 2
+    assert "error: couldn't start a browser" in capsys.readouterr().out
+
+
+def test_apply_fill_uses_the_browser_and_profile_from_the_environment(filling, monkeypatch):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    packet_files("3_Acme_AIEngineer")
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER", "msedge")
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER_PROFILE", "private/browser")
+    monkeypatch.setenv("JOB_PIPELINE_APPLICANT", "private/me.yaml")
+    (cli.ROOT / "private").mkdir()
+    (cli.ROOT / "private" / "me.yaml").write_text(PROFILE, encoding="utf-8")
+    assert run_apply(filling, "3", "--fill") == 0
+    [call] = filling.fills
+    assert (call.channel, call.profile_dir) == ("msedge", cli.ROOT / "private" / "browser")

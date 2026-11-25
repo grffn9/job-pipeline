@@ -126,6 +126,22 @@ def site_link(query: dict[str, list[str]], entry: dict) -> tuple[dict, str] | No
     return {"board": board}, f"gh:{board}:{ids[0]}"
 
 
+def apply_page(params: dict, job_id: str) -> str:
+    """The posting's embeddable form: it is there even when the board sends its hosted
+    page to the company's own site."""
+    return (
+        f"https://job-boards.greenhouse.io/embed/job_app?for={params['board']}"
+        f"&token={job_id.rsplit(':', 1)[-1]}"
+    )
+
+
 SOURCE = Source(
-    "greenhouse", fetch, ("board",), details=details, form=form, link=link, site_link=site_link
+    "greenhouse",
+    fetch,
+    ("board",),
+    details=details,
+    form=form,
+    link=link,
+    site_link=site_link,
+    apply_page=apply_page,
 )

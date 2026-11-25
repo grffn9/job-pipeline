@@ -140,4 +140,10 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"org": org}, f"ashby:{org}:{posting_id}"
 
 
-SOURCE = Source("ashby", fetch, ("org",), details=details, form=form, link=link)
+def apply_page(params: dict, job_id: str) -> str:
+    return f"https://jobs.ashbyhq.com/{params['org']}/{job_id.rsplit(':', 1)[-1]}/application"
+
+
+SOURCE = Source(
+    "ashby", fetch, ("org",), details=details, form=form, link=link, apply_page=apply_page
+)

@@ -1,0 +1,284 @@
+"""`apply --fill` in a real browser, against a local fixture form served from 127.0.0.1 (never a
+job board). Skipped when Playwright or a browser it can start isn't installed."""
+
+import functools
+import http.server
+import threading
+from pathlib import Path
+
+import pytest
+
+from job_pipeline import fill
+from job_pipeline.applicant import Applicant
+from job_pipeline.forms import Field
+
+pytest.importorskip("playwright.sync_api")
+
+ADA = Applicant(
+    "Ada",
+    "Lovelace",
+    "ada@example.com",
+    links={"linkedin": "https://linkedin.com/in/ada"},
+    authorized=True,
+    sponsorship=False,
+)
+
+# One field of each shape the spike saw on the four boards, keyed as they key them: an id, a
+# name, a data-ui; a native select, radios, a combobox and yes/no buttons for choices.
+FORM = """<!doctype html>
+<html><head><title>Apply</title></head><body>
+<form id="app" onsubmit="window.submitted = true; return false;">
+  <label>First name <input id="first_name" type="text"></label>
+  <label>Email <input name="email" type="email"></label>
+  <label>LinkedIn <input name="urls[LinkedIn]" type="text"></label>
+  <div>Resume <input type="file" data-ui="resume" id="input_files_x1"></div>
+  <div>Cover letter <input type="file" id="cover_letter"></div>
+  <label>Are you legally authorized to work in the US?
+    <select id="question_1"><option value="">Select...</option><option>Yes</option>
+      <option>No</option></select></label>
+  <fieldset><legend>Will you now or in the future require sponsorship?</legend>
+    <label><input type="radio" name="cards[c][field0]" value="Yes">Yes</label>
+    <label><input type="radio" name="cards[c][field0]" value="No">No</label></fieldset>
+  <label>Are you eligible to work in Canada?
+    <input id="question_2" role="combobox" autocomplete="off"></label>
+  <div id="q2-list" role="listbox" hidden></div>
+  <div class="entry"><label>Are you authorized to work in the UK?</label>
+    <button type="submit" onclick="window.picked = 'Yes'">Yes</button>
+    <button type="submit" onclick="window.picked = 'No'">No</button>
+    <input type="checkbox" id="uuid-auth" style="display: none"></div>
+  <label>Gender <select id="gender"><option value="">Decline to self-identify</option>
+    <option>Female</option><option>Male</option></select></label>
+  <label><input type="checkbox" id="question_9"> I certify that everything here is true</label>
+  <button type="submit" id="submit" onclick="window.submitClicked = true">Submit</button>
+</form>
+<script>
+  const box = document.getElementById('question_2'), list = document.getElementById('q2-list');
+  function show() {
+    list.innerHTML = '';
+    const typed = box.value.toLowerCase();
+    for (const o of ['Yes', 'No'].filter(o => o.toLowerCase().startsWith(typed))) {
+      const d = document.createElement('div');
+      d.setAttribute('role', 'option');
+      d.textContent = o;
+      d.onclick = () => { box.value = o; box.dataset.chosen = o; list.hidden = true; };
+      list.appendChild(d);
+    }
+    list.hidden = false;
+  }
+  for (const e of ['focus', 'input', 'click']) box.addEventListener(e, show);
+  INJECT
+</script>
+</body></html>
+"""
+FIELDS = [
+    Field("First name", "short", True, "first_name"),
+    Field("Email", "short", True, "email"),
+    Field("LinkedIn", "short", False, "urls[LinkedIn]"),
+    Field("Resume", "file", True, "resume"),
+    Field("Cover letter", "file", False, "cover_letter"),
+    Field("Are you legally authorized to work in the US?", "choice", True, "question_1"),
+    Field("Will you now or in the future require sponsorship?", "choice", True, "cards[c][field0]"),
+    Field("Are you eligible to work in Canada?", "choice", True, "question_2"),
+    Field("Are you authorized to work in the UK?", "choice", True, "uuid-auth"),
+    Field("Gender", "choice", False, "gender"),
+    Field("I certify that everything here is true", "choice", True, "question_9"),
+]
+# A CAPTCHA challenge showing, as a board shows one: visible, not the invisible kind.
+CAPTCHA = (
+    "<iframe src='/recaptcha/api2/anchor?k=x' title='reCAPTCHA' width='304' height='78'></iframe>"
+)
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def site(tmp_path):
+    """Serve tmp_path/www on 127.0.0.1; write(name, html) adds a page and returns its URL."""
+    www = tmp_path / "www"
+    www.mkdir()
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(Quiet, directory=str(www))
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def write(name: str, html: str) -> str:
+        (www / name).write_text(html, encoding="utf-8")
+        return f"http://127.0.0.1:{server.server_address[1]}/{name}"
+
+    yield write
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def packet(tmp_path):
+    folder = tmp_path / "packet"
+    folder.mkdir()
+    resume, letter = folder / "1_Acme_Resume.docx", folder / "1_Acme_Cover_Letter.docx"
+    resume.write_bytes(b"resume")
+    letter.write_bytes(b"letter")
+    return resume, letter
+
+
+def run(url: str, plan: fill.Plan, tmp_path: Path, said: list[str]):
+    """fill.run headless, with the page's state read at hand-over instead of waiting for the
+    person; skipped when no browser starts."""
+    seen = {}
+    try:
+        result = fill.run(
+            url,
+            plan,
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=said.append,
+            hand_over=lambda page, context: seen.update(page.evaluate(STATE)),
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    return result, seen
+
+
+STATE = """() => {
+  const f = id => document.getElementById(id);
+  const file = el => el && el.files.length ? el.files[0].name : '';
+  return {
+    first_name: f('first_name').value,
+    email: document.querySelector('[name=email]').value,
+    linkedin: document.querySelector('[name="urls[LinkedIn]"]').value,
+    resume: file(document.querySelector('[data-ui=resume]')),
+    letter: file(f('cover_letter')),
+    question_1: f('question_1').value,
+    sponsorship: (document.querySelector('[name="cards[c][field0]"]:checked') || {}).value,
+    question_2: f('question_2').dataset.chosen || '',
+    picked: window.picked || '',
+    gender: f('gender').value,
+    certified: f('question_9').checked,
+    submitted: !!window.submitted,
+    submitClicked: !!window.submitClicked,
+    url: location.href,
+  };
+}"""
+
+
+def test_fills_every_shape_of_field_and_never_submits(site, packet, tmp_path):
+    resume, letter = packet
+    url = site("form.html", FORM.replace("INJECT", ""))
+    plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)
+    said: list[str] = []
+    result, state = run(url, plan, tmp_path, said)
+    assert result.stopped is None
+    assert [s.key for s in result.missing] == []
+    assert state == {
+        "first_name": "Ada",
+        "email": "ada@example.com",
+        "linkedin": "https://linkedin.com/in/ada",
+        "resume": "1_Acme_Resume.docx",
+        "letter": "1_Acme_Cover_Letter.docx",
+        "question_1": "Yes",
+        "sponsorship": "No",
+        "question_2": "Yes",
+        "picked": "Yes",
+        "gender": "",  # EEO: never touched
+        "certified": False,  # an attestation: left for the person
+        "submitted": False,
+        "submitClicked": False,
+        "url": url,
+    }
+    out = "\n".join(said)
+    assert "Filled 9 of 9 fields" in out
+    assert "I certify that everything here is true" in out  # listed as left for the person
+    assert "Submit it yourself" in out
+
+
+def test_a_visible_captcha_stops_the_fill_before_anything_is_typed(site, packet, tmp_path):
+    resume, letter = packet
+    url = site("form.html", FORM.replace("<form", CAPTCHA + "<form").replace("INJECT", ""))
+    said: list[str] = []
+    result, state = run(url, fill.plan("greenhouse", FIELDS, ADA, resume, letter), tmp_path, said)
+    assert "CAPTCHA" in result.stopped
+    assert result.filled == []
+    assert state["first_name"] == "" and state["resume"] == ""
+    assert not state["submitted"]
+    assert "Stopped: the page shows a CAPTCHA" in "\n".join(said)
+
+
+def test_a_challenge_that_appears_mid_fill_stops_it_there(site, packet, tmp_path):
+    resume, letter = packet
+    inject = (
+        "document.getElementById('first_name').addEventListener('input', () => "
+        f'document.body.insertAdjacentHTML("afterbegin", "{CAPTCHA}"));'
+    )
+    url = site("form.html", FORM.replace("INJECT", inject))
+    plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)
+    result, state = run(url, plan, tmp_path, [])
+    assert [s.key for s in result.filled] == ["first_name"]
+    assert "CAPTCHA" in result.stopped
+    assert state["email"] == "" and not state["submitted"]
+
+
+@pytest.mark.parametrize(
+    ("page", "what"),
+    [
+        ("<form><input type='email'><input type='password'><button>Sign in</button></form>",
+         "sign-in"),
+        ("<p>Enter the verification code we sent to your email.</p><input id='first_name'>",
+         "verification code"),
+    ],
+)  # fmt: skip
+def test_a_sign_in_or_code_page_is_handed_over_untouched(site, packet, tmp_path, page, what):
+    resume, _ = packet
+    url = site("gate.html", f"<!doctype html><title>Apply</title>{page}")
+    plan = fill.Plan([fill.Step("first_name", "First name", "text", "Ada")])
+    try:
+        result = fill.run(
+            url,
+            plan,
+            profile_dir=tmp_path / "p",
+            headless=True,
+            say=lambda _: None,
+            hand_over=lambda page, context: None,
+        )
+    except fill.FillError as e:
+        pytest.skip(str(e))
+    assert what in result.stopped and result.filled == []
+
+
+def test_a_field_missing_from_the_page_is_reported_not_fatal(site, packet, tmp_path):
+    resume, _ = packet
+    url = site("form.html", FORM.replace("INJECT", ""))
+    plan = fill.Plan(
+        [
+            fill.Step("nowhere", "Middle name", "text", "Byron"),
+            fill.Step("first_name", "First name", "text", "Ada"),
+        ]
+    )
+    said: list[str] = []
+    result, state = run(url, plan, tmp_path, said)
+    assert [s.key for s in result.missing] == ["nowhere"]
+    assert state["first_name"] == "Ada"
+    assert "Couldn't fill Middle name" in "\n".join(said)
+
+
+def test_a_form_that_does_not_load_is_handed_over(packet, tmp_path):
+    resume, letter = packet
+    said: list[str] = []
+    try:
+        result = fill.run(
+            "http://127.0.0.1:9/nothing-here",
+            fill.plan("greenhouse", FIELDS, ADA, resume, letter),
+            profile_dir=tmp_path / "p",
+            headless=True,
+            say=said.append,
+            hand_over=lambda page, context: None,
+        )
+    except fill.FillError as e:
+        pytest.skip(str(e))
+    assert "didn't load" in result.stopped and result.filled == []
+    out = " ".join(said)
+    assert "The form didn't load: " in out and "Nothing was filled" in out
+    assert "Take it from here in the browser" in out

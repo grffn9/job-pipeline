@@ -1,0 +1,349 @@
+"""`apply --fill`'s decisions, without a browser: what goes into which field, what is left for
+the person, and what stops the fill. The browser half is in test_fill_browser.py."""
+
+from pathlib import Path
+
+import pytest
+
+from job_pipeline import fill
+from job_pipeline.applicant import Applicant
+from job_pipeline.fill import Step
+from job_pipeline.forms import Field
+
+RESUME = Path("p/1_Acme_Engineer_Resume.docx")
+LETTER = Path("p/1_Acme_Engineer_Cover_Letter.docx")
+ADA = Applicant(
+    first_name="Ada",
+    last_name="Lovelace",
+    email="ada@example.com",
+    phone="+1 802 555 0100",
+    links={"linkedin": "https://linkedin.com/in/ada", "github": "https://github.com/ada"},
+    authorized=True,
+    sponsorship=False,
+)
+SILENT = Applicant("Ada", "Lovelace", "ada@example.com")  # states nothing optional
+
+# The shapes the spike saw on each board's hosted form (labels and keys from real postings).
+GREENHOUSE = [
+    Field("First Name", "short", True, "first_name"),
+    Field("Last Name", "short", True, "last_name"),
+    Field("Email", "short", True, "email"),
+    Field("Phone", "short", False, "phone"),
+    Field("Resume/CV", "file", True, "resume"),
+    Field("Cover Letter", "file", False, "cover_letter"),
+    Field("Website", "short", False, "question_1"),
+    Field("LinkedIn Profile", "short", False, "question_2"),
+    Field("Why Anthropic?", "long", True, "question_3"),
+    Field("Do you require visa sponsorship?", "choice", True, "question_4"),
+    Field("AI Policy for Application", "choice", True, "question_5"),
+    Field("Agreement to Arbitrate", "choice", True, "question_6"),
+    Field("Are you legally authorized to work in the United States?", "choice", True, "question_7"),
+    Field("Gender", "choice", False, "gender"),
+]
+LEVER = [
+    Field("Resume", "file", True, "resume"),
+    Field(
+        "Are you legally authorized to work in the country for which you are applying?",
+        "choice",
+        True,
+        "cards[c][field0]",
+    ),
+    Field(
+        "Will you now or in the future require sponsorship for employment visa status?",
+        "choice",
+        True,
+        "cards[c][field1]",
+    ),
+    Field("Why Palantir?", "long", True, "cards[d][field0]"),
+]
+ASHBY = [
+    Field("Legal Name", "short", True, "_systemfield_name"),
+    Field("Preferred Name (if applicable)", "short", False, "uuid-preferred"),
+    Field("Email", "other", True, "_systemfield_email"),
+    Field("Resume", "file", True, "_systemfield_resume"),
+    Field("Phone Number", "other", True, "uuid-phone"),
+    Field("Where are you currently located?", "other", True, "_systemfield_location"),
+    Field("Applicant Arbitration Agreement Acknowledgement", "choice", True, "uuid-arb"),
+    Field("I hereby certify that I have not knowingly withheld anything", "choice", True, "uuid-c"),
+    Field("Veteran Status", "choice", True, "uuid-veteran"),
+    Field("Cover Letter", "file", False, "uuid-letter"),
+]
+WORKABLE = [
+    Field("First name", "short", True, "firstname"),
+    Field("Last name", "short", True, "lastname"),
+    Field("Email", "other", True, "email"),
+    Field("Resume", "file", True, "resume"),
+    Field("Github profile", "long", True, "CA_47143"),
+    Field("Linkedin", "long", True, "CA_47383"),
+    Field("Cover letter", "long", False, "cover_letter"),
+    Field("Are you eligible to work in the country you are applying for?", "choice", False, "CA_1"),
+    Field("Can you confirm that everything in this application is true?", "choice", True, "QA_1"),
+]
+
+
+def keys(plan):
+    return {s.key: s.value for s in plan.steps}
+
+
+def test_greenhouse_fills_contact_fields_uploads_and_stated_answers_by_board_key():
+    p = fill.plan("greenhouse", GREENHOUSE, ADA, RESUME, LETTER)
+    assert p.steps == [
+        Step("first_name", "First Name", "text", "Ada"),
+        Step("last_name", "Last Name", "text", "Lovelace"),
+        Step("email", "Email", "text", "ada@example.com"),
+        Step("phone", "Phone", "text", "+1 802 555 0100"),
+        Step("resume", "Resume/CV", "file", str(RESUME)),
+        Step("cover_letter", "Cover Letter", "file", str(LETTER)),
+        Step("question_2", "LinkedIn Profile", "text", "https://linkedin.com/in/ada"),
+        Step("question_4", "Do you require visa sponsorship?", "choice", "No"),
+        Step(
+            "question_7",
+            "Are you legally authorized to work in the United States?",
+            "choice",
+            "Yes",
+        ),
+    ]
+    left = dict(p.left)
+    assert set(left) == {"Why Anthropic?", "AI Policy for Application", "Agreement to Arbitrate"}
+    assert "legal" in left["Agreement to Arbitrate"]
+
+
+def test_eeo_and_self_identification_questions_are_never_touched_or_listed():
+    p = fill.plan("ashby", ASHBY, ADA, RESUME, LETTER)
+    assert "uuid-veteran" not in keys(p)
+    assert all("Veteran" not in label for label, _ in p.left)
+
+
+def test_legal_and_attestation_questions_are_left_for_the_person():
+    p = fill.plan("ashby", ASHBY, ADA, RESUME, LETTER)
+    assert {"uuid-arb", "uuid-c"}.isdisjoint(keys(p))
+    left = dict(p.left)
+    assert "legal" in left["Applicant Arbitration Agreement Acknowledgement"]
+    assert "legal" in left["I hereby certify that I have not knowingly withheld anything"]
+
+
+def test_lever_fills_its_standard_inputs_by_name_even_though_the_form_omits_them():
+    p = fill.plan("lever", LEVER, ADA, RESUME, LETTER)
+    assert keys(p) == {
+        "name": "Ada Lovelace",
+        "email": "ada@example.com",
+        "phone": "+1 802 555 0100",
+        "urls[LinkedIn]": "https://linkedin.com/in/ada",
+        "urls[GitHub]": "https://github.com/ada",
+        "resume": str(RESUME),
+        "cards[c][field0]": "Yes",
+        "cards[c][field1]": "No",
+    }
+    assert dict(p.left) == {"Why Palantir?": "yours to answer"}
+
+
+def test_ashby_fills_its_system_fields_and_finds_phone_and_letter_by_label():
+    p = fill.plan("ashby", ASHBY, ADA, RESUME, LETTER)
+    assert keys(p) == {
+        "_systemfield_name": "Ada Lovelace",
+        "_systemfield_email": "ada@example.com",
+        "_systemfield_resume": str(RESUME),
+        "uuid-phone": "+1 802 555 0100",
+        "uuid-letter": str(LETTER),
+    }
+    assert "Where are you currently located?" in dict(p.left)
+
+
+def test_a_preferred_name_is_filled_only_when_the_profile_gives_one():
+    ada = Applicant("Ada", "Lovelace", "a@b.co", preferred_name="Countess")
+    assert keys(fill.plan("ashby", ASHBY, ada, RESUME, None))["uuid-preferred"] == "Countess"
+    assert "uuid-preferred" not in keys(fill.plan("ashby", ASHBY, SILENT, RESUME, None))
+
+
+def test_workable_fills_links_typed_into_text_boxes_and_leaves_a_typed_letter():
+    p = fill.plan("workable", WORKABLE, ADA, RESUME, LETTER)
+    assert keys(p) == {
+        "firstname": "Ada",
+        "lastname": "Lovelace",
+        "email": "ada@example.com",
+        "resume": str(RESUME),
+        "CA_47143": "https://github.com/ada",
+        "CA_47383": "https://linkedin.com/in/ada",
+        "CA_1": "Yes",
+    }
+    assert "Can you confirm that everything in this application is true?" in dict(p.left)
+
+
+def test_without_a_letter_in_the_packet_a_required_letter_upload_is_left():
+    fields = [Field("Cover Letter", "file", True, "cover_letter")]
+    p = fill.plan("greenhouse", fields, ADA, RESUME, None)
+    assert "cover_letter" not in keys(p)
+    assert "no cover letter in the packet" in dict(p.left)["Cover Letter"]
+
+
+def test_unstated_answers_and_links_are_left_blank():
+    p = fill.plan("greenhouse", GREENHOUSE, SILENT, RESUME, None)
+    assert {"phone", "question_2", "question_4", "question_7"}.isdisjoint(keys(p))
+    left = dict(p.left)
+    assert "not in your profile" in left["Do you require visa sponsorship?"]
+    assert "LinkedIn Profile" not in left  # optional
+
+
+def test_a_question_asking_about_authorization_and_sponsorship_at_once_is_left():
+    label = "Are you authorized to work in the US without the need for visa sponsorship?"
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "question_9")], ADA, RESUME, None)
+    assert "question_9" not in keys(p)
+    assert "two questions in one" in dict(p.left)[label]
+
+
+def test_portfolio_and_website_questions_use_either_link():
+    site = Applicant("A", "B", "a@b.co", links={"website": "https://ada.dev"})
+    fields = [
+        Field("Portfolio", "url", False, "k1"),
+        Field("Personal website", "short", False, "k2"),
+        Field("Twitter", "short", False, "k3"),
+    ]
+    assert keys(fill.plan("ashby", fields, site, RESUME, None)) == {
+        "k1": "https://ada.dev",
+        "k2": "https://ada.dev",
+    }
+
+
+def test_an_unread_form_gets_each_boards_standard_fields():
+    assert keys(fill.plan("greenhouse", None, ADA, RESUME, LETTER)) == {
+        "first_name": "Ada",
+        "last_name": "Lovelace",
+        "email": "ada@example.com",
+        "phone": "+1 802 555 0100",
+        "resume": str(RESUME),
+    }
+    assert set(keys(fill.plan("workable", None, SILENT, RESUME, None))) == {
+        "firstname",
+        "lastname",
+        "email",
+        "resume",
+    }
+
+
+def test_a_read_form_gets_only_the_standard_fields_it_has():
+    fields = [Field("Email", "short", True, "email")]
+    assert set(keys(fill.plan("greenhouse", fields, ADA, RESUME, None))) == {"email"}
+
+
+# --- what stops the fill ---
+
+
+def snapshot(**kw):
+    return {"title": "Apply", "text": "", "frames": [], "passwords": 0, "codes": 0, **kw}
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        snapshot(),
+        # The invisible reCAPTCHA and hCaptcha every board loads: not a challenge to hand over.
+        snapshot(frames=["https://www.recaptcha.net/recaptcha/enterprise/anchor?size=invisible"]),
+        snapshot(text="Sign up for job alerts. Submit application"),
+    ],
+)
+def test_an_ordinary_form_has_no_blocker(page):
+    assert fill.blocker(page) is None
+
+
+@pytest.mark.parametrize(
+    ("page", "what"),
+    [
+        (snapshot(frames=["https://www.google.com/recaptcha/api2/anchor?k=x"]), "CAPTCHA"),
+        (snapshot(frames=["https://newassets.hcaptcha.com/x#frame=challenge"]), "CAPTCHA"),
+        (snapshot(frames=["https://challenges.cloudflare.com/cdn-cgi/x"]), "CAPTCHA"),
+        (snapshot(title="Just a moment..."), "bot check"),
+        (snapshot(text="Verify you are human by completing the action below."), "bot check"),
+        (snapshot(passwords=1), "sign-in"),
+        (snapshot(text="Please sign in to apply for this job."), "sign-in"),
+        (snapshot(text="Create an account to continue your application"), "sign-in"),
+        (snapshot(codes=1), "verification code"),
+        (snapshot(text="Enter the 8-character code we sent to a@b.co"), "verification code"),
+        (snapshot(text="Please enter your verification code"), "verification code"),
+    ],
+)  # fmt: skip
+def test_a_challenge_sign_in_or_code_is_a_blocker(page, what):
+    assert what in fill.blocker(page)
+
+
+@pytest.mark.parametrize(
+    ("option", "answer", "matches"),
+    [
+        ("Yes", "Yes", True),
+        (" yes ", "Yes", True),
+        ("Yes, I am authorized", "Yes", True),
+        ("Yes - I will need sponsorship", "Yes", True),
+        ("No", "Yes", False),
+        ("Yesterday", "Yes", False),
+        ("No, I do not consent", "No", True),
+        ("Not sure", "No", False),
+        ("I prefer not to say", "No", False),
+    ],
+)
+def test_an_option_matches_its_answer_word(option, answer, matches):
+    assert fill.option_matches(option, answer) is matches
+
+
+# --- Playwright stays optional ---
+
+
+def test_playwright_is_an_optional_extra_not_a_core_dependency():
+    import tomllib
+
+    project = tomllib.loads(
+        (Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]
+    assert not [d for d in project["dependencies"] if d.startswith("playwright")]
+    assert [d for d in project["optional-dependencies"]["fill"] if d.startswith("playwright")]
+
+
+def test_job_pipeline_runs_without_playwright():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['playwright'] = None; sys.modules['playwright.sync_api'] = None\n"
+        "from job_pipeline import cli, fill\n"
+        "try:\n    fill.check()\nexcept fill.FillError as e:\n    print(e)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "--fill needs Playwright: run `uv sync --extra fill`" in out.stdout
+
+
+def test_an_unknown_browser_name_is_a_fill_error(tmp_path):
+    with pytest.raises(fill.FillError, match="chrome, msedge or chromium, not firefox"):
+        fill._launch(None, tmp_path, "firefox", True)
+
+
+def test_an_eeo_question_is_known_by_its_key_too():
+    fields = [Field("Please select", "choice", True, "veteran_status")]
+    p = fill.plan("greenhouse", fields, ADA, RESUME, None)
+    assert p.steps == [] and p.left == []
+
+
+class FakePage:
+    def __init__(self, pages):
+        self.pages = pages
+
+    def wait_for_event(self, event, timeout):
+        assert (event, timeout) == ("close", 0)
+        self.pages.remove(self)  # the person closed this tab
+
+
+def test_the_hand_over_waits_until_every_tab_is_closed():
+    pages: list = []
+    pages += [FakePage(pages), FakePage(pages)]
+    context = type("Context", (), {"pages": pages})()
+    fill._wait_for_close(pages[0], context)
+    assert pages == []
+
+
+def test_the_hand_over_ends_when_the_browser_goes_away():
+    class Gone:
+        pages = [None]
+
+    class Dead:
+        def wait_for_event(self, event, timeout):
+            raise RuntimeError("Target page, context or browser has been closed")
+
+    Gone.pages = [Dead()]
+    fill._wait_for_close(Gone.pages[0], Gone())  # returns instead of raising

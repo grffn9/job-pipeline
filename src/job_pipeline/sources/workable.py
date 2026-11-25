@@ -142,6 +142,17 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"account": account}, f"workable:{account}:{code}"
 
 
+def apply_page(params: dict, job_id: str) -> str:
+    return f"https://apply.workable.com/{params['account']}/j/{job_id.rsplit(':', 1)[-1]}/apply/"
+
+
 SOURCE = Source(
-    "workable", fetch, ("account",), describe=describe, details=details, form=form, link=link
+    "workable",
+    fetch,
+    ("account",),
+    describe=describe,
+    details=details,
+    form=form,
+    link=link,
+    apply_page=apply_page,
 )
