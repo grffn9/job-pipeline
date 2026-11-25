@@ -944,9 +944,38 @@ def test_open_packet_opens_the_link_and_reveals_the_folder(tmp_path, monkeypatch
     calls = []
     monkeypatch.setattr(apply.webbrowser, "open", lambda url: calls.append(("browser", url)))
     monkeypatch.setattr(apply, "_reveal", lambda path: calls.append(("folder", path)))
-    apply.open_packet("https://acme/jobs/1", tmp_path)
-    apply.open_packet("", tmp_path)  # no link stored: just the folder
+    assert apply.open_packet("https://acme/jobs/1", tmp_path) == ""
+    assert apply.open_packet("", tmp_path) == ""  # no link stored: just the folder
     assert calls == [("browser", "https://acme/jobs/1"), ("folder", tmp_path), ("folder", tmp_path)]
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "C:\\Windows\\System32\\calc.exe",
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "\\\\server\\share\\run.bat",
+        "https://",
+    ],
+)
+def test_open_packet_never_hands_the_browser_a_link_that_is_not_a_web_page(
+    tmp_path, monkeypatch, link
+):
+    # On Windows the browser module opens a link with os.startfile, which runs a local program.
+    calls = []
+    monkeypatch.setattr(apply.webbrowser, "open", lambda url: calls.append(("browser", url)))
+    monkeypatch.setattr(apply, "_reveal", lambda path: calls.append(("folder", path)))
+    assert apply.open_packet(f" {link} ", tmp_path) == link  # the skipped link, to report
+    assert calls == [("folder", tmp_path)]
+
+
+def test_open_packet_opens_a_web_link_stored_with_surrounding_space(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(apply.webbrowser, "open", calls.append)
+    monkeypatch.setattr(apply, "_reveal", lambda path: None)
+    assert apply.open_packet(" HTTPS://acme/jobs/1\n", tmp_path) == ""
+    assert calls == ["HTTPS://acme/jobs/1"]
 
 
 @pytest.mark.parametrize(

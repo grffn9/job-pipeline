@@ -761,6 +761,21 @@ def test_apply_open_opens_a_built_packet_and_a_ready_one_without_rebuilding(
     assert "Building" not in out
 
 
+def test_apply_open_skips_a_stored_link_that_is_not_a_web_page(applying, monkeypatch, capsys):
+    # Rows from import-xlsx or a hand-edited database aren't checked like `job-scan add` links.
+    from job_scan import apply
+
+    opened = []
+    monkeypatch.setattr(apply.webbrowser, "open", lambda url: opened.append(url))
+    monkeypatch.setattr(apply, "_reveal", lambda path: opened.append(path))
+    with JobDB(applying.db) as db, db.write():
+        db.set_fields(1, url="C:\\Windows\\System32\\calc.exe")
+    assert run_apply(applying, "1", "--open") == 0
+    assert opened == [cli.ROOT / "applications" / "1_Acme_MLEngineer"]  # the folder only
+    out = capsys.readouterr().out
+    assert "    skipped its link, not a web page: 'C:\\\\Windows\\\\System32\\\\calc.exe'\n" in out
+
+
 def test_apply_skips_ready_and_later_jobs_with_the_reason(applying, capsys):
     with JobDB(applying.db) as db:
         db.mark_ready(1, "1_Acme_MLEngineer")

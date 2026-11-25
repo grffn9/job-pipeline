@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from . import agent, forms, posting, prompts
@@ -1209,12 +1210,29 @@ def _writable(path: str) -> None:
     os.chmod(path, mode | (stat.S_IEXEC if os.path.isdir(path) else 0))
 
 
-def open_packet(url: str, folder: Path) -> None:
-    """Open the job's apply page in the browser (when it has a link) and its packet folder in
-    the file manager, without waiting for either."""
-    if url:
+def is_web_link(link: str) -> bool:
+    """Whether link is an http(s) address with a host: the only kind of link fetched or handed
+    to the browser."""
+    if any(ch.isspace() or ord(ch) < 32 for ch in link):
+        return False
+    try:
+        parts = urlsplit(link)
+        return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+    except ValueError:  # e.g. a malformed [IPv6] host
+        return False
+
+
+def open_packet(url: str, folder: Path) -> str:
+    """Open the job's apply page in the browser and its packet folder in the file manager,
+    without waiting for either. Only a web link reaches the browser: on Windows it opens with
+    os.startfile, which would run a stored path or file: link to a program. Returns the link
+    it skipped for not being one ("" when there was none to skip)."""
+    url = (url or "").strip()
+    skipped = "" if not url or is_web_link(url) else url
+    if url and not skipped:
         webbrowser.open(url)
     _reveal(folder)
+    return skipped
 
 
 def _reveal(path: Path) -> None:

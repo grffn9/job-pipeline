@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_scan import cli, ui
+from job_scan import apply, cli, ui
 from job_scan.db import COLUMNS, DBError, JobDB
 from job_scan.prefs import Prefs
 
@@ -437,11 +437,16 @@ def test_open_opens_a_jobs_apply_page_and_packet_folder(site):
     assert call(site, "POST", "/api/open", {"id": site.ids.ready})[0] == 403  # no token
 
 
-def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site):
+def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site, monkeypatch):
+    # The check is apply.open_packet's, the same one `apply --open` goes through.
+    calls = []
+    monkeypatch.setattr(apply.webbrowser, "open", lambda url: calls.append(("browser", url)))
+    monkeypatch.setattr(apply, "_reveal", lambda path: calls.append(("folder", path)))
+    site.app.opener = apply.open_packet
     with JobDB(site.db_path) as db, db.write():
         db.set_fields(site.ids.ready, url="C:\\Windows\\System32\\calc.exe")
     assert post(site, "/api/open", {"id": site.ids.ready})[0] == 200
-    assert site.opened == [("", site.applications / "4_Acme_AI")]  # the folder only
+    assert calls == [("folder", site.applications / "4_Acme_AI")]  # the folder only
 
 
 def test_page_never_renders_job_data_as_html():

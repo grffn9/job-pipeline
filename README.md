@@ -284,7 +284,9 @@ Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
 real run would stop on. `--open` opens a job's apply page and packet folder, after building it
-or straight away when it is already `ready` (`--rebuild` builds a `ready` job again).
+or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
+`http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
+an imported workbook) is skipped with a note, and just the folder opens.
 
 ### Preferences (prefs.yaml)
 
