@@ -26,6 +26,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the command reference from
   the argparse parser, the ranked job table, and Apply buttons that queue `job-pipeline apply`
   processes. The page is `ui_files/` (no build step, no CDN); it must only set job data as text.
+- Setup survey (the ui's Setup tab): `onboarding.py` defines the questions as data (`STEPS`),
+  checks and saves each answer to `onboarding/answers.json` plus uploads, and runs the background
+  company pull (`Pull`, with a per-company fetch seam); `llm.suggest_companies` drafts the
+  company list; `ui_files/onboarding.js` draws each screen from the step definitions.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
