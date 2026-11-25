@@ -14,7 +14,7 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
-from . import agent, apply, llm, manual, posting, prompts, rank
+from . import agent, applicant, apply, fill, llm, manual, posting, prompts, rank
 from . import prefs as prefs_file
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .db import DBError, JobDB, JobNotFound
@@ -419,6 +419,17 @@ def cmd_apply(args) -> int:
     if args.ids and (args.company or args.category or args.max_per_company):
         _print("--company, --category and --max-per-company pick jobs for --top, not ids")
         return 2
+    person = None
+    if args.fill:
+        if problem := _fill_problem(args):
+            _print(problem)
+            return 2
+        try:
+            fill.check()
+        except fill.FillError as e:
+            _print(f"error: {e}")
+            return 2
+        person = applicant.load(applicant.profile_path(ROOT))  # before any packet is built
     spec = agent.parse(args.llm, args.model)
     prefs = _prefs(args)
     setup = _apply_setup(args, prefs, spec)
@@ -435,7 +446,18 @@ def cmd_apply(args) -> int:
             if not rows:
                 _print("No new jobs to apply to.")
                 return 0
-        return _build_packets(db, rows, args, setup)
+        return _build_packets(db, rows, args, setup, person)
+
+
+def _fill_problem(args) -> str:
+    """Why these apply arguments can't --fill, or "": it fills one job's form in one browser."""
+    if args.top is not None or len(set(args.ids)) != 1:
+        return "--fill fills one job's form: give one job id, e.g. `apply 12 --fill`"
+    if args.open:
+        return "--fill opens the job's form itself: use --fill or --open, not both"
+    if args.dry_run:
+        return "--fill doesn't work with --dry-run: run --dry-run first, then --fill"
+    return ""
 
 
 def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
@@ -460,13 +482,13 @@ def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
 
 
 def _plan(row: dict, args, applications: Path) -> tuple[str, str]:
-    """What apply does with one job: ("build" | "open" | "skip", why it is skipped)."""
+    """What apply does with one job: ("build" | "open" | "fill" | "skip", why it is skipped)."""
     status = row["status"]
     if status == "ready" and not args.rebuild:
         packet = apply.packet_for(row)
-        if args.open and row.get("packet") and (applications / packet).is_dir():
-            return "open", ""
-        if args.open:
+        if (args.open or args.fill) and row.get("packet") and (applications / packet).is_dir():
+            return ("fill" if args.fill else "open"), ""
+        if args.open or args.fill:
             return "skip", "already ready, but its packet folder isn't there: --rebuild builds it"
         return (
             "skip",
@@ -515,7 +537,10 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
     return lines, ""
 
 
-def _build_packets(db: JobDB, rows: list[dict], args, setup: dict) -> int:
+def _build_packets(
+    db: JobDB, rows: list[dict], args, setup: dict, person: applicant.Applicant | None = None
+) -> int:
+    """Build (or open, or fill with person's profile) each planned job's packet."""
     applications, resume_dir = setup["applications"], setup["resume_dir"]
     plan = [(row, *_plan(row, args, applications)) for row in rows]
     todo = sum(1 for _, action, _ in plan if action == "build")
@@ -537,21 +562,32 @@ def _build_packets(db: JobDB, rows: list[dict], args, setup: dict) -> int:
         _print(f"Building {todo} {packets} {where}")
         for line in prompt_lines:
             _print(line)
+    elif person is not None:
+        sources = load_sources(Path(args.sources))
     # Headless, a hangup or kill at any point (a posting being read, between runs) ends the run
     # like Ctrl+C. Not interactive: the agent shares the terminal, and Ctrl+C is meant for it.
     interactive = setup["opts"].interactive
     try:
         with contextlib.nullcontext() if interactive else agent.hangup_interrupts():
-            return _run_plan(db, plan, args, setup, sources)
+            return _run_plan(db, plan, args, setup, sources, person)
     except KeyboardInterrupt:  # the agent's process tree is killed, the packet's lock removed
         _print("Stopped.")
         return 130
 
 
-def _run_plan(db: JobDB, plan: list, args, setup: dict, sources: dict) -> int:
+def _run_plan(
+    db: JobDB,
+    plan: list,
+    args,
+    setup: dict,
+    sources: dict,
+    person: applicant.Applicant | None = None,
+) -> int:
     applications = setup["applications"]
     counts: Counter[str] = Counter()
+    filled = 0  # the fill's exit code
     for row, action, why in plan:
+        entry = posting.lookup(sources, row["company"])
         if action == "skip":
             counts["skipped"] += 1
             _print(f"  - {_label(row)}: {why}")
@@ -561,18 +597,65 @@ def _run_plan(db: JobDB, plan: list, args, setup: dict, sources: dict) -> int:
             _print(f"  ↗ {_label(row)}: opened {apply.packet_for(row)}")
             _open_packet(row, applications / apply.packet_for(row))
             continue
-        out = apply.build(db, row, posting.lookup(sources, row["company"]), **setup)
+        if action == "fill" and person is not None:
+            filled = _fill(row, applications / apply.packet_for(row), entry, person)
+            continue
+        out = apply.build(db, row, entry, **setup)
         counts[out.status] += 1
         _print(_outcome_line(row, out))
         if out.status == "built" and args.open:
             _open_packet(row, applications / out.packet)
+        if out.status == "built" and person is not None:
+            filled = _fill(row, applications / out.packet, entry, person)
     opened = f", {counts['opened']} opened" if counts["opened"] else ""
     _print(
         f"Done: {counts['built']} built, {counts['failed']} failed, {counts['skipped']} skipped"
         f"{opened}. Review each packet's notes.md, submit it yourself, then run "
         "`job-scan update <id> --status applied`."
     )
-    return 1 if counts["failed"] else 0
+    return 1 if counts["failed"] else filled
+
+
+def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applicant) -> int:
+    """Fill the job's hosted form from its packet in a browser and hand it over: 0 when every
+    planned step ran, 1 when the page stopped it or the job can't be filled, 2 when no browser
+    starts."""
+    label = _label(row)
+    b = posting.board(row, entry)
+    if b is None or b.source.apply_page is None:
+        on = (b.source.name if b else row.get("source")) or "an unknown board"
+        _print(
+            f"  - {label}: --fill works on Greenhouse, Lever, Ashby and Workable forms, and "
+            f"this job is on {on}: use --open to open its apply page"
+        )
+        return 1
+    resume = folder / f"{folder.name}_Resume.docx"
+    if not resume.is_file():
+        _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
+        return 1
+    letter = folder / f"{folder.name}_Cover_Letter.docx"
+    fields = posting.form(b)
+    plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
+    url = b.source.apply_page(b.params, b.job.job_id)
+    _print(f"  ↗ {label}: filling {url} in a browser")
+    if fields is None:
+        _print(
+            "    The form couldn't be read first, so only the board's standard fields are tried."
+        )
+    if (folder / apply.ANSWERS).is_file():
+        _print(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+    try:
+        result = fill.run(
+            url,
+            plan,
+            profile_dir=fill.profile_dir(ROOT),
+            channel=os.environ.get("JOB_SCAN_BROWSER") or None,
+            say=_print,
+        )
+    except fill.FillError as e:
+        _print(f"error: {e}")
+        return 2
+    return 1 if result.stopped else 0
 
 
 def _outcome_line(row: dict, out: apply.Outcome) -> str:
@@ -897,6 +980,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--open", action="store_true", help="open each job's apply page and packet folder"
     )
     a.add_argument(
+        "--fill",
+        action="store_true",
+        help="then fill one job's Greenhouse, Lever, Ashby or Workable form in a browser from "
+        "applicant.yaml and the packet, stopping before Submit (needs the fill extra)",
+    )
+    a.add_argument(
         "--dry-run",
         action="store_true",
         help="show the jobs, packets and prompts; read, run and write nothing",
@@ -945,7 +1034,7 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument(
         "--sources", default="sources.yaml", help="company sources (default sources.yaml)"
     )
-    ad.set_defaults(func=cmd_add, rebuild=False, dry_run=False)
+    ad.set_defaults(func=cmd_add, rebuild=False, dry_run=False, fill=False)
 
     e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
     e.add_argument("file")
