@@ -1,17 +1,19 @@
-# job-scan
+# job-pipeline
 
 An application pipeline in two steps:
 
-1. `job-scan scan` searches a list of companies' career sites for early-career AI/ML roles
+1. `job-pipeline scan` searches a list of companies' career sites for early-career AI/ML roles
    (forward-deployed engineer first, then applied AI/ML, AI engineer, ML engineer, AI automation
    and similar) and adds each new match to a SQLite job database you track applications in.
-2. `job-scan apply` builds an application packet for the jobs you pick: an AI agent tailors
+2. `job-pipeline apply` builds an application packet for the jobs you pick: an AI agent tailors
    your resume, and a cover letter when the job asks for one, from your own prompts and resume
    sources. You review the packet and submit it yourself
-   ([why](#applying-job-scan-apply)).
+   ([why](#applying-job-pipeline-apply)).
 
-Found a job yourself? [`job-scan add`](#adding-a-job-yourself-job-scan-add) puts it in the same
-database and can build its packet straight away.
+Found a job yourself? [`job-pipeline add`](#adding-a-job-yourself-job-pipeline-add) puts it in the same
+database and can build its packet straight away. Rather click than type?
+[`job-pipeline ui`](#browsing-in-a-web-page-job-pipeline-ui) shows every job and command in a local web
+page, with an Apply button per job.
 
 How `scan` decides, per company:
 
@@ -67,32 +69,34 @@ uv sync --extra fill   # optional: Playwright, for `apply --fill`
 ## Use
 
 ```bash
-uv run job-scan check                      # every company in companies.md has a source?
-uv run job-scan scan                       # scan all unticked companies, add to the database
-uv run job-scan scan --only Anthropic Palantir --dry-run   # print matches, touch nothing
-uv run job-scan scan --category Defense --llm copilot
-uv run job-scan scan --rescan --llm none   # regex-only, re-check ticked companies too
-uv run job-scan probe greenhouse board=anthropic           # test one board mapping
+uv run job-pipeline check                      # every company in companies.md has a source?
+uv run job-pipeline scan                       # scan all unticked companies, add to the database
+uv run job-pipeline scan --only Anthropic Palantir --dry-run   # print matches, touch nothing
+uv run job-pipeline scan --category Defense --llm copilot
+uv run job-pipeline scan --rescan --llm none   # regex-only, re-check ticked companies too
+uv run job-pipeline probe greenhouse board=anthropic           # test one board mapping
 
-uv run job-scan list --status new          # jobs best first, with ids; filter --company/--category
-uv run job-scan list --max-per-company 3   # only each company's best 3
-uv run job-scan update 12 --status applied --network "Jane (alum)"   # submitted: today
-uv run job-scan export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
+uv run job-pipeline list --status new          # jobs best first, with ids; filter --company/--category
+uv run job-pipeline list --max-per-company 3   # only each company's best 3
+uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
+uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
 
-uv run job-scan add                        # enter one job, guided; offers to build its packet
-uv run job-scan add https://example.com/jobs/1 --apply   # from a link, then build the packet
-uv run job-scan add --file links.txt       # add every link in a file, one per line
+uv run job-pipeline add                        # enter one job, guided; offers to build its packet
+uv run job-pipeline add https://example.com/jobs/1 --apply   # from a link, then build the packet
+uv run job-pipeline add --file links.txt       # add every link in a file, one per line
 
-uv run job-scan apply 12 15                # build application packets for jobs 12 and 15
-uv run job-scan apply --top 3 --category FDE --dry-run   # which packets would be built
-uv run job-scan apply 12 --open            # open job 12's apply page and packet folder
-uv run job-scan apply 12 --fill            # fill job 12's form in a browser, stop before Submit
+uv run job-pipeline apply 12 15                # build application packets for jobs 12 and 15
+uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets would be built
+uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
+uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 
-uv run job-scan prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
+uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
+
+uv run job-pipeline ui                         # every job and command in a web page, Apply buttons
 ```
 
-`scan`, `list`, `export`, `add`, `apply` and `prefs build-commute` take `--prefs PATH` to use another
-prefs file; `export` also takes `--max-per-company`.
+`scan`, `list`, `export`, `add`, `apply`, `ui` and `prefs build-commute` take `--prefs PATH` to use
+another prefs file; `export` also takes `--max-per-company`.
 
 Example output:
 
@@ -118,7 +122,7 @@ one at the same company (it is only marked, never hidden), and `· packet <folde
 application packet `apply` built. `export` adds Where, Pay, Workplace, Clearance, Effort,
 Essays (blank when the form wasn't read), Packet and Variants columns.
 
-The database lives in the project folder (`jobs.db`, or `JOB_SCAN_DB`; a relative path is
+The database lives in the project folder (`jobs.db`, or `JOB_PIPELINE_DB`; a relative path is
 relative to the project, `--db` to the current folder). Before the first change each day
 (`scan`, `add`, `update`, `apply` or `import-xlsx`) it is copied to `runs/<date>/backup/`. `list`,
 `update`, `apply` and `export` never create a database, so a mistyped path is an error, not an
@@ -128,12 +132,43 @@ Each run writes `runs/<date>/<Company>.json` with the matches, every posting the
 filters dropped and why, and every rejected candidate with the model's reason, so you can audit
 what was filtered out.
 
-### Adding a job yourself (job-scan add)
+### Browsing in a web page (job-pipeline ui)
 
-`job-scan add` walks you through one job:
+`job-pipeline ui` serves a page on this computer (`http://127.0.0.1:8737/`, `--port` to change it,
+`--no-browser` to not open it) with three tabs:
+
+- **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
+  stored property as a column (status, category, where, pay, effort, materials, essays,
+  locations, variants, notes, …). Click a header to sort (Where sorts by how well the place
+  suits you, Pay by its annual USD minimum), filter by any text or by status, hide jobs your
+  prefs filter out, and show or hide columns. Click a cell to read all of it in the bar above
+  the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
+  similar to a better one start with ≈.
+- **Commands**: every `job-pipeline` command with what it does, its usage and each argument with
+  its default, read from the CLI itself so it never goes stale. You run these in a terminal.
+- **Runs**: each apply run the page started, with its output as it builds.
+
+Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
+run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
+one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
+`--optional-letters`, `--essays`, `--db`, `--prefs` and `--sources` (the agent is headless: `--interactive`
+needs a terminal). The job turns `ready` when its packet is built. **Open** opens a built
+packet's folder and apply page, like `apply --open`. Only `new` jobs can be built from the page;
+rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is also saved in
+`runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
+
+The page only answers requests to `127.0.0.1` or `localhost` on its own port, and only the page
+itself can start a build: it carries a secret token made each time `ui` starts, and requests
+from other sites are refused. Job titles and notes come from scraped postings and are always
+shown as text. The page reads the database and prefs again each time it loads, so Refresh
+shows changes made in a terminal meanwhile. It never creates a database.
+
+### Adding a job yourself (job-pipeline add)
+
+`job-pipeline add` walks you through one job:
 
 ```
-$ uv run job-scan add
+$ uv run job-pipeline add
 Link (or Enter to paste the posting): https://example.com/jobs/123
 Reading the posting...
 Company [Example AI]:
@@ -174,7 +209,7 @@ confirms these drafts, so each saved job is printed: check them with `list --sta
 that fails is reported and the rest still run, and the command then exits 1. Packets are built
 only with `--apply`.
 
-### Applying (job-scan apply)
+### Applying (job-pipeline apply)
 
 `apply` does everything up to the Submit button; you click it. No job board lets an applicant
 submit through an API: Greenhouse, Lever, Ashby, Workable, SmartRecruiters and Eightfold only
@@ -190,12 +225,12 @@ at a time:
 1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
    the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
    can't be read, that file is a stub: paste the posting into it and run `apply` again. On a
-   rerun job-scan refreshes its own unedited copy and keeps one you edited or pasted.
+   rerun job-pipeline refreshes its own unedited copy and keeps one you edited or pasted.
 2. **Check the application's rules.** A posting or form question that asks applicants not to
    use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
    and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
    A skipped job stays `new`, so `--top` picks it again next time: `update <id> --status
-   rejected` takes it off the list (or `--force` builds it). Boards whose form job-scan can't
+   rejected` takes it off the list (or `--force` builds it). Boards whose form job-pipeline can't
    read (Workday, `llm` and others) are noted as unchecked.
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
@@ -219,13 +254,13 @@ the draft's length counted against any word or character limit the question stat
 defaults to today).
 
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
-`tailor-resume` and `cover-letter`), found in `JOB_SCAN_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
+`tailor-resume` and `cover-letter`), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
 way a prompt-library MCP server finds them (Markdown files, by frontmatter `name` or file name,
 spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
-one of the prompts, or no folder at all, falls back to the generic one shipped with job-scan,
+one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. Both prompts and the agent's CLI are checked before any
-posting is read. Your resume sources come from `JOB_SCAN_RESUME_DIR` (default `resume/`).
+posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`).
 
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 
@@ -251,24 +286,26 @@ Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
 real run would stop on. `--open` opens a job's apply page and packet folder, after building it
-or straight away when it is already `ready` (`--rebuild` builds a `ready` job again).
+or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
+`http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
+an imported workbook) is skipped with a note, and just the folder opens.
 
 ### Filling the form (apply --fill)
 
 `apply 12 --fill` opens job 12's hosted application form in a visible browser, types in your
 details and the packet, and stops before Submit. It works on Greenhouse, Lever, Ashby and
-Workable forms, the ones job-scan reads with each field's own key; for any other board use
+Workable forms, the ones job-pipeline reads with each field's own key; for any other board use
 `--open`. Like `--open`, it builds a `new` job's packet first and fills a `ready` one straight
 away. One job per run.
 
 Setup, once: `uv sync --extra fill` (Playwright is an optional extra; with pip,
-`pip install 'job-scan[fill]'`). It uses Chrome, else Edge, else Playwright's own Chromium
-(`uv run playwright install chromium`); `JOB_SCAN_BROWSER` (`chrome`, `msedge` or `chromium`)
+`pip install 'job-pipeline[fill]'`). It uses Chrome, else Edge, else Playwright's own Chromium
+(`uv run playwright install chromium`); `JOB_PIPELINE_BROWSER` (`chrome`, `msedge` or `chromium`)
 picks one. The browser runs on its own profile in `browser-profile/` (or
-`JOB_SCAN_BROWSER_PROFILE`), so a board you sign in to stays signed in there and your everyday
+`JOB_PIPELINE_BROWSER_PROFILE`), so a board you sign in to stays signed in there and your everyday
 browser is never touched.
 
-Your details go in `applicant.yaml` in the project (or `JOB_SCAN_APPLICANT`), which is
+Your details go in `applicant.yaml` in the project (or `JOB_PIPELINE_APPLICANT`), which is
 gitignored. Only what you state is filled:
 
 ```yaml
@@ -314,8 +351,8 @@ profile, Playwright or browser).
 ### Preferences (prefs.yaml)
 
 Optional. Without a prefs file nothing is filtered and jobs rank FDE first. The file is
-`--prefs PATH` (relative to the current folder), else `JOB_SCAN_PREFS` (relative to the
-project), else `prefs.yaml` in the project; a file named by `--prefs` or `JOB_SCAN_PREFS` must
+`--prefs PATH` (relative to the current folder), else `JOB_PIPELINE_PREFS` (relative to the
+project), else `prefs.yaml` in the project; a file named by `--prefs` or `JOB_PIPELINE_PREFS` must
 exist. A mistyped key, or a place not written as `City, ST`, is an error that names the problem.
 
 ```yaml
@@ -333,7 +370,7 @@ filters:
   active_clearance: true   # drop jobs that need an active security clearance at start
 rank: [location, fde, comp, effort]   # default: [fde]
 comp_band: 10000           # pay in the same $10K band counts as equal
-apply:                     # prompts `job-scan apply` runs, by name (these are the defaults)
+apply:                     # prompts `job-pipeline apply` runs, by name (these are the defaults)
   resume_prompt: tailor-resume
   letter_prompt: cover-letter
 ```
@@ -368,7 +405,7 @@ answer doesn't validate. Check the tiers by hand afterwards.
 
 ### The job database
 
-One `jobs` table. Scans fill in the posting; you record progress with `job-scan update`.
+One `jobs` table. Scans fill in the posting; you record progress with `job-pipeline update`.
 
 | Field | Value |
 | --- | --- |
@@ -399,8 +436,8 @@ or `-v3` copy is kept in `runs/<date>/backup/` first. Rescanning a job whose for
 Run once, with the workbook closed in Excel:
 
 ```bash
-uv run job-scan import-xlsx "path/to/Job Search Log.xlsx"            # copy every row in
-uv run job-scan import-xlsx "path/to/Job Search Log.xlsx" --delete   # ...then delete it
+uv run job-pipeline import-xlsx "path/to/Job Search Log.xlsx"            # copy every row in
+uv run job-pipeline import-xlsx "path/to/Job Search Log.xlsx" --delete   # ...then delete it
 ```
 
 Nothing in the workbook is dropped:
@@ -427,17 +464,17 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 - `companies.md` — the checklist of companies, grouped by heading.
 - `sources.yaml` — how to fetch each company: `source` plus its parameters, `ai_native`, and
   for `source: llm` a `careers_url` and `hint`. Add a company by adding it to both; confirm the
-  mapping with `job-scan probe`.
+  mapping with `job-pipeline probe`.
 - `prefs.yaml` — your home, commute tiers, filters, rank order and apply prompts (optional, see
   [Preferences](#preferences-prefsyaml)).
 - `resume/` — your resume sources for `apply` (a `template.docx` layout and Markdown files with
-  your experience, courses and profile), or `JOB_SCAN_RESUME_DIR`.
+  your experience, courses and profile), or `JOB_PIPELINE_RESUME_DIR`.
 - `applications/` — the packets `apply` builds, one folder per job (gitignored), or
-  `JOB_SCAN_APPLICATIONS`.
+  `JOB_PIPELINE_APPLICATIONS`.
 - `applicant.yaml` — your details for `apply --fill` (gitignored, see
-  [Filling the form](#filling-the-form-apply---fill)), or `JOB_SCAN_APPLICANT`.
+  [Filling the form](#filling-the-form-apply---fill)), or `JOB_PIPELINE_APPLICANT`.
 - `browser-profile/` — the browser profile `apply --fill` uses (gitignored), or
-  `JOB_SCAN_BROWSER_PROFILE`.
+  `JOB_PIPELINE_BROWSER_PROFILE`.
 
 ## Develop
 

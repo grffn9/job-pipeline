@@ -1,5 +1,5 @@
 """Prompt files for the apply agent, read and filled in exactly as the prompt-library MCP
-server does, so a prompt behaves the same whether you run it by hand or job-scan runs it."""
+server does, so a prompt behaves the same whether you run it by hand or job-pipeline runs it."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class Prompt:
     path: Path
     body: str
     arguments: tuple[Argument, ...]
-    bundled: bool = False  # shipped with job-scan rather than found in your prompts folder
+    bundled: bool = False  # shipped with job-pipeline rather than found in your prompts folder
 
 
 def load(path: Path, bundled: bool = False) -> Prompt:
@@ -107,8 +107,8 @@ def _scan(folder: Path, bundled: bool) -> tuple[dict[str, Prompt], dict[str, Pro
 
 
 def bundled_prompts() -> dict[str, Prompt]:
-    """The generic prompts shipped with job-scan, for when you have no prompt library."""
-    with resources.as_file(resources.files("job_scan") / "prompt_files") as folder:
+    """The generic prompts shipped with job-pipeline, for when you have no prompt library."""
+    with resources.as_file(resources.files("job_pipeline") / "prompt_files") as folder:
         return scan(folder, bundled=True)
 
 
@@ -121,7 +121,7 @@ def find(name: str, folder: Path | None) -> Prompt:
         if not folder.is_dir():
             what = "isn't a folder" if folder.exists() else "doesn't exist"
             raise PromptError(
-                f"the prompts folder {folder} {what} (JOB_SCAN_PROMPTS_DIR or PROMPTS_DIR)"
+                f"the prompts folder {folder} {what} (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)"
             )
         found, failed = _scan(folder, bundled=False)
         if prompt := found.get(name):
@@ -132,11 +132,11 @@ def find(name: str, folder: Path | None) -> Prompt:
     if prompt := shipped.get(name):
         return prompt
     if folder is None:
-        where = "no prompts folder set (JOB_SCAN_PROMPTS_DIR or PROMPTS_DIR)"
+        where = "no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)"
     else:
         where = f"it isn't in {folder}"
     raise PromptError(
-        f"No prompt named '{name}': {where}, and job-scan's bundled prompts are "
+        f"No prompt named '{name}': {where}, and job-pipeline's bundled prompts are "
         f"{', '.join(sorted(shipped)) or 'missing'}"
     )
 
@@ -153,10 +153,10 @@ def render(prompt: Prompt, values: Mapping[str, str] | None = None) -> str:
 
 
 def prompts_dir(root: Path, environ: Mapping[str, str] | None = None) -> Path | None:
-    """Your prompts folder: JOB_SCAN_PROMPTS_DIR, else PROMPTS_DIR (the prompt server's own
+    """Your prompts folder: JOB_PIPELINE_PROMPTS_DIR, else PROMPTS_DIR (the prompt server's own
     setting), relative to the project unless absolute. None when neither is set."""
     env = os.environ if environ is None else environ
-    for var in ("JOB_SCAN_PROMPTS_DIR", "PROMPTS_DIR"):
+    for var in ("JOB_PIPELINE_PROMPTS_DIR", "PROMPTS_DIR"):
         if value := (env.get(var) or "").strip():
             return root / Path(value).expanduser()
     return None

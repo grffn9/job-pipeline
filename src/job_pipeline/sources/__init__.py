@@ -18,7 +18,7 @@ give it, or None when the link isn't one of this board's postings. site_link() d
 for a link on the company's own site, from its query and the company's sources.yaml entry.
 apply_page() gives the address of a posting's hosted application form, where the keys form()
 returns name its fields (as element ids or names), for `apply --fill`; None for boards whose
-form job-scan can't read.
+form job-pipeline can't read.
 """
 
 from __future__ import annotations

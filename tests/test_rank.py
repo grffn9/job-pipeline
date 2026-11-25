@@ -2,11 +2,11 @@ import random
 
 import pytest
 
-from job_scan.comp import Pay
-from job_scan.db import JobDB
-from job_scan.models import Job
-from job_scan.prefs import Prefs
-from job_scan.rank import effort, rank_rows, record, similar_to, sort_key, summary
+from job_pipeline.comp import Pay
+from job_pipeline.db import JobDB
+from job_pipeline.models import Job
+from job_pipeline.prefs import Prefs
+from job_pipeline.rank import effort, rank_rows, record, similar_to, sort_key, summary
 
 COMMUTE = (("A", ("Portsmouth, NH",)), ("B", ("Boston, MA",)))
 

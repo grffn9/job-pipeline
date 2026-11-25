@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import fill
-from job_scan.applicant import Applicant
-from job_scan.forms import Field
+from job_pipeline import fill
+from job_pipeline.applicant import Applicant
+from job_pipeline.forms import Field
 
 pytest.importorskip("playwright.sync_api")
 

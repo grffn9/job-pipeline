@@ -1,4 +1,4 @@
-"""Enter a job by hand for `job-scan add`: check what was typed and read its posting."""
+"""Enter a job by hand for `job-pipeline add`: check what was typed and read its posting."""
 
 from __future__ import annotations
 
@@ -7,10 +7,9 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from . import comp, llm, match, posting
-from .apply import MIN_POSTING
+from .apply import MIN_POSTING, is_web_link
 from .db import parse_date
 from .models import Job
 from .sources import parse_link
@@ -27,21 +26,11 @@ def interactive() -> bool:
     return sys.stdin.isatty()
 
 
-def _is_web_address(link: str) -> bool:
-    if any(ch.isspace() or ord(ch) < 32 for ch in link):
-        return False
-    try:
-        parts = urlsplit(link)
-        return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
-    except ValueError:  # e.g. a malformed [IPv6] host
-        return False
-
-
 def clean_link(text: str | None) -> str:
     """The link without surrounding space, "" for none. Only web addresses are accepted: apply
     fetches this link and opens it in the browser, so a file: or script link must not get in."""
     link = (text or "").strip()
-    if link and not _is_web_address(link):
+    if link and not is_web_link(link):
         raise EntryError(f"Not a web link: {link!r} (it should start with http:// or https://)")
     return link
 
@@ -291,12 +280,12 @@ def from_link(
     found = read_link(link, listings)
     text = found.text
     if not text:
-        raise EntryError("couldn't read the posting: run `job-scan add` on it to paste it")
+        raise EntryError("couldn't read the posting: run `job-pipeline add` on it to paste it")
     try:
         job, note = draft(link, text, backend, found.listed)
     except llm.NotAPosting:
         raise EntryError("the page doesn't look like a job posting") from None
     if not (job.company and job.title):
         why = f" ({note})" if note else ""
-        raise EntryError(f"no company and title found{why}: run `job-scan add` on it")
+        raise EntryError(f"no company and title found{why}: run `job-pipeline add` on it")
     return Entry(job, text, fetched=True)

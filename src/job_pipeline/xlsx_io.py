@@ -84,7 +84,7 @@ def _text(v) -> str:
 
 
 def _category_from_notes(notes: str) -> str:
-    """job-scan wrote notes as "★ FDE · NYC · ..."; recover the leading category."""
+    """job-pipeline wrote notes as "★ FDE · NYC · ..."; recover the leading category."""
     head = re.sub(r"^★\s*", "", notes.split(" · ", 1)[0]).strip()
     return head if head in CATEGORIES else ""
 
@@ -442,7 +442,7 @@ EXPORT_COLUMNS = [
     ("Deadline", "deadline"),
     ("Materials Needed to apply", "materials"),
     ("Status", "status"),
-    ("Packet", "packet"),  # folder name inside the applications folder (job-scan apply)
+    ("Packet", "packet"),  # folder name inside the applications folder (job-pipeline apply)
     ("Date Application Submitted", "submitted"),
     ("Network?", "network"),
     ("Date of Interview", "interview"),

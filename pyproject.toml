@@ -1,5 +1,5 @@
 [project]
-name = "job-scan"
+name = "job-pipeline"
 version = "0.1.0"
 description = "Scan company career sites for AI/ML and forward-deployed roles and track them in a job database."
 readme = "README.md"
@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.scripts]
-job-scan = "job_scan.cli:main"
+job-pipeline = "job_pipeline.cli:main"
 
 [project.optional-dependencies]
 fill = [

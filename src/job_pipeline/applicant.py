@@ -46,10 +46,10 @@ class Applicant:
 
 
 def profile_path(root: Path, environ: Mapping[str, str] | None = None) -> Path:
-    """JOB_SCAN_APPLICANT (relative to the project unless absolute), else applicant.yaml in the
+    """JOB_PIPELINE_APPLICANT (relative to the project unless absolute), else applicant.yaml in the
     project."""
     env = os.environ if environ is None else environ
-    value = (env.get("JOB_SCAN_APPLICANT") or "").strip()
+    value = (env.get("JOB_PIPELINE_APPLICANT") or "").strip()
     return root / Path(value).expanduser() if value else root / "applicant.yaml"
 
 

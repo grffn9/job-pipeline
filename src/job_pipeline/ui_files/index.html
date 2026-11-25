@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="job-pipeline-token" content="{{TOKEN}}">
+  <title>job-pipeline</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <span class="brand">job-pipeline</span>
+    <nav class="tabs" role="tablist" aria-label="Views">
+      <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="true">
+        Jobs <span class="count" id="jobs-count"></span>
+      </button>
+      <button type="button" role="tab" id="tab-btn-commands" data-tab="commands" aria-selected="false">
+        Commands <span class="count" id="commands-count"></span>
+      </button>
+      <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false">
+        Runs <span class="count" id="runs-count"></span>
+      </button>
+    </nav>
+    <span class="db" id="db-path"></span>
+  </header>
+
+  <div class="banner" id="banner" role="alert" hidden>
+    <span id="banner-text"></span>
+    <button type="button" id="banner-close" aria-label="Dismiss">×</button>
+  </div>
+
+  <main>
+    <section class="tab" id="tab-jobs" role="tabpanel" aria-labelledby="tab-btn-jobs">
+      <div class="toolbar">
+        <input type="search" id="search" placeholder="Filter every column…" aria-label="Filter jobs">
+        <div class="chips" id="status-chips" role="group" aria-label="Status"></div>
+        <label class="toggle"><input type="checkbox" id="hide-filtered"> Hide filtered out</label>
+        <span class="spacer"></span>
+        <details class="menu" id="columns-menu">
+          <summary>Columns</summary>
+          <div class="menu-body">
+            <div class="menu-actions">
+              <button type="button" id="columns-all">Show all</button>
+              <button type="button" id="columns-reset">Reset</button>
+            </div>
+            <div id="column-toggles"></div>
+          </div>
+        </details>
+        <button type="button" id="refresh">Refresh</button>
+        <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
+      </div>
+      <div class="formula-bar" aria-live="polite">
+        <span class="cell-ref" id="cell-ref">—</span>
+        <span class="fx">fx</span>
+        <span class="cell-value" id="cell-value"></span>
+      </div>
+      <div class="grid-wrap" id="grid-wrap" tabindex="0" aria-label="Jobs table">
+        <table class="grid" id="grid">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <footer class="statusbar">
+        <span id="status-left"></span>
+        <span class="apply-cmd" id="status-right"></span>
+      </footer>
+    </section>
+
+    <section class="tab" id="tab-commands" role="tabpanel" aria-labelledby="tab-btn-commands" hidden>
+      <div class="commands">
+        <nav class="command-index" id="command-index" aria-label="Commands"></nav>
+        <div class="command-list" id="command-list"></div>
+      </div>
+    </section>
+
+    <section class="tab" id="tab-runs" role="tabpanel" aria-labelledby="tab-btn-runs" hidden>
+      <div class="runs" id="run-list"></div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

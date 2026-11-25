@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import fill
-from job_scan.applicant import Applicant
-from job_scan.fill import Step
-from job_scan.forms import Field
+from job_pipeline import fill
+from job_pipeline.applicant import Applicant
+from job_pipeline.fill import Step
+from job_pipeline.forms import Field
 
 RESUME = Path("p/1_Acme_Engineer_Resume.docx")
 LETTER = Path("p/1_Acme_Engineer_Cover_Letter.docx")
@@ -296,13 +296,13 @@ def test_playwright_is_an_optional_extra_not_a_core_dependency():
     assert [d for d in project["optional-dependencies"]["fill"] if d.startswith("playwright")]
 
 
-def test_job_scan_runs_without_playwright():
+def test_job_pipeline_runs_without_playwright():
     import subprocess
     import sys
 
     code = (
         "import sys; sys.modules['playwright'] = None; sys.modules['playwright.sync_api'] = None\n"
-        "from job_scan import cli, fill\n"
+        "from job_pipeline import cli, fill\n"
         "try:\n    fill.check()\nexcept fill.FillError as e:\n    print(e)\n"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)

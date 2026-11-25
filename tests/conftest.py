@@ -1,17 +1,17 @@
 import pytest
 
-from job_scan import cli
+from job_pipeline import cli
 
 
 @pytest.fixture(autouse=True)
 def empty_prefs(tmp_path_factory, monkeypatch):
-    """Point JOB_SCAN_PREFS at an empty prefs file so no test reads the real prefs.yaml.
+    """Point JOB_PIPELINE_PREFS at an empty prefs file so no test reads the real prefs.yaml.
 
     The file lives in its own temp folder, so tests that own tmp_path see nothing extra there.
     """
     path = tmp_path_factory.mktemp("prefs") / "prefs.yaml"
     path.write_text("", encoding="utf-8")
-    monkeypatch.setenv("JOB_SCAN_PREFS", str(path))
+    monkeypatch.setenv("JOB_PIPELINE_PREFS", str(path))
     return path
 
 
@@ -24,14 +24,14 @@ def isolated_root(tmp_path_factory, monkeypatch):
     root = tmp_path_factory.mktemp("root")
     monkeypatch.setattr(cli, "ROOT", root)
     for var in (
-        "JOB_SCAN_DB",
-        "JOB_SCAN_PROMPTS_DIR",
+        "JOB_PIPELINE_DB",
+        "JOB_PIPELINE_PROMPTS_DIR",
         "PROMPTS_DIR",
-        "JOB_SCAN_RESUME_DIR",
-        "JOB_SCAN_APPLICATIONS",
-        "JOB_SCAN_APPLICANT",
-        "JOB_SCAN_BROWSER",
-        "JOB_SCAN_BROWSER_PROFILE",
+        "JOB_PIPELINE_RESUME_DIR",
+        "JOB_PIPELINE_APPLICATIONS",
+        "JOB_PIPELINE_APPLICANT",
+        "JOB_PIPELINE_BROWSER",
+        "JOB_PIPELINE_BROWSER_PROFILE",
     ):
         monkeypatch.delenv(var, raising=False)
     return root

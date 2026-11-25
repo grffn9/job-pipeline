@@ -1,0 +1,751 @@
+// job-pipeline ui: the Jobs, Commands and Runs tabs. Job data comes from scraped postings, so it
+// is only ever set as text (textContent, attributes), never parsed as markup.
+"use strict";
+
+const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
+const HIDDEN_KEY = "job-pipeline.hidden-columns";
+const NUMERIC = new Set(["rank", "id", "effort", "essays", "similar_to"]);
+const WEB_LINK = /^https?:\/\/\S+$/i;
+const POLL_ACTIVE = 2000;
+const POLL_IDLE = 10000;
+
+const state = {
+  columns: [],
+  jobs: [],
+  statuses: [],
+  applyCommand: "",
+  sort: null, // {key, dir: 1 | -1}; null = rank order
+  query: "",
+  statusFilter: new Set(),
+  hideFiltered: false,
+  hidden: loadHidden(),
+  selected: new Set(),
+  active: new Map(), // job id -> "queued" | "running"
+  runsSeen: "",
+  cell: null, // {id, key}: the selected cell
+  visible: [], // jobs shown, in order
+  shown: [], // columns shown, in order
+};
+
+const $ = (sel) => document.querySelector(sel);
+
+// --- helpers ---
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const c of children.flat()) {
+    if (c !== null && c !== undefined && c !== false) node.append(c);
+  }
+  return node;
+}
+
+async function api(path, body) {
+  const opts =
+    body === undefined
+      ? {}
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Job-Pipeline-Token": TOKEN },
+          body: JSON.stringify(body),
+        };
+  const resp = await fetch(path, opts);
+  let data = {};
+  try {
+    data = await resp.json();
+  } catch {
+    // not JSON: the status line says what happened
+  }
+  if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
+  return data;
+}
+
+function loadHidden() {
+  try {
+    const list = JSON.parse(localStorage.getItem(HIDDEN_KEY) || "[]");
+    return new Set(Array.isArray(list) ? list : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveHidden() {
+  localStorage.setItem(HIDDEN_KEY, JSON.stringify([...state.hidden]));
+}
+
+function showError(message) {
+  $("#banner-text").textContent = message;
+  $("#banner").hidden = false;
+}
+
+let toastTimer;
+function toast(message) {
+  const box = $("#toast");
+  box.textContent = message;
+  box.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (box.hidden = true), 4000);
+}
+
+function letter(i) {
+  let s = "";
+  for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+    s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+  }
+  return s;
+}
+
+function plural(n, one, many = one + "s") {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function clock(seconds) {
+  return seconds ? new Date(seconds * 1000).toLocaleTimeString() : "";
+}
+
+function duration(run) {
+  if (!run.started) return "";
+  const end = run.ended || Date.now() / 1000;
+  const s = Math.max(0, Math.round(end - run.started));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+// --- cell values ---
+
+function variantText(v, withLink) {
+  const parts = [v.title, v.location];
+  if (withLink) parts.push(v.url);
+  return parts.filter(Boolean).join(" — ") || v.url || "";
+}
+
+function display(job, key, full = false) {
+  const v = job[key];
+  switch (key) {
+    case "locations":
+    case "countries":
+      return (v || []).join("; ");
+    case "variants":
+      return (v || []).map((x) => variantText(x, full)).join("; ");
+    case "form_read":
+      return v ? "Yes" : "No";
+    case "essays":
+      return job.form_read ? String(v ?? "") : "";
+    case "similar_to":
+      return v ? `#${v}` : "";
+  }
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+function sortValue(job, key) {
+  if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
+  if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
+  if (key === "essays") return job.form_read ? job.essays : null;
+  if (NUMERIC.has(key)) return job[key] ?? null;
+  const text = display(job, key);
+  return text === "" ? null : text.toLowerCase();
+}
+
+function compare(a, b) {
+  const { key, dir } = state.sort;
+  const x = sortValue(a, key);
+  const y = sortValue(b, key);
+  if (x === null || y === null) return (x === null) - (y === null) || a.rank - b.rank;
+  const c =
+    typeof x === "number" && typeof y === "number"
+      ? x - y
+      : String(x).localeCompare(String(y), undefined, { numeric: true });
+  return c * dir || a.rank - b.rank;
+}
+
+function canSelect(job) {
+  return job.can_apply && !state.active.has(job.id);
+}
+
+// --- the Jobs tab ---
+
+function visibleJobs() {
+  const q = state.query.trim().toLowerCase();
+  let rows = state.jobs.filter(
+    (j) =>
+      (state.statusFilter.size === 0 || state.statusFilter.has(j.status)) &&
+      (!state.hideFiltered || !j.filtered) &&
+      (!q || state.columns.some((c) => display(j, c.key, true).toLowerCase().includes(q))),
+  );
+  if (state.sort) rows = [...rows].sort(compare);
+  return rows;
+}
+
+function renderGrid() {
+  state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
+  state.visible = visibleJobs();
+  const cols = state.shown;
+  const letters = el(
+    "tr",
+    { class: "letters" },
+    el("th", { class: "corner sticky-0" }),
+    el("th", { class: "sticky-1" }),
+    el("th", { class: "sticky-2" }),
+    cols.map((c, i) => el("th", { text: letter(i) })),
+  );
+  const heads = el(
+    "tr",
+    { class: "heads" },
+    el("th", { class: "corner sticky-0", text: "#" }),
+    el("th", { class: "sticky-1 center" }, selectAllBox()),
+    el("th", { class: "sticky-2", text: "Apply" }),
+    cols.map(headerCell),
+  );
+  $("#grid thead").replaceChildren(letters, heads);
+  const body = state.visible.map((job, i) => rowFor(job, i, cols));
+  if (!body.length) {
+    const text = state.jobs.length
+      ? "No jobs match these filters."
+      : "No jobs yet: run job-pipeline scan, or add one with job-pipeline add.";
+    body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
+  }
+  $("#grid tbody").replaceChildren(...body);
+  renderChips();
+  renderStatus();
+  showCell();
+}
+
+function selectAllBox() {
+  const selectable = state.visible.filter(canSelect);
+  const box = el("input", {
+    type: "checkbox",
+    id: "select-all",
+    "aria-label": "Select every new job shown",
+    title: "Select every new job shown",
+    disabled: selectable.length === 0,
+    checked: selectable.length > 0 && selectable.every((j) => state.selected.has(j.id)),
+    onchange: (e) => {
+      for (const j of selectable) {
+        if (e.target.checked) state.selected.add(j.id);
+        else state.selected.delete(j.id);
+      }
+      for (const b of document.querySelectorAll("#grid tbody input[type=checkbox]")) {
+        b.checked = state.selected.has(Number(b.dataset.id));
+      }
+      renderStatus();
+    },
+  });
+  return box;
+}
+
+function headerCell(col) {
+  const on = state.sort && state.sort.key === col.key;
+  const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
+  return el(
+    "th",
+    { "aria-sort": on ? (state.sort.dir === 1 ? "ascending" : "descending") : "none" },
+    el("button", {
+      type: "button",
+      class: "sort",
+      title: `Sort by ${col.label} (again: reverse, then rank order)`,
+      text: col.label + arrow,
+      onclick: () => cycleSort(col.key),
+    }),
+  );
+}
+
+function cycleSort(key) {
+  if (!state.sort || state.sort.key !== key) state.sort = { key, dir: 1 };
+  else if (state.sort.dir === 1) state.sort = { key, dir: -1 };
+  else state.sort = null;
+  renderGrid();
+}
+
+function rowFor(job, i, cols) {
+  const classes = [job.filtered ? "dim" : "", job.similar_to ? "similar" : ""].filter(Boolean);
+  const tr = el("tr", { class: classes.join(" ") || undefined, "data-id": job.id });
+  if (job.filtered) tr.title = `Filtered out by your prefs: ${job.filtered}`;
+  const box = el("input", {
+    type: "checkbox",
+    "data-id": job.id,
+    "aria-label": `Select #${job.id}`,
+    disabled: !canSelect(job),
+    checked: state.selected.has(job.id),
+    onchange: (e) => {
+      if (e.target.checked) state.selected.add(job.id);
+      else state.selected.delete(job.id);
+      renderStatus();
+    },
+  });
+  tr.append(
+    el("td", { class: "rownum sticky-0", text: String(i + 1) }),
+    el("td", { class: "sticky-1 center" }, box),
+    el("td", { class: "sticky-2 actions" }, actionsFor(job)),
+  );
+  cols.forEach((col, ci) => tr.append(cellFor(job, col, ci)));
+  return tr;
+}
+
+function actionsFor(job) {
+  const run = state.active.get(job.id);
+  const out = [];
+  if (run) {
+    out.push(el("span", { class: `badge ${run}`, text: run === "running" ? "Building…" : "Queued" }));
+  } else {
+    const why = job.can_apply ? "" : applyBlocked(job);
+    out.push(
+      el("button", {
+        type: "button",
+        class: "apply",
+        disabled: !job.can_apply,
+        title: why || `Build this job's application packet: ${applyLine([job.id])}`,
+        text: "Apply",
+        onclick: () => applyTo([job]),
+      }),
+    );
+  }
+  if (job.can_open) {
+    out.push(
+      el("button", {
+        type: "button",
+        class: "open",
+        title: "Open its apply page and packet folder",
+        text: "Open",
+        onclick: () => openPacket(job),
+      }),
+    );
+  }
+  return out;
+}
+
+function applyBlocked(job) {
+  if (job.status === "ready") return "Its packet is built: Open it, review it and submit it";
+  return `Status is ${job.status}: only new jobs are built`;
+}
+
+function cellFor(job, col, ci) {
+  const text = display(job, col.key);
+  const classes = [`c-${col.key}`];
+  if (NUMERIC.has(col.key)) classes.push("num");
+  if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
+  const td = el("td", { class: classes.join(" "), "data-col": ci });
+  const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
+  if (link && text) {
+    td.append(el("a", { href: job.url, target: "_blank", rel: "noopener noreferrer", text }));
+  } else if (col.key === "status") {
+    td.append(el("span", { class: `pill s-${job.status}`, text }));
+  } else {
+    td.textContent = text;
+  }
+  if (text) td.title = display(job, col.key, true);
+  return td;
+}
+
+function renderChips() {
+  const counts = new Map();
+  for (const j of state.jobs) counts.set(j.status, (counts.get(j.status) || 0) + 1);
+  const chip = (label, value, n) =>
+    el("button", {
+      type: "button",
+      class: "chip",
+      "aria-pressed": String(value === null ? state.statusFilter.size === 0 : state.statusFilter.has(value)),
+      text: `${label} ${n}`,
+      onclick: () => {
+        if (value === null) state.statusFilter.clear();
+        else if (state.statusFilter.has(value)) state.statusFilter.delete(value);
+        else state.statusFilter.add(value);
+        renderGrid();
+      },
+    });
+  const statuses = [...state.statuses, ...[...counts.keys()].filter((s) => !state.statuses.includes(s))];
+  $("#status-chips").replaceChildren(
+    chip("All", null, state.jobs.length),
+    ...statuses.filter((s) => counts.get(s)).map((s) => chip(s, s, counts.get(s))),
+  );
+}
+
+function renderStatus() {
+  const picked = [...state.selected].filter((id) => state.jobs.some((j) => j.id === id && canSelect(j)));
+  state.selected = new Set(picked);
+  const button = $("#apply-selected");
+  button.disabled = picked.length === 0;
+  button.textContent = picked.length ? `Apply to ${plural(picked.length, "job")}` : "Apply to selected";
+  const all = $("#select-all");
+  if (all) {
+    const selectable = state.visible.filter(canSelect);
+    all.checked = selectable.length > 0 && selectable.every((j) => state.selected.has(j.id));
+  }
+  const hiddenCols = state.columns.length - state.shown.length;
+  $("#status-left").textContent =
+    `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
+    (picked.length ? ` · ${picked.length} selected` : "") +
+    (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "");
+  $("#status-right").textContent = state.applyCommand ? `Apply runs: ${state.applyCommand}` : "";
+  $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
+}
+
+function renderColumnToggles() {
+  $("#column-toggles").replaceChildren(
+    ...state.columns.map((col) =>
+      el(
+        "label",
+        { class: "toggle" },
+        el("input", {
+          type: "checkbox",
+          checked: !state.hidden.has(col.key),
+          onchange: (e) => {
+            if (e.target.checked) state.hidden.delete(col.key);
+            else state.hidden.add(col.key);
+            saveHidden();
+            renderGrid();
+          },
+        }),
+        ` ${col.label}`,
+      ),
+    ),
+  );
+}
+
+// --- the selected cell, Excel's formula bar ---
+
+function cellAt(target) {
+  const td = target.closest("td[data-col]");
+  const tr = td && td.closest("tr[data-id]");
+  if (!td || !tr) return null;
+  return { id: Number(tr.dataset.id), key: state.shown[Number(td.dataset.col)].key };
+}
+
+function selectCell(cell, scroll = false) {
+  state.cell = cell;
+  for (const td of document.querySelectorAll("#grid td.sel")) td.classList.remove("sel");
+  const td = cellElement(cell);
+  if (td) {
+    td.classList.add("sel");
+    if (scroll) td.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  showCell();
+}
+
+function cellElement(cell) {
+  if (!cell) return null;
+  const ci = state.shown.findIndex((c) => c.key === cell.key);
+  const tr = document.querySelector(`#grid tr[data-id="${cell.id}"]`);
+  return ci < 0 || !tr ? null : tr.querySelector(`td[data-col="${ci}"]`);
+}
+
+function showCell() {
+  const cell = state.cell;
+  const job = cell && state.jobs.find((j) => j.id === cell.id);
+  const col = cell && state.columns.find((c) => c.key === cell.key);
+  if (!job || !col) {
+    $("#cell-ref").textContent = "—";
+    $("#cell-value").textContent = "Click a cell to see all of it here.";
+    $("#cell-value").classList.add("muted");
+    return;
+  }
+  const row = state.visible.indexOf(job) + 1;
+  const ci = state.shown.indexOf(col);
+  const ref = ci >= 0 && row > 0 ? `${letter(ci)}${row} · ` : "";
+  $("#cell-ref").textContent = `${ref}#${job.id} ${col.label}`;
+  $("#cell-value").textContent = display(job, col.key, true);
+  $("#cell-value").classList.remove("muted");
+}
+
+function moveCell(dRow, dCol) {
+  if (!state.visible.length || !state.shown.length) return;
+  let r = 0;
+  let c = 0;
+  if (state.cell) {
+    r = Math.max(0, state.visible.findIndex((j) => j.id === state.cell.id));
+    c = Math.max(0, state.shown.findIndex((x) => x.key === state.cell.key));
+    r = Math.min(state.visible.length - 1, Math.max(0, r + dRow));
+    c = Math.min(state.shown.length - 1, Math.max(0, c + dCol));
+  }
+  selectCell({ id: state.visible[r].id, key: state.shown[c].key }, true);
+}
+
+// --- actions ---
+
+function applyLine(ids) {
+  return state.applyCommand.replace(" ID ", ` ${ids.join(" ")} `).replace(/ ID$/, ` ${ids.join(" ")}`);
+}
+
+async function applyTo(jobs) {
+  const ids = jobs.map((j) => j.id);
+  const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
+  if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
+  const ok = window.confirm(
+    `Build ${ids.length === 1 ? "an application packet" : `${ids.length} application packets`} for:\n\n` +
+      `${names.join("\n")}\n\nThis runs in the background, one packet at a time:\n${applyLine(ids)}\n\n` +
+      "Each takes minutes and uses your agent's plan. You review and submit each one yourself.",
+  );
+  if (!ok) return;
+  try {
+    const { run } = await api("/api/apply", { ids });
+    ids.forEach((id) => state.selected.delete(id));
+    toast(`Queued run #${run.id} for ${ids.map((id) => `#${id}`).join(", ")}`);
+    await refreshRuns();
+  } catch (e) {
+    showError(`Couldn't start apply: ${e.message}`);
+  }
+}
+
+async function openPacket(job) {
+  try {
+    await api("/api/open", { id: job.id });
+    toast(`Opened #${job.id}'s packet folder${WEB_LINK.test(job.url || "") ? " and apply page" : ""}`);
+  } catch (e) {
+    showError(`Couldn't open #${job.id}: ${e.message}`);
+  }
+}
+
+// --- loading ---
+
+async function loadJobs() {
+  try {
+    const data = await api("/api/jobs");
+    const first = !state.columns.length;
+    Object.assign(state, {
+      columns: data.columns,
+      jobs: data.jobs,
+      statuses: data.statuses,
+      applyCommand: data.apply_command,
+    });
+    $("#db-path").textContent = data.database;
+    $("#db-path").title = `Job database: ${data.database}`;
+    if (first) renderColumnToggles();
+    $("#banner").hidden = true;
+    renderGrid();
+  } catch (e) {
+    showError(`Couldn't load jobs: ${e.message}`);
+  }
+}
+
+async function refreshRuns() {
+  const { runs } = await api("/api/runs");
+  const active = new Map();
+  for (const run of runs) {
+    if (run.state === "queued" || run.state === "running") {
+      for (const id of run.ids) active.set(id, run.state);
+    }
+  }
+  const before = JSON.stringify([...state.active]);
+  const finished = [...state.active.keys()].some((id) => !active.has(id));
+  state.active = active;
+  if (finished) await loadJobs(); // a build ended: its job may be ready now
+  else if (before !== JSON.stringify([...active])) renderGrid();
+  const running = runs.filter((r) => r.state === "running" || r.state === "queued").length;
+  $("#runs-count").textContent = runs.length ? (running ? `${running} active` : String(runs.length)) : "";
+  const seen = JSON.stringify(runs);
+  if (seen !== state.runsSeen) {
+    state.runsSeen = seen;
+    renderRuns(runs);
+  }
+}
+
+let pollTimer;
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    try {
+      await refreshRuns();
+    } catch {
+      // the server may be restarting; try again next time
+    }
+    schedulePoll();
+  }, state.active.size ? POLL_ACTIVE : POLL_IDLE);
+}
+
+// --- the Runs tab ---
+
+function renderRuns(runs) {
+  const list = $("#run-list");
+  if (!runs.length) {
+    list.replaceChildren(
+      el("p", { class: "empty-note", text: "No apply runs yet. Pick jobs on the Jobs tab and press Apply." }),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...runs.map((run) => {
+      const label = { queued: "Queued", running: "Building…", done: "Done", failed: "Failed" }[run.state];
+      const meta = [
+        run.started ? `started ${clock(run.started)}` : "waiting for the run before it",
+        duration(run),
+        run.code !== null && run.code !== undefined ? `exit ${run.code}` : "",
+      ].filter(Boolean);
+      const pre = el("pre", { class: "log", text: run.output || (run.state === "queued" ? "" : "…") });
+      const card = el(
+        "article",
+        { class: `run ${run.state}` },
+        el(
+          "header",
+          {},
+          el("span", { class: `badge ${run.state}`, text: label }),
+          el("strong", { text: `Run #${run.id}` }),
+          el("code", { text: `job-pipeline ${run.args.join(" ")}` }),
+          el("span", { class: "muted", text: meta.join(" · ") }),
+        ),
+        run.output || run.state !== "queued" ? pre : null,
+        run.log ? el("p", { class: "muted small", text: `Log: ${run.log}` }) : null,
+      );
+      return card;
+    }),
+  );
+  for (const pre of list.querySelectorAll(".running pre")) pre.scrollTop = pre.scrollHeight;
+}
+
+// --- the Commands tab ---
+
+function renderCommands(commands) {
+  $("#commands-count").textContent = String(commands.length);
+  const slug = (name) => `cmd-${name.replace(/\s+/g, "-")}`;
+  $("#command-index").replaceChildren(
+    ...commands.map((c) => el("a", { href: `#${slug(c.name)}`, text: c.name })),
+  );
+  $("#command-list").replaceChildren(
+    el(
+      "p",
+      { class: "muted intro" },
+      "Every command job-pipeline runs, from its own --help. Run them in a terminal in the project folder; ",
+      "Apply on the Jobs tab runs ",
+      el("code", { text: "job-pipeline apply" }),
+      " for you.",
+    ),
+    ...commands.map((c) => commandCard(c, slug(c.name))),
+  );
+}
+
+function copyButton(text, label = "Copy") {
+  return el("button", {
+    type: "button",
+    class: "copy",
+    title: `Copy: ${text}`,
+    text: label,
+    onclick: async (e) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        e.target.textContent = "Copied";
+        setTimeout(() => (e.target.textContent = label), 1500);
+      } catch {
+        showError("Couldn't copy to the clipboard: select the text instead.");
+      }
+    },
+  });
+}
+
+function commandCard(cmd, id) {
+  const argRows = cmd.arguments.map((a) => {
+    const flag = [a.flags.length ? a.flags.join(", ") : a.name, a.flags.length ? a.metavar : ""]
+      .filter(Boolean)
+      .join(" ");
+    const help = [a.help, a.choices ? `One of: ${a.choices.join(", ")}.` : ""].filter(Boolean).join(" ");
+    const shown = Array.isArray(a.default) ? a.default.join(", ") : a.default;
+    return el(
+      "tr",
+      {},
+      el("td", {}, el("code", { text: flag }), a.positional ? el("span", { class: "tag", text: "positional" }) : null),
+      el("td", { text: help }),
+      el("td", {}, shown === null || shown === undefined || shown === "" ? "" : el("code", { text: String(shown) })),
+    );
+  });
+  return el(
+    "section",
+    { class: "command", id },
+    el("h2", {}, el("code", { text: `job-pipeline ${cmd.name}` })),
+    cmd.help ? el("p", { class: "help", text: cmd.help }) : null,
+    cmd.description && cmd.description !== cmd.help ? el("p", { class: "desc", text: cmd.description }) : null,
+    el("div", { class: "usage" }, el("pre", { text: cmd.usage }), copyButton(cmd.example, "Copy command")),
+    argRows.length
+      ? el(
+          "table",
+          { class: "args" },
+          el("thead", {}, el("tr", {}, el("th", { text: "Argument" }), el("th", { text: "What it does" }), el("th", { text: "Default" }))),
+          el("tbody", {}, argRows),
+        )
+      : el("p", { class: "muted", text: "No arguments." }),
+  );
+}
+
+async function loadCommands() {
+  try {
+    const { commands } = await api("/api/commands");
+    renderCommands(commands);
+  } catch (e) {
+    showError(`Couldn't load commands: ${e.message}`);
+  }
+}
+
+// --- wiring ---
+
+function showTab(name) {
+  for (const button of document.querySelectorAll("[role=tab]")) {
+    button.setAttribute("aria-selected", String(button.dataset.tab === name));
+  }
+  for (const section of document.querySelectorAll(".tab")) {
+    section.hidden = section.id !== `tab-${name}`;
+  }
+}
+
+function wire() {
+  for (const button of document.querySelectorAll("[role=tab]")) {
+    button.addEventListener("click", () => showTab(button.dataset.tab));
+  }
+  $("#banner-close").addEventListener("click", () => ($("#banner").hidden = true));
+  let searchTimer;
+  $("#search").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.query = e.target.value;
+      renderGrid();
+    }, 120);
+  });
+  $("#hide-filtered").addEventListener("change", (e) => {
+    state.hideFiltered = e.target.checked;
+    renderGrid();
+  });
+  $("#refresh").addEventListener("click", () => {
+    loadJobs();
+    refreshRuns().catch(() => {});
+  });
+  $("#apply-selected").addEventListener("click", () => {
+    applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
+  });
+  $("#columns-all").addEventListener("click", () => {
+    state.hidden.clear();
+    saveHidden();
+    renderColumnToggles();
+    renderGrid();
+  });
+  $("#columns-reset").addEventListener("click", () => {
+    state.hidden.clear();
+    state.sort = null;
+    saveHidden();
+    renderColumnToggles();
+    renderGrid();
+  });
+  const grid = $("#grid-wrap");
+  grid.addEventListener("click", (e) => {
+    if (e.target.closest("button, input")) return;
+    const cell = cellAt(e.target); // a link still opens; its cell is selected too
+    if (cell) selectCell(cell);
+  });
+  grid.addEventListener("keydown", (e) => {
+    if (e.target.closest("input, button")) return;
+    const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
+    if (moves[e.key]) {
+      e.preventDefault();
+      moveCell(...moves[e.key]);
+    }
+  });
+}
+
+wire();
+showCell();
+loadJobs();
+loadCommands();
+refreshRuns()
+  .catch(() => {})
+  .finally(schedulePoll);

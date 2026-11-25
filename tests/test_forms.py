@@ -5,7 +5,7 @@ Labels are copied from live forms (Ashby, Greenhouse, Workable, Lever) seen in N
 
 import pytest
 
-from job_scan.forms import Field, answer_limit, summarize
+from job_pipeline.forms import Field, answer_limit, summarize
 
 
 def test_resume_and_optional_cover_letter_are_materials_not_essays():

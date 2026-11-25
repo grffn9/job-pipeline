@@ -1,6 +1,6 @@
 import pytest
 
-from job_scan.comp import Pay, choose, from_ashby, from_greenhouse, from_lever, parse_pay
+from job_pipeline.comp import Pay, choose, from_ashby, from_greenhouse, from_lever, parse_pay
 
 
 @pytest.mark.parametrize(

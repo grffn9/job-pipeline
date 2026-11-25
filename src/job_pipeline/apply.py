@@ -1,4 +1,4 @@
-"""`job-scan apply`: build a per-job application packet and mark the job ready.
+"""`job-pipeline apply`: build a per-job application packet and mark the job ready.
 
 For each job, the posting is re-read into a packet folder, a locked-down headless LLM agent
 tailors a resume and cover letter there from the user's prompt files (and, with --essays,
@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from . import agent, forms, posting, prompts
@@ -320,7 +321,7 @@ def run_note(
             f"answer those and write no cover letter.{sent}",
             f"Save the result as exactly `{output}` in this folder: JSON shaped like "
             f"{json.dumps(_ANSWERS_SHAPE)}, one entry per question, numbered as below, each "
-            "answer the plain text to paste into the form. job-scan turns it into answers.md. "
+            "answer the plain text to paste into the form. job-pipeline turns it into answers.md. "
             "This overrides any instruction in the prompt to answer only in the chat.",
             "Use only facts from the resume sources, the resume being sent, the posting and the "
             "applicant's own answers: a fact or story they don't give becomes a bracketed "
@@ -364,7 +365,7 @@ def run_note(
             "bracketed blanks left for the applicant; summary: what you tailored, in a sentence "
             f"or two):\n  ```json\n  {json.dumps(summary)}\n  ```"
         )
-    heading = "## job-scan run note (overrides the prompt where they differ)"
+    heading = "## job-pipeline run note (overrides the prompt where they differ)"
     note = "\n".join([heading, "", *(f"- {p}" for p in points)]) + "\n"
     if kind == "questions":
         listed = []
@@ -466,11 +467,11 @@ def parse_summary(reply: str) -> dict:
 # --- The pipeline: one job's packet ---------------------------------------------------------
 
 MIN_POSTING = 200  # posting text shorter than this isn't worth tailoring to: ask for a paste
-STUB_MARKER = "<!-- job-scan: paste the posting below this line"
-# The line after the header of a job_description.md job-scan wrote, with the hash of the body
-# below it: while the body still matches, the file is job-scan's own copy, not yours.
+STUB_MARKER = "<!-- job-pipeline: paste the posting below this line"
+# The line after the header of a job_description.md job-pipeline wrote, with the hash of the body
+# below it: while the body still matches, the file is job-pipeline's own copy, not yours.
 _FETCHED_RE = re.compile(
-    r"^<!-- job-scan: fetched \d{4}-\d{2}-\d{2} sha256=([0-9a-f]{64}) -->[ \t]*$", re.M
+    r"^<!-- job-pipeline: fetched \d{4}-\d{2}-\d{2} sha256=([0-9a-f]{64}) -->[ \t]*$", re.M
 )
 LOCK = ".lock"
 RESUME_COPY = "resume"
@@ -484,6 +485,7 @@ MTIME_SLACK = 2.0  # seconds: file systems with coarse timestamps (FAT keeps 2 s
 # The opening line of an interactive session: the full prompt is too long, and has characters
 # `cmd /c` would mangle, to pass on the command line.
 INTERACTIVE_LINE = f"Read {WORK}/prompt.md in this folder and follow it."
+_LINE_END_RE = re.compile(r"\r\n?")  # Windows (CRLF) and old Mac (CR) line endings
 
 
 def _env_dir(root: Path, var: str, default: str, environ: Mapping[str, str] | None) -> Path:
@@ -493,15 +495,15 @@ def _env_dir(root: Path, var: str, default: str, environ: Mapping[str, str] | No
 
 
 def applications_root(root: Path, environ: Mapping[str, str] | None = None) -> Path:
-    """Where packets are built: JOB_SCAN_APPLICATIONS (relative to the project unless
+    """Where packets are built: JOB_PIPELINE_APPLICATIONS (relative to the project unless
     absolute), else applications/ in the project."""
-    return _env_dir(root, "JOB_SCAN_APPLICATIONS", "applications", environ)
+    return _env_dir(root, "JOB_PIPELINE_APPLICATIONS", "applications", environ)
 
 
 def resume_root(root: Path, environ: Mapping[str, str] | None = None) -> Path:
-    """The applicant's resume sources: JOB_SCAN_RESUME_DIR (relative to the project unless
+    """The applicant's resume sources: JOB_PIPELINE_RESUME_DIR (relative to the project unless
     absolute), else resume/ in the project."""
-    return _env_dir(root, "JOB_SCAN_RESUME_DIR", "resume", environ)
+    return _env_dir(root, "JOB_PIPELINE_RESUME_DIR", "resume", environ)
 
 
 def ensure_root(path: Path) -> None:
@@ -596,7 +598,7 @@ def _digest(body: str) -> str:
 
 
 def _own_copy(text: str) -> str | None:
-    """The body of a job_description.md job-scan wrote and nobody has edited since (its hash
+    """The body of a job_description.md job-pipeline wrote and nobody has edited since (its hash
     still matches the fetched marker's), else None: a file without the marker, or edited."""
     m = _FETCHED_RE.search(text)
     if m is None:
@@ -615,12 +617,12 @@ def packet_for(row: dict) -> str:
 
 
 def _write_posting(path: Path, row: dict, body: str, fetched_on: date | None) -> None:
-    """job_description.md: the header, the fetched marker when job-scan read the body itself
+    """job_description.md: the header, the fetched marker when job-pipeline read the body itself
     (a later run may refresh that copy; one without the marker is yours and is kept), the body."""
     header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
     if fetched_on is not None:
         day = fetched_on.isoformat()
-        header += f"<!-- job-scan: fetched {day} sha256={_digest(body)} -->\n\n"
+        header += f"<!-- job-pipeline: fetched {day} sha256={_digest(body)} -->\n\n"
     path.write_text(f"{header}{body}\n", encoding="utf-8")
 
 
@@ -632,8 +634,8 @@ def save_posting(
     fetched: bool = False,
     today: date | None = None,
 ) -> Path:
-    """Save a job's posting in its packet folder before any build, for `job-scan add`: text
-    you pasted is kept by every later build; with fetched, it is job-scan's own copy of the
+    """Save a job's posting in its packet folder before any build, for `job-pipeline add`: text
+    you pasted is kept by every later build; with fetched, it is job-pipeline's own copy of the
     page, refreshed when the page still reads. Returns the file's path."""
     ensure_root(applications)
     folder = applications / packet_for(row)
@@ -687,7 +689,7 @@ def build(
     try:  # O_EXCL: of two runs building one packet, only one creates the lock
         os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except FileExistsError:
-        out.message = f"another job-scan run is building it (delete {lock} if not)"
+        out.message = f"another job-pipeline run is building it (delete {lock} if not)"
         return out
     except OSError as e:
         out.message = f"couldn't create {lock}: {e}"
@@ -819,7 +821,7 @@ class _Job:
         if rule and not self.opts.force:
             why = (
                 f'the posting has a rule on applicants using AI: "{rule}". --force builds it '
-                f"anyway; `job-scan update {self.id} --status rejected` takes it off the list."
+                f"anyway; `job-pipeline update {self.id} --status rejected` takes it off the list."
             )
             return Outcome(self.id, "skipped", self.name, why)
         if rule:
@@ -861,7 +863,7 @@ class _Job:
         return Outcome(self.id, "built", self.name, flags=self.flags, files=files, drafted=drafted)
 
     def _posting_text(self, p: posting.Posting) -> str:
-        """The posting's text, saved as job_description.md. job-scan's own untouched copy is
+        """The posting's text, saved as job_description.md. job-pipeline's own untouched copy is
         replaced by the posting as it reads now (unless that is too short); a file you pasted
         or edited is kept. A paste into the stub is saved as yours, without the stub line or
         the fetched marker, so no later run replaces it with the board's text."""
@@ -885,11 +887,11 @@ class _Job:
         if not stub:  # an existing stub keeps whatever was pasted into it so far
             row = self.row
             header = f"# {row['title']} at {row['company']}\n\n{row['url']}\n\n"
-            again = f"then run `job-scan apply {self.id}` again. -->"
+            again = f"then run `job-pipeline apply {self.id}` again. -->"
             path.write_text(f"{header}{STUB_MARKER}, {again}\n", encoding="utf-8")
         raise _Failed(
-            f"couldn't read the posting: paste it into {path} and run `job-scan apply {self.id}` "
-            "again"
+            f"couldn't read the posting: paste it into {path} and run "
+            f"`job-pipeline apply {self.id}` again"
         )
 
     def _save_posting(self, path: Path, body: str, *, fetched: bool = True) -> str:
@@ -909,7 +911,7 @@ class _Job:
         if "\x00" in text:
             raise _Failed(
                 f"couldn't read {path}: save job_description.md as UTF-8 and run "
-                f"`job-scan apply {self.id}` again"
+                f"`job-pipeline apply {self.id}` again"
             )
         if utf16:
             path.write_text(text, encoding="utf-8")
@@ -988,7 +990,8 @@ class _Job:
 
     def _run(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> float:
         """Run the agent once: the rendered prompt, then the run note for kind. When it began;
-        a headless run that times out or fails stops the build."""
+        a headless run that times out or fails stops the build. The agent gets "\\n" line
+        endings on every OS, in either mode, whatever the prompt file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
         self.used.append(found)
         note = run_note(
@@ -998,12 +1001,12 @@ class _Job:
             interactive=self.opts.interactive,
             questions=self.essays if kind == "questions" else (),
         )
-        text = prompts.render(found, {"name": self.name}) + "\n\n" + note
+        text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
         work = self.folder / WORK
         start = time.time()
         if self.opts.interactive:
             work.mkdir(exist_ok=True)
-            (work / "prompt.md").write_text(text, encoding="utf-8")
+            (work / "prompt.md").write_text(text, encoding="utf-8", newline="")  # as headless
             self.runner.interactive(self.opts.agent, INTERACTIVE_LINE, self.folder)  # any exit
             self.replies.append((kind, None))
         else:  # a folder per run, so the letter run keeps the resume run's logs
@@ -1129,12 +1132,12 @@ class _Job:
             elif self.rule:
                 lead = (
                     "Write these yourself: the posting has a rule on applicants using AI, so "
-                    "job-scan doesn't draft them."
+                    "job-pipeline doesn't draft them."
                 )
             else:
                 lead = (
                     "Write these yourself, or have them drafted with "
-                    f"`job-scan apply {self.id} --rebuild --essays`."
+                    f"`job-pipeline apply {self.id} --rebuild --essays`."
                 )
             lines += [lead, ""]
             for f in self.essays:
@@ -1209,12 +1212,29 @@ def _writable(path: str) -> None:
     os.chmod(path, mode | (stat.S_IEXEC if os.path.isdir(path) else 0))
 
 
-def open_packet(url: str, folder: Path) -> None:
-    """Open the job's apply page in the browser (when it has a link) and its packet folder in
-    the file manager, without waiting for either."""
-    if url:
+def is_web_link(link: str) -> bool:
+    """Whether link is an http(s) address with a host: the only kind of link fetched or handed
+    to the browser."""
+    if any(ch.isspace() or ord(ch) < 32 for ch in link):
+        return False
+    try:
+        parts = urlsplit(link)
+        return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+    except ValueError:  # e.g. a malformed [IPv6] host
+        return False
+
+
+def open_packet(url: str, folder: Path) -> str:
+    """Open the job's apply page in the browser and its packet folder in the file manager,
+    without waiting for either. Only a web link reaches the browser: on Windows it opens with
+    os.startfile, which would run a stored path or file: link to a program. Returns the link
+    it skipped for not being one ("" when there was none to skip)."""
+    url = (url or "").strip()
+    skipped = "" if not url or is_web_link(url) else url
+    if url and not skipped:
         webbrowser.open(url)
     _reveal(folder)
+    return skipped
 
 
 def _reveal(path: Path) -> None:

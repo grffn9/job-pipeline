@@ -4,30 +4,33 @@ Instructions for every AI coding agent in this repo: Claude Code, GitHub Copilot
 
 ## Project
 
-`job-scan`: a Python CLI (uv, openpyxl, PyYAML) that scans company career sites for
+`job-pipeline`: a Python CLI (uv, openpyxl, PyYAML) that scans company career sites for
 early-career AI/ML and forward-deployed roles, adds matches to the user's SQLite job database,
 and builds per-job application packets (tailored resume and cover letter) for the user to submit.
 
 ## Commands
 
 - Install: `uv sync`
-- Run locally: `uv run job-scan scan --dry-run --only <Company>`
+- Run locally: `uv run job-pipeline scan --dry-run --only <Company>`
 - Test: `uv run pytest`
 - Lint / format: `uv run ruff check . && uv run ruff format --check .`
 
 ## Layout
 
-- `src/job_scan/sources/` — one module per job-board API; register new ones in `sources/__init__.py`.
+- `src/job_pipeline/sources/` — one module per job-board API; register new ones in `sources/__init__.py`.
 - `match.py` regex prefilter and clearance rules, `llm.py` CLI-backed classification/enrichment/
   site browsing/commute drafts, `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
-  `rank.py` rank order shared by scan/list/export, `scan.py` per-company pipeline, `db.py` SQLite
-  job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+  `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
+  SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+- `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the command reference from
+  the argparse parser, the ranked job table, and Apply buttons that queue `job-pipeline apply`
+  processes. The page is `ui_files/` (no build step, no CDN); it must only set job data as text.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
-  and checks a job entered with `job-scan add` (link, pasted posting, AI draft, batch files).
+  and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
 - Form fill (`apply --fill`): `applicant.py` loads the gitignored applicant profile, `fill.py`
   plans which profile value or packet file goes into which board field key, spots CAPTCHAs and
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
@@ -44,7 +47,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Code must work on Windows, macOS and Linux: use `pathlib`, no shell-specific scripts.
 - Never touch the user's real job database or workbook from tests; tests build their own in
   `tmp_path`.
-- Verify any new `sources.yaml` mapping with `uv run job-scan probe` before committing it.
+- Verify any new `sources.yaml` mapping with `uv run job-pipeline probe` before committing it.
 
 ## Learned conventions
 

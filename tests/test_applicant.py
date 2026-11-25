@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import applicant
-from job_scan.applicant import Applicant, ApplicantError
+from job_pipeline import applicant
+from job_pipeline.applicant import Applicant, ApplicantError
 
 FULL = """\
 first_name: Ada
@@ -93,7 +93,10 @@ def test_a_bad_profile_names_the_problem(tmp_path, text, problem):
 
 def test_the_profile_path_comes_from_the_environment_relative_to_the_project(tmp_path):
     assert applicant.profile_path(tmp_path, {}) == tmp_path / "applicant.yaml"
-    env = {"JOB_SCAN_APPLICANT": "private/me.yaml"}
+    env = {"JOB_PIPELINE_APPLICANT": "private/me.yaml"}
     assert applicant.profile_path(tmp_path, env) == tmp_path / "private" / "me.yaml"
     absolute = tmp_path / "elsewhere.yaml"
-    assert applicant.profile_path(tmp_path / "p", {"JOB_SCAN_APPLICANT": str(absolute)}) == absolute
+    assert (
+        applicant.profile_path(tmp_path / "p", {"JOB_PIPELINE_APPLICANT": str(absolute)})
+        == absolute
+    )

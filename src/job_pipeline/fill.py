@@ -1,7 +1,7 @@
 """`apply --fill`: type a ready packet into its hosted application form, in a visible browser,
 and hand it over before Submit.
 
-Only Greenhouse, Lever, Ashby and Workable forms, whose fields job-scan reads with their board
+Only Greenhouse, Lever, Ashby and Workable forms, whose fields job-pipeline reads with their board
 keys (the element ids or names on the hosted form). plan() decides, from the form and the
 applicant profile, what goes into which field and what is left for the person: contact fields,
 links, the packet's resume and letter, and the work-authorization answers the profile states.
@@ -283,7 +283,7 @@ class Result:
 
 _CHANNELS = {"chrome": "chrome", "msedge": "msedge", "edge": "msedge", "chromium": None}
 _DEFAULT_CHANNELS = ("chrome", "msedge", "chromium")
-_INSTALL = "uv sync --extra fill` (or `pip install 'job-scan[fill]'`"
+_INSTALL = "uv sync --extra fill` (or `pip install 'job-pipeline[fill]'`"
 _NAVIGATE_MS = 60_000
 _FORM_MS = 20_000  # Ashby and Workable draw their forms with JavaScript after the page loads
 _ACTION_MS = 5_000
@@ -315,17 +315,17 @@ _SNAPSHOT = """() => {
     codes: all('input[autocomplete="one-time-code"]').length,
   };
 }"""
-# While job-scan fills, block every form submission (a yes/no button of type submit, an Enter
+# While job-pipeline fills, block every form submission (a yes/no button of type submit, an Enter
 # in a text box): the person submits, once they have the browser.
 _GUARD = """on => {
-  if (!window.__jobScanGuard) {
+  if (!window.__jobPipelineGuard) {
     const guard = { on: true };
-    window.__jobScanGuard = guard;
+    window.__jobPipelineGuard = guard;
     window.addEventListener('submit', e => {
       if (guard.on) { e.preventDefault(); e.stopImmediatePropagation(); }
     }, true);
   }
-  window.__jobScanGuard.on = on;
+  window.__jobPipelineGuard.on = on;
 }"""
 _LABEL = """e => ((e.labels && e.labels[0] && e.labels[0].innerText)
   || (e.closest('label') && e.closest('label').innerText)
@@ -335,22 +335,22 @@ _NEAR_BUTTONS = """e => {
   for (let n = e.parentElement, depth = 0; n && depth < 4; n = n.parentElement, depth++) {
     const buttons = [...n.querySelectorAll('button, [role=button], [role=radio]')];
     if (buttons.length >= 2) {
-      buttons.forEach((b, i) => b.setAttribute('data-job-scan-option', String(i)));
+      buttons.forEach((b, i) => b.setAttribute('data-job-pipeline-option', String(i)));
       return buttons.map(b => (b.innerText || b.getAttribute('aria-label') || '').trim());
     }
   }
   return [];
 }"""
-_UNMARK = """() => document.querySelectorAll('[data-job-scan-option]')
-  .forEach(b => b.removeAttribute('data-job-scan-option'))"""
+_UNMARK = """() => document.querySelectorAll('[data-job-pipeline-option]')
+  .forEach(b => b.removeAttribute('data-job-pipeline-option'))"""
 
 
 def profile_dir(root: Path, environ: Mapping[str, str] | None = None) -> Path:
     """The browser profile --fill uses (its cookies and sign-ins, nothing else's):
-    JOB_SCAN_BROWSER_PROFILE (relative to the project unless absolute), else browser-profile/
+    JOB_PIPELINE_BROWSER_PROFILE (relative to the project unless absolute), else browser-profile/
     in the project."""
     env = os.environ if environ is None else environ
-    value = (env.get("JOB_SCAN_BROWSER_PROFILE") or "").strip()
+    value = (env.get("JOB_PIPELINE_BROWSER_PROFILE") or "").strip()
     return root / Path(value).expanduser() if value else root / "browser-profile"
 
 
@@ -463,7 +463,7 @@ def _choose(page: Any, key: str, answer: str) -> bool:
         ]
         if len(picks) != 1:
             return False
-        page.locator(f'[data-job-scan-option="{picks[0]}"]').click(timeout=_ACTION_MS)
+        page.locator(f'[data-job-pipeline-option="{picks[0]}"]').click(timeout=_ACTION_MS)
         return True
     finally:
         page.evaluate(_UNMARK)
@@ -513,7 +513,9 @@ def _launch(p: Any, profile: Path, channel: str | None, headless: bool) -> Any:
     names = [channel.lower()] if channel else list(_DEFAULT_CHANNELS)
     unknown = [n for n in names if n not in _CHANNELS]
     if unknown:
-        raise FillError(f"JOB_SCAN_BROWSER must be chrome, msedge or chromium, not {unknown[0]}")
+        raise FillError(
+            f"JOB_PIPELINE_BROWSER must be chrome, msedge or chromium, not {unknown[0]}"
+        )
     profile.mkdir(parents=True, exist_ok=True)
     problems = []
     for name in names:
@@ -529,7 +531,7 @@ def _launch(p: Any, profile: Path, channel: str | None, headless: bool) -> Any:
             problems.append(f"{name}: {_first_line(e)}")
     raise FillError(
         "couldn't start a browser (" + "; ".join(problems) + "). Install Chrome or Edge, or run "
-        "`uv run playwright install chromium`; JOB_SCAN_BROWSER picks one."
+        "`uv run playwright install chromium`; JOB_PIPELINE_BROWSER picks one."
     )
 
 

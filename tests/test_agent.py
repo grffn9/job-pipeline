@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import agent, llm
-from job_scan.llm import LLMError
+from job_pipeline import agent, llm
+from job_pipeline.llm import LLMError
 
 # ---------------------------------------------------------------- parse
 
@@ -246,26 +246,26 @@ def test_launch_leaves_argv_alone_off_windows(monkeypatch):
     assert llm.launch_command(["/usr/bin/claude.cmd", "-p"]) == ["/usr/bin/claude.cmd", "-p"]
 
 
-def test_child_env_hides_job_scan_settings_and_the_prompts_folder():
+def test_child_env_hides_job_pipeline_settings_and_the_prompts_folder():
     env = agent.child_env(
         {
             "PATH": "/bin",
-            "JOB_SCAN_DB": "/real/jobs.db",
-            "JOB_SCAN_PREFS": "p",
+            "JOB_PIPELINE_DB": "/real/jobs.db",
+            "JOB_PIPELINE_PREFS": "p",
             "PROMPTS_DIR": "d",
-            "MY_JOB_SCAN_NOTE": "kept",
+            "MY_JOB_PIPELINE_NOTE": "kept",
             "HOME": "/home/me",
         }
     )
-    assert env == {"PATH": "/bin", "MY_JOB_SCAN_NOTE": "kept", "HOME": "/home/me"}
+    assert env == {"PATH": "/bin", "MY_JOB_PIPELINE_NOTE": "kept", "HOME": "/home/me"}
 
 
 def test_child_env_copies_os_environ_by_default(monkeypatch):
-    monkeypatch.setenv("JOB_SCAN_DB", "/real/jobs.db")
+    monkeypatch.setenv("JOB_PIPELINE_DB", "/real/jobs.db")
     monkeypatch.setenv("AGENT_TEST_KEEP", "yes")
     env = agent.child_env()
     assert env["AGENT_TEST_KEEP"] == "yes"
-    assert "JOB_SCAN_DB" not in env and "JOB_SCAN_PREFS" not in env
+    assert "JOB_PIPELINE_DB" not in env and "JOB_PIPELINE_PREFS" not in env
     env["AGENT_TEST_KEEP"] = "changed"
     assert agent.os.environ["AGENT_TEST_KEEP"] == "yes"
 
@@ -316,15 +316,15 @@ def test_run_headless_captures_a_failing_exit_and_stderr(tmp_path, packet):
 
 REPORT_ENV = """
     import json, os
-    print(json.dumps({"cwd": os.getcwd(), "db": os.environ.get("JOB_SCAN_DB"),
+    print(json.dumps({"cwd": os.getcwd(), "db": os.environ.get("JOB_PIPELINE_DB"),
                       "prompts": os.environ.get("PROMPTS_DIR"), "keep": os.environ.get("KEEP")}))
 """
 
 
-def test_run_headless_works_in_the_folder_with_job_scan_settings_hidden(
+def test_run_headless_works_in_the_folder_with_job_pipeline_settings_hidden(
     monkeypatch, tmp_path, packet
 ):
-    monkeypatch.setenv("JOB_SCAN_DB", str(tmp_path / "jobs.db"))
+    monkeypatch.setenv("JOB_PIPELINE_DB", str(tmp_path / "jobs.db"))
     monkeypatch.setenv("PROMPTS_DIR", str(tmp_path / "prompts"))
     monkeypatch.setenv("KEEP", "yes")
     res = agent.run_headless(script(tmp_path, "env.py", REPORT_ENV), "", packet, tmp_path, 60)
@@ -763,14 +763,14 @@ def test_run_headless_waits_in_short_slices(monkeypatch, tmp_path, fake_popen, t
 SESSION = """
     import json, os
     from pathlib import Path
-    seen = {"cwd": os.getcwd(), "db": os.environ.get("JOB_SCAN_DB")}
+    seen = {"cwd": os.getcwd(), "db": os.environ.get("JOB_PIPELINE_DB")}
     Path("seen.json").write_text(json.dumps(seen))
     raise SystemExit(3)
 """
 
 
 def test_run_interactive_returns_the_exit_code_from_the_folder(monkeypatch, tmp_path, packet):
-    monkeypatch.setenv("JOB_SCAN_DB", str(tmp_path / "jobs.db"))
+    monkeypatch.setenv("JOB_PIPELINE_DB", str(tmp_path / "jobs.db"))
     assert agent.run_interactive(script(tmp_path, "session.py", SESSION), packet) == 3
     seen = json.loads((packet / "seen.json").read_text())
     assert Path(seen["cwd"]).resolve() == packet.resolve()

@@ -5,13 +5,13 @@ import json
 
 import pytest
 
-from job_scan.comp import Pay
-from job_scan.forms import Field
-from job_scan.http import FetchError
-from job_scan.location import judge
-from job_scan.models import Job
-from job_scan.prefs import Prefs
-from job_scan.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
+from job_pipeline.comp import Pay
+from job_pipeline.forms import Field
+from job_pipeline.http import FetchError
+from job_pipeline.location import judge
+from job_pipeline.models import Job
+from job_pipeline.prefs import Prefs
+from job_pipeline.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
 
 
 class FakeHTTP:
@@ -1022,13 +1022,13 @@ def test_workable_form_is_none_without_a_form(monkeypatch, reply):
     ],
 )
 def test_a_boards_apply_page_is_its_hosted_form(source, params, job_id, page):
-    from job_scan.sources import registry
+    from job_pipeline.sources import registry
 
     assert registry()[source].apply_page(params, job_id) == page
 
 
-def test_boards_whose_form_job_scan_cannot_read_have_no_apply_page():
-    from job_scan.sources import registry
+def test_boards_whose_form_job_pipeline_cannot_read_have_no_apply_page():
+    from job_pipeline.sources import registry
 
     without = {name for name, src in registry().items() if src.apply_page is None}
     assert without == {"workday", "smartrecruiters", "eightfold", "oracle_hcm", "amazon"}
