@@ -680,6 +680,14 @@ def folder(root: Path, environ: Mapping[str, str] | None = None) -> Path:
     return root / Path(value).expanduser() if value else root / "onboarding"
 
 
+def profiles_folder(root: Path, environ: Mapping[str, str] | None = None) -> Path:
+    """Where each account's survey is kept: JOB_PIPELINE_PROFILES (relative to the project unless
+    absolute), else profiles/ in the project."""
+    env = os.environ if environ is None else environ
+    value = (env.get("JOB_PIPELINE_PROFILES") or "").strip()
+    return root / Path(value).expanduser() if value else root / "profiles"
+
+
 def _is_document(ext: str, data: bytes) -> bool:
     if ext in _MAGIC:
         return data.startswith(_MAGIC[ext])
