@@ -1,4 +1,4 @@
-// job-pipeline ui: the Jobs, Commands and Runs tabs. Job data comes from scraped postings, so it
+// job-pipeline ui: the Jobs and Runs tabs. Job data comes from scraped postings, so it
 // is only ever set as text (textContent, attributes), never parsed as markup.
 "use strict";
 
@@ -9,6 +9,7 @@ const NUMERIC = new Set(["rank", "id", "effort", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
+const LOCKED_TITLE = "Finish your profile first";
 
 const state = {
   columns: [],
@@ -27,6 +28,7 @@ const state = {
   cell: null, // {id, key}: the selected cell
   visible: [], // jobs shown, in order
   shown: [], // columns shown, in order
+  locked: true, // only Profile opens until the profile is set up (onboarding.js unlocks it)
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -731,90 +733,10 @@ function renderRuns(runs) {
   for (const pre of list.querySelectorAll(".running pre")) pre.scrollTop = pre.scrollHeight;
 }
 
-// --- the Commands tab ---
-
-function renderCommands(commands) {
-  $("#commands-count").textContent = String(commands.length);
-  const slug = (name) => `cmd-${name.replace(/\s+/g, "-")}`;
-  $("#command-index").replaceChildren(
-    ...commands.map((c) => el("a", { href: `#${slug(c.name)}`, text: c.name })),
-  );
-  $("#command-list").replaceChildren(
-    el(
-      "p",
-      { class: "muted intro" },
-      "Every command job-pipeline runs, from its own --help. Run them in a terminal in the project folder; ",
-      "Apply on the Jobs tab runs ",
-      el("code", { text: "job-pipeline apply" }),
-      " for you.",
-    ),
-    ...commands.map((c) => commandCard(c, slug(c.name))),
-  );
-}
-
-function copyButton(text, label = "Copy") {
-  return el("button", {
-    type: "button",
-    class: "copy",
-    title: `Copy: ${text}`,
-    text: label,
-    onclick: async (e) => {
-      try {
-        await navigator.clipboard.writeText(text);
-        e.target.textContent = "Copied";
-        setTimeout(() => (e.target.textContent = label), 1500);
-      } catch {
-        showError("Couldn't copy to the clipboard: select the text instead.");
-      }
-    },
-  });
-}
-
-function commandCard(cmd, id) {
-  const argRows = cmd.arguments.map((a) => {
-    const flag = [a.flags.length ? a.flags.join(", ") : a.name, a.flags.length ? a.metavar : ""]
-      .filter(Boolean)
-      .join(" ");
-    const help = [a.help, a.choices ? `One of: ${a.choices.join(", ")}.` : ""].filter(Boolean).join(" ");
-    const shown = Array.isArray(a.default) ? a.default.join(", ") : a.default;
-    return el(
-      "tr",
-      {},
-      el("td", {}, el("code", { text: flag }), a.positional ? el("span", { class: "tag", text: "positional" }) : null),
-      el("td", { text: help }),
-      el("td", {}, shown === null || shown === undefined || shown === "" ? "" : el("code", { text: String(shown) })),
-    );
-  });
-  return el(
-    "section",
-    { class: "command", id },
-    el("h2", {}, el("code", { text: `job-pipeline ${cmd.name}` })),
-    cmd.help ? el("p", { class: "help", text: cmd.help }) : null,
-    cmd.description && cmd.description !== cmd.help ? el("p", { class: "desc", text: cmd.description }) : null,
-    el("div", { class: "usage" }, el("pre", { text: cmd.usage }), copyButton(cmd.example, "Copy command")),
-    argRows.length
-      ? el(
-          "table",
-          { class: "args" },
-          el("thead", {}, el("tr", {}, el("th", { text: "Argument" }), el("th", { text: "What it does" }), el("th", { text: "Default" }))),
-          el("tbody", {}, argRows),
-        )
-      : el("p", { class: "muted", text: "No arguments." }),
-  );
-}
-
-async function loadCommands() {
-  try {
-    const { commands } = await api("/api/commands");
-    renderCommands(commands);
-  } catch (e) {
-    showError(`Couldn't load commands: ${e.message}`);
-  }
-}
-
 // --- wiring ---
 
 function showTab(name) {
+  if (state.locked && name !== "setup") return; // nothing to look at before the profile is set up
   for (const button of document.querySelectorAll("[role=tab]")) {
     button.setAttribute("aria-selected", String(button.dataset.tab === name));
   }
@@ -823,7 +745,21 @@ function showTab(name) {
   }
 }
 
+// Lock every tab but Profile (back to it), or unlock them all. onboarding.js calls this with
+// whether the profile is set up; the page starts locked, so Jobs never shows before it is.
+function lockTabs(locked) {
+  state.locked = locked;
+  for (const button of document.querySelectorAll("[role=tab]")) {
+    const off = locked && button.dataset.tab !== "setup";
+    button.disabled = off;
+    if (off) button.title = LOCKED_TITLE;
+    else button.removeAttribute("title");
+  }
+  if (locked) showTab("setup");
+}
+
 window.showTab = showTab;
+window.lockTabs = lockTabs;
 
 function wire() {
   for (const button of document.querySelectorAll("[role=tab]")) {
@@ -891,7 +827,6 @@ async function start() {
     window.jobPipeline = { scanSelected };
     showCell();
     loadJobs();
-    loadCommands();
     Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
   } catch (e) {
     showToast(`Couldn't open the app: ${e.message}`);

@@ -1047,7 +1047,6 @@ def cmd_ui(args) -> int:
         )
 
     app = ui.App(
-        commands=ui.commands(build_parser()),
         open_db=lambda: _open_db(args, create=False),
         prefs=lambda: onboarding.prefs_for_answers(
             _prefs(args), survey_store.answers(), survey_store.commute()

@@ -1,4 +1,4 @@
-/* job-pipeline ui: a spreadsheet of jobs, a command reference and the apply runs. */
+/* job-pipeline ui: the setup survey, a spreadsheet of jobs and the apply runs. */
 
 :root {
   color-scheme: light dark;
@@ -215,6 +215,11 @@ pre {
 .tabs button[aria-selected="true"] {
   color: var(--fg);
   border-bottom-color: var(--accent);
+}
+
+.tabs button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .count {
@@ -650,123 +655,7 @@ main {
   min-width: 0;
 }
 
-/* --- commands --- */
-
-.commands {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-}
-
-.command-index {
-  flex: none;
-  width: 200px;
-  overflow: auto;
-  padding: 16px 8px;
-  border-right: 1px solid var(--line);
-  background: var(--panel);
-}
-
-.command-index a {
-  display: block;
-  padding: 4px 10px;
-  border-radius: 6px;
-  color: var(--fg);
-  text-decoration: none;
-  font-family: var(--mono);
-  font-size: 12px;
-}
-
-.command-index a:hover {
-  background: var(--accent-soft);
-}
-
-.command-list {
-  flex: 1;
-  overflow: auto;
-  padding: 16px 24px 48px;
-  scroll-padding-top: 16px;
-}
-
-.intro {
-  max-width: 760px;
-}
-
-.command {
-  max-width: 980px;
-  margin: 0 0 20px;
-  padding: 16px 20px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-}
-
-.command h2 {
-  margin: 0 0 6px;
-  font-size: 15px;
-}
-
-.command h2 code {
-  font-size: 14px;
-}
-
-.command .help {
-  margin: 0 0 4px;
-  font-weight: 500;
-}
-
-.command .desc {
-  margin: 0 0 8px;
-  color: var(--muted);
-  max-width: 760px;
-}
-
-.usage {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin: 10px 0;
-}
-
-.usage pre {
-  flex: 1;
-  margin: 0;
-  padding: 8px 10px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.args {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-}
-
-.args th,
-.args td {
-  text-align: left;
-  vertical-align: top;
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--line);
-}
-
-.args th {
-  color: var(--head-fg);
-  font-weight: 600;
-  background: var(--head);
-}
-
-.args td:first-child {
-  white-space: nowrap;
-  width: 1%;
-}
-
-.args td:last-child {
-  width: 1%;
-  white-space: nowrap;
-}
+/* --- tags: a small label beside a name --- */
 
 .tag {
   margin-left: 6px;

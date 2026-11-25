@@ -1,5 +1,6 @@
 import http.client
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -10,56 +11,6 @@ import pytest
 from job_pipeline import apply, cli, llm, onboarding, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB
 from job_pipeline.prefs import Prefs
-
-
-def by_name(cmds: list[dict]) -> dict[str, dict]:
-    return {c["name"]: c for c in cmds}
-
-
-def test_commands_lists_every_subcommand_with_its_help_and_usage():
-    cmds = by_name(ui.commands(cli.build_parser()))
-    assert {"scan", "list", "update", "apply", "add", "export", "check", "probe"} <= set(cmds)
-    assert "prefs build-commute" in cmds  # nested subcommands by their full name
-    assert "prefs" not in cmds  # a group with only subcommands is not a command of its own
-    apply = cmds["apply"]
-    assert apply["help"].startswith("build application packets")
-    assert apply["description"].startswith("Build an application packet for each job")
-    assert apply["usage"].startswith("job-pipeline apply ")
-    assert "-h" not in apply["usage"]
-    assert apply["example"] == "uv run job-pipeline apply"
-
-
-def test_commands_describe_each_argument_but_not_help():
-    cmds = by_name(ui.commands(cli.build_parser()))
-    args = {a["name"]: a for a in cmds["apply"]["arguments"]}
-    assert "-h" not in args and "--help" not in args
-    assert args["ID"] == {
-        "name": "ID",
-        "flags": [],
-        "positional": True,
-        "metavar": "ID",
-        "help": "job ids from `job-pipeline list`",
-        "default": None,
-        "choices": None,
-    }
-    assert args["--top"]["metavar"] == "N" and args["--top"]["positional"] is False
-    assert args["--dry-run"]["metavar"] == ""  # a switch: takes no value
-    assert args["--llm"]["default"] == "claude"
-    assert args["--dry-run"]["default"] is None  # False/None defaults aren't worth showing
-    status = {a["name"]: a for a in cmds["list"]["arguments"]}["--status"]
-    assert status["choices"] == ["new", "ready", "applied", "interviewing", "offer", "rejected"]
-
-
-def test_every_argument_of_every_command_says_what_it_does():
-    # The Commands tab is the reference: an argument with no help shows an empty row there.
-    missing = [
-        f"{c['name']} {a['name']}"
-        for c in ui.commands(cli.build_parser())
-        for a in c["arguments"]
-        if not a["help"]
-    ]
-    assert missing == []
-
 
 # --- the job table ---
 
@@ -336,7 +287,6 @@ def site(jobs, tmp_path):
     titles = FakeTitles()
     commute = FakeCommute()
     app = ui.App(
-        commands=ui.commands(cli.build_parser()),
         open_db=lambda: JobDB(db_path, create=False),
         prefs=Prefs,
         applications=jobs.applications,
@@ -428,9 +378,20 @@ def test_jobs_api_reports_a_database_problem(site):
     assert status == 500 and data == {"error": "No job database at x.db"}
 
 
-def test_commands_api_lists_every_command(site):
-    status, _, data = call(site, "GET", "/api/commands")
-    assert status == 200 and data["commands"] == site.app.commands
+def tab_button(page: str, tab: str) -> str:
+    """The page's tab button for tab, as served (before any script runs)."""
+    found = re.search(rf'<button[^>]*data-tab="{tab}"[^>]*>', page)
+    return found.group(0) if found else ""
+
+
+def test_page_opens_on_the_profile_with_the_other_tabs_locked_and_no_commands_tab(site):
+    # A user-facing app: no command reference, and nothing to look at until the profile is set
+    # up, so the page starts on Profile with Jobs and Runs locked until the survey unlocks them.
+    page = call(site, "GET", "/")[2]
+    assert 'aria-selected="true"' in tab_button(page, "setup")
+    assert "disabled" in tab_button(page, "jobs") and "disabled" in tab_button(page, "runs")
+    assert tab_button(page, "commands") == "" and 'id="tab-commands"' not in page
+    assert call(site, "GET", "/api/commands")[0] == 404
 
 
 def test_apply_queues_job_pipeline_apply_for_the_jobs_picked(site):
@@ -825,7 +786,6 @@ def test_ui_serves_the_database_and_opens_the_page(tmp_path, served, capsys):
         "--db", str(db_path.resolve()), "--sources", str(Path("sources.yaml").resolve()),
         "--llm", "claude", "--timeout", "30",
     ]  # fmt: skip
-    assert "scan" in {c["name"] for c in server.app.commands}
     assert server.app.onboarding.folder == cli.ROOT / "onboarding"
     assert server.app.pull.snapshot()["state"] == "idle"
     out = capsys.readouterr().out
@@ -921,3 +881,81 @@ def test_ui_refuses_a_port_that_cannot_exist(port, served, capsys):
     assert stop.value.code == 2
     assert "--port" in capsys.readouterr().err
     assert served.servers == []
+
+
+# --- the page in a browser: the tabs before and after the profile is set up ---
+
+
+@pytest.fixture
+def browser():
+    """Headless Chrome, Edge or Playwright's Chromium; skipped when none starts."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as p:
+        problems = []
+        for channel in ("chrome", "msedge", None):
+            try:
+                found = p.chromium.launch(channel=channel, headless=True)
+                break
+            except Exception as e:  # noqa: BLE001 - try the next browser
+                problems.append(f"{channel or 'chromium'}: {str(e).splitlines()[0]}")
+        else:
+            pytest.skip("couldn't start a browser (" + "; ".join(problems) + ")")
+        yield found
+        found.close()
+
+
+def set_up_profile(site, *, last: bool = True) -> None:
+    """Answer every setup question (all but the last one unless last), as a person would."""
+    from test_onboarding import ANSWERS, DOCX
+
+    store = onboarding.Onboarding(site.onboarding)
+    for step_id, value in ANSWERS.items():
+        if last or step_id != onboarding.STEPS[-1]["id"]:
+            store.answer(step_id, value)
+    store.save_file("resume", "My CV.docx", DOCX)
+    store.skip("cover_letter")
+
+
+def open_page(browser, site):
+    page = browser.new_page()
+    page.goto(f"http://127.0.0.1:{site.port}/")
+    page.wait_for_selector("#survey-q", state="attached")  # the survey has loaded
+    return page
+
+
+def shown_tabs(page) -> list[str]:
+    return page.evaluate(
+        "() => [...document.querySelectorAll('.tab')].filter(s => !s.hidden).map(s => s.id)"
+    )  # noqa: E501
+
+
+def test_other_tabs_stay_locked_until_the_profile_is_set_up(site, browser):
+    page = open_page(browser, site)
+    assert shown_tabs(page) == ["tab-setup"]
+    assert page.is_disabled("#tab-btn-jobs") and page.is_disabled("#tab-btn-runs")
+    assert page.get_attribute("#tab-btn-jobs", "title") == "Finish your profile first"
+    page.evaluate("() => window.showTab('jobs')")
+    assert shown_tabs(page) == ["tab-setup"]
+
+
+def test_finishing_the_profile_unlocks_the_other_tabs(site, browser):
+    set_up_profile(site, last=False)
+    page = open_page(browser, site)
+    assert page.is_disabled("#tab-btn-jobs")
+    page.click("#survey-next")  # the last question: Finish
+    page.wait_for_selector("text=You're all set")
+    assert page.is_enabled("#tab-btn-jobs") and page.is_enabled("#tab-btn-runs")
+    assert shown_tabs(page) == ["tab-setup"]  # the summary stays up to review
+    page.click("text=Go to Jobs")
+    assert shown_tabs(page) == ["tab-jobs"]
+    page.click("#tab-btn-runs")
+    assert shown_tabs(page) == ["tab-runs"]
+
+
+def test_a_set_up_profile_opens_on_jobs_with_every_tab_open(site, browser):
+    set_up_profile(site)
+    page = open_page(browser, site)
+    page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
+    assert shown_tabs(page) == ["tab-jobs"]
+    assert page.is_enabled("#tab-btn-jobs") and page.is_enabled("#tab-btn-runs")
+    assert page.get_attribute("#tab-btn-jobs", "title") in (None, "")
