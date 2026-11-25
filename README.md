@@ -68,6 +68,8 @@ uv sync --extra fill   # optional: Playwright, for `apply --fill`
 
 ## Use
 
+For private hosted use, follow [the Cloudflare Access deployment guide](docs/DEPLOY.md).
+
 ```bash
 uv run job-pipeline check                      # every company in companies.md has a source?
 uv run job-pipeline scan                       # scan all unticked companies, add to the database

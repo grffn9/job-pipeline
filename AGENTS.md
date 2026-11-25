@@ -60,6 +60,15 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `tmp_path`.
 - Verify any new `sources.yaml` mapping with `uv run job-pipeline probe` before committing it.
 
+## Auth and deployment
+
+- Every UI route goes through `auth.cloudflare_access`; identity comes only from `request.user`.
+- Adding an auth-exempt path needs the owner's approval. Leave that PR open and explain the reason.
+- The `app` compose service never publishes `ports:`, and do not add a compose override file.
+- UI feature tests use the development auth fixture in `tests/conftest.py` (or a signed Access token).
+- Local UI development requires `APP_ENV=development` and `DEV_AUTH_EMAIL` in `.env`.
+- Outstanding single-user assumptions are documented in `docs/MULTI_USER_TODO.md`.
+
 ## Learned conventions
 
 <!-- When an agent gets something wrong in this repo, add a one-line rule here so no agent repeats it. -->

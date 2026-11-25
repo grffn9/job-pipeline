@@ -5,8 +5,10 @@ Apply button per job that runs `job-pipeline apply <id>` in the background, and 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import queue
@@ -24,8 +26,9 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import accounts, apply, rank
+from . import apply, rank
 from . import onboarding as survey
+from .auth import cloudflare_access
 from .comp import Pay
 from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound
 from .llm import LLMError
@@ -438,9 +441,10 @@ class App:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     database: str = ""  # shown on the page
     scan_run: ScanRun | None = None
-    accounts: accounts.Accounts | None = None
     profiles: Path | None = None
-    sessions: dict[str, dict] = field(default_factory=dict)
+    hostname: str | None = None
+    bind_host: str = HOST
+    access: cloudflare_access.Verifier | None = None
     # Job titles for fields with no built-in list: (fields) -> {field: [titles]}.
     suggest_titles: Callable[[list[str]], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
@@ -456,7 +460,8 @@ class App:
         """The signed-in user's profile survey; legacy callers retain the supplied store."""
         if user is None or self.profiles is None:
             return self.onboarding
-        return survey.Onboarding(self.profiles / str(user["id"]) / "onboarding")
+        key = hashlib.sha256(str(user.get("email") or user.get("common_name")).encode()).hexdigest()
+        return survey.Onboarding(self.profiles / key / "onboarding")
 
 
 def _shown(arg: str) -> str:
@@ -478,12 +483,13 @@ class UIServer(ThreadingHTTPServer):
 
     @property
     def url(self) -> str:
-        return f"http://{HOST}:{self.server_address[1]}/"
+        host = self.app.hostname or HOST
+        return f"http://{host}:{self.server_address[1]}/"
 
 
 def serve(app: App, port: int = DEFAULT_PORT) -> UIServer:
-    """Listen on 127.0.0.1:port (0: any free port). The caller runs serve_forever()."""
-    return UIServer((HOST, port), app)
+    """Listen on host:port (0: any free port). The caller runs serve_forever()."""
+    return UIServer((app.bind_host, port), app)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -500,6 +506,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _origins(self) -> tuple[str, ...]:
         port = self.server.server_address[1]
+        configured = self.app.hostname
+        if configured:
+            return (configured.lower(),)
         return (f"{HOST}:{port}", f"localhost:{port}")
 
     def do_GET(self) -> None:  # noqa: N802 - the base class's naming
@@ -514,12 +523,21 @@ class Handler(BaseHTTPRequestHandler):
             # 127.0.0.1 (DNS rebinding) then can't read the job list or the page's token.
             if (self.headers.get("Host") or "").strip().lower() not in self._origins():
                 raise _Refused(HTTPStatus.FORBIDDEN, "unexpected Host header")
+            verifier = self.app.access or cloudflare_access.Verifier(cloudflare_access.settings())
+            assertion = self.headers.get(cloudflare_access.HEADER)
+            if not assertion and not verifier.config.bypass:
+                raise _Refused(HTTPStatus.FORBIDDEN, "forbidden")
+            try:
+                self.user = verifier.verify(assertion or "")
+            except cloudflare_access.AccessError as exc:
+                logging.getLogger(__name__).warning("Cloudflare Access rejected request: %s", exc)
+                raise _Refused(HTTPStatus.FORBIDDEN, "forbidden") from None
             route(self.path.split("?", 1)[0])
         except _Refused as e:
             self._json({"error": str(e)}, e.status)
         except survey.SurveyError as e:
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
-        except (DBError, PrefsError, survey.OnboardingError, accounts.AccountError, OSError) as e:
+        except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
             self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _get(self, path: str) -> None:
@@ -530,11 +548,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = text.replace("{{TOKEN}}", self.app.token)
             self._send(text.encode("utf-8"), kind)
             return
-        if path != "/api/auth/me":
-            self._require_auth()
         if path == "/api/auth/me":
-            user = self._user()
-            self._json({"user": user, "authenticated": user is not None})
+            self._json({"user": self._user(), "authenticated": True})
         elif path == "/api/commands":
             self._json({"commands": self.app.commands})
         elif path == "/api/jobs":
@@ -566,8 +581,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path: str) -> None:
         self._check_caller()
-        if path not in {"/api/auth/signup", "/api/auth/login"}:
-            self._require_auth()
         if path.startswith(UPLOAD_PATH):
             self._json(self._upload(path.removeprefix(UPLOAD_PATH)))
             return
@@ -585,13 +598,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json(view)
         elif path == "/api/onboarding/skip":
             self._json(self._onboarding().skip(self._step(body)))
-        elif path == "/api/auth/signup":
-            self._json(self._signup(body), HTTPStatus.CREATED)
-        elif path == "/api/auth/login":
-            self._json(self._login(body))
-        elif path == "/api/auth/logout":
-            self._logout()
-            self._json({"ok": True})
         elif path == "/api/onboarding/companies":
             self._json(self._suggest())
         elif path == "/api/onboarding/titles":
@@ -617,54 +623,11 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and origin not in [f"http://{o}" for o in self._origins()]:
             raise _Refused(HTTPStatus.FORBIDDEN, f"requests from {origin} are not allowed")
 
-    def _require_auth(self) -> None:
-        if self.app.accounts is not None and self._user() is None:
-            raise _Refused(HTTPStatus.UNAUTHORIZED, "sign in first")
-
     def _user(self) -> dict | None:
-        token = self._cookies().get("job_pipeline_session")
-        return self.app.sessions.get(token) if token else None
+        return getattr(self, "user", None)
 
     def _onboarding(self) -> survey.Onboarding:
         return self.app.onboarding_for(self._user())
-
-    def _cookies(self) -> dict[str, str]:
-        out = {}
-        for item in (self.headers.get("Cookie") or "").split(";"):
-            key, _, value = item.strip().partition("=")
-            if key and value:
-                out[key] = value
-        return out
-
-    def _session(self, user: dict) -> dict:
-        token = secrets.token_urlsafe(32)
-        self.app.sessions[token] = user
-        self._set_cookie = f"job_pipeline_session={token}; HttpOnly; SameSite=Strict; Path=/"
-        return {"user": user}
-
-    def _signup(self, body) -> dict:
-        if self.app.accounts is None or not isinstance(body, dict):
-            raise _Refused(HTTPStatus.BAD_REQUEST, "account creation is unavailable")
-        try:
-            user = self.app.accounts.create(body.get("email"), body.get("password"))
-        except accounts.AccountError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
-        return self._session(user)
-
-    def _login(self, body) -> dict:
-        if self.app.accounts is None or not isinstance(body, dict):
-            raise _Refused(HTTPStatus.BAD_REQUEST, "sign in is unavailable")
-        try:
-            user = self.app.accounts.authenticate(body.get("email"), body.get("password"))
-        except accounts.AccountError as e:
-            raise _Refused(HTTPStatus.UNAUTHORIZED, str(e)) from None
-        return self._session(user)
-
-    def _logout(self) -> None:
-        token = self._cookies().get("job_pipeline_session")
-        if token:
-            self.app.sessions.pop(token, None)
-        self._set_cookie = "job_pipeline_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()

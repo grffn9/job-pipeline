@@ -12,6 +12,8 @@ def empty_prefs(tmp_path_factory, monkeypatch):
     path = tmp_path_factory.mktemp("prefs") / "prefs.yaml"
     path.write_text("", encoding="utf-8")
     monkeypatch.setenv("JOB_PIPELINE_PREFS", str(path))
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DEV_AUTH_EMAIL", "test@example.com")
     return path
 
 
