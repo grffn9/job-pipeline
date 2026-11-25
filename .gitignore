@@ -29,3 +29,6 @@ applications/
 # `job-pipeline apply --fill`: your applicant profile and the browser profile it fills forms in
 applicant.yaml
 browser-profile/
+
+# `job-pipeline ui` setup survey: your answers, resume and cover letter templates
+onboarding/

@@ -849,3 +849,55 @@ def test_read_posting_lets_a_role_outside_ai_keep_its_own_category():
     assert llm.read_posting("We are hiring.", backend).category == "Data Engineering"
     assert "'Applied AI/ML'" in backend.prompts[0]
     assert "'Similar'" not in backend.prompts[0]  # a catch-all would swallow every other role
+
+
+# --- suggest_companies: the setup survey's company list ---
+
+
+def test_suggest_companies_reads_each_name_and_why_once_in_order():
+    reply = [
+        {"name": " Fidelity  Investments ", "why": "big asset manager"},
+        {"name": "fidelity investments", "why": "again"},  # the same company twice
+        {"name": "Vanguard"},
+        {"name": ""},
+        {"why": "no name"},
+        "Schwab",
+        {"name": "x" * 300, "why": "too long to be a name"},
+    ]
+    companies = llm.suggest_companies(["Finance & Banking"], ["Financial Analyst"],
+                                      FakeBackend(reply))  # fmt: skip
+    assert companies == [
+        {"name": "Fidelity Investments", "why": "big asset manager"},
+        {"name": "Vanguard", "why": ""},
+    ]
+
+
+def test_suggest_companies_asks_without_the_web_and_fences_the_answers():
+    backend = FakeBackend({"companies": [{"name": "Fidelity", "why": "asset manager"}]})
+    assert llm.suggest_companies(["Finance"], ["Analyst"], backend, limit=12) == [
+        {"name": "Fidelity", "why": "asset manager"}
+    ]
+    (prompt,) = backend.prompts
+    assert backend.web == [False]
+    fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+    inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
+    assert "Finance" in inside and "Analyst" in inside
+    assert "12" in prompt
+
+
+def test_suggest_companies_keeps_to_the_limit():
+    reply = [{"name": f"Company {n}"} for n in range(50)]
+    assert len(llm.suggest_companies(["Finance"], ["Analyst"], FakeBackend(reply), limit=5)) == 5
+
+
+@pytest.mark.parametrize("reply", [[], {"companies": []}, [{"name": ""}], "no list", 7])
+def test_suggest_companies_with_nothing_usable_is_an_error(reply):
+    with pytest.raises(llm.LLMError, match="no companies"):
+        llm.suggest_companies(["Finance"], ["Analyst"], FakeBackend(reply))
+
+
+def test_suggest_companies_needs_a_field_or_a_title():
+    backend = FakeBackend([{"name": "Fidelity"}])
+    with pytest.raises(llm.LLMError, match="field or job title"):
+        llm.suggest_companies([], [" "], backend)
+    assert backend.prompts == []
