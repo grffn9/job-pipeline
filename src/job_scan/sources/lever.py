@@ -50,7 +50,7 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
 
 # The apply page (about 2 MB, read for matches only) holds each custom question card as JSON in
 # a hidden input's value; the standard part of the form asks for a resume upload.
-_CARD_RE = re.compile(r'value="([^"]*)"\s+name="cards\[[^\]]*\]\[baseTemplate\]"')
+_CARD_RE = re.compile(r'value="([^"]*)"\s+name="cards\[([^\]]*)\]\[baseTemplate\]"')
 _RESUME_RE = re.compile(r'<input[^>]*\sname="resume"[^>]*type="file"')
 _KINDS = {
     "textarea": "long",
@@ -63,7 +63,8 @@ _KINDS = {
 
 
 def _fields(page: str) -> list[forms.Field] | None:
-    """The form's fields, or None when the page has no application form."""
+    """The form's fields, or None when the page has no application form. A card's field is
+    keyed by its input's name on the form, cards[<card>][field<n>]."""
     if not _RESUME_RE.search(page):
         return None
     out = [forms.Field("Resume", "file", True, "resume")]
@@ -72,21 +73,20 @@ def _fields(page: str) -> list[forms.Field] | None:
             card = json.loads(html.unescape(m.group(1)))
         except ValueError:
             return None  # a card we can't read: an incomplete form would be stored for good
-        for f in card.get("fields") or [] if isinstance(card, dict) else []:
+        items = card.get("fields") or [] if isinstance(card, dict) else []
+        for n, f in enumerate(items if isinstance(items, list) else []):
             if isinstance(f, dict):
                 kind = _KINDS.get(str(f.get("type") or ""), "other")
                 text, help_text = str(f.get("text") or ""), str(f.get("description") or "").strip()
-                required, key = f.get("required") is True, str(f.get("id"))
+                required, key = f.get("required") is True, f"cards[{m.group(2)}][field{n}]"
                 out.append(forms.Field(text, kind, required, key, help_text))
     return out
 
 
 def form(job: Job, params: dict) -> list[forms.Field] | None:
     """The application form's fields, from the posting's apply page; None when it has none."""
-    host = "jobs.eu.lever.co" if params.get("region") == "eu" else "jobs.lever.co"
-    posting_id = job.job_id.rsplit(":", 1)[-1]
     try:
-        return _fields(get_text(f"https://{host}/{params['site']}/{posting_id}/apply"))
+        return _fields(get_text(apply_page(params, job.job_id)))
     except FetchError:
         return None
 
@@ -96,6 +96,14 @@ def details(job: Job, params: dict) -> None:
     if fields := form(job, params):
         summary = forms.summarize(fields)
         job.materials, job.essays, job.form_read = summary.materials, summary.essays, True
+
+
+def _host(params: dict) -> str:
+    return "jobs.eu.lever.co" if params.get("region") == "eu" else "jobs.lever.co"
+
+
+def apply_page(params: dict, job_id: str) -> str:
+    return f"https://{_host(params)}/{params['site']}/{job_id.rsplit(':', 1)[-1]}/apply"
 
 
 def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
@@ -109,4 +117,6 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"site": site, **region}, f"lever:{site}:{posting_id}"
 
 
-SOURCE = Source("lever", fetch, ("site",), details=details, form=form, link=link)
+SOURCE = Source(
+    "lever", fetch, ("site",), details=details, form=form, link=link, apply_page=apply_page
+)
