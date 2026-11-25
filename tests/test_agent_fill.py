@@ -1,0 +1,294 @@
+"""Tests for apply --agent-fill: locked-down browser agent configuration, prompts, and execution."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from job_pipeline import agent, agent_fill, forms
+from job_pipeline.applicant import Applicant
+from job_pipeline.llm import LLMError
+
+ADA = Applicant(
+    first_name="Ada",
+    last_name="Lovelace",
+    email="ada@example.com",
+    phone="+1 802 555 0100",
+    links={"linkedin": "https://linkedin.com/in/ada", "github": "https://github.com/ada"},
+    authorized=True,
+    sponsorship=False,
+)
+RESUME = Path("p/1_Acme_Engineer_Resume.docx")
+LETTER = Path("p/1_Acme_Engineer_Cover_Letter.docx")
+
+
+@pytest.fixture
+def on_path(monkeypatch):
+    """Every CLI resolves to a fake path, so tests never need claude installed."""
+    monkeypatch.setattr(agent.shutil, "which", lambda name: f"/bin/{name}")
+
+
+# ---------------------------------------------------------------- mcp_config
+
+
+def test_mcp_config_structures_playwright_mcp_server():
+    cfg = agent_fill.mcp_config()
+    server = cfg["mcpServers"]["playwright"]
+    assert server["command"] == "npx"
+    assert "--yes" in server["args"]
+    assert "@playwright/mcp" in server["args"]
+    # Visible browser: does not pass --headless
+    assert "--headless" not in server["args"]
+
+
+def test_mcp_config_includes_browser_and_user_data_dir(tmp_path):
+    user_data = tmp_path / "browser-profile"
+    cfg = agent_fill.mcp_config(browser_channel="chrome", user_data_dir=user_data)
+    args = cfg["mcpServers"]["playwright"]["args"]
+    assert "--browser" in args
+    assert args[args.index("--browser") + 1] == "chrome"
+    assert "--user-data-dir" in args
+    assert args[args.index("--user-data-dir") + 1] == str(user_data)
+
+
+# ---------------------------------------------------------------- agent_fill_argv
+
+
+def test_agent_fill_argv_requires_claude(on_path, tmp_path):
+    cfg_file = tmp_path / "mcp.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    with pytest.raises(LLMError, match="--agent-fill runs Claude Code with Playwright MCP"):
+        agent_fill.agent_fill_argv(agent.AgentSpec("copilot"), cfg_file)
+
+
+def test_agent_fill_argv_locks_down_claude(on_path, tmp_path):
+    cfg_file = tmp_path / "mcp.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    argv = agent_fill.agent_fill_argv(agent.AgentSpec("claude"), cfg_file)
+
+    # Strict MCP and permission mode
+    assert "--strict-mcp-config" in argv
+    assert "--mcp-config" in argv
+    assert argv[argv.index("--mcp-config") + 1] == str(cfg_file)
+    assert "--permission-mode" in argv
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+
+    # Restricted and no session persistence
+    assert "--restricted" in argv
+    assert "--no-session-persistence" in argv
+    assert "-p" in argv
+
+    # Built-in tools stripped
+    assert "--tools" in argv
+    assert argv[argv.index("--tools") + 1] == ""
+
+    # browser_evaluate and run-code tools denied
+    assert "--disallowedTools" in argv
+    disallowed = argv[argv.index("--disallowedTools") + 1]
+    for denied in ("browser_evaluate", "Bash", "PowerShell", "REPL"):
+        assert denied in disallowed
+
+    # Safe Playwright browser tools allowed
+    assert "--allowedTools" in argv
+    allowed = argv[argv.index("--allowedTools") + 1]
+    for safe in (
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_fill",
+        "browser_select_option",
+        "browser_check",
+        "browser_file_upload",
+    ):
+        assert safe in allowed
+
+
+def test_agent_fill_argv_passes_model(on_path, tmp_path):
+    cfg_file = tmp_path / "mcp.json"
+    argv = agent_fill.agent_fill_argv(agent.AgentSpec("claude", "claude-3-7-sonnet"), cfg_file)
+    assert "--model" in argv
+    assert argv[argv.index("--model") + 1] == "claude-3-7-sonnet"
+
+
+# ---------------------------------------------------------------- prompts
+
+
+def test_read_form_prompt_instructs_reading_and_stopping_on_blocker():
+    prompt = agent_fill.read_form_prompt("https://example.com/apply")
+    assert "https://example.com/apply" in prompt
+    assert "JSON" in prompt
+    assert "sign-in" in prompt.lower() or "login" in prompt.lower()
+    assert "captcha" in prompt.lower()
+
+
+def test_fill_form_prompt_includes_profile_packet_and_safety_rules():
+    prompt = agent_fill.fill_form_prompt(
+        "https://example.com/apply",
+        ADA,
+        RESUME,
+        LETTER,
+        answers="### Why Acme?\nBecause I love engineering.",
+    )
+    assert "https://example.com/apply" in prompt
+    assert "Ada" in prompt
+    assert "Lovelace" in prompt
+    assert "ada@example.com" in prompt
+    assert "+1 802 555 0100" in prompt
+    assert "https://linkedin.com/in/ada" in prompt
+    assert str(RESUME) in prompt
+    assert str(LETTER) in prompt
+    assert "Why Acme?" in prompt
+
+    # Safety rules
+    low = prompt.lower()
+    assert "never submit" in low or "do not submit" in low or "stop before submit" in low
+    assert "captcha" in low
+    assert "sign-in" in low or "log in" in low or "account" in low
+    assert "eeo" in low or "demographic" in low or "voluntary" in low
+    assert "legal" in low or "attestation" in low or "certification" in low
+
+
+# ---------------------------------------------------------------- parse_form_response
+
+
+def test_parse_form_response_extracts_fields_and_text():
+    output = """Here are the application form questions from the page:
+```json
+[
+  {"label": "Full Name", "kind": "short", "required": true, "key": "name"},
+  {"label": "Resume", "kind": "file", "required": true, "key": "resume"},
+  {
+    "label": "Why do you want to work here?",
+    "kind": "long",
+    "required": true,
+    "key": "q1",
+    "description": "Tell us your story"
+  },
+  {
+    "label": "Do you need visa sponsorship?",
+    "kind": "choice",
+    "required": true,
+    "key": "q2",
+    "options": ["Yes", "No"]
+  }
+]
+```
+The page also notes: Do not use generative AI to write your application.
+"""
+    fields, text, blocker = agent_fill.parse_form_response(output)
+    assert blocker is None
+    assert len(fields) == 4
+    assert fields[0].label == "Full Name"
+    assert fields[0].kind == "short"
+    assert fields[1].kind == "file"
+    assert fields[2].label == "Why do you want to work here?"
+    assert forms.is_essay(fields[2])
+    assert "Yes, No" in fields[3].description
+    assert "generative AI" in text
+
+
+def test_parse_form_response_detects_blockers():
+    output = "Stopped: encountered a sign-in or account creation step required to apply."
+    fields, text, blocker = agent_fill.parse_form_response(output)
+    assert blocker == "a sign-in or account step"
+
+    output_captcha = "Stopped: encountered a CAPTCHA challenge on the page."
+    _, _, blocker_c = agent_fill.parse_form_response(output_captcha)
+    assert blocker_c == "a CAPTCHA (a bot check for you to complete)"
+
+
+# ---------------------------------------------------------------- execution runners
+
+
+def test_read_form_runs_agent_and_parses_fields(on_path, monkeypatch, tmp_path):
+    fake_json = json.dumps(
+        [
+            {"label": "Email", "kind": "short", "required": True, "key": "email"},
+            {"label": "Why us?", "kind": "long", "required": True, "key": "essay"},
+        ]
+    )
+    fake_output = f"```json\n{fake_json}\n```\nApply freely."
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        assert "--strict-mcp-config" in argv
+        assert "--permission-mode" in argv
+        assert "https://example.com/apply" in prompt
+        return agent.RunResult(returncode=0, timed_out=False, out=fake_output, err="")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    fields, text, blocker = agent_fill.read_form(
+        "https://example.com/apply",
+        agent.AgentSpec("claude"),
+        log_dir=tmp_path,
+    )
+    assert blocker is None
+    assert len(fields) == 2
+    assert fields[0].label == "Email"
+    assert fields[1].label == "Why us?"
+    assert forms.is_essay(fields[1])
+
+
+def test_read_form_detects_blocker(on_path, monkeypatch, tmp_path):
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        return agent.RunResult(
+            returncode=0, timed_out=False, out="STOPPED: encountered a sign-in step", err=""
+        )
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    fields, text, blocker = agent_fill.read_form(
+        "https://example.com/apply",
+        agent.AgentSpec("claude"),
+        log_dir=tmp_path,
+    )
+    assert blocker == "a sign-in or account step"
+
+
+def test_run_agent_fill_executes_and_reports_success(on_path, monkeypatch, tmp_path):
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        assert "--strict-mcp-config" in argv
+        assert "Ada" in prompt
+        assert "Lovelace" in prompt
+        return agent.RunResult(
+            returncode=0,
+            timed_out=False,
+            out="Filled name, email, and uploaded resume. Left legal questions for applicant.",
+            err="",
+        )
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    res = agent_fill.run_agent_fill(
+        "https://example.com/apply",
+        ADA,
+        RESUME,
+        letter=LETTER,
+        answers="Draft answer",
+        spec=agent.AgentSpec("claude"),
+        log_dir=tmp_path,
+    )
+    assert res.success is True
+    assert res.stopped is None
+    assert "Filled name" in res.output
+
+
+def test_run_agent_fill_handles_blocker(on_path, monkeypatch, tmp_path):
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        return agent.RunResult(
+            returncode=0,
+            timed_out=False,
+            out="STOPPED: encountered a CAPTCHA challenge.",
+            err="",
+        )
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    res = agent_fill.run_agent_fill(
+        "https://example.com/apply",
+        ADA,
+        RESUME,
+        letter=None,
+        answers="",
+        spec=agent.AgentSpec("claude"),
+        log_dir=tmp_path,
+    )
+    assert res.success is False
+    assert res.stopped == "a CAPTCHA (a bot check for you to complete)"

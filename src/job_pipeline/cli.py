@@ -16,7 +16,7 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
-from . import agent, applicant, apply, fill, llm, manual, posting, prompts, rank, ui
+from . import agent, agent_fill, applicant, apply, fill, llm, manual, posting, prompts, rank, ui
 from . import prefs as prefs_file
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .db import DBError, JobDB, JobNotFound
@@ -408,6 +408,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             force=args.force,
             essays=args.essays,
             rebuild=args.rebuild,
+            agent_fill=getattr(args, "agent_fill", False),
             timeout=args.timeout * 60,
         ),
     }
@@ -421,18 +422,34 @@ def cmd_apply(args) -> int:
     if args.ids and (args.company or args.category or args.max_per_company):
         _print("--company, --category and --max-per-company pick jobs for --top, not ids")
         return 2
+    spec = agent.parse(args.llm, args.model)
     person = None
-    if args.fill:
+    if getattr(args, "fill", False) or getattr(args, "agent_fill", False):
         if problem := _fill_problem(args):
             _print(problem)
             return 2
+        if getattr(args, "agent_fill", False):
+            if spec.name != "claude":
+                _print(
+                    f"error: --agent-fill runs Claude Code with Playwright MCP, not '{spec.name}'"
+                )
+                return 2
+            try:
+                agent._exe("claude")
+            except llm.LLMError as e:
+                _print(f"error: {e}")
+                return 2
+        elif getattr(args, "fill", False):
+            try:
+                fill.check()
+            except fill.FillError as e:
+                _print(f"error: {e}")
+                return 2
         try:
-            fill.check()
-        except fill.FillError as e:
+            person = applicant.load(applicant.profile_path(ROOT))  # before any packet is built
+        except applicant.ApplicantError as e:
             _print(f"error: {e}")
             return 2
-        person = applicant.load(applicant.profile_path(ROOT))  # before any packet is built
-    spec = agent.parse(args.llm, args.model)
     prefs = _prefs(args)
     setup = _apply_setup(args, prefs, spec)
     with _open_db(args, backup=not args.dry_run, create=False) as db:
@@ -452,13 +469,16 @@ def cmd_apply(args) -> int:
 
 
 def _fill_problem(args) -> str:
-    """Why these apply arguments can't --fill, or "": it fills one job's form in one browser."""
+    """Why these apply arguments can't fill, or "": it fills one job's form in one browser."""
+    if getattr(args, "fill", False) and getattr(args, "agent_fill", False):
+        return "use --fill or --agent-fill, not both"
+    flag = "--agent-fill" if getattr(args, "agent_fill", False) else "--fill"
     if args.top is not None or len(set(args.ids)) != 1:
-        return "--fill fills one job's form: give one job id, e.g. `apply 12 --fill`"
+        return f"{flag} fills one job's form: give one job id, e.g. `apply 12 {flag}`"
     if args.open:
-        return "--fill opens the job's form itself: use --fill or --open, not both"
+        return f"{flag} opens the job's form itself: use {flag} or --open, not both"
     if args.dry_run:
-        return "--fill doesn't work with --dry-run: run --dry-run first, then --fill"
+        return f"{flag} doesn't work with --dry-run: run --dry-run first, then {flag}"
     return ""
 
 
@@ -484,13 +504,18 @@ def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
 
 
 def _plan(row: dict, args, applications: Path) -> tuple[str, str]:
-    """What apply does with one job: ("build" | "open" | "fill" | "skip", why it is skipped)."""
+    """What apply does with one job: ("build"|"open"|"fill"|"agent_fill"|"skip", why skipped)."""
     status = row["status"]
+    is_fill = getattr(args, "fill", False)
+    is_agent_fill = getattr(args, "agent_fill", False)
     if status == "ready" and not args.rebuild:
         packet = apply.packet_for(row)
-        if (args.open or args.fill) and row.get("packet") and (applications / packet).is_dir():
-            return ("fill" if args.fill else "open"), ""
-        if args.open or args.fill:
+        has_packet = row.get("packet") and (applications / packet).is_dir()
+        if (args.open or is_fill or is_agent_fill) and has_packet:
+            if is_agent_fill:
+                return "agent_fill", ""
+            return ("fill" if is_fill else "open"), ""
+        if args.open or is_fill or is_agent_fill:
             return "skip", "already ready, but its packet folder isn't there: --rebuild builds it"
         return (
             "skip",
@@ -602,13 +627,23 @@ def _run_plan(
         if action == "fill" and person is not None:
             filled = _fill(row, applications / apply.packet_for(row), entry, person)
             continue
+        if action == "agent_fill" and person is not None:
+            filled = _agent_fill(
+                row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
+            )
+            continue
         out = apply.build(db, row, entry, **setup)
         counts[out.status] += 1
         _print(_outcome_line(row, out))
         if out.status == "built" and args.open:
             _open_packet(row, applications / out.packet)
         if out.status == "built" and person is not None:
-            filled = _fill(row, applications / out.packet, entry, person)
+            if getattr(args, "agent_fill", False):
+                filled = _agent_fill(
+                    row, applications / out.packet, entry, person, setup["opts"].agent
+                )
+            else:
+                filled = _fill(row, applications / out.packet, entry, person)
     opened = f", {counts['opened']} opened" if counts["opened"] else ""
     _print(
         f"Done: {counts['built']} built, {counts['failed']} failed, {counts['skipped']} skipped"
@@ -658,6 +693,81 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
         _print(f"error: {e}")
         return 2
     return 1 if result.stopped else 0
+
+
+def _agent_fill(
+    row: dict,
+    folder: Path,
+    entry: dict | None,
+    person: applicant.Applicant,
+    spec: agent.AgentSpec,
+) -> int:
+    """Fill the job's application form using a locked-down browser agent."""
+    label = _label(row)
+    resume = folder / f"{folder.name}_Resume.docx"
+    if not resume.is_file():
+        _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
+        return 1
+    letter = folder / f"{folder.name}_Cover_Letter.docx"
+    answers_file = folder / apply.ANSWERS
+    answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
+
+    b = posting.board(row, entry)
+    url = (
+        b.source.apply_page(b.params, b.job.job_id)
+        if b and b.source.apply_page
+        else row.get("url") or ""
+    )
+    if not url:
+        _print(f"  - {label}: no apply URL found for this job")
+        return 1
+
+    _print(f"  ↗ {label}: filling {url} with browser agent (Claude Code + Playwright MCP)")
+    if answers:
+        _print(f"    Essay drafts to paste in: {answers_file}")
+
+    browser_channel = os.environ.get("JOB_PIPELINE_BROWSER") or None
+    user_data = fill.profile_dir(ROOT)
+
+    notes_file = folder / apply.NOTES
+    notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
+    if "The application form wasn't read" in notes_text:
+        fields, page_text, blocker = agent_fill.read_form(
+            url,
+            spec,
+            log_dir=folder / ".work" / "agent_read",
+            browser_channel=browser_channel,
+            user_data_dir=user_data,
+        )
+        if blocker:
+            _print(f"  - {label}: stopped by {blocker}")
+            return 1
+        rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields])
+        if rule:
+            _print(f'  - {label}: the posting has a rule on applicants using AI: "{rule}"')
+            return 1
+
+    res = agent_fill.run_agent_fill(
+        url,
+        person,
+        resume,
+        letter=letter if letter.is_file() else None,
+        answers=answers,
+        spec=spec,
+        log_dir=folder / ".work",
+        browser_channel=browser_channel,
+        user_data_dir=user_data,
+    )
+
+    if res.stopped:
+        _print(f"  - {label}: stopped by {res.stopped}")
+        return 1
+    if not res.success:
+        _print(f"  ✗ {label}: browser agent did not complete cleanly")
+        return 1
+
+    _print(f"  ✓ {label}: filled in visible browser, ready for review and submit")
+    return 0
 
 
 def _outcome_line(row: dict, out: apply.Outcome) -> str:
@@ -1054,6 +1164,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="then fill one job's Greenhouse, Lever, Ashby or Workable form in a browser from "
         "applicant.yaml and the packet, stopping before Submit (needs the fill extra)",
+    )
+    a.add_argument(
+        "--agent-fill",
+        action="store_true",
+        help="fill unreadable forms (Workday, Oracle, SmartRecruiters, Eightfold, llm) "
+        "with a locked-down browser agent (Claude Code + Playwright MCP) from applicant.yaml "
+        "and the packet, stopping before Submit (experimental)",
     )
     a.add_argument(
         "--dry-run",

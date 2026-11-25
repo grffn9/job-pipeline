@@ -89,6 +89,7 @@ uv run job-pipeline apply 12 15                # build application packets for j
 uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets would be built
 uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
+uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 
@@ -347,6 +348,55 @@ Then it prints what it filled and what's left and waits until you close the brow
 application with `update <id> --status applied`. It exits 0 when every field it planned was
 tried, 1 when the page stopped it or the board can't be filled, and 2 on a setup problem (no
 profile, Playwright or browser).
+
+### Browser agent fill (apply --agent-fill)
+
+> [!WARNING]
+> **Experimental feature**: `apply --agent-fill` runs an autonomous browser agent on live career
+> sites. While strictly locked down, browser agents can misread complex form layouts, misplace
+> text in non-standard inputs, or get stuck on unexpected page updates. Always review every filled
+> field in the visible browser before clicking Submit.
+
+Workday, Oracle Recruiting, SmartRecruiters, Eightfold, and `source: llm` jobs have no API from
+which job-pipeline can read the application form. For these boards, scripted fill (`--fill`) cannot
+operate, and the initial scan flags them as "application form not read".
+
+`apply <id> --agent-fill` uses a locked-down browser agent (Claude Code with a Playwright MCP
+server attached to a visible browser) to read and fill these application forms:
+
+```bash
+uv run job-pipeline apply 12 --agent-fill
+```
+
+How it works:
+1. **Reads the form first**: The agent opens the job's application page in a visible browser and
+   extracts the form questions, fields, and page text. This allows the AI-rule check to run on the
+   form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
+   answers into `answers.md`.
+2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
+   letter, and essay drafts) is built using the discovered form details.
+3. **Fills from the packet and profile**: The agent fills contact details, uploads the packet's
+   resume (and cover letter where asked), and enters drafted essay answers.
+4. **Hands over for submission**: The agent never submits the application. The visible browser
+   remains open for you to verify the answers, complete any remaining fields, and submit.
+
+**Agent lockdown & safety constraints**:
+- **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the
+  Playwright MCP server (`@playwright/mcp`).
+- **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
+  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill`,
+  `browser_file_upload`, etc.) are allowed.
+- **Execution denied**: `browser_evaluate` and run-code tools (`Bash`, `PowerShell`, `REPL`) are
+  explicitly denied.
+- **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
+- **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
+- **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or
+  EEO questions (race, gender, veteran status, disability, pronouns) are never touched.
+- **No legal or attestation answers**: Certifications of truthfulness, arbitration agreements,
+  privacy consents, and background check authorizations are left for the person.
+- **Stops on blockers**: Stops immediately on sign-in / login / account creation (such as Workday
+  per-tenant accounts), CAPTCHAs, bot checks, or verification codes. Account creation and CAPTCHA
+  solving are never attempted.
 
 ### Preferences (prefs.yaml)
 

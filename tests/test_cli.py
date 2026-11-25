@@ -1263,3 +1263,119 @@ def test_apply_fill_uses_the_browser_and_profile_from_the_environment(filling, m
     assert run_apply(filling, "3", "--fill") == 0
     [call] = filling.fills
     assert (call.channel, call.profile_dir) == ("msedge", cli.ROOT / "private" / "browser")
+
+
+# ---------------------------------------------------------------- apply --agent-fill
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["3", "--fill", "--agent-fill"],
+        ["1", "2", "--agent-fill"],
+        ["--top", "1", "--agent-fill"],
+        ["3", "--agent-fill", "--open"],
+        ["3", "--agent-fill", "--dry-run"],
+    ],
+)
+def test_apply_agent_fill_validates_flags(filling, capsys, argv):
+    assert run_apply(filling, *argv) == 2
+    out = capsys.readouterr().out
+    assert "--agent-fill" in out or "use --fill or --agent-fill, not both" in out
+
+
+def test_apply_agent_fill_rejects_copilot(filling, capsys):
+    assert run_apply(filling, "3", "--agent-fill", "--llm", "copilot") == 2
+    assert "--agent-fill runs Claude Code with Playwright MCP" in capsys.readouterr().out
+
+
+def test_apply_agent_fill_fills_ready_job(filling, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from job_pipeline import agent_fill
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    folder = packet_files("3_Acme_AIEngineer")
+
+    agent_fill_calls = []
+
+    def fake_run_agent_fill(url, person, resume, letter, answers, spec, log_dir, **kw):
+        agent_fill_calls.append(
+            SimpleNamespace(
+                url=url,
+                person=person,
+                resume=resume,
+                letter=letter,
+                answers=answers,
+                spec=spec,
+                log_dir=log_dir,
+                **kw,
+            )
+        )
+        return agent_fill.AgentFillResult(stopped=None, output="Filled OK", success=True)
+
+    monkeypatch.setattr(agent_fill, "run_agent_fill", fake_run_agent_fill)
+
+    assert run_apply(filling, "3", "--agent-fill") == 0
+    assert len(agent_fill_calls) == 1
+    call = agent_fill_calls[0]
+    assert call.url == "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=77"
+    assert call.person.first_name == "Ada"
+    assert call.resume == folder / "3_Acme_AIEngineer_Resume.docx"
+    assert "filled in visible browser" in capsys.readouterr().out
+
+
+def test_apply_agent_fill_builds_new_job_reading_form_first(filling, monkeypatch, capsys):
+    from job_pipeline import agent_fill
+
+    agent_fill_calls = []
+
+    def fake_run_agent_fill(url, person, resume, letter, answers, spec, log_dir, **kw):
+        agent_fill_calls.append(url)
+        return agent_fill.AgentFillResult(stopped=None, output="Filled OK", success=True)
+
+    monkeypatch.setattr(agent_fill, "run_agent_fill", fake_run_agent_fill)
+
+    packet_files("3_Acme_AIEngineer", letter=False)
+    assert run_apply(filling, "3", "--agent-fill", "--essays") == 0
+    assert [b.row["id"] for b in filling.built] == [3]
+    assert filling.built[0].opts.agent_fill is True
+    assert len(agent_fill_calls) == 1
+
+
+def test_apply_agent_fill_skips_when_read_form_finds_ai_rule(filling, monkeypatch, capsys):
+    from job_pipeline import apply
+
+    filling.results[3] = apply.Outcome(
+        3,
+        "skipped",
+        "3_Acme_AIEngineer",
+        'the posting has a rule on applicants using AI: "Do not use AI".',
+    )
+
+    assert run_apply(filling, "3", "--agent-fill") == 0
+    out = capsys.readouterr().out
+    assert "the posting has a rule on applicants using AI" in out
+    assert "skipped" in out
+
+
+def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
+    from job_pipeline import agent_fill
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    packet_files("3_Acme_AIEngineer")
+
+    def fake_run_agent_fill(url, person, resume, letter, answers, spec, log_dir, **kw):
+        return agent_fill.AgentFillResult(
+            stopped="a CAPTCHA (a bot check for you to complete)",
+            output="Stopped",
+            success=False,
+        )
+
+    monkeypatch.setattr(agent_fill, "run_agent_fill", fake_run_agent_fill)
+
+    assert run_apply(filling, "3", "--agent-fill") == 1
+    out = capsys.readouterr().out
+    assert "stopped by a CAPTCHA" in out
