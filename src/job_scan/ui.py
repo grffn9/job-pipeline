@@ -9,7 +9,6 @@ import json
 import math
 import os
 import queue
-import re
 import secrets
 import subprocess
 import sys
@@ -330,7 +329,6 @@ CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
-_WEB_LINK = re.compile(r"^https?://\S+$", re.I)
 
 
 @dataclass
@@ -343,7 +341,7 @@ class App:
     applications: Path
     apply_args: list[str]  # the flags every apply run gets after its ids
     runs: Runs
-    opener: Callable[[str, Path], None] = apply.open_packet
+    opener: Callable[[str, Path], object] = apply.open_packet
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     database: str = ""  # shown on the page
 
@@ -506,8 +504,7 @@ class Handler(BaseHTTPRequestHandler):
         folder = packet_folder(row, self.app.applications)
         if folder is None:
             raise _Refused(HTTPStatus.CONFLICT, f"#{job_id} has no packet folder")
-        url = str(row.get("url") or "").strip()
-        self.app.opener(url if _WEB_LINK.match(url) else "", folder)  # web links only
+        self.app.opener(str(row.get("url") or ""), folder)  # it opens web links only
 
     @staticmethod
     def _row(db: JobDB, job_id: int) -> dict:
