@@ -484,6 +484,15 @@ def test_folder_comes_from_the_environment_or_the_project(tmp_path):
     assert onboarding.folder(tmp_path, {"JOB_PIPELINE_ONBOARDING": str(elsewhere)}) == elsewhere
 
 
+def test_profiles_folder_comes_from_the_environment_or_the_project(tmp_path):
+    assert onboarding.profiles_folder(tmp_path, {}) == tmp_path / "profiles"
+    env = {"JOB_PIPELINE_PROFILES": "accounts"}
+    assert onboarding.profiles_folder(tmp_path, env) == tmp_path / "accounts"
+    elsewhere = tmp_path / "abs"
+    env = {"JOB_PIPELINE_PROFILES": str(elsewhere)}
+    assert onboarding.profiles_folder(tmp_path, env) == elsewhere
+
+
 # --- pulling jobs from the approved companies, in the background ---
 
 

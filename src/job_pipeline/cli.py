@@ -101,7 +101,7 @@ def cmd_scan(args) -> int:
 
     backend = None if args.llm == "none" else llm.Chain.parse(args.llm, args.model)
     today = date.today().isoformat()
-    run_dir = ROOT / "runs" / today
+    run_dir = _runs_root() / today
     run_dir.mkdir(parents=True, exist_ok=True)
 
     db = None if args.dry_run else _open_db(args, backup=True)
@@ -295,9 +295,16 @@ def _db_path(args) -> Path:
     return ROOT / env if env else ROOT / "jobs.db"  # an absolute env path wins over ROOT
 
 
+def _runs_root() -> Path:
+    """Run logs and database backups: JOB_PIPELINE_RUNS (relative to the project unless absolute),
+    else runs/ in the project."""
+    value = (os.environ.get("JOB_PIPELINE_RUNS") or "").strip()
+    return ROOT / Path(value).expanduser() if value else ROOT / "runs"
+
+
 def _open_db(args, backup: bool = False, create: bool = True) -> JobDB:
     """Open the job database; with backup, copy it to runs/<today>/backup before writing."""
-    backup_dir = ROOT / "runs" / date.today().isoformat() / "backup" if backup else None
+    backup_dir = _runs_root() / date.today().isoformat() / "backup" if backup else None
     return JobDB(_db_path(args), backup_dir=backup_dir, create=create, timeout=DB_TIMEOUT)
 
 
@@ -1004,7 +1011,7 @@ def cmd_ui(args) -> int:
     with _open_db(args, create=os.environ.get("APP_ENV") == "production"):
         pass
     db_path = _db_path(args).resolve()
-    log_dir = ROOT / "runs" / date.today().isoformat() / "ui"
+    log_dir = _runs_root() / date.today().isoformat() / "ui"
     sources = Path(args.sources)
     survey_store = onboarding.Onboarding(onboarding.folder(ROOT))
 
@@ -1065,7 +1072,7 @@ def cmd_ui(args) -> int:
         ),
         database=str(db_path),
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
-        profiles=ROOT / "profiles",
+        profiles=onboarding.profiles_folder(ROOT),
         hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
         bind_host=os.environ.get("APP_HOST", ui.HOST),
         access=cloudflare_access.Verifier(access_settings),

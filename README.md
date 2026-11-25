@@ -220,8 +220,8 @@ sources for packets started from the page, together with your other Profile answ
 context. Companies still need a matching `sources.yaml` entry to be scanned.
 
 Each answer is checked by the server and saved in that account's
-`profiles/<account>/onboarding/answers.json`, with uploads beside it as `resume.<ext>` and
-`cover_letter.<ext>`. The folder is gitignored. Reloading the page picks up where you left off.
+`profiles/<account>/onboarding/answers.json` (or under `JOB_PIPELINE_PROFILES`), with uploads
+beside it as `resume.<ext>` and `cover_letter.<ext>`. The folder is gitignored. Reloading the page picks up where you left off.
 
 ### Adding a job yourself (job-pipeline add)
 
@@ -586,6 +586,9 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
   `JOB_PIPELINE_BROWSER_PROFILE`.
 - `onboarding/` — the setup survey's answers and uploaded templates (gitignored, see
   [The setup survey](#the-setup-survey)), or `JOB_PIPELINE_ONBOARDING`.
+- `profiles/` — each account's setup survey from `job-pipeline ui` (gitignored), or
+  `JOB_PIPELINE_PROFILES`.
+- `runs/` — run logs and pre-scan database backups, or `JOB_PIPELINE_RUNS`.
 
 ## Develop
 
