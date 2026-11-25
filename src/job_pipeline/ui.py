@@ -511,6 +511,13 @@ class Handler(BaseHTTPRequestHandler):
             return (configured.lower(),)
         return (f"{HOST}:{port}", f"localhost:{port}")
 
+    def _page_origins(self) -> tuple[str, ...]:
+        """The Origins the page itself sends: https on the configured public hostname (the
+        Cloudflare edge terminates TLS), plain http on the local addresses."""
+        if self.app.hostname:
+            return tuple(f"https://{o}" for o in self._origins())
+        return tuple(f"http://{o}" for o in self._origins())
+
     def do_GET(self) -> None:  # noqa: N802 - the base class's naming
         self._handle(self._get)
 
@@ -620,7 +627,7 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(token.encode(), self.app.token.encode()):
             raise _Refused(HTTPStatus.FORBIDDEN, "missing or wrong page token: reload the page")
         origin = self.headers.get("Origin")
-        if origin is not None and origin not in [f"http://{o}" for o in self._origins()]:
+        if origin is not None and origin.lower() not in self._page_origins():
             raise _Refused(HTTPStatus.FORBIDDEN, f"requests from {origin} are not allowed")
 
     def _user(self) -> dict | None:

@@ -455,6 +455,17 @@ def test_apply_needs_the_pages_token_and_origin(site):
     assert len(site.launch.calls) == 1
 
 
+def test_the_public_hostname_takes_the_https_origin(site):
+    # Behind Cloudflare the browser is on https://<hostname>, though the app itself speaks http.
+    site.app.hostname = "jobs.example.com"
+    host = {"Host": "jobs.example.com"}
+    body = {"ids": [site.ids.ml]}
+    assert post(site, "/api/apply", body, Origin="http://jobs.example.com", **host)[0] == 403
+    assert post(site, "/api/apply", body, Origin="https://evil.example", **host)[0] == 403
+    assert post(site, "/api/apply", body, Origin="https://jobs.example.com", **host)[0] == 202
+    assert site.app.runs.wait_idle(10)
+
+
 @pytest.mark.parametrize(
     "body, code",
     [
