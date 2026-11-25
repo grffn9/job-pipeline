@@ -34,6 +34,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Form fill (`apply --fill`): `applicant.py` loads the gitignored applicant profile, `fill.py`
   plans which profile value or packet file goes into which board field key, spots CAPTCHAs and
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
+- Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
+  a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
+  SmartRecruiters, Eightfold, llm), fill-only.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow

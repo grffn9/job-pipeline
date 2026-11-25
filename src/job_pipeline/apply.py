@@ -29,7 +29,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from . import agent, forms, posting, prompts
+from . import agent, agent_fill, forms, posting, prompts
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
 from .llm import LLMError
@@ -523,6 +523,7 @@ class Options:
     force: bool = False  # build even when the posting has a rule on applicants using AI
     essays: bool = False  # draft the form's required essay answers (never under an AI rule)
     rebuild: bool = False
+    agent_fill: bool = False
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
 
 
@@ -814,6 +815,26 @@ class _Job:
 
     def run(self, entry: dict | None) -> Outcome:
         p = posting.read(self.row, entry)
+        if p.fields is None and self.opts.agent_fill:
+            b = posting.board(self.row, entry)
+            url = (
+                b.source.apply_page(b.params, b.job.job_id)
+                if b and b.source.apply_page
+                else self.row.get("url") or ""
+            )
+            if url:
+                read_log = self.folder / ".work" / "agent_read"
+                fields, page_text, blocker = agent_fill.read_form(
+                    url,
+                    self.opts.agent,
+                    log_dir=read_log,
+                )
+                if blocker:
+                    self.flags.append(f"application form read stopped: {blocker}")
+                elif fields:
+                    p.fields = fields
+                    if page_text and len(page_text) > len(p.text):
+                        p.text = page_text
         text = self._posting_text(p)
         # The kept file and the posting as it reads now: a rule added since is caught either way.
         both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip()) if t))

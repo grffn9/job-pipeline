@@ -621,6 +621,59 @@ def test_an_unread_form_is_flagged_as_unchecked(env):
     assert "The application form wasn't read" in notes.split("## Questions the application asks")[1]
 
 
+def test_agent_fill_reads_form_first_for_unreadable_board(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    read_calls = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        read_calls.append((url, spec))
+        return (
+            [
+                Field("First Name", "short", True, "first_name"),
+                Field("Why Acme?", "long", True, "q_essay", description="Share your motivations"),
+            ],
+            "Please tell us about your experience.",
+            None,
+        )
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build(agent_fill=True, essays=True)
+    assert out.status == "built"
+    assert len(read_calls) == 1
+    assert "application form not read" not in "\n".join(out.flags)
+    assert (env.folder() / apply.ANSWERS).is_file()
+
+
+def test_agent_fill_skips_when_read_form_finds_ai_rule(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        return (
+            [
+                Field(
+                    "AI Policy",
+                    "choice",
+                    True,
+                    "ai_rule",
+                    description=(
+                        "Applicants must not use generative AI to complete this application."
+                    ),
+                ),
+            ],
+            "Our AI policy strictly prohibits AI use.",
+            None,
+        )
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build(agent_fill=True)
+    assert out.status == "skipped"
+    assert "the posting has a rule on applicants using AI: " in out.message
+    assert "AI Policy" in out.message
+
+
 def test_a_clean_build_has_nothing_flagged(env):
     out, _ = env.build()
     assert out.flags == []
