@@ -6,6 +6,7 @@ tmp_path.
 """
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -32,6 +33,7 @@ LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", True, "cover_letter")
 OPTIONAL_LETTER_FORM = [*RESUME_FORM, Field("Cover Letter", "file", False, "cover_letter")]
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 SAVE_RE = re.compile(r"Save the result as exactly `([^`]+)`")
+DRAFTS = {"answers": [{"number": 1, "answer": "Acme ships the agents I want to build."}]}
 CONTENT_TYPES = (
     '<?xml version="1.0" encoding="UTF-8"?>'
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -77,6 +79,7 @@ class Run:
     returncode: int = 0
     timed_out: bool = False
     during: object = None  # called while the agent "runs"
+    answers: object = None  # a questions run's answers file: JSON-able, or raw text
 
 
 @dataclass
@@ -98,7 +101,12 @@ class FakeRunner:
             output = SAVE_RE.search(prompt).group(1)
             where = cwd / "applications" / cwd.name if run.nested else cwd
             path = where / output
-            if run.broken:
+            if output.endswith(".json"):  # a questions run's answers file
+                answers = DRAFTS if run.answers is None else run.answers
+                path.parent.mkdir(parents=True, exist_ok=True)
+                text = answers if isinstance(answers, str) else json.dumps(answers)
+                path.write_text(text, encoding="utf-8")
+            elif run.broken:
                 where.mkdir(parents=True, exist_ok=True)
                 path.write_text("not a docx", encoding="utf-8")
             else:
@@ -1005,3 +1013,172 @@ def test_a_posting_read_from_the_link_is_refreshed_but_survives_a_dead_page(env)
     env.posting = Posting(PAGE, None, "page")
     assert env.build(rebuild=True)[0].status == "built"
     assert PAGE in path.read_text(encoding="utf-8")
+
+
+# --- essay answers (--essays) ---
+
+CHANGED = Field("Tell us about a time you changed your mind.", "long", True, "q3", "Max 60 chars.")
+ESSAY_FORM = [*RESUME_FORM, ESSAY, CHANGED]
+WHY = "I want to build [product] agents at Acme."  # 8 words
+STORY = "I swapped our ranker for a smaller model after an A/B test."  # 59 characters
+
+
+def answers(*drafts):
+    return {"answers": [{"number": i, "answer": d} for i, d in enumerate(drafts, 1)]}
+
+
+def questions_section(notes: str) -> str:
+    return notes.split("## Questions the application asks\n\n", 1)[1].split("\n## ", 1)[0]
+
+
+def test_essays_are_drafted_with_the_letter_prompt_in_questions_mode(env):
+    from job_scan import prompts
+
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    reply = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
+    runner = FakeRunner([Run(), Run(answers=answers(WHY, STORY), reply=reply)])
+    out, _ = env.build(runner, essays=True)
+    assert out.status == "built", out.message
+    assert (out.files, out.drafted) == ([RESUME], 2)  # answers are pasted in, not uploaded
+    letter = prompts.render(prompts.find("cover-letter", None), {"name": "1_Acme_MLEngineer"})
+    note = apply.run_note(
+        "questions", output=".work/answers.json", resume=RESUME, questions=[ESSAY, CHANGED]
+    )
+    assert runner.prompts[1] == f"{letter}\n\n{note}"
+    assert runner.logs[1] == env.folder() / ".work" / "questions"
+    assert (env.folder() / "answers.md").read_text(encoding="utf-8") == (
+        "# Essay answers: ML Engineer, Agents at Acme\n\n"
+        "Drafts for the application form's required essay questions. Check every claim, fill "
+        "each [placeholder] and keep to the limit, then paste each answer into the form.\n\n"
+        "## 1. Why do you want to work at Acme?\n\n"
+        "Help text: In 200 words or fewer.\n\n"
+        f"```text\n{WHY}\n```\n\n"
+        "Length: 8 of 200 words\n\n"
+        "## 2. Tell us about a time you changed your mind.\n\n"
+        "Help text: Max 60 chars.\n\n"
+        f"```text\n{STORY}\n```\n\n"
+        "Length: 59 of 60 characters\n"
+    )
+    assert out.flags == [
+        "answers.md has blanks to fill: [product]",
+        "the form has 2 required essay questions: drafts in answers.md to review before you "
+        "paste them in (see below)",
+    ]
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    questions = questions_section(notes)
+    assert questions.startswith("Drafts are in answers.md: check each, fill its blanks")
+    assert "- Why do you want to work at Acme?: In 200 words or fewer." in questions
+    assert "### Essay answers\n\n```json" in notes
+    assert notes.count("cover-letter (bundled") == 1  # one prompt file, listed once
+    assert not (env.folder() / ".work").exists()
+
+
+def test_a_draft_over_its_limit_or_missing_is_flagged(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    longer = STORY + " It cut latency in half."  # 83 characters
+    runner = FakeRunner([Run(), Run(answers=[{"number": 2, "answer": longer}])])
+    out, _ = env.build(runner, essays=True)
+    assert out.status == "built" and out.drafted == 1
+    assert out.flags[-2:] == [
+        "answers.md has no draft for question 1: write it yourself",
+        "answers.md question 2 runs over its limit: 83 of 60 characters: 23 over",
+    ]
+    text = (env.folder() / "answers.md").read_text(encoding="utf-8")
+    assert (
+        "## 1. Why do you want to work at Acme?\n\nHelp text: In 200 words or fewer.\n\n"
+        "(no draft: write this one yourself)\n\n## 2." in text
+    )
+
+
+def test_a_draft_holding_a_code_fence_gets_a_longer_fence(env):
+    env.posting = Posting(POSTING, [*RESUME_FORM, ESSAY], "describe")
+    draft = "I wrote ```pip install``` docs."
+    env.build(FakeRunner([Run(), Run(answers=answers(draft))]), essays=True)
+    text = (env.folder() / "answers.md").read_text(encoding="utf-8")
+    assert f"````text\n{draft}\n````\n" in text
+
+
+def test_essays_come_after_the_cover_letter_and_use_the_resume_being_sent(env):
+    env.posting = Posting(POSTING, [*LETTER_FORM, ESSAY], "describe")
+    out, runner = env.build(essays=True)
+    assert out.status == "built" and len(runner.prompts) == 3
+    assert "Write in letter mode" in runner.prompts[1]
+    assert "Write in questions mode" in runner.prompts[2]
+    assert f"The resume being sent is `{RESUME}`" in runner.prompts[2]
+    assert out.files == [RESUME, "1_Acme_MLEngineer_Cover_Letter.docx"]
+
+
+@pytest.mark.parametrize(
+    ("run", "message"),
+    [
+        (Run(save=False), "the agent didn't save .work/answers.json"),
+        (Run(answers="not json"), "the agent's answers in .work/answers.json aren't readable: "),
+        (Run(answers={"drafts": []}), "the agent's answers in .work/answers.json aren't readable"),
+    ],
+)
+def test_essays_the_agent_does_not_save_fail_the_build(env, run, message):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, _ = env.build(FakeRunner([Run(), run]), essays=True)
+    assert out.status == "failed" and out.message.startswith(message)
+    assert env.row()["status"] == "new" and not (env.folder() / "notes.md").exists()
+    assert not (env.folder() / "answers.md").exists()
+
+
+def test_answers_left_by_a_failed_run_are_not_taken_for_this_runs(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, _ = env.build(FakeRunner([Run(), Run(returncode=1)]), essays=True)
+    assert out.status == "failed" and (env.folder() / ".work" / "answers.json").is_file()
+    out, _ = env.build(FakeRunner([Run(), Run(save=False)]), essays=True)
+    assert (out.status, out.message) == ("failed", "the agent didn't save .work/answers.json")
+
+
+def test_a_posting_with_an_ai_rule_never_gets_drafted_answers_even_with_force(env):
+    env.posting = Posting(POSTING, [*AI_FORM, ESSAY], "describe")
+    out, runner = env.build(essays=True, force=True)
+    assert out.status == "built" and len(runner.prompts) == 1 and out.drafted == 0
+    assert not (env.folder() / "answers.md").exists()
+    assert "the form has 1 required essay question to write yourself (see below)" in out.flags
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert questions_section(notes).startswith(
+        "Write these yourself: the posting has a rule on applicants using AI, so job-scan "
+        "doesn't draft them."
+    )
+
+
+@pytest.mark.parametrize("form", [RESUME_FORM, None])
+def test_essays_without_essay_questions_on_the_form_run_nothing_more(env, form):
+    env.posting = Posting(POSTING, form, "describe" if form else "page")
+    out, runner = env.build(essays=True)
+    assert out.status == "built" and len(runner.prompts) == 1
+    assert not (env.folder() / "answers.md").exists()
+
+
+def test_without_essays_the_notes_say_how_to_have_them_drafted(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, runner = env.build()
+    assert len(runner.prompts) == 1 and out.drafted == 0
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert questions_section(notes).startswith(
+        "Write these yourself, or have them drafted with `job-scan apply 1 --rebuild --essays`."
+    )
+
+
+def test_an_interactive_build_drafts_the_answers_in_a_session(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    runner = FakeRunner([Run(), Run(answers=answers(WHY, STORY))])
+    out, _ = env.build(runner, essays=True, interactive=True)
+    assert out.status == "built" and out.drafted == 2
+    assert [c[0] for c in runner.calls] == ["interactive", "interactive"]
+    note = apply.run_note("questions", output=".work/answers.json", resume=RESUME,
+                          interactive=True, questions=[ESSAY, CHANGED])  # fmt: skip
+    assert runner.prompts[1].endswith("\n\n" + note)  # the prompt's own rounds, at the terminal
+    assert WHY in (env.folder() / "answers.md").read_text(encoding="utf-8")
+
+
+def test_a_rebuild_moves_the_last_answers_aside(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    env.build(FakeRunner([Run(), Run(answers=answers(WHY, STORY))]), essays=True)
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built"
+    assert not (env.folder() / "answers.md").exists()
+    assert WHY in (env.folder() / "old-1" / "answers.md").read_text(encoding="utf-8")
