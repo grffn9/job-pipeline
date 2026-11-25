@@ -517,12 +517,13 @@ def test_ui_passes_its_packet_flags_to_every_apply_run(tmp_path, served):
     prefs = tmp_path / "prefs.yaml"
     prefs.write_text("rank: [fde]\n", encoding="utf-8")
     argv = ["ui", "--db", str(db_path), "--no-browser", "--llm", "copilot", "--model", "gpt-5",
-            "--timeout", "12.5", "--optional-letters", "--prefs", str(prefs)]  # fmt: skip
+            "--timeout", "12.5", "--optional-letters", "--essays",
+            "--prefs", str(prefs)]  # fmt: skip
     assert cli.main(argv) == 0
     assert served.browser == []
     assert served.servers[0].app.apply_args[4:] == [
         "--llm", "copilot", "--model", "gpt-5", "--timeout", "12.5", "--optional-letters",
-        "--prefs", str(prefs.resolve()),
+        "--essays", "--prefs", str(prefs.resolve()),
     ]  # fmt: skip
 
 

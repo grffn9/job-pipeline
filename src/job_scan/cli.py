@@ -773,6 +773,8 @@ def _ui_apply_args(args, db_path: Path) -> list[str]:
     out += ["--timeout", f"{args.timeout:g}"]
     if args.optional_letters:
         out.append("--optional-letters")
+    if args.essays:
+        out.append("--essays")
     if args.prefs:
         out += ["--prefs", str(Path(args.prefs).resolve())]
     return out
@@ -1062,6 +1064,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     w.add_argument(
         "--optional-letters", action="store_true", help="write cover letters marked optional too"
+    )
+    w.add_argument(
+        "--essays",
+        action="store_true",
+        help="draft answers to the form's required essay questions into answers.md",
     )
     w.add_argument("--db", help=DB_HELP)
     w.add_argument("--prefs", help=PREFS_HELP)

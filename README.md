@@ -149,7 +149,7 @@ what was filtered out.
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-scan apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
-`--optional-letters`, `--db`, `--prefs` and `--sources` (the agent is headless: `--interactive`
+`--optional-letters`, `--essays`, `--db`, `--prefs` and `--sources` (the agent is headless: `--interactive`
 needs a terminal). The job turns `ready` when its packet is built. **Open** opens a built
 packet's folder and apply page, like `apply --open`. Only `new` jobs can be built from the page;
 rebuild a `ready` one with `job-scan apply <id> --rebuild`. Each run's output is also saved in
