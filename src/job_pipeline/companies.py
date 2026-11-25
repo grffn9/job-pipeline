@@ -9,6 +9,30 @@ import yaml
 
 from .models import Company
 
+# Job boards and aggregators: fine for spotting who is hiring, never where a posting is read or
+# an application sent. Jobs always come from the company's own careers site or its ATS.
+JOB_BOARDS = (
+    "linkedin.com",
+    "indeed.com",
+    "glassdoor.com",
+    "ziprecruiter.com",
+    "monster.com",
+    "simplyhired.com",
+    "careerbuilder.com",
+    "dice.com",
+    "joinhandshake.com",
+    "wellfound.com",
+)
+
+
+def is_job_board(url: str) -> bool:
+    """True when url is on a job board or aggregator (LinkedIn, Indeed, ...), not a company's
+    own careers site."""
+    m = re.match(r"^\s*(?:[a-z][a-z0-9+.-]*:)?//([^/?#:@\s]+@)?([^/?#:\s]+)", url, re.I)
+    host = (m.group(2) if m else "").lower().rstrip(".")
+    return any(host == b or host.endswith("." + b) for b in JOB_BOARDS)
+
+
 _ITEM = re.compile(r"^(\s*[-*]\s*\[)([ xX])(\]\s*)(.+?)\s*$")
 _HEADING = re.compile(r"^(#{2,6})\s+(.+?)\s*$")
 

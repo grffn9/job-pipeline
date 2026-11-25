@@ -13,6 +13,7 @@ ORDER = [
     "education",
     "fields",
     "titles",
+    "company_types",
     "companies",
     "resume",
     "cover_letter",
@@ -80,9 +81,11 @@ def test_companies_keep_the_unselected_ones_and_need_one_selected():
         ],
     )
     assert value == [
-        {"name": "Acme Corp", "why": "builds rockets", "selected": True, "custom": False},
-        {"name": "Globex", "why": "", "selected": False, "custom": True},
-    ]
+        {"name": "Acme Corp", "why": "builds rockets", "selected": True, "custom": False,
+         "type": "", "careers": ""},
+        {"name": "Globex", "why": "", "selected": False, "custom": True,
+         "type": "", "careers": ""},
+    ]  # fmt: skip
     with pytest.raises(SurveyError, match="at least 1"):
         onboarding.validate("companies", [{"name": "Globex", "selected": False}])
     for bad in ([{"name": ""}], ["Globex"], {"name": "Globex"}, [{"name": "G", "selected": 1}]):
@@ -109,12 +112,9 @@ def test_links_must_be_web_links_and_may_be_left_out():
 
 
 def test_a_required_field_must_be_filled_and_yes_no_may_go_unsaid():
-    assert onboarding.validate("location", {"home": " Boston,  MA ", "relocate": True}) == {
-        "home": "Boston, MA",
-        "relocate": True,
-    }
-    with pytest.raises(SurveyError, match="Where you live"):
-        onboarding.validate("location", {"home": "  "})
+    assert onboarding.validate("location", {"relocate": True}) == {"relocate": True}
+    with pytest.raises(SurveyError, match="City"):
+        onboarding.validate("personal", {**BASICS, "city": "  "})
     assert onboarding.validate("authorization", {}) == {"authorized": None, "sponsorship": None}
     with pytest.raises(SurveyError):
         onboarding.validate("authorization", {"authorized": "yes"})
@@ -145,19 +145,109 @@ def test_an_unknown_step_or_an_upload_step_is_refused():
         onboarding.validate("resume", {"name": "cv.docx"})
 
 
+BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
+
+
+def test_the_basics_ask_where_you_live_and_tidy_the_state_and_zip():
+    value = onboarding.validate(
+        "personal", {**BASICS, "city": " Austin ", "state": " texas ", "zip": "78701"}
+    )
+    assert (value["city"], value["state"], value["zip"]) == ("Austin", "TX", "78701")
+    assert onboarding.validate("personal", {**BASICS, "state": "ma"})["state"] == "MA"
+    assert onboarding.validate("personal", {**BASICS, "zip": "03903-1234"})["zip"] == "03903-1234"
+    assert onboarding.validate("personal", BASICS)["zip"] == ""  # the zip is optional
+    assert onboarding.validate("personal", {**BASICS, "state": "Ontario"})["state"] == "Ontario"
+    for bad in ("7870", "ABCDE", "787011"):
+        with pytest.raises(SurveyError, match="ZIP"):
+            onboarding.validate("personal", {**BASICS, "zip": bad})
+    with pytest.raises(SurveyError, match="State"):
+        onboarding.validate("personal", {**BASICS, "state": ""})
+
+
+def test_home_is_the_basics_city_and_state_or_an_older_saved_answer():
+    personal = onboarding.validate("personal", {**BASICS, "zip": "02108"})
+    assert onboarding.home({"personal": personal}) == "Boston, MA"
+    assert onboarding.home({"personal": personal}, with_zip=True) == "Boston, MA 02108"
+    assert onboarding.home({"location": {"home": "Arden, ME"}}) == "Arden, ME"  # older survey
+    assert onboarding.home({}) == ""
+
+
+def test_company_types_are_ranked_before_the_companies_are_suggested():
+    spec = onboarding.step("company_types")
+    assert spec["kind"] == "rank"
+    assert {"startup", "small", "midsize", "large"} <= {o["value"] for o in spec["options"]}
+    assert ORDER.index("company_types") == ORDER.index("companies") - 1
+    order = [o["value"] for o in spec["options"]]
+    assert onboarding.validate("company_types", order[::-1]) == order[::-1]
+
+
+def test_only_the_priorities_screen_starts_the_job_pull():
+    assert [s["id"] for s in onboarding.STEPS if s.get("pull")] == ["priorities"]
+
+
+def test_the_company_mix_gives_higher_ranked_types_more_of_the_list():
+    mix = onboarding.company_mix(["large", "midsize", "growth", "startup", "small", "public"])
+    assert mix == [("large", 29), ("midsize", 24), ("growth", 19), ("startup", 14),
+                   ("small", 9), ("public", 5)]  # fmt: skip
+    assert sum(n for _, n in onboarding.company_mix(["a", "b", "c"], total=50)) == 50
+    assert onboarding.company_mix([]) == []
+
+
+def test_the_suggestion_basis_is_everything_the_company_list_is_drawn_from():
+    answers = {
+        "personal": onboarding.validate("personal", BASICS),
+        "fields": ["Finance & Banking"],
+        "titles": ["Financial Analyst"],
+        "company_types": ["startup", "large"],
+    }
+    assert onboarding.suggest_basis(answers) == {
+        "fields": ["Finance & Banking"],
+        "titles": ["Financial Analyst"],
+        "company_types": ["startup", "large"],
+        "home": "Boston, MA",
+    }
+    assert onboarding.suggest_basis({}) == {
+        "fields": [], "titles": [], "company_types": [], "home": ""
+    }  # fmt: skip
+
+
+def test_companies_keep_their_type_and_own_careers_site_but_never_a_job_board():
+    (company,) = onboarding.validate(
+        "companies",
+        [{"name": "Acme", "type": "startup", "careers": "https://acme.com/careers"}],
+    )
+    assert (company["type"], company["careers"]) == ("startup", "https://acme.com/careers")
+    for board in ("https://www.linkedin.com/company/acme/jobs", "https://indeed.com/cmp/acme"):
+        with pytest.raises(SurveyError, match="own careers site"):
+            onboarding.validate("companies", [{"name": "Acme", "careers": board}])
+
+
+def test_title_suggestions_come_from_the_built_in_lists_or_the_ai_for_custom_fields():
+    assert onboarding.needs_ai_titles(["Finance & Banking", "Space Tech", "space tech"]) == [
+        "Space Tech"
+    ]
+    titles = onboarding.titles_for(
+        ["Finance & Banking", "Space Tech"], {"Space Tech": ["Orbital Analyst"]}
+    )
+    assert titles["Finance & Banking"] == onboarding.TITLE_SUGGESTIONS["Finance & Banking"]
+    assert titles["Space Tech"] == ["Orbital Analyst"]
+    assert onboarding.titles_for(["Underwater Basket Weaving"], {}) == {}
+
+
 # --- saving answers: answers.json and the uploads, in the onboarding folder ---
 
 DOCX = b"PK\x03\x04" + b"\x00" * 60  # a .docx is a zip file
 PDF = b"%PDF-1.7\n" + b"\x00" * 60
 PRIORITY_ORDER = [o["value"] for o in onboarding.step("priorities")["options"]]
 ANSWERS = {  # a valid answer to every step that isn't an upload
-    "personal": {"name": "Ada Lovelace", "email": "ada@example.com"},
+    "personal": BASICS,
     "education": {"college": "Example University", "majors": "Mathematics"},
     "fields": ["Finance & Banking"],
     "titles": ["Financial Analyst"],
+    "company_types": ["large", "midsize", "growth", "startup", "small", "public"],
     "companies": [{"name": "Fidelity", "selected": True}],
     "links": {"linkedin": "https://www.linkedin.com/in/ada"},
-    "location": {"home": "Boston, MA"},
+    "location": {"relocate": None},
     "workplace": ["Hybrid"],
     "experience": "entry",
     "authorization": {"authorized": True, "sponsorship": False},
@@ -171,6 +261,7 @@ def test_a_new_survey_starts_at_the_first_question_without_writing_anything(tmp_
     view = Onboarding(folder).view()
     assert view["steps"] == onboarding.STEPS
     assert view["answers"] == {} and view["suggested"] is None
+    assert view["commute"] is None and view["titles_suggested"] == {}
     assert view["next"] == "personal" and view["complete"] is False
     assert not folder.exists()
 
@@ -233,10 +324,74 @@ def test_uploaded_resume_is_made_available_to_the_packet_builder(tmp_path):
 def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde", "effort")),
-        {"priorities": ["pay", "location", "mission"], "location": {"home": "Boston, MA"}},
+        {"priorities": ["pay", "location", "mission"], "personal": BASICS},
     )
     assert prefs.rank == ("comp", "location", "fde", "effort")
     assert prefs.home == "Boston, MA"
+
+
+ARDEN = Prefs(
+    home="Arden, ME",
+    commute=(("A", ("Arden, ME", "Ashford, ME")), ("C", ("Boston, MA",))),
+    hybrid_only=frozenset({"C"}),
+)
+
+
+def test_a_new_home_replaces_commute_tiers_drafted_for_another_place():
+    answers = {"personal": {**BASICS, "city": "Austin", "state": "TX"}}
+    prefs = onboarding.prefs_for_answers(ARDEN, answers)
+    assert prefs.home == "Austin, TX"
+    assert prefs.commute == (("A", ("Austin, TX",)),)  # until tiers are drafted for Austin
+    assert prefs.hybrid_only == frozenset()
+    drafted = {"home": "Austin, TX", "tiers": {"A": ["Austin, TX"], "B": ["Round Rock, TX"],
+                                                "C": ["San Marcos, TX"]}}  # fmt: skip
+    prefs = onboarding.prefs_for_answers(ARDEN, answers, drafted)
+    assert prefs.commute == (
+        ("A", ("Austin, TX",)), ("B", ("Round Rock, TX",)), ("C", ("San Marcos, TX",))
+    )  # fmt: skip
+    assert prefs.hybrid_only == frozenset({"C"})
+    old = {"home": "Arden, ME", "tiers": {"A": ["Arden, ME"], "B": [], "C": []}}
+    assert onboarding.prefs_for_answers(ARDEN, answers, old).commute == (("A", ("Austin, TX",)),)
+
+
+def test_the_home_is_always_in_the_nearest_drafted_tier():
+    answers = {"personal": {**BASICS, "city": "Austin", "state": "TX"}}
+    drafted = {"home": "Austin, TX", "tiers": {"A": ["Round Rock, TX"], "B": ["Austin, TX"]}}
+    prefs = onboarding.prefs_for_answers(ARDEN, answers, drafted)
+    assert prefs.commute == (("A", ("Austin, TX", "Round Rock, TX")),)  # B is left empty
+
+
+def test_the_same_home_keeps_the_commute_tiers_already_in_prefs():
+    answers = {"personal": {**BASICS, "city": "arden", "state": "me"}}
+    assert onboarding.prefs_for_answers(ARDEN, answers).commute == ARDEN.commute
+    assert onboarding.prefs_for_answers(ARDEN, {}).commute == ARDEN.commute
+
+
+def test_drafted_commute_tiers_are_kept_beside_the_answers(tmp_path):
+    store = Onboarding(tmp_path)
+    tiers = {"A": ["Austin, TX"], "B": [], "C": []}
+    view = store.save_commute("Austin, TX", tiers=tiers)
+    assert view["commute"] == {"home": "Austin, TX", "tiers": tiers, "error": ""}
+    assert Onboarding(tmp_path).commute() == view["commute"]
+    failed = store.save_commute("Austin, TX", error="no backend can browse")
+    assert failed["commute"] == {"home": "Austin, TX", "tiers": None,
+                                 "error": "no backend can browse"}  # fmt: skip
+
+
+def test_ai_drafted_titles_are_kept_per_field(tmp_path):
+    store = Onboarding(tmp_path)
+    store.save_titles({"Space Tech": ["Orbital Analyst"]})
+    view = store.save_titles({"Ocean Tech": ["Marine Data Analyst"]})
+    assert view["titles_suggested"] == {
+        "Space Tech": ["Orbital Analyst"], "Ocean Tech": ["Marine Data Analyst"]
+    }  # fmt: skip
+    assert Onboarding(tmp_path).view()["titles_suggested"] == view["titles_suggested"]
+
+
+def test_the_view_says_what_a_company_list_would_be_drawn_from_now(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    assert store.view()["basis"] == onboarding.suggest_basis({"fields": ["Finance & Banking"]})
 
 
 @pytest.mark.parametrize(

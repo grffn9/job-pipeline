@@ -417,6 +417,10 @@ CSP = (
 )
 
 
+def _in_thread(work: Callable[[], None]) -> None:
+    threading.Thread(target=work, name="ui-background", daemon=True).start()
+
+
 @dataclass
 class App:
     """What the server works from; `job-pipeline ui` builds it from its flags (tests from fakes)."""
@@ -428,7 +432,7 @@ class App:
     apply_args: list[str]  # the flags every apply run gets after its ids
     runs: Runs
     onboarding: survey.Onboarding  # the setup survey's saved answers
-    suggest: Callable[[list[str], list[str]], list[dict]]  # (fields, titles) -> companies
+    suggest: Callable[[dict], list[dict]]  # survey.suggest_basis(answers) -> companies
     pull: survey.Pull  # pulls the approved companies' jobs in the background
     opener: Callable[[str, Path], object] = apply.open_packet
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
@@ -437,6 +441,13 @@ class App:
     accounts: accounts.Accounts | None = None
     profiles: Path | None = None
     sessions: dict[str, dict] = field(default_factory=dict)
+    # Job titles for fields with no built-in list: (fields) -> {field: [titles]}.
+    suggest_titles: Callable[[list[str]], dict[str, list[str]]] | None = None
+    # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
+    draft_commute: Callable[[str], dict] | None = None
+    background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
+    _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
+    _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def apply_command(self) -> str:
         return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
@@ -541,7 +552,8 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such page: {path}")
 
     def _jobs(self) -> dict:
-        prefs = survey.prefs_for_answers(self.app.prefs(), self._onboarding().answers())
+        store = self._onboarding()
+        prefs = survey.prefs_for_answers(self.app.prefs(), store.answers(), store.commute())
         with self.app.open_db() as db:
             rows = db.list()
         return {
@@ -567,7 +579,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
-            self._json(self._onboarding().answer(step_id, body.get("value")))
+            view = self._onboarding().answer(step_id, body.get("value"))
+            if step_id == "personal":
+                self._draft_commute(self._onboarding())
+            self._json(view)
         elif path == "/api/onboarding/skip":
             self._json(self._onboarding().skip(self._step(body)))
         elif path == "/api/auth/signup":
@@ -579,6 +594,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         elif path == "/api/onboarding/companies":
             self._json(self._suggest())
+        elif path == "/api/onboarding/titles":
+            self._json(self._titles())
         elif path == "/api/onboarding/pull":
             self._json(self._pull(), HTTPStatus.ACCEPTED)
         elif path == "/api/scan":
@@ -692,17 +709,63 @@ class Handler(BaseHTTPRequestHandler):
         return self._onboarding().save_file(step_id, name, data)
 
     def _suggest(self) -> dict:
-        """Ask the AI for companies from the saved field and job title answers, and keep them."""
-        answers = self._onboarding().answers()
-        fields, titles = answers.get("fields"), answers.get("titles")
-        if not fields or not titles:
+        """Ask the AI for companies from the saved fields, job titles, ranked company types
+        and home, and keep them."""
+        basis = survey.suggest_basis(self._onboarding().answers())
+        if not basis["fields"] or not basis["titles"]:
             raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
         try:
-            companies = self.app.suggest(fields, titles)
+            companies = self.app.suggest(basis)
         except LLMError as e:
             raise _Refused(HTTPStatus.BAD_GATEWAY, f"couldn't suggest companies: {e}") from None
-        view = self._onboarding().save_suggestions({"fields": fields, "titles": titles}, companies)
+        view = self._onboarding().save_suggestions(basis, companies)
         return {"suggested": view["suggested"]}
+
+    def _titles(self) -> dict:
+        """Job titles for each saved field: the built-in list, or titles an AI drafts (once) for
+        a field the person added."""
+        store = self._onboarding()
+        fields = store.answers().get("fields") or []
+        if not fields:
+            raise _Refused(HTTPStatus.CONFLICT, "answer the field question first")
+        drafted = store.view()["titles_suggested"]
+        missing = [f for f in survey.needs_ai_titles(fields) if f not in drafted]
+        if missing and self.app.suggest_titles is not None:
+            try:
+                new = self.app.suggest_titles(missing)
+            except LLMError as e:
+                raise _Refused(
+                    HTTPStatus.BAD_GATEWAY, f"couldn't suggest job titles: {e}"
+                ) from None
+            drafted = store.save_titles(new)["titles_suggested"]
+        return {"titles": survey.titles_for(fields, drafted), "titles_suggested": drafted}
+
+    def _draft_commute(self, store: survey.Onboarding) -> None:
+        """Draft commute tiers around the basics' home in the background, unless they are
+        drafted (or being drafted) for that home already. The jobs table ranks by them."""
+        draft = self.app.draft_commute
+        answers = store.answers()
+        place = survey.home(answers)
+        saved = store.commute() or {}
+        if draft is None or not place or (saved.get("home") == place and saved.get("tiers")):
+            return
+        key = (str(store.folder), place)
+        with self.app._drafting_lock:
+            if key in self.app._drafting:
+                return
+            self.app._drafting.add(key)
+        query = survey.home(answers, with_zip=True)
+
+        def work() -> None:
+            try:
+                store.save_commute(place, tiers=draft(query))
+            except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
+                store.save_commute(place, error=str(e) or type(e).__name__)
+            finally:
+                with self.app._drafting_lock:
+                    self.app._drafting.discard(key)
+
+        self.app.background(work)
 
     def _pull(self) -> dict:
         """Start pulling jobs from the companies kept ticked (the same list carries on)."""

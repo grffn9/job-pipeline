@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import functools
 import json
 import os
 import sqlite3
@@ -1025,18 +1024,34 @@ def cmd_ui(args) -> int:
         scan_args += ["--model", args.model]
     if args.prefs:
         scan_args += ["--prefs", str(Path(args.prefs).resolve())]
+    # The survey's answers are the person's own, not scraped text. Drafting companies and
+    # commute tiers may browse; job titles need no web.
+    chain = llm.Chain.parse(llm.DEFAULT_CHAIN)
+    types = dict(onboarding.COMPANY_TYPES)
+
+    def suggest(basis: dict) -> list[dict]:
+        mix = onboarding.company_mix(basis["company_types"])
+        return llm.suggest_companies(
+            basis["fields"],
+            basis["titles"],
+            chain,
+            company_types=[(value, types.get(value, value), n) for value, n in mix],
+            home=basis["home"],
+        )
+
     app = ui.App(
         commands=ui.commands(build_parser()),
         open_db=lambda: _open_db(args, create=False),
-        prefs=lambda: onboarding.prefs_for_answers(_prefs(args), survey_store.answers()),
+        prefs=lambda: onboarding.prefs_for_answers(
+            _prefs(args), survey_store.answers(), survey_store.commute()
+        ),
         applications=apply.applications_root(ROOT),
         apply_args=_ui_apply_args(args, db_path),
         runs=ui.Runs(launch_from_ui, log_dir),
         onboarding=survey_store,
-        # The survey's answers are the person's own, not scraped text, and the AI needs no web.
-        suggest=functools.partial(
-            llm.suggest_companies, backend=llm.Chain.parse(llm.DEFAULT_CHAIN)
-        ),
+        suggest=suggest,
+        suggest_titles=lambda fields: llm.suggest_titles(fields, chain),
+        draft_commute=lambda home: llm.draft_commute(home, chain),
         # For now a pull finds each company's board in sources.yaml; reading it comes later.
         pull=onboarding.Pull(
             onboarding.board_finder(load_sources(sources) if sources.exists() else {})

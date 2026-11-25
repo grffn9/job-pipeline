@@ -53,6 +53,15 @@ _US_STATES = {
 }  # fmt: skip
 _STATE_NAMES = {_key(name): code for code, name in _US_STATES.items()}
 
+
+def state_code(text: str) -> str | None:
+    """The two-letter code for a US state written as its code or name ("tx", "Texas"), else
+    None."""
+    if text.strip().upper() in _US_STATES:
+        return text.strip().upper()
+    return _STATE_NAMES.get(_key(text))
+
+
 # Country names and codes seen in job boards -> ISO2.
 _COUNTRY_NAMES = {
     _key(name): iso

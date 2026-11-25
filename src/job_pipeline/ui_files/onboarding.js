@@ -10,11 +10,15 @@
 (() => {
   const PULL_POLL = 1200;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
+  const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
+  const AUTOCOMPLETE = { url: "url", email: "email", state: "address-level1", zip: "postal-code" };
 
   const survey = {
     steps: [],
     answers: {},
-    suggested: null, // {basis: {fields, titles}, companies: [{name, why}]}
+    suggested: null, // {basis, companies: [{name, why, type, careers}]}
+    basis: null, // what a company list would be drafted from now: stale when it differs
+    titlesSuggested: {}, // AI-drafted job titles for fields with no built-in list
     complete: false,
     folder: "",
     index: 0, // the screen shown: a step's index, or steps.length for the summary
@@ -34,6 +38,8 @@
       steps: view.steps,
       answers: view.answers,
       suggested: view.suggested,
+      basis: view.basis || null,
+      titlesSuggested: view.titles_suggested || {},
       complete: view.complete,
       folder: view.folder || "",
     });
@@ -100,10 +106,28 @@
   function multiScreen(step, answer) {
     let chosen = Array.isArray(answer) ? [...answer] : [];
     let showAll = false;
+    let drafting = false; // asking an AI for titles in fields with no built-in list
+    let draftError = "";
     const has = (x) => chosen.some((c) => same(c, x));
     const box = el("div", { class: "multi" });
-    const fromFields = () =>
-      step.suggestions ? (survey.answers.fields || []).flatMap((f) => step.suggestions[f] || []) : [];
+    const fields = () => survey.answers.fields || [];
+    const titlesOf = (f) => step.suggestions[f] || survey.titlesSuggested[f] || [];
+    const fromFields = () => (step.suggestions ? fields().flatMap(titlesOf) : []);
+    const undrafted = () => (step.suggestions ? fields().filter((f) => !titlesOf(f).length) : []);
+
+    async function draftTitles() {
+      drafting = true;
+      draftError = "";
+      draw();
+      try {
+        const { titles_suggested } = await api("/api/onboarding/titles", {});
+        survey.titlesSuggested = titles_suggested || {};
+      } catch (e) {
+        draftError = `Couldn't suggest titles for ${undrafted().join(", ")}: ${e.message}`;
+      }
+      drafting = false;
+      if (box.isConnected) draw();
+    }
 
     function offered() {
       const suggested = fromFields();
@@ -169,10 +193,26 @@
             el("button", { type: "button", text: "Add", onclick: () => add($("#survey-custom")) }),
           )
         : null;
-      fill(box, chips, more, custom);
+      const status = drafting
+        ? el(
+            "p",
+            { class: "survey-note", role: "status" },
+            el("span", { class: "spinner", "aria-hidden": "true" }),
+            ` Asking an AI for job titles in ${undrafted().join(", ")}…`,
+          )
+        : draftError
+          ? el(
+              "div",
+              { class: "survey-warn", role: "alert" },
+              el("p", { text: draftError }),
+              el("button", { type: "button", text: "Try again", onclick: draftTitles }),
+            )
+          : null;
+      fill(box, status, chips, more, custom);
     }
 
-    draw();
+    if (undrafted().length) setTimeout(draftTitles, 0); // a field the person added: ask the AI
+    else draw();
     return { body: box, value: () => chosen, valid: () => chosen.length >= (step.min || 0) };
   }
 
@@ -204,17 +244,32 @@
   }
 
   function companiesScreen(step, answer) {
-    const basis = { fields: survey.answers.fields || [], titles: survey.answers.titles || [] };
-    const fromSuggested = () =>
-      survey.suggested
-        ? survey.suggested.companies.map((c) => ({ name: c.name, why: c.why || "", selected: true, custom: false }))
-        : [];
+    const basis = survey.basis || { titles: survey.answers.titles || [] };
+    const typeStep = survey.steps.find((s) => s.id === "company_types");
+    const typeLabels = Object.fromEntries(((typeStep && typeStep.options) || []).map((o) => [o.value, o.label]));
+    const entry = (c, selected) => ({
+      name: c.name,
+      why: c.why || "",
+      type: c.type || "",
+      careers: c.careers || "",
+      selected,
+      custom: false,
+    });
+    const fromSuggested = () => (survey.suggested ? survey.suggested.companies.map((c) => entry(c, true)) : []);
     let list = Array.isArray(answer) ? answer.map((c) => ({ ...c })) : fromSuggested();
     let loading = false;
     let error = "";
     const box = el("div", { class: "companies" });
-    const stale = () => survey.suggested && JSON.stringify(survey.suggested.basis) !== JSON.stringify(basis);
+    const stale = () =>
+      survey.suggested && survey.basis && JSON.stringify(survey.suggested.basis) !== JSON.stringify(survey.basis);
     const picked = () => list.filter((c) => c.selected).length;
+    const host = (url) => {
+      try {
+        return new URL(url).host;
+      } catch {
+        return "";
+      }
+    };
 
     async function suggest() {
       loading = true;
@@ -227,7 +282,7 @@
         const before = new Map(list.map((c) => [c.name.toLowerCase(), c]));
         const fresh = suggested.companies.map((c) => {
           const old = before.get(c.name.toLowerCase());
-          return { name: c.name, why: c.why || "", selected: old ? old.selected : true, custom: false };
+          return entry(c, old ? old.selected : true);
         });
         const names = new Set(fresh.map((c) => c.name.toLowerCase()));
         list = [...fresh, ...list.filter((c) => c.custom && !names.has(c.name.toLowerCase()))];
@@ -282,18 +337,21 @@
             { for: id },
             el("strong", { text: c.name }),
             c.custom ? el("span", { class: "tag", text: "added by you" }) : null,
+            c.type && typeLabels[c.type] ? el("span", { class: "tag", text: typeLabels[c.type] }) : null,
             c.why ? el("span", { class: "why", text: c.why }) : null,
+            c.careers && host(c.careers) ? el("span", { class: "why", text: `Careers site: ${host(c.careers)}` }) : null,
           ),
         );
       });
-      const titles = basis.titles.slice(0, 3).join(", ") + (basis.titles.length > 3 ? "…" : "");
+      const titles = (basis.titles || []).slice(0, 3).join(", ") + ((basis.titles || []).length > 3 ? "…" : "");
       fill(box,
         loading
           ? el(
               "p",
               { class: "survey-note", role: "status" },
               el("span", { class: "spinner", "aria-hidden": "true" }),
-              ` Asking an AI which companies hire ${titles || "for your job titles"}. This can take a minute.`,
+              ` Asking an AI for about 100 companies that hire ${titles || "for your job titles"}, ` +
+                "mixed the way you ranked company types. This can take a few minutes.",
             )
           : null,
         error
@@ -309,7 +367,7 @@
           ? el(
               "p",
               { class: "survey-note" },
-              "Your fields or job titles changed since these were suggested. ",
+              "Your fields, job titles, company types or home changed since these were suggested. ",
               el("button", { type: "button", class: "link", text: "Suggest again", onclick: suggest }),
             )
           : null,
@@ -437,6 +495,9 @@
       value[f.key] = given !== undefined ? given : f.type === "yesno" ? null : "";
     }
     const urlOk = (text) => !text || WEB_URL.test(text);
+    const formatOk = (f) =>
+      f.type === "url" ? urlOk(value[f.key]) : f.type === "zip" ? !value[f.key] || ZIP.test(value[f.key]) : true;
+    const problemText = (f) => (f.type === "zip" ? "Use a 5-digit ZIP like 02108" : "Start the link with https://");
 
     const rows = step.inputs.map((f) => {
       const id = `survey-${step.id}-${f.key}`;
@@ -466,18 +527,19 @@
         );
         return el("div", { class: "field" }, el("span", { class: "field-label", id: `${id}-label`, text: f.label }), group);
       }
-      const problem = el("span", { class: "field-error", hidden: true, text: "Start the link with https://" });
+      const problem = el("span", { class: "field-error", hidden: true, text: problemText(f) });
       const input = el("input", {
         type: f.type === "url" || f.type === "email" ? f.type : "text",
         id,
-        maxlength: 200,
+        maxlength: f.type === "zip" ? 10 : 200,
+        inputmode: f.type === "zip" ? "numeric" : null,
         placeholder: f.placeholder || "",
         value: value[f.key],
         required: f.required,
-        autocomplete: f.type === "url" ? "url" : f.key === "home" ? "address-level2" : "off",
+        autocomplete: AUTOCOMPLETE[f.type] || (f.key === "city" || f.key === "home" ? "address-level2" : "off"),
         oninput: (e) => {
           value[f.key] = e.target.value.trim();
-          problem.hidden = f.type !== "url" || urlOk(value[f.key]);
+          problem.hidden = formatOk(f);
           refreshNext();
         },
       });
@@ -494,9 +556,7 @@
       body: el("div", { class: "fields" }, rows),
       value: () => value,
       valid: () =>
-        step.inputs.every(
-          (f) => (!f.required || value[f.key]) && (f.type !== "url" || urlOk(value[f.key])),
-        ),
+        step.inputs.every((f) => (!f.required || value[f.key]) && formatOk(f)),
     };
   }
 
@@ -532,7 +592,7 @@
         ? [...answer]
         : values;
     let dragging = null;
-    const list = el("ol", { class: "rank-list", "aria-label": "Your priorities, most important first" });
+    const list = el("ol", { class: "rank-list", "aria-label": `${step.label}, most important first` });
 
     function move(from, to, focus) {
       if (to < 0 || to >= order.length || from === to) return;
@@ -602,9 +662,9 @@
     }
 
     draw();
-    startPull();
+    if (step.pull) startPull(); // the companies are picked: pull their jobs meanwhile
     return {
-      body: el("div", { class: "rank" }, list, pullPanel()),
+      body: el("div", { class: "rank" }, list, step.pull ? pullPanel() : null),
       value: () => order,
       valid: () => true,
     };
