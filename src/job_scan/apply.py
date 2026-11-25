@@ -484,6 +484,7 @@ MTIME_SLACK = 2.0  # seconds: file systems with coarse timestamps (FAT keeps 2 s
 # The opening line of an interactive session: the full prompt is too long, and has characters
 # `cmd /c` would mangle, to pass on the command line.
 INTERACTIVE_LINE = f"Read {WORK}/prompt.md in this folder and follow it."
+_LINE_END_RE = re.compile(r"\r\n?")  # Windows (CRLF) and old Mac (CR) line endings
 
 
 def _env_dir(root: Path, var: str, default: str, environ: Mapping[str, str] | None) -> Path:
@@ -988,7 +989,8 @@ class _Job:
 
     def _run(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> float:
         """Run the agent once: the rendered prompt, then the run note for kind. When it began;
-        a headless run that times out or fails stops the build."""
+        a headless run that times out or fails stops the build. The agent gets "\\n" line
+        endings on every OS, in either mode, whatever the prompt file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
         self.used.append(found)
         note = run_note(
@@ -998,12 +1000,12 @@ class _Job:
             interactive=self.opts.interactive,
             questions=self.essays if kind == "questions" else (),
         )
-        text = prompts.render(found, {"name": self.name}) + "\n\n" + note
+        text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
         work = self.folder / WORK
         start = time.time()
         if self.opts.interactive:
             work.mkdir(exist_ok=True)
-            (work / "prompt.md").write_text(text, encoding="utf-8")
+            (work / "prompt.md").write_text(text, encoding="utf-8", newline="")  # as headless
             self.runner.interactive(self.opts.agent, INTERACTIVE_LINE, self.folder)  # any exit
             self.replies.append((kind, None))
         else:  # a folder per run, so the letter run keeps the resume run's logs

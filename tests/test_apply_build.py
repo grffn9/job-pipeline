@@ -117,7 +117,7 @@ class FakeRunner:
         self.calls.append(("headless", spec, cwd, timeout))
         self.logs.append(log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)  # as agent.run_headless does
-        (log_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+        (log_dir / "prompt.md").write_text(prompt, encoding="utf-8", newline="")
         run = self._do(prompt, cwd)
         (log_dir / "agent.err.log").write_text(run.err, encoding="utf-8")
         return RunResult(run.returncode, run.timed_out, run.reply, run.err)
@@ -241,6 +241,37 @@ def test_the_runner_gets_the_rendered_prompt_then_the_run_note(env):
     assert str(prompts_dir / "tailor-resume.md") in notes and "bundled" not in notes
 
 
+def crlf_prompts(env) -> Path:
+    """A prompts folder whose resume prompt has Windows line endings, as one edited in
+    Notepad or checked out with core.autocrlf=true has (and a lone old-Mac CR)."""
+    prompts_dir = env.tmp / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "tailor-resume.md").write_bytes(
+        b"---\r\nname: tailor-resume\r\n---\r\nTailor the resume\r\n\r\nfor {{name}}.\rThanks.\r\n"
+    )
+    return prompts_dir
+
+
+CRLF_RENDERED = "Tailor the resume\n\nfor 1_Acme_MLEngineer.\nThanks."
+
+
+def test_a_headless_agent_gets_lf_line_endings_from_a_crlf_prompt_file(env):
+    out, runner = env.build(prompts_dir=crlf_prompts(env))
+    assert out.status == "built", out.message
+    note = apply.run_note("resume", output=RESUME)
+    assert runner.prompts == [f"{CRLF_RENDERED}\n\n{note}"]
+
+
+def test_an_interactive_agent_reads_lf_line_endings_from_a_crlf_prompt_file(env):
+    # the bytes on disk, on every OS: a text-mode write would make them CRLF on Windows
+    held = []
+    run = Run(during=lambda: held.append((env.folder() / ".work" / "prompt.md").read_bytes()))
+    out, _ = env.build(FakeRunner([run]), prompts_dir=crlf_prompts(env), interactive=True)
+    assert out.status == "built", out.message
+    note = apply.run_note("resume", output=RESUME, interactive=True)
+    assert held == [f"{CRLF_RENDERED}\n\n{note}".encode()]
+
+
 def test_bundled_prompts_are_used_without_a_prompts_folder(env):
     from job_scan import prompts
 
@@ -248,7 +279,9 @@ def test_bundled_prompts_are_used_without_a_prompts_folder(env):
     assert out.status == "built"
     bundled = prompts.find("tailor-resume", None)
     assert bundled.bundled
-    assert runner.prompts[0].startswith(prompts.render(bundled, {"name": "1_Acme_MLEngineer"}))
+    rendered = prompts.render(bundled, {"name": "1_Acme_MLEngineer"})
+    assert runner.prompts[0].startswith(rendered.replace("\r\n", "\n"))  # a CRLF checkout too
+    assert "\r" not in runner.prompts[0]
     assert "Application name: 1_Acme_MLEngineer" in runner.prompts[0]
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     assert "tailor-resume (bundled" in notes
@@ -409,7 +442,7 @@ def test_each_headless_run_keeps_its_prompt_and_logs_in_its_own_folder(env):
     )
     errs = {"resume": "resume run log", "letter": "Error: letter broke"}
     for i, (kind, err) in enumerate(errs.items()):
-        assert (work / kind / "prompt.md").read_text(encoding="utf-8") == runner.prompts[i]
+        assert (work / kind / "prompt.md").read_bytes() == runner.prompts[i].encode("utf-8")
         assert (work / kind / "agent.err.log").read_text(encoding="utf-8") == err
 
 
@@ -1041,6 +1074,7 @@ def test_essays_are_drafted_with_the_letter_prompt_in_questions_mode(env):
     assert out.status == "built", out.message
     assert (out.files, out.drafted) == ([RESUME], 2)  # answers are pasted in, not uploaded
     letter = prompts.render(prompts.find("cover-letter", None), {"name": "1_Acme_MLEngineer"})
+    letter = letter.replace("\r\n", "\n")  # as the agent gets it, from a CRLF checkout too
     note = apply.run_note(
         "questions", output=".work/answers.json", resume=RESUME, questions=[ESSAY, CHANGED]
     )
