@@ -229,3 +229,52 @@ def test_the_entry_names_the_source_when_the_row_does_not(monkeypatch, page):
     board = use(monkeypatch, Board())
     assert posting.read(stored(source=""), ENTRY).via == "describe"
     assert board.calls[0][1].source == "fake"
+
+
+# --- board: which board a stored job's form is on, for `apply --fill` ---
+
+
+def test_board_names_the_jobs_source_params_and_id():
+    b = posting.board(stored(source="greenhouse", job_id="gh:acme:42"), {
+        "source": "greenhouse", "board": "acme", "ai_native": True,
+    })  # fmt: skip
+    assert (b.source.name, b.params, b.job.job_id) == (
+        "greenhouse",
+        {"board": "acme"},
+        "gh:acme:42",
+    )
+
+
+def test_board_follows_the_link_of_a_job_entered_by_hand():
+    row = stored(
+        source="manual",
+        job_id="",
+        url="https://jobs.lever.co/acme/c8e7cb17-1934-499d-8f0b-7a5976a8ffd2",
+        learned_via="Manual entry",
+    )
+    b = posting.board(row, None)
+    assert (b.source.name, b.params) == ("lever", {"site": "acme"})
+    assert b.job.job_id == "lever:acme:c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
+
+
+@pytest.mark.parametrize(
+    ("row", "entry"),
+    [
+        (stored(source="llm", job_id="x"), {"source": "llm"}),
+        (stored(source="greenhouse", job_id=""), {"source": "greenhouse", "board": "acme"}),
+        (stored(source="greenhouse", job_id="gh:acme:1"), None),
+        (stored(source="greenhouse", job_id="gh:acme:1"), {"source": "greenhouse"}),
+    ],
+)
+def test_board_is_none_when_the_row_or_entry_cannot_say(row, entry):
+    assert posting.board(row, entry) is None
+
+
+def test_form_reads_the_boards_form_and_never_raises(monkeypatch):
+    fields = [Field("Resume", "file", True, "resume")]
+    board = Board(fields=fields)
+    monkeypatch.setattr(posting, "registry", lambda: {"fake": board.source})
+    b = posting.board(stored(), ENTRY)
+    assert posting.form(b) == fields
+    board.fields = RuntimeError("board changed")
+    assert posting.form(b) is None
