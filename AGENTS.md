@@ -21,8 +21,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `match.py` regex prefilter and clearance rules, `llm.py` CLI-backed classification/enrichment/
   site browsing/commute drafts, `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
-  `rank.py` rank order shared by scan/list/export, `scan.py` per-company pipeline, `db.py` SQLite
-  job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+  `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
+  SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+- `ui.py` serves `job-scan ui` (stdlib `http.server`, 127.0.0.1 only): the command reference from
+  the argparse parser, the ranked job table, and Apply buttons that queue `job-scan apply`
+  processes. The page is `ui_files/` (no build step, no CDN); it must only set job data as text.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
