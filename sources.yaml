@@ -1,5 +1,5 @@
-# How job-scan fetches each company's postings. Generated 2026-11-14 by AI agents that
-# found each careers site's ATS and checked it with `job-scan probe`; edit freely.
+# How job-pipeline fetches each company's postings. Generated 2026-11-14 by AI agents that
+# found each careers site's ATS and checked it with `job-pipeline probe`; edit freely.
 # source: greenhouse | lever | ashby | workday | smartrecruiters | workable | eightfold |
 #         oracle_hcm | amazon | llm (AI browses careers_url) | none (skipped)
 
@@ -329,7 +329,7 @@ Bank of America:
   tenant: ghr
   site: Lateral-US
 
-# Avature ATS, which job-scan does not support. curl confirmed the OpenRoles page returns real listings, such as AI Solutions Developer and AI Research Scientist. Total count not measured.
+# Avature ATS, which job-pipeline does not support. curl confirmed the OpenRoles page returns real listings, such as AI Solutions Developer and AI Research Scientist. Total count not measured.
 Two Sigma:
   source: llm
   careers_url: https://careers.twosigma.com/careers/OpenRoles
@@ -512,7 +512,7 @@ Cerebras:
   source: ashby
   org: cerebras
 
-# No supported ATS (greenhouse/lever/ashby slugs 404). Gem public API confirmed 32 postings, including Staff/Sr. Staff Forward Deployed Engineer. A Gem adapter would be trivial if job-scan adds one.
+# No supported ATS (greenhouse/lever/ashby slugs 404). Gem public API confirmed 32 postings, including Staff/Sr. Staff Forward Deployed Engineer. A Gem adapter would be trivial if job-pipeline adds one.
 Groq:
   source: llm
   careers_url: https://jobs.gem.com/groq

@@ -1,7 +1,7 @@
 import pytest
 
-from job_scan.location import judge, parse
-from job_scan.prefs import Prefs
+from job_pipeline.location import judge, parse
+from job_pipeline.prefs import Prefs
 
 
 def where(text: str) -> list[tuple[str, str, str]]:

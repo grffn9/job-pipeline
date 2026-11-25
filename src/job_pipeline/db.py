@@ -1,4 +1,4 @@
-"""The job log: a SQLite database of every role job-scan found, plus the fields you fill in."""
+"""The job log: a SQLite database of every role job-pipeline found, plus the fields you fill in."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from .models import CATEGORIES, STATUSES, Job
 
 SCHEMA_VERSION = 4
 SOURCE_LABEL = "Company careers site"
-MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-scan add`
+MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
 
 SCHEMA = """
@@ -65,7 +65,7 @@ V3_COLUMNS = {
     "form_read": "INTEGER NOT NULL DEFAULT 0",
     "essays": "INTEGER NOT NULL DEFAULT 0",
 }
-# Column added in version 4: the application packet folder `job-scan apply` built, by its name
+# Column added in version 4: the application packet folder `job-pipeline apply` built, by its name
 # inside the applications folder ("" = none). Only apply sets it, so it is not in EDITABLE.
 V4_COLUMNS = {"packet": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {**V2_COLUMNS, **V3_COLUMNS, **V4_COLUMNS}  # in the order they were added
@@ -269,8 +269,8 @@ class JobDB:
         self._backed_up = False
         if not create and not self.path.is_file():
             raise DBError(
-                f"No job database at {self.path}; run `job-scan scan` or `job-scan import-xlsx` "
-                "first, or pass --db / set JOB_SCAN_DB"
+                f"No job database at {self.path}; run `job-pipeline scan` or "
+                "`job-pipeline import-xlsx` first, or pass --db / set JOB_PIPELINE_DB"
             )
         try:
             if create:
@@ -305,7 +305,7 @@ class JobDB:
                 tables = {r[0] for r in self.conn.execute(q)}
                 if not {"jobs", "schema_version"} <= tables:
                     self.conn.close()
-                    raise DBError(f"{self.path} is not a job-scan database")
+                    raise DBError(f"{self.path} is not a job-pipeline database")
         except sqlite3.Error as e:
             self.conn.close()
             raise DBError(f"Can't open job database {self.path}: {e}") from e
@@ -421,8 +421,8 @@ class JobDB:
         version = self._version()
         if version > SCHEMA_VERSION:
             raise DBError(
-                f"{self.path.name} was written by a newer job-scan (schema version {version}; "
-                f"this one knows {SCHEMA_VERSION}); upgrade job-scan before changing it"
+                f"{self.path.name} was written by a newer job-pipeline (schema version {version}; "
+                f"this one knows {SCHEMA_VERSION}); upgrade job-pipeline before changing it"
             )
         if version == SCHEMA_VERSION:
             return
@@ -442,7 +442,7 @@ class JobDB:
         if "locked" in str(e) or "busy" in str(e):
             return DBError(
                 f"Job database {self.path.name} is locked by another program "
-                "(a second job-scan run, or a database browser with unsaved changes?)"
+                "(a second job-pipeline run, or a database browser with unsaved changes?)"
             )
         return DBError(f"Job database error in {self.path.name}: {e}")
 

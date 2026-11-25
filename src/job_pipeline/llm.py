@@ -6,7 +6,7 @@ Jobs where a model beats regex:
   clearance rules couldn't decide, the clearance requirement.
 - scan_site(): browse a careers site that has no public job API and list matching postings.
 - draft_commute(): browse for the towns in each commute tier around home, for prefs.yaml.
-- read_posting(): draft the fields of one job entered with `job-scan add`.
+- read_posting(): draft the fields of one job entered with `job-pipeline add`.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 WINDOWS = os.name == "nt"
 MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
 
-AGY_AGENT = "job-scan-no-tools"
+AGY_AGENT = "job-pipeline-no-tools"
 AGY_AGENT_FILE = f"""---
 name: {AGY_AGENT}
 description: Answers from the text of the prompt, with no tools.
@@ -78,7 +78,7 @@ AGY_FILES = {
 # The Gemini CLI has no no-tools switch, and headless it can still read files, search the web and
 # start subagents. Two layers, because it carries on with its tools if a policy file is invalid:
 # a deny-all policy, and folder settings whose allowlists name no real tool or MCP server.
-GEMINI_POLICY = "../job-scan-deny.toml"
+GEMINI_POLICY = "../job-pipeline-deny.toml"
 GEMINI_POLICY_FILE = """[[rule]]
 toolName = "*"
 decision = "deny"
@@ -91,9 +91,9 @@ decision = "deny"
 priority = 999
 """
 GEMINI_FILES = {
-    "job-scan-deny.toml": GEMINI_POLICY_FILE,
+    "job-pipeline-deny.toml": GEMINI_POLICY_FILE,
     "work/.gemini/settings.json": json.dumps(
-        {"tools": {"core": ["job_scan_no_tools"]}, "mcp": {"allowed": ["job_scan_no_mcp"]}}
+        {"tools": {"core": ["job_pipeline_no_tools"]}, "mcp": {"allowed": ["job_pipeline_no_mcp"]}}
     ),
 }
 
@@ -134,7 +134,7 @@ def _no_tools_workspace(files: dict[str, str]) -> Iterator[str]:
     ready = False
     try:
         with tempfile.TemporaryDirectory(
-            prefix="job-scan-llm-", ignore_cleanup_errors=True
+            prefix="job-pipeline-llm-", ignore_cleanup_errors=True
         ) as root:
             work = Path(root) / "work"
             work.mkdir()
@@ -592,7 +592,7 @@ def _short(value: object) -> str:
 
 
 def read_posting(text: str, backend: Backend | Chain) -> Job:
-    """The fields of one job posting, for `job-scan add` to offer as defaults. Whatever the
+    """The fields of one job posting, for `job-pipeline add` to offer as defaults. Whatever the
     model answers is checked here, and a value of the wrong shape is left blank. The posting is
     untrusted, so it is fenced with a marker it can't guess. NotAPosting if it isn't one."""
     fence = f"posting-{secrets.token_hex(8)}"

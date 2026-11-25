@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from job_scan.http import FetchError, get_json, get_text, post_json
+from job_pipeline.http import FetchError, get_json, get_text, post_json
 
 _PAGE = gzip.compress(b"<p>page</p>" * 50)
 _BAD_GZIP = {
@@ -90,7 +90,7 @@ def site(monkeypatch):
     # Skip any proxy on the developer's machine, and don't wait out retry backoff.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     monkeypatch.setattr(urllib.request, "urlopen", opener.open)
-    monkeypatch.setattr("job_scan.http.time.sleep", lambda _: None)
+    monkeypatch.setattr("job_pipeline.http.time.sleep", lambda _: None)
     yield server.site
     server.shutdown()
     server.server_close()
@@ -159,14 +159,14 @@ def test_gzip_that_stays_bad_raises_fetch_error(site, bad):
 
 
 def test_a_reply_at_the_size_limit_is_returned(site, monkeypatch):
-    monkeypatch.setattr("job_scan.http.MAX_DECODED", 1000)
+    monkeypatch.setattr("job_pipeline.http.MAX_DECODED", 1000)
     site.replies = [(gzip.compress(b"x" * 1000), "gzip")]
 
     assert get_text(site.url) == "x" * 1000
 
 
 def test_a_reply_that_expands_past_the_limit_fails_without_retrying(site, monkeypatch):
-    monkeypatch.setattr("job_scan.http.MAX_DECODED", 1000)
+    monkeypatch.setattr("job_pipeline.http.MAX_DECODED", 1000)
     site.replies = [(gzip.compress(b"x" * 1001), "gzip")]
 
     with pytest.raises(FetchError, match="1000"):

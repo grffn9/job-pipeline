@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from job_scan.prefs import (
+from job_pipeline.prefs import (
     Prefs,
     PrefsError,
     dump_commute,
@@ -300,7 +300,7 @@ def test_resolve_prefs_path(tmp_path):
     root = tmp_path / "project"
     # --prefs is relative to the current folder
     assert resolve_prefs_path("mine.yaml", "env.yaml", root) == (Path("mine.yaml"), True)
-    # JOB_SCAN_PREFS is relative to the project; an absolute one wins
+    # JOB_PIPELINE_PREFS is relative to the project; an absolute one wins
     assert resolve_prefs_path(None, "conf/p.yaml", root) == (root / "conf" / "p.yaml", True)
     absolute = tmp_path / "elsewhere.yaml"
     assert resolve_prefs_path(None, str(absolute), root) == (absolute, True)
@@ -427,7 +427,7 @@ def test_committed_prefs_tiers(place, tier):
 
 TIERS = {"A": ["Portsmouth, NH", "Ashford, ME"], "B": ["Portland, ME"], "C": ["Boston, MA"]}
 NO_COMMUTE = """\
-# My job-scan prefs
+# My job-pipeline prefs
 home: Somewhere, NH   # replaced
 
 # Remote jobs must be based here
@@ -466,10 +466,10 @@ def test_dump_commute_keeps_every_other_key_and_its_comments(tmp_path):
     assert p.filter_countries == frozenset({"US"})
     assert p.rank == ("location", "comp")
     assert "Somewhere" not in text
-    for comment in ("# My job-scan prefs", "# Remote jobs must be based here", "# drop jobs"):
+    for comment in ("# My job-pipeline prefs", "# Remote jobs must be based here", "# drop jobs"):
         assert comment in text
     # home and its table sit together where home was
-    assert text.index("# My job-scan") < text.index("home:") < text.index("commute:")
+    assert text.index("# My job-pipeline") < text.index("home:") < text.index("commute:")
     assert text.index("commute:") < text.index("# Remote jobs") < text.index("remote_from:")
 
 
@@ -603,7 +603,7 @@ def test_dump_commute_keeps_windows_line_endings(tmp_path):
 
 
 APPLY = """\
-# Prompts for job-scan apply
+# Prompts for job-pipeline apply
 apply:
   resume_prompt: my-resume   # from my prompt library
   letter_prompt: 'short letter'

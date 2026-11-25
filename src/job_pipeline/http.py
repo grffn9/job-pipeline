@@ -21,7 +21,7 @@ import truststore
 # of it, which rejects some valid chains (seen with Workday's Let's Encrypt certificates).
 truststore.inject_into_ssl()
 
-USER_AGENT = "Mozilla/5.0 (compatible; job-scan/0.1)"
+USER_AGENT = "Mozilla/5.0 (compatible; job-pipeline/0.1)"
 TIMEOUT = 30
 MAX_DECODED = 64 * 1024 * 1024  # a few KB of gzip can expand to gigabytes
 _BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: worth another try

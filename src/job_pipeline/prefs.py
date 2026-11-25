@@ -34,7 +34,7 @@ class Prefs:
     rank: tuple[str, ...] = ("fde",)
     # Pay is compared in bands of this many dollars of annual base.
     comp_band: int = 10_000
-    # Prompts `apply` runs, by name: your prompts folder first, else job-scan's bundled ones.
+    # Prompts `apply` runs, by name: your prompts folder first, else job-pipeline's bundled ones.
     resume_prompt: str = "tailor-resume"
     letter_prompt: str = "cover-letter"
 
@@ -434,7 +434,7 @@ def resolve_prefs_path(
     cli_value: str | None, env_value: str | None, root: Path
 ) -> tuple[Path, bool]:
     """Where the prefs file is, and whether it was asked for explicitly: --prefs (relative to
-    the current folder), else JOB_SCAN_PREFS (relative to the project; absolute wins), else
+    the current folder), else JOB_PIPELINE_PREFS (relative to the project; absolute wins), else
     prefs.yaml in the project."""
     if cli_value and cli_value.strip():
         return Path(cli_value.strip()).expanduser(), True
@@ -444,7 +444,7 @@ def resolve_prefs_path(
 
 
 def load(cli_value: str | None, env_value: str | None, root: Path) -> Prefs:
-    """Prefs for this run. A file named by --prefs or JOB_SCAN_PREFS must exist; without
+    """Prefs for this run. A file named by --prefs or JOB_PIPELINE_PREFS must exist; without
     either, a missing prefs.yaml means the defaults (nothing filtered, FDE first)."""
     path, explicit = resolve_prefs_path(cli_value, env_value, root)
     if not path.exists():

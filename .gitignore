@@ -23,5 +23,5 @@ runs/
 *.db
 *.db-journal
 
-# Application packets from `job-scan apply`: tailored resumes, letters and agent logs
+# Application packets from `job-pipeline apply`: tailored resumes, letters and agent logs
 applications/

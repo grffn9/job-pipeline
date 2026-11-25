@@ -5,11 +5,11 @@ Every board call and page fetch is a fake; nothing here touches the network.
 
 import pytest
 
-from job_scan import posting
-from job_scan.forms import Field
-from job_scan.models import Job
-from job_scan.posting import Posting
-from job_scan.sources import Source
+from job_pipeline import posting
+from job_pipeline.forms import Field
+from job_pipeline.models import Job
+from job_pipeline.posting import Posting
+from job_pipeline.sources import Source
 
 LONG = " ".join(["Build agents with customers."] * 20)  # past posting.MIN_TEXT
 ENTRY = {"source": "fake", "board": "acme", "ai_native": True, "notes": "Probed in November."}

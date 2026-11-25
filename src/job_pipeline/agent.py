@@ -128,14 +128,14 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
 
 
 def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The agent's environment: ours minus JOB_SCAN_* and PROMPTS_DIR, so nothing points it at
+    """The agent's environment: ours minus JOB_PIPELINE_* and PROMPTS_DIR, so nothing points it at
     the real job database, prefs or prompt files outside its folder. (Case-insensitive, since
     Windows variable names are.)"""
     env = os.environ if environ is None else environ
     return {
         k: v
         for k, v in env.items()
-        if not k.upper().startswith("JOB_SCAN_") and k.upper() != "PROMPTS_DIR"
+        if not k.upper().startswith("JOB_PIPELINE_") and k.upper() != "PROMPTS_DIR"
     }
 
 

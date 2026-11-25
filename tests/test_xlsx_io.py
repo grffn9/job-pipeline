@@ -3,8 +3,8 @@ from datetime import datetime
 import pytest
 from openpyxl import Workbook
 
-from job_scan.db import DBError, JobDB
-from job_scan.xlsx_io import import_xlsx
+from job_pipeline.db import DBError, JobDB
+from job_pipeline.xlsx_io import import_xlsx
 
 HEADER = [
     "Position",
@@ -53,7 +53,7 @@ ROWS = [
         datetime(2026, 11, 12),
         None,
         None,
-        "★ FDE · NYC · fde role · found by job-scan 2026-11-01",
+        "★ FDE · NYC · fde role · found by job-pipeline 2026-11-01",
     ],
     ["ML Engineer", "Acme", None, "LinkedIn", "Rolling", None, None, None, None, None],
 ]
@@ -89,8 +89,8 @@ def test_import_xlsx_copies_all_columns_and_derives_status(tmp_path):
 
     assert pltr["status"] == "applied"
     assert pltr["deadline"] is None  # "N/A"
-    assert pltr["notes"] == "★ FDE · NYC · fde role · found by job-scan 2026-11-01"
-    assert pltr["category"] == "FDE"  # leading category in job-scan's own notes
+    assert pltr["notes"] == "★ FDE · NYC · fde role · found by job-pipeline 2026-11-01"
+    assert pltr["category"] == "FDE"  # leading category in job-pipeline's own notes
 
     assert acme["url"] == "https://example.com/acme/3"
     assert acme["deadline"] is None  # not a date...
@@ -135,7 +135,7 @@ def test_import_delete_removes_workbook_only_after_verify(tmp_path, monkeypatch)
         assert path.exists()  # kept without delete=True
 
         # If any row is missing from the database afterwards, the workbook is kept.
-        import job_scan.xlsx_io as xio
+        import job_pipeline.xlsx_io as xio
 
         real = xio.import_rows
         monkeypatch.setattr(xio, "import_rows", lambda rows, db: real(rows[:-1], db))
@@ -156,8 +156,8 @@ def test_export_csv_and_xlsx(tmp_path):
 
     from openpyxl import load_workbook
 
-    from job_scan.models import Job
-    from job_scan.xlsx_io import export
+    from job_pipeline.models import Job
+    from job_pipeline.xlsx_io import export
 
     with JobDB(tmp_path / "jobs.db") as db:
         db.add(
@@ -198,7 +198,7 @@ def test_export_csv_and_xlsx(tmp_path):
 
 
 def test_export_rejects_unknown_format(tmp_path):
-    from job_scan.xlsx_io import export
+    from job_pipeline.xlsx_io import export
 
     with pytest.raises(DBError, match=".csv or .xlsx"):
         export([], tmp_path / "out.json")
@@ -207,7 +207,7 @@ def test_export_rejects_unknown_format(tmp_path):
 def test_export_does_not_turn_scraped_text_into_formulas(tmp_path):
     from openpyxl import load_workbook
 
-    from job_scan.xlsx_io import export
+    from job_pipeline.xlsx_io import export
 
     rows = [{"id": 1, "title": '=HYPERLINK("http://evil","x")', "company": "+Acme", "url": ""}]
     export(rows, tmp_path / "out.xlsx")
@@ -222,7 +222,7 @@ def test_export_does_not_turn_scraped_text_into_formulas(tmp_path):
 def test_csv_export_quotes_every_formula_lead_character(tmp_path):
     import csv
 
-    from job_scan.xlsx_io import export
+    from job_pipeline.xlsx_io import export
 
     rows = [{"id": 1, "title": "-2+3+cmd|' /C calc'!A0", "company": "\t=1+1", "notes": "\r=1"}]
     export(rows, tmp_path / "out.csv")
@@ -236,7 +236,7 @@ def test_csv_export_quotes_every_formula_lead_character(tmp_path):
 def test_xlsx_export_drops_control_characters_and_only_links_web_urls(tmp_path):
     from openpyxl import load_workbook
 
-    from job_scan.xlsx_io import export
+    from job_pipeline.xlsx_io import export
 
     rows = [
         {"id": 1, "title": "ML\x0bEngineer\x01", "company": "Acme", "url": "https://a/1"},
@@ -250,7 +250,7 @@ def test_xlsx_export_drops_control_characters_and_only_links_web_urls(tmp_path):
 
 
 def test_export_to_a_bad_path_is_a_clear_error(tmp_path):
-    from job_scan.xlsx_io import export
+    from job_pipeline.xlsx_io import export
 
     (tmp_path / "taken.csv").mkdir()  # a folder where the file should go
     with pytest.raises(DBError, match="Can't write"):
@@ -258,7 +258,7 @@ def test_export_to_a_bad_path_is_a_clear_error(tmp_path):
 
 
 def test_export_under_a_file_is_a_clear_error(tmp_path):
-    from job_scan.xlsx_io import export
+    from job_pipeline.xlsx_io import export
 
     (tmp_path / "afile").write_text("x", encoding="utf-8")
     with pytest.raises(DBError, match="Can't write"):
@@ -266,7 +266,7 @@ def test_export_under_a_file_is_a_clear_error(tmp_path):
 
 
 def test_export_uses_its_own_temp_file(tmp_path):
-    from job_scan.xlsx_io import export
+    from job_pipeline.xlsx_io import export
 
     shared = tmp_path / ".out.tmp.csv"  # where every export used to write first
     shared.write_text("another export in progress", encoding="utf-8")
@@ -276,7 +276,7 @@ def test_export_uses_its_own_temp_file(tmp_path):
 
 
 def test_export_to_a_file_open_in_excel_is_a_clear_error(tmp_path, monkeypatch):
-    import job_scan.xlsx_io as xio
+    import job_pipeline.xlsx_io as xio
 
     def locked(src, dst):
         raise PermissionError(13, "Permission denied")
@@ -292,7 +292,7 @@ def test_export_to_a_file_open_in_excel_is_a_clear_error(tmp_path, monkeypatch):
 
 
 def test_import_merges_into_a_row_the_scanner_already_added(tmp_path):
-    from job_scan.models import Job
+    from job_pipeline.models import Job
 
     row = ["FDE", "Acme", "https://acme/jobs/1", "Company careers site", None, "Resume",
            datetime(2026, 11, 2), "Yes - Jane", datetime(2026, 11, 10), "great call"]  # fmt: skip
@@ -313,7 +313,7 @@ def test_import_merges_into_a_row_the_scanner_already_added(tmp_path):
 
 
 def test_import_keeps_conflicting_values_in_notes(tmp_path):
-    from job_scan.models import Job
+    from job_pipeline.models import Job
 
     row = ["FDE", "Acme", "https://acme/1", "Handshake", None, None, None, None, None, None]
     path = make_workbook(tmp_path / "log.xlsx", [row])
@@ -639,7 +639,7 @@ def test_a_hyperlink_with_a_computed_target_blocks_delete(tmp_path):
 
 
 def test_values_must_match_whole_notes_lines(tmp_path):
-    from job_scan.models import Job
+    from job_pipeline.models import Job
 
     row = ["FDE", "Acme", "https://acme/1", None, None, None, None, "Jane", None, "call"]
     path = make_workbook(tmp_path / "log.xlsx", [row])
@@ -679,10 +679,10 @@ def test_export_adds_where_pay_effort_workplace_clearance_and_variants(tmp_path)
 
     from openpyxl import load_workbook
 
-    from job_scan.comp import Pay
-    from job_scan.models import Job
-    from job_scan.prefs import parse_prefs
-    from job_scan.xlsx_io import export
+    from job_pipeline.comp import Pay
+    from job_pipeline.models import Job
+    from job_pipeline.prefs import parse_prefs
+    from job_pipeline.xlsx_io import export
 
     variant = {"title": "ML Engineer - NYC", "url": "https://a/2", "location": "New York, NY"}
     with JobDB(tmp_path / "jobs.db") as db:
@@ -727,7 +727,7 @@ def test_export_adds_where_pay_effort_workplace_clearance_and_variants(tmp_path)
     assert row["Pay"] == "$150K" and row["Where"] == "other"
 
 
-# --- application packets (job-scan apply) ---
+# --- application packets (job-pipeline apply) ---
 
 
 def test_export_shows_each_jobs_packet_after_its_status(tmp_path):
@@ -735,8 +735,8 @@ def test_export_shows_each_jobs_packet_after_its_status(tmp_path):
 
     from openpyxl import load_workbook
 
-    from job_scan.models import Job
-    from job_scan.xlsx_io import export
+    from job_pipeline.models import Job
+    from job_pipeline.xlsx_io import export
 
     jobs = [Job("Acme", "ML Engineer", "https://a/1"), Job("Zeta", "AI Engineer", "https://z/1")]
     with JobDB(tmp_path / "jobs.db") as db:
@@ -758,7 +758,7 @@ def test_export_shows_each_jobs_packet_after_its_status(tmp_path):
 
 
 def test_import_moves_a_ready_row_on_when_the_workbook_says_you_applied(tmp_path):
-    from job_scan.models import Job
+    from job_pipeline.models import Job
 
     rows = [
         ["FDE", "Acme", "https://acme/1", None, None, None, datetime(2026, 11, 18), None, None,

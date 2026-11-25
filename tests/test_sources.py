@@ -5,13 +5,13 @@ import json
 
 import pytest
 
-from job_scan.comp import Pay
-from job_scan.forms import Field
-from job_scan.http import FetchError
-from job_scan.location import judge
-from job_scan.models import Job
-from job_scan.prefs import Prefs
-from job_scan.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
+from job_pipeline.comp import Pay
+from job_pipeline.forms import Field
+from job_pipeline.http import FetchError
+from job_pipeline.location import judge
+from job_pipeline.models import Job
+from job_pipeline.prefs import Prefs
+from job_pipeline.sources import amazon, ashby, greenhouse, lever, oracle_hcm, workable, workday
 
 
 class FakeHTTP:

@@ -1,5 +1,5 @@
-"""job-scan ui: a local web page with every command and the job table, spreadsheet-style, and an
-Apply button per job that runs `job-scan apply <id>` in the background."""
+"""job-pipeline ui: a local web page with every command and the job table, spreadsheet-style, and an
+Apply button per job that runs `job-pipeline apply <id>` in the background."""
 
 from __future__ import annotations
 
@@ -202,9 +202,9 @@ def packet_folder(row: dict, applications: Path) -> Path | None:
     return folder if folder.is_dir() else None
 
 
-# --- apply runs: what the Apply buttons start, one `job-scan apply` process at a time ---
+# --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
 
-Launch = Callable[[list[str], Path], int]  # (job-scan arguments, log file) -> exit code
+Launch = Callable[[list[str], Path], int]  # (job-pipeline arguments, log file) -> exit code
 LOG_TAIL = 64_000  # characters of a run's output the page shows
 
 
@@ -213,11 +213,11 @@ class Conflict(Exception):
 
 
 def launch(args: list[str], log: Path, cwd: Path | None = None) -> int:
-    """Run `job-scan <args>` as its own process, with no input and its output to log, the
+    """Run `job-pipeline <args>` as its own process, with no input and its output to log, the
     same as typing the command; returns its exit code. A file, never a pipe: a process the
     agent leaves behind could hold a pipe open forever."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
-    argv = [sys.executable, "-m", "job_scan.cli", *args]
+    argv = [sys.executable, "-m", "job_pipeline.cli", *args]
     with log.open("wb") as out:
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT
@@ -227,7 +227,7 @@ def launch(args: list[str], log: Path, cwd: Path | None = None) -> int:
 
 class Runs:
     """The apply runs the page started, oldest first. They run one at a time in the order
-    asked, as `job-scan apply` builds packets: each takes minutes and its own agent session."""
+    asked, as `job-pipeline apply` builds packets: each takes minutes and its own agent session."""
 
     def __init__(self, launch: Launch, log_dir: Path):
         self._launch = launch
@@ -238,7 +238,7 @@ class Runs:
         self._worker: threading.Thread | None = None
 
     def submit(self, ids: list[int], args: list[str]) -> dict:
-        """Queue one run of `job-scan <args>` for these job ids. Conflict when one of them is
+        """Queue one run of `job-pipeline <args>` for these job ids. Conflict when one of them is
         queued or building already."""
         with self._lock:
             busy = sorted(set(ids) & self._active())
@@ -293,7 +293,7 @@ class Runs:
                 self._log_dir.mkdir(parents=True, exist_ok=True)
                 code = self._launch(run["args"], log)
             except Exception as e:  # noqa: BLE001 - shown on the page; the server keeps going
-                error = f"couldn't run job-scan: {e}"
+                error = f"couldn't run job-pipeline: {e}"
             with self._lock:
                 state = "done" if code == 0 else "failed"
                 run |= {"state": state, "code": code, "error": error, "ended": time.time()}
@@ -318,7 +318,7 @@ class Runs:
 
 HOST = "127.0.0.1"  # this machine only: the page starts agents on it
 DEFAULT_PORT = 8737
-TOKEN_HEADER = "X-Job-Scan-Token"
+TOKEN_HEADER = "X-Job-Pipeline-Token"
 MAX_BODY = 64_000
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -333,7 +333,7 @@ CSP = (
 
 @dataclass
 class App:
-    """What the server works from; `job-scan ui` builds it from its flags (tests from fakes)."""
+    """What the server works from; `job-pipeline ui` builds it from its flags (tests from fakes)."""
 
     commands: list[dict]
     open_db: Callable[[], JobDB]  # the job database, never created: opened for each request
@@ -346,7 +346,7 @@ class App:
     database: str = ""  # shown on the page
 
     def apply_command(self) -> str:
-        return " ".join(["job-scan", "apply", "ID", *(_shown(a) for a in self.apply_args)])
+        return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
 
 
 def _shown(arg: str) -> str:
@@ -378,7 +378,7 @@ def serve(app: App, port: int = DEFAULT_PORT) -> UIServer:
 
 class Handler(BaseHTTPRequestHandler):
     server: UIServer
-    server_version = "job-scan-ui"
+    server_version = "job-pipeline-ui"
     sys_version = ""
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002 - the base class's name
@@ -413,7 +413,7 @@ class Handler(BaseHTTPRequestHandler):
     def _get(self, path: str) -> None:
         if path in STATIC:
             name, kind = STATIC[path]
-            text = (resources.files("job_scan") / "ui_files" / name).read_text(encoding="utf-8")
+            text = (resources.files("job_pipeline") / "ui_files" / name).read_text(encoding="utf-8")
             if name == "index.html":
                 text = text.replace("{{TOKEN}}", self.app.token)
             self._send(text.encode("utf-8"), kind)
@@ -475,7 +475,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.BAD_REQUEST, "not valid JSON") from None
 
     def _apply(self, body) -> dict:
-        """Queue `job-scan apply <ids>` for new jobs: one run, built in the order given."""
+        """Queue `job-pipeline apply <ids>` for new jobs: one run, built in the order given."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')

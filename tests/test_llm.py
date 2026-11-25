@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import llm
-from job_scan.comp import Pay
-from job_scan.models import Job
+from job_pipeline import llm
+from job_pipeline.comp import Pay
+from job_pipeline.models import Job
 
 UNCLEAR = "Candidates may need a security clearance for some customer work."
 
@@ -683,8 +683,8 @@ def test_gemini_cli_policy_loads_in_both_tiers_by_a_path_cmd_cannot_mangle(gemin
     The path is relative because a temp folder can hold characters cmd.exe would act on."""
     llm.Backend("gemini").run("Fit?")
     argv = gemini_launch["argv"]
-    assert argv[argv.index("--policy") + 1] == "../job-scan-deny.toml"
-    assert argv[argv.index("--admin-policy") + 1] == "../job-scan-deny.toml"
+    assert argv[argv.index("--policy") + 1] == "../job-pipeline-deny.toml"
+    assert argv[argv.index("--admin-policy") + 1] == "../job-pipeline-deny.toml"
     assert argv[argv.index("--extensions") + 1] == "none"
     assert not {"--yolo", "-y", "--approval-mode"} & set(argv)
 
@@ -694,20 +694,20 @@ def test_gemini_cli_has_a_second_layer_if_the_policy_fails_to_load(gemini_launch
     tool or MCP server still leaves it none."""
     llm.Backend("gemini").run("Fit?")
     assert gemini_launch["settings"] == {
-        "tools": {"core": ["job_scan_no_tools"]},
-        "mcp": {"allowed": ["job_scan_no_mcp"]},
+        "tools": {"core": ["job_pipeline_no_tools"]},
+        "mcp": {"allowed": ["job_pipeline_no_mcp"]},
     }
 
 
 def test_gemini_cli_runs_from_an_empty_trusted_throwaway_folder(gemini_launch, monkeypatch):
     """Trust must be set in the environment: --skip-trust comes too late to load the folder's
     settings, the second layer."""
-    monkeypatch.setenv("JOB_SCAN_TEST_KEEP", "kept")
+    monkeypatch.setenv("JOB_PIPELINE_TEST_KEEP", "kept")
     llm.Backend("gemini").run("Fit?")
     assert gemini_launch["files"] == [".gemini/settings.json"]
     assert gemini_launch["cwd"] != Path.cwd() and not gemini_launch["cwd"].exists()
     assert gemini_launch["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "true"
-    assert gemini_launch["env"]["JOB_SCAN_TEST_KEEP"] == "kept"  # its login still works
+    assert gemini_launch["env"]["JOB_PIPELINE_TEST_KEEP"] == "kept"  # its login still works
     assert "GEMINI_CLI_TRUST_WORKSPACE" not in os.environ
 
 
@@ -747,7 +747,7 @@ def test_find_gemini_makes_the_gemini_cli_absolute_too(monkeypatch):
     assert llm._find_gemini() == ("gemini-cli", os.path.abspath("bin/gemini"))
 
 
-# --- read_posting: the fields of one pasted or linked posting (`job-scan add`) ---
+# --- read_posting: the fields of one pasted or linked posting (`job-pipeline add`) ---
 
 
 class PostingLLM:

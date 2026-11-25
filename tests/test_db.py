@@ -3,8 +3,8 @@ import sqlite3
 
 import pytest
 
-from job_scan.comp import Pay
-from job_scan.db import (
+from job_pipeline.comp import Pay
+from job_pipeline.db import (
     EDITABLE,
     MANUAL_LABEL,
     SCHEMA_VERSION,
@@ -13,7 +13,7 @@ from job_scan.db import (
     JobDB,
     JobNotFound,
 )
-from job_scan.models import STATUSES, Job
+from job_pipeline.models import STATUSES, Job
 
 
 def test_open_creates_schema(tmp_path):
@@ -200,7 +200,7 @@ def test_open_without_create_never_writes_to_another_file(tmp_path):
     conn.commit()
     conn.close()
     for path in (empty, other):
-        with pytest.raises(DBError, match="not a job-scan database"):
+        with pytest.raises(DBError, match="not a job-pipeline database"):
             JobDB(path, create=False)
     assert empty.read_bytes() == b""
     conn = sqlite3.connect(other)
@@ -612,7 +612,7 @@ def test_two_handles_on_a_v1_file_migrate_it_once(tmp_path):
 
 
 def test_import_xlsx_rows_into_a_v1_database(tmp_path):
-    from job_scan.xlsx_io import import_rows
+    from job_pipeline.xlsx_io import import_rows
 
     path = v1_db(tmp_path / "jobs.db")
     rows = [
@@ -731,8 +731,8 @@ def test_rescanning_the_row_fills_its_folded_variants_missing_fields(tmp_path):
 
 
 def test_a_repost_elsewhere_never_fills_the_rows_own_place_fields(tmp_path):
-    from job_scan import rank
-    from job_scan.prefs import parse_prefs
+    from job_pipeline import rank
+    from job_pipeline.prefs import parse_prefs
 
     with JobDB(tmp_path / "jobs.db") as db:
         db.add([make("ML Engineer", url="https://acme/1", location="Remote")], "2026-11-14")
@@ -929,7 +929,7 @@ def test_first_write_upgrades_a_v3_database_to_v4_and_keeps_a_v3_copy(tmp_path):
     assert raw(copy, "SELECT notes FROM jobs") == [("cafe notes",)]
 
 
-# --- get and mark_ready (job-scan apply) ---
+# --- get and mark_ready (job-pipeline apply) ---
 
 
 def test_get_returns_one_decoded_row_or_raises_job_not_found(tmp_path):

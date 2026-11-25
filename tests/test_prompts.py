@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import prompts
-from job_scan.prompts import Argument, PromptError, find, load, render
+from job_pipeline import prompts
+from job_pipeline.prompts import Argument, PromptError, find, load, render
 
 BUNDLED = ("cover-letter", "tailor-resume")
 
@@ -119,19 +119,19 @@ def test_prompts_dir_from_the_environment(tmp_path):
     root = tmp_path / "project"
     elsewhere = tmp_path / "library"
     assert prompts.prompts_dir(root, {}) is None
-    assert prompts.prompts_dir(root, {"JOB_SCAN_PROMPTS_DIR": " ", "PROMPTS_DIR": ""}) is None
-    # job-scan's own variable wins over the prompt server's
-    env = {"JOB_SCAN_PROMPTS_DIR": str(elsewhere), "PROMPTS_DIR": "ignored"}
+    assert prompts.prompts_dir(root, {"JOB_PIPELINE_PROMPTS_DIR": " ", "PROMPTS_DIR": ""}) is None
+    # job-pipeline's own variable wins over the prompt server's
+    env = {"JOB_PIPELINE_PROMPTS_DIR": str(elsewhere), "PROMPTS_DIR": "ignored"}
     assert prompts.prompts_dir(root, env) == elsewhere
     assert prompts.prompts_dir(root, {"PROMPTS_DIR": f" {elsewhere} "}) == elsewhere
     # relative is from the project; ~ is your home folder
     assert prompts.prompts_dir(root, {"PROMPTS_DIR": "my/prompts"}) == root / "my" / "prompts"
-    home = prompts.prompts_dir(root, {"JOB_SCAN_PROMPTS_DIR": "~/prompts"})
+    home = prompts.prompts_dir(root, {"JOB_PIPELINE_PROMPTS_DIR": "~/prompts"})
     assert home == Path.home() / "prompts"
 
 
 def test_prompts_dir_reads_os_environ_by_default(tmp_path, monkeypatch):
-    monkeypatch.delenv("JOB_SCAN_PROMPTS_DIR", raising=False)
+    monkeypatch.delenv("JOB_PIPELINE_PROMPTS_DIR", raising=False)
     monkeypatch.setenv("PROMPTS_DIR", "lib")
     assert prompts.prompts_dir(tmp_path) == tmp_path / "lib"
 
@@ -155,11 +155,11 @@ def test_find_falls_back_to_the_bundled_prompts(tmp_path, where):
 
 
 def test_find_refuses_a_prompts_folder_that_is_set_but_missing(tmp_path):
-    # a typo in JOB_SCAN_PROMPTS_DIR must not quietly swap in the generic bundled prompts
+    # a typo in JOB_PIPELINE_PROMPTS_DIR must not quietly swap in the generic bundled prompts
     missing = tmp_path / "nope"
     expected = (
         f"the prompts folder {re.escape(str(missing))} doesn't exist "
-        r"\(JOB_SCAN_PROMPTS_DIR or PROMPTS_DIR\)"
+        r"\(JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR\)"
     )
     for name in BUNDLED:
         with pytest.raises(PromptError, match=f"^{expected}$"):

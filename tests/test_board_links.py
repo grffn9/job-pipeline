@@ -1,5 +1,5 @@
-"""`job-scan add` on a job board's own link: the board's form is read at apply, with no
-sources.yaml entry. HTTP is faked at job_scan.http._request, the agent is a FakeRunner and
+"""`job-pipeline add` on a job board's own link: the board's form is read at apply, with no
+sources.yaml entry. HTTP is faked at job_pipeline.http._request, the agent is a FakeRunner and
 everything lives in tmp_path."""
 
 import html
@@ -10,13 +10,13 @@ from types import SimpleNamespace
 import pytest
 from test_apply_build import FakeRunner, write_docx
 
-from job_scan import agent, apply, cli, http, llm, manual, posting
-from job_scan.agent import AgentSpec
-from job_scan.db import MANUAL_LABEL, SOURCE_LABEL, JobDB
-from job_scan.http import FetchError
-from job_scan.models import Job
-from job_scan.prefs import Prefs
-from job_scan.sources import Link, parse_link, workable
+from job_pipeline import agent, apply, cli, http, llm, manual, posting
+from job_pipeline.agent import AgentSpec
+from job_pipeline.db import MANUAL_LABEL, SOURCE_LABEL, JobDB
+from job_pipeline.http import FetchError
+from job_pipeline.models import Job
+from job_pipeline.prefs import Prefs
+from job_pipeline.sources import Link, parse_link, workable
 
 UUID = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
 POSTING = " ".join(["Build and ship production machine learning systems."] * 8)
@@ -236,14 +236,14 @@ def web(monkeypatch):
 
 @pytest.fixture
 def adding(tmp_path, monkeypatch, web):
-    """`job-scan add` with nobody at the terminal, an empty sources.yaml and a résumé folder."""
+    """`job-pipeline add` with nobody at the terminal, an empty sources.yaml and a résumé folder."""
     monkeypatch.setattr(agent.shutil, "which", lambda name: str(tmp_path / "bin" / name))
     resume = tmp_path / "resume"
     resume.mkdir()
     (resume / "profile.md").write_text("Jane Doe, ML engineer.", encoding="utf-8")
     write_docx(resume / "template.docx", ["Jane Doe"])
-    monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(resume))
-    monkeypatch.setenv("JOB_SCAN_APPLICATIONS", str(tmp_path / "apps"))
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(resume))
+    monkeypatch.setenv("JOB_PIPELINE_APPLICATIONS", str(tmp_path / "apps"))
     (tmp_path / "sources.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr(manual, "interactive", lambda: False)
     return SimpleNamespace(tmp=tmp_path, db=tmp_path / "jobs.db", apps=tmp_path / "apps", web=web)

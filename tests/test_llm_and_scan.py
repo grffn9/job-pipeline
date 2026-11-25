@@ -2,12 +2,12 @@ import json
 
 import pytest
 
-from job_scan import llm, rank, scan
-from job_scan.comp import Pay
-from job_scan.http import html_to_text
-from job_scan.models import Company, Job
-from job_scan.prefs import Prefs, parse_prefs
-from job_scan.sources import Source
+from job_pipeline import llm, rank, scan
+from job_pipeline.comp import Pay
+from job_pipeline.http import html_to_text
+from job_pipeline.models import Company, Job
+from job_pipeline.prefs import Prefs, parse_prefs
+from job_pipeline.sources import Source
 
 
 class FakeBackend:
@@ -568,7 +568,7 @@ def test_exact_title_duplicates_keep_the_best_located_posting(monkeypatch):
 
 
 def test_a_placeholder_structured_range_falls_back_to_the_posted_text(monkeypatch):
-    from job_scan import comp
+    from job_pipeline import comp
 
     def details(job, params):
         job.pays = comp.from_greenhouse(
@@ -588,7 +588,7 @@ def test_a_placeholder_structured_range_falls_back_to_the_posted_text(monkeypatc
 
 @pytest.mark.parametrize("nyc_title", ["Machine Learning Engineer", "Machine Learning Engineer II"])
 def test_a_folded_postings_extra_locations_are_kept(monkeypatch, tmp_path, nyc_title):
-    from job_scan.db import JobDB
+    from job_pipeline.db import JobDB
 
     postings = [
         posting("Machine Learning Engineer", "Austin, TX"),
