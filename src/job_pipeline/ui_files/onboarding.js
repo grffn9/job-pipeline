@@ -468,7 +468,7 @@
       }
       const problem = el("span", { class: "field-error", hidden: true, text: "Start the link with https://" });
       const input = el("input", {
-        type: f.type === "url" ? "url" : "text",
+        type: f.type === "url" || f.type === "email" ? f.type : "text",
         id,
         maxlength: 200,
         placeholder: f.placeholder || "",
@@ -921,6 +921,7 @@
       applyView(view);
       const next = survey.steps.findIndex((s) => s.id === view.next);
       survey.index = next >= 0 ? next : survey.steps.length;
+      if (!view.complete && window.showTab) window.showTab("setup");
       render();
     } catch (e) {
       $("#survey-stage").replaceChildren(

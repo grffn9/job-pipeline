@@ -558,14 +558,14 @@ def test_survey_api_gives_every_question_and_where_to_start(site):
     status, _, data = call(site, "GET", "/api/onboarding")
     assert status == 200
     assert data["steps"] == json.loads(json.dumps(onboarding.STEPS))
-    assert data["next"] == "fields" and data["answers"] == {} and data["complete"] is False
+    assert data["next"] == "personal" and data["answers"] == {} and data["complete"] is False
 
 
 def test_an_answer_is_saved_and_the_next_question_given(site):
     status, _, data = post(site, "/api/onboarding/answer",
                            {"step": "fields", "value": ["finance & banking"]})  # fmt: skip
     assert status == 200
-    assert data["answers"]["fields"] == ["Finance & Banking"] and data["next"] == "titles"
+    assert data["answers"]["fields"] == ["Finance & Banking"] and data["next"] == "personal"
     saved = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))
     assert saved["answers"]["fields"] == ["Finance & Banking"]
 
@@ -637,7 +637,7 @@ def test_an_upload_is_saved_in_the_onboarding_folder(site):
     assert status == 200
     assert data["answers"]["resume"] == {"name": "My CV.docx", "file": "resume.docx", "size": 64}
     assert (site.onboarding / "resume.docx").read_bytes() == DOCX
-    assert data["next"] == "fields"
+    assert data["next"] == "personal"
 
 
 def test_an_upload_the_survey_cant_take_is_refused(site):

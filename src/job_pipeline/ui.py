@@ -24,7 +24,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import apply, rank
+from . import accounts, apply, rank
 from . import onboarding as survey
 from .comp import Pay
 from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound
@@ -434,9 +434,18 @@ class App:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     database: str = ""  # shown on the page
     scan_run: ScanRun | None = None
+    accounts: accounts.Accounts | None = None
+    profiles: Path | None = None
+    sessions: dict[str, dict] = field(default_factory=dict)
 
     def apply_command(self) -> str:
         return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
+
+    def onboarding_for(self, user: dict | None) -> survey.Onboarding:
+        """The signed-in user's profile survey; legacy callers retain the supplied store."""
+        if user is None or self.profiles is None:
+            return self.onboarding
+        return survey.Onboarding(self.profiles / str(user["id"]) / "onboarding")
 
 
 def _shown(arg: str) -> str:
@@ -499,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, e.status)
         except survey.SurveyError as e:
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
-        except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
+        except (DBError, PrefsError, survey.OnboardingError, accounts.AccountError, OSError) as e:
             self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _get(self, path: str) -> None:
@@ -509,6 +518,12 @@ class Handler(BaseHTTPRequestHandler):
             if name == "index.html":
                 text = text.replace("{{TOKEN}}", self.app.token)
             self._send(text.encode("utf-8"), kind)
+            return
+        if path != "/api/auth/me":
+            self._require_auth()
+        if path == "/api/auth/me":
+            user = self._user()
+            self._json({"user": user, "authenticated": user is not None})
         elif path == "/api/commands":
             self._json({"commands": self.app.commands})
         elif path == "/api/jobs":
@@ -516,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/runs":
             self._json({"runs": self.app.runs.snapshot()})
         elif path == "/api/onboarding":
-            self._json(self.app.onboarding.view())
+            self._json(self._onboarding().view())
         elif path == "/api/onboarding/pull":
             self._json(self.app.pull.snapshot())
         elif path == "/api/scan":
@@ -526,7 +541,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such page: {path}")
 
     def _jobs(self) -> dict:
-        prefs = self.app.prefs()
+        prefs = survey.prefs_for_answers(self.app.prefs(), self._onboarding().answers())
         with self.app.open_db() as db:
             rows = db.list()
         return {
@@ -539,6 +554,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path: str) -> None:
         self._check_caller()
+        if path not in {"/api/auth/signup", "/api/auth/login"}:
+            self._require_auth()
         if path.startswith(UPLOAD_PATH):
             self._json(self._upload(path.removeprefix(UPLOAD_PATH)))
             return
@@ -550,9 +567,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
-            self._json(self.app.onboarding.answer(step_id, body.get("value")))
+            self._json(self._onboarding().answer(step_id, body.get("value")))
         elif path == "/api/onboarding/skip":
-            self._json(self.app.onboarding.skip(self._step(body)))
+            self._json(self._onboarding().skip(self._step(body)))
+        elif path == "/api/auth/signup":
+            self._json(self._signup(body), HTTPStatus.CREATED)
+        elif path == "/api/auth/login":
+            self._json(self._login(body))
+        elif path == "/api/auth/logout":
+            self._logout()
+            self._json({"ok": True})
         elif path == "/api/onboarding/companies":
             self._json(self._suggest())
         elif path == "/api/onboarding/pull":
@@ -575,6 +599,55 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is not None and origin not in [f"http://{o}" for o in self._origins()]:
             raise _Refused(HTTPStatus.FORBIDDEN, f"requests from {origin} are not allowed")
+
+    def _require_auth(self) -> None:
+        if self.app.accounts is not None and self._user() is None:
+            raise _Refused(HTTPStatus.UNAUTHORIZED, "sign in first")
+
+    def _user(self) -> dict | None:
+        token = self._cookies().get("job_pipeline_session")
+        return self.app.sessions.get(token) if token else None
+
+    def _onboarding(self) -> survey.Onboarding:
+        return self.app.onboarding_for(self._user())
+
+    def _cookies(self) -> dict[str, str]:
+        out = {}
+        for item in (self.headers.get("Cookie") or "").split(";"):
+            key, _, value = item.strip().partition("=")
+            if key and value:
+                out[key] = value
+        return out
+
+    def _session(self, user: dict) -> dict:
+        token = secrets.token_urlsafe(32)
+        self.app.sessions[token] = user
+        self._set_cookie = f"job_pipeline_session={token}; HttpOnly; SameSite=Strict; Path=/"
+        return {"user": user}
+
+    def _signup(self, body) -> dict:
+        if self.app.accounts is None or not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "account creation is unavailable")
+        try:
+            user = self.app.accounts.create(body.get("email"), body.get("password"))
+        except accounts.AccountError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._session(user)
+
+    def _login(self, body) -> dict:
+        if self.app.accounts is None or not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "sign in is unavailable")
+        try:
+            user = self.app.accounts.authenticate(body.get("email"), body.get("password"))
+        except accounts.AccountError as e:
+            raise _Refused(HTTPStatus.UNAUTHORIZED, str(e)) from None
+        return self._session(user)
+
+    def _logout(self) -> None:
+        token = self._cookies().get("job_pipeline_session")
+        if token:
+            self.app.sessions.pop(token, None)
+        self._set_cookie = "job_pipeline_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/"
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -616,11 +689,11 @@ class Handler(BaseHTTPRequestHandler):
         survey.step(step_id)  # an unknown step is refused before anything is read
         data = self.rfile.read(self._size(survey.UPLOAD_LIMIT))
         name = unquote(self.headers.get("X-File-Name") or "")
-        return self.app.onboarding.save_file(step_id, name, data)
+        return self._onboarding().save_file(step_id, name, data)
 
     def _suggest(self) -> dict:
         """Ask the AI for companies from the saved field and job title answers, and keep them."""
-        answers = self.app.onboarding.answers()
+        answers = self._onboarding().answers()
         fields, titles = answers.get("fields"), answers.get("titles")
         if not fields or not titles:
             raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
@@ -628,12 +701,12 @@ class Handler(BaseHTTPRequestHandler):
             companies = self.app.suggest(fields, titles)
         except LLMError as e:
             raise _Refused(HTTPStatus.BAD_GATEWAY, f"couldn't suggest companies: {e}") from None
-        view = self.app.onboarding.save_suggestions({"fields": fields, "titles": titles}, companies)
+        view = self._onboarding().save_suggestions({"fields": fields, "titles": titles}, companies)
         return {"suggested": view["suggested"]}
 
     def _pull(self) -> dict:
         """Start pulling jobs from the companies kept ticked (the same list carries on)."""
-        names = self.app.onboarding.selected_companies()
+        names = self._onboarding().selected_companies()
         if not names:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to pull jobs from first")
         return self.app.pull.start(names)
@@ -685,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "scan not available from the UI")
         companies = body.get("companies") if isinstance(body, dict) else None
         if companies is None:
-            companies = self.app.onboarding.selected_companies()
+            companies = self._onboarding().selected_companies()
         if not isinstance(companies, list):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"companies": [names]}')
         companies = list(dict.fromkeys(str(c).strip() for c in companies if str(c).strip()))
@@ -744,6 +817,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        cookie = getattr(self, "_set_cookie", None)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+            del self._set_cookie
         self.end_headers()
         self.wfile.write(body)
 

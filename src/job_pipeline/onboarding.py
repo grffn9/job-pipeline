@@ -160,6 +160,59 @@ def _general_titles() -> list[str]:
 # draws every screen from it and adding a question here adds a screen there.
 STEPS: list[dict] = [
     {
+        "id": "personal",
+        "kind": "fields",
+        "label": "About you",
+        "question": "Let's start with the basics",
+        "help": "This stays in your profile and helps prepare your application materials.",
+        "inputs": [
+            {
+                "key": "name",
+                "label": "Full name",
+                "type": "text",
+                "required": True,
+                "placeholder": "Ada Lovelace",
+            },
+            {
+                "key": "email",
+                "label": "Contact email",
+                "type": "email",
+                "required": True,
+                "placeholder": "you@example.com",
+            },
+        ],
+    },
+    {
+        "id": "education",
+        "kind": "fields",
+        "label": "Education",
+        "question": "Tell us about your education",
+        "help": "Add your most relevant college education. You can edit this later in Profile.",
+        "inputs": [
+            {
+                "key": "college",
+                "label": "College or university",
+                "type": "text",
+                "required": True,
+                "placeholder": "Example University",
+            },
+            {
+                "key": "majors",
+                "label": "Major(s)",
+                "type": "text",
+                "required": True,
+                "placeholder": "Computer Science, Mathematics",
+            },
+            {"key": "degree", "label": "Degree", "type": "text", "placeholder": "B.S."},
+            {
+                "key": "graduation",
+                "label": "Graduation date",
+                "type": "text",
+                "placeholder": "May 2027",
+            },
+        ],
+    },
+    {
         "id": "fields",
         "kind": "multi",
         "label": "Field",
@@ -436,6 +489,8 @@ def _fields(spec: dict, value) -> dict:
         text = _line(given if given is not None else "", field["label"], FIELD_LIMIT)
         if field["type"] == "url":
             text = _web_link(text, field["label"])
+        if field["type"] == "email" and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", text):
+            raise SurveyError(f"{field['label']} must be an email address")
         if field.get("required") and not text:
             raise SurveyError(f"{field['label']} is needed")
         out[key] = text

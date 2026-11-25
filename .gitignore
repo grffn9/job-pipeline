@@ -32,3 +32,5 @@ browser-profile/
 
 # `job-pipeline ui` setup survey: your answers, resume and cover letter templates
 onboarding/
+accounts.json
+profiles/

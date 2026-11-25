@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import Path
 
 from . import (
+    accounts,
     agent,
     agent_fill,
     applicant,
@@ -999,6 +1000,7 @@ def cmd_ui(args) -> int:
     log_dir = ROOT / "runs" / date.today().isoformat() / "ui"
     sources = Path(args.sources)
     survey_store = onboarding.Onboarding(onboarding.folder(ROOT))
+    account_store = accounts.Accounts(ROOT / "accounts.json")
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
         environ = {}
@@ -1041,6 +1043,8 @@ def cmd_ui(args) -> int:
         ),
         database=str(db_path),
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
+        accounts=account_store,
+        profiles=ROOT / "profiles",
     )
     try:
         server = ui.serve(app, args.port)
