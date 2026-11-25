@@ -18,9 +18,9 @@ def empty_prefs(tmp_path_factory, monkeypatch):
 @pytest.fixture(autouse=True)
 def isolated_root(tmp_path_factory, monkeypatch):
     """Resolve the project folder (runs/, backups, jobs.db, .env, applications/, resume/,
-    applicant.yaml, browser-profile/) to an empty temp folder, so no test writes backups,
-    reports or packets into the real project or reads your resume, prompts or profile. Tests
-    that need their own root still patch cli.ROOT themselves."""
+    applicant.yaml, browser-profile/, onboarding/) to an empty temp folder, so no test writes
+    backups, reports, packets or survey answers into the real project or reads your resume,
+    prompts or profile. Tests that need their own root still patch cli.ROOT themselves."""
     root = tmp_path_factory.mktemp("root")
     monkeypatch.setattr(cli, "ROOT", root)
     for var in (
@@ -32,6 +32,7 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_APPLICANT",
         "JOB_PIPELINE_BROWSER",
         "JOB_PIPELINE_BROWSER_PROFILE",
+        "JOB_PIPELINE_ONBOARDING",
     ):
         monkeypatch.delenv(var, raising=False)
     return root
