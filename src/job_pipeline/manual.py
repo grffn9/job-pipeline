@@ -1,4 +1,4 @@
-"""Enter a job by hand for `job-scan add`: check what was typed and read its posting."""
+"""Enter a job by hand for `job-pipeline add`: check what was typed and read its posting."""
 
 from __future__ import annotations
 
@@ -280,12 +280,12 @@ def from_link(
     found = read_link(link, listings)
     text = found.text
     if not text:
-        raise EntryError("couldn't read the posting: run `job-scan add` on it to paste it")
+        raise EntryError("couldn't read the posting: run `job-pipeline add` on it to paste it")
     try:
         job, note = draft(link, text, backend, found.listed)
     except llm.NotAPosting:
         raise EntryError("the page doesn't look like a job posting") from None
     if not (job.company and job.title):
         why = f" ({note})" if note else ""
-        raise EntryError(f"no company and title found{why}: run `job-scan add` on it")
+        raise EntryError(f"no company and title found{why}: run `job-pipeline add` on it")
     return Entry(job, text, fetched=True)

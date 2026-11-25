@@ -1,4 +1,4 @@
-"""`job-scan add`: entering one job by hand, or a file of links. No test here reads the network,
+"""`job-pipeline add`: entering one job by hand, or a file of links. No test here reads the network,
 runs an LLM or agent CLI, or touches the real database: everything lives in tmp_path."""
 
 import json
@@ -10,10 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_scan import agent, apply, cli, llm, manual, posting
-from job_scan.db import MANUAL_LABEL, JobDB
-from job_scan.http import FetchError
-from job_scan.models import Job
+from job_pipeline import agent, apply, cli, llm, manual, posting
+from job_pipeline.db import MANUAL_LABEL, JobDB
+from job_pipeline.http import FetchError
+from job_pipeline.models import Job
 
 
 @pytest.mark.parametrize(
@@ -151,8 +151,8 @@ def adding(tmp_path, monkeypatch):
     runs a CLI or reads the network."""
     monkeypatch.setattr(agent.shutil, "which", lambda name: str(tmp_path / "bin" / name))
     (tmp_path / "resume").mkdir()
-    monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(tmp_path / "resume"))
-    monkeypatch.setenv("JOB_SCAN_APPLICATIONS", str(tmp_path / "apps"))
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(tmp_path / "resume"))
+    monkeypatch.setenv("JOB_PIPELINE_APPLICATIONS", str(tmp_path / "apps"))
     (tmp_path / "sources.yaml").write_text("{}\n", encoding="utf-8")
     ns = SimpleNamespace(
         tmp=tmp_path,
@@ -218,7 +218,7 @@ def test_the_guided_flow_offers_the_draft_and_takes_corrections(adding, capsys):
     assert f"Saved as job #{row['id']}" in capsys.readouterr().out
     saved = adding.apps / apply.packet_for(row) / apply.DESCRIPTION
     assert LONG_POSTING in saved.read_text(encoding="utf-8")
-    assert "job-scan: fetched" in saved.read_text(encoding="utf-8")
+    assert "job-pipeline: fetched" in saved.read_text(encoding="utf-8")
 
 
 def test_an_unreadable_link_asks_for_the_posting_and_keeps_the_paste(adding, capsys):
@@ -230,7 +230,7 @@ def test_an_unreadable_link_asks_for_the_posting_and_keeps_the_paste(adding, cap
     assert row["company"] == "Acme"
     saved = (adding.apps / apply.packet_for(row) / apply.DESCRIPTION).read_text(encoding="utf-8")
     assert f"First paragraph.\n\n{LONG_POSTING}" in saved
-    assert "job-scan: fetched" not in saved  # yours: apply keeps it
+    assert "job-pipeline: fetched" not in saved  # yours: apply keeps it
 
 
 def test_a_paste_that_arrives_as_one_multi_line_answer_is_kept(adding):
@@ -275,7 +275,7 @@ def test_a_page_that_is_not_a_posting_asks_for_the_paste(adding, capsys):
     assert "doesn't look like a job posting" in capsys.readouterr().out
     row = only_row(adding)
     saved = (adding.apps / apply.packet_for(row) / apply.DESCRIPTION).read_text(encoding="utf-8")
-    assert "job-scan: fetched" not in saved  # the page's text was replaced by the paste
+    assert "job-pipeline: fetched" not in saved  # the page's text was replaced by the paste
 
 
 def test_an_ai_failure_falls_back_to_typing_the_details(adding, capsys):
@@ -296,7 +296,7 @@ def test_a_link_already_saved_shows_that_job_and_asks_nothing_more(adding, capsy
     adding.answers = [LINK]
     assert run_add(adding) == 0
     out = capsys.readouterr().out
-    assert f"Already saved as job #{job_id}" in out and f"job-scan apply {job_id}" in out
+    assert f"Already saved as job #{job_id}" in out and f"job-pipeline apply {job_id}" in out
     assert adding.ai.calls == 0 and len(adding.prompts) == 1 and adding.built == []
 
 
@@ -316,7 +316,7 @@ def test_the_packet_is_offered_after_saving(adding, capsys, answer, builds):
     assert any("Build application packet now? [Y/n]" in p for p in adding.prompts)
     assert adding.built == ([1] if builds else [])
     if not builds:
-        assert "job-scan apply 1" in capsys.readouterr().out
+        assert "job-pipeline apply 1" in capsys.readouterr().out
 
 
 def test_the_apply_flags_skip_the_question(adding):
@@ -386,7 +386,7 @@ def test_a_posting_file_is_saved_as_yours(adding, monkeypatch):
     assert run_add(adding, "--posting-file", str(path)) == 0
     row = only_row(adding)
     saved = (adding.apps / apply.packet_for(row) / apply.DESCRIPTION).read_text(encoding="utf-8")
-    assert LONG_POSTING in saved and "job-scan: fetched" not in saved
+    assert LONG_POSTING in saved and "job-pipeline: fetched" not in saved
 
 
 @pytest.mark.parametrize("content", [None, "Too short."])
@@ -409,7 +409,7 @@ def test_ctrl_c_at_the_packet_question_keeps_the_job_unbuilt(adding, capsys):
     adding.answers = [LINK, "", "", "", "", KeyboardInterrupt]
     assert run_add(adding) == 0
     assert only_row(adding)["status"] == "new" and adding.built == []
-    assert "job-scan apply 1" in capsys.readouterr().out
+    assert "job-pipeline apply 1" in capsys.readouterr().out
 
 
 def test_input_ending_at_the_link_question_stops_cleanly(adding, capsys):
@@ -537,10 +537,10 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
     db_path = tmp_path / "jobs.db"
     fd, child_end = pty.openpty()
     child = subprocess.Popen(
-        [sys.executable, "-m", "job_scan.cli", "add", "--db", str(db_path)]
+        [sys.executable, "-m", "job_pipeline.cli", "add", "--db", str(db_path)]
         + ["--llm", "none", "--no-apply"],
         cwd=tmp_path,
-        env={**os.environ, "JOB_SCAN_APPLICATIONS": str(tmp_path / "apps")},
+        env={**os.environ, "JOB_PIPELINE_APPLICATIONS": str(tmp_path / "apps")},
         stdin=child_end,
         stdout=child_end,
         stderr=child_end,

@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_scan import apply, cli, ui
-from job_scan.db import COLUMNS, DBError, JobDB
-from job_scan.prefs import Prefs
+from job_pipeline import apply, cli, ui
+from job_pipeline.db import COLUMNS, DBError, JobDB
+from job_pipeline.prefs import Prefs
 
 
 def by_name(cmds: list[dict]) -> dict[str, dict]:
@@ -24,9 +24,9 @@ def test_commands_lists_every_subcommand_with_its_help_and_usage():
     apply = cmds["apply"]
     assert apply["help"].startswith("build application packets")
     assert apply["description"].startswith("Build an application packet for each job")
-    assert apply["usage"].startswith("job-scan apply ")
+    assert apply["usage"].startswith("job-pipeline apply ")
     assert "-h" not in apply["usage"]
-    assert apply["example"] == "uv run job-scan apply"
+    assert apply["example"] == "uv run job-pipeline apply"
 
 
 def test_commands_describe_each_argument_but_not_help():
@@ -38,7 +38,7 @@ def test_commands_describe_each_argument_but_not_help():
         "flags": [],
         "positional": True,
         "metavar": "ID",
-        "help": "job ids from `job-scan list`",
+        "help": "job ids from `job-pipeline list`",
         "default": None,
         "choices": None,
     }
@@ -179,11 +179,11 @@ def test_columns_cover_every_property_a_row_has(jobs):
     assert all(c["label"] for c in ui.COLUMNS)
 
 
-# --- apply runs: one `job-scan apply` process at a time ---
+# --- apply runs: one `job-pipeline apply` process at a time ---
 
 
 class FakeLaunch:
-    """Stands in for the job-scan process: records its arguments, writes a log line and exits
+    """Stands in for the job-pipeline process: records its arguments, writes a log line and exits
     with the next code. With hold, each run waits until the test releases it."""
 
     def __init__(self, *codes: int, hold: bool = False):
@@ -260,10 +260,10 @@ def test_a_run_that_cannot_start_fails_with_the_reason(tmp_path):
     assert "no such program" in run["output"]
 
 
-def test_launch_runs_job_scan_as_its_own_process_into_the_log(tmp_path):
+def test_launch_runs_job_pipeline_as_its_own_process_into_the_log(tmp_path):
     log = tmp_path / "run.log"
     assert ui.launch(["--help"], log, cwd=tmp_path) == 0
-    assert "usage: job-scan" in log.read_text(encoding="utf-8")
+    assert "usage: job-pipeline" in log.read_text(encoding="utf-8")
 
 
 # --- the local server ---
@@ -314,7 +314,7 @@ def call(site, method: str, path: str, body=None, headers: dict | None = None, r
 
 
 def post(site, path: str, body, **headers):
-    return call(site, "POST", path, body, {"X-Job-Scan-Token": site.app.token} | headers)
+    return call(site, "POST", path, body, {"X-Job-Pipeline-Token": site.app.token} | headers)
 
 
 def test_page_is_served_with_its_token_and_locked_down(site):
@@ -345,7 +345,7 @@ def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
     assert [j["id"] for j in data["jobs"]] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml,
                                                ids.uk]  # fmt: skip
     assert data["statuses"] == ["new", "ready", "applied", "interviewing", "offer", "rejected"]
-    assert data["apply_command"] == f"job-scan apply ID --db {site.db_path} --llm claude"
+    assert data["apply_command"] == f"job-pipeline apply ID --db {site.db_path} --llm claude"
     assert data["database"] == str(site.db_path)
 
 
@@ -363,7 +363,7 @@ def test_commands_api_lists_every_command(site):
     assert status == 200 and data["commands"] == site.app.commands
 
 
-def test_apply_queues_job_scan_apply_for_the_jobs_picked(site):
+def test_apply_queues_job_pipeline_apply_for_the_jobs_picked(site):
     status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml, site.ids.fde]})
     assert status == 202 and data["run"]["ids"] == [site.ids.ml, site.ids.fde]
     assert site.app.runs.wait_idle(10)
@@ -378,7 +378,7 @@ def test_apply_queues_job_scan_apply_for_the_jobs_picked(site):
 def test_apply_needs_the_pages_token_and_origin(site):
     body = {"ids": [site.ids.ml]}
     assert call(site, "POST", "/api/apply", body)[0] == 403  # no token
-    assert post(site, "/api/apply", body, **{"X-Job-Scan-Token": "guess"})[0] == 403
+    assert post(site, "/api/apply", body, **{"X-Job-Pipeline-Token": "guess"})[0] == 403
     assert post(site, "/api/apply", body, Origin="https://evil.example")[0] == 403
     assert post(site, "/api/apply", body, Origin=f"http://127.0.0.1:{site.port}")[0] == 202
     assert site.app.runs.wait_idle(10)
@@ -403,7 +403,7 @@ def test_apply_refuses_a_bad_request(site, body, code):
 
 
 def test_apply_refuses_what_is_not_json(site):
-    headers = {"X-Job-Scan-Token": site.app.token, "Content-Type": "text/plain"}
+    headers = {"X-Job-Pipeline-Token": site.app.token, "Content-Type": "text/plain"}
     assert call(site, "POST", "/api/apply", raw=b'{"ids": [1]}', headers=headers)[0] == 415
     headers["Content-Type"] = "application/json"
     assert call(site, "POST", "/api/apply", raw=b"{not json", headers=headers)[0] == 400
@@ -456,7 +456,7 @@ def test_page_never_renders_job_data_as_html():
         assert sink not in script
 
 
-# --- job-scan ui ---
+# --- job-pipeline ui ---
 
 
 class FakeServer:
@@ -479,7 +479,7 @@ class FakeServer:
 
 @pytest.fixture
 def served(monkeypatch):
-    """What `job-scan ui` served, and the pages it opened in the browser."""
+    """What `job-pipeline ui` served, and the pages it opened in the browser."""
     seen = SimpleNamespace(servers=[], browser=[])
 
     def fake_serve(app, port):

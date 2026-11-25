@@ -1,6 +1,6 @@
 import pytest
 
-from job_scan.match import (
+from job_pipeline.match import (
     clearance_snippets,
     clearance_status,
     prefilter,
@@ -8,7 +8,7 @@ from job_scan.match import (
     rule_deadline,
     rule_materials,
 )
-from job_scan.models import Job
+from job_pipeline.models import Job
 
 
 def job(title: str) -> Job:

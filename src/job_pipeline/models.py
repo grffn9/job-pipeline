@@ -14,7 +14,7 @@ CATEGORIES = {
     "Similar": 5,
 }
 
-# Where an application stands, in the order it usually moves. "ready": `job-scan apply` built
+# Where an application stands, in the order it usually moves. "ready": `job-pipeline apply` built
 # its application packet (tailored resume and cover letter) and it waits for you to submit it.
 STATUSES = ("new", "ready", "applied", "interviewing", "offer", "rejected")
 

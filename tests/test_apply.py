@@ -5,8 +5,8 @@ import zlib
 
 import pytest
 
-from job_scan import apply
-from job_scan.forms import Field
+from job_pipeline import apply
+from job_pipeline.forms import Field
 
 
 def test_packet_name_is_id_company_and_role_before_its_qualifier():
@@ -318,7 +318,7 @@ def test_placeholders_lists_unique_bracketed_blanks_in_order():
 
 def test_run_note_for_a_headless_resume_run_locks_the_agent_into_the_packet():
     note = apply.run_note("resume", output="Jane_Doe_Resume.docx")
-    assert note.startswith("## job-scan run note (overrides the prompt where they differ)")
+    assert note.startswith("## job-pipeline run note (overrides the prompt where they differ)")
     for point in [
         "this application's folder",
         "only place to write files",
@@ -381,7 +381,7 @@ def test_run_note_for_questions_lists_them_and_asks_for_the_answers_file():
         "The resume being sent is `Jane_Resume.docx`",
         "Save the result as exactly `.work/answers.json`",
         '{"answers": [{"number": 1, "answer": ',
-        "job-scan turns it into answers.md",
+        "job-pipeline turns it into answers.md",
         "bracketed placeholder",
         "Draft only the questions listed below",
         "never answer or fill in the form's other questions",

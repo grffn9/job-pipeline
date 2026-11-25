@@ -1,4 +1,4 @@
-from job_scan.companies import attach_sources, parse_checklist, tick
+from job_pipeline.companies import attach_sources, parse_checklist, tick
 
 CHECKLIST = """# Companies
 

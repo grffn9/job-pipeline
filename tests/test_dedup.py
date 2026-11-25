@@ -1,6 +1,6 @@
 import pytest
 
-from job_scan.dedup import group_key, level, similar
+from job_pipeline.dedup import group_key, level, similar
 
 # Pairs that must share a group_key: (title, locations) x 2. Real titles from
 # runs/2026-11-14/*.json unless noted.

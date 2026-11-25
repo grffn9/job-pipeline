@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_scan import cli, llm
-from job_scan.comp import Pay
-from job_scan.db import JobDB
-from job_scan.models import Company, Job
-from job_scan.prefs import Prefs, load_prefs
-from job_scan.scan import Result
+from job_pipeline import cli, llm
+from job_pipeline.comp import Pay
+from job_pipeline.db import JobDB
+from job_pipeline.models import Company, Job
+from job_pipeline.prefs import Prefs, load_prefs
+from job_pipeline.scan import Result
 
 HEADER = ["Position", "Company", "Link to Application", "How", "Deadline", "Materials",
           "Submitted", "Network?", "Interview", "Notes"]  # fmt: skip
@@ -52,7 +52,7 @@ def project(tmp_path, monkeypatch, scanner):
 
     monkeypatch.setattr(cli, "scan_company", fake_scan)
     monkeypatch.setattr(cli, "ROOT", tmp_path)
-    monkeypatch.delenv("JOB_SCAN_DB", raising=False)
+    monkeypatch.delenv("JOB_PIPELINE_DB", raising=False)
     return tmp_path
 
 
@@ -86,11 +86,11 @@ def test_scan_writes_to_db_and_reruns_add_nothing(project):
 
 
 def test_scan_db_path_from_env_then_default(project, monkeypatch):
-    monkeypatch.setenv("JOB_SCAN_DB", str(project / "env.db"))
+    monkeypatch.setenv("JOB_PIPELINE_DB", str(project / "env.db"))
     assert run(project, "scan", "--only", "Acme") == 0
     assert (project / "env.db").exists()
 
-    monkeypatch.delenv("JOB_SCAN_DB")
+    monkeypatch.delenv("JOB_PIPELINE_DB")
     assert run(project, "scan", "--only", "Zeta") == 0
     assert (project / "jobs.db").exists()
 
@@ -204,8 +204,8 @@ def test_update_to_other_statuses_leaves_submitted_empty(tmp_path):
 
 
 def test_find_root_walks_up_to_the_project(tmp_path):
-    (tmp_path / "pyproject.toml").write_text('[project]\nname = "job-scan"\n', encoding="utf-8")
-    deep = tmp_path / "src" / "job_scan"
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "job-pipeline"\n', encoding="utf-8")
+    deep = tmp_path / "src" / "job_pipeline"
     deep.mkdir(parents=True)
     assert cli.find_root(deep) == tmp_path
     elsewhere = tmp_path.parent / f"{tmp_path.name}-other"
@@ -217,10 +217,10 @@ def test_default_and_relative_env_db_live_in_the_project_root(project, monkeypat
     sub = project / "sub"
     sub.mkdir()
     monkeypatch.chdir(sub)
-    monkeypatch.setenv("JOB_SCAN_DB", "data/env.db")
+    monkeypatch.setenv("JOB_PIPELINE_DB", "data/env.db")
     assert run(project, "scan", "--only", "Acme") == 0
     assert (project / "data" / "env.db").exists()
-    monkeypatch.delenv("JOB_SCAN_DB")
+    monkeypatch.delenv("JOB_PIPELINE_DB")
     assert run(project, "scan", "--only", "Zeta") == 0
     assert (project / "jobs.db").exists() and not (sub / "jobs.db").exists()
 
@@ -304,7 +304,7 @@ def test_a_bad_prefs_file_is_a_clean_exit_2(project, capsys, command):
 
 
 def test_a_missing_prefs_file_named_in_the_environment_is_exit_2(project, monkeypatch, capsys):
-    monkeypatch.setenv("JOB_SCAN_PREFS", str(project / "nope.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_PREFS", str(project / "nope.yaml"))
     assert run(project, "scan", "--dry-run") == 2
     assert "nope.yaml not found" in capsys.readouterr().out
 
@@ -560,16 +560,16 @@ def test_report_lists_a_clearance_filtered_match_once(tmp_path):
 
 
 def test_tests_never_resolve_paths_against_the_real_project():
-    from job_scan import apply, prompts
+    from job_pipeline import apply, prompts
 
     real = Path(__file__).resolve().parents[1]
     assert Path(cli.ROOT).resolve() != real
-    assert "JOB_SCAN_DB" not in os.environ
+    assert "JOB_PIPELINE_DB" not in os.environ
     for var in (
-        "JOB_SCAN_PROMPTS_DIR",
+        "JOB_PIPELINE_PROMPTS_DIR",
         "PROMPTS_DIR",
-        "JOB_SCAN_RESUME_DIR",
-        "JOB_SCAN_APPLICATIONS",
+        "JOB_PIPELINE_RESUME_DIR",
+        "JOB_PIPELINE_APPLICATIONS",
     ):
         assert var not in os.environ, var
     for path in (apply.applications_root(cli.ROOT), apply.resume_root(cli.ROOT)):
@@ -579,7 +579,7 @@ def test_tests_never_resolve_paths_against_the_real_project():
 
 
 def probe_source(details):
-    from job_scan.sources import Source
+    from job_pipeline.sources import Source
 
     def fetch(params, queries):
         return [Job("", "Machine Learning Engineer", "https://x/1", source="fake", job_id="f:1")]
@@ -620,11 +620,11 @@ def applying(tmp_path, monkeypatch):
     """make_db's jobs, resume sources and a sources.yaml for `apply`, with apply.build faked: it
     records what it was given and returns results[id], else a built Outcome. Every agent CLI
     is "on PATH", so no test depends on what this machine has installed."""
-    from job_scan import agent, apply
+    from job_pipeline import agent, apply
 
     monkeypatch.setattr(agent.shutil, "which", lambda name: str(tmp_path / "bin" / name))
     (tmp_path / "resume").mkdir()
-    monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(tmp_path / "resume"))
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(tmp_path / "resume"))
     (tmp_path / "sources.yaml").write_text(
         "Acme:\n  source: greenhouse\n  board: acme\n", encoding="utf-8"
     )
@@ -701,7 +701,7 @@ def test_apply_top_with_nothing_new_builds_nothing(applying, capsys):
 
 
 def test_apply_dry_run_shows_the_plan_and_touches_nothing(applying, monkeypatch, capsys):
-    from job_scan import apply, posting
+    from job_pipeline import apply, posting
 
     def no(*a, **kw):
         raise AssertionError("dry run must not read postings or run an agent")
@@ -739,7 +739,7 @@ def test_apply_dry_run_shows_the_plan_and_touches_nothing(applying, monkeypatch,
 def test_apply_open_opens_a_built_packet_and_a_ready_one_without_rebuilding(
     applying, monkeypatch, capsys
 ):
-    from job_scan import apply
+    from job_pipeline import apply
 
     opened = []
     monkeypatch.setattr(apply.webbrowser, "open", lambda url: opened.append(url))
@@ -762,8 +762,8 @@ def test_apply_open_opens_a_built_packet_and_a_ready_one_without_rebuilding(
 
 
 def test_apply_open_skips_a_stored_link_that_is_not_a_web_page(applying, monkeypatch, capsys):
-    # Rows from import-xlsx or a hand-edited database aren't checked like `job-scan add` links.
-    from job_scan import apply
+    # Rows from import-xlsx or a hand-edited database aren't checked like `job-pipeline add` links.
+    from job_pipeline import apply
 
     opened = []
     monkeypatch.setattr(apply.webbrowser, "open", lambda url: opened.append(url))
@@ -794,17 +794,18 @@ def test_apply_skips_ready_and_later_jobs_with_the_reason(applying, capsys):
 
 
 def test_apply_needs_the_resume_folder_before_building(applying, monkeypatch, capsys):
-    monkeypatch.setenv("JOB_SCAN_RESUME_DIR", str(applying.tmp / "nope"))
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
     assert run_apply(applying, "1") == 2
     out = capsys.readouterr().out
     assert (
-        f"error: resume folder not found: {applying.tmp / 'nope'} (set JOB_SCAN_RESUME_DIR)" in out
+        f"error: resume folder not found: {applying.tmp / 'nope'} (set JOB_PIPELINE_RESUME_DIR)"
+        in out
     )
     assert applying.built == []
 
 
 def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):
-    from job_scan import apply
+    from job_pipeline import apply
 
     with JobDB(applying.db) as db:
         db.add([Job("Acme", "Research Engineer", "https://acme/7")], "2026-11-14")
@@ -828,7 +829,7 @@ def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):
     ) in out
     assert "  - #3 Acme — Research Engineer: the posting asks..." in out
     assert "Done: 1 built, 1 failed, 1 skipped. Review each packet's notes.md" in out
-    assert "`job-scan update <id> --status applied`" in out
+    assert "`job-pipeline update <id> --status applied`" in out
     kw = applying.built[0]
     assert kw.entry == {"source": "greenhouse", "board": "acme"}  # sources.yaml, by company
     assert applying.built[1].entry is None  # no entry for Zeta
@@ -837,7 +838,7 @@ def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):
 
 
 def test_apply_summary_line_counts_what_to_review_instead_of_listing_it():
-    from job_scan import apply
+    from job_pipeline import apply
 
     row = {"id": 2, "company": "Zeta", "title": "FDE"}
 
@@ -890,7 +891,7 @@ Write to {{company}}.
 def test_apply_checks_the_prompts_before_reading_any_posting(
     applying, monkeypatch, capsys, problem, dry_run
 ):
-    from job_scan import posting
+    from job_pipeline import posting
 
     def no(*a, **kw):
         raise AssertionError("no posting may be read once a prompt is known to be unusable")
@@ -900,7 +901,7 @@ def test_apply_checks_the_prompts_before_reading_any_posting(
     if problem == "required argument":  # apply fills in only {{name}}
         folder.mkdir()
         (folder / "cover-letter.md").write_text(LETTER_WITH_AN_ARGUMENT, encoding="utf-8")
-    monkeypatch.setenv("JOB_SCAN_PROMPTS_DIR", str(folder))
+    monkeypatch.setenv("JOB_PIPELINE_PROMPTS_DIR", str(folder))
     assert run_apply(applying, "1", "2", *(["--dry-run"] if dry_run else [])) == 2
     out = capsys.readouterr().out
     expected = {
@@ -919,7 +920,7 @@ def test_apply_checks_the_prompts_before_reading_any_posting(
 
 @pytest.mark.parametrize("extra", [[], ["--interactive"], ["--dry-run"]])
 def test_apply_needs_the_agent_cli_before_building_anything(applying, monkeypatch, capsys, extra):
-    from job_scan import agent
+    from job_pipeline import agent
 
     monkeypatch.setattr(agent.shutil, "which", lambda name: None)
     assert run_apply(applying, "1", "2", "--llm", "copilot", *extra) == 2
@@ -945,7 +946,7 @@ def test_add_takes_the_packet_flags_too():
 
 
 def test_apply_stops_cleanly_on_ctrl_c(applying, monkeypatch, capsys):
-    from job_scan import apply
+    from job_pipeline import apply
 
     def interrupted(*a, **kw):
         raise KeyboardInterrupt
@@ -960,7 +961,7 @@ def test_apply_holds_hangup_interrupts_for_a_whole_headless_run(applying, monkey
     """Interactive sessions share the terminal, and Ctrl+C there is the agent's to handle."""
     import contextlib
 
-    from job_scan import agent, apply
+    from job_pipeline import agent, apply
 
     holding = []
 
@@ -986,9 +987,9 @@ def test_apply_stops_cleanly_on_sigterm_before_the_agent_runs(applying, monkeypa
     like Ctrl+C: build()'s cleanup runs, so no stale .lock is left behind."""
     import signal
 
-    from job_scan import apply, posting
-    from job_scan.agent import RunResult
-    from job_scan.posting import Posting
+    from job_pipeline import apply, posting
+    from job_pipeline.agent import RunResult
+    from job_pipeline.posting import Posting
 
     def killed_while_reading(row, entry):
         os.kill(os.getpid(), signal.SIGTERM)
@@ -1025,9 +1026,9 @@ def test_apply_builds_packets_end_to_end_with_a_fake_agent(applying, monkeypatch
     import re
     import zipfile
 
-    from job_scan import apply, posting
-    from job_scan.agent import RunResult
-    from job_scan.posting import Posting
+    from job_pipeline import apply, posting
+    from job_pipeline.agent import RunResult
+    from job_pipeline.posting import Posting
 
     monkeypatch.setattr(apply, "build", applying.real_build)
     text = "Build agents for customers in Python. " * 10

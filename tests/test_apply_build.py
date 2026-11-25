@@ -17,13 +17,13 @@ from pathlib import Path
 
 import pytest
 
-from job_scan import agent, apply, posting
-from job_scan.agent import AgentSpec, RunResult
-from job_scan.db import JobDB
-from job_scan.forms import Field
-from job_scan.models import Job
-from job_scan.posting import Posting
-from job_scan.prefs import Prefs
+from job_pipeline import agent, apply, posting
+from job_pipeline.agent import AgentSpec, RunResult
+from job_pipeline.db import JobDB
+from job_pipeline.forms import Field
+from job_pipeline.models import Job
+from job_pipeline.posting import Posting
+from job_pipeline.prefs import Prefs
 
 POSTING = " ".join(["Ship agents to enterprise customers with Python and LLMs."] * 8)
 BAN = "Applicants must not use AI tools to write their resume."
@@ -195,11 +195,11 @@ def tree(path: Path) -> dict[str, bytes]:
 
 
 def fetched(body: str, day: str = "2026-11-20") -> str:
-    """job_description.md as job-scan writes it: header, the fetched marker, then the body."""
+    """job_description.md as job-pipeline writes it: header, the fetched marker, then the body."""
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     return (
         "# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n"
-        f"<!-- job-scan: fetched {day} sha256={digest} -->\n\n{body}\n"
+        f"<!-- job-pipeline: fetched {day} sha256={digest} -->\n\n{body}\n"
     )
 
 
@@ -273,7 +273,7 @@ def test_an_interactive_agent_reads_lf_line_endings_from_a_crlf_prompt_file(env)
 
 
 def test_bundled_prompts_are_used_without_a_prompts_folder(env):
-    from job_scan import prompts
+    from job_pipeline import prompts
 
     out, runner = env.build(prompts_dir=None)
     assert out.status == "built"
@@ -471,11 +471,11 @@ def test_an_unreadable_posting_writes_a_stub_to_paste_into(env):
     desc = env.folder() / "job_description.md"
     assert out.status == "failed"
     assert out.message == (
-        f"couldn't read the posting: paste it into {desc} and run `job-scan apply 1` again"
+        f"couldn't read the posting: paste it into {desc} and run `job-pipeline apply 1` again"
     )
     assert desc.read_text(encoding="utf-8") == (
         "# ML Engineer, Agents at Acme\n\nhttps://acme/jobs/1\n\n"
-        "<!-- job-scan: paste the posting below this line, then run `job-scan apply 1` "
+        "<!-- job-pipeline: paste the posting below this line, then run `job-pipeline apply 1` "
         "again. -->\n"
     )
     assert runner.prompts == [] and env.row()["status"] == "new"
@@ -594,7 +594,7 @@ def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
     assert out.status == "skipped"
     assert out.message == (
         'the posting has a rule on applicants using AI: "Use of AI: Did you use AI to apply?". '
-        "--force builds it anyway; `job-scan update 1 --status rejected` takes it off the list."
+        "--force builds it anyway; `job-pipeline update 1 --status rejected` takes it off the list."
     )
     assert runner.prompts == [] and env.row()["status"] == "new"
     assert not (env.folder() / "resume").exists()
@@ -815,7 +815,7 @@ def test_a_build_already_running_on_the_packet_is_left_alone(env):
     lock.write_text("", encoding="utf-8")
     out, runner = env.build()
     assert out.status == "failed"
-    assert out.message == f"another job-scan run is building it (delete {lock} if not)"
+    assert out.message == f"another job-pipeline run is building it (delete {lock} if not)"
     assert lock.exists() and runner.prompts == [] and env.reads == []
     assert sorted(p.name for p in lock.parent.iterdir()) == [".lock"]
 
@@ -945,8 +945,8 @@ def test_remove_clears_read_only_bits_and_retries(tmp_path, read_only):
 @pytest.mark.parametrize(
     ("func", "var", "default"),
     [
-        (apply.applications_root, "JOB_SCAN_APPLICATIONS", "applications"),
-        (apply.resume_root, "JOB_SCAN_RESUME_DIR", "resume"),
+        (apply.applications_root, "JOB_PIPELINE_APPLICATIONS", "applications"),
+        (apply.resume_root, "JOB_PIPELINE_RESUME_DIR", "resume"),
     ],
 )
 def test_roots_come_from_the_environment_relative_to_the_project(tmp_path, func, var, default):
@@ -960,7 +960,7 @@ def test_roots_come_from_the_environment_relative_to_the_project(tmp_path, func,
 
 
 def test_roots_read_os_environ_by_default(tmp_path, monkeypatch):
-    monkeypatch.setenv("JOB_SCAN_APPLICATIONS", "packets")
+    monkeypatch.setenv("JOB_PIPELINE_APPLICATIONS", "packets")
     assert apply.applications_root(tmp_path) == tmp_path / "packets"
 
 
@@ -1041,7 +1041,7 @@ def test_a_packet_folder_that_cannot_be_made_fails_just_that_job(env):
     assert runner.prompts == [] and env.folder().read_text(encoding="utf-8") == "a file in the way"
 
 
-# --- postings saved by `job-scan add` ---
+# --- postings saved by `job-pipeline add` ---
 
 PASTED = " ".join(["Pasted posting: build agents for customers in Python."] * 8)
 PAGE = " ".join(["Text the page shows when it is read again by apply."] * 8)
@@ -1068,7 +1068,7 @@ def test_a_pasted_posting_still_gets_the_ai_rule_check(env):
 
 def test_a_posting_read_from_the_link_is_refreshed_but_survives_a_dead_page(env):
     path = apply.save_posting(env.row(), PASTED, env.apps, fetched=True, today=date(2026, 11, 20))
-    assert "job-scan: fetched 2026-11-20" in path.read_text(encoding="utf-8")
+    assert "job-pipeline: fetched 2026-11-20" in path.read_text(encoding="utf-8")
     env.posting = Posting("", None, "")  # the page no longer reads
     assert env.build()[0].status == "built"
     assert PASTED in path.read_text(encoding="utf-8")
@@ -1094,7 +1094,7 @@ def questions_section(notes: str) -> str:
 
 
 def test_essays_are_drafted_with_the_letter_prompt_in_questions_mode(env):
-    from job_scan import prompts
+    from job_pipeline import prompts
 
     env.posting = Posting(POSTING, ESSAY_FORM, "describe")
     reply = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
@@ -1203,7 +1203,7 @@ def test_a_posting_with_an_ai_rule_never_gets_drafted_answers_even_with_force(en
     assert "the form has 1 required essay question to write yourself (see below)" in out.flags
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     assert questions_section(notes).startswith(
-        "Write these yourself: the posting has a rule on applicants using AI, so job-scan "
+        "Write these yourself: the posting has a rule on applicants using AI, so job-pipeline "
         "doesn't draft them."
     )
 
@@ -1222,7 +1222,7 @@ def test_without_essays_the_notes_say_how_to_have_them_drafted(env):
     assert len(runner.prompts) == 1 and out.drafted == 0
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     assert questions_section(notes).startswith(
-        "Write these yourself, or have them drafted with `job-scan apply 1 --rebuild --essays`."
+        "Write these yourself, or have them drafted with `job-pipeline apply 1 --rebuild --essays`."
     )
 
 

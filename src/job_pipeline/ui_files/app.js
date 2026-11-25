@@ -1,9 +1,9 @@
-// job-scan ui: the Jobs, Commands and Runs tabs. Job data comes from scraped postings, so it
+// job-pipeline ui: the Jobs, Commands and Runs tabs. Job data comes from scraped postings, so it
 // is only ever set as text (textContent, attributes), never parsed as markup.
 "use strict";
 
-const TOKEN = document.querySelector('meta[name="job-scan-token"]').getAttribute("content");
-const HIDDEN_KEY = "job-scan.hidden-columns";
+const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
+const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const NUMERIC = new Set(["rank", "id", "effort", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 const POLL_ACTIVE = 2000;
@@ -52,7 +52,7 @@ async function api(path, body) {
       ? {}
       : {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-Job-Scan-Token": TOKEN },
+          headers: { "Content-Type": "application/json", "X-Job-Pipeline-Token": TOKEN },
           body: JSON.stringify(body),
         };
   const resp = await fetch(path, opts);
@@ -208,7 +208,7 @@ function renderGrid() {
   if (!body.length) {
     const text = state.jobs.length
       ? "No jobs match these filters."
-      : "No jobs yet: run job-scan scan, or add one with job-scan add.";
+      : "No jobs yet: run job-pipeline scan, or add one with job-pipeline add.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
   $("#grid tbody").replaceChildren(...body);
@@ -585,7 +585,7 @@ function renderRuns(runs) {
           {},
           el("span", { class: `badge ${run.state}`, text: label }),
           el("strong", { text: `Run #${run.id}` }),
-          el("code", { text: `job-scan ${run.args.join(" ")}` }),
+          el("code", { text: `job-pipeline ${run.args.join(" ")}` }),
           el("span", { class: "muted", text: meta.join(" · ") }),
         ),
         run.output || run.state !== "queued" ? pre : null,
@@ -609,9 +609,9 @@ function renderCommands(commands) {
     el(
       "p",
       { class: "muted intro" },
-      "Every command job-scan runs, from its own --help. Run them in a terminal in the project folder; ",
+      "Every command job-pipeline runs, from its own --help. Run them in a terminal in the project folder; ",
       "Apply on the Jobs tab runs ",
-      el("code", { text: "job-scan apply" }),
+      el("code", { text: "job-pipeline apply" }),
       " for you.",
     ),
     ...commands.map((c) => commandCard(c, slug(c.name))),
@@ -654,7 +654,7 @@ function commandCard(cmd, id) {
   return el(
     "section",
     { class: "command", id },
-    el("h2", {}, el("code", { text: `job-scan ${cmd.name}` })),
+    el("h2", {}, el("code", { text: `job-pipeline ${cmd.name}` })),
     cmd.help ? el("p", { class: "help", text: cmd.help }) : null,
     cmd.description && cmd.description !== cmd.help ? el("p", { class: "desc", text: cmd.description }) : null,
     el("div", { class: "usage" }, el("pre", { text: cmd.usage }), copyButton(cmd.example, "Copy command")),

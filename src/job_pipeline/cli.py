@@ -1,4 +1,4 @@
-"""job-scan command line."""
+"""job-pipeline command line."""
 
 from __future__ import annotations
 
@@ -43,8 +43,8 @@ def _print(msg: str) -> None:
 
 
 def _prefs(args) -> Prefs:
-    """The prefs for this command: --prefs, else JOB_SCAN_PREFS, else prefs.yaml if present."""
-    return prefs_file.load(args.prefs, os.environ.get("JOB_SCAN_PREFS"), ROOT)
+    """The prefs for this command: --prefs, else JOB_PIPELINE_PREFS, else prefs.yaml if present."""
+    return prefs_file.load(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
 
 
 def _dry_run_line(job, prefs: Prefs) -> str:
@@ -260,11 +260,11 @@ def cmd_check(args) -> int:
 
 
 def find_root(start: Path) -> Path:
-    """The job-scan project folder at or above start (where .env, jobs.db and runs/ live);
+    """The job-pipeline project folder at or above start (where .env, jobs.db and runs/ live);
     start itself when it isn't inside one."""
     for d in (start, *start.parents):
         py = d / "pyproject.toml"
-        if py.is_file() and 'name = "job-scan"' in py.read_text(encoding="utf-8"):
+        if py.is_file() and 'name = "job-pipeline"' in py.read_text(encoding="utf-8"):
             return d
     return start
 
@@ -274,11 +274,11 @@ DB_TIMEOUT = 30.0  # seconds to wait for another program's write lock
 
 
 def _db_path(args) -> Path:
-    """--db (relative to the current folder), else JOB_SCAN_DB from the environment or .env
+    """--db (relative to the current folder), else JOB_PIPELINE_DB from the environment or .env
     (relative to the project), else jobs.db in the project."""
     if args.db:
         return Path(args.db)
-    env = os.environ.get("JOB_SCAN_DB")
+    env = os.environ.get("JOB_PIPELINE_DB")
     return ROOT / env if env else ROOT / "jobs.db"  # an absolute env path wins over ROOT
 
 
@@ -300,7 +300,7 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · similar to #{similar}"
     if r["submitted"]:
         line += f" · submitted {r['submitted']}"
-    if r.get("packet"):  # the folder `job-scan apply` built, inside the applications folder
+    if r.get("packet"):  # the folder `job-pipeline apply` built, inside the applications folder
         line += f" · packet {r['packet']}"
     return line
 
@@ -378,7 +378,7 @@ def cmd_build_commute(args) -> int:
             "build-commute looks up drive times on the web; use --llm with copilot or claude"
         )
     chain = llm.Chain.parse(args.llm, args.model)
-    path, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_SCAN_PREFS"), ROOT)
+    path, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
     if path.exists() and not args.force:  # refuse before a slow web-browsing call
         try:
             existing = prefs_file.load_prefs(path)
@@ -533,7 +533,7 @@ def _build_packets(db: JobDB, rows: list[dict], args, setup: dict) -> int:
             _print(f"error: {problem}")
             return 2
         if not resume_dir.is_dir():
-            _print(f"error: resume folder not found: {resume_dir} (set JOB_SCAN_RESUME_DIR)")
+            _print(f"error: resume folder not found: {resume_dir} (set JOB_PIPELINE_RESUME_DIR)")
             return 2
         sources = load_sources(Path(args.sources))
         _print(f"Building {todo} {packets} {where}")
@@ -572,7 +572,7 @@ def _run_plan(db: JobDB, plan: list, args, setup: dict, sources: dict) -> int:
     _print(
         f"Done: {counts['built']} built, {counts['failed']} failed, {counts['skipped']} skipped"
         f"{opened}. Review each packet's notes.md, submit it yourself, then run "
-        "`job-scan update <id> --status applied`."
+        "`job-pipeline update <id> --status applied`."
     )
     return 1 if counts["failed"] else 0
 
@@ -624,7 +624,7 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
     if problem:
         _print(f"error: {problem}")
     if todo and not setup["resume_dir"].is_dir():
-        _print(f"Resume folder not found: {setup['resume_dir']} (set JOB_SCAN_RESUME_DIR)")
+        _print(f"Resume folder not found: {setup['resume_dir']} (set JOB_PIPELINE_RESUME_DIR)")
     optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
         if action == "build":
@@ -651,7 +651,7 @@ def _known(args, link: str) -> dict | None:
 
 def _already_saved(row: dict, prefs: Prefs) -> int:
     _print(f"Already saved as job #{row['id']}: {_fmt(row, prefs)}")
-    _print(f"Build its packet with `job-scan apply {row['id']}`.")
+    _print(f"Build its packet with `job-pipeline apply {row['id']}`.")
     return 0
 
 
@@ -723,7 +723,7 @@ def _add_batch(args, setup: dict, backend) -> int:
             return 130
         _print(
             f"Done: {counts['added']} added, {counts['known']} already saved, "
-            f"{counts['failed']} failed. Check them with `job-scan list --status new`."
+            f"{counts['failed']} failed. Check them with `job-pipeline list --status new`."
         )
         built = _build_packets(db, rows, args, setup) if args.apply and rows else 0
     return built or (1 if counts["failed"] else 0)
@@ -762,7 +762,7 @@ def cmd_add(args) -> int:
                 _print(f"error: job #{job_id} is saved, but its posting couldn't be: {e}")
                 return 1
         if not _wants_packet(args):
-            _print(f"Build its packet later with `job-scan apply {job_id}`.")
+            _print(f"Build its packet later with `job-pipeline apply {job_id}`.")
             return 0
         return _build_packets(db, [row], args, setup)
 
@@ -806,7 +806,7 @@ def cmd_ui(args) -> int:
         _print(f"error: can't serve on {ui.HOST}:{args.port}: {e} (pick another with --port)")
         return 2
     with server:
-        _print(f"job-scan ui at {server.url} — Ctrl+C stops it, and any packet it is building")
+        _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
         if not args.no_browser:
             webbrowser.open(server.url)
         try:
@@ -816,8 +816,8 @@ def cmd_ui(args) -> int:
     return 0
 
 
-DB_HELP = "job database (default: JOB_SCAN_DB from .env, else jobs.db)"
-PREFS_HELP = "prefs file (default: JOB_SCAN_PREFS from .env, else prefs.yaml if present)"
+DB_HELP = "job database (default: JOB_PIPELINE_DB from .env, else jobs.db)"
+PREFS_HELP = "prefs file (default: JOB_PIPELINE_PREFS from .env, else prefs.yaml if present)"
 COMPANIES_HELP = "the company checklist (default companies.md)"
 SOURCES_HELP = "company sources (default sources.yaml)"
 
@@ -888,7 +888,7 @@ def _filters(p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="job-scan", description=__doc__)
+    p = argparse.ArgumentParser(prog="job-pipeline", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("scan", help="scan companies and add matches to the job database")
@@ -925,7 +925,7 @@ def build_parser() -> argparse.ArgumentParser:
     ls.set_defaults(func=cmd_list)
 
     u = sub.add_parser("update", help="record progress on one job, e.g. update 12 --status applied")
-    u.add_argument("id", type=int, help="job id from `job-scan list`")
+    u.add_argument("id", type=int, help="job id from `job-pipeline list`")
     u.add_argument("--status", help=f"one of: {', '.join(STATUSES)}")
     u.add_argument(
         "--submitted",
@@ -946,7 +946,9 @@ def build_parser() -> argparse.ArgumentParser:
         "agent tailor your resume (and a cover letter when one is asked for) with your prompts, "
         "and mark it ready for you to review and submit. Give ids first, then flags.",
     )
-    a.add_argument("ids", nargs="*", type=int, metavar="ID", help="job ids from `job-scan list`")
+    a.add_argument(
+        "ids", nargs="*", type=int, metavar="ID", help="job ids from `job-pipeline list`"
+    )
     a.add_argument("--top", type=_positive, metavar="N", help="the best-ranked N new jobs")
     a.add_argument("--company", help="with --top: company name contains this text")
     a.add_argument("--category", help="with --top: category contains this text, e.g. FDE")
@@ -1046,8 +1048,8 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser(
         "ui",
         help="browse every command and your jobs in a local web page, with an Apply button each",
-        description="Serve a page on this computer only: every job-scan command, and the job "
-        "table with every property, best first. Apply builds a new job's packet with `job-scan "
+        description="Serve a page on this computer only: every job-pipeline command, and the job "
+        "table with every property, best first. Apply builds a new job's packet with `job-pipeline "
         "apply` in the background, one at a time; Open shows a built packet.",
     )
     w.add_argument(
