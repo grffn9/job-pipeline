@@ -7,11 +7,15 @@
   <title>job-pipeline</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
+  <script src="/onboarding.js" defer></script>
 </head>
 <body>
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
+      <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="false">
+        Setup <span class="count" id="setup-count"></span>
+      </button>
       <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="true">
         Jobs <span class="count" id="jobs-count"></span>
       </button>
@@ -31,6 +35,19 @@
   </div>
 
   <main>
+    <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup" hidden>
+      <div class="survey" id="survey">
+        <div class="survey-progress">
+          <div class="survey-bar" role="progressbar" aria-label="Setup progress" id="survey-bar"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>
+          <span class="muted small" id="survey-count"></span>
+        </div>
+        <div class="survey-stage" id="survey-stage">
+          <p class="muted">Loading the setup questions…</p>
+        </div>
+      </div>
+    </section>
+
     <section class="tab" id="tab-jobs" role="tabpanel" aria-labelledby="tab-btn-jobs">
       <div class="toolbar">
         <input type="search" id="search" placeholder="Filter every column…" aria-label="Filter jobs">

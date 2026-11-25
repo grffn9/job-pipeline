@@ -1,5 +1,6 @@
-"""job-pipeline ui: a local web page with every command and the job table, spreadsheet-style, and an
-Apply button per job that runs `job-pipeline apply <id>` in the background."""
+"""job-pipeline ui: a local web page with every command and the job table, spreadsheet-style, an
+Apply button per job that runs `job-pipeline apply <id>` in the background, and the setup survey
+(onboarding.py) that asks a new user what they are looking for."""
 
 from __future__ import annotations
 
@@ -21,10 +22,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
+from urllib.parse import unquote
 
 from . import apply, rank
+from . import onboarding as survey
 from .comp import Pay
 from .db import DBError, JobDB, JobNotFound
+from .llm import LLMError
 from .models import STATUSES
 from .prefs import Prefs, PrefsError
 
@@ -319,10 +323,12 @@ class Runs:
 HOST = "127.0.0.1"  # this machine only: the page starts agents on it
 DEFAULT_PORT = 8737
 TOKEN_HEADER = "X-Job-Pipeline-Token"
-MAX_BODY = 64_000
+MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD_LIMIT
+UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/onboarding.js": ("onboarding.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
 }
 CSP = (
@@ -341,6 +347,9 @@ class App:
     applications: Path
     apply_args: list[str]  # the flags every apply run gets after its ids
     runs: Runs
+    onboarding: survey.Onboarding  # the setup survey's saved answers
+    suggest: Callable[[list[str], list[str]], list[dict]]  # (fields, titles) -> companies
+    pull: survey.Pull  # pulls the approved companies' jobs in the background
     opener: Callable[[str, Path], object] = apply.open_packet
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     database: str = ""  # shown on the page
@@ -407,7 +416,9 @@ class Handler(BaseHTTPRequestHandler):
             route(self.path.split("?", 1)[0])
         except _Refused as e:
             self._json({"error": str(e)}, e.status)
-        except (DBError, PrefsError, OSError) as e:
+        except survey.SurveyError as e:
+            self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+        except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
             self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _get(self, path: str) -> None:
@@ -423,6 +434,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._jobs())
         elif path == "/api/runs":
             self._json({"runs": self.app.runs.snapshot()})
+        elif path == "/api/onboarding":
+            self._json(self.app.onboarding.view())
+        elif path == "/api/onboarding/pull":
+            self._json(self.app.pull.snapshot())
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such page: {path}")
 
@@ -440,12 +455,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path: str) -> None:
         self._check_caller()
+        if path.startswith(UPLOAD_PATH):
+            self._json(self._upload(path.removeprefix(UPLOAD_PATH)))
+            return
         body = self._body()
         if path == "/api/apply":
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/open":
             self._open(body)
             self._json({"ok": True})
+        elif path == "/api/onboarding/answer":
+            step_id = self._step(body)
+            self._json(self.app.onboarding.answer(step_id, body.get("value")))
+        elif path == "/api/onboarding/skip":
+            self._json(self.app.onboarding.skip(self._step(body)))
+        elif path == "/api/onboarding/companies":
+            self._json(self._suggest())
+        elif path == "/api/onboarding/pull":
+            self._json(self._pull(), HTTPStatus.ACCEPTED)
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
 
@@ -463,16 +490,65 @@ class Handler(BaseHTTPRequestHandler):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if kind != "application/json":
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send JSON")
-        try:
-            size = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            size = -1
-        if not 0 <= size <= MAX_BODY:
-            raise _Refused(HTTPStatus.BAD_REQUEST, "bad request size")
+        size = self._size(MAX_BODY)
         try:
             return json.loads(self.rfile.read(size) or b"null")
         except ValueError:
             raise _Refused(HTTPStatus.BAD_REQUEST, "not valid JSON") from None
+
+    def _size(self, limit: int) -> int:
+        """The request body's size from Content-Length, refused when over limit."""
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            size = -1
+        if size < 0:
+            raise _Refused(HTTPStatus.BAD_REQUEST, "bad request size")
+        if size > limit:
+            raise _Refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"too big: at most {limit} bytes")
+        return size
+
+    # --- the setup survey ---
+
+    @staticmethod
+    def _step(body) -> str:
+        step_id = body.get("step") if isinstance(body, dict) else None
+        if not isinstance(step_id, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"step": question id, ...}')
+        return step_id
+
+    def _upload(self, step_id: str) -> dict:
+        """Save the request's bytes as an upload step's file: the raw file, not a form, with its
+        name percent-encoded in X-File-Name."""
+        kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if kind != "application/octet-stream":
+            raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send the file's bytes")
+        survey.step(step_id)  # an unknown step is refused before anything is read
+        data = self.rfile.read(self._size(survey.UPLOAD_LIMIT))
+        name = unquote(self.headers.get("X-File-Name") or "")
+        return self.app.onboarding.save_file(step_id, name, data)
+
+    def _suggest(self) -> dict:
+        """Ask the AI for companies from the saved field and job title answers, and keep them."""
+        answers = self.app.onboarding.answers()
+        fields, titles = answers.get("fields"), answers.get("titles")
+        if not fields or not titles:
+            raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
+        try:
+            companies = self.app.suggest(fields, titles)
+        except LLMError as e:
+            raise _Refused(HTTPStatus.BAD_GATEWAY, f"couldn't suggest companies: {e}") from None
+        view = self.app.onboarding.save_suggestions({"fields": fields, "titles": titles}, companies)
+        return {"suggested": view["suggested"]}
+
+    def _pull(self) -> dict:
+        """Start pulling jobs from the companies kept ticked (the same list carries on)."""
+        names = self.app.onboarding.selected_companies()
+        if not names:
+            raise _Refused(HTTPStatus.CONFLICT, "pick the companies to pull jobs from first")
+        return self.app.pull.start(names)
+
+    # --- apply and open ---
 
     def _apply(self, body) -> dict:
         """Queue `job-pipeline apply <ids>` for new jobs: one run, built in the order given."""

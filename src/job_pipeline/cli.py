@@ -16,7 +16,20 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
-from . import agent, agent_fill, applicant, apply, fill, llm, manual, posting, prompts, rank, ui
+from . import (
+    agent,
+    agent_fill,
+    applicant,
+    apply,
+    fill,
+    llm,
+    manual,
+    onboarding,
+    posting,
+    prompts,
+    rank,
+    ui,
+)
 from . import prefs as prefs_file
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .db import DBError, JobDB, JobNotFound
@@ -984,6 +997,7 @@ def cmd_ui(args) -> int:
         pass
     db_path = _db_path(args).resolve()
     log_dir = ROOT / "runs" / date.today().isoformat() / "ui"
+    sources = Path(args.sources)
     app = ui.App(
         commands=ui.commands(build_parser()),
         open_db=lambda: _open_db(args, create=False),
@@ -991,6 +1005,15 @@ def cmd_ui(args) -> int:
         applications=apply.applications_root(ROOT),
         apply_args=_ui_apply_args(args, db_path),
         runs=ui.Runs(functools.partial(ui.launch, cwd=Path.cwd()), log_dir),
+        onboarding=onboarding.Onboarding(onboarding.folder(ROOT)),
+        # The survey's answers are the person's own, not scraped text, and the AI needs no web.
+        suggest=functools.partial(
+            llm.suggest_companies, backend=llm.Chain.parse(llm.DEFAULT_CHAIN)
+        ),
+        # For now a pull finds each company's board in sources.yaml; reading it comes later.
+        pull=onboarding.Pull(
+            onboarding.board_finder(load_sources(sources) if sources.exists() else {})
+        ),
         database=str(db_path),
     )
     try:

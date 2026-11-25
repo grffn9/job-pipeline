@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import apply, cli, ui
+from job_pipeline import apply, cli, llm, onboarding, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB
 from job_pipeline.prefs import Prefs
 
@@ -200,6 +200,34 @@ class FakeLaunch:
         return self.codes.pop(0) if self.codes else 0
 
 
+class FakeSuggest:
+    """Stands in for the AI step that suggests companies: records what it was asked, and
+    answers with companies or raises error."""
+
+    def __init__(self, companies=None, error=None):
+        self.companies = companies or [{"name": "Fidelity", "why": "asset manager"},
+                                       {"name": "Vanguard", "why": "index funds"}]  # fmt: skip
+        self.error = error
+        self.calls: list[tuple[list[str], list[str]]] = []
+
+    def __call__(self, fields, titles):
+        self.calls.append((fields, titles))
+        if self.error:
+            raise llm.LLMError(self.error)
+        return self.companies
+
+
+class FakeFetch:
+    """Stands in for pulling one company's jobs."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def __call__(self, company):
+        self.calls.append(company)
+        return {"state": "done", "jobs": 2, "message": "2 jobs"}
+
+
 def wait_for(check, timeout: float = 10.0):
     deadline = time.monotonic() + timeout
     while not check():
@@ -275,6 +303,8 @@ def site(jobs, tmp_path):
     launch = FakeLaunch()
     opened: list[tuple[str, Path]] = []
     db_path = tmp_path / "jobs.db"
+    suggest = FakeSuggest()
+    fetch = FakeFetch()
     app = ui.App(
         commands=ui.commands(cli.build_parser()),
         open_db=lambda: JobDB(db_path, create=False),
@@ -282,6 +312,9 @@ def site(jobs, tmp_path):
         applications=jobs.applications,
         apply_args=["--db", str(db_path), "--llm", "claude"],
         runs=ui.Runs(launch, tmp_path / "logs"),
+        onboarding=onboarding.Onboarding(tmp_path / "onboarding"),
+        suggest=suggest,
+        pull=onboarding.Pull(fetch),
         opener=lambda url, folder: opened.append((url, folder)),
         database=str(db_path),
     )
@@ -289,7 +322,8 @@ def site(jobs, tmp_path):
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     yield SimpleNamespace(
         app=app, port=server.server_address[1], launch=launch, opened=opened, ids=jobs.ids,
-        applications=jobs.applications, db_path=db_path,
+        applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
+        onboarding=tmp_path / "onboarding",
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -326,6 +360,8 @@ def test_page_is_served_with_its_token_and_locked_down(site):
     status, headers, _ = call(site, "GET", "/app.js")
     assert status == 200 and "javascript" in headers["content-type"]
     assert call(site, "GET", "/app.css")[0] == 200
+    status, headers, _ = call(site, "GET", "/onboarding.js")
+    assert status == 200 and "javascript" in headers["content-type"]
     assert call(site, "GET", "/missing")[0] == 404
 
 
@@ -449,11 +485,151 @@ def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site, monkey
     assert calls == [("folder", site.applications / "4_Acme_AI")]  # the folder only
 
 
-def test_page_never_renders_job_data_as_html():
-    # Titles, notes and reasons come from scraped postings: the page sets text, never HTML.
-    script = (Path(ui.__file__).parent / "ui_files" / "app.js").read_text(encoding="utf-8")
+@pytest.mark.parametrize("name", ["app.js", "onboarding.js"])
+def test_page_never_renders_job_data_as_html(name):
+    # Titles, notes and reasons come from scraped postings, and company suggestions from an AI:
+    # the page sets text, never HTML.
+    script = (Path(ui.__file__).parent / "ui_files" / name).read_text(encoding="utf-8")
     for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert sink not in script
+
+
+# --- the setup survey ---
+
+DOCX = b"PK\x03\x04" + b"\x00" * 60
+
+
+def upload(site, step, data, name="My CV.docx", **headers):
+    sent = {
+        "X-Job-Pipeline-Token": site.app.token,
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": name.replace(" ", "%20"),
+    } | headers
+    return call(site, "POST", f"/api/onboarding/files/{step}", raw=data, headers=sent)
+
+
+def test_survey_api_gives_every_question_and_where_to_start(site):
+    status, _, data = call(site, "GET", "/api/onboarding")
+    assert status == 200
+    assert data["steps"] == json.loads(json.dumps(onboarding.STEPS))
+    assert data["next"] == "fields" and data["answers"] == {} and data["complete"] is False
+
+
+def test_an_answer_is_saved_and_the_next_question_given(site):
+    status, _, data = post(site, "/api/onboarding/answer",
+                           {"step": "fields", "value": ["finance & banking"]})  # fmt: skip
+    assert status == 200
+    assert data["answers"]["fields"] == ["Finance & Banking"] and data["next"] == "titles"
+    saved = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))
+    assert saved["answers"]["fields"] == ["Finance & Banking"]
+
+
+@pytest.mark.parametrize(
+    "body, problem",
+    [
+        ({"step": "fields", "value": []}, "pick at least 1"),
+        ({"step": "favourite", "value": "green"}, "no such question"),
+        ({"step": "resume", "value": "cv.docx"}, "upload the file"),
+        (["fields"], 'send {"step"'),
+    ],
+)
+def test_an_answer_the_survey_cant_take_is_refused_with_why(site, body, problem):
+    status, _, data = post(site, "/api/onboarding/answer", body)
+    assert status == 400 and problem in data["error"]
+    assert not (site.onboarding / "answers.json").exists()
+
+
+def test_the_cover_letter_can_be_skipped_but_not_the_resume(site):
+    status, _, data = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    assert status == 200 and data["answers"]["cover_letter"] is None
+    status, _, data = post(site, "/api/onboarding/skip", {"step": "resume"})
+    assert status == 400 and "can't be skipped" in data["error"]
+
+
+def test_survey_changes_need_the_pages_token(site):
+    for path, body in [
+        ("/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]}),
+        ("/api/onboarding/skip", {"step": "cover_letter"}),
+        ("/api/onboarding/companies", {}),
+        ("/api/onboarding/pull", {}),
+    ]:
+        assert call(site, "POST", path, body)[0] == 403
+    assert upload(site, "resume", DOCX, **{"X-Job-Pipeline-Token": "guess"})[0] == 403
+    assert not site.onboarding.exists() and site.suggest.calls == []
+
+
+def test_companies_are_suggested_from_the_saved_fields_and_titles(site):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    status, _, data = post(site, "/api/onboarding/companies", {})
+    assert status == 200
+    assert site.suggest.calls == [(["Finance & Banking"], ["Financial Analyst"])]
+    assert data["suggested"] == {
+        "basis": {"fields": ["Finance & Banking"], "titles": ["Financial Analyst"]},
+        "companies": site.suggest.companies,
+    }
+    assert call(site, "GET", "/api/onboarding")[2]["suggested"] == data["suggested"]  # kept
+
+
+def test_companies_wait_for_the_field_and_title_answers(site):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    status, _, data = post(site, "/api/onboarding/companies", {})
+    assert status == 409 and "job title" in data["error"]
+    assert site.suggest.calls == []
+
+
+def test_a_failed_suggestion_says_why(site):
+    site.app.suggest = FakeSuggest(error="all LLM backends failed: copilot: not found")
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    status, _, data = post(site, "/api/onboarding/companies", {})
+    assert status == 502 and "all LLM backends failed" in data["error"]
+
+
+def test_an_upload_is_saved_in_the_onboarding_folder(site):
+    status, _, data = upload(site, "resume", DOCX)
+    assert status == 200
+    assert data["answers"]["resume"] == {"name": "My CV.docx", "file": "resume.docx", "size": 64}
+    assert (site.onboarding / "resume.docx").read_bytes() == DOCX
+    assert data["next"] == "fields"
+
+
+def test_an_upload_the_survey_cant_take_is_refused(site):
+    assert upload(site, "resume", DOCX, **{"Content-Type": "application/json"})[0] == 415
+    status, _, data = upload(site, "resume", b"%PDF-1.7", name="cv.docx")
+    assert status == 400 and "isn't a .docx" in data["error"]
+    assert upload(site, "fields", DOCX)[0] == 400
+    assert upload(site, "nope", DOCX)[0] == 400
+    too_big = {"Content-Length": str(onboarding.UPLOAD_LIMIT + 1)}
+    assert upload(site, "resume", b"", **too_big)[0] == 413
+    assert not site.onboarding.exists()
+
+
+def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
+    assert call(site, "GET", "/api/onboarding/pull")[2] == {"state": "idle", "companies": []}
+    companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": False},
+                 {"name": "Globex", "selected": True, "custom": True}]  # fmt: skip
+    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    status, _, data = post(site, "/api/onboarding/pull", {})
+    assert status == 202 and [c["name"] for c in data["companies"]] == ["Fidelity", "Globex"]
+    assert site.app.pull.wait_idle(10)
+    status, _, data = call(site, "GET", "/api/onboarding/pull")
+    assert status == 200 and data["state"] == "done"
+    assert [c["message"] for c in data["companies"]] == ["2 jobs", "2 jobs"]
+    assert site.fetch.calls == ["Fidelity", "Globex"]
+
+
+def test_the_pull_waits_for_the_companies_answer(site):
+    status, _, data = post(site, "/api/onboarding/pull", {})
+    assert status == 409 and "companies" in data["error"]
+    assert site.fetch.calls == []
+
+
+def test_an_unreadable_answers_file_is_reported(site):
+    site.onboarding.mkdir()
+    (site.onboarding / "answers.json").write_text("{oops", encoding="utf-8")
+    status, _, data = call(site, "GET", "/api/onboarding")
+    assert status == 500 and "answers.json" in data["error"]
 
 
 # --- job-pipeline ui ---
@@ -512,6 +688,8 @@ def test_ui_serves_the_database_and_opens_the_page(tmp_path, served, capsys):
         "--llm", "claude", "--timeout", "30",
     ]  # fmt: skip
     assert "scan" in {c["name"] for c in server.app.commands}
+    assert server.app.onboarding.folder == cli.ROOT / "onboarding"
+    assert server.app.pull.snapshot()["state"] == "idle"
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
 
@@ -530,6 +708,22 @@ def test_ui_passes_its_packet_flags_to_every_apply_run(tmp_path, served):
         "--llm", "copilot", "--model", "gpt-5", "--timeout", "12.5", "--optional-letters",
         "--essays", "--prefs", str(prefs.resolve()),
     ]  # fmt: skip
+
+
+def test_ui_keeps_survey_answers_where_the_environment_says(tmp_path, served, monkeypatch):
+    db_path = tmp_path / "jobs.db"
+    JobDB(db_path).close()
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(tmp_path / "setup"))
+    sources = tmp_path / "sources.yaml"
+    sources.write_text("Fidelity:\n  source: workday\n", encoding="utf-8")
+    argv = ["ui", "--db", str(db_path), "--no-browser", "--sources", str(sources)]
+    assert cli.main(argv) == 0
+    app = served.servers[0].app
+    assert app.onboarding.folder == tmp_path / "setup"
+    app.pull.start(["Fidelity", "Globex"])  # the pull finds each company's board in sources
+    assert app.pull.wait_idle(10)
+    states = [c["state"] for c in app.pull.snapshot()["companies"]]
+    assert states == ["done", "skipped"]
 
 
 def test_ui_refuses_an_agent_apply_cannot_run(tmp_path, served, capsys):

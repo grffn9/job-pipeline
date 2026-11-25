@@ -1,0 +1,928 @@
+// job-pipeline ui: the Setup tab, a survey asked one question per screen. The server (onboarding.py)
+// defines the questions, checks each answer and saves it, so this file only draws screens from
+// those definitions. Company suggestions come from an AI: like job data, every answer is only ever
+// set as text (textContent, attributes), never parsed as markup.
+//
+// It uses app.js's helpers ($, el, api, TOKEN, showTab), and keeps its own names inside this
+// function so they never clash with app.js's.
+"use strict";
+
+(() => {
+  const PULL_POLL = 1200;
+  const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
+
+  const survey = {
+    steps: [],
+    answers: {},
+    suggested: null, // {basis: {fields, titles}, companies: [{name, why}]}
+    complete: false,
+    folder: "",
+    index: 0, // the screen shown: a step's index, or steps.length for the summary
+    editing: false, // came from the summary's Edit: go back there after saving
+    screen: null, // the shown question's {body, value(), valid(), save()?}
+    busy: false,
+    pull: null,
+    pullBox: null,
+    pullTimer: null,
+  };
+
+  // --- talking to the server ---
+
+  function applyView(view) {
+    if (!view) return;
+    Object.assign(survey, {
+      steps: view.steps,
+      answers: view.answers,
+      suggested: view.suggested,
+      complete: view.complete,
+      folder: view.folder || "",
+    });
+  }
+
+  async function uploadFile(stepId, file) {
+    const resp = await fetch(`/api/onboarding/files/${encodeURIComponent(stepId)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Job-Pipeline-Token": TOKEN,
+        "X-File-Name": encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch {
+      // not JSON: the status line says what happened
+    }
+    if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
+    return data;
+  }
+
+  // --- small helpers ---
+
+  function bytes(n) {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  // node's children become kids, leaving out the null ones (replaceChildren would print "null").
+  const fill = (node, ...kids) => node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined));
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const answered = (step) => Object.prototype.hasOwnProperty.call(survey.answers, step.id);
+
+  function refreshNext() {
+    const next = $("#survey-next");
+    if (next && survey.screen) next.disabled = survey.busy || !survey.screen.valid();
+  }
+
+  function showStepError(message) {
+    const box = $("#survey-error");
+    if (!box) return;
+    box.textContent = message;
+    box.hidden = !message;
+  }
+
+  function option(label, pressed, onclick, extra = {}) {
+    return el("button", {
+      type: "button",
+      class: "opt",
+      "aria-pressed": String(pressed),
+      text: label,
+      onclick,
+      ...extra,
+    });
+  }
+
+  // --- the screens, one per kind of question ---
+
+  function multiScreen(step, answer) {
+    let chosen = Array.isArray(answer) ? [...answer] : [];
+    let showAll = false;
+    const has = (x) => chosen.some((c) => same(c, x));
+    const box = el("div", { class: "multi" });
+    const fromFields = () =>
+      step.suggestions ? (survey.answers.fields || []).flatMap((f) => step.suggestions[f] || []) : [];
+
+    function offered() {
+      const suggested = fromFields();
+      const base = suggested.length && !showAll ? suggested : step.options;
+      const seen = new Set();
+      return [...base, ...chosen].filter((o) => !seen.has(o.toLowerCase()) && seen.add(o.toLowerCase()));
+    }
+
+    function toggle(button, value) {
+      if (has(value)) chosen = chosen.filter((c) => !same(c, value));
+      else chosen.push(value);
+      button.setAttribute("aria-pressed", String(has(value)));
+      refreshNext();
+    }
+
+    function add(input) {
+      const value = input.value.replace(/\s+/g, " ").trim();
+      if (!value) return;
+      if (!has(value)) chosen.push(value);
+      input.value = "";
+      draw();
+      $("#survey-custom").focus();
+    }
+
+    function draw() {
+      const chips = el(
+        "div",
+        { class: "opts", role: "group", "aria-labelledby": "survey-q" },
+        offered().map((o) => {
+          const button = option(o, has(o), () => toggle(button, o));
+          return button;
+        }),
+      );
+      const more =
+        step.suggestions && fromFields().length
+          ? el("button", {
+              type: "button",
+              class: "link",
+              text: showAll ? "Show titles for my fields only" : "Show more titles",
+              onclick: () => {
+                showAll = !showAll;
+                draw();
+              },
+            })
+          : null;
+      const custom = step.custom
+        ? el(
+            "div",
+            { class: "add-row" },
+            el("input", {
+              type: "text",
+              id: "survey-custom",
+              maxlength: 100,
+              placeholder: step.id === "titles" ? "Add a job title" : "Add your own",
+              "aria-label": step.id === "titles" ? "Add a job title" : "Add your own",
+              onkeydown: (e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault(); // Enter adds it; Next moves on
+                  add(e.target);
+                }
+              },
+            }),
+            el("button", { type: "button", text: "Add", onclick: () => add($("#survey-custom")) }),
+          )
+        : null;
+      fill(box, chips, more, custom);
+    }
+
+    draw();
+    return { body: box, value: () => chosen, valid: () => chosen.length >= (step.min || 0) };
+  }
+
+  function singleScreen(step, answer) {
+    let chosen = typeof answer === "string" ? answer : null;
+    const box = el(
+      "div",
+      { class: "opts column", role: "radiogroup", "aria-labelledby": "survey-q" },
+      step.options.map((o) =>
+        el("button", {
+          type: "button",
+          class: "opt wide",
+          role: "radio",
+          "aria-checked": String(chosen === o.value),
+          "data-value": o.value,
+          text: o.label,
+          onclick: () => {
+            chosen = o.value;
+            for (const b of box.querySelectorAll("[role=radio]")) {
+              b.setAttribute("aria-checked", String(b.dataset.value === chosen));
+            }
+            refreshNext();
+            setTimeout(submitStep, 180); // one pick answers it: on to the next screen
+          },
+        }),
+      ),
+    );
+    return { body: box, value: () => chosen, valid: () => chosen !== null };
+  }
+
+  function companiesScreen(step, answer) {
+    const basis = { fields: survey.answers.fields || [], titles: survey.answers.titles || [] };
+    const fromSuggested = () =>
+      survey.suggested
+        ? survey.suggested.companies.map((c) => ({ name: c.name, why: c.why || "", selected: true, custom: false }))
+        : [];
+    let list = Array.isArray(answer) ? answer.map((c) => ({ ...c })) : fromSuggested();
+    let loading = false;
+    let error = "";
+    const box = el("div", { class: "companies" });
+    const stale = () => survey.suggested && JSON.stringify(survey.suggested.basis) !== JSON.stringify(basis);
+    const picked = () => list.filter((c) => c.selected).length;
+
+    async function suggest() {
+      loading = true;
+      error = "";
+      draw();
+      refreshNext();
+      try {
+        const { suggested } = await api("/api/onboarding/companies", {});
+        survey.suggested = suggested;
+        const before = new Map(list.map((c) => [c.name.toLowerCase(), c]));
+        const fresh = suggested.companies.map((c) => {
+          const old = before.get(c.name.toLowerCase());
+          return { name: c.name, why: c.why || "", selected: old ? old.selected : true, custom: false };
+        });
+        const names = new Set(fresh.map((c) => c.name.toLowerCase()));
+        list = [...fresh, ...list.filter((c) => c.custom && !names.has(c.name.toLowerCase()))];
+      } catch (e) {
+        error = e.message;
+      }
+      loading = false;
+      if (box.isConnected) {
+        draw();
+        refreshNext();
+      }
+    }
+
+    function add(input) {
+      const name = input.value.replace(/\s+/g, " ").trim();
+      if (!name) return;
+      const old = list.find((c) => same(c.name, name));
+      if (old) old.selected = true;
+      else list.push({ name, why: "", selected: true, custom: true });
+      input.value = "";
+      draw();
+      refreshNext();
+      $("#survey-company").focus();
+    }
+
+    function selectAll(on) {
+      for (const c of list) c.selected = on;
+      draw();
+      refreshNext();
+    }
+
+    function draw() {
+      const count = el("span", { class: "muted", text: `${picked()} of ${list.length} selected` });
+      const rows = list.map((c, i) => {
+        const id = `company-${i}`;
+        return el(
+          "li",
+          { class: c.selected ? "on" : "" },
+          el("input", {
+            type: "checkbox",
+            id,
+            checked: c.selected,
+            onchange: (e) => {
+              c.selected = e.target.checked;
+              e.target.closest("li").className = c.selected ? "on" : "";
+              count.textContent = `${picked()} of ${list.length} selected`;
+              refreshNext();
+            },
+          }),
+          el(
+            "label",
+            { for: id },
+            el("strong", { text: c.name }),
+            c.custom ? el("span", { class: "tag", text: "added by you" }) : null,
+            c.why ? el("span", { class: "why", text: c.why }) : null,
+          ),
+        );
+      });
+      const titles = basis.titles.slice(0, 3).join(", ") + (basis.titles.length > 3 ? "…" : "");
+      fill(box,
+        loading
+          ? el(
+              "p",
+              { class: "survey-note", role: "status" },
+              el("span", { class: "spinner", "aria-hidden": "true" }),
+              ` Asking an AI which companies hire ${titles || "for your job titles"}. This can take a minute.`,
+            )
+          : null,
+        error
+          ? el(
+              "div",
+              { class: "survey-warn", role: "alert" },
+              el("p", { text: error }),
+              el("p", { class: "muted", text: "Try again, or add the companies you want below." }),
+              el("button", { type: "button", text: "Try again", onclick: suggest }),
+            )
+          : null,
+        !loading && !error && stale()
+          ? el(
+              "p",
+              { class: "survey-note" },
+              "Your fields or job titles changed since these were suggested. ",
+              el("button", { type: "button", class: "link", text: "Suggest again", onclick: suggest }),
+            )
+          : null,
+        list.length
+          ? el(
+              "div",
+              { class: "list-tools" },
+              count,
+              el("span", { class: "spacer" }),
+              el("button", { type: "button", class: "link", text: "Select all", onclick: () => selectAll(true) }),
+              el("button", { type: "button", class: "link", text: "Select none", onclick: () => selectAll(false) }),
+              el("button", { type: "button", class: "link", text: "Suggest again", disabled: loading, onclick: suggest }),
+            )
+          : null,
+        list.length ? el("ul", { class: "company-list" }, rows) : null,
+        el(
+          "div",
+          { class: "add-row" },
+          el("input", {
+            type: "text",
+            id: "survey-company",
+            maxlength: 100,
+            placeholder: "Add a company",
+            "aria-label": "Add a company",
+            onkeydown: (e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                add(e.target);
+              }
+            },
+          }),
+          el("button", { type: "button", text: "Add", onclick: () => add($("#survey-company")) }),
+        ),
+      );
+    }
+
+    if (!list.length && !survey.suggested) setTimeout(suggest, 0); // first visit: ask the AI
+    else draw();
+    return {
+      body: box,
+      value: () => list,
+      valid: () => !loading && picked() > 0,
+    };
+  }
+
+  function fileScreen(step) {
+    let uploading = false;
+    const box = el("div", { class: "upload" });
+    const input = el("input", {
+      type: "file",
+      id: `survey-file-${step.id}`,
+      class: "visually-hidden",
+      accept: step.accept.join(","),
+      onchange: () => input.files[0] && send(input.files[0]),
+    });
+
+    async function send(file) {
+      uploading = true;
+      showStepError("");
+      draw();
+      refreshNext();
+      try {
+        applyView(await uploadFile(step.id, file));
+      } catch (e) {
+        showStepError(`Couldn't upload ${file.name}: ${e.message}`);
+      }
+      uploading = false;
+      input.value = "";
+      draw();
+      refreshNext();
+    }
+
+    function draw() {
+      const now = survey.answers[step.id];
+      const zone = el(
+        "label",
+        {
+          class: "dropzone",
+          for: input.id,
+          ondragover: (e) => {
+            e.preventDefault();
+            zone.classList.add("over");
+          },
+          ondragleave: () => zone.classList.remove("over"),
+          ondrop: (e) => {
+            e.preventDefault();
+            zone.classList.remove("over");
+            const file = e.dataTransfer.files[0];
+            if (file) send(file);
+          },
+        },
+        el("strong", { text: uploading ? "Uploading…" : now ? "Replace the file" : "Choose a file" }),
+        uploading ? null : el("span", { class: "muted", text: " or drop it here" }),
+        el("span", {
+          class: "muted small hint",
+          text: `${step.accept.join(", ")} · up to ${bytes(step.max_bytes || 0)}`,
+        }),
+      );
+      fill(box,
+        now
+          ? el(
+              "p",
+              { class: "file-done" },
+              el("span", { class: "tick", "aria-hidden": "true", text: "✓" }),
+              el("strong", { text: now.name }),
+              el("span", { class: "muted", text: ` · ${bytes(now.size)} saved` }),
+            )
+          : null,
+        now === null
+          ? el("p", { class: "survey-note", text: "Skipped: we'll write one for you. Upload a file here to use yours instead." })
+          : null,
+        zone,
+        input,
+      );
+    }
+
+    draw();
+    return { body: box, valid: () => !uploading && Boolean(survey.answers[step.id]), save: async () => null };
+  }
+
+  function fieldsScreen(step, answer) {
+    const value = {};
+    for (const f of step.inputs) {
+      const given = answer && Object.prototype.hasOwnProperty.call(answer, f.key) ? answer[f.key] : undefined;
+      value[f.key] = given !== undefined ? given : f.type === "yesno" ? null : "";
+    }
+    const urlOk = (text) => !text || WEB_URL.test(text);
+
+    const rows = step.inputs.map((f) => {
+      const id = `survey-${step.id}-${f.key}`;
+      if (f.type === "yesno") {
+        const choices = [
+          ["Yes", true],
+          ["No", false],
+          [f.unset_label || "Prefer not to say", null],
+        ];
+        const group = el(
+          "div",
+          { class: "opts", role: "radiogroup", "aria-labelledby": `${id}-label` },
+          choices.map(([label, v]) =>
+            el("button", {
+              type: "button",
+              class: "opt",
+              role: "radio",
+              "aria-checked": String(value[f.key] === v),
+              text: label,
+              onclick: (e) => {
+                value[f.key] = v;
+                for (const b of group.children) b.setAttribute("aria-checked", String(b === e.target));
+                refreshNext();
+              },
+            }),
+          ),
+        );
+        return el("div", { class: "field" }, el("span", { class: "field-label", id: `${id}-label`, text: f.label }), group);
+      }
+      const problem = el("span", { class: "field-error", hidden: true, text: "Start the link with https://" });
+      const input = el("input", {
+        type: f.type === "url" ? "url" : "text",
+        id,
+        maxlength: 200,
+        placeholder: f.placeholder || "",
+        value: value[f.key],
+        required: f.required,
+        autocomplete: f.type === "url" ? "url" : f.key === "home" ? "address-level2" : "off",
+        oninput: (e) => {
+          value[f.key] = e.target.value.trim();
+          problem.hidden = f.type !== "url" || urlOk(value[f.key]);
+          refreshNext();
+        },
+      });
+      return el(
+        "div",
+        { class: "field" },
+        el("label", { class: "field-label", for: id, text: f.label + (f.required ? "" : " (optional)") }),
+        input,
+        problem,
+      );
+    });
+
+    return {
+      body: el("div", { class: "fields" }, rows),
+      value: () => value,
+      valid: () =>
+        step.inputs.every(
+          (f) => (!f.required || value[f.key]) && (f.type !== "url" || urlOk(value[f.key])),
+        ),
+    };
+  }
+
+  function textScreen(step, answer) {
+    let text = typeof answer === "string" ? answer : "";
+    const max = step.max || 4000;
+    const counter = el("span", { class: "muted small", text: `${text.length} / ${max}` });
+    const area = el("textarea", {
+      id: `survey-${step.id}`,
+      rows: 6,
+      maxlength: max,
+      placeholder: step.placeholder || "",
+      "aria-labelledby": "survey-q",
+      oninput: (e) => {
+        text = e.target.value;
+        counter.textContent = `${text.length} / ${max}`;
+        refreshNext();
+      },
+    });
+    area.value = text;
+    return {
+      body: el("div", { class: "textbox" }, area, counter),
+      value: () => text,
+      valid: () => text.length <= max,
+    };
+  }
+
+  function rankScreen(step, answer) {
+    const labels = Object.fromEntries(step.options.map((o) => [o.value, o.label]));
+    const values = step.options.map((o) => o.value);
+    let order =
+      Array.isArray(answer) && answer.length === values.length && answer.every((v) => v in labels)
+        ? [...answer]
+        : values;
+    let dragging = null;
+    const list = el("ol", { class: "rank-list", "aria-label": "Your priorities, most important first" });
+
+    function move(from, to, focus) {
+      if (to < 0 || to >= order.length || from === to) return;
+      const [item] = order.splice(from, 1);
+      order.splice(to, 0, item);
+      draw();
+      if (focus) {
+        const button = list.children[to].querySelector(`.rank-move[data-dir="${focus}"]`);
+        (button && !button.disabled ? button : list.children[to].querySelector(".rank-move:not(:disabled)")).focus();
+      }
+    }
+
+    function draw() {
+      list.replaceChildren(
+        ...order.map((value, i) => {
+          const item = el(
+            "li",
+            {
+              class: "rank-item",
+              draggable: "true",
+              ondragstart: (e) => {
+                dragging = i;
+                item.classList.add("dragging");
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", labels[value]);
+              },
+              ondragend: () => {
+                dragging = null;
+                item.classList.remove("dragging");
+              },
+              ondragover: (e) => {
+                e.preventDefault();
+                item.classList.add("over");
+              },
+              ondragleave: () => item.classList.remove("over"),
+              ondrop: (e) => {
+                e.preventDefault();
+                item.classList.remove("over");
+                if (dragging !== null) move(dragging, i);
+              },
+            },
+            el("span", { class: "rank-handle", "aria-hidden": "true", text: "⠿" }),
+            el("span", { class: "rank-num", text: String(i + 1) }),
+            el("span", { class: "rank-label", text: labels[value] }),
+            el("button", {
+              type: "button",
+              class: "rank-move",
+              "data-dir": "up",
+              "aria-label": `Move ${labels[value]} up`,
+              disabled: i === 0,
+              text: "↑",
+              onclick: () => move(i, i - 1, "up"),
+            }),
+            el("button", {
+              type: "button",
+              class: "rank-move",
+              "data-dir": "down",
+              "aria-label": `Move ${labels[value]} down`,
+              disabled: i === order.length - 1,
+              text: "↓",
+              onclick: () => move(i, i + 1, "down"),
+            }),
+          );
+          return item;
+        }),
+      );
+    }
+
+    draw();
+    startPull();
+    return {
+      body: el("div", { class: "rank" }, list, pullPanel()),
+      value: () => order,
+      valid: () => true,
+    };
+  }
+
+  const SCREENS = {
+    multi: multiScreen,
+    single: singleScreen,
+    companies: companiesScreen,
+    file: fileScreen,
+    fields: fieldsScreen,
+    text: textScreen,
+    rank: rankScreen,
+  };
+
+  // --- the job pull, shown while ranking priorities and on the summary ---
+
+  function pullPanel() {
+    survey.pullBox = el("section", { class: "pull", "aria-live": "polite" });
+    drawPull();
+    return survey.pullBox;
+  }
+
+  function drawPull() {
+    const box = survey.pullBox;
+    if (!box) return;
+    const pull = survey.pull;
+    if (!pull) {
+      box.replaceChildren(el("p", { class: "muted", text: "Starting to pull jobs from your companies…" }));
+      return;
+    }
+    if (pull.error) {
+      box.replaceChildren(el("p", { class: "muted", text: `Jobs aren't being pulled yet: ${pull.error}` }));
+      return;
+    }
+    if (pull.state === "idle") {
+      box.replaceChildren(
+        el("p", { class: "muted", text: "Jobs are pulled from your companies while you rank your priorities." }),
+      );
+      return;
+    }
+    const all = pull.companies;
+    const done = all.filter((c) => c.state !== "queued" && c.state !== "running").length;
+    const running = pull.state === "running";
+    const fill = el("span");
+    fill.style.width = `${all.length ? (100 * done) / all.length : 0}%`; // CSSOM: the CSP blocks style=""
+    box.replaceChildren(
+      el(
+        "div",
+        { class: "pull-head" },
+        running ? el("span", { class: "spinner", "aria-hidden": "true" }) : null,
+        el("strong", {
+          text: running
+            ? `Pulling jobs from your ${all.length} ${all.length === 1 ? "company" : "companies"}…`
+            : `Checked all ${all.length} ${all.length === 1 ? "company" : "companies"}`,
+        }),
+        el("span", { class: "muted", text: `${done} of ${all.length}` }),
+      ),
+      el("div", { class: "survey-bar small-bar" }, fill),
+      el(
+        "ul",
+        { class: "pull-list" },
+        all.map((c) =>
+          el(
+            "li",
+            {},
+            el("span", { class: `badge ${c.state}`, text: c.state }),
+            el("span", { class: "pull-name", text: c.name }),
+            el("span", { class: "muted", text: c.message }),
+          ),
+        ),
+      ),
+      el("p", {
+        class: "muted small",
+        text: "This first version finds each company's job board; reading its jobs comes when the pull is linked to scanning.",
+      }),
+    );
+  }
+
+  function pollPull() {
+    clearTimeout(survey.pullTimer);
+    if (!survey.pull || survey.pull.state !== "running") return;
+    survey.pullTimer = setTimeout(async () => {
+      if (!survey.pullBox || !survey.pullBox.isConnected) return; // left the screen
+      try {
+        survey.pull = await api("/api/onboarding/pull");
+      } catch {
+        // the server may be restarting; try again next time
+      }
+      drawPull();
+      pollPull();
+    }, PULL_POLL);
+  }
+
+  async function startPull() {
+    try {
+      survey.pull = await api("/api/onboarding/pull", {});
+    } catch (e) {
+      survey.pull = { state: "error", error: e.message, companies: [] };
+    }
+    drawPull();
+    pollPull();
+  }
+
+  async function showPull() {
+    try {
+      survey.pull = await api("/api/onboarding/pull");
+    } catch (e) {
+      survey.pull = { state: "error", error: e.message, companies: [] };
+    }
+    drawPull();
+    pollPull();
+  }
+
+  // --- the summary ---
+
+  function answerText(step) {
+    if (!answered(step)) return "Not answered yet";
+    const v = survey.answers[step.id];
+    switch (step.kind) {
+      case "multi":
+        return v.join(", ");
+      case "single":
+        return (step.options.find((o) => o.value === v) || { label: v }).label;
+      case "companies": {
+        const kept = v.filter((c) => c.selected).map((c) => c.name);
+        return `${kept.length} selected: ${kept.slice(0, 8).join(", ")}${kept.length > 8 ? ", …" : ""}`;
+      }
+      case "file":
+        return v ? `${v.name} (${bytes(v.size)})` : "Skipped: we'll write one for you";
+      case "fields":
+        return (
+          step.inputs
+            .map((f) => {
+              const x = v[f.key];
+              if (f.type === "yesno") return `${f.label} ${x === true ? "Yes" : x === false ? "No" : f.unset_label || "—"}`;
+              return x ? `${f.label}: ${x}` : "";
+            })
+            .filter(Boolean)
+            .join(" · ") || "Left blank"
+        );
+      case "text":
+        return v || "Nothing added";
+      case "rank":
+        return v.map((x, i) => `${i + 1}. ${(step.options.find((o) => o.value === x) || { label: x }).label}`).join("  ");
+    }
+    return String(v);
+  }
+
+  function summaryCard() {
+    const missing = survey.steps.filter((s) => !answered(s));
+    survey.screen = null;
+    const card = el(
+      "div",
+      { class: "survey-card" },
+      el("p", { class: "survey-kicker", text: "Summary" }),
+      el("h1", { class: "survey-q", id: "survey-q", tabindex: "-1", text: missing.length ? "Almost there" : "You're all set" }),
+      el("p", {
+        class: "survey-help",
+        text: missing.length
+          ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
+          : `Your answers are saved in ${survey.folder || "the onboarding folder"}. Edit any of them below.`,
+      }),
+      el(
+        "dl",
+        { class: "summary" },
+        survey.steps.map((s, i) =>
+          el(
+            "div",
+            { class: answered(s) ? "" : "missing" },
+            el("dt", { text: s.label }),
+            el("dd", { text: answerText(s) }),
+            el("button", {
+              type: "button",
+              class: "link",
+              text: answered(s) ? "Edit" : "Answer",
+              "aria-label": `${answered(s) ? "Edit" : "Answer"} ${s.label}`,
+              onclick: () => {
+                survey.editing = true;
+                go(i);
+              },
+            }),
+          ),
+        ),
+      ),
+      pullPanel(),
+      el(
+        "div",
+        { class: "survey-nav" },
+        el("button", { type: "button", text: "Back", onclick: () => go(survey.steps.length - 1) }),
+        el("span", { class: "spacer" }),
+        el("button", { type: "button", class: "primary", text: "Go to Jobs", onclick: () => showTab("jobs") }),
+      ),
+    );
+    showPull();
+    return card;
+  }
+
+  // --- moving between screens ---
+
+  function questionCard(step) {
+    const i = survey.index;
+    const total = survey.steps.length;
+    survey.screen = SCREENS[step.kind](step, survey.answers[step.id]);
+    const back = el("button", {
+      type: "button",
+      id: "survey-back",
+      text: survey.editing ? "Back to summary" : "Back",
+      disabled: i === 0 && !survey.editing,
+      onclick: () => (survey.editing ? finishEdit() : go(i - 1)),
+    });
+    const skip = step.optional
+      ? el("button", { type: "button", class: "link", text: step.skip_label || "Skip", onclick: skipStep })
+      : null;
+    const next = el("button", {
+      type: "submit",
+      class: "primary",
+      id: "survey-next",
+      text: survey.editing ? "Save" : i === total - 1 ? "Finish" : "Next",
+    });
+    return el(
+      "form",
+      {
+        class: "survey-card",
+        novalidate: true,
+        onsubmit: (e) => {
+          e.preventDefault();
+          submitStep();
+        },
+      },
+      el("p", { class: "survey-kicker", text: `Question ${i + 1} of ${total} · ${step.label}` }),
+      el("h1", { class: "survey-q", id: "survey-q", tabindex: "-1", text: step.question }),
+      step.help ? el("p", { class: "survey-help", text: step.help }) : null,
+      el("div", { class: "survey-body" }, survey.screen.body),
+      el("p", { class: "survey-error", id: "survey-error", role: "alert", hidden: true }),
+      el("div", { class: "survey-nav" }, back, el("span", { class: "spacer" }), skip, next),
+    );
+  }
+
+  function render() {
+    const total = survey.steps.length;
+    const done = survey.steps.filter(answered).length;
+    const pct = total ? Math.round((100 * done) / total) : 0;
+    $("#survey-bar span").style.width = `${pct}%`;
+    $("#survey-bar").setAttribute("aria-valuenow", String(pct));
+    $("#survey-count").textContent = total ? `${done} of ${total} answered` : "";
+    $("#setup-count").textContent = survey.complete || !total ? "" : `${done}/${total}`;
+    clearTimeout(survey.pullTimer);
+    survey.pullBox = null;
+    const atSummary = survey.index >= total;
+    $("#survey-stage").replaceChildren(atSummary ? summaryCard() : questionCard(survey.steps[survey.index]));
+    refreshNext();
+    $("#survey-q").focus({ preventScroll: true });
+    $("#survey").scrollTop = 0;
+  }
+
+  function go(index) {
+    survey.index = Math.max(0, Math.min(index, survey.steps.length));
+    render();
+  }
+
+  function finishEdit() {
+    survey.editing = false;
+    go(survey.steps.length);
+  }
+
+  function advance() {
+    if (survey.editing) finishEdit();
+    else go(survey.index + 1);
+  }
+
+  async function submitStep() {
+    const step = survey.steps[survey.index];
+    if (!step || !survey.screen || survey.busy || !survey.screen.valid()) return;
+    survey.busy = true;
+    refreshNext();
+    showStepError("");
+    try {
+      const view = survey.screen.save
+        ? await survey.screen.save()
+        : await api("/api/onboarding/answer", { step: step.id, value: survey.screen.value() });
+      applyView(view);
+      survey.busy = false;
+      advance();
+    } catch (e) {
+      survey.busy = false;
+      showStepError(`Couldn't save this answer: ${e.message}`);
+      refreshNext();
+    }
+  }
+
+  async function skipStep() {
+    const step = survey.steps[survey.index];
+    if (!step || survey.busy) return;
+    survey.busy = true;
+    try {
+      applyView(await api("/api/onboarding/skip", { step: step.id }));
+      survey.busy = false;
+      advance();
+    } catch (e) {
+      survey.busy = false;
+      showStepError(`Couldn't skip this question: ${e.message}`);
+    }
+  }
+
+  async function load() {
+    try {
+      const view = await api("/api/onboarding");
+      applyView(view);
+      const next = survey.steps.findIndex((s) => s.id === view.next);
+      survey.index = next >= 0 ? next : survey.steps.length;
+      render();
+    } catch (e) {
+      $("#survey-stage").replaceChildren(
+        el("p", { class: "survey-warn", role: "alert", text: `Couldn't load the setup questions: ${e.message}` }),
+      );
+    }
+  }
+
+  load();
+})();
