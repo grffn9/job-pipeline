@@ -826,15 +826,19 @@ def test_apply_summary_line_counts_what_to_review_instead_of_listing_it():
 
     row = {"id": 2, "company": "Zeta", "title": "FDE"}
 
-    def line(flags, files=("2_Zeta_FDE_Resume.docx",)):
-        return cli._outcome_line(row, apply.Outcome(2, "built", "2_Zeta_FDE", flags=flags,
-                                                    files=list(files)))  # fmt: skip
+    def line(flags, files=("2_Zeta_FDE_Resume.docx",), drafted=0):
+        out = apply.Outcome(2, "built", "2_Zeta_FDE", flags=flags, files=list(files))
+        out.drafted = drafted
+        return cli._outcome_line(row, out)
 
     assert line([]) == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE"
     # a real job's flags run to thousands of characters: notes.md has them in full
     assert line(["x" * 5000]) == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE · review 1 item in notes.md"
     letter = line(["a", "b", "c"], ["2_Zeta_FDE_Resume.docx", "2_Zeta_FDE_Cover_Letter.docx"])
     assert letter == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE (cover letter) · review 3 items in notes.md"
+    assert line([], drafted=1) == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE (1 essay answer)"
+    both = line([], ["2_Zeta_FDE_Resume.docx", "2_Zeta_FDE_Cover_Letter.docx"], drafted=2)
+    assert both == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE (cover letter, 2 essay answers)"
 
 
 def test_apply_dry_run_says_whether_an_optional_letter_is_written(applying, capsys):
@@ -911,10 +915,18 @@ def test_apply_needs_the_agent_cli_before_building_anything(applying, monkeypatc
 
 def test_apply_passes_the_options_through(applying):
     assert run_apply(applying, "1", "--llm", "copilot", "--model", "gpt-5", "--timeout", "1.5",
-                     "--interactive", "--optional-letters", "--force") == 0  # fmt: skip
+                     "--interactive", "--optional-letters", "--force", "--essays") == 0  # fmt: skip
     opts = applying.built[0].opts
     assert (opts.agent.name, opts.agent.model, opts.timeout) == ("copilot", "gpt-5", 90.0)
     assert opts.interactive and opts.optional_letters and opts.force and not opts.rebuild
+    assert opts.essays
+    assert run_apply(applying, "2") == 0
+    assert applying.built[1].opts.essays is False
+
+
+def test_add_takes_the_packet_flags_too():
+    args = cli.build_parser().parse_args(["add", "https://acme/jobs/1", "--essays"])
+    assert args.essays is True
 
 
 def test_apply_stops_cleanly_on_ctrl_c(applying, monkeypatch, capsys):

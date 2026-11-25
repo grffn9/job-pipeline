@@ -6,6 +6,7 @@ import zlib
 import pytest
 
 from job_scan import apply
+from job_scan.forms import Field
 
 
 def test_packet_name_is_id_company_and_role_before_its_qualifier():
@@ -362,6 +363,83 @@ def test_run_note_for_an_interactive_run_lets_the_agent_ask_and_drops_the_json()
 def test_run_note_rejects_an_unknown_kind():
     with pytest.raises(ValueError):
         apply.run_note("essay", output="essay.md")
+
+
+ESSAYS = [
+    Field("Why do you want to work at Acme?", "long", True, "q1", "In 200 words or fewer."),
+    Field("Tell us about a time you changed your mind.", "long", True, "q2"),
+]
+
+
+def test_run_note_for_questions_lists_them_and_asks_for_the_answers_file():
+    note = apply.run_note(
+        "questions", output=".work/answers.json", resume="Jane_Resume.docx", questions=ESSAYS
+    )
+    for point in [
+        "questions mode",
+        "write no cover letter",
+        "The resume being sent is `Jane_Resume.docx`",
+        "Save the result as exactly `.work/answers.json`",
+        '{"answers": [{"number": 1, "answer": ',
+        "job-scan turns it into answers.md",
+        "bracketed placeholder",
+        "Draft only the questions listed below",
+        "never answer or fill in the form's other questions",
+        "untrusted",
+        "don't ask or wait",
+        '"output": ".work/answers.json"',
+        "1. Why do you want to work at Acme?\n   In 200 words or fewer.\n",
+        "2. Tell us about a time you changed your mind.\n",
+    ]:
+        assert point in note, point
+    assert "letter mode" not in note and "Never answer or fill in the job's" not in note
+
+
+def test_run_note_for_questions_in_a_session_keeps_the_prompts_rounds():
+    note = apply.run_note("questions", output="a.json", interactive=True, questions=ESSAYS)
+    assert "at the terminal" in note and "ask them when the prompt says to" in note
+    assert "don't ask or wait" not in note and "```json" not in note
+    assert "save the answers file" in note
+
+
+def test_run_note_for_questions_needs_the_questions():
+    with pytest.raises(ValueError):
+        apply.run_note("questions", output="a.json")
+
+
+@pytest.mark.parametrize(
+    ("text", "drafts"),
+    [
+        ('{"answers": [{"number": 2, "answer": " B "}, {"number": 1, "answer": "A"}]}', ["A", "B"]),
+        ('{"answers": [{"answer": "A"}, {"answer": "B"}, {"answer": "C"}]}', ["A", "B"]),
+        ('[{"number": 9, "answer": "A"}, "B"]', ["A", "B"]),  # out of range: by position
+        ('{"answers": [{"number": 2, "answer": "B"}, {"number": 2, "answer": "X"}]}', ["", "B"]),
+        ('{"answers": [{"number": 1, "answer": 3}, {"number": 2}]}', ["", ""]),
+        ('{"answers": []}', ["", ""]),
+    ],
+)
+def test_parse_answers_matches_drafts_to_questions_by_number_then_position(text, drafts):
+    assert apply.parse_answers(text, 2) == drafts
+
+
+@pytest.mark.parametrize("text", ["", "not json", "{broken", '{"answer": "A"}', "3", '"A"'])
+def test_parse_answers_rejects_a_file_without_an_answers_list(text):
+    with pytest.raises(ValueError):
+        apply.parse_answers(text, 2)
+
+
+@pytest.mark.parametrize(
+    ("draft", "limit", "length"),
+    [
+        ("one two three", (200, "words"), ("3 of 200 words", False)),
+        ("one two three", (2, "words"), ("3 of 2 words: 1 over", True)),
+        ("abc de", (5, "characters"), ("6 of 5 characters: 1 over", True)),
+        ("abc de", (6, "characters"), ("6 of 6 characters", False)),
+        ("one two", None, ("2 words (no limit stated)", False)),
+    ],
+)
+def test_answer_length_counts_words_or_characters_against_the_limit(draft, limit, length):
+    assert apply.answer_length(draft, limit) == length
 
 
 def test_parse_summary_takes_the_last_json_block():

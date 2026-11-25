@@ -404,6 +404,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             interactive=args.interactive,
             optional_letters=args.optional_letters,
             force=args.force,
+            essays=args.essays,
             rebuild=args.rebuild,
             timeout=args.timeout * 60,
         ),
@@ -581,8 +582,10 @@ def _outcome_line(row: dict, out: apply.Outcome) -> str:
         return f"  ✗ {_label(row)}: {out.message}"
     if out.status == "skipped":
         return f"  - {_label(row)}: {out.message}"
-    letter = " (cover letter)" if any("_Cover_Letter" in f for f in out.files) else ""
-    line = f"  ✓ {_label(row)} -> {out.packet}{letter}"
+    made = ["cover letter"] if any("_Cover_Letter" in f for f in out.files) else []
+    if n := out.drafted:
+        made.append(f"{n} essay {'answer' if n == 1 else 'answers'}")
+    line = f"  ✓ {_label(row)} -> {out.packet}" + (f" ({', '.join(made)})" if made else "")
     if n := len(out.flags):
         line += f" · review {n} {'item' if n == 1 else 'items'} in {apply.NOTES}"
     return line
@@ -799,6 +802,12 @@ def _packet_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--force", action="store_true", help="build even when the posting has a rule on using AI"
+    )
+    p.add_argument(
+        "--essays",
+        action="store_true",
+        help="draft answers to the form's required essay questions into answers.md "
+        "(never for a posting with a rule on using AI)",
     )
 
 
