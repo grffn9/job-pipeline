@@ -778,7 +778,7 @@ class FakeServer:
 
     url = "http://127.0.0.1:9000/"
 
-    def __init__(self, app, port):
+    def __init__(self, app, port, host="127.0.0.1"):
         self.app, self.port = app, port
 
     def serve_forever(self):
@@ -796,8 +796,8 @@ def served(monkeypatch):
     """What `job-pipeline ui` served, and the pages it opened in the browser."""
     seen = SimpleNamespace(servers=[], browser=[])
 
-    def fake_serve(app, port):
-        seen.servers.append(FakeServer(app, port))
+    def fake_serve(app, port, host="127.0.0.1"):
+        seen.servers.append(FakeServer(app, port, host))
         return seen.servers[-1]
 
     monkeypatch.setattr(ui, "serve", fake_serve)

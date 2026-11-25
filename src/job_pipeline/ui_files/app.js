@@ -883,53 +883,10 @@ function wire() {
   });
 }
 
-function wireAuth() {
-  let signingUp = false;
-  const form = $("#auth-form");
-  const title = $("#auth-title");
-  const copy = $("#auth-copy");
-  const password = $("#auth-password");
-  const submit = $("#auth-submit");
-  const toggle = $("#auth-toggle");
-  const error = $("#auth-error");
-  function draw() {
-    title.textContent = signingUp ? "Create your account" : "Sign in";
-    copy.textContent = signingUp ? "Create an account to set up your profile." : "Sign in to continue to your job search.";
-    password.autocomplete = signingUp ? "new-password" : "current-password";
-    submit.textContent = signingUp ? "Create account" : "Sign in";
-    toggle.textContent = signingUp ? "Already have an account? Sign in" : "New here? Create an account";
-    error.hidden = true;
-  }
-  toggle.addEventListener("click", () => { signingUp = !signingUp; draw(); });
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    error.hidden = true;
-    submit.disabled = true;
-    try {
-      await api(signingUp ? "/api/auth/signup" : "/api/auth/login", {
-        email: $("#auth-email").value,
-        password: password.value,
-      });
-      window.location.reload();
-    } catch (e) {
-      error.textContent = e.message;
-      error.hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
-  });
-  draw();
-}
-
 async function start() {
   try {
     const auth = await api("/api/auth/me");
-    if (!auth.authenticated) {
-      $("#auth").hidden = false;
-      wireAuth();
-      return;
-    }
-    $("#app-shell").hidden = false;
+    $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
     window.jobPipeline = { scanSelected };
     showCell();
@@ -937,9 +894,7 @@ async function start() {
     loadCommands();
     Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
   } catch (e) {
-    $("#auth").hidden = false;
-    $("#auth-error").textContent = `Couldn't open the account screen: ${e.message}`;
-    $("#auth-error").hidden = false;
+    showToast(`Couldn't open the app: ${e.message}`);
   }
 }
 

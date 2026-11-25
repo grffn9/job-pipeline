@@ -10,19 +10,7 @@
   <script src="/onboarding.js" defer></script>
 </head>
 <body>
-  <section class="auth" id="auth" hidden aria-labelledby="auth-title">
-    <form class="auth-card" id="auth-form">
-      <p class="survey-kicker">job-pipeline</p>
-      <h1 id="auth-title">Sign in</h1>
-      <p class="muted" id="auth-copy">Sign in to continue to your job search.</p>
-      <label>Email <input id="auth-email" type="email" required autocomplete="email" maxlength="200"></label>
-      <label>Password <input id="auth-password" type="password" required autocomplete="current-password" minlength="10"></label>
-      <p class="survey-error" id="auth-error" role="alert" hidden></p>
-      <button type="submit" class="primary" id="auth-submit">Sign in</button>
-      <button type="button" class="link" id="auth-toggle">New here? Create an account</button>
-    </form>
-  </section>
-  <div id="app-shell" hidden>
+  <div id="app-shell">
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
@@ -39,7 +27,8 @@
         Runs <span class="count" id="runs-count"></span>
       </button>
     </nav>
-    <span class="db" id="db-path"></span>
+    <span class="db" id="db-path"></span><span class="db" id="signed-in-email"></span>
+    <a class="db" href="/cdn-cgi/access/logout">Sign out</a>
   </header>
 
   <div class="banner" id="banner" role="alert" hidden>

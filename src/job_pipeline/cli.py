@@ -16,7 +16,6 @@ from datetime import date
 from pathlib import Path
 
 from . import (
-    accounts,
     agent,
     agent_fill,
     applicant,
@@ -31,6 +30,7 @@ from . import (
     ui,
 )
 from . import prefs as prefs_file
+from .auth import cloudflare_access
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .db import DBError, JobDB, JobNotFound
 from .match import prefilter
@@ -991,15 +991,22 @@ def _ui_apply_args(args, db_path: Path) -> list[str]:
 
 def cmd_ui(args) -> int:
     """Serve a local page with every command, the job table and an Apply button per job."""
+    try:
+        access_settings = cloudflare_access.settings()
+    except RuntimeError as e:
+        _print(f"error: {e}")
+        return 2
+    if access_settings.bypass:
+        _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
     _prefs(args)
-    with _open_db(args, create=False):  # a mistyped --db is an error now, not on the page
+    # The production volume begins empty; local invocations still reject a mistyped --db.
+    with _open_db(args, create=os.environ.get("APP_ENV") == "production"):
         pass
     db_path = _db_path(args).resolve()
     log_dir = ROOT / "runs" / date.today().isoformat() / "ui"
     sources = Path(args.sources)
     survey_store = onboarding.Onboarding(onboarding.folder(ROOT))
-    account_store = accounts.Accounts(ROOT / "accounts.json")
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
         environ = {}
@@ -1058,8 +1065,10 @@ def cmd_ui(args) -> int:
         ),
         database=str(db_path),
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
-        accounts=account_store,
         profiles=ROOT / "profiles",
+        hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
+        bind_host=os.environ.get("APP_HOST", ui.HOST),
+        access=cloudflare_access.Verifier(access_settings),
     )
     try:
         server = ui.serve(app, args.port)
@@ -1068,7 +1077,7 @@ def cmd_ui(args) -> int:
         return 2
     with server:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
-        if not args.no_browser:
+        if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:
             server.serve_forever()
@@ -1327,7 +1336,10 @@ def build_parser() -> argparse.ArgumentParser:
         "apply` in the background, one at a time; Open shows a built packet.",
     )
     w.add_argument(
-        "--port", type=_port, default=ui.DEFAULT_PORT, help=f"default {ui.DEFAULT_PORT}; 0: any"
+        "--port",
+        type=_port,
+        default=int(os.environ.get("APP_PORT", ui.DEFAULT_PORT)),
+        help=f"default {ui.DEFAULT_PORT}; 0: any",
     )
     w.add_argument("--no-browser", action="store_true", help="don't open the page in a browser")
     w.add_argument(
