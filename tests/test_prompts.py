@@ -204,3 +204,9 @@ def test_bundled_prompts_render_without_a_prompt_library():
     assert "X_Resume.docx" in render(shipped["tailor-resume"], {"name": "X"})
     assert [a.name for a in shipped["tailor-resume"].arguments] == ["name"]
     assert "_Cover_Letter.docx" in render(shipped["cover-letter"])
+
+
+def test_the_bundled_letter_prompt_has_a_questions_mode_for_apply_essays():
+    letter = render(prompts.bundled_prompts()["cover-letter"])
+    assert "## Questions mode" in letter
+    assert "word or character limit" in letter and "placeholder" in letter

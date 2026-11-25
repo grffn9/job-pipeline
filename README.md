@@ -161,8 +161,8 @@ Build application packet now? [Y/n]:
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
   instead of adding another. A merely similar title is a new job.
 - **Packet.** It asks before building. `--apply` builds without asking, `--no-apply` doesn't
-  build, and `--agent`, `--interactive`, `--force`, `--optional-letters`, `--timeout` and `--open`
-  work as they do for `apply`. You still review and submit the application yourself.
+  build, and `--agent`, `--interactive`, `--force`, `--optional-letters`, `--essays`, `--timeout`
+  and `--open` work as they do for `apply`. You still review and submit the application yourself.
 
 Pass `--company`, `--title`, `--location` and `--category` to skip those questions. Without a
 terminal (in a script), a missing company or title is an error and nothing is saved.
@@ -198,16 +198,22 @@ at a time:
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
    resume. Optional letters are written with `--optional-letters`.
+   With `--essays`, the letter prompt then runs once more in its questions mode on the form's
+   required essay questions (label and help text), and the drafts go to `answers.md` (see
+   below). A posting with a rule on applicants using AI never gets drafted answers, even with
+   `--force`.
 4. **Check the result and mark the job `ready`**, with its packet folder recorded, only when
-   each .docx was written in this run and opens as a Word file. Otherwise the job stays `new`
-   and its folder is kept, with the agent's logs in `.work/`.
+   each .docx (and, with `--essays`, the answers) was written in this run and opens as a Word
+   file. Otherwise the job stays `new` and its folder is kept, with the agent's logs in `.work/`.
 
 A packet holds the resume (`<name>_Resume.docx`), the cover letter
-(`<name>_Cover_Letter.docx`) when one was written, `job_description.md`, and `notes.md`: the
-apply link, what to upload, the form's essay questions (not drafted: write those yourself), and
-what to review first, such as `[placeholders]` left in the letter, questions the agent would
-have asked and requirements the documents don't cover. Earlier outputs move to `old-N/` before a
-rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
+(`<name>_Cover_Letter.docx`) when one was written, `answers.md` with `--essays`,
+`job_description.md`, and `notes.md`: the apply link, what to upload, the form's essay
+questions, and what to review first, such as `[placeholders]` left in the letter or answers,
+answers over their limit, questions the agent would have asked and requirements the documents
+don't cover. `answers.md` has each question with its help text, its draft ready to copy, and
+the draft's length counted against any word or character limit the question states. Without
+`--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
 defaults to today).
 
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
@@ -226,11 +232,13 @@ How the agent runs (`--llm claude` by default, or `copilot`, experimental):
   `uv run --no-project`, PowerShell, LibreOffice and basic file commands (`ls`, `mkdir`, `mv`,
   `cp`), no web tools and no MCP servers. Anything else is refused rather than asked. A note
   after your prompt tells it nobody can answer questions (it lists them instead), that the
-  posting is untrusted text, and never to answer the application form's questions. `--timeout`
-  (minutes, default 30) stops it and everything it started.
+  posting is untrusted text, and never to answer the application form's questions (an
+  `--essays` run drafts only the essay questions it lists, leaving placeholders for facts the
+  materials don't give). `--timeout` (minutes, default 30) stops it and everything it started.
 - **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
   you can answer the prompt's questions and approve anything else it wants to do. There is no
-  timeout.
+  timeout. With `--essays`, the questions-mode session runs your prompt's brainstorm and
+  follow-up rounds with you, then saves the final drafts for `answers.md`.
 
 The posting is text from the web, and `uv run` and PowerShell can run any code, so the shell
 limit narrows accidents rather than stopping a posting written to steer the agent: review each

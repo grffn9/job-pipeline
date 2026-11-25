@@ -5,7 +5,7 @@ Labels are copied from live forms (Ashby, Greenhouse, Workable, Lever) seen in N
 
 import pytest
 
-from job_scan.forms import Field, summarize
+from job_scan.forms import Field, answer_limit, summarize
 
 
 def test_resume_and_optional_cover_letter_are_materials_not_essays():
@@ -238,3 +238,29 @@ def test_a_field_keeps_its_help_text_last_so_positional_calls_still_work():
     f = Field("Why us?", "long", True, "q1", "In 200 words or fewer.")
     assert (f.key, f.description) == ("q1", "In 200 words or fewer.")
     assert Field("Why us?", "long", True).description == ""
+
+
+@pytest.mark.parametrize(
+    ("label", "description", "limit"),
+    [
+        ("Why do you want to work at Acme?", "In 200 words or fewer.", (200, "words")),
+        ("Why Acme? (max 150 words)", "", (150, "words")),
+        (
+            "Tell us about a project.",
+            "Please keep it under 1,000 characters.",
+            (1000, "characters"),
+        ),
+        ("Describe your research.", "Character limit: 500", (500, "characters")),
+        ("Describe your research.", "Word limit of 300.", (300, "words")),
+        ("Why us?", "A 250-word answer is plenty.", (250, "words")),
+        ("Why us?", "150-200 words", (200, "words")),
+        ("Why us?", "Between 100 to 300 words.", (300, "words")),
+        ("Why us?", "Minimum 100 words, maximum 300 words.", (300, "words")),
+        ("Why us?", "500 chars max", (500, "characters")),
+        ("Tell us about 2 projects you shipped.", "", None),
+        ("Why us?", "At least 50 words.", None),
+        ("Why us?", "", None),
+    ],
+)
+def test_answer_limit_reads_a_word_or_character_limit_from_the_question(label, description, limit):
+    assert answer_limit(Field(label, "long", True, "q", description)) == limit

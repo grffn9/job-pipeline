@@ -152,6 +152,37 @@ def is_essay(f: Field) -> bool:
     return f.kind == "long" or bool(_PROSE_RE.search(label))
 
 
+_NUMBER = r"\d{1,3}(?:,\d{3})+|\d+"
+_UNIT = r"(words?|characters?|chars?)\b"
+# "200 words", "a 250-word answer", "150-200 words", "1,000 characters", "500 chars max".
+_LIMIT_RE = re.compile(
+    rf"(?<![\w,])({_NUMBER})(?:\s*(?:-|–|to)\s*({_NUMBER}))?[\s-]*{_UNIT}", re.IGNORECASE
+)
+# The unit first: "Character limit: 500", "word limit of 300".
+_UNIT_FIRST_RE = re.compile(
+    rf"\b{_UNIT}\s*(?:limit|count|max(?:imum)?)\b\W*(?:(?:of|is)\W*)?({_NUMBER})", re.IGNORECASE
+)
+_MINIMUM_RE = re.compile(
+    r"\b(?:at\s+least|minimum(?:\s+of)?|min\.?|no\s+(?:fewer|less)\s+than)\s*$", re.IGNORECASE
+)
+
+
+def answer_limit(f: Field) -> tuple[int, str] | None:
+    """The question's length limit from its label or help text, as (number, "words" or
+    "characters"): the top of a range, never a minimum ("at least 50 words"). None if it
+    states none."""
+    text = " ".join(f"{f.label} {f.description}".split())
+    found = []
+    for m in _LIMIT_RE.finditer(text):
+        if not _MINIMUM_RE.search(text[: m.start()]):
+            found.append((m.start(), m[2] or m[1], m[3]))
+    found += [(m.start(), m[2], m[1]) for m in _UNIT_FIRST_RE.finditer(text)]
+    if not found:
+        return None
+    _, number, unit = min(found)
+    return int(number.replace(",", "")), "words" if unit.lower().startswith("w") else "characters"
+
+
 def summarize(fields: list[Field]) -> Form:
     """The documents (required, or "X (optional)"; Resume is never marked optional, since
     boards that make it optional still expect one) and the number of required essays."""
