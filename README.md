@@ -181,24 +181,34 @@ Profile asks one question per screen. Next saves the screen's answer and moves o
 the one before, and a finished profile shows a summary where any answer can be edited. The
 questions, in order:
 
-1. **About you**: full name and contact email.
+1. **About you**: full name, contact email, and where you live: city, state (a US state name
+   becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the
+   background (`draft_commute`, a browsing AI); until they arrive, or if no AI can browse, your
+   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers.
 2. **Education**: college or university, major(s), and optional degree and graduation date.
 3. **Field or industry**: pick any number, or add your own.
-4. **Job titles**: suggestions follow the fields you picked; add any title.
-5. **Companies**: an AI suggests employers that hire those titles in those fields (from its own
-   knowledge, no web, through the same `copilot,gemini,claude` chain as `scan`). Untick any,
-   tick them again, add your own, or ask again after changing your fields or titles. If no AI
-   answers, you can still add companies yourself.
-6. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
-7. **Cover letter**: upload a template, or skip it to have one written for you.
-8. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
-9. **Location**: where you live, and whether you'd relocate.
-10. **Workplace**: remote, hybrid and/or on-site.
-11. **Experience**: internship, entry, mid, senior, or lead.
-12. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
+4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
+   field, and titles an AI drafts (once, no web) for a field you added; add any title.
+5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
+   nonprofit employers into your order.
+6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
+   split across company types by your ranking (the first of six gets about 29, the last 5),
+   leaning toward employers near your home (through the same `copilot,gemini,claude` chain as
+   `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
+   Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
+   board link is never kept, and `scan` drops any posting on one. Untick any, tick them again,
+   add your own, or ask again after changing an answer it was drafted from. If no AI answers,
+   you can still add companies yourself.
+7. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
+8. **Cover letter**: upload a template, or skip it to have one written for you.
+9. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
+10. **Relocation**: whether you'd move for the right job.
+11. **Workplace**: remote, hybrid and/or on-site.
+12. **Experience**: internship, entry, mid, senior, or lead.
+13. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
     answer on each form (the same answers `applicant.yaml` takes).
-13. **Anything else**: free text, such as a clearance, languages or companies to avoid.
-14. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
+14. **Anything else**: free text, such as a clearance, languages or companies to avoid.
+15. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, and team and culture into your order.
 
 When you finish the survey, the companies you kept are scanned in the background and their

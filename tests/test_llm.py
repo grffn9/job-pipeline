@@ -146,6 +146,16 @@ def scan(*items):
     return jobs, backend
 
 
+def test_scan_site_never_keeps_a_posting_on_a_job_board():
+    jobs, backend = scan(
+        site_item(url="https://www.linkedin.com/jobs/view/1"),
+        site_item(url="https://www.indeed.com/viewjob?jk=2"),
+        site_item(url="https://careers.acme.com/3"),
+    )
+    assert [j.url for j in jobs] == ["https://careers.acme.com/3"]
+    assert "LinkedIn" in backend.prompts[0] and "Indeed" in backend.prompts[0]
+
+
 def test_scan_site_prompt_asks_for_workplace_pay_and_clearance_while_browsing():
     _, backend = scan()
     prompt = backend.prompts[0]
@@ -867,22 +877,81 @@ def test_suggest_companies_reads_each_name_and_why_once_in_order():
     companies = llm.suggest_companies(["Finance & Banking"], ["Financial Analyst"],
                                       FakeBackend(reply))  # fmt: skip
     assert companies == [
-        {"name": "Fidelity Investments", "why": "big asset manager"},
-        {"name": "Vanguard", "why": ""},
+        {"name": "Fidelity Investments", "why": "big asset manager", "type": "", "careers": ""},
+        {"name": "Vanguard", "why": "", "type": "", "careers": ""},
     ]
 
 
-def test_suggest_companies_asks_without_the_web_and_fences_the_answers():
+def test_suggest_companies_fences_the_answers_and_may_browse_for_who_is_hiring():
     backend = FakeBackend({"companies": [{"name": "Fidelity", "why": "asset manager"}]})
     assert llm.suggest_companies(["Finance"], ["Analyst"], backend, limit=12) == [
-        {"name": "Fidelity", "why": "asset manager"}
+        {"name": "Fidelity", "why": "asset manager", "type": "", "careers": ""}
     ]
     (prompt,) = backend.prompts
-    assert backend.web == [False]
+    assert backend.web == [True]
     fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
     inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
     assert "Finance" in inside and "Analyst" in inside
     assert "12" in prompt
+    assert "LinkedIn" in prompt and "own careers site" in prompt
+
+
+def test_suggest_companies_aims_for_a_hundred_split_by_the_ranked_company_types():
+    backend = FakeBackend([{"name": "Fidelity"}])
+    llm.suggest_companies(
+        ["Finance"], ["Analyst"], backend,
+        company_types=[("startup", "Startups", 60), ("large", "Large enterprises", 40)],
+        home="Boston, MA 02108",
+    )  # fmt: skip
+    (prompt,) = backend.prompts
+    assert "100" in prompt
+    fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+    inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
+    assert "Boston, MA 02108" in inside
+    assert inside.index("startup") < inside.index("large")
+    assert "60" in inside and "40" in inside
+
+
+def test_suggest_companies_keeps_known_types_and_only_company_careers_sites():
+    reply = [
+        {"name": "Acme", "type": "startup", "careers": "https://acme.com/careers"},
+        {"name": "Globex", "type": "moon base", "careers": "https://www.linkedin.com/company/x"},
+        {"name": "Initech", "type": "large", "careers": "javascript:alert(1)"},
+    ]
+    companies = llm.suggest_companies(
+        ["Finance"], ["Analyst"], FakeBackend(reply),
+        company_types=[("startup", "Startups", 50), ("large", "Large", 50)],
+    )  # fmt: skip
+    assert [(c["type"], c["careers"]) for c in companies] == [
+        ("startup", "https://acme.com/careers"), ("", ""), ("large", "")
+    ]  # fmt: skip
+
+
+# --- suggest_titles: job titles for fields the survey has no list for ---
+
+
+def test_suggest_titles_lists_titles_per_field_each_once_without_the_web():
+    reply = {
+        "Space Tech": ["Orbital Analyst", " orbital analyst ", "", "x" * 300, "Flight Software"],
+        "Not Asked": ["Anything"],
+    }
+    backend = FakeBackend(reply)
+    assert llm.suggest_titles(["Space Tech"], backend) == {
+        "Space Tech": ["Orbital Analyst", "Flight Software"]
+    }
+    (prompt,) = backend.prompts
+    assert backend.web == [False]
+    fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+    assert "Space Tech" in prompt.split(f"<{fence}>\n")[1]
+
+
+def test_suggest_titles_keeps_to_the_limit_and_says_when_it_has_nothing():
+    backend = FakeBackend({"Space Tech": [f"Title {n}" for n in range(30)]})
+    assert len(llm.suggest_titles(["Space Tech"], backend, limit=4)["Space Tech"]) == 4
+    with pytest.raises(llm.LLMError, match="no job titles"):
+        llm.suggest_titles(["Space Tech"], FakeBackend({"Space Tech": []}))
+    with pytest.raises(llm.LLMError, match="needs a field"):
+        llm.suggest_titles([" "], FakeBackend({}))
 
 
 def test_suggest_companies_keeps_to_the_limit():

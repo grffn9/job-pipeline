@@ -1,5 +1,7 @@
-"""The setup survey `job-pipeline ui` asks, one question per screen: the person's fields and job
-titles, the companies an AI suggests from them (each kept or dropped), their resume and cover
+"""The setup survey `job-pipeline ui` asks, one question per screen: the person's basics
+(where they live included), their fields and job titles (titles suggested from the fields: built
+in, or drafted by an AI for a field they added), the kinds of company they want as a ranked list,
+the companies an AI suggests from all of that (each kept or dropped), their resume and cover
 letter templates, their links and a few details application forms ask for, and what matters
 most to them in a job, as a ranked list. While they rank those, the approved companies' jobs
 are pulled in the background.
@@ -21,7 +23,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-from .prefs import Prefs
+from .companies import is_job_board
+from .location import state_code
+from .prefs import Prefs, _place_key
 
 # --- the survey ---
 
@@ -147,6 +151,19 @@ PRIORITIES = (
 )
 
 
+# The kinds of company the person ranks before the AI drafts their company list.
+COMPANY_TYPES = (
+    ("large", "Large enterprises (10,000+ employees)"),
+    ("midsize", "Mid-size companies (500 to 10,000)"),
+    ("growth", "Scale-ups (fast-growing, late-stage)"),
+    ("startup", "Startups (early-stage)"),
+    ("small", "Small businesses (under 500)"),
+    ("public", "Government, nonprofits and universities"),
+)
+SUGGEST_TOTAL = 100  # companies the AI is asked to draft
+ZIP_RE = re.compile(r"\d{5}(?:-\d{4})?")
+
+
 def _options(pairs) -> list[dict]:
     return [{"value": value, "label": label} for value, label in pairs]
 
@@ -164,7 +181,8 @@ STEPS: list[dict] = [
         "kind": "fields",
         "label": "About you",
         "question": "Let's start with the basics",
-        "help": "This stays in your profile and helps prepare your application materials.",
+        "help": "This stays in your profile and helps prepare your application materials. "
+        "Where you live sets how far each job's commute is, so jobs near you rank first.",
         "inputs": [
             {
                 "key": "name",
@@ -180,6 +198,21 @@ STEPS: list[dict] = [
                 "required": True,
                 "placeholder": "you@example.com",
             },
+            {
+                "key": "city",
+                "label": "City",
+                "type": "text",
+                "required": True,
+                "placeholder": "Boston",
+            },
+            {
+                "key": "state",
+                "label": "State",
+                "type": "state",
+                "required": True,
+                "placeholder": "MA",
+            },
+            {"key": "zip", "label": "ZIP code", "type": "zip", "placeholder": "02108"},
         ],
     },
     {
@@ -227,19 +260,31 @@ STEPS: list[dict] = [
         "kind": "multi",
         "label": "Job titles",
         "question": "Which job titles are you looking for?",
-        "help": "Suggestions follow the fields you picked. Add any title you like.",
+        "help": "Suggestions follow the fields you picked; an AI drafts them for a field you "
+        "added yourself. Add any title you like.",
         "options": _general_titles(),
         "suggestions": TITLE_SUGGESTIONS,
         "custom": True,
         "min": 1,
     },
     {
+        "id": "company_types",
+        "kind": "rank",
+        "label": "Company types",
+        "question": "What kinds of companies do you want to work for?",
+        "help": "Drag to order them, the kind you want most first. Your company list leans "
+        "toward the ones at the top.",
+        "options": _options(COMPANY_TYPES),
+    },
+    {
         "id": "companies",
         "kind": "companies",
         "label": "Companies",
         "question": "Which companies should we pull jobs from?",
-        "help": "An AI suggested these from your fields and job titles. Untick any you don't "
-        "want, tick them again if you change your mind, or add your own.",
+        "help": f"An AI drafted about {SUGGEST_TOTAL} from your fields, job titles, the kinds of "
+        "company you ranked and where you live. Untick any you don't want, tick them again if "
+        "you change your mind, or add your own. Jobs are always read from each company's own "
+        "careers site, never a job board like LinkedIn or Indeed.",
         "min": 1,
     },
     {
@@ -299,17 +344,10 @@ STEPS: list[dict] = [
     {
         "id": "location",
         "kind": "fields",
-        "label": "Location",
-        "question": "Where are you based?",
-        "help": "We rank jobs near you first.",
+        "label": "Relocation",
+        "question": "Would you move for the right job?",
+        "help": "Application forms ask. Jobs near the home in your basics still rank first.",
         "inputs": [
-            {
-                "key": "home",
-                "label": "Where you live",
-                "type": "text",
-                "placeholder": "Boston, MA",
-                "required": True,
-            },
             {
                 "key": "relocate",
                 "label": "Open to relocating?",
@@ -383,6 +421,7 @@ STEPS: list[dict] = [
         "help": "Drag to order them, most important first. We rank the jobs we pull from your "
         "companies this way.",
         "options": _options(PRIORITIES),
+        "pull": True,  # the approved companies' jobs are pulled while this is answered
     },
 ]
 _BY_ID = {s["id"]: s for s in STEPS}
@@ -463,9 +502,18 @@ def _companies(spec: dict, value) -> list[dict]:
         if not isinstance(selected, bool) or not isinstance(custom, bool):
             raise SurveyError("Companies: selected and custom are true or false")
         why = _line(item.get("why") or "", f"Why {name}", FIELD_LIMIT)
-        out.setdefault(
-            name.lower(), {"name": name, "why": why, "selected": selected, "custom": custom}
+        kind = _line(item.get("type") or "", f"{name}'s type")
+        careers = _web_link(
+            _line(item.get("careers") or "", f"{name}'s careers site", FIELD_LIMIT),
+            f"{name}'s careers site",
         )
+        if careers and is_job_board(careers):
+            raise SurveyError(f"{name}: give the company's own careers site, not a job board")
+        out.setdefault(
+            name.lower(),
+            {"name": name, "why": why, "selected": selected, "custom": custom,
+             "type": kind, "careers": careers},
+        )  # fmt: skip
     picked = sum(c["selected"] for c in out.values())
     if picked < spec["min"]:
         raise SurveyError(f"Companies: select at least {spec['min']}")
@@ -491,6 +539,10 @@ def _fields(spec: dict, value) -> dict:
             text = _web_link(text, field["label"])
         if field["type"] == "email" and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", text):
             raise SurveyError(f"{field['label']} must be an email address")
+        if field["type"] == "state":
+            text = state_code(text) or text  # "texas" -> TX; another country's region as typed
+        if field["type"] == "zip" and text and not ZIP_RE.fullmatch(text):
+            raise SurveyError(f"{field['label']} must be a 5-digit ZIP like 02108 or 02108-1234")
         if field.get("required") and not text:
             raise SurveyError(f"{field['label']} is needed")
         out[key] = text
@@ -536,6 +588,74 @@ def validate(step_id: str, value):
 def next_step(answers: Mapping[str, object]) -> str | None:
     """The first step not answered yet (a skipped one counts as answered); None when done."""
     return next((s["id"] for s in STEPS if s["id"] not in answers), None)
+
+
+# --- what the answers mean for the rest of the pipeline ---
+
+
+def home(answers: Mapping[str, object], with_zip: bool = False) -> str:
+    """Where the person lives as "City, ST" (plus the ZIP when asked), from the basics; an
+    older survey's "Where you live" answer; else ""."""
+    basics = answers.get("personal")
+    if isinstance(basics, dict) and basics.get("city") and basics.get("state"):
+        place = f"{basics['city']}, {basics['state']}"
+        return f"{place} {basics['zip']}" if with_zip and basics.get("zip") else place
+    older = answers.get("location")
+    return str(older.get("home") or "").strip() if isinstance(older, dict) else ""
+
+
+def company_mix(order: list[str], total: int = SUGGEST_TOTAL) -> list[tuple[str, int]]:
+    """How many of total companies each ranked company type gets: the first of n types weighs
+    n, the last 1, rounded so the counts add up to total."""
+    n = len(order)
+    if not n:
+        return []
+    weight = n * (n + 1) // 2
+    shares = [total * (n - i) / weight for i in range(n)]
+    counts = [int(x) for x in shares]
+    by_remainder = sorted(range(n), key=lambda i: (-(shares[i] - counts[i]), i))
+    for i in by_remainder[: total - sum(counts)]:
+        counts[i] += 1
+    return list(zip(order, counts, strict=True))
+
+
+def suggest_basis(answers: Mapping[str, object]) -> dict:
+    """Every answer the company list is drafted from; a list drafted from another basis is
+    stale."""
+
+    def listed(key: str) -> list:
+        value = answers.get(key)
+        return list(value) if isinstance(value, list) else []
+
+    return {
+        "fields": listed("fields"),
+        "titles": listed("titles"),
+        "company_types": listed("company_types"),
+        "home": home(answers),
+    }
+
+
+def needs_ai_titles(fields: list[str]) -> list[str]:
+    """The fields with no built-in job titles (ones the person added), each once."""
+    known = {f.lower() for f in TITLE_SUGGESTIONS}
+    out: dict[str, str] = {}
+    for f in fields:
+        if f.lower() not in known:
+            out.setdefault(f.lower(), f)
+    return list(out.values())
+
+
+def titles_for(fields: list[str], drafted: Mapping[str, list[str]]) -> dict[str, list[str]]:
+    """Suggested job titles per field: the built-in list, else the AI's draft for it."""
+    out = {}
+    for f in fields:
+        titles = TITLE_SUGGESTIONS.get(f) or drafted.get(f)
+        if titles:
+            out[f] = list(titles)
+    return out
+
+
+TITLES_PER_FIELD = 10  # AI-drafted titles kept for one field
 
 
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
@@ -597,7 +717,7 @@ class Onboarding:
 
     def _read(self) -> dict:
         if not self.path.exists():
-            return {"answers": {}, "suggested": None}
+            return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {}}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except ValueError as e:
@@ -608,7 +728,13 @@ class Onboarding:
             or not isinstance(data.get("suggested"), dict | None)
         ):
             raise OnboardingError(f"{self.path} can't be read: it isn't the survey's answers")
-        return {"answers": data["answers"], "suggested": data.get("suggested")}
+        commute, titles = data.get("commute"), data.get("titles_suggested")
+        return {
+            "answers": data["answers"],
+            "suggested": data.get("suggested"),
+            "commute": commute if isinstance(commute, dict) else None,
+            "titles_suggested": titles if isinstance(titles, dict) else {},
+        }
 
     def _write(self, data: dict) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -617,6 +743,8 @@ class Onboarding:
             "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "answers": data["answers"],
             "suggested": data["suggested"],
+            "commute": data["commute"],
+            "titles_suggested": data["titles_suggested"],
         }
         text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         _write_atomic(self.path, text.encode("utf-8"))
@@ -628,6 +756,9 @@ class Onboarding:
             "steps": STEPS,
             "answers": data["answers"],
             "suggested": data["suggested"],
+            "basis": suggest_basis(data["answers"]),
+            "commute": data["commute"],
+            "titles_suggested": data["titles_suggested"],
             "next": upcoming,
             "complete": upcoming is None,
         }
@@ -708,6 +839,27 @@ class Onboarding:
             self._write(data)
             return self._shown(data)
 
+    def save_commute(self, place: str, tiers: dict | None = None, error: str = "") -> dict:
+        """Keep the commute tiers drafted around place (or why drafting them failed)."""
+        with self._lock:
+            data = self._read()
+            data["commute"] = {"home": place, "tiers": tiers, "error": error}
+            self._write(data)
+            return self._shown(data)
+
+    def commute(self) -> dict | None:
+        """The last commute draft: {"home", "tiers", "error"}, or None."""
+        with self._lock:
+            return self._read()["commute"]
+
+    def save_titles(self, drafted: Mapping[str, list[str]]) -> dict:
+        """Keep AI-drafted job titles for fields the survey has no built-in titles for."""
+        with self._lock:
+            data = self._read()
+            data["titles_suggested"].update({f: list(t) for f, t in drafted.items()})
+            self._write(data)
+            return self._shown(data)
+
     def selected_companies(self) -> list[str]:
         """The companies the person kept ticked, in their list's order."""
         companies = self.answers().get("companies") or []
@@ -762,12 +914,35 @@ class Onboarding:
             return target
 
 
-def prefs_for_answers(base: Prefs, answers: Mapping[str, object]) -> Prefs:
+def _commute_around(base: Prefs, place: str, drafted: Mapping | None) -> Prefs:
+    """base with its commute tiers for place: its own when it already lives there, tiers
+    drafted around place when there are some (place itself always in the nearest), else place
+    alone as the nearest tier."""
+    if not place or _place_key(place) == _place_key(base.home):
+        return base
+    tiers = drafted.get("tiers") if drafted else None
+    if not isinstance(tiers, dict) or _place_key(str(drafted.get("home", ""))) != _place_key(place):
+        tiers = {}
+    named = [(str(n), ps) for n, ps in tiers.items() if isinstance(ps, list)] or [("A", [])]
+    lists = [
+        [p for p in places if isinstance(p, str) and _place_key(p) != _place_key(place)]
+        for _, places in named
+    ]
+    lists[0].insert(0, place)
+    commute = tuple((name, tuple(ps)) for (name, _), ps in zip(named, lists, strict=True) if ps)
+    names = {name for name, _ in commute}
+    return replace(base, commute=commute, hybrid_only=base.hybrid_only & names)
+
+
+def prefs_for_answers(
+    base: Prefs, answers: Mapping[str, object], commute: Mapping | None = None
+) -> Prefs:
     """Overlay survey choices that the current ranker can represent on ``base``.
 
     The survey has broader priorities than the current data model.  Pay and location map to
     the ranker's compensation and location keys; the established preferences remain as stable
-    fallbacks for priorities the scraper does not yet measure.
+    fallbacks for priorities the scraper does not yet measure. A home in the basics that isn't
+    base's own brings its commute tiers: those drafted around it (commute), else just the home.
     """
     priority_to_rank = {"pay": "comp", "location": "location"}
     requested = answers.get("priorities")
@@ -777,9 +952,8 @@ def prefs_for_answers(base: Prefs, answers: Mapping[str, object]) -> Prefs:
         else []
     )
     rank = tuple(dict.fromkeys([*ranked, *base.rank]))
-    location = answers.get("location")
-    home = location.get("home", "").strip() if isinstance(location, dict) else ""
-    return replace(base, home=home or base.home, rank=rank)
+    place = home(answers)
+    return replace(_commute_around(base, place, commute), home=place or base.home, rank=rank)
 
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---

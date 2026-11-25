@@ -208,13 +208,41 @@ class FakeSuggest:
         self.companies = companies or [{"name": "Fidelity", "why": "asset manager"},
                                        {"name": "Vanguard", "why": "index funds"}]  # fmt: skip
         self.error = error
-        self.calls: list[tuple[list[str], list[str]]] = []
+        self.calls: list[dict] = []
 
-    def __call__(self, fields, titles):
-        self.calls.append((fields, titles))
+    def __call__(self, basis):
+        self.calls.append(basis)
         if self.error:
             raise llm.LLMError(self.error)
         return self.companies
+
+
+class FakeTitles:
+    """Stands in for the AI step that drafts job titles for fields with no built-in list."""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.calls: list[list[str]] = []
+
+    def __call__(self, fields):
+        self.calls.append(fields)
+        if self.error:
+            raise llm.LLMError(self.error)
+        return {f: [f"{f} Analyst", f"{f} Engineer"] for f in fields}
+
+
+class FakeCommute:
+    """Stands in for drafting commute tiers around a home with a browsing AI."""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.calls: list[str] = []
+
+    def __call__(self, home):
+        self.calls.append(home)
+        if self.error:
+            raise llm.LLMError(self.error)
+        return {"A": ["Boston, MA", "Cambridge, MA"], "B": ["Lowell, MA"], "C": []}
 
 
 class FakeFetch:
@@ -305,6 +333,8 @@ def site(jobs, tmp_path):
     db_path = tmp_path / "jobs.db"
     suggest = FakeSuggest()
     fetch = FakeFetch()
+    titles = FakeTitles()
+    commute = FakeCommute()
     app = ui.App(
         commands=ui.commands(cli.build_parser()),
         open_db=lambda: JobDB(db_path, create=False),
@@ -318,13 +348,16 @@ def site(jobs, tmp_path):
         opener=lambda url, folder: opened.append((url, folder)),
         database=str(db_path),
         scan_run=ui.ScanRun(launch, tmp_path / "logs", ["scan", "--rescan", "--no-tick"]),
+        suggest_titles=titles,
+        draft_commute=commute,
+        background=lambda work: work(),  # drafting runs before the answer returns
     )
     server = ui.serve(app, port=0)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     yield SimpleNamespace(
         app=app, port=server.server_address[1], launch=launch, opened=opened, ids=jobs.ids,
         applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
-        onboarding=tmp_path / "onboarding",
+        onboarding=tmp_path / "onboarding", titles=titles, commute=commute,
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -604,17 +637,76 @@ def test_survey_changes_need_the_pages_token(site):
     assert not site.onboarding.exists() and site.suggest.calls == []
 
 
-def test_companies_are_suggested_from_the_saved_fields_and_titles(site):
+BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA",
+          "zip": "02108"}  # fmt: skip
+
+
+def test_companies_are_suggested_from_the_saved_fields_titles_types_and_home(site):
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
     post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
     post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    types = [o["value"] for o in onboarding.step("company_types")["options"]][::-1]
+    post(site, "/api/onboarding/answer", {"step": "company_types", "value": types})
     status, _, data = post(site, "/api/onboarding/companies", {})
     assert status == 200
-    assert site.suggest.calls == [(["Finance & Banking"], ["Financial Analyst"])]
-    assert data["suggested"] == {
-        "basis": {"fields": ["Finance & Banking"], "titles": ["Financial Analyst"]},
-        "companies": site.suggest.companies,
+    basis = {"fields": ["Finance & Banking"], "titles": ["Financial Analyst"],
+             "company_types": types, "home": "Boston, MA"}  # fmt: skip
+    assert site.suggest.calls == [basis]
+    assert data["suggested"] == {"basis": basis, "companies": site.suggest.companies}
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["suggested"] == data["suggested"]  # kept
+    assert view["basis"] == basis  # so the page can tell when the list goes stale
+
+
+def test_custom_fields_get_ai_drafted_titles_once_and_known_fields_need_no_ai(site):
+    status, _, data = post(site, "/api/onboarding/titles", {})
+    assert status == 409 and "field" in data["error"]
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    status, _, data = post(site, "/api/onboarding/titles", {})
+    assert status == 200 and site.titles.calls == []
+    assert data["titles"] == {
+        "Finance & Banking": onboarding.TITLE_SUGGESTIONS["Finance & Banking"]
     }
-    assert call(site, "GET", "/api/onboarding")[2]["suggested"] == data["suggested"]  # kept
+    post(site, "/api/onboarding/answer",
+         {"step": "fields", "value": ["Finance & Banking", "Space Tech"]})  # fmt: skip
+    status, _, data = post(site, "/api/onboarding/titles", {})
+    assert status == 200 and site.titles.calls == [["Space Tech"]]
+    assert data["titles"]["Space Tech"] == ["Space Tech Analyst", "Space Tech Engineer"]
+    post(site, "/api/onboarding/titles", {})
+    assert site.titles.calls == [["Space Tech"]]  # kept, not asked again
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["titles_suggested"] == {"Space Tech": data["titles"]["Space Tech"]}
+
+
+def test_a_failed_title_draft_says_why(site):
+    site.app.suggest_titles = FakeTitles(error="all LLM backends failed")
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Space Tech"]})
+    status, _, data = post(site, "/api/onboarding/titles", {})
+    assert status == 502 and "all LLM backends failed" in data["error"]
+
+
+def test_saving_the_basics_drafts_commute_tiers_around_the_new_home(site):
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert site.commute.calls == ["Boston, MA 02108"]
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["commute"]["home"] == "Boston, MA" and view["commute"]["tiers"]["B"] == [
+        "Lowell, MA"
+    ]
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS | {"name": "Ada"}})
+    assert site.commute.calls == ["Boston, MA 02108"]  # same home: not drafted again
+    rows = {r["id"]: r for r in call(site, "GET", "/api/jobs")[2]["jobs"]}
+    assert rows[site.ids.ml]["where"] == "Boston, MA (A)"  # the drafted tiers rank the jobs
+
+
+def test_a_failed_commute_draft_is_kept_and_the_home_still_ranks_first(site):
+    site.app.draft_commute = FakeCommute(error="no backend can browse")
+    status, _, _ = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert status == 200
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["commute"] == {"home": "Boston, MA", "tiers": None,
+                               "error": "no backend can browse"}  # fmt: skip
+    rows = {r["id"]: r for r in call(site, "GET", "/api/jobs")[2]["jobs"]}
+    assert rows[site.ids.ml]["where"] == "Boston, MA (A)"
 
 
 def test_companies_wait_for_the_field_and_title_answers(site):
@@ -738,6 +830,35 @@ def test_ui_serves_the_database_and_opens_the_page(tmp_path, served, capsys):
     assert server.app.pull.snapshot()["state"] == "idle"
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
+
+
+def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commute(
+    tmp_path, served, monkeypatch
+):
+    db_path = tmp_path / "jobs.db"
+    JobDB(db_path).close()
+    asked = {}
+
+    def fake_companies(fields, titles, backend, **kw):
+        asked["companies"] = (fields, titles, kw)
+        return [{"name": "Acme"}]
+
+    monkeypatch.setattr(llm, "suggest_companies", fake_companies)
+    monkeypatch.setattr(llm, "suggest_titles", lambda f, backend: asked.setdefault("titles", f))
+    monkeypatch.setattr(llm, "draft_commute", lambda h, backend: asked.setdefault("commute", h))
+    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    app = served.servers[0].app
+    basis = {"fields": ["Finance"], "titles": ["Analyst"], "company_types": ["startup", "large"],
+             "home": "Boston, MA"}  # fmt: skip
+    assert app.suggest(basis) == [{"name": "Acme"}]
+    fields, titles, kw = asked["companies"]
+    assert (fields, titles, kw["home"]) == (["Finance"], ["Analyst"], "Boston, MA")
+    labels = dict(onboarding.COMPANY_TYPES)
+    assert kw["company_types"] == [("startup", labels["startup"], 67),
+                                   ("large", labels["large"], 33)]  # fmt: skip
+    app.suggest_titles(["Space Tech"])
+    app.draft_commute("Boston, MA 02108")
+    assert (asked["titles"], asked["commute"]) == (["Space Tech"], "Boston, MA 02108")
 
 
 def test_ui_passes_its_packet_flags_to_every_apply_run(tmp_path, served):
