@@ -575,8 +575,13 @@ class JobDB:
         unknown = set(fields) - EDITABLE
         if unknown:
             raise DBError(f"Can't edit {', '.join(sorted(unknown))}")
-        if "status" in fields and fields["status"] not in STATUSES:
-            raise DBError(f"Unknown status {fields['status']!r}; use one of {', '.join(STATUSES)}")
+        if "status" in fields:
+            s = fields["status"]
+            if not isinstance(s, str) or not s.strip():
+                raise DBError(
+                    f"Status must be a non-empty string; built-ins: {', '.join(STATUSES)}"
+                )
+            fields["status"] = s.strip()
         for k in ("submitted", "interview"):
             if fields.get(k):
                 iso = _iso(fields[k])

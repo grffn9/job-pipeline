@@ -136,7 +136,7 @@ def test_list_update_export_commands_via_main(tmp_path, capsys):
 
     assert cli.main(["update", "999", "--db", str(path), "--status", "offer"]) == 1
     assert "No job with id 999" in capsys.readouterr().out
-    assert cli.main(["update", str(ml["id"]), "--db", str(path), "--status", "ghosted"]) == 2
+    assert cli.main(["update", str(ml["id"]), "--db", str(path), "--status", "ghosted"]) == 0
     assert cli.main(["update", str(ml["id"]), "--db", str(path)]) == 2  # nothing to change
 
     out_xlsx = tmp_path / "export" / "log.xlsx"

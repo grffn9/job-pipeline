@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -27,9 +27,9 @@ from urllib.parse import unquote
 from . import apply, rank
 from . import onboarding as survey
 from .comp import Pay
-from .db import DBError, JobDB, JobNotFound
+from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound
 from .llm import LLMError
-from .models import STATUSES
+from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
 
 # --- commands: what the page's Commands tab shows, read from the CLI's own parser ---
@@ -216,11 +216,15 @@ class Conflict(Exception):
     """A job asked for again while a run for it is still queued or building."""
 
 
-def launch(args: list[str], log: Path, cwd: Path | None = None) -> int:
+def launch(
+    args: list[str], log: Path, cwd: Path | None = None, environ: dict[str, str] | None = None
+) -> int:
     """Run `job-pipeline <args>` as its own process, with no input and its output to log, the
     same as typing the command; returns its exit code. A file, never a pipe: a process the
     agent leaves behind could hold a pipe open forever."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    if environ:
+        env.update(environ)
     argv = [sys.executable, "-m", "job_pipeline.cli", *args]
     with log.open("wb") as out:
         proc = subprocess.Popen(
@@ -318,6 +322,82 @@ class Runs:
         return view
 
 
+# --- the scan run: `job-pipeline scan` triggered from the Jobs tab ---
+
+
+class ScanRun:
+    """A single background scan kicked off from the UI.  One at a time: a running scan must
+    finish before a new one starts.  The UI polls /api/scan (GET) for progress."""
+
+    def __init__(self, launch: Launch, log_dir: Path, base_args: list[str]):
+        self._launch = launch
+        self._log_dir = Path(log_dir)
+        self._base_args = list(base_args)
+        self._lock = threading.Condition()
+        self._run: dict | None = None
+
+    def start(self, companies: list[str]) -> dict:
+        """Queue a selected-company scan. Return its current view if one is already running."""
+        with self._lock:
+            if self._run and self._run["state"] == "running":
+                return self._view()
+            log = self._log_dir / f"{datetime.now():%Y%m%d-%H%M%S}-scan.log"
+            self._run = {
+                "state": "running",
+                "companies": list(companies),
+                "started": time.time(),
+                "ended": None,
+                "code": None,
+                "error": "",
+                "log": log,
+            }
+            args = [*self._base_args, "--only", *companies]
+            worker = threading.Thread(
+                target=self._work, args=(self._run, args, log), name="ui-scan", daemon=True
+            )
+            worker.start()
+            return self._view()
+
+    def _work(self, run: dict, args: list[str], log: Path) -> None:
+        code, error = None, ""
+        try:
+            self._log_dir.mkdir(parents=True, exist_ok=True)
+            code = self._launch(args, log)
+        except Exception as e:  # noqa: BLE001
+            error = f"couldn't run scan: {e}"
+        with self._lock:
+            run |= {
+                "state": "done" if code == 0 else "failed",
+                "code": code,
+                "error": error,
+                "ended": time.time(),
+            }
+            self._lock.notify_all()
+
+    def _view(self) -> dict:
+        if self._run is None:
+            return {"state": "idle"}
+        v = {k: self._run[k] for k in ("state", "companies", "started", "ended", "code", "error")}
+        try:
+            v["output"] = Path(self._run["log"]).read_text(encoding="utf-8", errors="replace")[
+                -LOG_TAIL:
+            ]
+        except OSError:
+            v["output"] = self._run.get("error", "")
+        return v
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return self._view()
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait for the current scan to finish; useful to the local-server tests."""
+        with self._lock:
+            return self._lock.wait_for(
+                lambda: self._run is None or self._run["state"] != "running", timeout
+            )
+
+
 # --- the server: the page, its JSON API, and nothing reachable from another site ---
 
 HOST = "127.0.0.1"  # this machine only: the page starts agents on it
@@ -353,6 +433,7 @@ class App:
     opener: Callable[[str, Path], object] = apply.open_packet
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     database: str = ""  # shown on the page
+    scan_run: ScanRun | None = None
 
     def apply_command(self) -> str:
         return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
@@ -438,6 +519,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self.app.onboarding.view())
         elif path == "/api/onboarding/pull":
             self._json(self.app.pull.snapshot())
+        elif path == "/api/scan":
+            scan = self.app.scan_run
+            self._json(scan.snapshot() if scan else {"state": "unavailable"})
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such page: {path}")
 
@@ -473,6 +557,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._suggest())
         elif path == "/api/onboarding/pull":
             self._json(self._pull(), HTTPStatus.ACCEPTED)
+        elif path == "/api/scan":
+            self._json(self._scan(body), HTTPStatus.ACCEPTED)
+        elif path == "/api/status":
+            self._json(self._set_status(body))
+        elif path == "/api/add":
+            self._json(self._add_manual(body), HTTPStatus.CREATED)
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
 
@@ -588,6 +678,60 @@ class Handler(BaseHTTPRequestHandler):
             return db.get(job_id)
         except JobNotFound as e:
             raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+
+    def _scan(self, body) -> dict:
+        """Start a background scan for the given companies (empty = all)."""
+        if self.app.scan_run is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "scan not available from the UI")
+        companies = body.get("companies") if isinstance(body, dict) else None
+        if companies is None:
+            companies = self.app.onboarding.selected_companies()
+        if not isinstance(companies, list):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"companies": [names]}')
+        companies = list(dict.fromkeys(str(c).strip() for c in companies if str(c).strip()))
+        if not companies:
+            raise _Refused(HTTPStatus.CONFLICT, "pick the companies to scan in Setup first")
+        return self.app.scan_run.start(companies)
+
+    def _set_status(self, body) -> dict:
+        """Update a job's status to any string the user picks (custom statuses supported)."""
+        if not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job_id, "status": "..."}')
+        job_id = body.get("id")
+        status = body.get("status")
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job_id, "status": "..."}')
+        if not isinstance(status, str) or not status.strip():
+            raise _Refused(HTTPStatus.BAD_REQUEST, "status must be a non-empty string")
+        try:
+            with self.app.open_db() as db:
+                db.update(job_id, status=status.strip())
+        except (DBError, JobNotFound) as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+        return {"ok": True, "id": job_id, "status": status.strip()}
+
+    def _add_manual(self, body) -> dict:
+        """Add a job manually from the UI: title + company required, url and notes optional."""
+        if not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
+        title = str(body.get("title") or "").strip()
+        company = str(body.get("company") or "").strip()
+        url = str(body.get("url") or "").strip()
+        notes = str(body.get("notes") or "").strip()
+        if not title or not company:
+            raise _Refused(HTTPStatus.BAD_REQUEST, "title and company are required")
+        job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
+        try:
+            with self.app.open_db() as db:
+                job_id, added = db.add_manual(job, date.today().isoformat())
+                if notes:
+                    db.update(job_id, notes=notes)
+                row = db.get(job_id)
+        except DBError as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+        prefs = self.app.prefs()
+        rows = job_rows([row], prefs, self.app.applications)
+        return {"job": rows[0] if rows else row, "added": added}
 
     def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
         self._send(json.dumps(data).encode("utf-8"), "application/json", status)

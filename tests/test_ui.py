@@ -317,6 +317,7 @@ def site(jobs, tmp_path):
         pull=onboarding.Pull(fetch),
         opener=lambda url, folder: opened.append((url, folder)),
         database=str(db_path),
+        scan_run=ui.ScanRun(launch, tmp_path / "logs", ["scan", "--rescan", "--no-tick"]),
     )
     server = ui.serve(app, port=0)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
@@ -452,6 +453,51 @@ def test_apply_builds_only_new_jobs(site):
     assert data["error"] == f"#{site.ids.ready} is ready, not new: only new jobs are built here"
     assert post(site, "/api/apply", {"ids": [site.ids.uk]})[0] == 409  # applied
     assert site.launch.calls == []
+
+
+def test_status_can_use_a_builtin_or_a_custom_label(site):
+    status, _, data = post(site, "/api/status", {"id": site.ids.ml, "status": " applied "})
+    assert status == 200 and data == {"ok": True, "id": site.ids.ml, "status": "applied"}
+    status, _, data = post(site, "/api/status", {"id": site.ids.ml, "status": "Awaiting referral"})
+    assert status == 200 and data["status"] == "Awaiting referral"
+    rows = call(site, "GET", "/api/jobs")[2]["jobs"]
+    assert next(row for row in rows if row["id"] == site.ids.ml)["status"] == "Awaiting referral"
+    assert post(site, "/api/status", {"id": site.ids.ml, "status": " "})[0] == 400
+
+
+def test_manual_job_can_be_added_from_the_page(site):
+    body = {
+        "company": "Manual Co",
+        "title": "Applied AI Engineer",
+        "url": "https://example.com/jobs/99",
+        "notes": "Met at a conference",
+    }
+    status, _, data = post(site, "/api/add", body)
+    assert status == 201 and data["added"] is True
+    job = data["job"]
+    assert (job["company"], job["title"], job["url"], job["notes"], job["status"]) == (
+        "Manual Co",
+        "Applied AI Engineer",
+        "https://example.com/jobs/99",
+        "Met at a conference",
+        "new",
+    )
+    status, _, duplicate = post(site, "/api/add", body)
+    assert status == 201 and duplicate["added"] is False and duplicate["job"]["id"] == job["id"]
+
+
+def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
+    companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
+    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    status, _, run = post(site, "/api/scan", {})
+    assert status == 202 and run["state"] == "running"
+    assert site.app.scan_run.wait_idle(10)
+    assert site.launch.calls == [
+        ["scan", "--rescan", "--no-tick", "--only", "Fidelity", "Vanguard"]
+    ]
+    status, _, view = call(site, "GET", "/api/scan")
+    assert status == 200 and view["state"] == "done"
+    assert view["companies"] == ["Fidelity", "Vanguard"]
 
 
 def test_apply_refuses_a_job_already_queued(site):

@@ -138,8 +138,10 @@ def test_update_sets_hand_fields_and_rejects_bad_status_or_id(tmp_path):
         (row,) = db.list()
         assert (row["notes"], row["status"]) == ("", "applied")
 
-        with pytest.raises(DBError, match="status"):
-            db.update(row["id"], status="ghosted")
+        db.update(row["id"], status="  ghosted  ")
+        assert db.get(row["id"])["status"] == "ghosted"
+        with pytest.raises(DBError, match="non-empty"):
+            db.update(row["id"], status=" ")
         with pytest.raises(DBError, match="date"):
             db.update(row["id"], submitted="next week")
         with pytest.raises(DBError, match="No job with id 999"):

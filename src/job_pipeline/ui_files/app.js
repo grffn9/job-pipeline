@@ -4,6 +4,7 @@
 
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
+const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
 const NUMERIC = new Set(["rank", "id", "effort", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 const POLL_ACTIVE = 2000;
@@ -22,6 +23,7 @@ const state = {
   selected: new Set(),
   active: new Map(), // job id -> "queued" | "running"
   runsSeen: "",
+  scan: null,
   cell: null, // {id, key}: the selected cell
   visible: [], // jobs shown, in order
   shown: [], // columns shown, in order
@@ -77,6 +79,28 @@ function loadHidden() {
 
 function saveHidden() {
   localStorage.setItem(HIDDEN_KEY, JSON.stringify([...state.hidden]));
+}
+
+function customStatuses() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(CUSTOM_STATUSES_KEY) || "[]");
+    return Array.isArray(saved)
+      ? [...new Set(saved.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim()))]
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomStatus(status) {
+  const all = customStatuses();
+  if (!all.includes(status)) localStorage.setItem(CUSTOM_STATUSES_KEY, JSON.stringify([...all, status]));
+}
+
+function statusOptions() {
+  const saved = customStatuses();
+  const inJobs = state.jobs.map((job) => job.status).filter((status) => !state.statuses.includes(status));
+  return [...new Set([...state.statuses, ...saved, ...inJobs])];
 }
 
 function showError(message) {
@@ -335,12 +359,45 @@ function cellFor(job, col, ci) {
   if (link && text) {
     td.append(el("a", { href: job.url, target: "_blank", rel: "noopener noreferrer", text }));
   } else if (col.key === "status") {
-    td.append(el("span", { class: `pill s-${job.status}`, text }));
+    td.append(statusPicker(job));
   } else {
     td.textContent = text;
   }
   if (text) td.title = display(job, col.key, true);
   return td;
+}
+
+function statusPicker(job) {
+  const select = el("select", {
+    class: `status-picker${state.statuses.includes(job.status) ? ` s-${job.status}` : ""}`,
+    "aria-label": `Status for #${job.id}`,
+    title: "Change status",
+  });
+  for (const status of statusOptions()) {
+    select.append(el("option", { value: status, text: status, selected: status === job.status }));
+  }
+  select.append(el("option", { value: "__custom__", text: "Add custom status…" }));
+  select.addEventListener("change", async () => {
+    let status = select.value;
+    if (status === "__custom__") {
+      status = (window.prompt("Name the new status:") || "").trim();
+      if (!status) {
+        select.value = job.status;
+        return;
+      }
+      saveCustomStatus(status);
+    }
+    try {
+      await api("/api/status", { id: job.id, status });
+      job.status = status;
+      toast(`#${job.id} is now ${status}`);
+      renderGrid();
+    } catch (e) {
+      select.value = job.status;
+      showError(`Couldn't update #${job.id}: ${e.message}`);
+    }
+  });
+  return select;
 }
 
 function renderChips() {
@@ -501,6 +558,83 @@ async function openPacket(job) {
   }
 }
 
+async function scanSelected() {
+  try {
+    state.scan = await api("/api/scan", {});
+    renderScanButton();
+    schedulePoll();
+    toast("Scanning your selected companies in the background");
+    return state.scan;
+  } catch (e) {
+    showError(`Couldn't start scan: ${e.message}`);
+    throw e;
+  }
+}
+
+function renderScanButton() {
+  const button = $("#scan-selected");
+  if (!button) return;
+  const scan = state.scan;
+  const running = scan && scan.state === "running";
+  button.disabled = running || (scan && scan.state === "unavailable");
+  button.textContent = running
+    ? `Scanning ${plural((scan.companies || []).length, "company")}…`
+    : "Scan selected companies";
+  if (scan && scan.state === "unavailable") button.title = "Scanning is not configured for this server";
+  else if (scan && scan.companies) button.title = scan.companies.join(", ");
+  else button.title = "Scan the companies selected in Setup";
+}
+
+async function refreshScan() {
+  const next = await api("/api/scan");
+  const before = state.scan && state.scan.state;
+  state.scan = next;
+  renderScanButton();
+  if (before === "running" && (next.state === "done" || next.state === "failed")) {
+    await loadJobs();
+    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; start it again or check its saved log");
+  }
+}
+
+function addJobDialog() {
+  const dialog = $("#add-job-dialog");
+  $("#add-job-error").hidden = true;
+  $("#add-job-form").reset();
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+  $("#add-company").focus();
+}
+
+function closeAddJobDialog() {
+  const dialog = $("#add-job-dialog");
+  if (typeof dialog.close === "function") dialog.close();
+  else dialog.removeAttribute("open");
+}
+
+async function addJob(event) {
+  event.preventDefault();
+  const error = $("#add-job-error");
+  error.hidden = true;
+  const save = $("#add-job-save");
+  save.disabled = true;
+  try {
+    const job = await api("/api/add", {
+      company: $("#add-company").value,
+      title: $("#add-title").value,
+      url: $("#add-url").value,
+      notes: $("#add-notes").value,
+    });
+    closeAddJobDialog();
+    await loadJobs();
+    toast(job.added ? `Added #${job.job.id}` : `#${job.job.id} was already in your jobs`);
+  } catch (e) {
+    error.textContent = `Couldn't add this job: ${e.message}`;
+    error.hidden = false;
+  } finally {
+    save.disabled = false;
+  }
+}
+
 // --- loading ---
 
 async function loadJobs() {
@@ -550,7 +684,7 @@ function schedulePoll() {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
     try {
-      await refreshRuns();
+      await Promise.all([refreshRuns(), refreshScan()]);
     } catch {
       // the server may be restarting; try again next time
     }
@@ -709,7 +843,12 @@ function wire() {
   $("#refresh").addEventListener("click", () => {
     loadJobs();
     refreshRuns().catch(() => {});
+    refreshScan().catch(() => {});
   });
+  $("#scan-selected").addEventListener("click", () => scanSelected().catch(() => {}));
+  $("#add-job").addEventListener("click", addJobDialog);
+  $("#add-job-cancel").addEventListener("click", closeAddJobDialog);
+  $("#add-job-form").addEventListener("submit", addJob);
   $("#apply-selected").addEventListener("click", () => {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
   });
@@ -743,9 +882,10 @@ function wire() {
 }
 
 wire();
+window.jobPipeline = { scanSelected };
 showCell();
 loadJobs();
 loadCommands();
-refreshRuns()
+Promise.all([refreshRuns(), refreshScan()])
   .catch(() => {})
   .finally(schedulePoll);

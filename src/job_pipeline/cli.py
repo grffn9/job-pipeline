@@ -998,14 +998,39 @@ def cmd_ui(args) -> int:
     db_path = _db_path(args).resolve()
     log_dir = ROOT / "runs" / date.today().isoformat() / "ui"
     sources = Path(args.sources)
+    survey_store = onboarding.Onboarding(onboarding.folder(ROOT))
+
+    def launch_from_ui(run_args: list[str], log: Path) -> int:
+        environ = {}
+        if run_args and run_args[0] == "apply":
+            environ["JOB_PIPELINE_RESUME_DIR"] = str(survey_store.resume_dir())
+        return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+
+    scan_args = [
+        "scan",
+        "--db",
+        str(db_path),
+        "--companies",
+        str(Path(args.companies).resolve()),
+        "--sources",
+        str(sources.resolve()),
+        "--llm",
+        args.llm,
+        "--rescan",
+        "--no-tick",
+    ]
+    if args.model:
+        scan_args += ["--model", args.model]
+    if args.prefs:
+        scan_args += ["--prefs", str(Path(args.prefs).resolve())]
     app = ui.App(
         commands=ui.commands(build_parser()),
         open_db=lambda: _open_db(args, create=False),
-        prefs=lambda: _prefs(args),
+        prefs=lambda: onboarding.prefs_for_answers(_prefs(args), survey_store.answers()),
         applications=apply.applications_root(ROOT),
         apply_args=_ui_apply_args(args, db_path),
-        runs=ui.Runs(functools.partial(ui.launch, cwd=Path.cwd()), log_dir),
-        onboarding=onboarding.Onboarding(onboarding.folder(ROOT)),
+        runs=ui.Runs(launch_from_ui, log_dir),
+        onboarding=survey_store,
         # The survey's answers are the person's own, not scraped text, and the AI needs no web.
         suggest=functools.partial(
             llm.suggest_companies, backend=llm.Chain.parse(llm.DEFAULT_CHAIN)
@@ -1015,6 +1040,7 @@ def cmd_ui(args) -> int:
             onboarding.board_finder(load_sources(sources) if sources.exists() else {})
         ),
         database=str(db_path),
+        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
     )
     try:
         server = ui.serve(app, args.port)
@@ -1306,6 +1332,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     w.add_argument("--db", help=DB_HELP)
     w.add_argument("--prefs", help=PREFS_HELP)
+    w.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
     w.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
     w.set_defaults(func=cmd_ui)
 
