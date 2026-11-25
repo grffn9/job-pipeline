@@ -10,11 +10,24 @@
   <script src="/onboarding.js" defer></script>
 </head>
 <body>
+  <section class="auth" id="auth" hidden aria-labelledby="auth-title">
+    <form class="auth-card" id="auth-form">
+      <p class="survey-kicker">job-pipeline</p>
+      <h1 id="auth-title">Sign in</h1>
+      <p class="muted" id="auth-copy">Sign in to continue to your job search.</p>
+      <label>Email <input id="auth-email" type="email" required autocomplete="email" maxlength="200"></label>
+      <label>Password <input id="auth-password" type="password" required autocomplete="current-password" minlength="10"></label>
+      <p class="survey-error" id="auth-error" role="alert" hidden></p>
+      <button type="submit" class="primary" id="auth-submit">Sign in</button>
+      <button type="button" class="link" id="auth-toggle">New here? Create an account</button>
+    </form>
+  </section>
+  <div id="app-shell" hidden>
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
       <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="false">
-        Setup <span class="count" id="setup-count"></span>
+        Profile <span class="count" id="setup-count"></span>
       </button>
       <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="true">
         Jobs <span class="count" id="jobs-count"></span>
@@ -115,5 +128,6 @@
       </div>
     </form>
   </dialog>
+  </div>
 </body>
 </html>

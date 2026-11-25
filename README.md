@@ -170,39 +170,45 @@ from other sites are refused. Job titles and notes come from scraped postings an
 shown as text. The page reads the database and prefs again each time it loads, so Refresh
 shows changes made in a terminal meanwhile. It never creates a database.
 
-#### The setup survey
+#### Profile setup
 
-The **Setup** tab asks what you're looking for, one question per screen, so job-pipeline can
-work from your answers instead of one person's hard-coded search. Next saves the screen's answer
-and moves on; Back goes to the one before, and a finished survey shows a summary where any
-answer can be edited. The questions, in order:
+The UI first asks you to create a local account or sign in. Passwords are stored only as salted
+hashes in gitignored `accounts.json`, and each account's answers and uploads live in its own
+gitignored profile folder. A new account opens Profile setup; once it is complete, use the
+**Profile** tab to edit these details rather than returning to a separate Setup tab.
 
-1. **Field or industry**: pick any number, or add your own.
-2. **Job titles**: suggestions follow the fields you picked; add any title.
-3. **Companies**: an AI suggests employers that hire those titles in those fields (from its own
+Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
+the one before, and a finished profile shows a summary where any answer can be edited. The
+questions, in order:
+
+1. **About you**: full name and contact email.
+2. **Education**: college or university, major(s), and optional degree and graduation date.
+3. **Field or industry**: pick any number, or add your own.
+4. **Job titles**: suggestions follow the fields you picked; add any title.
+5. **Companies**: an AI suggests employers that hire those titles in those fields (from its own
    knowledge, no web, through the same `copilot,gemini,claude` chain as `scan`). Untick any,
    tick them again, add your own, or ask again after changing your fields or titles. If no AI
    answers, you can still add companies yourself.
-4. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
-5. **Cover letter**: upload a template, or skip it to have one written for you.
-6. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
-7. **Location**: where you live, and whether you'd relocate.
-8. **Workplace**: remote, hybrid and/or on-site.
-9. **Experience**: internship, entry, mid, senior, or lead.
-10. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
+6. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
+7. **Cover letter**: upload a template, or skip it to have one written for you.
+8. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
+9. **Location**: where you live, and whether you'd relocate.
+10. **Workplace**: remote, hybrid and/or on-site.
+11. **Experience**: internship, entry, mid, senior, or lead.
+12. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
     answer on each form (the same answers `applicant.yaml` takes).
-11. **Anything else**: free text, such as a clearance, languages or companies to avoid.
-12. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
+13. **Anything else**: free text, such as a clearance, languages or companies to avoid.
+14. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, and team and culture into your order.
 
 When you finish the survey, the companies you kept are scanned in the background and their
 matching postings are added to the job table. Your pay and location priorities determine the
 supported ranking keys; the uploaded resume (and optional cover-letter template) become the
-sources for packets started from the page, together with your other Setup answers as prompt
+sources for packets started from the page, together with your other Profile answers as prompt
 context. Companies still need a matching `sources.yaml` entry to be scanned.
 
-Each answer is checked by the server and saved in `onboarding/answers.json` in the project (or
-`JOB_PIPELINE_ONBOARDING`), with the uploads beside it as `resume.<ext>` and
+Each answer is checked by the server and saved in that account's
+`profiles/<account>/onboarding/answers.json`, with uploads beside it as `resume.<ext>` and
 `cover_letter.<ext>`. The folder is gitignored. Reloading the page picks up where you left off.
 
 ### Adding a job yourself (job-pipeline add)

@@ -9,6 +9,8 @@ from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
 from job_pipeline.prefs import Prefs
 
 ORDER = [
+    "personal",
+    "education",
     "fields",
     "titles",
     "companies",
@@ -149,6 +151,8 @@ DOCX = b"PK\x03\x04" + b"\x00" * 60  # a .docx is a zip file
 PDF = b"%PDF-1.7\n" + b"\x00" * 60
 PRIORITY_ORDER = [o["value"] for o in onboarding.step("priorities")["options"]]
 ANSWERS = {  # a valid answer to every step that isn't an upload
+    "personal": {"name": "Ada Lovelace", "email": "ada@example.com"},
+    "education": {"college": "Example University", "majors": "Mathematics"},
     "fields": ["Finance & Banking"],
     "titles": ["Financial Analyst"],
     "companies": [{"name": "Fidelity", "selected": True}],
@@ -167,7 +171,7 @@ def test_a_new_survey_starts_at_the_first_question_without_writing_anything(tmp_
     view = Onboarding(folder).view()
     assert view["steps"] == onboarding.STEPS
     assert view["answers"] == {} and view["suggested"] is None
-    assert view["next"] == "fields" and view["complete"] is False
+    assert view["next"] == "personal" and view["complete"] is False
     assert not folder.exists()
 
 
@@ -175,7 +179,7 @@ def test_answers_are_saved_tidied_and_read_back_after_a_restart(tmp_path):
     folder = tmp_path / "onboarding"
     view = Onboarding(folder).answer("fields", ["finance & banking", "Space Tech"])
     assert view["answers"]["fields"] == ["Finance & Banking", "Space Tech"]
-    assert view["next"] == "titles"
+    assert view["next"] == "personal"
     saved = json.loads((folder / "answers.json").read_text(encoding="utf-8"))
     assert saved["answers"] == {"fields": ["Finance & Banking", "Space Tech"]}
     assert saved["version"] == onboarding.VERSION and saved["updated"]
@@ -193,7 +197,7 @@ def test_a_refused_answer_changes_nothing(tmp_path):
 def test_the_next_question_is_the_first_one_unanswered_until_all_are(tmp_path):
     store = Onboarding(tmp_path)
     store.answer("titles", ["Financial Analyst"])  # answered out of order, by going back
-    assert store.view()["next"] == "fields"
+    assert store.view()["next"] == "personal"
     for step_id, value in ANSWERS.items():
         store.answer(step_id, value)
     assert store.view()["next"] == "resume"
