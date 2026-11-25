@@ -150,6 +150,11 @@ what was filtered out.
   its default, read from the CLI itself so it never goes stale. You run these in a terminal.
 - **Runs**: each apply run the page started, with its output as it builds.
 
+When Setup is complete, the selected companies are scanned in the background and the matching
+postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
+Use **Add job** for a posting you found yourself. Change a job's status directly in the table;
+choose one of the built-ins or add and reuse a custom label.
+
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
@@ -190,10 +195,11 @@ answer can be edited. The questions, in order:
 12. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, and team and culture into your order.
 
-While you rank your priorities, the companies you kept are pulled in the background, one at a
-time, with each company's progress on the screen. This first version finds each company's job
-board in `sources.yaml`; reading the boards' jobs, and using these answers in `scan`, `apply`
-and your prefs, come when the survey is linked to the rest of the pipeline.
+When you finish the survey, the companies you kept are scanned in the background and their
+matching postings are added to the job table. Your pay and location priorities determine the
+supported ranking keys; the uploaded resume (and optional cover-letter template) become the
+sources for packets started from the page, together with your other Setup answers as prompt
+context. Companies still need a matching `sources.yaml` entry to be scanned.
 
 Each answer is checked by the server and saved in `onboarding/answers.json` in the project (or
 `JOB_PIPELINE_ONBOARDING`), with the uploads beside it as `resume.<ext>` and

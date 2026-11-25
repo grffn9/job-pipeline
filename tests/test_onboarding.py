@@ -6,6 +6,7 @@ import pytest
 
 from job_pipeline import onboarding
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
+from job_pipeline.prefs import Prefs
 
 ORDER = [
     "fields",
@@ -212,6 +213,26 @@ def test_an_upload_is_saved_under_the_steps_own_name_and_replaces_the_last(tmp_p
     assert view["answers"]["resume"]["file"] == "resume.pdf"
     assert not (tmp_path / "resume.docx").exists()  # one template per step
     assert sorted(p.name for p in tmp_path.iterdir()) == ["answers.json", "resume.pdf"]
+
+
+def test_uploaded_resume_is_made_available_to_the_packet_builder(tmp_path):
+    store = Onboarding(tmp_path)
+    store.save_file("resume", "cv.docx", DOCX)
+    store.answer("titles", ["AI Engineer"])
+    sources = store.resume_dir()
+    assert (sources / "resume.docx").read_bytes() == DOCX
+    assert json.loads((sources / "setup-answers.json").read_text(encoding="utf-8")) == {
+        "titles": ["AI Engineer"]
+    }
+
+
+def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde", "effort")),
+        {"priorities": ["pay", "location", "mission"], "location": {"home": "Boston, MA"}},
+    )
+    assert prefs.rank == ("comp", "location", "fde", "effort")
+    assert prefs.home == "Boston, MA"
 
 
 @pytest.mark.parametrize(

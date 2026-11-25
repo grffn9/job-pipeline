@@ -64,6 +64,8 @@
             <div id="column-toggles"></div>
           </div>
         </details>
+        <button type="button" id="scan-selected">Scan selected companies</button>
+        <button type="button" id="add-job">Add job</button>
         <button type="button" id="refresh">Refresh</button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
       </div>
@@ -97,5 +99,21 @@
   </main>
 
   <div class="toast" id="toast" role="status" hidden></div>
+
+  <dialog id="add-job-dialog" aria-labelledby="add-job-title">
+    <form id="add-job-form" method="dialog">
+      <h2 id="add-job-title">Add a job</h2>
+      <p class="muted">Add a posting you found yourself. A web link lets Apply re-read the posting.</p>
+      <label>Company <input id="add-company" name="company" required maxlength="200" autocomplete="organization"></label>
+      <label>Position <input id="add-title" name="title" required maxlength="300" autocomplete="organization-title"></label>
+      <label>Posting link <input id="add-url" name="url" type="url" maxlength="2000" placeholder="https://…"></label>
+      <label>Notes <textarea id="add-notes" name="notes" maxlength="4000"></textarea></label>
+      <p class="survey-error" id="add-job-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="add-job-cancel">Cancel</button>
+        <button type="submit" class="primary" id="add-job-save">Add job</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

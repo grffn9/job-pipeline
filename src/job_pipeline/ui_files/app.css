@@ -110,6 +110,23 @@ button.primary {
   font-weight: 600;
 }
 
+input[type="url"],
+input:not([type]),
+textarea,
+.status-picker {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 7px;
+}
+
+textarea {
+  min-height: 72px;
+  resize: vertical;
+}
+
 input[type="search"] {
   font: inherit;
   color: inherit;
@@ -549,6 +566,12 @@ main {
   font-weight: 600;
 }
 
+.status-picker {
+  max-width: 150px;
+  padding: 1px 22px 1px 7px;
+  font-size: 12px;
+}
+
 .grid td.empty {
   padding: 32px;
   text-align: center;
@@ -796,6 +819,50 @@ main {
   color: var(--bg);
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.2);
   z-index: 50;
+}
+
+dialog {
+  width: min(520px, calc(100vw - 32px));
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.25);
+  padding: 0;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.35);
+}
+
+#add-job-form {
+  display: grid;
+  gap: 12px;
+  padding: 22px;
+}
+
+#add-job-form h2,
+#add-job-form p {
+  margin: 0;
+}
+
+#add-job-form label {
+  display: grid;
+  gap: 4px;
+  font-weight: 600;
+}
+
+#add-job-form input,
+#add-job-form textarea {
+  width: 100%;
+  font-weight: 400;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 /* --- setup: the survey, one question per screen --- */

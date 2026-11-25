@@ -887,6 +887,11 @@
         ? await survey.screen.save()
         : await api("/api/onboarding/answer", { step: step.id, value: survey.screen.value() });
       applyView(view);
+      if (view.complete && !survey.editing && window.jobPipeline) {
+        // The company list was already saved, so the server can now run the real scan.  It
+        // continues in the background while the summary stays available for review.
+        window.jobPipeline.scanSelected().catch(() => {});
+      }
       survey.busy = false;
       advance();
     } catch (e) {

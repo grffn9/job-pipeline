@@ -13,11 +13,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
+
+from .prefs import Prefs
 
 # --- the survey ---
 
@@ -653,6 +657,74 @@ class Onboarding:
         """The companies the person kept ticked, in their list's order."""
         companies = self.answers().get("companies") or []
         return [c["name"] for c in companies if isinstance(c, dict) and c.get("selected")]
+
+    def resume_dir(self) -> Path:
+        """Make the uploaded application templates available to an Apply run.
+
+        The application builder works from a directory of source files.  Keeping this small
+        working directory beside the survey avoids changing a user's existing ``resume/``
+        folder while ensuring the template they uploaded is the one the UI uses.
+        """
+        with self._lock:
+            answers = self._read()["answers"]
+            saved = answers.get("resume")
+            if not isinstance(saved, dict) or not isinstance(saved.get("file"), str):
+                raise OnboardingError("upload a resume in Setup before building an application")
+            source = self.folder / saved["file"]
+            if not source.is_file():
+                raise OnboardingError(f"the uploaded resume is missing: {source}")
+            target = self.folder / "resume"
+            target.mkdir(parents=True, exist_ok=True)
+            for child in target.iterdir():
+                if child.is_file() or child.is_symlink():
+                    child.unlink()
+                elif child.is_dir():
+                    shutil.rmtree(child)
+            shutil.copyfile(source, target / source.name)
+            letter = answers.get("cover_letter")
+            if isinstance(letter, dict) and isinstance(letter.get("file"), str):
+                letter_source = self.folder / letter["file"]
+                if letter_source.is_file():
+                    shutil.copyfile(letter_source, target / letter_source.name)
+            context = {
+                key: answers[key]
+                for key in (
+                    "fields",
+                    "titles",
+                    "links",
+                    "location",
+                    "workplace",
+                    "experience",
+                    "authorization",
+                    "extra",
+                    "priorities",
+                )
+                if key in answers
+            }
+            (target / "setup-answers.json").write_text(
+                json.dumps(context, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            return target
+
+
+def prefs_for_answers(base: Prefs, answers: Mapping[str, object]) -> Prefs:
+    """Overlay survey choices that the current ranker can represent on ``base``.
+
+    The survey has broader priorities than the current data model.  Pay and location map to
+    the ranker's compensation and location keys; the established preferences remain as stable
+    fallbacks for priorities the scraper does not yet measure.
+    """
+    priority_to_rank = {"pay": "comp", "location": "location"}
+    requested = answers.get("priorities")
+    ranked = (
+        [priority_to_rank[p] for p in requested if p in priority_to_rank]
+        if isinstance(requested, list)
+        else []
+    )
+    rank = tuple(dict.fromkeys([*ranked, *base.rank]))
+    location = answers.get("location")
+    home = location.get("home", "").strip() if isinstance(location, dict) else ""
+    return replace(base, home=home or base.home, rank=rank)
 
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---
