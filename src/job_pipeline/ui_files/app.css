@@ -132,6 +132,7 @@ button.primary {
 }
 
 input[type="url"],
+input[type="email"],
 input:not([type]),
 textarea,
 .status-picker {
@@ -1062,6 +1063,7 @@ button.link:hover:not(:disabled) {
 
 .survey input[type="text"],
 .survey input[type="url"],
+.survey input[type="email"],
 .survey textarea {
   font: inherit;
   font-size: 14px;
