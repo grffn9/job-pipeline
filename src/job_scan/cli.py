@@ -596,9 +596,12 @@ def _outcome_line(row: dict, out: apply.Outcome) -> str:
 def _open_packet(row: dict, folder: Path) -> None:
     """Open the apply page and packet folder; a desktop that can't is no reason to stop."""
     try:
-        apply.open_packet(row["url"], folder)
+        skipped = apply.open_packet(row["url"], folder)
     except OSError as e:
         _print(f"    couldn't open {folder}: {e}")
+        return
+    if skipped:
+        _print(f"    skipped its link, not a web page: {skipped!r}")
 
 
 def _dry_letter(materials: str, optional_letters: bool) -> str:
