@@ -228,7 +228,7 @@ The page has three tabs:
   stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, where, pay, effort, benefits, culture,
-  growth, materials, essays, locations, variants, notes, …). Click a header to sort (Where sorts
+  growth, job security, materials, essays, locations, variants, notes, …). Click a header to sort (Where sorts
   by how well the place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by status, hide jobs your
   prefs filter out, and show or hide columns. Click a cell to read all of it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
@@ -365,8 +365,8 @@ or why it was skipped or failed. The scan looks for your job titles (in any word
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
 them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
 page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
-titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits and
-career growth, and team and culture priorities determine the supported ranking keys; the
+titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits,
+career growth, team and culture, and job security priorities determine the supported ranking keys; the
 uploaded resume (and optional cover-letter template) become the sources for packets started from
 the page, together with your other Profile answers as prompt context: a `.docx` resume is the
 layout each tailored resume keeps, and a `.pdf`, `.md` or `.txt` one is its content. Each letter
@@ -390,9 +390,9 @@ any answer after that, or commute tiers drafted later, updates them):
 
 - `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, and `rank`
   from your priorities: pay is `comp`, location and commute is `location`, benefits is
-  `benefits`, career growth is `growth`, team and culture is `culture`, in your order, ahead
-  of whatever the file already ranks (`fde` by default). Work-life balance, mission and job
-  security stay in your answers, but no ranking uses them yet; the summary lists them. `filters.workplace` gets the
+  `benefits`, career growth is `growth`, team and culture is `culture`, job security is
+  `stability`, in your order, ahead of whatever the file already ranks (`fde` by default).
+  Work-life balance and mission stay in your answers, but no ranking uses them yet; the summary lists them. `filters.workplace` gets the
   ways of working you picked, so jobs known to be only another kind are filtered out.
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
   links you gave, the work-authorization questions you answered yes or no, and `relocate` when
@@ -740,10 +740,15 @@ want; a job whose workplace isn't known is kept.
   a career ladder (career path, promotion cycles), one point each. Mentoring others,
   "growth-stage company" or a growth team don't count. A posting that lists none ranks in the
   middle (between 2 and 3 points), not last.
+- `stability`: stable jobs first and temporary ones last. A contract, temporary, fixed-term or
+  seasonal role (in its title or posting) is temporary. A permanent or tenure-track role, a
+  civil service post, or an employer whose name marks it as public (a university or college, a
+  city, state or government department, a national laboratory) is stable; a temporary role at
+  one is still temporary. Most postings say neither, so they rank in the middle, not last.
 
 Changing prefs re-orders `list` and `export` straight away, without a rescan. Filters apply
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
-stored jobs' pay/workplace/clearance/benefits/culture/growth (filling in the ones a row doesn't
+stored jobs' pay/workplace/clearance/benefits/culture/growth/stability (filling in the ones a row doesn't
 have yet; culture only with the AI on).
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
@@ -773,6 +778,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `benefits` | how many kinds of benefit the posting lists, 0-3: retirement plan, health coverage, paid time off (0 = none listed) |
 | `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
+| `stability` | job security: `1` stable (permanent role or public employer), `-1` temporary (contract, temporary, fixed-term or seasonal), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
