@@ -1,12 +1,16 @@
-# Multi-user follow-up
+# Multi-user status
 
-Cloudflare Access supplies a verified identity in `request.user`; these current shared resources
-still need per-user ownership before this becomes a true multi-tenant application.
+`job-pipeline ui` is multi-user: every Cloudflare Access identity works in its own account
+(`src/job_pipeline/accounts.py`, `ui.Workspace`), with its own job database, prefs, setup survey,
+application packets, resume copy, applicant and browser profile, apply queue, scan, pull and run
+logs. Every account is the same; `job-pipeline import-account` copies a single-user setup's files
+into one. The server's AI login is used only by `AI_ALLOWED_EMAILS` (`*`: everyone). Packets
+download in the browser; the server opens nothing.
 
-- `cli.py:286` and `ui.py:545`: one shared SQLite job database. Partition database rows or paths by `request.user.email`.
-- `prefs.py:437` and `cli.py:61`: one shared `prefs.yaml`. Load a per-user preference file.
-- `apply.py:498`: shared application and resume folders. Derive a per-user folder from `request.user.email`.
-- `applicant.py:49` and `fill.py:350`: one applicant and browser profile. Select them from `request.user.email`.
-- `ui.py:236` and `ui.py:328`: shared apply/scan queues and runs. Scope queues and displayed logs to `request.user.email`.
-- `agent.py:64`: one host CLI identity/API credential. Use a deliberate per-user credential model.
-- `ui.py:799`: `/api/open` opens a browser on the server. Replace it with a browser-delivered link.
+Remaining limits:
+
+- The command line (`job-pipeline list`, `apply`, `scan` and the rest) works on its own --db and
+  packets, not on any account's; accounts are reached through the page.
+- Every AI user shares the server's one claude or copilot login and its plan limits; there is no
+  per-account credential or usage cap.
+- `apply --fill` and `--agent-fill` drive a browser on the server and are not offered from the page.

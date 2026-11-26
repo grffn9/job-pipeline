@@ -110,6 +110,18 @@
       </div>
     </form>
   </dialog>
+  <dialog id="packet-dialog" aria-labelledby="packet-title">
+    <div class="packet">
+      <h2 id="packet-title"></h2>
+      <p><a id="packet-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a></p>
+      <p class="muted">Download the packet's files, review them, then submit the application yourself.</p>
+      <ul class="packet-files" id="packet-files"></ul>
+      <p class="muted" id="packet-empty" hidden>The packet folder has no files yet.</p>
+      <div class="dialog-actions">
+        <button type="button" id="packet-close">Close</button>
+      </div>
+    </div>
+  </dialog>
   </div>
 </body>
 </html>
