@@ -279,6 +279,14 @@ nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile,
 and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
 stay off.
 
+With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
+instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
+Claude Code), AI-checked scans and survey drafts then use that key and none of the server's AI
+logins or keys, with their spend and limit pauses in the account's own `runs/ai-usage.jsonl`.
+The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
+page, and deleted from disk when the account removes it. The Apply agent gets it only in its
+environment, never as a file in its packet folder.
+
 #### Profile setup
 
 There is no account to create and no password to set: the page has no sign-in of its own. Hosted,
@@ -422,8 +430,8 @@ and Oracle need an account on each employer's site. Every hosted form also runs 
 
 Pick jobs by id (`apply 12 15`, ids before flags) or take the best-ranked `new` ones
 (`apply --top 3`, with `list`'s `--company`, `--category` and `--max-per-company`; jobs your
-prefs filter out and jobs marked "similar to" a better one are passed over). For each job, one
-at a time:
+prefs filter out, jobs marked "similar to" a better one and, unless `--force`, jobs skipped for
+an AI rule are passed over). For each job, one at a time:
 
 1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
    the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
@@ -432,9 +440,10 @@ at a time:
 2. **Check the application's rules.** A posting or form question that asks applicants not to
    use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
    and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
-   A skipped job stays `new`, so `--top` picks it again next time: `update <id> --status
-   rejected` takes it off the list (or `--force` builds it). Boards whose form job-pipeline can't
-   read (Workday, `llm` and others) are noted as unchecked.
+   A skipped job stays `new` with the rule recorded on it: `list` and `export` show it ("AI
+   rule"), and `--top` passes over it (saying how many) unless you add `--force`. `apply <id>`
+   checks the posting again and clears the mark once the rule is gone. Boards whose form
+   job-pipeline can't read (Workday, `llm` and others) are noted as unchecked.
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
    resume. Optional letters are written with `--optional-letters`.
@@ -745,4 +754,13 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 ```bash
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+```
+
+The browser tests (the `job-pipeline ui` page in `tests/test_ui.py`, and `apply --fill` in
+`tests/test_fill_browser.py`) run in the same `uv run pytest`. They drive headless Chrome, else
+Edge, else Playwright's own Chromium, and are skipped when none of them starts. Playwright comes
+with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
+
+```bash
+uv run playwright install chromium
 ```
