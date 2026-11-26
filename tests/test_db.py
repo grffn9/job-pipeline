@@ -12,6 +12,7 @@ from job_pipeline.db import (
     DBError,
     JobDB,
     JobNotFound,
+    NoDatabase,
 )
 from job_pipeline.models import STATUSES, Job
 
@@ -274,6 +275,12 @@ def test_open_without_create_refuses_a_missing_database(tmp_path):
     with pytest.raises(DBError, match="No job database"):
         JobDB(tmp_path / "typo" / "jobs.db", create=False)
     assert not (tmp_path / "typo").exists()
+
+
+def test_a_missing_database_is_its_own_error_so_callers_can_tell_it_from_a_broken_one(tmp_path):
+    with pytest.raises(NoDatabase):
+        JobDB(tmp_path / "jobs.db", create=False)
+    assert not (tmp_path / "jobs.db").exists()
 
 
 def test_locked_database_is_a_clear_error(tmp_path):

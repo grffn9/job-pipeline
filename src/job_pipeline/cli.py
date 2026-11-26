@@ -1039,7 +1039,7 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
     scan_args += ["--prefs", str(paths.prefs)]
     log_dir = paths.runs / date.today().isoformat() / "ui"
     return ui.Workspace(
-        open_db=lambda: JobDB(paths.db, create=True, timeout=DB_TIMEOUT),
+        open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
         applications=paths.applications,
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
@@ -1128,7 +1128,7 @@ def cmd_models(args) -> int:
     rows = r.status()
     width = max(len(row["id"]) for row in rows)
     for row in rows:
-        state = "ready" if row["ready"] else row["why"]
+        state = row["why"] or "ready"
         budgets = f"  [{'; '.join(row['budgets'])}]" if row["budgets"] else ""
         _print(f"{'+' if row['ready'] else '-'} {row['id']:<{width}}  {state}{budgets}")
     deciders = [d.id for d in r.deciders if not d.missing()]
