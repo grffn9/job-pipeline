@@ -36,7 +36,6 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_BROWSER_PROFILE",
         "JOB_PIPELINE_PROFILES",
         "JOB_PIPELINE_RUNS",
-        "JOB_PIPELINE_OWNER",
         "AI_ALLOWED_EMAILS",
     ):
         monkeypatch.delenv(var, raising=False)

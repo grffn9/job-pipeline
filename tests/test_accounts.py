@@ -3,6 +3,7 @@ import hashlib
 import pytest
 
 from job_pipeline import accounts
+from job_pipeline.db import JobDB
 
 
 def test_an_account_is_named_by_its_email_in_lower_case_or_its_service_token():
@@ -29,7 +30,6 @@ def test_a_new_account_gets_every_file_in_its_own_folder(tmp_path):
     assert paths.applicant == folder / "applicant.yaml"
     assert paths.browser_profile == folder / "browser-profile"
     assert paths.runs == folder / "runs"
-    assert paths.shared is False
 
 
 def test_two_accounts_share_no_path(tmp_path):
@@ -62,44 +62,88 @@ def test_prepare_makes_the_folder_and_an_empty_prefs_file_once(tmp_path):
     assert paths.prefs.read_text(encoding="utf-8") == "rank: [fde]\n"
 
 
-@pytest.mark.parametrize(
-    "env, bypass, allowed, owner",
-    [
-        ({"JOB_PIPELINE_OWNER": " Me@Example.com "}, None, {"a@x.com", "b@x"}, "me@example.com"),
-        ({}, "dev@example.com", set(), "dev@example.com"),  # local development: the dev user
-        ({}, None, {"only@example.com"}, "only@example.com"),  # one invited email: unambiguous
-        ({}, None, {"a@x.com", "b@x.com"}, None),  # several and none named: nobody
-    ],
-)
-def test_the_owner_is_named_or_else_the_only_possible_one(env, bypass, allowed, owner):
-    policy = accounts.policy(env, allowed_emails=frozenset(allowed), development_email=bypass)
-    assert policy.owner == owner
-
-
-def test_by_default_only_the_owner_may_use_the_servers_ai_account():
-    policy = accounts.policy({"JOB_PIPELINE_OWNER": "me@example.com"}, frozenset(), None)
-    assert policy.may_use_ai({"email": "Me@Example.com"})
-    assert not policy.may_use_ai({"email": "friend@example.com"})
-    assert not policy.may_use_ai({"common_name": "robot.access"})
+# --- who may use the server's AI login ---
 
 
 def test_ai_users_are_listed_or_everyone_with_a_star():
-    env = {"JOB_PIPELINE_OWNER": "me@example.com", "AI_ALLOWED_EMAILS": "Friend@Example.com, "}
-    policy = accounts.policy(env, frozenset(), None)
+    policy = accounts.policy({"AI_ALLOWED_EMAILS": "Friend@Example.com, "})
     assert policy.may_use_ai({"email": "friend@example.com"})
     assert not policy.may_use_ai({"email": "me@example.com"})  # a list says exactly who
-    everyone = accounts.policy({"AI_ALLOWED_EMAILS": "*"}, frozenset(), None)
+    everyone = accounts.policy({"AI_ALLOWED_EMAILS": " * "})
     assert everyone.may_use_ai({"email": "anyone@example.com"})
     assert everyone.may_use_ai({"common_name": "robot.access"})
 
 
-def test_with_no_owner_and_no_list_nobody_uses_the_servers_ai_account():
-    policy = accounts.policy({}, frozenset({"a@x.com", "b@x.com"}), None)
-    assert not policy.may_use_ai({"email": "a@x.com"})
+def test_with_no_list_nobody_uses_the_servers_ai_login():
+    policy = accounts.policy({})
+    assert not policy.may_use_ai({"email": "a@example.com"})
 
 
-def test_the_owner_is_the_owner_whatever_the_case():
-    policy = accounts.policy({"JOB_PIPELINE_OWNER": "me@example.com"}, frozenset(), None)
-    assert policy.is_owner({"email": "ME@example.com"})
-    assert not policy.is_owner({"email": "friend@example.com"})
-    assert not policy.is_owner({"common_name": "me@example.com"})  # a service token is no one
+def test_local_development_lets_its_own_user_use_ai_by_default():
+    policy = accounts.policy({}, development_email="Dev@Example.com")
+    assert policy.may_use_ai({"email": "dev@example.com"})
+    assert not policy.may_use_ai({"email": "other@example.com"})
+
+
+# --- copying the server's existing files into an account ---
+
+
+def server_files(tmp_path):
+    """The files a single-user setup had before accounts: a database, packets and prefs."""
+    db = tmp_path / "server" / "jobs.db"
+    with JobDB(db) as jobs, jobs.write():
+        jobs.insert(company="Acme", title="AI Engineer", url="https://example.com/1",
+                    status="ready", packet="1_Acme_AI")  # fmt: skip
+    applications = tmp_path / "server" / "applications"
+    (applications / "1_Acme_AI").mkdir(parents=True)
+    (applications / "1_Acme_AI" / "resume.docx").write_bytes(b"PK")
+    prefs = tmp_path / "server" / "prefs.yaml"
+    prefs.write_text("rank: [fde]\n", encoding="utf-8")
+    return db, applications, prefs
+
+
+def test_import_copies_the_database_packets_and_prefs_into_the_account(tmp_path):
+    db, applications, prefs = server_files(tmp_path)
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "me@example.com"})
+    copied = accounts.import_files(paths, db, applications, prefs)
+    assert copied == ["job database (1 job)", "1 packet folder", "prefs"]
+    with JobDB(paths.db, create=False) as jobs:
+        assert [r["title"] for r in jobs.list()] == ["AI Engineer"]
+    assert (paths.applications / "1_Acme_AI" / "resume.docx").read_bytes() == b"PK"
+    assert paths.prefs.read_text(encoding="utf-8") == "rank: [fde]\n"
+    assert db.is_file() and (applications / "1_Acme_AI").is_dir()  # copied, never moved
+
+
+def test_import_replaces_an_account_that_is_still_empty(tmp_path):
+    db, applications, prefs = server_files(tmp_path)
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "me@example.com"})
+    paths.prepare()  # signed in once: an empty prefs file and database
+    JobDB(paths.db).close()
+    accounts.import_files(paths, db, applications, prefs)
+    with JobDB(paths.db, create=False) as jobs:
+        assert len(jobs.list()) == 1
+
+
+def test_import_never_overwrites_an_account_with_jobs_or_packets(tmp_path):
+    db, applications, prefs = server_files(tmp_path)
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "me@example.com"})
+    with JobDB(paths.db) as jobs, jobs.write():
+        jobs.insert(company="Zeta", title="Mine", url="https://example.com/z")
+    with pytest.raises(accounts.AccountError, match="already has 1 job"):
+        accounts.import_files(paths, db, applications, prefs)
+    with JobDB(paths.db, create=False) as jobs:
+        assert [r["title"] for r in jobs.list()] == ["Mine"]
+    paths.db.unlink()
+    (paths.applications / "2_Zeta").mkdir(parents=True)
+    with pytest.raises(accounts.AccountError, match="already has packets"):
+        accounts.import_files(paths, db, applications, prefs)
+    assert not paths.db.exists()  # refused before anything was copied
+
+
+def test_import_skips_what_the_server_does_not_have(tmp_path):
+    db, _, _ = server_files(tmp_path)
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "me@example.com"})
+    copied = accounts.import_files(paths, db, tmp_path / "none", tmp_path / "none.yaml")
+    assert copied == ["job database (1 job)"]
+    with pytest.raises(accounts.AccountError, match="No job database"):
+        accounts.import_files(paths, tmp_path / "missing.db", tmp_path / "none", None)

@@ -979,64 +979,53 @@ def served(monkeypatch):
     return seen
 
 
-def test_ui_refuses_a_missing_database_without_creating_it(tmp_path, served, capsys):
-    missing = tmp_path / "nope.db"
-    assert cli.main(["ui", "--db", str(missing)]) == 2
-    assert not missing.exists()
-    assert "No job database" in capsys.readouterr().out
-    assert served.servers == []
-
-
-OWNER = {"email": "test@example.com"}  # conftest's DEV_AUTH_EMAIL: the development owner
+ME = {"email": "test@example.com"}  # conftest's DEV_AUTH_EMAIL: the local developer
 FRIEND = {"email": "friend@example.com"}
 
 
-def test_ui_serves_the_database_and_opens_the_page(tmp_path, served, capsys):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
-    assert cli.main(["ui", "--db", str(db_path), "--port", "9000"]) == 0
+def folder_of(user) -> Path:
+    return cli.ROOT / "profiles" / accounts.key(user)
+
+
+def test_ui_serves_each_account_and_opens_the_page(served, capsys):
+    assert cli.main(["ui", "--port", "9000"]) == 0
     (server,) = served.servers
     assert server.port == 9000
     assert served.browser == ["http://127.0.0.1:9000/"]
-    ws = server.app.workspace_for(OWNER)  # the owner works on the server's own files
-    assert ws.database == str(db_path.resolve())
+    ws = server.app.workspace_for(ME)
+    folder = folder_of(ME)
+    assert ws.database == str(folder / "jobs.db")
     assert ws.apply_args == [
-        "--db", str(db_path.resolve()), "--sources", str(Path("sources.yaml").resolve()),
-        "--llm", "claude", "--timeout", "30",
+        "--db", str(folder / "jobs.db"), "--sources", str(Path("sources.yaml").resolve()),
+        "--llm", "claude", "--timeout", "30", "--prefs", str(folder / "prefs.yaml"),
     ]  # fmt: skip
-    key = accounts.key(OWNER)
-    assert ws.onboarding.folder == cli.ROOT / "profiles" / key / "onboarding"
-    assert ws.applications == cli.ROOT / "applications"
+    assert ws.onboarding.folder == folder / "onboarding"
+    assert ws.applications == folder / "applications"
     assert ws.pull.snapshot()["state"] == "idle"
-    assert ws.ai is True
+    assert ws.ai is True  # locally, the developer may use the AI
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
-    assert "owner: test@example.com" in out
+    assert "AI: test@example.com" in out
 
 
-def test_ui_gives_another_account_its_own_files(tmp_path, served, monkeypatch):
-    db_path = tmp_path / "jobs.db"
-    with JobDB(db_path) as db:
-        insert(db, title="The owner's job")
-    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
+    server_db = tmp_path / "jobs.db"
+    with JobDB(server_db) as db:
+        insert(db, title="A job in the server's database")
+    monkeypatch.setenv("JOB_PIPELINE_DB", str(server_db))
+    assert cli.main(["ui", "--no-browser"]) == 0
     app = served.servers[0].app
-    ws = app.workspace_for(FRIEND)
-    folder = cli.ROOT / "profiles" / accounts.key(FRIEND)
-    assert ws.database == str(folder / "jobs.db")
-    with ws.open_db() as db:  # made the first time: the owner's jobs aren't in it
-        assert db.list() == []
-    assert ws.applications == folder / "applications"
-    assert ws.onboarding.folder == folder / "onboarding"
-    assert ws.apply_args[:2] == ["--db", str(folder / "jobs.db")]
-    assert ws.apply_args[-2:] == ["--prefs", str(folder / "prefs.yaml")]
-    assert (folder / "prefs.yaml").is_file()
-    assert app.workspace_for({"email": "Friend@Example.com"}) is ws  # one account, one queue
-    assert app.workspace_for(OWNER) is not ws
+    for user in (ME, FRIEND):
+        ws = app.workspace_for(user)
+        assert ws.database == str(folder_of(user) / "jobs.db")
+        with ws.open_db() as db:  # made the first time, empty
+            assert db.list() == []
+    assert (folder_of(FRIEND) / "prefs.yaml").is_file()
+    assert app.workspace_for({"email": "Friend@Example.com"}) is app.workspace_for(FRIEND)
+    assert app.workspace_for(ME) is not app.workspace_for(FRIEND)
 
 
-def test_ui_runs_each_accounts_commands_on_its_own_files(tmp_path, served, monkeypatch):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
+def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
     launched = []
 
     def fake_launch(args, log, cwd=None, environ=None):
@@ -1044,12 +1033,12 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(tmp_path, served, monke
         return 0
 
     monkeypatch.setattr(ui, "launch", fake_launch)
-    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    assert cli.main(["ui", "--no-browser"]) == 0
     ws = served.servers[0].app.workspace_for(FRIEND)
     ws.scan_run.start(["Fidelity"])
     assert ws.scan_run.wait_idle(10)
     (args, environ) = launched[0]
-    folder = cli.ROOT / "profiles" / accounts.key(FRIEND)
+    folder = folder_of(FRIEND)
     assert args[:3] == ["scan", "--db", str(folder / "jobs.db")]
     assert args[args.index("--llm") + 1] == "none"  # no AI for an account not allowed it
     assert args[args.index("--prefs") + 1] == str(folder / "prefs.yaml")
@@ -1060,70 +1049,47 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(tmp_path, served, monke
     assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
 
 
-def test_ui_logs_each_accounts_runs_in_its_own_folder(tmp_path, served, monkeypatch):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
+def test_ui_logs_each_accounts_runs_in_its_own_folder(served, monkeypatch):
     logs = []
     monkeypatch.setattr(ui, "launch", lambda args, log, **kw: logs.append(log) or 0)
-    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    assert cli.main(["ui", "--no-browser"]) == 0
     ws = served.servers[0].app.workspace_for(FRIEND)
     ws.scan_run.start(["Fidelity"])
     assert ws.scan_run.wait_idle(10)
-    folder = cli.ROOT / "profiles" / accounts.key(FRIEND)
-    assert folder / "runs" in logs[0].parents
+    assert folder_of(FRIEND) / "runs" in logs[0].parents
 
 
-def test_ui_lets_listed_accounts_use_the_servers_ai(tmp_path, served, monkeypatch):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
+def test_ui_lets_listed_accounts_use_the_servers_ai(served, monkeypatch):
     monkeypatch.setenv("AI_ALLOWED_EMAILS", "friend@example.com")
-    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    assert cli.main(["ui", "--no-browser"]) == 0
     app = served.servers[0].app
     assert app.workspace_for(FRIEND).ai is True
-    assert app.workspace_for(OWNER).ai is False  # the list says exactly who
+    assert app.workspace_for(ME).ai is False  # the list says exactly who
 
 
-def test_an_accounts_apply_run_needs_its_uploaded_resume(tmp_path, served, monkeypatch):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
+def test_ui_lets_everyone_use_the_servers_ai_with_a_star(served, monkeypatch, capsys):
+    monkeypatch.setenv("AI_ALLOWED_EMAILS", "*")
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    assert app.workspace_for(FRIEND).ai is True and app.workspace_for(ME).ai is True
+    assert "AI: every signed-in account" in capsys.readouterr().out
+
+
+def test_an_accounts_apply_run_needs_its_uploaded_resume(served, monkeypatch):
     launched = []
     monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(kw) or 0)
-    monkeypatch.setenv("AI_ALLOWED_EMAILS", "*")
-    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
-    app = served.servers[0].app
-    friend = app.workspace_for(FRIEND)
-    friend.runs.submit([1], ["apply", "1", *friend.apply_args])
-    assert friend.runs.wait_idle(10)
-    run = friend.runs.snapshot()[0]
+    assert cli.main(["ui", "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(ME)
+    ws.runs.submit([1], ["apply", "1", *ws.apply_args])
+    assert ws.runs.wait_idle(10)
+    run = ws.runs.snapshot()[0]
     assert run["state"] == "failed" and "upload a resume in Setup" in run["output"]
-    assert launched == []  # never built from someone else's resume
-    owner = app.workspace_for(OWNER)  # the owner falls back to the server's resume folder
-    owner.runs.submit([1], ["apply", "1", *owner.apply_args])
-    assert owner.runs.wait_idle(10)
-    assert "JOB_PIPELINE_RESUME_DIR" not in launched[0]["environ"]
-
-
-def test_ui_with_several_invited_and_no_owner_gives_everyone_their_own_files(
-    tmp_path, served, monkeypatch, capsys
-):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
-    monkeypatch.delenv("DEV_AUTH_EMAIL")
-    monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", "https://team.cloudflareaccess.com")
-    monkeypatch.setenv("CF_ACCESS_AUD", "aud")
-    monkeypatch.setenv("ALLOWED_EMAILS", "a@example.com,b@example.com")
-    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
-    app = served.servers[0].app
-    assert app.workspace_for({"email": "a@example.com"}).database != str(db_path.resolve())
-    assert "JOB_PIPELINE_OWNER" in capsys.readouterr().out  # says how to keep the shared data
+    assert launched == []  # never built from the server's resume folder
 
 
 def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commute(
-    tmp_path, served, monkeypatch
+    served, monkeypatch
 ):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
     asked = {}
 
     def fake_companies(fields, titles, backend, **kw):
@@ -1133,7 +1099,7 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     monkeypatch.setattr(llm, "suggest_companies", fake_companies)
     monkeypatch.setattr(llm, "suggest_titles", lambda f, backend: asked.setdefault("titles", f))
     monkeypatch.setattr(llm, "draft_commute", lambda h, backend: asked.setdefault("commute", h))
-    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    assert cli.main(["ui", "--no-browser"]) == 0
     app = served.servers[0].app
     basis = {"fields": ["Finance"], "titles": ["Analyst"], "company_types": ["startup", "large"],
              "home": "Boston, MA"}  # fmt: skip
@@ -1148,55 +1114,42 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     assert (asked["titles"], asked["commute"]) == (["Space Tech"], "Boston, MA 02108")
 
 
-def test_ui_passes_its_packet_flags_to_every_apply_run(tmp_path, served):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
-    prefs = tmp_path / "prefs.yaml"
-    prefs.write_text("rank: [fde]\n", encoding="utf-8")
-    argv = ["ui", "--db", str(db_path), "--no-browser", "--llm", "copilot", "--model", "gpt-5",
-            "--timeout", "12.5", "--optional-letters", "--essays",
-            "--prefs", str(prefs)]  # fmt: skip
+def test_ui_passes_its_packet_flags_to_every_apply_run(served):
+    argv = ["ui", "--no-browser", "--llm", "copilot", "--model", "gpt-5", "--timeout", "12.5",
+            "--optional-letters", "--essays"]  # fmt: skip
     assert cli.main(argv) == 0
     assert served.browser == []
-    assert served.servers[0].app.workspace_for(OWNER).apply_args[4:] == [
+    assert served.servers[0].app.workspace_for(ME).apply_args[4:] == [
         "--llm", "copilot", "--model", "gpt-5", "--timeout", "12.5", "--optional-letters",
-        "--essays", "--prefs", str(prefs.resolve()),
+        "--essays", "--prefs", str(folder_of(ME) / "prefs.yaml"),
     ]  # fmt: skip
 
 
 def test_ui_pulls_each_accounts_companies_from_the_sources_file(tmp_path, served):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
     sources = tmp_path / "sources.yaml"
     sources.write_text("Fidelity:\n  source: workday\n", encoding="utf-8")
-    argv = ["ui", "--db", str(db_path), "--no-browser", "--sources", str(sources)]
-    assert cli.main(argv) == 0
+    assert cli.main(["ui", "--no-browser", "--sources", str(sources)]) == 0
     app = served.servers[0].app
     pull = app.workspace_for(FRIEND).pull
-    assert pull is not app.workspace_for(OWNER).pull
+    assert pull is not app.workspace_for(ME).pull
     pull.start(["Fidelity", "Globex"])  # the pull finds each company's board in sources
     assert pull.wait_idle(10)
     states = [c["state"] for c in pull.snapshot()["companies"]]
     assert states == ["done", "skipped"]
 
 
-def test_ui_refuses_an_agent_apply_cannot_run(tmp_path, served, capsys):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
-    assert cli.main(["ui", "--db", str(db_path), "--llm", "gemini"]) == 2
+def test_ui_refuses_an_agent_apply_cannot_run(served, capsys):
+    assert cli.main(["ui", "--llm", "gemini"]) == 2
     assert "apply runs claude or copilot" in capsys.readouterr().out
     assert served.servers == []
 
 
-def test_ui_says_when_the_port_is_taken(tmp_path, monkeypatch, capsys):
-    db_path = tmp_path / "jobs.db"
-    JobDB(db_path).close()
-
+def test_ui_says_when_the_port_is_taken(monkeypatch, capsys):
     def taken(app, port):
         raise OSError("address already in use")
 
     monkeypatch.setattr(ui, "serve", taken)
-    assert cli.main(["ui", "--db", str(db_path), "--port", "9000", "--no-browser"]) == 2
+    assert cli.main(["ui", "--port", "9000", "--no-browser"]) == 2
     out = capsys.readouterr().out
     assert "can't serve on 127.0.0.1:9000" in out and "--port" in out
 
@@ -1208,6 +1161,40 @@ def test_ui_refuses_a_port_that_cannot_exist(port, served, capsys):
     assert stop.value.code == 2
     assert "--port" in capsys.readouterr().err
     assert served.servers == []
+
+
+# --- job-pipeline import-account: a single-user setup's files into one account ---
+
+
+def test_import_account_copies_the_servers_files_into_that_account(tmp_path, capsys):
+    db_path = tmp_path / "jobs.db"
+    with JobDB(db_path) as db:
+        insert(db, title="My old job", status="ready", packet="1_Acme")
+    (cli.ROOT / "applications" / "1_Acme").mkdir(parents=True)
+    (cli.ROOT / "applications" / "1_Acme" / "x.docx").write_bytes(b"PK")
+    assert cli.main(["import-account", "Me@Example.com", "--db", str(db_path)]) == 0
+    folder = folder_of({"email": "me@example.com"})
+    with JobDB(folder / "jobs.db", create=False) as db:
+        assert [r["title"] for r in db.list()] == ["My old job"]
+    assert (folder / "applications" / "1_Acme" / "x.docx").is_file()
+    out = capsys.readouterr().out
+    assert "me@example.com" in out and "job database (1 job)" in out and "1 packet folder" in out
+
+
+def test_import_account_refuses_an_account_with_jobs(tmp_path, capsys):
+    db_path = tmp_path / "jobs.db"
+    with JobDB(db_path) as db:
+        insert(db, title="My old job")
+    folder = folder_of({"email": "me@example.com"})
+    with JobDB(folder / "jobs.db") as db:
+        insert(db, title="Already here")
+    assert cli.main(["import-account", "me@example.com", "--db", str(db_path)]) == 1
+    assert "already has 1 job" in capsys.readouterr().out
+
+
+def test_import_account_needs_an_email(capsys):
+    assert cli.main(["import-account", "not-an-email"]) == 2
+    assert "an email" in capsys.readouterr().out
 
 
 # --- the page in a browser: the tabs before and after the profile is set up ---

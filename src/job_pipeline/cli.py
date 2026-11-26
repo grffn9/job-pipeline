@@ -981,9 +981,9 @@ def cmd_add(args) -> int:
         return _build_packets(db, [row], args, setup)
 
 
-def _ui_apply_args(args, db_path: Path, prefs: Path | None = None) -> list[str]:
-    """The flags each apply run the page starts gets after its ids: this database and these
-    settings, with paths made absolute. prefs: the account's prefs file, when it has one."""
+def _ui_apply_args(args, db_path: Path, prefs: Path) -> list[str]:
+    """The flags each apply run the page starts gets after its ids: the account's database and
+    prefs and these settings, with paths made absolute."""
     out = ["--db", str(db_path), "--sources", str(Path(args.sources).resolve()), "--llm", args.llm]
     if args.model:
         out += ["--model", args.model]
@@ -992,26 +992,7 @@ def _ui_apply_args(args, db_path: Path, prefs: Path | None = None) -> list[str]:
         out.append("--optional-letters")
     if args.essays:
         out.append("--essays")
-    if prefs is not None:
-        out += ["--prefs", str(prefs)]
-    return out
-
-
-def _owner_paths(args, profiles: Path, user: dict) -> accounts.Paths:
-    """The owner's files: the ones the server was started with, which the command line uses
-    too. Their survey stays in their profiles folder, where the page has always kept it."""
-    own = accounts.own_paths(profiles, user)
-    return accounts.Paths(
-        folder=own.folder,
-        db=_db_path(args).resolve(),
-        prefs=Path(args.prefs).resolve() if args.prefs else None,
-        applications=apply.applications_root(ROOT),
-        onboarding=own.onboarding,
-        applicant=applicant.profile_path(ROOT),
-        browser_profile=fill.profile_dir(ROOT),
-        runs=_runs_root(),
-        shared=True,
-    )
+    return out + ["--prefs", str(prefs)]
 
 
 def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Workspace:
@@ -1023,31 +1004,20 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
         environ = dict(env)
-        if run_args and run_args[0] == "apply":
-            try:  # the resume uploaded in Setup
-                environ["JOB_PIPELINE_RESUME_DIR"] = str(store.resume_dir())
-            except onboarding.OnboardingError:
-                if not paths.shared:  # never someone else's resume folder
-                    raise
+        if run_args and run_args[0] == "apply":  # the resume uploaded in Setup, no other
+            environ["JOB_PIPELINE_RESUME_DIR"] = str(store.resume_dir())
         return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
 
-    if paths.shared:
-        open_db = lambda: _open_db(args, create=False)  # noqa: E731
-        prefs = lambda: _prefs(args)  # noqa: E731
-    else:
-        open_db = lambda: JobDB(paths.db, create=True, timeout=DB_TIMEOUT)  # noqa: E731
-        prefs = lambda: prefs_file.load_prefs(paths.prefs)  # noqa: E731
     scan_args = ["scan", "--db", str(paths.db), "--companies", str(Path(args.companies).resolve()),
                  "--sources", str(Path(args.sources).resolve()),
                  "--llm", args.llm if ai else "none", "--rescan", "--no-tick"]  # fmt: skip
     if ai and args.model:
         scan_args += ["--model", args.model]
-    if paths.prefs is not None:
-        scan_args += ["--prefs", str(paths.prefs)]
+    scan_args += ["--prefs", str(paths.prefs)]
     log_dir = paths.runs / date.today().isoformat() / "ui"
     return ui.Workspace(
-        open_db=open_db,
-        prefs=prefs,
+        open_db=lambda: JobDB(paths.db, create=True, timeout=DB_TIMEOUT),
+        prefs=lambda: prefs_file.load_prefs(paths.prefs),
         applications=paths.applications,
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
         runs=ui.Runs(launch_from_ui, log_dir),
@@ -1059,26 +1029,17 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
     )
 
 
-def _accounts_lines(policy: accounts.Policy) -> list[str]:
-    """What the server says at start about whose files are whose, and who uses its AI."""
-    if policy.owner:
-        lines = [f"owner: {policy.owner} (the server's own job database and packets)"]
-    else:
-        lines = [
-            "no owner: every account starts with its own empty files (set "
-            f"{accounts.OWNER_VAR} to give one email the server's own job database)"
-        ]
+def _ai_line(policy: accounts.Policy) -> str:
+    """What the server says at start about who uses its AI login."""
     if policy.ai_users is None:
-        lines.append("AI: every signed-in account may use the server's AI account")
-    else:
-        who = ", ".join(sorted(policy.ai_users)) or "nobody"
-        lines.append(f"AI: {who} (others: set {accounts.AI_VAR})")
-    return lines
+        return "AI: every signed-in account may use the server's AI login"
+    who = ", ".join(sorted(policy.ai_users)) or "nobody"
+    return f"AI: {who} (others: set {accounts.AI_VAR})"
 
 
 def cmd_ui(args) -> int:
-    """Serve the page with every command, the job table and an Apply button per job, each
-    signed-in account on its own files."""
+    """Serve the page with the job table and an Apply button per job, each signed-in account
+    on its own files."""
     try:
         access_settings = cloudflare_access.settings()
     except RuntimeError as e:
@@ -1087,23 +1048,13 @@ def cmd_ui(args) -> int:
     if access_settings.bypass:
         _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
-    _prefs(args)
-    # The production volume begins empty; local invocations still reject a mistyped --db.
-    with _open_db(args, create=os.environ.get("APP_ENV") == "production"):
-        pass
     sources = Path(args.sources)
     sources_map = load_sources(sources) if sources.exists() else {}
     profiles = onboarding.profiles_folder(ROOT)
-    policy = accounts.policy(
-        allowed_emails=access_settings.emails,
-        development_email=access_settings.development_email,
-    )
+    policy = accounts.policy(development_email=access_settings.development_email)
 
     def build(user: dict) -> ui.Workspace:
-        if policy.is_owner(user):
-            paths = _owner_paths(args, profiles, user)
-        else:
-            paths = accounts.own_paths(profiles, user)
+        paths = accounts.own_paths(profiles, user)
         return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map)
 
     # The survey's answers are the person's own, not scraped text. Drafting companies and
@@ -1137,14 +1088,31 @@ def cmd_ui(args) -> int:
         return 2
     with server:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
-        for line in _accounts_lines(policy):
-            _print(line)
+        _print(_ai_line(policy))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             _print("Stopped.")
+    return 0
+
+
+def cmd_import_account(args) -> int:
+    """Copy this setup's job database, packets and prefs into one ui account, once."""
+    email = args.email.strip().lower()
+    if "@" not in email:
+        _print(f"error: {args.email!r} isn't an email: give the account's sign-in email")
+        return 2
+    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
+    prefs, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
+    try:
+        copied = accounts.import_files(paths, _db_path(args), apply.applications_root(ROOT), prefs)
+    except accounts.AccountError as e:
+        _print(f"error: {e}")
+        return 1
+    _print(f"Copied into {email}'s account ({paths.folder}): {', '.join(copied)}.")
+    _print("The originals are untouched; delete them once the account looks right.")
     return 0
 
 
@@ -1392,10 +1360,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     w = sub.add_parser(
         "ui",
-        help="browse every command and your jobs in a local web page, with an Apply button each",
-        description="Serve a page on this computer only: every job-pipeline command, and the job "
-        "table with every property, best first. Apply builds a new job's packet with `job-pipeline "
-        "apply` in the background, one at a time; Open shows a built packet.",
+        help="serve each account its own jobs and profile in a web page, with Apply buttons",
+        description="Serve the page: each signed-in account's own job table with every "
+        "property, best first, and its profile. Apply builds a new job's packet with "
+        "`job-pipeline apply` in the background, one at a time; Open shows a built packet.",
     )
     w.add_argument(
         "--port",
@@ -1423,11 +1391,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="draft answers to the form's required essay questions into answers.md",
     )
-    w.add_argument("--db", help=DB_HELP)
-    w.add_argument("--prefs", help=PREFS_HELP)
     w.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
     w.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
     w.set_defaults(func=cmd_ui)
+
+    ia = sub.add_parser(
+        "import-account",
+        help="copy this setup's job database, packets and prefs into one ui account",
+        description="Copy the job database (--db), the applications folder and the prefs file "
+        "into the `job-pipeline ui` account that signs in with EMAIL, so it starts with them. "
+        "Run it once, before that account has jobs or packets of its own; the originals are "
+        "left as they are.",
+    )
+    ia.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
+    ia.add_argument("--db", help=DB_HELP)
+    ia.add_argument("--prefs", help=PREFS_HELP)
+    ia.set_defaults(func=cmd_import_account)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
