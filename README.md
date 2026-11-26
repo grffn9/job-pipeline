@@ -727,10 +727,11 @@ Quote each place in a `[ ]` list, or put one per line: YAML splits `[Burlington,
 comma.
 
 `filters.workplace` lists the ways of working you want: any of `remote`, `hybrid` and `onsite`
-(`on-site` and `in office` work too). A job is known to be onsite only when its board says so;
-it is remote or hybrid when its board says so or its location does ("Remote - US", "Hybrid -
-Boston, MA"). A job is dropped only when every one of its places is known and none is one you
-want; a job whose workplace isn't known is kept.
+(`on-site` and `in office` work too). A job's workplace is known when its board says so or its
+location does ("Remote - US", "Hybrid - Boston, MA", "Boston, MA (On-site)"); the board's field
+wins, and a place marked both hybrid and onsite counts as hybrid. A job is dropped only when
+every one of its places is known and none is one you want; a job whose workplace isn't known is
+kept.
 
 `rank` orders jobs by each key in turn, then by company, title and id:
 

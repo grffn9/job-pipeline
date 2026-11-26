@@ -209,6 +209,38 @@ def test_parse_hybrid(text, expected):
     assert all(p.hybrid and not p.remote for p in places)
 
 
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Boston, MA (On-site)", [("Boston", "MA", "US")]),
+        ("On-site - Boston, MA", [("Boston", "MA", "US")]),
+        ("Onsite - Boston, MA", [("Boston", "MA", "US")]),
+        ("Boston, MA (On site)", [("Boston", "MA", "US")]),
+        ("In office - Boston, MA", [("Boston", "MA", "US")]),
+        ("Boston, MA (In-Office)", [("Boston", "MA", "US")]),
+        ("Krakow, Poland (Onsite)", [("Krakow", "", "PL")]),
+    ],
+)
+def test_parse_onsite(text, expected):
+    places = parse(text)
+    assert where(text) == expected
+    assert all(p.onsite and not p.remote and not p.hybrid for p in places)
+
+
+def test_parse_unmarked_place_is_not_onsite():
+    assert not any(p.onsite for p in parse("Boston, MA"))
+
+
+def test_parse_onsite_or_shares_the_marker():
+    places = parse("Boston or Cambridge, MA (On-site)")
+    assert [(p.city, p.onsite) for p in places] == [("Boston", True), ("Cambridge", True)]
+    places = parse("Boston, MA (On-site) or Remote")
+    assert [(p.city, p.onsite, p.remote) for p in places] == [
+        ("Boston", True, False),
+        ("", False, True),
+    ]
+
+
 def test_parse_llm_hybrid_note_applies_to_the_whole_string():
     text = (
         "Merrimack, New Hampshire, United States; hybrid, with remote work considered within the"
@@ -630,6 +662,37 @@ def test_judge_workplace_filter_reason_defers_to_a_location_reason():
     prefs = Prefs(workplace=frozenset({"remote"}), filter_countries=frozenset({"US"}))
     verdict = judge(["Hybrid - London, UK", "Toronto, ON"], prefs)
     assert (verdict.keep, verdict.reason) == (False, "no location in US")
+
+
+@pytest.mark.parametrize("location", ["Boston, MA (On-site)", "On-site - Boston, MA"])
+def test_judge_workplace_filter_drops_an_onsite_marked_place(location):
+    verdict = judge([location], Prefs(workplace=frozenset({"remote"})))
+    assert (verdict.keep, verdict.reason) == (False, "onsite, not remote")
+
+
+def test_judge_workplace_filter_structured_workplace_beats_onsite_text():
+    remote_only = Prefs(workplace=frozenset({"remote"}))
+    assert judge(["Boston, MA (On-site)"], remote_only, workplace="remote").keep
+    onsite_only = Prefs(workplace=frozenset({"onsite"}))
+    verdict = judge(["Boston, MA (On-site)"], onsite_only, workplace="hybrid")
+    assert (verdict.keep, verdict.reason) == (False, "hybrid, not onsite")
+
+
+def test_judge_workplace_filter_onsite_and_hybrid_marks_count_as_hybrid():
+    location = "Boston, MA (Hybrid/On-site)"
+    assert judge([location], Prefs(workplace=frozenset({"hybrid"}))).keep
+    verdict = judge([location], Prefs(workplace=frozenset({"onsite"})))
+    assert (verdict.keep, verdict.reason) == (False, "hybrid, not onsite")
+
+
+def test_judge_onsite_mark_leaves_commute_ranking_unchanged():
+    prefs = Prefs(
+        commute=(("B", ("Bedford, NH",)), ("C", ("Bedford, MA",))),
+        hybrid_only=frozenset({"C"}),
+    )
+    assert judge(["Bedford, MA (On-site)"], prefs).bucket == "tier:C:onsite"
+    assert judge(["On-site - Bedford, NH"], prefs).bucket == "tier:B"
+    assert judge(["Bedford, MA (On-site)"], prefs).sort == judge(["Bedford, MA"], prefs).sort
 
 
 def test_judge_every_workplace_wanted_is_no_filter():
