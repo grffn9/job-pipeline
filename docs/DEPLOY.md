@@ -19,6 +19,11 @@ the untracked `.env` file.
 Set the team issuer to `https://your-team.cloudflareaccess.com`, put every allowed email in both the
 Access policy and `ALLOWED_EMAILS`, and start it:
 
+The container has no AI CLI, so the AI steps (company suggestions, job titles, commute tiers,
+scans) use API keys. Put at least one of `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in `.env`;
+those two can search the web, which company suggestions and commute tiers need. Compose passes
+them to the app; nothing else in `.env` reaches it unless `docker-compose.yml` names it.
+
 ```sh
 docker compose up -d
 docker compose logs -f app
