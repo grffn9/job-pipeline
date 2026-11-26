@@ -575,3 +575,22 @@ def test_finding_a_companys_job_board_is_the_first_pull_step():
             "state": "skipped", "source": None, "jobs": None,
             "message": "no job board on file yet",
         }  # fmt: skip
+
+
+def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.view()["unused_priorities"] == []
+    order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
+    view = store.answer("priorities", order)
+    assert view["unused_priorities"] == [
+        "Team and culture", "Benefits", "Career growth", "Work-life balance",
+        "Mission and impact", "Job security",
+    ]  # fmt: skip
+
+
+def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.synced() == {}
+    store.save_synced({"prefs": {"home": "Boston, MA"}})
+    store.answer("personal", BASICS)  # later saves keep it
+    assert Onboarding(tmp_path).synced() == {"prefs": {"home": "Boston, MA"}}
