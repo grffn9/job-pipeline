@@ -25,6 +25,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   never holds prompt text and also records each ui apply and scan run by account), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
+  `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table and

@@ -135,6 +135,12 @@ def test_a_draft_scores_the_benefits_the_posting_lists():
     assert manual.draft("", "Build agents.", None)[0].benefits == 0
 
 
+def test_a_draft_scores_the_growth_signals_the_posting_lists():
+    text = "Join our new grad program with a dedicated mentor and a learning stipend."
+    assert manual.draft("", text, None)[0].growth == 3
+    assert manual.draft("", "Join a growth-stage startup.", None)[0].growth == 0
+
+
 def test_no_text_means_no_ai_call():
     backend = FakeLLM({"company": "Acme"})
     job, _ = manual.draft("https://example.com/1", "", backend)

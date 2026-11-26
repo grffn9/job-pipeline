@@ -369,6 +369,15 @@ def test_survey_benefits_priority_ranks_by_the_benefits_key():
     assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
 
 
+def test_survey_growth_priority_ranks_by_the_growth_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["growth", "mission", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("growth", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["growth"] == "growth"
+
+
 ARDEN = Prefs(
     home="Arden, ME",
     commute=(("A", ("Arden, ME", "Ashford, ME")), ("C", ("Boston, MA",))),
@@ -738,11 +747,10 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == [
         "Team and culture",
-        "Career growth",
         "Work-life balance",
         "Mission and impact",
         "Job security",
-    ]  # fmt: skip: benefits ranks by the benefits key
+    ]  # fmt: skip: benefits and growth rank by their own keys
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):
