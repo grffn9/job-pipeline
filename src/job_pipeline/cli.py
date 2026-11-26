@@ -27,6 +27,7 @@ from . import (
     posting,
     prompts,
     rank,
+    router,
     ui,
 )
 from . import prefs as prefs_file
@@ -99,7 +100,7 @@ def cmd_scan(args) -> int:
         _print("Nothing to scan (all ticked? use --rescan or --only).")
         return 0
 
-    backend = None if args.llm == "none" else llm.Chain.parse(args.llm, args.model)
+    backend = None if args.llm == "none" else router.backend_for(args.llm, args.model)
     today = date.today().isoformat()
     run_dir = _runs_root() / today
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -395,9 +396,9 @@ def cmd_build_commute(args) -> int:
     """Draft the commute tier table around --home with a web-browsing LLM, into the prefs file."""
     if args.llm.strip().lower() == "none":
         raise llm.LLMError(
-            "build-commute looks up drive times on the web; use --llm with copilot or claude"
+            "build-commute looks up drive times on the web; use --llm auto, copilot or claude"
         )
-    chain = llm.Chain.parse(args.llm, args.model)
+    chain = router.backend_for(args.llm, args.model)
     path, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
     if path.exists() and not args.force:  # refuse before a slow web-browsing call
         try:
@@ -1029,18 +1030,17 @@ def cmd_ui(args) -> int:
         str(Path(args.companies).resolve()),
         "--sources",
         str(sources.resolve()),
+        # --llm and --model here pick the Apply agent; a scan routes each task itself.
         "--llm",
-        args.llm,
+        llm.DEFAULT_LLM,
         "--rescan",
         "--no-tick",
     ]
-    if args.model:
-        scan_args += ["--model", args.model]
     if args.prefs:
         scan_args += ["--prefs", str(Path(args.prefs).resolve())]
     # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers may browse; job titles need no web.
-    chain = llm.Chain.parse(llm.DEFAULT_CHAIN)
+    # commute tiers may browse; job titles need no web. Each goes to the best model here.
+    chain = router.Router.load()
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict) -> list[dict]:
@@ -1175,11 +1175,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--category", help="scan companies whose heading contains this text")
     s.add_argument(
         "--llm",
-        default=llm.DEFAULT_CHAIN,
-        help="LLM fallback order, comma-separated, each optionally name:model "
-        f"(default {llm.DEFAULT_CHAIN}; models {llm.DEFAULT_MODELS}), or 'none' for regex only",
+        default=llm.DEFAULT_LLM,
+        help="'auto' (default) sends each task to the best model set up here (see "
+        "ai_models.yaml); or a CLI fallback order, comma-separated, each optionally name:model "
+        f"(e.g. {llm.DEFAULT_CHAIN}; models {llm.DEFAULT_MODELS}); or 'none' for regex only",
     )
-    s.add_argument("--model", help="model for the first LLM in the chain")
+    s.add_argument("--model", help="model for the first LLM in an --llm chain")
     s.add_argument("--workers", type=int, default=4, help="companies scanned at once")
     s.add_argument("--rescan", action="store_true", help="include companies already ticked")
     s.add_argument("--dry-run", action="store_true", help="print matches; don't touch the database")
@@ -1286,10 +1287,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ad.add_argument(
         "--llm",
-        default=llm.POSTING_CHAIN,
-        help=f"AI that drafts the details (default {llm.POSTING_CHAIN}), or 'none'",
+        default=llm.DEFAULT_LLM,
+        help=f"AI that drafts the details: 'auto' (default), {llm.POSTING_CHAIN}, or 'none'",
     )
-    ad.add_argument("--model", help="model for the first LLM in the chain")
+    ad.add_argument("--model", help="model for the first LLM in an --llm chain")
     ad.add_argument(
         "--agent", default="claude", help="the agent that builds a packet: claude or copilot"
     )
@@ -1327,10 +1328,10 @@ def build_parser() -> argparse.ArgumentParser:
     bc.add_argument("--force", action="store_true", help="replace an existing commute table")
     bc.add_argument(
         "--llm",
-        default=llm.DEFAULT_CHAIN,
-        help=f"LLM fallback order (default {llm.DEFAULT_CHAIN}); needs copilot or claude",
+        default=llm.DEFAULT_LLM,
+        help="'auto' (default) or a CLI fallback order with copilot or claude",
     )
-    bc.add_argument("--model", help="model for the first LLM in the chain")
+    bc.add_argument("--model", help="model for the first LLM in an --llm chain")
     bc.add_argument("--prefs", help=PREFS_HELP)
     bc.set_defaults(func=cmd_build_commute)
 
