@@ -335,6 +335,8 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · submitted {r['submitted']}"
     if r.get("packet"):  # the folder `job-pipeline apply` built, inside the applications folder
         line += f" · packet {r['packet']}"
+    if r.get("ai_rule"):  # apply found a rule on applicants using AI; --top passes over it
+        line += " · AI rule"
     return line
 
 
@@ -517,8 +519,18 @@ def _fill_problem(args) -> str:
 
 def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
     """The best-ranked --top new jobs, passing over jobs the prefs filter out, jobs similar to
-    a better one and jobs past --max-per-company. A pick skipped later is not replaced."""
-    ranked = rank.rank_rows(db.list(args.company, args.category, status="new"), prefs)
+    a better one, jobs past --max-per-company and (unless --force) jobs apply skipped for a
+    rule on applicants using AI. A pick skipped later is not replaced."""
+    rows = db.list(args.company, args.category, status="new")
+    if not args.force and (ruled := sum(1 for r in rows if r["ai_rule"])):
+        jobs = "job whose posting has" if ruled == 1 else "jobs whose postings have"
+        them = "it" if ruled == 1 else "them"
+        _print(
+            f"Passed over {ruled} new {jobs} a rule on applicants using AI: "
+            f"--force builds {them} anyway."
+        )
+        rows = [r for r in rows if not r["ai_rule"]]
+    ranked = rank.rank_rows(rows, prefs)
     kept = [r for r in ranked if rank.verdict(r, prefs).keep]
     similar = rank.similar_to(kept)
     kept = [r for r in kept if r["id"] not in similar]

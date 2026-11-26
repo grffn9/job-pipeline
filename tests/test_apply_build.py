@@ -19,7 +19,7 @@ import pytest
 
 from job_pipeline import agent, apply, posting
 from job_pipeline.agent import AgentSpec, RunResult
-from job_pipeline.db import JobDB
+from job_pipeline.db import DBError, JobDB
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
 from job_pipeline.posting import Posting
@@ -599,9 +599,10 @@ def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
     assert out.status == "skipped"
     assert out.message == (
         'the posting has a rule on applicants using AI: "Use of AI: Did you use AI to apply?". '
-        "--force builds it anyway; `job-pipeline update 1 --status rejected` takes it off the list."
+        "--force builds it anyway; until then `apply --top` passes over it."
     )
     assert runner.prompts == [] and env.row()["status"] == "new"
+    assert env.row()["ai_rule"] == "Use of AI: Did you use AI to apply?"  # recorded for --top
     assert not (env.folder() / "resume").exists()
 
     out, runner = env.build(force=True)
@@ -614,6 +615,31 @@ def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     review = notes.split("## Review before you submit", 1)[1].split("\n## ", 1)[0]
     assert flag in review
+
+
+def test_the_recorded_ai_rule_follows_the_posting_as_it_reads_now(env):
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
+    out, _ = env.build()
+    assert out.status == "skipped" and env.row()["ai_rule"] == BAN
+
+    out, _ = env.build(force=True)  # built anyway: the rule is still there, and still recorded
+    assert out.status == "built" and env.row()["ai_rule"] == BAN
+
+    env.posting = Posting(POSTING, RESUME_FORM, "describe")
+    (env.folder() / "job_description.md").unlink()
+    out, _ = env.build(rebuild=True)  # the rule is gone from the posting: so is the record
+    assert out.status == "built" and env.row()["ai_rule"] == ""
+
+
+def test_a_skip_still_says_why_when_the_rule_cannot_be_recorded(env, monkeypatch):
+    def locked(self, job_id, rule):
+        raise DBError("Job database jobs.db is locked by another program")
+
+    monkeypatch.setattr(JobDB, "set_ai_rule", locked)
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
+    out, _ = env.build()
+    assert out.status == "skipped" and BAN in out.message
+    assert "couldn't record it, so `apply --top` picks it again: Job database" in out.message
 
 
 def test_an_unread_form_is_flagged_as_unchecked(env):

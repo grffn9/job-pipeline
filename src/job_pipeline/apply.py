@@ -839,12 +839,17 @@ class _Job:
         # The kept file and the posting as it reads now: a rule added since is caught either way.
         both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip()) if t))
         rule = ai_rule(both, [(f.label, f.description) for f in p.fields or []])
+        unrecorded = self._record_rule(rule or "")
         if rule and not self.opts.force:
             why = (
                 f'the posting has a rule on applicants using AI: "{rule}". --force builds it '
-                f"anyway; `job-pipeline update {self.id} --status rejected` takes it off the list."
+                "anyway; until then `apply --top` passes over it."
             )
+            if unrecorded:
+                why += f" (couldn't record it, so `apply --top` picks it again: {unrecorded})"
             return Outcome(self.id, "skipped", self.name, why)
+        if unrecorded:
+            self.flags.append(f"couldn't record the AI-rule check in the database: {unrecorded}")
         if rule:
             self.rule = rule
             self.flags.append(
@@ -882,6 +887,18 @@ class _Job:
                 pass  # the first notes.md stands; the outcome still carries every flag
         drafted = sum(1 for d in self.drafts or [] if d)
         return Outcome(self.id, "built", self.name, flags=self.flags, files=files, drafted=drafted)
+
+    def _record_rule(self, rule: str) -> str:
+        """Record the AI rule found now on the job's row ("" when there is none any more), so
+        `apply --top` passes over a job skipped for one. Written only when it changed. Why it
+        couldn't be recorded, or "" when it was (or needed no write)."""
+        if " ".join(rule.split()) == (self.row.get("ai_rule") or ""):
+            return ""
+        try:
+            self.db.set_ai_rule(self.id, rule)
+        except DBError as e:
+            return str(e)
+        return ""
 
     def _posting_text(self, p: posting.Posting) -> str:
         """The posting's text, saved as job_description.md. job-pipeline's own untouched copy is
