@@ -1858,6 +1858,59 @@ def test_a_prefs_file_with_its_own_values_is_kept_and_the_page_is_told(site):
     assert site.ws.prefs_path.read_text(encoding="utf-8") == "home: Arden, ME\n"
 
 
+def finish_with_a_kept_home(site) -> dict:
+    """Finish the survey over a prefs file whose own home differs: what the save answers."""
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.prefs_path.write_text("# mine\nhome: Arden, ME\ncomp_band: 7000\n", encoding="utf-8")
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    assert view["profile_sync"]["held"] == ["prefs.yaml"]
+    return view
+
+
+def test_using_the_answers_replaces_the_kept_values(site):
+    from job_pipeline.prefs import load_prefs
+
+    finish_with_a_kept_home(site)
+    site.ws.prefs = lambda: load_prefs(site.ws.prefs_path)  # as `job-pipeline ui` reads it
+    status, _, view = post(site, "/api/onboarding/use-answers", {})
+    assert status == 200 and view["complete"]
+    synced = view["profile_sync"]
+    assert (synced["written"], synced["held"], synced["error"]) == (["prefs.yaml"], [], "")
+    prefs = load_prefs(site.ws.prefs_path)
+    assert (prefs.home, prefs.comp_band) == ("Boston, MA", 7000)  # the person's other keys stay
+    assert "# mine" in site.ws.prefs_path.read_text(encoding="utf-8")
+    assert call(site, "GET", "/api/jobs")[0] == 200  # the table ranks from the new file
+    # the survey wrote it now, so a later save updates it without holding it again
+    _, _, again = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    assert again["profile_sync"]["held"] == []
+
+
+def test_using_the_answers_needs_the_page_token_and_a_finished_survey(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    status, _, _ = call(site, "POST", "/api/onboarding/use-answers", {})
+    assert status == 403  # no page token
+    status, _, body = post(site, "/api/onboarding/use-answers", {})
+    assert status == 409 and "finish" in body["error"]
+    assert not site.ws.prefs_path.exists()
+
+
+def test_using_the_answers_changes_only_the_signed_in_accounts_files(accounts_site):
+    paths = {}
+    for email, ws in accounts_site.spaces.items():
+        ws.prefs_path = ws.onboarding.folder.parent / "prefs.yaml"
+        ws.prefs_path.write_text("home: Arden, ME\n", encoding="utf-8")
+        set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
+        assert ws.sync_profile(ws.onboarding.view())["profile_sync"]["held"] == ["prefs.yaml"]
+        paths[email] = ws.prefs_path
+    status, _, view = as_user(accounts_site, "a@example.com", "POST",
+                              "/api/onboarding/use-answers", {})  # fmt: skip
+    assert status == 200 and view["profile_sync"]["written"] == ["prefs.yaml"]
+    assert "Boston, MA" in paths["a@example.com"].read_text(encoding="utf-8")
+    assert paths["b@example.com"].read_text(encoding="utf-8") == "home: Arden, ME\n"
+
+
 def test_an_unfinished_survey_writes_no_prefs(site):
     site.ws.prefs_path = site.tmp_path / "prefs.yaml"
     _, _, view = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
