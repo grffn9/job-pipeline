@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import benefits, comp, llm, match, posting
+from . import benefits, comp, growth, llm, match, posting
 from .apply import MIN_POSTING, is_web_link
 from .db import parse_date
 from .models import Job
@@ -64,6 +64,7 @@ def _with_rules(job: Job, text: str) -> Job:
     if pay := comp.choose(pays, [job.location] if job.location else []):
         job.pays, job.pay = pays, pay
     job.benefits = benefits.score(text)
+    job.growth = growth.score(text)
     return job
 
 
