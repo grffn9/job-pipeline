@@ -14,11 +14,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
+from . import culture, stability
 from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -75,17 +76,16 @@ V5_COLUMNS = {"ai_rule": "TEXT NOT NULL DEFAULT ''"}
 # Column added in version 6: how many kinds of benefit the posting lists, 0-3 (benefits.score;
 # 0 = it lists none, so no signal). Scans set it, and `scan --rescan` fills it for older rows.
 V6_COLUMNS = {"benefits": "INTEGER NOT NULL DEFAULT 0"}
-# Column added in version 7: whether the posting looks stable (1) or temporary (-1), 0 = no signal
+# Column added in version 7: what the posting shows of its team and culture, 0-3 (culture.read,
+# by the AI; 0 = no signal). AI scans set it, and `scan --rescan` fills it for older rows.
+V7_COLUMNS = {"culture": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 8: whether the posting looks stable (1) or temporary (-1), 0 = no signal
 # (stability.score). Scans set it, and `scan --rescan` fills it for older rows.
-V7_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
-ADDED_COLUMNS = {
-    **V2_COLUMNS,
-    **V3_COLUMNS,
-    **V4_COLUMNS,
-    **V5_COLUMNS,
-    **V6_COLUMNS,
-    **V7_COLUMNS,
-}  # in the order added
+V8_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
+ADDED_COLUMNS = {  # in the order added
+    **V2_COLUMNS, **V3_COLUMNS, **V4_COLUMNS, **V5_COLUMNS, **V6_COLUMNS, **V7_COLUMNS,
+    **V8_COLUMNS,
+}  # fmt: skip
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
 
@@ -175,7 +175,8 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["form_read"] = _count(rec.get("form_read")) > 0
     rec["essays"] = _count(rec.get("essays"))
     rec["benefits"] = _count(rec.get("benefits"))
-    rec["stability"] = _sign(rec.get("stability"))
+    rec["culture"] = culture.read(rec.get("culture"))
+    rec["stability"] = stability.read(rec.get("stability"))
     rec.setdefault("packet", "")
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
@@ -189,17 +190,6 @@ def _count(value) -> int:
         return max(int(value), 0)
     except ValueError:
         return 0
-
-
-def _sign(value) -> int:
-    """A stored -1/0/1 signal; other numbers read as their sign and anything else as 0."""
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
-        return 0
-    try:
-        n = int(value)
-    except ValueError:
-        return 0
-    return (n > 0) - (n < 0)
 
 
 @dataclass
@@ -269,7 +259,8 @@ def _merge(cur: dict, job: Job) -> dict:
         "pay": job.pay.to_dict() if job.pay else None,
         "clearance": job.clearance,
         "benefits": max(int(job.benefits), 0),
-        "stability": _sign(job.stability),
+        "culture": culture.read(job.culture),
+        "stability": stability.read(job.stability),
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
     }
@@ -587,7 +578,8 @@ class JobDB:
             pay=job.pay.to_dict() if job.pay else None,
             clearance=job.clearance,
             benefits=max(int(job.benefits), 0),
-            stability=_sign(job.stability),
+            culture=culture.read(job.culture),
+            stability=stability.read(job.stability),
             variants=[_variant(v) for v in job.variants],
         )
 

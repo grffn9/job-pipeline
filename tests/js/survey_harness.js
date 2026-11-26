@@ -136,6 +136,13 @@ async function main() {
   }
   const error = find("#survey-error");
   const q = find("#survey-q");
+  // The summary's rows, label to answer, when the summary is shown.
+  const summary = {};
+  for (const row of root.walk()) {
+    const dt = row.children.find((c) => c instanceof Node && c.tag === "dt");
+    const dd = row.children.find((c) => c instanceof Node && c.tag === "dd");
+    if (dt && dd) summary[dt.textContent] = dd.textContent;
+  }
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
@@ -161,6 +168,7 @@ async function main() {
       posted,
       scans,
       notes,
+      summary,
       buttons,
       reloads,
     }),

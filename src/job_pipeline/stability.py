@@ -63,6 +63,18 @@ def score(title: str | None, text: str | None, company: str | None = None) -> in
     return NO_SIGNAL
 
 
-def label(value: int) -> str:
+def read(value: object) -> int:
+    """A stored signal as STABLE, TEMPORARY or NO_SIGNAL: other numbers (or number text) read as
+    their sign, anything else as no signal."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return NO_SIGNAL
+    try:
+        n = int(value)
+    except ValueError:
+        return NO_SIGNAL
+    return (n > 0) - (n < 0)
+
+
+def label(value: object) -> str:
     """The signal as a word: "Stable", "Temporary", or "" for no signal."""
-    return _LABELS.get(value, "")
+    return _LABELS.get(read(value), "")

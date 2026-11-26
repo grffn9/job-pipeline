@@ -25,6 +25,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   never holds prompt text and also records each ui apply and scan run by account), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
+  `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key),
   `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
@@ -58,7 +59,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   applicant.yaml from the answers (`prefs from-survey`, and the ui once the survey is complete),
   keeping keys and comments and holding a file whose own values differ unless `--force`.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
-  helpers), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  helpers; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
+  which also drafts the skipped cover letter template once), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).

@@ -1,12 +1,12 @@
-"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, stability), shared by
-scan and list."""
+"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, stability),
+shared by scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import benefits, dedup, location
+from . import benefits, culture, dedup, location, stability
 from .comp import Pay
 from .db import norm, parse_date
 from .models import CATEGORIES, Job
@@ -55,6 +55,7 @@ def record(job: Job) -> dict:
         "pay": job.pay.to_dict() if job.pay else None,
         "clearance": job.clearance,
         "benefits": job.benefits,
+        "culture": job.culture,
         "stability": job.stability,
         "variants": [dict(v) for v in job.variants],
     }
@@ -91,15 +92,6 @@ def _benefits(rec: dict) -> int:
     if isinstance(value, bool):
         return 0
     return min(max(_int(value), 0), benefits.MAX_SCORE)
-
-
-def _stability(rec: dict) -> int:
-    """The row's stored stability signal: 1 stable, -1 temporary, 0 no signal (or an odd value)."""
-    value = rec.get("stability")
-    if isinstance(value, bool):
-        return 0
-    n = _int(value)
-    return (n > 0) - (n < 0)
 
 
 def _effort(rec: dict) -> int:
@@ -180,8 +172,10 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(_effort(rec))
         elif key == "benefits":
             parts.append(-(_benefits(rec) or NEUTRAL_BENEFITS))
+        elif key == "culture":  # no signal (0) ranks with the ordinary postings
+            parts.append(-(culture.read(rec.get("culture")) or culture.NEUTRAL))
         elif key == "stability":  # stable first, temporary last, no signal between
-            parts.append(-_stability(rec))
+            parts.append(-stability.read(rec.get("stability")))
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 

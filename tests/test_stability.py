@@ -71,3 +71,12 @@ def test_labels_name_each_signal():
     assert stability.label(1) == "Stable"
     assert stability.label(-1) == "Temporary"
     assert stability.label(0) == ""
+
+
+@pytest.mark.parametrize(
+    "stored, read", [(1, 1), (-1, -1), (0, 0), (5, 1), (-9, -1), ("1", 1), ("-1", -1),
+                     ("lots", 0), (None, 0), (True, 0), (1.5, 0)]
+)  # fmt: skip
+def test_read_takes_a_stored_value_as_its_sign_or_no_signal(stored, read):
+    assert stability.read(stored) == read
+    assert stability.label(stored) == {1: "Stable", -1: "Temporary", 0: ""}[read]

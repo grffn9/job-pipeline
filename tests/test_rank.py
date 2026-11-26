@@ -522,6 +522,37 @@ def test_record_carries_the_benefits_score():
     assert record(Job("Acme", "AI Engineer", "u"))["benefits"] == 0
 
 
+def test_a_better_culture_ranks_first_and_no_signal_ranks_as_ordinary():
+    rows = [
+        row("Acme", culture=1),
+        row("Beta", culture=0),
+        row("Cora", culture=3),
+        row("Dora", culture=2),
+        row("Eve"),  # a row from before culture was stored: no culture key
+    ]
+    assert order(rows, prefs("culture")) == ["Cora", "Beta", "Dora", "Eve", "Acme"]
+
+
+@pytest.mark.parametrize("odd", ["lots", None, -2, 9, True, 2.5])
+def test_odd_stored_culture_counts_as_no_signal(odd):
+    rows = [row("Acme", culture=1), row("Beta", culture=odd), row("Cora", culture=3)]
+    assert order(rows, prefs("culture")) == ["Cora", "Beta", "Acme"]
+
+
+def test_culture_ranks_after_the_keys_before_it():
+    rows = [
+        row("Acme", culture=3, category="ML Engineer"),
+        row("Beta", culture=1, category="FDE"),
+    ]
+    assert order(rows, prefs("fde", "culture")) == ["Beta", "Acme"]
+    assert order(rows, prefs("culture", "fde")) == ["Acme", "Beta"]
+
+
+def test_record_carries_the_culture_score():
+    assert record(Job("Acme", "AI Engineer", "u", culture=3))["culture"] == 3
+    assert record(Job("Acme", "AI Engineer", "u"))["culture"] == 0
+
+
 def test_stable_jobs_rank_first_and_temporary_ones_last():
     rows = [row("Acme", stability=-1), row("Beta", stability=1), row("Cora", stability=0)]
     assert order(rows, prefs("stability")) == ["Beta", "Cora", "Acme"]

@@ -339,15 +339,92 @@ def test_an_upload_is_saved_under_the_steps_own_name_and_replaces_the_last(tmp_p
     assert sorted(p.name for p in tmp_path.iterdir()) == ["answers.json", "resume.pdf"]
 
 
-def test_uploaded_resume_is_made_available_to_the_packet_builder(tmp_path):
-    store = Onboarding(tmp_path)
+# --- the templates as a packet's resume sources ---
+
+
+def test_an_uploaded_docx_resume_becomes_the_packets_layout_template(tmp_path):
+    store = Onboarding(tmp_path / "survey")
     store.save_file("resume", "cv.docx", DOCX)
     store.answer("titles", ["AI Engineer"])
-    sources = store.resume_dir()
-    assert (sources / "resume.docx").read_bytes() == DOCX
-    assert json.loads((sources / "setup-answers.json").read_text(encoding="utf-8")) == {
+    dest = tmp_path / "packet" / "resume"
+    assert store.copy_sources(dest) == {"resume": "template.docx", "letter": None}
+    assert (dest / "template.docx").read_bytes() == DOCX  # the name tailor-resume keeps as layout
+    assert json.loads((dest / "setup-answers.json").read_text(encoding="utf-8")) == {
         "titles": ["AI Engineer"]
     }
+    assert sorted(p.name for p in dest.iterdir()) == ["setup-answers.json", "template.docx"]
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "copied"),
+    [
+        ("cv.pdf", PDF, "resume.pdf"),
+        ("cv.md", b"# Ada", "resume.md"),
+        ("cv.txt", b"Ada", "resume.txt"),
+    ],
+)
+def test_any_other_resume_is_copied_as_content_not_as_a_layout(tmp_path, name, data, copied):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", name, data)
+    dest = tmp_path / "resume"
+    assert store.copy_sources(dest)["resume"] == copied
+    assert (dest / copied).read_bytes() == data and not (dest / "template.docx").exists()
+
+
+def test_an_uploaded_cover_letter_is_copied_as_the_letter_template(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    store.save_file("cover_letter", "Letter.PDF", PDF)
+    dest = tmp_path / "resume"
+    assert store.copy_sources(dest)["letter"] == "cover_letter_template.pdf"
+    assert (dest / "cover_letter_template.pdf").read_bytes() == PDF
+    assert not store.needs_letter_draft()
+
+
+def test_the_survey_has_no_sources_without_a_resume_file(tmp_path):
+    store = Onboarding(tmp_path)
+    assert not store.has_resume()
+    with pytest.raises(OnboardingError, match="upload a resume"):
+        store.copy_sources(tmp_path / "dest")
+    store.save_file("resume", "cv.docx", DOCX)
+    assert store.has_resume()
+    (tmp_path / "resume.docx").unlink()  # deleted by hand
+    assert not store.has_resume()
+
+
+def test_a_skipped_cover_letter_is_drafted_once_then_used_and_shown(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    assert not store.needs_letter_draft()  # not asked yet: not skipped
+    store.skip("cover_letter")
+    assert store.needs_letter_draft() and store.view()["letter_drafted"] is False
+    assert store.save_letter_draft(DOCX) is True
+    assert (tmp_path / "survey" / "cover_letter.docx").read_bytes() == DOCX
+    assert not store.needs_letter_draft()
+    assert store.view()["letter_drafted"] is True
+    assert store.view()["answers"]["cover_letter"] is None  # still the person's own answer
+    dest = tmp_path / "resume"
+    assert store.copy_sources(dest)["letter"] == "cover_letter_template.docx"
+    assert (dest / "cover_letter_template.docx").read_bytes() == DOCX
+
+
+def test_a_letter_draft_never_replaces_a_template_uploaded_meanwhile(tmp_path):
+    store = Onboarding(tmp_path)
+    store.skip("cover_letter")
+    assert store.needs_letter_draft()
+    store.save_file("cover_letter", "mine.docx", DOCX + b"mine")  # while the draft ran
+    assert store.save_letter_draft(DOCX) is False
+    assert (tmp_path / "cover_letter.docx").read_bytes() == DOCX + b"mine"
+    assert store.view()["letter_drafted"] is False
+
+
+def test_uploading_a_cover_letter_replaces_the_draft(tmp_path):
+    store = Onboarding(tmp_path)
+    store.skip("cover_letter")
+    store.save_letter_draft(DOCX)
+    store.save_file("cover_letter", "mine.pdf", PDF)
+    assert not (tmp_path / "cover_letter.docx").exists()
+    assert store.view()["letter_drafted"] is False
 
 
 def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
@@ -359,14 +436,13 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
     assert prefs.home == "Boston, MA"
 
 
-def test_survey_benefits_priority_ranks_by_the_benefits_key():
+def test_survey_culture_priority_ranks_by_the_culture_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["mission", "benefits", "pay"], "personal": BASICS},
+        {"priorities": ["culture", "mission", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("benefits", "comp", "fde")
-    assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
-    assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
+    assert prefs.rank == ("culture", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["culture"] == "culture"
 
 
 def test_survey_job_security_priority_ranks_by_the_stability_key():
@@ -376,6 +452,16 @@ def test_survey_job_security_priority_ranks_by_the_stability_key():
     )
     assert prefs.rank == ("stability", "comp", "fde")
     assert onboarding.PRIORITY_RANK["stability"] == "stability"
+
+
+def test_survey_benefits_priority_ranks_by_the_benefits_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["mission", "benefits", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("benefits", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
+    assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
 
 
 ARDEN = Prefs(
@@ -746,11 +832,10 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == [
-        "Team and culture",
         "Career growth",
         "Work-life balance",
         "Mission and impact",
-    ]  # fmt: skip: benefits and job security rank by their own keys
+    ]  # fmt: skip: benefits, culture and job security rank by their own keys
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):

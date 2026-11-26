@@ -600,7 +600,7 @@ def test_from_survey_writes_prefs_and_the_applicant_profile(tmp_path, capsys):
     survey_in(tmp_path / "onboarding")
     assert from_survey(tmp_path) == 0
     assert load_prefs(tmp_path / "prefs.yaml").rank == (
-        "comp", "location", "benefits", "stability", "fde"
+        "comp", "location", "benefits", "stability", "culture", "fde",
     )  # fmt: skip
     assert "github: https://github.com/ada" in (tmp_path / "applicant.yaml").read_text("utf-8")
     out = capsys.readouterr().out
@@ -670,6 +670,7 @@ def test_tests_never_resolve_paths_against_the_real_project():
         "PROMPTS_DIR",
         "JOB_PIPELINE_RESUME_DIR",
         "JOB_PIPELINE_APPLICATIONS",
+        "JOB_PIPELINE_ONBOARDING",
     ):
         assert var not in os.environ, var
     for path in (apply.applications_root(cli.ROOT), apply.resume_root(cli.ROOT)):
@@ -940,6 +941,53 @@ def test_apply_needs_the_resume_folder_before_building(applying, monkeypatch, ca
         in out
     )
     assert applying.built == []
+
+
+def setup_survey(folder: Path):
+    from job_pipeline.onboarding import Onboarding
+
+    store = Onboarding(folder)
+    store.save_file("resume", "My CV.docx", b"PK\x03\x04" + bytes(60))
+    return store
+
+
+def test_apply_builds_from_the_setup_survey_when_there_is_no_resume_folder(
+    applying, monkeypatch, capsys
+):
+    from job_pipeline import apply
+
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
+    store = setup_survey(applying.tmp / "survey")
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
+    assert run_apply(applying, "1") == 0
+    out = capsys.readouterr().out
+    assert apply.sources_line(applying.tmp / "nope", store) + "\n" in out
+    assert "Resume sources: your Setup resume, My CV.docx (as the layout)" in out
+    assert applying.built[0].survey.folder == store.folder
+
+    assert run_apply(applying, "2", "--dry-run") == 0
+    assert "Resume sources: your Setup resume, My CV.docx" in capsys.readouterr().out
+
+
+def test_apply_with_a_survey_but_no_resume_anywhere_asks_for_one_in_setup(
+    applying, monkeypatch, capsys
+):
+    from job_pipeline.onboarding import Onboarding
+
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
+    Onboarding(applying.tmp / "survey").skip("cover_letter")  # answers, no resume
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(applying.tmp / "survey"))
+    assert run_apply(applying, "1") == 2
+    assert "error: no resume to build from: upload one in Setup" in capsys.readouterr().out
+    assert applying.built == []
+
+
+def test_apply_your_own_resume_folder_wins_over_the_survey(applying, monkeypatch, capsys):
+    store = setup_survey(applying.tmp / "survey")
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
+    assert run_apply(applying, "1") == 0
+    assert f"Resume sources: {applying.tmp / 'resume'}\n" in capsys.readouterr().out
+    assert applying.built[0].survey is None
 
 
 def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):
@@ -1643,8 +1691,8 @@ def test_apply_builds_into_the_accounts_packets_from_its_uploaded_resume(applyin
     (kw,) = applying.built
     assert kw.row["url"] == "https://acme/1"
     assert kw.applications == pat.applications
-    assert kw.resume_dir == pat.onboarding / "resume"
-    assert (pat.onboarding / "resume" / "resume.docx").is_file()
+    assert kw.resume_dir == pat.resume  # its own resume/, never the server's
+    assert kw.survey.folder == pat.onboarding  # which it hasn't got: so its Setup uploads
     assert os.environ["JOB_PIPELINE_RESUME_DIR"] == str(applying.tmp / "resume")  # restored
 
 
@@ -1653,7 +1701,7 @@ def test_apply_for_an_account_without_a_resume_builds_nothing(applying, capsys):
     sources = str(applying.tmp / "sources.yaml")
     assert cli.main(["apply", "1", "--account", "pat@example.com", "--sources", sources]) == 2
     out = capsys.readouterr().out
-    assert "upload a resume in Setup" in out and "resume folder not found" in out
+    assert "no resume to build from: upload one in Setup" in out
     assert applying.built == []
 
 
