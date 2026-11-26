@@ -545,6 +545,73 @@ def test_build_commute_needs_a_web_browsing_llm(tmp_path, capsys, chain):
     assert not path.exists()
 
 
+SURVEY_BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston",
+                 "state": "MA"}  # fmt: skip
+
+
+def survey_in(folder):
+    from job_pipeline.onboarding import Onboarding
+
+    store = Onboarding(folder)
+    store.answer("personal", SURVEY_BASICS)
+    store.answer("links", {"github": "https://github.com/ada"})
+    store.answer("priorities", ["pay", "location", "benefits", "growth", "balance", "mission",
+                                "stability", "culture"])  # fmt: skip
+    return store
+
+
+def from_survey(tmp_path, *extra):
+    return cli.main(["prefs", "from-survey", "--survey", str(tmp_path / "onboarding"),
+                     "--prefs", str(tmp_path / "prefs.yaml"),
+                     "--applicant", str(tmp_path / "applicant.yaml"), *extra])  # fmt: skip
+
+
+def test_from_survey_writes_prefs_and_the_applicant_profile(tmp_path, capsys):
+    survey_in(tmp_path / "onboarding")
+    assert from_survey(tmp_path) == 0
+    assert load_prefs(tmp_path / "prefs.yaml").rank == ("comp", "location", "fde")
+    assert "github: https://github.com/ada" in (tmp_path / "applicant.yaml").read_text("utf-8")
+    out = capsys.readouterr().out
+    assert "home: (not set) -> Boston, MA" in out
+    assert "Not used to rank jobs yet: Benefits, Career growth" in out
+
+
+def test_from_survey_holds_a_file_whose_values_differ_until_force(tmp_path, capsys):
+    survey_in(tmp_path / "onboarding")
+    prefs = tmp_path / "prefs.yaml"
+    prefs.write_text("home: Arden, ME\n", encoding="utf-8")
+    assert from_survey(tmp_path) == 1
+    out = capsys.readouterr().out
+    assert "home: Arden, ME -> Boston, MA" in out and "--force" in out
+    assert prefs.read_text(encoding="utf-8") == "home: Arden, ME\n"
+    assert from_survey(tmp_path, "--force") == 0
+    assert load_prefs(prefs).home == "Boston, MA"
+
+
+def test_from_survey_dry_run_writes_nothing(tmp_path, capsys):
+    survey_in(tmp_path / "onboarding")
+    assert from_survey(tmp_path, "--dry-run") == 0
+    assert "Would change" in capsys.readouterr().out
+    assert not (tmp_path / "prefs.yaml").exists() and not (tmp_path / "applicant.yaml").exists()
+
+
+def test_from_survey_for_an_account_uses_its_own_files(tmp_path, monkeypatch, capsys):
+    from job_pipeline import accounts, onboarding
+
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    paths = accounts.own_paths(onboarding.profiles_folder(tmp_path), {"email": "ada@example.com"})
+    survey_in(paths.onboarding)
+    assert cli.main(["prefs", "from-survey", "--email", "Ada@Example.com"]) == 0
+    assert load_prefs(paths.prefs).home == "Boston, MA"
+    assert paths.applicant.exists()
+
+
+def test_from_survey_without_answers_says_so(tmp_path, capsys):
+    assert from_survey(tmp_path) == 2
+    assert "no survey answers" in capsys.readouterr().out
+    assert not (tmp_path / "prefs.yaml").exists()
+
+
 def test_report_lists_a_clearance_filtered_match_once(tmp_path):
     fde = Job("Acme", "Forward Deployed Engineer", "https://acme/1", category="FDE")
     other = Job("Acme", "ML Engineer, Tools", "https://acme/2", reason="not entry level")
@@ -939,6 +1006,37 @@ def test_apply_passes_the_options_through(applying):
     assert opts.essays
     assert run_apply(applying, "2") == 0
     assert applying.built[1].opts.essays is False
+
+
+def test_apply_essays_only_redrafts_a_ready_jobs_essays_without_rebuild(applying, capsys):
+    with JobDB(applying.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")
+    assert run_apply(applying, "1", "2", "--essays-only") == 0
+    assert [b.row["id"] for b in applying.built] == [1, 2]  # a new job's failed build too
+    opts = applying.built[0].opts
+    assert opts.essays_only and not opts.rebuild
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["1", "--essays-only", "--rebuild"], "--essays-only keeps the resume and letter"),
+        (["--top", "2", "--essays-only"], "--essays-only redrafts the essays of jobs you name"),
+    ],
+)
+def test_apply_essays_only_refuses_rebuild_and_top(applying, capsys, argv, message):
+    assert run_apply(applying, *argv) == 2
+    assert message in capsys.readouterr().out and applying.built == []
+
+
+def test_apply_dry_run_says_essays_only_redrafts_the_essays(applying, capsys):
+    with JobDB(applying.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")
+    assert run_apply(applying, "1", "--essays-only", "--dry-run") == 0
+    out = capsys.readouterr().out
+    line = "  #1 Acme — ML Engineer -> 1_Acme_MLEngineer (essays only, reusing its documents)"
+    assert line in out
+    assert applying.built == []
 
 
 def test_add_takes_the_packet_flags_too():

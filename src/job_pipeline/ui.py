@@ -29,7 +29,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import accounts, apply, rank
+from . import accounts, apply, from_survey, rank
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -362,6 +362,7 @@ MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD
 DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before closing (_drain)
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
+NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
 STATIC = {  # path -> (file in ui_files, content type)
@@ -396,9 +397,26 @@ class Workspace:
     database: str = ""  # shown on the page
     scan_run: ScanRun | None = None
     ai: bool = True  # whether it may use the server's AI account (accounts.Policy)
+    # The prefs file and applicant profile a finished survey fills in (from_survey.sync);
+    # None: the survey fills neither.
+    prefs_path: Path | None = None
+    applicant_path: Path | None = None
 
     def apply_command(self) -> str:
         return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
+
+    def sync_profile(self, view: dict) -> dict:
+        """Once the survey is complete, fill the prefs file and applicant profile from it,
+        keeping values the person wrote themselves; view plus "profile_sync", how that went."""
+        if not view.get("complete") or self.prefs_path is None:
+            return view
+        try:
+            outcome = from_survey.sync(self.onboarding, self.prefs_path, self.applicant_path)
+            synced = outcome.view() | {"error": ""}
+        except (ValueError, OSError) as e:  # a file that can't be read: shown, nothing written
+            synced = {"written": [], "held": [], "changes": [], "notes": [],
+                      "unused": [], "error": f"couldn't update your preferences: {e}"}  # fmt: skip
+        return view | {"profile_sync": synced}
 
 
 class Workspaces:
@@ -587,6 +605,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._onboarding().view())
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
+        elif path == "/api/onboarding/commute":
+            self._json(self._commute(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
         elif path == "/api/scan":
@@ -625,7 +645,7 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self, path: str) -> None:
         self._check_caller()
         if path.startswith(UPLOAD_PATH):
-            self._json(self._upload(path.removeprefix(UPLOAD_PATH)))
+            self._json(self._ws().sync_profile(self._upload(path.removeprefix(UPLOAD_PATH))))
             return
         body = self._body()
         if path == "/api/apply":
@@ -637,13 +657,15 @@ class Handler(BaseHTTPRequestHandler):
             view = self._onboarding().answer(step_id, body.get("value"))
             if step_id == "personal":
                 self._draft_commute(self._onboarding())
-            self._json(view)
+            self._json(self._ws().sync_profile(view))
         elif path == "/api/onboarding/skip":
-            self._json(self._onboarding().skip(self._step(body)))
+            self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
         elif path == "/api/onboarding/companies":
             self._json(self._suggest(), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/titles":
             self._json(self._titles())
+        elif path == "/api/onboarding/commute":
+            self._json(self._redraft_commute(), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/pull":
             self._json(self._pull(), HTTPStatus.ACCEPTED)
         elif path == "/api/scan":
@@ -675,15 +697,20 @@ class Handler(BaseHTTPRequestHandler):
     def _onboarding(self) -> survey.Onboarding:
         return self._ws().onboarding
 
+    def _no_ai(self, what: str) -> str:
+        """Why this account can't do what (it would spend the server's AI account), or ""."""
+        if self._ws().ai:
+            return ""
+        who = accounts.identity(self._user() or {})
+        return (
+            f"{what} uses the server's AI account, which {who} isn't allowed to use: "
+            f"ask whoever runs this server to add you to {accounts.AI_VAR}"
+        )
+
     def _need_ai(self, what: str) -> None:
         """Refuse what would spend the server's AI account for an account not allowed to."""
-        if not self._ws().ai:
-            who = accounts.identity(self._user() or {})
-            raise _Refused(
-                HTTPStatus.FORBIDDEN,
-                f"{what} uses the server's AI account, which {who} isn't allowed to use: "
-                f"ask whoever runs this server to add you to {accounts.AI_VAR}",
-            )
+        if reason := self._no_ai(what):
+            raise _Refused(HTTPStatus.FORBIDDEN, reason)
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -784,14 +811,53 @@ class Handler(BaseHTTPRequestHandler):
             drafted = store.save_titles(new)["titles_suggested"]
         return {"titles": survey.titles_for(fields, drafted), "titles_suggested": drafted}
 
-    def _draft_commute(self, store: survey.Onboarding) -> None:
+    def _redraft_commute(self) -> dict:
+        """Draft the commute tiers around the saved home again (Try again), whatever the last
+        draft was; no answer changes. A draft already running carries on instead."""
+        store = self._onboarding()
+        if not survey.home(store.answers()):
+            raise _Refused(HTTPStatus.CONFLICT, "answer the basics (your city and state) first")
+        self._need_ai("Drafting commute tiers")
+        if self.app.draft_commute is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_COMMUTE_DRAFTER)
+        self._draft_commute(store, again=True)
+        return self._commute(store)
+
+    def _commute(self, store: survey.Onboarding) -> dict:
+        """Where the commute tiers around the saved home stand: none (no home yet), drafting,
+        ready (with each tier's size), failed (with why), idle (not drafted for this home) or
+        unavailable (this account can't use the AI that drafts them)."""
+        place = survey.home(store.answers())
+        shown = {"state": "none", "home": place, "sizes": {}, "error": ""}
+        if not place:
+            return shown
+        with self.app._drafting_lock:
+            drafting = (str(store.folder), place) in self.app._drafting
+        saved = store.commute() or {}
+        tiers = saved.get("tiers")
+        if drafting:
+            return shown | {"state": "drafting"}
+        if saved.get("home") == place and isinstance(tiers, dict) and tiers:
+            sizes = {str(n): len(ps) for n, ps in tiers.items() if isinstance(ps, list)}
+            return shown | {"state": "ready", "sizes": sizes}
+        if saved.get("home") == place and saved.get("error"):
+            return shown | {"state": "failed", "error": str(saved["error"])}
+        if reason := self._no_ai("Drafting commute tiers"):
+            return shown | {"state": "unavailable", "error": reason}
+        if self.app.draft_commute is None:
+            return shown | {"state": "unavailable", "error": NO_COMMUTE_DRAFTER}
+        return shown | {"state": "idle"}
+
+    def _draft_commute(self, store: survey.Onboarding, again: bool = False) -> None:
         """Draft commute tiers around the basics' home in the background, unless they are
-        drafted (or being drafted) for that home already. The jobs table ranks by them."""
+        being drafted for that home already, or (unless again) drafted for it already. The jobs
+        table ranks by them."""
         draft = self.app.draft_commute if self._ws().ai else None
         answers = store.answers()
         place = survey.home(answers)
         saved = store.commute() or {}
-        if draft is None or not place or (saved.get("home") == place and saved.get("tiers")):
+        drafted = saved.get("home") == place and saved.get("tiers")
+        if draft is None or not place or (drafted and not again):
             return
         key = (str(store.folder), place)
         with self.app._drafting_lock:
@@ -799,12 +865,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.app._drafting.add(key)
         query = survey.home(answers, with_zip=True)
+        ws = self._ws()
 
         def work() -> None:
             try:
-                store.save_commute(place, tiers=draft(query))
+                view = store.save_commute(place, tiers=draft(query))
             except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
                 store.save_commute(place, error=str(e) or type(e).__name__)
+            else:
+                ws.sync_profile(view)  # a finished survey's prefs get the tiers too
             finally:
                 with self.app._drafting_lock:
                     self.app._drafting.discard(key)

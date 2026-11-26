@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -299,7 +300,7 @@ def _read_text(path: Path) -> str:
     try:
         return path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
-        raise PrefsError(f"Can't read prefs file {path}: {e}") from e
+        raise PrefsError(f"Can't read {path}: {e}") from e
 
 
 def _parse_yaml(text: str, path: Path) -> object:
@@ -337,11 +338,11 @@ def _dump(data: dict) -> str:
 _TOP_KEY = re.compile(r"([A-Za-z_][\w-]*)\s*:(?:\s|$)")
 
 
-def _splice(text: str, blocks: dict[str, str]) -> str:
+def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
     """Replace these top-level keys' blocks in YAML text, leaving every other line, comments
     included, as it is; comments directly above a key stay with that key. A key the file
     lacks goes right after the one before it in `blocks`, else right above the one after it,
-    else above the file's first key, else at the end."""
+    else above the file's first key (at_end: after its last), else at the end."""
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
@@ -366,7 +367,8 @@ def _splice(text: str, blocks: dict[str, str]) -> str:
             continue
         before = [spans[k][1] for k in keys[:n] if k in spans]
         after = [above(spans[k][0]) for k in keys[n + 1 :] if k in spans]
-        at = (before[-1:] or after[:1] or [above(starts[0][0]) if starts else len(lines)])[0]
+        first = above(starts[0][0]) if starts and not at_end else len(lines)
+        at = (before[-1:] or after[:1] or [first])[0]
         if edits and edits[-1][:2] == (at, at):  # several missing keys in a row: keep order
             edits[-1] = (at, at, edits[-1][2] + blocks[key])
         else:
@@ -382,32 +384,59 @@ def dump_commute(path: Path, home: str, tiers: dict[str, list[str]], force: bool
     """Write home and the commute tier table into a prefs file, keeping every other key (and
     its comments). Refuses to replace an existing commute table unless force. The result is
     validated before anything is written, and written atomically."""
+    data = read_mapping(path)
+    if data.get("commute") and not force:
+        raise PrefsError(f"{path.name} already has a commute table; use --force to replace it")
+    checked = _parse_named(
+        {"home": home, "commute": tiers} | _without(data, "home", "commute"), path
+    )
+    clean = {"home": checked.home, "commute": {n: list(ps) for n, ps in checked.commute}}
+    write_keys(path, clean, lambda merged: _parse_named(merged, path))
+
+
+def _without(data: dict, *keys: str) -> dict:
+    return {k: v for k, v in data.items() if k not in keys}
+
+
+def _file_text(path: Path) -> tuple[str, str, str]:
+    """The file's text with "\\n" line endings, plus the byte-order mark and line ending it had
+    ("" and "\\n" for a missing file), so a rewrite keeps them."""
     text = _read_text(path) if path.exists() else ""
     bom = "﻿" if text.startswith("﻿") else ""  # Notepad / PowerShell 5.1 add one
     text = text.removeprefix(bom)
     newline = "\r\n" if "\r\n" in text else "\n"
-    text = text.replace("\r\n", "\n")
+    return text.replace("\r\n", "\n"), bom, newline
+
+
+def read_mapping(path: Path) -> dict:
+    """A YAML file's top-level mapping as written ({} for a missing or empty file);
+    PrefsError for one that isn't valid YAML or isn't a mapping."""
+    text, _, _ = _file_text(path)
     data = _parse_yaml(text, path) if text.strip() else None
     if data is None:
-        data = {}
+        return {}
     if not isinstance(data, dict):
-        raise PrefsError(f"{path.name}: prefs must be a YAML mapping")
-    if data.get("commute") and not force:
-        raise PrefsError(f"{path.name} already has a commute table; use --force to replace it")
+        raise PrefsError(f"{path.name} must be a YAML mapping")
+    return data
 
-    merged = {"home": home, "commute": tiers}
-    merged |= {k: v for k, v in data.items() if k not in merged}
-    checked = _parse_named(merged, path)
-    clean = {"home": checked.home, "commute": {n: list(ps) for n, ps in checked.commute}}
-    blocks = {k: _dump({k: v}) for k, v in clean.items()}
 
-    new_text = _splice(text, blocks)
+def write_keys(
+    path: Path, values: dict, check: Callable[[dict], object], at_end: bool = False
+) -> None:
+    """Set these top-level keys in the YAML file at path (made if missing), keeping every other
+    key and its comments; a key it lacks goes above its first key (at_end: after its last).
+    check(the whole new mapping) raises on one that doesn't make sense, and then nothing is
+    written. Written atomically."""
+    text, bom, newline = _file_text(path)
+    data = read_mapping(path)
+    check(data | values)
+    new_text = _splice(text, {k: _dump({k: v}) for k, v in values.items()}, at_end)
     try:
-        ok = yaml.load(new_text, Loader=_Loader) == data | clean
+        ok = yaml.load(new_text, Loader=_Loader) == data | values
     except yaml.YAMLError:
         ok = False
     if not ok:  # a layout the splice can't handle (flow style, anchors...): plain dump
-        new_text = _dump(clean | {k: v for k, v in data.items() if k not in clean})
+        new_text = _dump(values | _without(data, *values))
     _write_atomic(path, bom + new_text.replace("\n", newline))
 
 
