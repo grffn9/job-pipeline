@@ -1,12 +1,12 @@
-"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, mission),
-shared by scan and list."""
+"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
+mission), shared by scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import benefits, culture, dedup, llm, location
+from . import benefits, culture, dedup, growth, llm, location
 from .comp import Pay
 from .db import norm, parse_date
 from .models import CATEGORIES, Job
@@ -27,6 +27,8 @@ MAX_ESSAY_EFFORT = 4
 # Where a job with no benefits signal (score 0: the posting lists none) ranks: midway between the
 # scores a posting can earn (1 to benefits.MAX_SCORE), so silence neither helps nor sinks it.
 NEUTRAL_BENEFITS = (1 + benefits.MAX_SCORE) / 2
+# The same for a job with no career-growth signal (growth.score 0).
+NEUTRAL_GROWTH = (1 + growth.MAX_SCORE) / 2
 # Where a job with no mission signal (0: no causes, no AI, or it couldn't say) ranks: midway
 # between the scores the AI gives (1 to llm.MISSION_MAX), the score of a neutral fit.
 NEUTRAL_MISSION = (1 + llm.MISSION_MAX) / 2
@@ -59,6 +61,7 @@ def record(job: Job) -> dict:
         "clearance": job.clearance,
         "benefits": job.benefits,
         "culture": job.culture,
+        "growth": job.growth,
         "mission": job.mission,
         "variants": [dict(v) for v in job.variants],
     }
@@ -88,22 +91,13 @@ def _int(value: object) -> int:
         return 0
 
 
-def _benefits(rec: dict) -> int:
-    """The row's stored benefits score, 0 (no signal) to benefits.MAX_SCORE; odd values read as 0
-    and scores past the top as the top."""
-    value = rec.get("benefits")
+def _score(rec: dict, key: str, top: int) -> int:
+    """The row's stored 0-top score under key, 0 meaning no signal; odd values read as 0 and
+    scores past the top as the top."""
+    value = rec.get(key)
     if isinstance(value, bool):
         return 0
-    return min(max(_int(value), 0), benefits.MAX_SCORE)
-
-
-def _mission(rec: dict) -> int:
-    """The row's stored mission score, 0 (no signal) to llm.MISSION_MAX; odd values read as 0
-    and scores past the top as the top."""
-    value = rec.get("mission")
-    if isinstance(value, bool):
-        return 0
-    return min(max(_int(value), 0), llm.MISSION_MAX)
+    return min(max(_int(value), 0), top)
 
 
 def _effort(rec: dict) -> int:
@@ -183,11 +177,13 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
         elif key == "effort":
             parts.append(_effort(rec))
         elif key == "benefits":
-            parts.append(-(_benefits(rec) or NEUTRAL_BENEFITS))
+            parts.append(-(_score(rec, "benefits", benefits.MAX_SCORE) or NEUTRAL_BENEFITS))
         elif key == "culture":  # no signal (0) ranks with the ordinary postings
             parts.append(-(culture.read(rec.get("culture")) or culture.NEUTRAL))
+        elif key == "growth":
+            parts.append(-(_score(rec, "growth", growth.MAX_SCORE) or NEUTRAL_GROWTH))
         elif key == "mission":
-            parts.append(-(_mission(rec) or NEUTRAL_MISSION))
+            parts.append(-(_score(rec, "mission", llm.MISSION_MAX) or NEUTRAL_MISSION))
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 

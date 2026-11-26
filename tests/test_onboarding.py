@@ -432,7 +432,7 @@ def test_uploading_a_cover_letter_replaces_the_draft(tmp_path):
 def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde", "effort")),
-        {"priorities": ["pay", "location", "growth"], "personal": BASICS},
+        {"priorities": ["pay", "location", "balance"], "personal": BASICS},
     )
     assert prefs.rank == ("comp", "location", "fde", "effort")
     assert prefs.home == "Boston, MA"
@@ -441,7 +441,7 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
 def test_survey_culture_priority_ranks_by_the_culture_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["culture", "growth", "pay"], "personal": BASICS},
+        {"priorities": ["culture", "balance", "pay"], "personal": BASICS},
     )
     assert prefs.rank == ("culture", "comp", "fde")
     assert onboarding.PRIORITY_RANK["culture"] == "culture"
@@ -450,16 +450,25 @@ def test_survey_culture_priority_ranks_by_the_culture_key():
 def test_survey_benefits_priority_ranks_by_the_benefits_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["growth", "benefits", "pay"], "personal": BASICS},
+        {"priorities": ["stability", "benefits", "pay"], "personal": BASICS},
     )
     assert prefs.rank == ("benefits", "comp", "fde")
     assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
     assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
 
 
+def test_survey_growth_priority_ranks_by_the_growth_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["growth", "balance", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("growth", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["growth"] == "growth"
+
+
 def test_survey_mission_priority_ranks_by_the_mission_key_with_the_causes_given():
     answers = {
-        "priorities": ["mission", "pay", "growth"],
+        "priorities": ["mission", "pay", "balance"],
         "causes": "Climate; public health",
         "personal": BASICS,
     }
@@ -865,10 +874,9 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == [
-        "Career growth",
         "Work-life balance",
         "Job security",
-    ]  # fmt: skip: benefits, mission and culture rank by their own keys
+    ]  # fmt: skip: benefits, growth, mission and culture rank by their own keys
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):

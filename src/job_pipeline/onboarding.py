@@ -162,6 +162,7 @@ PRIORITY_RANK = {
     "pay": "comp",
     "location": "location",
     "benefits": "benefits",
+    "growth": "growth",
     "culture": "culture",
     "mission": "mission",
 }
@@ -1048,11 +1049,12 @@ def prefs_for_answers(
     """Overlay survey choices that the current ranker can represent on ``base``.
 
     The survey has broader priorities than the current data model. Pay, location, benefits,
-    team and culture, and mission map to the ranker's comp, location, benefits, culture and
-    mission keys (PRIORITY_RANK), and the causes answer becomes the mission prefs the AI judges
-    jobs against (a blank one keeps base's own); the established preferences remain as stable
-    fallbacks for priorities the scraper does not yet measure. A home in the basics that isn't
-    base's own brings its commute tiers: those drafted around it (commute), else just the home.
+    career growth, team and culture, and mission map to the ranker's comp, location, benefits,
+    growth, culture and mission keys (PRIORITY_RANK), and the causes answer becomes the mission
+    prefs the AI judges jobs against (a blank one keeps base's own); the established
+    preferences remain as stable fallbacks for priorities the scraper does not yet measure. A
+    home in the basics that isn't base's own brings its commute tiers: those drafted around it
+    (commute), else just the home.
     The ways of working picked (workplace) become the workplace filter.
     """
     requested = answers.get("priorities")
