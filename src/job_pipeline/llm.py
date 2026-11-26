@@ -713,8 +713,9 @@ def suggest_companies(
         f"List up to {limit} real companies that hire for these job titles in these fields or "
         "industries, best fits first. Aim for the full number. "
         + (
-            "Split the list across the kinds of company they ranked, about as many of each "
-            "as the survey's company mix says, and give each company's kind as its type. "
+            "Split the list across the kinds of company they ranked, and only those kinds, "
+            "about as many of each as the survey's company mix says, and give each company's "
+            "kind as its type. "
             if company_types
             else "Mix large employers and growing mid-size ones that post such roles regularly. "
         )

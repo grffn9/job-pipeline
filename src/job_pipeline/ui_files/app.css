@@ -1204,6 +1204,27 @@ button.link:hover:not(:disabled) {
   padding: 1px 8px;
 }
 
+.rank-toggle {
+  padding: 1px 10px;
+  font-size: 12px;
+}
+
+/* a company type switched off: still movable, but out of the mix */
+.rank-item.off {
+  background: var(--panel);
+  border-style: dashed;
+}
+
+.rank-item.off .rank-label {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.rank-item.off .rank-num {
+  background: transparent;
+  color: var(--muted);
+}
+
 /* the job pull and the summary */
 
 .pull {

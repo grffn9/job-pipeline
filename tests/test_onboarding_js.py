@@ -76,3 +76,59 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
     )
     assert shown["error"] == ""
     assert shown["scans"] == 1
+
+
+TYPE_LABELS = dict(onboarding.COMPANY_TYPES)
+TYPE_ORDER = [value for value, _ in onboarding.COMPANY_TYPES]
+BEFORE_TYPES = {i: ["x"] for i in IDS[: IDS.index("company_types")]}
+
+
+def sent_answer(shown: dict) -> dict:
+    (call,) = [c for c in shown["calls"] if c["path"] == "/api/onboarding/answer"]
+    return call["body"]
+
+
+def test_a_company_type_switched_off_is_left_out_of_the_answer():
+    off = f"Not interested in {TYPE_LABELS['public']}"
+    shown = run_survey(
+        {"*": survey_view(BEFORE_TYPES, at="company_types")}, [f"click:{off}", "submit"]
+    )
+    assert shown["error"] == ""
+    assert sent_answer(shown) == {
+        "step": "company_types",
+        "value": [t for t in TYPE_ORDER if t != "public"],
+    }
+
+
+def test_the_last_company_type_left_on_cant_be_switched_off():
+    answers = BEFORE_TYPES | {"company_types": ["startup"]}  # the others were switched off
+    shown = run_survey({"*": survey_view(answers, at="company_types")}, [])
+    toggles = {b["label"]: b["disabled"] for b in shown["buttons"]}
+    assert toggles[f"Not interested in {TYPE_LABELS['startup']}"] is True
+    assert toggles[f"Include {TYPE_LABELS['large']}"] is False
+
+
+def test_a_switched_off_company_type_can_be_switched_back_on():
+    answers = BEFORE_TYPES | {"company_types": ["startup", "large"]}
+    back_on = f"Include {TYPE_LABELS['public']}"
+    shown = run_survey(
+        {"*": survey_view(answers, at="company_types")}, [f"click:{back_on}", "submit"]
+    )
+    assert sent_answer(shown)["value"] == ["startup", "large", "public"]
+
+
+def test_an_older_full_company_type_ranking_shows_every_type_on():
+    answers = BEFORE_TYPES | {"company_types": TYPE_ORDER[::-1]}
+    shown = run_survey({"*": survey_view(answers, at="company_types")}, ["submit"])
+    assert not any(b["label"].startswith("Include ") for b in shown["buttons"])
+    assert sent_answer(shown)["value"] == TYPE_ORDER[::-1]
+
+
+def test_priorities_have_no_not_interested_switch():
+    answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]}
+    idle = {"state": "idle", "companies": []}
+    shown = run_survey(
+        {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": idle}, []
+    )
+    assert any(b["label"].startswith("Move ") for b in shown["buttons"])
+    assert not any(b["label"].startswith("Not interested") for b in shown["buttons"])

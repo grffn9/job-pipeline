@@ -932,6 +932,7 @@ def test_suggest_companies_aims_for_a_hundred_split_by_the_ranked_company_types(
     assert "Boston, MA 02108" in inside
     assert inside.index("startup") < inside.index("large")
     assert "60" in inside and "40" in inside
+    assert "only those kinds" in prompt  # a kind switched off in Setup stays out
 
 
 def test_suggest_companies_keeps_known_types_and_only_company_careers_sites():

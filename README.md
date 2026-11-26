@@ -301,9 +301,11 @@ questions, in order:
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
    field, and titles an AI drafts (once, no web) for a field you added; add any title.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
-   nonprofit employers into your order.
+   nonprofit employers into your order, and switch off any you're not interested in (at least
+   one stays on).
 6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
-   split across company types by your ranking (the first of six gets about 29, the last 5),
+   split across the company types you left on by your ranking (with all six on, the first gets
+   about 29, the last 5; a type you switched off gets none),
    leaning toward employers near your home (through the same [AI models](#ai-models) as
    `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
    Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job

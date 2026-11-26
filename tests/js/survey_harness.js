@@ -1,8 +1,8 @@
 // Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
 // the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
-//   {script, views: {path: view}, actions: ["submit" | "upload", ...]}
+//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<aria-label>", ...]}
 // `views` maps each API path to what it answers ("*" for any other path); "upload" picks a file
-// on the shown file question.
+// on the shown file question; "click:<label>" clicks the button with that aria-label.
 "use strict";
 
 const vm = require("node:vm");
@@ -85,12 +85,12 @@ async function main() {
   const calls = [];
   let scans = 0;
   const fetch = async (path, opts = {}) => {
-    calls.push({ path, method: opts.method || "GET" });
+    calls.push({ path, method: opts.method || "GET", ...(opts.body === undefined ? {} : { body: opts.body }) });
     const view = path in views ? views[path] : views["*"];
     return { ok: true, json: async () => view };
   };
   const api = async (path, body) => {
-    const resp = await fetch(path, body === undefined ? {} : { method: "POST" });
+    const resp = await fetch(path, body === undefined ? {} : { method: "POST", body });
     return resp.json();
   };
   const window = { jobPipeline: { scanSelected: async () => void scans++ } };
@@ -115,13 +115,21 @@ async function main() {
       const input = [...root.walk()].find((n) => n.tag === "input" && n.attrs.type === "file");
       input.files = [{ name: "My CV.docx", size: 1000 }];
       for (const fn of input.listeners.change || []) fn({});
+    } else if (action.startsWith("click:")) {
+      const label = action.slice("click:".length);
+      const button = [...root.walk()].find((n) => n.tag === "button" && n.attrs["aria-label"] === label);
+      if (!button) throw new Error(`no button labelled ${label}`);
+      for (const fn of button.listeners.click || []) fn({});
     }
     for (let i = 0; i < 5; i++) await tick();
   }
   const error = find("#survey-error");
   const q = find("#survey-q");
+  const buttons = [...root.walk()]
+    .filter((n) => n.tag === "button" && n.attrs["aria-label"])
+    .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans }),
+    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, buttons }),
   );
 }
 
