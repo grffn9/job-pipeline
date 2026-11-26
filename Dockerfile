@@ -5,7 +5,7 @@ COPY --from=uv /uv /uvx /bin/
 # Apply's agent is Claude Code, which runs on Node. It writes the documents with Python through
 # uv, and LibreOffice exports them to PDF for the one-page check. It signs in with
 # CLAUDE_CODE_OAUTH_TOKEN (see docs/DEPLOY.md). bubblewrap and socat are Claude Code's Linux
-# sandbox for the agent's shell, used when JOB_PIPELINE_AGENT_SANDBOX=on (see docs/DEPLOY.md).
+# sandbox for the agent's shell, which docker-compose.yml turns on (see docs/DEPLOY.md).
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
