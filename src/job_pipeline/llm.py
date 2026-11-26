@@ -29,7 +29,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import match
+from . import culture, match
 from .comp import Pay, _plausible
 from .companies import is_job_board
 from .models import CATEGORIES, Job
@@ -498,10 +498,11 @@ def _enrich_block(n: int, job: Job) -> str:
 
 
 def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
-    """Fill deadline and materials from descriptions, in place. Jobs whose application form
-    was read (form_read) keep the form's materials, so a chunk of only those is not asked for
-    materials. For jobs whose clearance the rules left "unclear", also ask for the clearance
-    requirement (a rule answer is never replaced)."""
+    """Fill deadline, materials and the culture score from descriptions, in place. Jobs whose
+    application form was read (form_read) keep the form's materials, so a chunk of only those
+    is not asked for materials. For jobs whose clearance the rules left "unclear", also ask for
+    the clearance requirement (a rule answer is never replaced). A job the answer gives no
+    culture for keeps its score (0, no signal, when the AI fails)."""
     todo = [j for j in jobs if j.description]
     for i in range(0, len(todo), batch):
         chunk = todo[i : i + batch]
@@ -510,6 +511,7 @@ def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
         example = '"deadline": ""'
         example += ', "materials": ["Resume"]' if want_materials else ""
         example += ', "clearance": "none"' if ask else ""
+        example += ', "culture": 0'
         materials_ask = (
             f"- materials: documents the applicant must submit, from: {', '.join(MATERIALS)}. "
             "Always include Resume. Only add others when the text asks for them.\n"
@@ -520,6 +522,7 @@ def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
             'else "" (do not guess; a start date is not a deadline).\n'
             + (materials_ask if want_materials else "")
             + (_CLEARANCE_ASK if ask else "")
+            + culture.ASK
             + f'\nReply with ONLY a JSON array: [{{"id": 0, {example}}}]\n\n'
             + "\n\n".join(_enrich_block(n, j) for n, j in enumerate(chunk))
         )
@@ -540,6 +543,8 @@ def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
             answer = _clearance(r.get("clearance"))
             if answer and job.clearance == "unclear":  # only where the rules couldn't decide
                 job.clearance = answer
+            if "culture" in r:
+                job.culture = culture.read(r["culture"])
 
 
 MISSION_MAX = 5  # rate_mission's scores run 1 (works against the causes) to this (serves them)
@@ -637,10 +642,11 @@ def scan_site(
         '"obtainable" if it can be obtained after hire or is only preferred, "none" if not '
         'needed or not mentioned, "unclear" if mentioned without saying which.\n'
         f"- materials: documents to submit, from: {', '.join(MATERIALS)}.\n"
-        "- summary: two sentences from the posting, including any clearance requirement.\n\n"
+        + culture.ASK
+        + "- summary: two sentences from the posting, including any clearance requirement.\n\n"
         "Reply with ONLY a JSON array (empty if none): "
         '[{"title": "", "location": "", "url": "", "deadline": "", "materials": ["Resume"], '
-        '"workplace": "", "pay": null, "clearance": "none", '
+        '"workplace": "", "pay": null, "clearance": "none", "culture": 0, '
         '"summary": "two sentences from the posting"}]'
     )
     items = extract_json(backend.run(prompt, web=True, task="scan_site"))
@@ -675,6 +681,7 @@ def scan_site(
                 workplace=workplace if workplace in WORKPLACES else "",
                 pays=[pay] if pay else [],
                 clearance=clearance,
+                culture=culture.read(it.get("culture")),
             )
         )
     return jobs
@@ -775,10 +782,12 @@ def read_posting(text: str, backend: Backend | Chain) -> Job:
         '"obtainable" if it can be obtained after hire or is only preferred, "none" if not '
         'needed or not mentioned, "unclear" if mentioned without saying which.\n'
         '- pay: the base pay range as {"min": 120000, "max": 150000, "currency": "USD", '
-        '"interval": "year"} (interval is year, hour or month), or null. Never estimate.\n\n'
+        '"interval": "year"} (interval is year, hour or month), or null. Never estimate.\n'
+        + culture.ASK
+        + "\n"
         'Reply with ONLY a JSON object: {"is_posting": true, "company": "", "title": "", '
         '"location": "", "category": "", "workplace": "", "deadline": "", '
-        '"materials": ["Resume"], "clearance": "none", "pay": null}\n\n'
+        '"materials": ["Resume"], "clearance": "none", "pay": null, "culture": 0}\n\n'
         f"<{fence}>\n{text[:POSTING_CHARS]}\n</{fence}>"
     )
     answer = extract_json(backend.run(prompt, task="read_posting"))
@@ -801,6 +810,7 @@ def read_posting(text: str, backend: Backend | Chain) -> Job:
         clearance=_clearance(answer.get("clearance")) or "",
         pays=[pay] if pay else [],
         pay=pay,
+        culture=culture.read(answer.get("culture")),
     )
 
 

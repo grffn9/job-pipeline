@@ -25,7 +25,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
-from . import rank
+from . import culture, rank
 from .db import DBError, JobDB, norm, parse_date
 from .models import CATEGORIES
 from .prefs import Prefs
@@ -456,6 +456,7 @@ EXPORT_COLUMNS = [
     ("Clearance", "clearance"),
     ("Effort", "effort"),
     ("Benefits", "benefits"),  # kinds the posting lists (benefits.score); blank = none
+    ("Culture", "culture"),  # what the AI read of the team and culture; blank = no signal
     ("Mission", "mission"),  # fit with the person's causes, 1-5 (llm.rate_mission); blank = none
     ("Essays", "essays"),
     ("Variants", "variants"),
@@ -477,6 +478,8 @@ def _cell(rec: dict, field: str, summary: dict):
         return v if rec.get("form_read") else ""
     if field in ("benefits", "mission"):  # blank when there is no signal, not a zero
         return v or ""
+    if field == "culture":
+        return culture.label(v)
     if field == "locations":
         return "; ".join(v or [])
     if field == "variants":  # each folded-in posting's link

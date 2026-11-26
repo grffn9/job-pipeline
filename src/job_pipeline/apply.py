@@ -31,7 +31,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from . import agent, agent_fill, forms, posting, prompts
+from . import agent, agent_fill, forms, onboarding, posting, prompts
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
 from .llm import SIGNED_OUT, LLMError
@@ -301,10 +301,13 @@ def run_note(
     resume: str | None = None,
     interactive: bool = False,
     questions: Sequence[forms.Field] = (),
+    letter_template: str | None = None,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
-    "questions" kind runs the letter prompt in questions mode on the form's essay questions."""
+    "questions" kind runs the letter prompt in questions mode on the form's essay questions,
+    and "template" drafts the applicant's reusable cover letter template with it. A letter
+    run follows letter_template, the applicant's template in the packet, when given."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
@@ -340,6 +343,20 @@ def run_note(
         )
         if kind == "letter":
             points.append(f"Write in letter mode: there are no application questions.{sent}")
+            if letter_template:
+                points.append(
+                    f"Follow the applicant's cover letter template `{letter_template}`: keep its "
+                    "layout, structure and voice, and write this job's letter in it."
+                )
+        elif kind == "template":
+            points.append(
+                "Write in template mode: draft the applicant's reusable cover letter template, "
+                "not a letter for this job. Build it from the resume sources in resume/ and the "
+                "fields and job titles in resume/setup-answers.json, with bracketed placeholders "
+                "such as [Company], [Role] and [why this company] wherever a letter needs a "
+                "job's specifics. Don't draw on job_description.md: job-pipeline keeps this "
+                "template for every later letter."
+            )
         points.append(
             "Never answer or fill in the job's application-form questions (work authorization, "
             "sponsorship, demographics/EEO, attestations); the applicant does that."
@@ -478,6 +495,9 @@ _FETCHED_RE = re.compile(
 LOCK = ".lock"
 RESUME_COPY = "resume"
 WORK = ".work"
+SURVEY_VAR = "JOB_PIPELINE_ONBOARDING"  # the setup survey's folder, for its templates
+LETTER_TEMPLATE = onboarding.LETTER_TEMPLATE  # + its extension: the letter template in resume/
+TEMPLATE_DRAFT = f"{WORK}/{LETTER_TEMPLATE}.docx"  # where a template run saves the draft
 NOTES = "notes.md"
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
@@ -509,6 +529,45 @@ def resume_root(root: Path, environ: Mapping[str, str] | None = None) -> Path:
     """The applicant's resume sources: JOB_PIPELINE_RESUME_DIR (relative to the project unless
     absolute), else resume/ in the project."""
     return _env_dir(root, "JOB_PIPELINE_RESUME_DIR", "resume", environ)
+
+
+def survey_source(
+    resume_dir: Path, environ: Mapping[str, str] | None = None
+) -> onboarding.Onboarding | None:
+    """The setup survey (the folder in JOB_PIPELINE_ONBOARDING) whose uploads are the resume
+    sources instead of resume_dir: only when resume_dir doesn't exist, so your own folder
+    wins, and the survey has an uploaded resume. None: build from resume_dir."""
+    env = os.environ if environ is None else environ
+    folder = (env.get(SURVEY_VAR) or "").strip()
+    if not folder or resume_dir.is_dir():
+        return None
+    survey = onboarding.Onboarding(Path(folder).expanduser())
+    try:
+        return survey if survey.has_resume() else None
+    except onboarding.OnboardingError:  # an unreadable answers.json: no survey to build from
+        return None
+
+
+def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
+    """The line a run prints (and notes.md keeps) saying where the resume sources come from."""
+    if survey is None:
+        return f"Resume sources: {resume_dir}"
+    answers = survey.answers()
+    resume = answers.get("resume") or {}  # changed since survey_source: still say where
+    how = "as the layout" if str(resume.get("file")).lower().endswith(".docx") else "as content"
+    letter = answers.get("cover_letter")
+    if isinstance(letter, dict):
+        template = letter.get("name") or letter.get("file")
+    elif "cover_letter" not in answers:
+        template = "none"
+    elif survey.needs_letter_draft():
+        template = "drafted for you with the first letter"
+    else:
+        template = f"drafted for you ({onboarding.LETTER_DRAFT})"
+    return (
+        f"Resume sources: your Setup resume, {resume.get('name')} ({how}); "
+        f"cover letter template: {template} — {survey.folder}"
+    )
 
 
 def ensure_root(path: Path) -> None:
@@ -560,7 +619,12 @@ class _Failed(Exception):
     """A step that stops this job's build; the message says why, for the person."""
 
 
-_KINDS = {"resume": "resume", "letter": "cover letter", "questions": "essay answers"}
+_KINDS = {
+    "resume": "resume",
+    "letter": "cover letter",
+    "questions": "essay answers",
+    "template": "cover letter template",
+}
 
 
 def _line(text: str) -> str:
@@ -664,6 +728,7 @@ def build(
     opts: Options,
     runner: Runner | None = None,
     today: date | None = None,
+    survey: onboarding.Onboarding | None = None,
 ) -> Outcome:
     """Build one job's packet in applications/<packet> and mark the job ready.
 
@@ -672,6 +737,9 @@ def build(
     marked applied since the command read it is skipped. On failure the folder is kept as it
     is, with the agent's logs in .work/, and the job keeps its status; a failed rebuild also
     gets its last packet back.
+
+    survey (see survey_source) gives the resume sources from the setup survey's uploads
+    instead of resume_dir, and drafts the cover letter template once when it was skipped.
     """
     job = _Job(
         db=db,
@@ -684,6 +752,7 @@ def build(
         opts=opts,
         runner=runner or Runner(),
         today=today or date.today(),
+        survey=survey,
     )
     out = Outcome(job.id, "failed", job.name)
     try:
@@ -735,6 +804,8 @@ class _Job:
     opts: Options
     runner: Runner
     today: date
+    survey: onboarding.Onboarding | None = None  # its uploads are the sources, not resume_dir
+    letter_template: str | None = None  # the applicant's letter template in the packet
     flags: list[str] = field(default_factory=list)
     used: list[str] = field(default_factory=list)  # prompt files, in run order, for notes.md
     replies: list[tuple[str, str | None]] = field(default_factory=list)  # (kind, reply)
@@ -902,6 +973,8 @@ class _Job:
             self._copy_resume()
             self._make("resume", self.prefs.resume_prompt, resume)
             if want:
+                if self.survey and not self.letter_template and self.survey.needs_letter_draft():
+                    self._draft_letter_template()
                 self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
                 docs.append(("letter", letter))
         if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
@@ -996,7 +1069,9 @@ class _Job:
 
     def _copy_resume(self) -> None:
         """Copy the sources into resume/, contents only: a read-only source's bit, copied
-        too, would make the copy undeletable on Windows and fail every later build."""
+        too, would make the copy undeletable on Windows and fail every later build. From the
+        survey, its uploads are copied instead. A cover_letter_template.<ext> among them is
+        the template the letter follows."""
         dest = self.folder / RESUME_COPY
         if not remove_tree(dest):
             raise _Failed(
@@ -1004,14 +1079,46 @@ class _Job:
                 "removed (a file is in use or read-only)"
             )
         try:
-            shutil.copytree(
-                self.resume_dir,
-                dest,
-                ignore=shutil.ignore_patterns("~$*", ".git"),
-                copy_function=shutil.copyfile,
-            )
-        except OSError as e:
+            if self.survey:
+                self.survey.copy_sources(dest)
+            else:
+                shutil.copytree(
+                    self.resume_dir,
+                    dest,
+                    ignore=shutil.ignore_patterns("~$*", ".git"),
+                    copy_function=shutil.copyfile,
+                )
+        except (OSError, onboarding.OnboardingError) as e:
             raise _Failed(f"couldn't copy the resume sources into {dest}: {e}") from e
+        found = sorted(p for p in dest.glob(f"{LETTER_TEMPLATE}.*") if p.is_file())
+        if found:
+            self.letter_template = f"{RESUME_COPY}/{found[0].name}"
+
+    def _draft_letter_template(self) -> None:
+        """Draft the cover letter template the person asked Setup to write, from their
+        resume and the survey's fields and titles, and keep it in the survey for every later
+        letter. One the agent didn't save is flagged, and the letter is written without it."""
+        path = self.folder / TEMPLATE_DRAFT
+        path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
+        self._run("template", self.prefs.letter_prompt, TEMPLATE_DRAFT)
+        try:
+            docx_text(path)
+            data = path.read_bytes()
+        except (OSError, ValueError):
+            self.flags.append(
+                "the cover letter template Setup offered to write wasn't drafted (the agent "
+                f"didn't save a readable {TEMPLATE_DRAFT}): this letter follows no template, "
+                "and the next one tries again"
+            )
+            return
+        kept = self.survey.save_letter_draft(data) if self.survey else False
+        shutil.copyfile(path, self.folder / RESUME_COPY / path.name)
+        self.letter_template = f"{RESUME_COPY}/{path.name}"
+        if kept:
+            self.flags.append(
+                "your cover letter template was drafted from your resume and saved in Setup "
+                f"as {onboarding.LETTER_DRAFT}: every letter follows it, so check it there"
+            )
 
     def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> None:
         """Run the agent for one document, then check it saved a readable .docx this run, so a
@@ -1130,6 +1237,7 @@ class _Job:
             resume=resume,
             interactive=self.opts.interactive,
             questions=self.essays if kind == "questions" else (),
+            letter_template=self.letter_template if kind == "letter" else None,
         )
         text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
         work = self.folder / WORK
@@ -1248,6 +1356,7 @@ class _Job:
         lines += [
             f"- Cover letter: {_letter_status(materials, want)}",
             f"- Prompts: {'; '.join(used)}",
+            f"- {sources_line(self.resume_dir, self.survey)}",
             "",
             "## Review before you submit",
             "",

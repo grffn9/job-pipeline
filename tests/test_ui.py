@@ -96,6 +96,22 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert rows[jobs.ids.fde]["similar_to"] is None
 
 
+def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "AI Engineer", "https://a/1", culture=3),
+                Job("Beta", "AI", "https://b/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, Prefs(rank=("culture",)), tmp_path)}
+    assert (got["Acme"]["culture"], got["Acme"]["culture_sort"]) == ("good signs", 3)
+    assert (got["Beta"]["culture"], got["Beta"]["culture_sort"]) == ("", None)  # no signal
+    assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
 def test_job_rows_sort_where_by_how_well_the_place_suits_you(jobs):
     prefs = Prefs(commute=(("A", ("Boston, MA",)),), rank=("location", "fde"))
     rows = {r["id"]: r for r in ui.job_rows(jobs.rows, prefs, jobs.applications)}
@@ -131,7 +147,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    assert set(keys) == set(row) - {"can_apply", "can_open", "pay_sort", "where_sort"}
+    sort_only = {"pay_sort", "where_sort", "culture_sort"}
+    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
 
@@ -1550,7 +1567,6 @@ def own_key_server(served, monkeypatch, *argv):
         return 0
 
     monkeypatch.setattr(ui, "launch", fake_launch)
-    monkeypatch.setattr(onboarding.Onboarding, "resume_dir", lambda self: self.folder)
     assert cli.main(["ui", "--no-browser", *argv]) == 0
     return served.servers[0].app, launched
 
@@ -1642,16 +1658,17 @@ def test_ui_lets_everyone_use_the_servers_ai_with_a_star(served, monkeypatch, ca
     assert "AI: every signed-in account" in capsys.readouterr().out
 
 
-def test_an_accounts_apply_run_needs_its_uploaded_resume(served, monkeypatch):
+def test_an_accounts_apply_run_builds_from_its_own_resume_or_setup_uploads(served, monkeypatch):
     launched = []
     monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(kw) or 0)
     assert cli.main(["ui", "--no-browser"]) == 0
     ws = served.servers[0].app.workspace_for(ME)
     ws.runs.submit([1], ["apply", "1", *ws.apply_args])
     assert ws.runs.wait_idle(10)
-    run = ws.runs.snapshot()[0]
-    assert run["state"] == "failed" and "upload a resume in Setup" in run["output"]
-    assert launched == []  # never built from the server's resume folder
+    paths = accounts.own_paths(onboarding.profiles_folder(cli.ROOT), ME)
+    env = launched[0]["environ"]
+    assert env["JOB_PIPELINE_RESUME_DIR"] == str(paths.resume)  # never the server's resume/
+    assert env["JOB_PIPELINE_ONBOARDING"] == str(paths.onboarding)
 
 
 def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commute(
@@ -2219,9 +2236,11 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     assert status == 200 and view["complete"]
     assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
     unused = view["profile_sync"]["unused"]
-    assert "Benefits" not in unused and "Mission and impact" not in unused  # rank keys measure them
+    unused = view["profile_sync"]["unused"]
+    assert "Benefits" not in unused and "Team and culture" not in unused  # rank keys measure them
+    assert "Mission and impact" not in unused
     prefs = load_prefs(site.ws.prefs_path)
-    rank = ("comp", "location", "benefits", "mission", "fde")
+    rank = ("comp", "location", "benefits", "mission", "culture", "fde")
     assert (prefs.home, prefs.rank, prefs.mission) == (
         "Boston, MA",
         rank,

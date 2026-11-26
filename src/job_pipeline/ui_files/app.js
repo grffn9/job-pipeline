@@ -179,6 +179,7 @@ function sortValue(job, key) {
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
   if (key === "essays") return job.form_read ? job.essays : null;
   if (key === "benefits" || key === "mission") return job[key] || null; // no signal sorts last
+  if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
   return text === "" ? null : text.toLowerCase();

@@ -14,11 +14,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
+from . import culture
 from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -75,9 +76,12 @@ V5_COLUMNS = {"ai_rule": "TEXT NOT NULL DEFAULT ''"}
 # Column added in version 6: how many kinds of benefit the posting lists, 0-3 (benefits.score;
 # 0 = it lists none, so no signal). Scans set it, and `scan --rescan` fills it for older rows.
 V6_COLUMNS = {"benefits": "INTEGER NOT NULL DEFAULT 0"}
-# Column added in version 7: how well the company and the work fit the person's causes, 1-5 as
+# Column added in version 7: what the posting shows of its team and culture, 0-3 (culture.read,
+# by the AI; 0 = no signal). AI scans set it, and `scan --rescan` fills it for older rows.
+V7_COLUMNS = {"culture": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 8: how well the company and the work fit the person's causes, 1-5 as
 # the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, `scan --rescan` fills it.
-V7_COLUMNS = {"mission": "INTEGER NOT NULL DEFAULT 0"}
+V8_COLUMNS = {"mission": "INTEGER NOT NULL DEFAULT 0"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -85,6 +89,7 @@ ADDED_COLUMNS = {  # in the order added
     **V5_COLUMNS,
     **V6_COLUMNS,
     **V7_COLUMNS,
+    **V8_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
@@ -175,6 +180,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["form_read"] = _count(rec.get("form_read")) > 0
     rec["essays"] = _count(rec.get("essays"))
     rec["benefits"] = _count(rec.get("benefits"))
+    rec["culture"] = culture.read(rec.get("culture"))
     rec["mission"] = _count(rec.get("mission"))
     rec.setdefault("packet", "")
     rec["ai_rule"] = rec.get("ai_rule") or ""
@@ -258,6 +264,7 @@ def _merge(cur: dict, job: Job) -> dict:
         "pay": job.pay.to_dict() if job.pay else None,
         "clearance": job.clearance,
         "benefits": max(int(job.benefits), 0),
+        "culture": culture.read(job.culture),
         "mission": max(int(job.mission), 0),
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
@@ -576,6 +583,7 @@ class JobDB:
             pay=job.pay.to_dict() if job.pay else None,
             clearance=job.clearance,
             benefits=max(int(job.benefits), 0),
+            culture=culture.read(job.culture),
             mission=max(int(job.mission), 0),
             variants=[_variant(v) for v in job.variants],
         )
