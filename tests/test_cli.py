@@ -571,6 +571,7 @@ def test_tests_never_resolve_paths_against_the_real_project():
         "PROMPTS_DIR",
         "JOB_PIPELINE_RESUME_DIR",
         "JOB_PIPELINE_APPLICATIONS",
+        "JOB_PIPELINE_ONBOARDING",
     ):
         assert var not in os.environ, var
     for path in (apply.applications_root(cli.ROOT), apply.resume_root(cli.ROOT)):
@@ -803,6 +804,53 @@ def test_apply_needs_the_resume_folder_before_building(applying, monkeypatch, ca
         in out
     )
     assert applying.built == []
+
+
+def setup_survey(folder: Path):
+    from job_pipeline.onboarding import Onboarding
+
+    store = Onboarding(folder)
+    store.save_file("resume", "My CV.docx", b"PK\x03\x04" + bytes(60))
+    return store
+
+
+def test_apply_builds_from_the_setup_survey_when_there_is_no_resume_folder(
+    applying, monkeypatch, capsys
+):
+    from job_pipeline import apply
+
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
+    store = setup_survey(applying.tmp / "survey")
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
+    assert run_apply(applying, "1") == 0
+    out = capsys.readouterr().out
+    assert apply.sources_line(applying.tmp / "nope", store) + "\n" in out
+    assert "Resume sources: your Setup resume, My CV.docx (as the layout)" in out
+    assert applying.built[0].survey.folder == store.folder
+
+    assert run_apply(applying, "2", "--dry-run") == 0
+    assert "Resume sources: your Setup resume, My CV.docx" in capsys.readouterr().out
+
+
+def test_apply_with_a_survey_but_no_resume_anywhere_asks_for_one_in_setup(
+    applying, monkeypatch, capsys
+):
+    from job_pipeline.onboarding import Onboarding
+
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
+    Onboarding(applying.tmp / "survey").skip("cover_letter")  # answers, no resume
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(applying.tmp / "survey"))
+    assert run_apply(applying, "1") == 2
+    assert "error: no resume to build from: upload one in Setup" in capsys.readouterr().out
+    assert applying.built == []
+
+
+def test_apply_your_own_resume_folder_wins_over_the_survey(applying, monkeypatch, capsys):
+    store = setup_survey(applying.tmp / "survey")
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
+    assert run_apply(applying, "1") == 0
+    assert f"Resume sources: {applying.tmp / 'resume'}\n" in capsys.readouterr().out
+    assert applying.built[0].survey is None
 
 
 def test_apply_reports_each_job_and_fails_when_any_failed(applying, capsys):

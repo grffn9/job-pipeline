@@ -7,6 +7,7 @@ import pytest
 
 from job_pipeline import apply
 from job_pipeline.forms import Field
+from job_pipeline.onboarding import Onboarding
 
 
 def test_packet_name_is_id_company_and_role_before_its_qualifier():
@@ -353,6 +354,21 @@ def test_run_note_for_a_letter_names_letter_mode_and_the_resume_being_sent():
     assert "resume being sent" not in apply.run_note("letter", output="Cover_Letter.docx")
 
 
+def test_run_note_for_a_letter_follows_the_applicants_template():
+    template = "resume/cover_letter_template.docx"
+    note = apply.run_note("letter", output="Cover_Letter.docx", letter_template=template)
+    assert f"Follow the applicant's cover letter template `{template}`" in note
+    assert "cover_letter_template" not in apply.run_note("letter", output="Cover_Letter.docx")
+
+
+def test_run_note_for_a_letter_template_drafts_one_for_any_job():
+    note = apply.run_note("template", output=".work/cover_letter_template.docx")
+    assert "Save the result as exactly `.work/cover_letter_template.docx`" in note
+    assert "template mode" in note and "not a letter for this job" in note
+    assert "resume/setup-answers.json" in note and "[Company]" in note
+    assert "letter mode" not in note
+
+
 def test_run_note_for_an_interactive_run_lets_the_agent_ask_and_drops_the_json():
     note = apply.run_note("resume", output="Resume.docx", interactive=True)
     assert "at the terminal" in note and "ask them when the prompt says to" in note
@@ -484,3 +500,55 @@ def test_parse_summary_falls_back_to_the_last_bare_object():
 )
 def test_parse_summary_is_empty_for_a_reply_without_a_summary(reply):
     assert apply.parse_summary(reply) == {}
+
+
+# --- where a packet's resume sources come from ---
+
+DOCX = b"PK\x03\x04" + b"\x00" * 60
+
+
+def survey_with_resume(folder, name="cv.docx"):
+    store = Onboarding(folder)
+    store.save_file("resume", name, DOCX)
+    return store
+
+
+def test_the_resume_folder_wins_over_the_survey_when_it_exists(tmp_path):
+    survey_with_resume(tmp_path / "survey")
+    (tmp_path / "resume").mkdir()
+    env = {apply.SURVEY_VAR: str(tmp_path / "survey")}
+    assert apply.survey_source(tmp_path / "resume", env) is None
+
+
+def test_the_survey_is_the_source_when_there_is_no_resume_folder(tmp_path):
+    survey_with_resume(tmp_path / "survey")
+    env = {apply.SURVEY_VAR: str(tmp_path / "survey")}
+    survey = apply.survey_source(tmp_path / "resume", env)
+    assert survey is not None and survey.folder == tmp_path / "survey"
+
+
+def test_no_survey_without_the_variable_or_without_an_uploaded_resume(tmp_path):
+    assert apply.survey_source(tmp_path / "resume", {}) is None
+    Onboarding(tmp_path / "survey").skip("cover_letter")  # answers, but no resume
+    env = {apply.SURVEY_VAR: str(tmp_path / "survey")}
+    assert apply.survey_source(tmp_path / "resume", env) is None
+
+
+def test_the_sources_line_says_which_source_and_template_a_run_uses(tmp_path):
+    assert apply.sources_line(tmp_path / "resume", None) == f"Resume sources: {tmp_path / 'resume'}"
+    survey = survey_with_resume(tmp_path / "survey")
+    line = apply.sources_line(tmp_path / "resume", survey)
+    assert line.startswith("Resume sources: your Setup resume, cv.docx (as the layout)")
+    assert str(tmp_path / "survey") in line
+    survey.skip("cover_letter")
+    assert "cover letter template: drafted for you with the first letter" in apply.sources_line(
+        tmp_path / "resume", survey
+    )
+    survey.save_letter_draft(DOCX)
+    assert "cover letter template: drafted for you (cover_letter.docx)" in apply.sources_line(
+        tmp_path / "resume", survey
+    )
+    survey.save_file("cover_letter", "Mine.pdf", b"%PDF-1.7\n" + b"\x00" * 60)
+    survey.save_file("resume", "cv.md", b"# Ada")
+    line = apply.sources_line(tmp_path / "resume", survey)
+    assert "cv.md (as content)" in line and "cover letter template: Mine.pdf" in line

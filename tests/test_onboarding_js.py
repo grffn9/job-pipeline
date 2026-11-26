@@ -76,3 +76,18 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
     )
     assert shown["error"] == ""
     assert shown["scans"] == 1
+
+
+@pytest.mark.parametrize(
+    ("drafted", "shown"),
+    [
+        (False, "Skipped: we'll write one for you"),
+        (True, "Written for you from your resume (cover_letter.docx), used for every letter"),
+    ],
+)
+def test_the_summary_says_when_the_skipped_cover_letter_was_written(drafted, shown):
+    view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
+    view["letter_drafted"] = drafted
+    summary = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])["summary"]
+    assert summary["Cover letter"] == shown
+    assert summary["Resume"].startswith("General_ML_Resume.docx")

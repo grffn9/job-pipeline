@@ -327,7 +327,13 @@ When you finish the survey, the companies you kept are scanned in the background
 matching postings are added to the job table. Your pay and location priorities determine the
 supported ranking keys; the uploaded resume (and optional cover-letter template) become the
 sources for packets started from the page, together with your other Profile answers as prompt
-context. Companies still need a matching `sources.yaml` entry to be scanned.
+context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md` or `.txt`
+one is its content. Each letter follows your cover letter template. If you skipped it, one is
+drafted from your resume, fields and titles the first time a packet needs a letter, saved as
+`cover_letter.docx` beside your other uploads and shown on the summary, and used from then on
+(upload your own to replace it). An account's own `resume/` folder
+(`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
+matching `sources.yaml` entry to be scanned.
 
 Each answer is checked by the server and saved in the signed-in account's own folder, as
 `profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
@@ -433,7 +439,11 @@ spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. Both prompts and the agent's CLI are checked before any
-posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`).
+posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
+when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with an
+uploaded resume, its uploads are used instead (see the setup survey above). The run says which
+source it used, and so does each packet's `notes.md`. A `cover_letter_template.<ext>` among the
+sources is the template every cover letter follows.
 
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 

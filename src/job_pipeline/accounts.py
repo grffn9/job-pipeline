@@ -58,6 +58,7 @@ class Paths:
     prefs: Path
     applications: Path
     onboarding: Path
+    resume: Path  # its own resume sources, which win over its survey's uploads when present
     applicant: Path
     browser_profile: Path
     runs: Path
@@ -72,6 +73,8 @@ class Paths:
             "JOB_PIPELINE_APPLICANT": str(self.applicant),
             "JOB_PIPELINE_BROWSER_PROFILE": str(self.browser_profile),
             "JOB_PIPELINE_RUNS": str(self.runs),
+            "JOB_PIPELINE_RESUME_DIR": str(self.resume),
+            "JOB_PIPELINE_ONBOARDING": str(self.onboarding),
         }
 
     def prepare(self) -> None:
@@ -91,6 +94,7 @@ def own_paths(profiles: Path, user: Mapping) -> Paths:
         prefs=folder / "prefs.yaml",
         applications=folder / "applications",
         onboarding=folder / "onboarding",
+        resume=folder / "resume",
         applicant=folder / "applicant.yaml",
         browser_profile=folder / "browser-profile",
         runs=folder / "runs",

@@ -120,8 +120,15 @@ async function main() {
   }
   const error = find("#survey-error");
   const q = find("#survey-q");
+  // The summary's rows, label to answer, when the summary is shown.
+  const summary = {};
+  for (const row of root.walk()) {
+    const dt = row.children.find((c) => c instanceof Node && c.tag === "dt");
+    const dd = row.children.find((c) => c instanceof Node && c.tag === "dd");
+    if (dt && dd) summary[dt.textContent] = dd.textContent;
+  }
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans }),
+    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, summary }),
   );
 }
 

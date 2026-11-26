@@ -429,10 +429,12 @@ def cmd_build_commute(args) -> int:
 
 def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
     """apply.build's keyword arguments, the same for every job."""
+    resume_dir = apply.resume_root(ROOT)
     return {
         "prefs": prefs,
         "applications": apply.applications_root(ROOT),
-        "resume_dir": apply.resume_root(ROOT),
+        "resume_dir": resume_dir,
+        "survey": apply.survey_source(resume_dir),
         "prompts_dir": prompts.prompts_dir(ROOT),
         "opts": apply.Options(
             spec,
@@ -597,6 +599,13 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
     return lines, ""
 
 
+def _no_resume(resume_dir: Path) -> str:
+    """Why apply has nothing to build from: no resume folder, and no survey upload either."""
+    if os.environ.get(apply.SURVEY_VAR, "").strip():  # a run for a ui account
+        return f"no resume to build from: upload one in Setup (or add your files to {resume_dir})"
+    return f"resume folder not found: {resume_dir} (set JOB_PIPELINE_RESUME_DIR)"
+
+
 def _build_packets(
     db: JobDB, rows: list[dict], args, setup: dict, person: applicant.Applicant | None = None
 ) -> int:
@@ -615,13 +624,14 @@ def _build_packets(
         if problem:
             _print(f"error: {problem}")
             return 2
-        if not resume_dir.is_dir():
-            _print(f"error: resume folder not found: {resume_dir} (set JOB_PIPELINE_RESUME_DIR)")
+        if setup["survey"] is None and not resume_dir.is_dir():
+            _print(f"error: {_no_resume(resume_dir)}")
             return 2
         sources = load_sources(Path(args.sources))
         _print(f"Building {todo} {packets} {where}")
         for line in prompt_lines:
             _print(line)
+        _print(apply.sources_line(resume_dir, setup["survey"]))
     elif person is not None:
         sources = load_sources(Path(args.sources))
     # Headless, a hangup or kill at any point (a posting being read, between runs) ends the run
@@ -849,8 +859,11 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(line)
     if problem:
         _print(f"error: {problem}")
-    if todo and not setup["resume_dir"].is_dir():
-        _print(f"Resume folder not found: {setup['resume_dir']} (set JOB_PIPELINE_RESUME_DIR)")
+    if todo and setup["survey"] is None and not setup["resume_dir"].is_dir():
+        problem = _no_resume(setup["resume_dir"])
+        _print(problem[0].upper() + problem[1:])
+    elif todo:
+        _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
     optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
         if action == "build":
@@ -1015,10 +1028,8 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
-        environ = dict(env)
-        if run_args and run_args[0] == "apply":  # the resume uploaded in Setup, no other
-            environ["JOB_PIPELINE_RESUME_DIR"] = str(store.resume_dir())
-        return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+        # apply builds from the account's own resume/ if it has one, else its Setup uploads
+        return ui.launch(run_args, log, cwd=Path.cwd(), environ=dict(env))
 
     scan_args = ["scan", "--db", str(paths.db), "--companies", str(Path(args.companies).resolve()),
                  "--sources", str(Path(args.sources).resolve()),

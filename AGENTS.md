@@ -43,7 +43,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   the step definitions. `companies.is_job_board` keeps LinkedIn/Indeed-style links out: jobs
   only ever come from a company's own careers site or ATS.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
-  helpers), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  helpers; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
+  which also drafts the skipped cover letter template once), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
