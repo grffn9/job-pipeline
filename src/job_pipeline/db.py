@@ -638,6 +638,16 @@ class JobDB:
                 raise JobNotFound(f"No job with id {job_id}")
             self.set_fields(job_id, **fields)
 
+    def edit(self, job_id: int, today: str, **fields) -> None:
+        """update, as `job-pipeline update` and the ui's table edit a job: marking it applied
+        records today (YYYY-MM-DD) as submitted, unless it already has a date or fields give
+        one ("" clears it)."""
+        status = fields.get("status")
+        if isinstance(status, str) and status.strip() == "applied" and "submitted" not in fields:
+            if not self.get(job_id)["submitted"]:
+                fields["submitted"] = today
+        self.update(job_id, **fields)
+
     def mark_ready(self, job_id: int, packet: str, expect: Iterable[str] = ("new",)) -> bool:
         """Mark one job "ready" with its packet folder's name, only while its status is one of
         expect: building a packet takes minutes, and you may mark the job applied meanwhile.
