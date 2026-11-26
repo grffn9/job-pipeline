@@ -70,8 +70,17 @@ class PrefsError(ValueError):
 
 
 RANK_KEYS = (
-    "location", "fde", "comp", "effort", "benefits", "culture", "growth", "mission", "title",
-)  # fmt: skip
+    "location",
+    "fde",
+    "comp",
+    "effort",
+    "benefits",
+    "culture",
+    "growth",
+    "mission",
+    "balance",
+    "title",
+)
 _TOP_KEYS = (
     "home",
     "commute",
