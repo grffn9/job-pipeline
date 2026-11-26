@@ -1,8 +1,8 @@
 """The applicant profile `apply --fill` types into application forms (applicant.yaml).
 
 It holds only what the person states: name, email, phone, links, and the work-authorization
-answers they choose to give. Anything it leaves out stays blank on the form for them to answer.
-The file is personal, so it is gitignored; the README shows its shape.
+and relocation answers they choose to give. Anything it leaves out stays blank on the form for
+them to answer. The file is personal, so it is gitignored; the README shows its shape.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ LINKS = ("linkedin", "github", "website", "portfolio", "twitter")
 ANSWERS = ("authorized", "sponsorship")
 _REQUIRED = ("first_name", "last_name", "email")
 _TEXT = (*_REQUIRED, "preferred_name", "phone")
-_KEYS = (*_TEXT, "links", "work_authorization")
+_KEYS = (*_TEXT, "links", "work_authorization", "relocate")
 _YES_NO = {"yes": True, "no": False}
 
 
@@ -39,6 +39,7 @@ class Applicant:
     links: dict[str, str] = field(default_factory=dict)  # by LINKS key
     authorized: bool | None = None  # None: not stated, so never filled
     sponsorship: bool | None = None
+    relocate: bool | None = None  # willing to relocate for a job; None: not stated
 
     @property
     def full_name(self) -> str:
@@ -80,7 +81,7 @@ def _answer(value: object, key: str, where: str) -> bool | None:
         return value
     answer = _YES_NO.get(str(value).strip().lower())
     if answer is None:
-        raise ApplicantError(f"{where}: work_authorization.{key} must be yes or no")
+        raise ApplicantError(f"{where}: {key} must be yes or no")
     return answer
 
 
@@ -117,6 +118,7 @@ def load(path: Path) -> Applicant:
     return Applicant(
         **text,
         links=links,
-        authorized=_answer(auth.get("authorized"), "authorized", where),
-        sponsorship=_answer(auth.get("sponsorship"), "sponsorship", where),
+        authorized=_answer(auth.get("authorized"), "work_authorization.authorized", where),
+        sponsorship=_answer(auth.get("sponsorship"), "work_authorization.sponsorship", where),
+        relocate=_answer(data.get("relocate"), "relocate", where),
     )

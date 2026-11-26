@@ -905,3 +905,17 @@ def test_a_promoted_posting_brings_its_own_application_form(monkeypatch):
         True,
         1,
     )
+
+
+def test_workplace_filter_drops_known_unwanted_postings_and_keeps_unknown(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Boston, MA", workplace="onsite"),
+        posting("AI Engineer", "Boston, MA", workplace="hybrid"),
+        posting("Applied AI Engineer", "Austin, TX"),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    res = scan.scan_company(ACME, None, prefs=parse_prefs({"filters": {"workplace": ["hybrid"]}}))
+    assert sorted(titles(res.matches)) == ["AI Engineer", "Applied AI Engineer"]
+    assert [(j.title, why) for j, why in res.filtered] == [
+        ("Machine Learning Engineer", "onsite, not hybrid")
+    ]

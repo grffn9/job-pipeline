@@ -624,3 +624,26 @@ def test_dump_commute_leaves_the_apply_block_alone(tmp_path):
     p = load_prefs(path)
     assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short-letter")
     assert p.tier_names == ("A", "B", "C")
+
+
+def test_filters_workplace_lists_the_ways_of_working_wanted():
+    p = parse_prefs({"filters": {"workplace": ["Remote", "hybrid"]}})
+    assert p.workplace == frozenset({"remote", "hybrid"})
+    # The spellings the survey and boards use all mean onsite; one value is a one-item list.
+    for onsite in ("onsite", "On-site", "on site", "In office", "in-office"):
+        assert parse_prefs({"filters": {"workplace": onsite}}).workplace == {"onsite"}
+    assert parse_prefs({}).workplace == frozenset()  # no filter
+    assert parse_prefs({"filters": {"workplace": None}}).workplace == frozenset()
+
+
+@pytest.mark.parametrize(
+    "value,message",
+    [
+        (["remote", "office"], "'office' isn't remote, hybrid or onsite"),
+        ([True], "isn't remote, hybrid or onsite"),
+        ({"remote": True}, "filters.workplace must be a list"),
+    ],
+)
+def test_filters_workplace_rejects_anything_else(value, message):
+    with pytest.raises(PrefsError, match=message):
+        parse_prefs({"filters": {"workplace": value}})

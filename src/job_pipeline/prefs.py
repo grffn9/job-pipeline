@@ -30,6 +30,9 @@ class Prefs:
     filter_countries: frozenset[str] = frozenset()
     # Drop jobs that need an active security clearance at start.
     drop_active_clearance: bool = False
+    # Ways of working wanted (remote, hybrid, onsite); a job whose workplace is known and none
+    # of these is dropped. Empty = no filter.
+    workplace: frozenset[str] = frozenset()
     # Rank keys in priority order: any of location, fde, comp, effort.
     rank: tuple[str, ...] = ("fde",)
     # Pay is compared in bands of this many dollars of annual base.
@@ -71,7 +74,11 @@ _TOP_KEYS = (
     "comp_band",
     "apply",
 )
-_FILTER_KEYS = ("countries", "active_clearance")
+_FILTER_KEYS = ("countries", "active_clearance", "workplace")
+WORKPLACES = ("remote", "hybrid", "onsite")
+# Spellings of each workplace, with spaces, "-" and "_" removed: On-site, in office...
+_WORKPLACE_ALIASES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite",
+                      "inoffice": "onsite"}  # fmt: skip
 _APPLY_KEYS = ("resume_prompt", "letter_prompt")
 _COUNTRY_ALIASES = {"UK": "GB"}  # people write UK; ISO 3166 says GB
 _PLACE = re.compile(r"^([^,]*[^,\s][^,]*),\s*([A-Za-z]{2})$")
@@ -124,6 +131,23 @@ def _countries(value: object, where: str) -> frozenset[str]:
             )
         codes.add(_COUNTRY_ALIASES.get(code, code))
     return frozenset(codes)
+
+
+def workplace_key(value: str) -> str:
+    """The workplace a spelling such as "On-site" or "in office" names, "" for none."""
+    return _WORKPLACE_ALIASES.get(re.sub(r"[\s_-]+", "", value.lower()), "")
+
+
+def _workplaces(value: object, where: str) -> frozenset[str]:
+    if isinstance(value, dict):
+        raise PrefsError(f"{where} must be a list drawn from {', '.join(WORKPLACES)}")
+    kept = set()
+    for item in _list(value, where):
+        key = workplace_key(item) if isinstance(item, str) else ""
+        if not key:
+            raise PrefsError(f"{where}: '{item}' isn't remote, hybrid or onsite")
+        kept.add(key)
+    return frozenset(kept)
 
 
 def _place(value: object, where: str) -> str:
@@ -231,7 +255,7 @@ def parse_prefs(data: dict | None) -> Prefs:
     if filters is None:
         filters = {}
     if not isinstance(filters, dict):
-        raise PrefsError("filters must be a mapping with countries and/or active_clearance")
+        raise PrefsError("filters must be a mapping of countries, active_clearance, workplace")
     _check_keys(filters, _FILTER_KEYS, "filters")
     active = filters.get("active_clearance")
     if active is None:
@@ -261,6 +285,7 @@ def parse_prefs(data: dict | None) -> Prefs:
         remote_from=_countries(data.get("remote_from"), "remote_from"),
         filter_countries=_countries(filters.get("countries"), "filters.countries"),
         drop_active_clearance=active,
+        workplace=_workplaces(filters.get("workplace"), "filters.workplace"),
         rank=d.rank if data.get("rank") is None else _rank(data["rank"]),
         comp_band=comp_band,
         resume_prompt=_prompt_name(

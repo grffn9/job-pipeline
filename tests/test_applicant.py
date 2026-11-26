@@ -100,3 +100,18 @@ def test_the_profile_path_comes_from_the_environment_relative_to_the_project(tmp
         applicant.profile_path(tmp_path / "p", {"JOB_PIPELINE_APPLICANT": str(absolute)})
         == absolute
     )
+
+
+BASIC = "first_name: A\nlast_name: B\nemail: a@b.co\n"
+
+
+def test_relocate_is_stated_yes_or_no_and_otherwise_unknown(tmp_path):
+    assert applicant.load(write(tmp_path, BASIC)).relocate is None
+    assert applicant.load(write(tmp_path, BASIC + "relocate: yes\n")).relocate is True
+    assert applicant.load(write(tmp_path, BASIC + "relocate: 'No'\n")).relocate is False
+    assert applicant.load(write(tmp_path, BASIC + "relocate:\n")).relocate is None
+
+
+def test_a_relocate_answer_other_than_yes_or_no_is_an_error(tmp_path):
+    with pytest.raises(ApplicantError, match="relocate must be yes or no"):
+        applicant.load(write(tmp_path, BASIC + "relocate: maybe\n"))
