@@ -29,7 +29,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import accounts, apply, rank
+from . import accounts, apply, from_survey, rank
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -396,9 +396,26 @@ class Workspace:
     database: str = ""  # shown on the page
     scan_run: ScanRun | None = None
     ai: bool = True  # whether it may use the server's AI account (accounts.Policy)
+    # The prefs file and applicant profile a finished survey fills in (from_survey.sync);
+    # None: the survey fills neither.
+    prefs_path: Path | None = None
+    applicant_path: Path | None = None
 
     def apply_command(self) -> str:
         return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
+
+    def sync_profile(self, view: dict) -> dict:
+        """Once the survey is complete, fill the prefs file and applicant profile from it,
+        keeping values the person wrote themselves; view plus "profile_sync", how that went."""
+        if not view.get("complete") or self.prefs_path is None:
+            return view
+        try:
+            outcome = from_survey.sync(self.onboarding, self.prefs_path, self.applicant_path)
+            synced = outcome.view() | {"error": ""}
+        except (ValueError, OSError) as e:  # a file that can't be read: shown, nothing written
+            synced = {"written": [], "held": [], "changes": [], "notes": [],
+                      "unused": [], "error": f"couldn't update your preferences: {e}"}  # fmt: skip
+        return view | {"profile_sync": synced}
 
 
 class Workspaces:
@@ -625,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self, path: str) -> None:
         self._check_caller()
         if path.startswith(UPLOAD_PATH):
-            self._json(self._upload(path.removeprefix(UPLOAD_PATH)))
+            self._json(self._ws().sync_profile(self._upload(path.removeprefix(UPLOAD_PATH))))
             return
         body = self._body()
         if path == "/api/apply":
@@ -637,9 +654,9 @@ class Handler(BaseHTTPRequestHandler):
             view = self._onboarding().answer(step_id, body.get("value"))
             if step_id == "personal":
                 self._draft_commute(self._onboarding())
-            self._json(view)
+            self._json(self._ws().sync_profile(view))
         elif path == "/api/onboarding/skip":
-            self._json(self._onboarding().skip(self._step(body)))
+            self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
         elif path == "/api/onboarding/companies":
             self._json(self._suggest(), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/titles":
@@ -799,12 +816,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.app._drafting.add(key)
         query = survey.home(answers, with_zip=True)
+        ws = self._ws()
 
         def work() -> None:
             try:
-                store.save_commute(place, tiers=draft(query))
+                view = store.save_commute(place, tiers=draft(query))
             except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
                 store.save_commute(place, error=str(e) or type(e).__name__)
+            else:
+                ws.sync_profile(view)  # a finished survey's prefs get the tiers too
             finally:
                 with self.app._drafting_lock:
                     self.app._drafting.discard(key)

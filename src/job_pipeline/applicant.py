@@ -95,6 +95,12 @@ def load(path: Path) -> Applicant:
         ) from None
     except yaml.YAMLError as e:
         raise ApplicantError(f"{where} isn't valid YAML: {e}") from None
+    return parse(data, where)
+
+
+def parse(data: object, where: str) -> Applicant:
+    """The profile in data (a loaded applicant.yaml); ApplicantError, naming where, says what's
+    wrong with it."""
     if not isinstance(data, dict):
         raise ApplicantError(f"{where} must be a mapping of {', '.join(_KEYS)}")
     for k in data:
