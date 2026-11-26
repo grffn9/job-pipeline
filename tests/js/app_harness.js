@@ -10,7 +10,8 @@
 // selecting it and pressing Enter, type value, press the key). Prints {banner, text, confirms,
 // calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
 // order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
-// editor didn't open.
+// editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
+// (window.showPullProgress), and "load" reloads the jobs.
 "use strict";
 
 const vm = require("node:vm");
@@ -167,6 +168,7 @@ function shown() {
     for (const n of root.walk()) {
       if (seen.has(n)) continue;
       seen.add(n);
+      if (n.hidden) continue;
       if (n.textContent) out.push(n.textContent);
       if (n.attrs.title) out.push(n.attrs.title);
     }
@@ -221,6 +223,10 @@ async function main() {
         box.fire("change");
       }
       querySelector("#apply-selected").fire("click");
+    } else if (typeof action === "string" && action.startsWith("pull:")) {
+      window.showPullProgress(JSON.parse(action.slice("pull:".length)));
+    } else if (action === "load") {
+      await window.jobPipeline.loadJobs();
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {

@@ -79,6 +79,7 @@ RANK_KEYS = (
     "growth",
     "mission",
     "balance",
+    "stability",
     "title",
 )
 _TOP_KEYS = (

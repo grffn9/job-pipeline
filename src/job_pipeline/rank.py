@@ -1,12 +1,12 @@
 """Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
-mission, balance, title), shared by scan and list."""
+mission, balance, stability, title), shared by scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import balance, benefits, culture, dedup, growth, llm, location
+from . import balance, benefits, culture, dedup, growth, llm, location, stability
 from .comp import Pay
 from .db import norm, parse_date
 from .match import Target
@@ -66,6 +66,7 @@ def record(job: Job) -> dict:
         "growth": job.growth,
         "mission": job.mission,
         "balance": job.balance,
+        "stability": job.stability,
         "variants": [dict(v) for v in job.variants],
     }
 
@@ -210,6 +211,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-(_score(rec, "mission", llm.MISSION_MAX) or NEUTRAL_MISSION))
         elif key == "balance":
             parts.append(-_balance(rec))
+        elif key == "stability":  # stable first, temporary last, no signal between
+            parts.append(-stability.read(rec.get("stability")))
         elif key == "title":  # no titles: every row ties
             parts.append(title_fit(rec, prefs.titles))
     title_key = rec.get("title_key") or norm(rec.get("title"))

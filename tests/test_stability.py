@@ -1,0 +1,82 @@
+import pytest
+
+from job_pipeline import stability
+
+
+@pytest.mark.parametrize(
+    "title, text",
+    [
+        ("ML Engineer (Contract)", ""),
+        ("Contractor - AI Engineer", ""),
+        ("Temporary Data Scientist", ""),
+        ("AI Engineer, Fixed-Term", ""),
+        ("AI Engineer", "This is a 6-month contract role."),
+        ("AI Engineer", "This is a temporary position with possible extension."),
+        ("AI Engineer", "Hired on a contract basis through our staffing partner."),
+        ("AI Engineer", "Employment type: Contract"),
+        ("AI Engineer", "A 12 month assignment at our Boston office."),
+        ("AI Engineer", "Contract-to-hire for the right candidate."),
+        ("AI Engineer", "Fixed term contract until June 2027."),
+        ("AI Engineer", "Seasonal role supporting tax season."),
+    ],
+)
+def test_contract_temporary_or_fixed_term_roles_count_against_job_security(title, text):
+    assert stability.score(title, text) == stability.TEMPORARY == -1
+
+
+@pytest.mark.parametrize(
+    "title, text, company",
+    [
+        ("AI Engineer", "This is a permanent, full-time position.", "Acme"),
+        ("AI Engineer", "Job type: Full-time, Permanent", "Acme"),
+        ("Assistant Professor of AI", "A tenure-track appointment.", "Acme"),
+        ("AI Engineer", "Eligible for Public Service Loan Forgiveness.", "Acme"),
+        ("AI Engineer", "A civil service position.", "Acme"),
+        ("ML Engineer", "", "Boston University"),
+        ("ML Engineer", "", "Massachusetts Department of Revenue"),
+        ("ML Engineer", "", "City of Boston"),
+        ("ML Engineer", "", "Lawrence Livermore National Laboratory"),
+    ],
+)
+def test_permanent_roles_and_public_employers_count_for_job_security(title, text, company):
+    assert stability.score(title, text, company) == stability.STABLE == 1
+
+
+@pytest.mark.parametrize(
+    "title, text",
+    [
+        ("AI Engineer", ""),
+        ("Smart Contract Engineer", "Write Solidity smart contracts."),
+        ("Contract Manager", "Negotiate vendor contracts."),
+        ("AI Engineer", "We support government contracts across the DoD."),
+        ("AI Engineer", "Our contract work with NASA spans a decade."),
+        ("AI Engineer", "Full-time role. This is not a contract role."),
+        ("AI Engineer", "Temperature sensors and temporal models."),
+        ("AI Engineer", "Build permanent storage for model checkpoints."),
+    ],
+)
+def test_text_that_only_mentions_the_words_is_no_signal(title, text):
+    assert stability.score(title, text, "Acme") == stability.NO_SIGNAL == 0
+
+
+def test_a_temporary_role_at_a_public_employer_still_counts_as_temporary():
+    assert stability.score("Temporary Research Assistant", "", "Boston University") == -1
+
+
+def test_score_accepts_missing_text():
+    assert stability.score(None, None, None) == 0
+
+
+def test_labels_name_each_signal():
+    assert stability.label(1) == "Stable"
+    assert stability.label(-1) == "Temporary"
+    assert stability.label(0) == ""
+
+
+@pytest.mark.parametrize(
+    "stored, read", [(1, 1), (-1, -1), (0, 0), (5, 1), (-9, -1), ("1", 1), ("-1", -1),
+                     ("lots", 0), (None, 0), (True, 0), (1.5, 0)]
+)  # fmt: skip
+def test_read_takes_a_stored_value_as_its_sign_or_no_signal(stored, read):
+    assert stability.read(stored) == read
+    assert stability.label(stored) == {1: "Stable", -1: "Temporary", 0: ""}[read]
