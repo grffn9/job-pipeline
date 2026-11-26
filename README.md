@@ -273,6 +273,15 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
+To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
+`list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx` and `prefs build-commute` then
+work on that account's database, prefs, packets, applicant and browser profile and run logs
+instead of the command line's own, and `apply` builds from the resume it uploaded in Setup. It
+can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
+(as the page's Scan does) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
+`job-pipeline accounts` lists every account folder with its email (once it has signed in since
+this was added), job count and last activity.
+
 Apply, scan's AI classifier and the survey's AI drafts run on the server's own claude or copilot
 login, so only the accounts in `AI_ALLOWED_EMAILS` use them (`*`: everyone signed in; unset:
 nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile, add companies
