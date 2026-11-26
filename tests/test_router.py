@@ -53,7 +53,7 @@ def test_the_bundled_model_list_loads_and_covers_every_task_the_prompts_use():
     c = router.load_config()
     assert set(c.tasks) == {"classify", "enrich", "read_posting", "suggest_titles",
                             "suggest_companies", "draft_commute", "scan_site",
-                            "find_board"}  # fmt: skip
+                            "find_board", "mission"}  # fmt: skip
     assert c.max_fallbacks == 3 and c.deciders == ("decide-jev", "decide-microsoft")
     for name, task in c.tasks.items():
         able = [b for b in c.backends if name in b.skills and (b.web or not task.web)]

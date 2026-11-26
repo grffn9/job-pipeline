@@ -458,6 +458,7 @@ EXPORT_COLUMNS = [
     ("Benefits", "benefits"),  # kinds the posting lists (benefits.score); blank = none
     ("Culture", "culture"),  # what the AI read of the team and culture; blank = no signal
     ("Growth", "growth"),  # career-growth signals it lists (growth.score); blank = none
+    ("Mission", "mission"),  # fit with the person's causes, 1-5 (llm.rate_mission); blank = none
     ("Balance", "balance"),  # signals for minus against work-life balance; blank = no signal
     ("Essays", "essays"),
     ("Variants", "variants"),
@@ -477,7 +478,12 @@ def _cell(rec: dict, field: str, summary: dict):
     v = rec.get(field)
     if field == "essays":  # blank when the application form was never read
         return v if rec.get("form_read") else ""
-    if field in ("benefits", "growth", "balance"):  # blank for 0: no signal, not a score of 0
+    if field in (
+        "benefits",
+        "growth",
+        "mission",
+        "balance",
+    ):  # blank when there is no signal, not a zero
         return v or ""
     if field == "culture":
         return culture.label(v)

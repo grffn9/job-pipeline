@@ -62,6 +62,7 @@ COLUMNS = [
         ("benefits", "Benefits"),
         ("culture", "Culture"),
         ("growth", "Growth"),
+        ("mission", "Mission"),
         ("balance", "Balance"),
         ("workplace", "Workplace"),
         ("clearance", "Clearance"),
