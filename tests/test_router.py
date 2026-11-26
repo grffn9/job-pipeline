@@ -666,3 +666,55 @@ def test_a_signed_out_cli_is_dropped_without_using_up_fallbacks(monkeypatch):
     monkeypatch.setattr(llm.Backend, "run", signed_out)
     with pytest.raises(MissingError):
         ai_adapters.run_cli(BackendSpec(id="c", adapter="cli", cli="claude"), "p", web=False)
+
+
+# ---------------------------------------------------------------- an account's own key
+
+
+def test_on_an_accounts_own_key_only_the_api_models_it_opens_run(monkeypatch):
+    # The server's CLIs are signed in to its owner's plans: a run on an account's own key
+    # never uses them, nor any other key the server has.
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(router, "_find_gemini", lambda: ("gemini-cli", "/bin/gemini"))
+    monkeypatch.setenv("GEMINI_API_KEY", "server's")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "server's")
+    r = Router.load(own={"ANTHROPIC_API_KEY": "sk-ant-own"})
+    assert r.backends and {b.api_key_env for b in r.backends} == {"ANTHROPIC_API_KEY"}
+    assert all(b.adapter == "anthropic" for b in r.backends) and r.deciders == []
+    assert all(b.key == "sk-ant-own" for b in r.backends)
+    assert "sk-ant-own" not in repr(r.backends[0])
+    assert r.ranked("suggest_companies", web=True)
+
+
+def test_a_run_flagged_as_on_its_own_key_routes_to_it(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-own")
+    r = Router.load()
+    assert r.backends and all(b.adapter == "anthropic" and b.key == "sk-ant-own"
+                              for b in r.backends)  # fmt: skip
+
+
+def test_an_own_key_router_with_an_empty_key_runs_nothing(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    r = Router.load(own={"ANTHROPIC_API_KEY": ""})
+    assert r.ranked("classify") == []
+
+
+def test_the_claude_api_adapter_uses_the_backends_own_key(monkeypatch):
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def client(api_key, timeout):
+        seen["key"] = api_key
+        raise Stop
+
+    monkeypatch.setattr("anthropic.Anthropic", client)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "server's")
+    spec = BackendSpec(id="c", adapter="anthropic", model="m", api_key_env="ANTHROPIC_API_KEY",
+                       key="sk-ant-own")  # fmt: skip
+    with pytest.raises(Stop):
+        ai_adapters.run_anthropic(spec, "p", False)
+    assert seen["key"] == "sk-ant-own"

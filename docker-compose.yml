@@ -22,6 +22,8 @@ services:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       # Apply's Claude Code agent (and the claude-cli model): a sign-in from `claude setup-token`.
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      # Encrypts each account's own Anthropic API key (`job-pipeline secret-key` makes one).
+      JOB_PIPELINE_SECRET_KEY: ${JOB_PIPELINE_SECRET_KEY:-}
     expose:
       - "${APP_PORT:-8737}"
     volumes:

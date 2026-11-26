@@ -32,7 +32,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   Runs stay locked until the profile survey is complete (`lockTabs` in `app.js`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
-  (`AI_ALLOWED_EMAILS`); `job-pipeline import-account` copies existing files into one account,
+  (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with
+  `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`; its runs then get `llm.OWN_KEY_VAR` and
+  route only to that key); `job-pipeline import-account` copies existing files into one account,
   `--account EMAIL` points a CLI command at an existing account's files (`accounts.existing`,
   `cli._account_environ`), and `job-pipeline accounts` lists them from each folder's
   `account.json`. Every ui request works only on `Handler._ws()`, the signed-in account's
@@ -40,8 +42,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Setup survey (the ui's Profile tab): `onboarding.py` defines the questions as data (`STEPS`),
   checks and saves each answer to `onboarding/answers.json` plus uploads (and the AI drafts:
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
-  (`prefs_for_answers`) and the company-type mix (`company_mix`), and runs the background
-  company pull (`Pull`, with a per-company fetch seam); `llm.suggest_companies` drafts the
+  (`prefs_for_answers`), the scan's job titles and level (`target_for_answers`, a
+  `match.Target`) and the company-type mix (`company_mix`), and runs the background
+  company pull (`Pull`, with a per-company fetch seam; `board_scanner` scans and saves each
+  company with a board); `llm.suggest_companies` drafts the
   company list, `llm.suggest_titles` the titles; `ui_files/onboarding.js` draws each screen from
   the step definitions. `companies.is_job_board` keeps LinkedIn/Indeed-style links out: jobs
   only ever come from a company's own careers site or ATS. `from_survey.py` fills prefs.yaml and

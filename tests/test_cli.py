@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, llm, router
+from job_pipeline import cli, llm, onboarding, router
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
+from job_pipeline.match import Target
 from job_pipeline.models import Company, Job
 from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.scan import Result
@@ -29,6 +30,7 @@ def scanner():
         },
         filtered={},
         prefs=[],
+        targets=[],
     )
 
 
@@ -41,8 +43,9 @@ def project(tmp_path, monkeypatch, scanner):
         encoding="utf-8",
     )
 
-    def fake_scan(company: Company, backend, prefs=None):
+    def fake_scan(company: Company, backend, prefs=None, target=None):
         scanner.prefs.append(prefs)
+        scanner.targets.append(target)
         return Result(
             company,
             fetched=10,
@@ -258,6 +261,33 @@ def test_import_xlsx_command(tmp_path, capsys):
     with JobDB(db_path) as db:
         assert [r["title"] for r in db.list()] == ["Existing role"]
     assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path)]) == 2  # gone now
+
+
+def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Financial Analyst"])
+    store.answer("experience", "mid")
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    assert scanner.targets == [Target(("Financial Analyst",), "mid")] * 2
+    scanner.targets.clear()
+    assert run(project, "scan", "--dry-run") == 0
+    assert scanner.targets == [None, None]  # no survey: the AI/ML roles
+
+
+def test_a_survey_with_no_titles_yet_scans_for_the_ai_ml_roles(project, scanner, capsys):
+    assert run(project, "scan", "--dry-run", "--survey", str(project / "not-answered")) == 0
+    assert "No job titles in the setup survey" in capsys.readouterr().out
+    assert scanner.targets == [None, None]
+
+
+def test_scan_refuses_survey_answers_it_cannot_read(project, scanner, capsys):
+    survey = project / "survey"
+    survey.mkdir()
+    (survey / "answers.json").write_text("{not json", encoding="utf-8")
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 2
+    assert "can't be read" in capsys.readouterr().out
+    assert scanner.targets == []
 
 
 # --- prefs: scan output, ranked list/export, build-commute ---
@@ -758,6 +788,44 @@ def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
         db.update(ids["https://acme/1"], status="applied")
     assert run_apply(applying, "--top", "1", "--company", "acme", "--prefs", str(prefs)) == 0
     assert [b.row["id"] for b in applying.built] == [ids["https://acme/2"]]
+
+
+def test_apply_top_passes_over_jobs_skipped_for_an_ai_rule_unless_forced(applying, capsys):
+    with JobDB(applying.db) as db:
+        zeta, acme = (r["id"] for r in db.list())  # FDE first
+        db.set_ai_rule(zeta, "Do not use AI")
+    assert run_apply(applying, "--top", "2") == 0
+    assert [b.row["id"] for b in applying.built] == [acme]
+    out = capsys.readouterr().out
+    assert (
+        "Passed over 1 new job whose posting has a rule on applicants using AI: "
+        "--force builds it anyway." in out
+    )
+    assert "filtered out by your prefs" not in out
+
+    applying.built.clear()
+    assert run_apply(applying, "--top", "2", "--force") == 0
+    assert [b.row["id"] for b in applying.built] == [zeta, acme]
+    assert "rule on applicants using AI" not in capsys.readouterr().out
+
+    applying.built.clear()
+    with JobDB(applying.db) as db:
+        db.set_ai_rule(acme, "No AI-written applications")
+    assert run_apply(applying, "--top", "2") == 0
+    out = capsys.readouterr().out
+    assert applying.built == [] and "No new jobs to apply to." in out
+    assert "Passed over 2 new jobs whose postings have a rule on applicants using AI" in out
+
+
+def test_list_marks_jobs_whose_posting_has_an_ai_rule(tmp_path, capsys):
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        zeta, acme = (r["id"] for r in db.list())
+        db.set_ai_rule(zeta, "Do not use AI")
+    assert cli.main(["list", "--db", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"{zeta:>5}") and lines[0].endswith(" · AI rule")
+    assert "AI rule" not in lines[1]
 
 
 def test_apply_top_with_nothing_new_builds_nothing(applying, capsys):
@@ -1541,6 +1609,12 @@ def test_scan_adds_to_the_accounts_database_and_leaves_the_shared_checklist(proj
     assert (pat.runs / date.today().isoformat() / "Acme.json").is_file()
 
 
+def test_scan_for_an_account_looks_for_its_survey_titles_like_the_ui(project, capsys):
+    pat = make_account(project, "pat@example.com", [])
+    assert run(project, "scan", "--account", "pat@example.com", "--dry-run") == 0
+    assert f"setup survey at {pat.onboarding} yet" in capsys.readouterr().out
+
+
 def test_an_unknown_account_is_refused_and_nothing_is_made(project, capsys):
     assert run(project, "scan", "--account", "nobody@example.com") == 2
     assert cli.main(["list", "--account", "nobody@example.com"]) == 2
@@ -1601,3 +1675,13 @@ def test_accounts_with_none_says_so(capsys):
     assert cli.main(["accounts"]) == 0
     assert capsys.readouterr().out == f"No accounts in {cli.ROOT / 'profiles'}\n"
     assert not (cli.ROOT / "profiles").exists()
+
+
+def test_secret_key_prints_a_new_key_for_own_ai_keys(capsys):
+    from job_pipeline import accounts
+
+    assert cli.main(["secret-key"]) == 0
+    key = capsys.readouterr().out.strip()
+    accounts.Credential(Path("."), key)  # a valid secret
+    assert cli.main(["secret-key"]) == 0
+    assert capsys.readouterr().out.strip() != key

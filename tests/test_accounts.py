@@ -219,3 +219,84 @@ def test_the_listing_ignores_the_browser_profiles_own_files(tmp_path):
     (row,) = accounts.listing(tmp_path)
     assert row.last_active == datetime.fromtimestamp(1_000_000_000)
     assert row.jobs is None  # no database yet
+
+
+# --- an account's own AI key ---
+
+SECRET = "u0ROuRSRJKBDyfD0kfXzb6k3yVxkFyTA3B8D7RKyQ4M="  # a Fernet key, made for these tests
+API_KEY = "sk-ant-api03-" + "x" * 40
+
+
+def credential(tmp_path, secret=SECRET):
+    return accounts.Credential(tmp_path / "acct", secret)
+
+
+def test_a_saved_ai_key_is_encrypted_in_the_accounts_folder(tmp_path):
+    cred = credential(tmp_path)
+    assert cred.available() and not cred.saved()
+    cred.save(f"  {API_KEY}\n")
+    assert cred.saved()
+    stored = (tmp_path / "acct" / accounts.CREDENTIAL_FILE).read_bytes()
+    assert API_KEY.encode() not in stored
+    assert cred.key() == API_KEY
+
+
+def test_a_saved_ai_key_can_be_replaced_and_removed_from_disk(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(API_KEY)
+    cred.save(API_KEY + "y")
+    assert cred.key() == API_KEY + "y"
+    cred.remove()
+    assert not cred.saved() and not (tmp_path / "acct" / accounts.CREDENTIAL_FILE).exists()
+    cred.remove()  # nothing saved: nothing to do
+
+
+def test_without_the_servers_secret_no_ai_key_is_saved(tmp_path):
+    cred = credential(tmp_path, secret=None)
+    assert not cred.available()
+    with pytest.raises(accounts.CredentialError, match=accounts.SECRET_VAR):
+        cred.save(API_KEY)
+    assert not cred.saved()
+
+
+def test_a_bad_secret_is_refused_by_name(tmp_path):
+    with pytest.raises(accounts.CredentialError, match=accounts.SECRET_VAR):
+        accounts.Credential(tmp_path, "not a key")
+
+
+def test_a_key_saved_under_another_secret_cant_be_read(tmp_path):
+    credential(tmp_path).save(API_KEY)
+    other = credential(tmp_path, secret="Zk1GBGTXsLjd6jA1SBQ7Yhv7v0W3XDpO7fBaSD6KcB0=")
+    assert other.saved()
+    with pytest.raises(accounts.CredentialError, match="save it again"):
+        other.key()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "   ", "sk-ant-api03 with spaces", "hello", "sk-ant-oat01-" + "x" * 40,
+     "sk-ant-api03-" + "x" * 600],
+)  # fmt: skip
+def test_only_an_anthropic_api_key_is_saved(tmp_path, bad):
+    cred = credential(tmp_path)
+    with pytest.raises(accounts.CredentialError):
+        cred.save(bad)
+    assert not cred.saved()
+
+
+def test_a_run_on_the_accounts_own_key_gets_it_and_none_of_the_servers(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(API_KEY)
+    env = cred.environ()
+    assert env["ANTHROPIC_API_KEY"] == API_KEY
+    assert env[accounts.OWN_KEY_VAR] == "1"
+    server = ("OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
+              "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", accounts.SECRET_VAR)  # fmt: skip
+    for var in server:
+        assert env[var] == ""  # blank, so the run's own .env load can't bring it back
+
+
+def test_a_policy_allows_an_account_with_its_own_key():
+    policy = accounts.Policy(frozenset({"owner@example.com"}))
+    assert not policy.may_use_ai({"email": "pat@example.com"})
+    assert policy.may_use_ai({"email": "pat@example.com"}, own_key=True)

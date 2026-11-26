@@ -78,8 +78,9 @@ class MissingError(LLMError):
     """The backend can't run here: no CLI installed or signed in, or no key set."""
 
 
-def api_key(env: str) -> str:
-    key = os.environ.get(env, "").strip() if env else ""
+def api_key(env: str, given: str = "") -> str:
+    """given (an account's own key, see router.Router.load), else env from the environment."""
+    key = given.strip() or (os.environ.get(env, "").strip() if env else "")
     if not key:
         raise MissingError(f"{env or 'an API key'} is not set")
     return key
@@ -108,7 +109,7 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
     router moves the task to another model."""
     import anthropic
 
-    client = anthropic.Anthropic(api_key=api_key(spec.api_key_env), timeout=TIMEOUT)
+    client = anthropic.Anthropic(api_key=api_key(spec.api_key_env, spec.key), timeout=TIMEOUT)
     messages: list[dict] = [{"role": "user", "content": prompt}]
     request: dict = {"model": spec.model, "max_tokens": spec.max_tokens or MAX_TOKENS}
     if web:
@@ -202,7 +203,7 @@ def run_openai(spec, prompt: str, web: bool) -> str:
     reply = _post(
         f"{spec.base_url.rstrip('/')}/chat/completions",
         body,
-        {"Authorization": f"Bearer {api_key(spec.api_key_env)}"},
+        {"Authorization": f"Bearer {api_key(spec.api_key_env, spec.key)}"},
         spec.label or spec.model,
     )
     try:
@@ -229,7 +230,7 @@ def run_gemini(spec, prompt: str, web: bool) -> str:
     reply = _post(
         f"{GEMINI_URL}/models/{model}:generateContent",
         body,
-        {"x-goog-api-key": api_key(spec.api_key_env)},
+        {"x-goog-api-key": api_key(spec.api_key_env, spec.key)},
         spec.label or spec.model,
     )
     if block := (reply.get("promptFeedback") or {}).get("blockReason"):
@@ -258,7 +259,7 @@ def run_decision(spec, state: dict, questions: dict) -> dict:
     reply = _post(
         f"{spec.base_url.rstrip('/')}/decisions",
         body,
-        {"Authorization": f"Bearer {api_key(spec.api_key_env)}"},
+        {"Authorization": f"Bearer {api_key(spec.api_key_env, spec.key)}"},
         spec.label or spec.model,
         timeout=DECISION_TIMEOUT,
     )
