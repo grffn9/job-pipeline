@@ -1379,6 +1379,53 @@ def cmd_import_account(args) -> int:
     return 0
 
 
+def cmd_remove_account(args) -> int:
+    """Delete the folder of a ui account that may no longer sign in, once confirmed; never the
+    owner's own."""
+    email = args.email.strip().lower()
+    if "@" not in email:
+        _print(f"error: {args.email!r} isn't an email: give the account's sign-in email")
+        return 2
+    owner = accounts.owner()
+    if owner is None:
+        _print(
+            f"error: set {accounts.OWNER_VAR} in .env to your own sign-in email first, so your "
+            "own account can't be removed by mistake"
+        )
+        return 2
+    if email == owner:
+        _print(f"error: {email} is your own account ({accounts.OWNER_VAR}); it is never removed")
+        return 1
+    if accounts.may_sign_in(email):
+        _print(
+            f"error: {email} is still in {accounts.SIGN_IN_VAR}: take it out there and from the "
+            "Access policy, restart the app, then remove the account"
+        )
+        return 1
+    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
+    if not paths.folder.is_dir():
+        _print(f"error: {email} has no account folder at {paths.folder}")
+        return 1
+    held = accounts.contents(paths)
+    _print(f"{email}'s account folder: {paths.folder}")
+    _print(f"It holds: {', '.join(held) if held else 'no jobs, packets or survey answers'}.")
+    if not args.yes:
+        try:
+            typed = input(f"This can't be undone. Type {email} to delete it: ")
+        except EOFError:
+            typed = ""
+        if typed.strip().lower() != email:
+            _print("Nothing was deleted.")
+            return 1
+    try:
+        accounts.remove_files(paths)
+    except accounts.AccountError as e:
+        _print(f"error: {e}")
+        return 1
+    _print(f"Deleted {email}'s account and all of its files.")
+    return 0
+
+
 def cmd_accounts(args) -> int:
     """List the ui's accounts: whose each folder is, its jobs and when it was last used."""
     profiles = onboarding.profiles_folder(ROOT)
@@ -1777,6 +1824,18 @@ def build_parser() -> argparse.ArgumentParser:
     ia.add_argument("--db", help=DB_HELP)
     ia.add_argument("--prefs", help=PREFS_HELP)
     ia.set_defaults(func=cmd_import_account)
+
+    ra = sub.add_parser(
+        "remove-account",
+        help="delete the files of a ui account that may no longer sign in",
+        description="Delete the `job-pipeline ui` account that signed in with EMAIL: its whole "
+        "folder, with its job database, prefs, survey answers and uploads, packets and run "
+        "logs. Run it after taking EMAIL out of ALLOWED_EMAILS. It asks you to type the email "
+        "again, and never removes OWNER_EMAIL's own account.",
+    )
+    ra.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
+    ra.add_argument("--yes", action="store_true", help="don't ask to confirm")
+    ra.set_defaults(func=cmd_remove_account)
 
     ac = sub.add_parser(
         "accounts",
