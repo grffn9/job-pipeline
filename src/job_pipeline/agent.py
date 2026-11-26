@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -16,12 +18,14 @@ from pathlib import Path
 from .llm import API_KEY_VARS, LLMError, check_model, launch_command, own_keys
 
 WINDOWS = os.name == "nt"
+LINUX = sys.platform.startswith("linux")
 AGENT_BACKENDS = ("claude", "copilot")
 # Shell command prefixes the agent may run without asking: its document scripts (only as the
 # run note spells them, `uv run --no-project --with <pkg> python <script>`), Word export through
 # PowerShell, LibreOffice, and moving files around. Nothing whose job is fetching (curl, wget,
 # git, pip), no uvx and no bare python. This narrows accidents, not a determined attacker: uv run
-# installs packages and runs any script, and PowerShell runs anything.
+# installs packages and runs any script, and PowerShell runs anything. What backs it up is the
+# allowlisted environment (child_env) and, on macOS and Linux, the OS sandbox (sandbox_settings).
 SHELL_ALLOW = (
     "uv run --no-project",
     "powershell",
@@ -99,8 +103,8 @@ def headless_argv(spec: AgentSpec) -> list[str]:
     if spec.name == "copilot":
         return [exe, "-s", "--no-ask-user", *_copilot_allow(), *_model(spec)]
     return [exe, "-p", "--output-format", "text", "--no-session-persistence", "--restricted",
-            "--strict-mcp-config", "--permission-mode", "dontAsk", *_claude_allow(),
-            *_model(spec)]  # fmt: skip
+            "--strict-mcp-config", "--permission-mode", "dontAsk", *_sandbox(spec),
+            *_claude_allow(), *_model(spec)]  # fmt: skip
 
 
 def _check_line(line: str) -> None:
@@ -132,30 +136,182 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
 # The server's own Claude sign-ins, which an agent on a ui account's own key never gets.
 SERVER_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
 
+# The only variables an agent gets (names compared upper-case, as Windows does): what the OS,
+# Node, uv, LibreOffice and a visible browser need to run, the proxy and CA settings that let
+# the CLI reach its API, and below, the CLI's own sign-in. Everything else stays out, such as
+# GH_TOKEN, AWS_* or a DATABASE_URL, which a posting written to steer the agent could ask for.
+ENV_ALLOW = frozenset(
+    {
+        # POSIX
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "COLORTERM", "TZ", "LANG",
+        "LANGUAGE",
+        # Windows
+        "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP",
+        "USERPROFILE", "USERNAME", "USERDOMAIN", "COMPUTERNAME", "HOMEDRIVE", "HOMEPATH",
+        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432", "PSMODULEPATH", "OS", "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+        # Network: a proxy and its certificates, which the CLI needs to reach its API
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        # A visible browser (--agent-fill) and per-user config folders
+        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PLAYWRIGHT_BROWSERS_PATH",
+        # uv's own settings (not its publish token or index passwords)
+        "UV_CACHE_DIR", "UV_PYTHON", "UV_PYTHON_INSTALL_DIR", "UV_LINK_MODE", "UV_NATIVE_TLS",
+        "UV_INDEX_URL", "UV_DEFAULT_INDEX", "UV_OFFLINE",
+    }
+)  # fmt: skip
+ENV_ALLOW_PREFIXES = ("LC_",)
+# Each CLI's own configuration and sign-in. Claude's API keys are left to child_env's key rules;
+# on Bedrock or Vertex the agent can't sign in, since cloud credentials never reach it.
+CLAUDE_ENV = frozenset({"CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY",
+                        "DISABLE_ERROR_REPORTING"})  # fmt: skip
+CLAUDE_ENV_PREFIXES = ("CLAUDE_CODE_", "ANTHROPIC_")
+COPILOT_ENV = frozenset({"GH_HOST"})
+COPILOT_ENV_PREFIXES = ("COPILOT_",)
+# Copilot signs in with the first of these that is set; the agent gets that one alone.
+COPILOT_TOKENS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 
-def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The agent's environment: ours minus JOB_PIPELINE_* and PROMPTS_DIR, so nothing points it at
-    the real job database, prefs or prompt files outside its folder, and minus the AI API keys:
-    the agent runs on its own sign-in (CLAUDE_CODE_OAUTH_TOKEN in the container), never billing
-    a key, and a posting it reads can't talk it into handing one out. (Case-insensitive, since
-    Windows variable names are.)
 
-    A run on a ui account's own key (llm.OWN_KEY_VAR) is the exception: the agent signs in with
-    that key, the one thing it can hand out being the account's own, and gets none of the
-    server's sign-ins. The key reaches it only here, never as a file in its folder."""
+def _allowed(name: str, backend: str) -> bool:
+    if name in ENV_ALLOW or name.startswith(ENV_ALLOW_PREFIXES):
+        return True
+    if backend == "copilot":
+        return name in COPILOT_ENV or name.startswith(COPILOT_ENV_PREFIXES)
+    return name in CLAUDE_ENV or name.startswith(CLAUDE_ENV_PREFIXES)
+
+
+def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude") -> dict[str, str]:
+    """The agent's environment, built from an allowlist (ENV_ALLOW and the `backend` CLI's own
+    variables): nothing points it at the real job database, prefs or prompt files outside its
+    folder, and no token it doesn't sign in with reaches it. Names compare case-insensitively,
+    since Windows variable names are, and keep their own spelling.
+
+    It never gets the AI API keys: the agent runs on its CLI's sign-in (CLAUDE_CODE_OAUTH_TOKEN
+    in the container), never billing a key, and a posting it reads can't talk it into handing
+    one out. A run on a ui account's own key (llm.OWN_KEY_VAR) is the exception: the agent signs
+    in with that key, the one thing it can hand out being the account's own, and gets none of
+    the server's sign-ins. The key reaches it only here, never as a file in its folder.
+
+    Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
+    (agent_uv_cache), the one place outside the packet the sandbox lets it write."""
     env = os.environ if environ is None else environ
     own = own_keys(env)
     drop = set(API_KEY_VARS) - set(own or ())
     if own is not None:
         drop |= set(SERVER_SIGN_INS)
-    return {
+    if backend == "copilot":  # the token copilot itself would pick, and no other
+        token = next((t for t in COPILOT_TOKENS if any(k.upper() == t for k in env)), None)
+        allowed = {token} if token else set()
+    else:
+        allowed = set()
+    out = {
         k: v
         for k, v in env.items()
-        if not k.upper().startswith("JOB_PIPELINE_")
-        and k.upper() != "PROMPTS_DIR"
+        if (_allowed(k.upper(), backend) or k.upper() in allowed)
         and k.upper() not in drop
         and (own is None or v.strip())
     }
+    if backend == "claude" and sandbox_mode(env) != "off":
+        out = {k: v for k, v in out.items() if k.upper() != "UV_CACHE_DIR"}
+        out["UV_CACHE_DIR"] = str(agent_uv_cache())
+    return out
+
+
+# ---------------------------------------------------------------- sandbox (macOS and Linux)
+
+SANDBOX_VAR = "JOB_PIPELINE_AGENT_SANDBOX"
+SANDBOX_MODES = ("on", "off")
+# The sandboxed shell reaches only the package index, for `uv run --with <package>`.
+SANDBOX_DOMAINS = ("pypi.org", "files.pythonhosted.org")
+# Credential stores a sandboxed command can't read (the file tools are confined to the folder
+# by --restricted already).
+SANDBOX_DENY_READ = ("~/.ssh", "~/.aws", "~/.azure", "~/.config/gcloud", "~/.config/gh",
+                     "~/.netrc", "~/.git-credentials", "~/.gnupg", "~/.docker", "~/.kube",
+                     "~/.pypirc", "~/.npmrc")  # fmt: skip
+
+
+def sandbox_mode(environ: Mapping[str, str] | None = None) -> str:
+    """'on' or 'off': whether the headless claude agent's shell runs in the OS sandbox.
+
+    Claude Code's sandbox (Seatbelt on macOS, bubblewrap and socat on Linux) has no native
+    Windows support, so there it is always 'off'. Elsewhere JOB_PIPELINE_AGENT_SANDBOX picks,
+    'on' by default; anything but 'on' or 'off' is an error, so a typo never quietly runs the
+    agent unsandboxed."""
+    if WINDOWS:
+        return "off"
+    env = os.environ if environ is None else environ
+    mode = (env.get(SANDBOX_VAR) or "on").strip().lower() or "on"
+    if mode not in SANDBOX_MODES:
+        raise LLMError(f"{SANDBOX_VAR} must be one of {', '.join(SANDBOX_MODES)}, not '{mode}'")
+    return mode
+
+
+def agent_uv_cache() -> Path:
+    """uv's cache for sandboxed agents: their own, so a package one downloads (or plants)
+    never reaches the person's own uv runs."""
+    return Path.home() / ".cache" / "job-pipeline" / "agent-uv"
+
+
+def sandbox_settings() -> dict:
+    """Claude Code settings (passed with --settings) that run every shell command the agent
+    starts, and their children, in the OS sandbox: writes only to the working folder (the
+    packet), its temp folder and its own uv cache, network only to SANDBOX_DOMAINS, no reads of
+    common credential stores, and no retrying a command outside it. failIfUnavailable makes
+    Claude Code refuse to start where the sandbox can't run, rather than run without it."""
+    cache = agent_uv_cache()
+    cache.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
+    sandbox = {
+        "enabled": True,
+        "failIfUnavailable": True,
+        "allowUnsandboxedCommands": False,
+        "autoAllowBashIfSandboxed": False,  # SHELL_ALLOW still decides what may run
+        "network": {"allowedDomains": list(SANDBOX_DOMAINS), "strictAllowlist": True},
+        "filesystem": {"allowWrite": [str(cache)], "denyRead": list(SANDBOX_DENY_READ)},
+    }
+    return {"sandbox": sandbox}
+
+
+# bubblewrap with the namespaces Claude Code's Linux sandbox asks for, on a command that does
+# nothing: it fails the same way the sandbox would.
+BWRAP_PROBE = ("--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--unshare-user",
+               "--cap-drop", "ALL", "--proc", "/proc", "--", "true")  # fmt: skip
+PROBE_WAIT = 20  # seconds
+
+
+def check_linux_sandbox() -> None:
+    """Raise LLMError unless Claude Code's Linux sandbox can start here.
+
+    Claude Code's own check (failIfUnavailable) only looks for bwrap and socat: where the
+    kernel or a container's seccomp profile refuses the namespaces bubblewrap needs (Docker's
+    default does), it starts anyway and every shell command the agent runs fails, partway
+    through a build. Probing bubblewrap first stops the run before it begins, saying why."""
+    off = f"or set {SANDBOX_VAR}=off to run the agent's shell without it"
+    bwrap, socat = shutil.which("bwrap"), shutil.which("socat")
+    if not (bwrap and socat):
+        raise LLMError(f"the agent sandbox needs bubblewrap and socat installed, {off}")
+    try:
+        done = subprocess.run(
+            [bwrap, *BWRAP_PROBE], capture_output=True, text=True, timeout=PROBE_WAIT
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise LLMError(f"the agent sandbox can't start here ({e}); fix that {off}") from e
+    if done.returncode != 0:
+        why = (done.stderr or done.stdout or f"bwrap exited {done.returncode}").strip()
+        raise LLMError(
+            f"the agent sandbox can't start here: {why}. Allow unprivileged user namespaces "
+            f"(in Docker, a seccomp profile that permits them) {off}"
+        )
+
+
+def _sandbox(spec: AgentSpec) -> list[str]:
+    if spec.name != "claude" or sandbox_mode() == "off":
+        return []
+    if LINUX:
+        check_linux_sandbox()
+    return ["--settings", json.dumps(sandbox_settings(), separators=(",", ":"))]
 
 
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:

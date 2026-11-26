@@ -113,7 +113,7 @@ def test_a_missing_cli_is_an_llm_error(monkeypatch, build, backend):
         build(agent.AgentSpec(backend))
 
 
-def test_headless_claude_runs_print_mode_with_only_folder_tools(on_path):
+def test_headless_claude_runs_print_mode_with_only_folder_tools(on_path, windows):
     argv = agent.headless_argv(agent.AgentSpec("claude"))
     assert argv == [
         "/bin/claude",
@@ -246,32 +246,225 @@ def test_launch_leaves_argv_alone_off_windows(monkeypatch):
     assert llm.launch_command(["/usr/bin/claude.cmd", "-p"]) == ["/usr/bin/claude.cmd", "-p"]
 
 
-def test_child_env_hides_job_pipeline_settings_and_the_prompts_folder():
+@pytest.fixture
+def windows(monkeypatch):
+    """Pin the platform to Windows, where Claude Code has no sandbox."""
+    monkeypatch.setattr(agent, "WINDOWS", True)
+    monkeypatch.delenv("JOB_PIPELINE_AGENT_SANDBOX", raising=False)
+
+
+@pytest.fixture
+def posix(monkeypatch, tmp_path):
+    """Pin the platform to macOS/Linux, where the headless claude agent runs sandboxed."""
+    monkeypatch.setattr(agent, "WINDOWS", False)
+    monkeypatch.setattr(agent, "LINUX", False)  # macOS: Seatbelt, nothing to probe
+    monkeypatch.delenv("JOB_PIPELINE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setattr(agent, "agent_uv_cache", lambda: tmp_path / "agent-uv")
+
+
+def test_child_env_hides_job_pipeline_settings_and_the_prompts_folder(windows):
     env = agent.child_env(
         {
             "PATH": "/bin",
             "JOB_PIPELINE_DB": "/real/jobs.db",
             "JOB_PIPELINE_PREFS": "p",
             "PROMPTS_DIR": "d",
-            "MY_JOB_PIPELINE_NOTE": "kept",
             "HOME": "/home/me",
             "ANTHROPIC_API_KEY": "sk-billed",
             "openrouter_api_key": "or-key",
             "CLAUDE_CODE_OAUTH_TOKEN": "the agent's own sign-in",
         }
     )
-    assert env == {"PATH": "/bin", "MY_JOB_PIPELINE_NOTE": "kept", "HOME": "/home/me",
+    assert env == {"PATH": "/bin", "HOME": "/home/me",
                    "CLAUDE_CODE_OAUTH_TOKEN": "the agent's own sign-in"}  # fmt: skip
 
 
-def test_child_env_copies_os_environ_by_default(monkeypatch):
+def test_child_env_passes_only_the_allowlist_so_other_tokens_never_reach_the_agent(windows):
+    """Anything not needed to run the CLI and sign it in stays out: a posting written to steer
+    the agent finds no GitHub token, cloud keys or unrelated settings to hand out."""
+    kept = {
+        "PATH": "/bin",
+        "Path": r"C:\Windows",  # Windows names are case-insensitive: kept as spelled
+        "PATHEXT": ".COM;.EXE",
+        "HOME": "/home/me",
+        "USERPROFILE": r"C:\Users\me",
+        "SYSTEMROOT": r"C:\Windows",
+        "ComSpec": r"C:\Windows\system32\cmd.exe",
+        "TEMP": "/tmp",
+        "TMP": "/tmp",
+        "TMPDIR": "/tmp",
+        "APPDATA": r"C:\Users\me\AppData\Roaming",
+        "LOCALAPPDATA": r"C:\Users\me\AppData\Local",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HTTPS_PROXY": "http://proxy:3128",
+        "no_proxy": "localhost",
+        "NODE_EXTRA_CA_CERTS": "/etc/ca.pem",
+        "DISPLAY": ":0",
+        "XDG_CONFIG_HOME": "/home/me/.config",
+        "CLAUDE_CONFIG_DIR": "/home/me/.claude",
+        "CLAUDE_CODE_GIT_BASH_PATH": r"C:\Git\bin\bash.exe",
+        "DISABLE_AUTOUPDATER": "1",
+        "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+    }
+    dropped = {
+        "GH_TOKEN": "ghp_x",
+        "GITHUB_TOKEN": "ghp_y",
+        "AWS_ACCESS_KEY_ID": "AKIA",
+        "AWS_SECRET_ACCESS_KEY": "secret",
+        "AZURE_CLIENT_SECRET": "s",
+        "DATABASE_URL": "postgres://u:p@h/db",
+        "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+        "UV_PUBLISH_TOKEN": "pypi-x",
+        "NODE_OPTIONS": "--require /tmp/evil.js",
+        "MY_SETTING": "x",
+    }
+    assert agent.child_env({**kept, **dropped}) == kept
+
+
+def test_the_copilot_agent_gets_the_one_github_token_it_signs_in_with(windows):
+    both = {"PATH": "/bin", "COPILOT_GITHUB_TOKEN": "c", "GH_TOKEN": "g", "GITHUB_TOKEN": "h"}
+    assert agent.child_env(both, backend="copilot") == {"PATH": "/bin", "COPILOT_GITHUB_TOKEN": "c"}
+    gh_only = {"PATH": "/bin", "GH_TOKEN": "g", "GITHUB_TOKEN": "h"}
+    assert agent.child_env(gh_only, backend="copilot") == {"PATH": "/bin", "GH_TOKEN": "g"}
+    github_only = {"PATH": "/bin", "GITHUB_TOKEN": "h", "GH_HOST": "github.com"}
+    assert agent.child_env(github_only, backend="copilot") == github_only
+    assert agent.child_env(both) == {"PATH": "/bin"}  # claude never sees a GitHub token
+
+
+def test_the_claude_agent_gets_no_copilot_sign_in(windows):
+    env = {"PATH": "/bin", "COPILOT_GITHUB_TOKEN": "c", "CLAUDE_CODE_OAUTH_TOKEN": "o"}
+    assert agent.child_env(env) == {"PATH": "/bin", "CLAUDE_CODE_OAUTH_TOKEN": "o"}
+    assert agent.child_env(env, backend="copilot") == {"PATH": "/bin", "COPILOT_GITHUB_TOKEN": "c"}
+
+
+def test_child_env_copies_os_environ_by_default(monkeypatch, windows):
     monkeypatch.setenv("JOB_PIPELINE_DB", "/real/jobs.db")
-    monkeypatch.setenv("AGENT_TEST_KEEP", "yes")
+    monkeypatch.setenv("AGENT_TEST_DROP", "yes")
     env = agent.child_env()
-    assert env["AGENT_TEST_KEEP"] == "yes"
-    assert "JOB_PIPELINE_DB" not in env and "JOB_PIPELINE_PREFS" not in env
-    env["AGENT_TEST_KEEP"] = "changed"
-    assert agent.os.environ["AGENT_TEST_KEEP"] == "yes"
+    assert env["PATH"] == os.environ["PATH"]
+    assert "JOB_PIPELINE_DB" not in env and "AGENT_TEST_DROP" not in env
+    env["PATH"] = "changed"
+    assert agent.os.environ["PATH"] != "changed"
+
+
+# ---------------------------------------------------------------- sandbox (macOS and Linux)
+
+
+def _settings(argv):
+    return json.loads(argv[argv.index("--settings") + 1])
+
+
+def test_headless_claude_runs_in_claude_codes_os_sandbox_on_macos_and_linux(on_path, posix):
+    argv = agent.headless_argv(agent.AgentSpec("claude"))
+    # before the variadic --allowedTools, which would swallow it
+    assert argv.index("--settings") < argv.index("--allowedTools")
+    sandbox = _settings(argv)["sandbox"]
+    assert sandbox["enabled"] is True
+    assert sandbox["failIfUnavailable"] is True  # refuse to run rather than run unsandboxed
+    assert sandbox["allowUnsandboxedCommands"] is False  # no retrying outside it
+    assert sandbox["autoAllowBashIfSandboxed"] is False  # SHELL_ALLOW still decides
+    assert "enableWeakerNestedSandbox" not in sandbox
+
+
+@pytest.fixture
+def linux(monkeypatch, posix):
+    """Linux, with bwrap and socat on PATH and the namespace probe recorded."""
+    monkeypatch.setattr(agent, "LINUX", True)
+    monkeypatch.setattr(agent.shutil, "which", lambda name: f"/usr/bin/{name}")
+    probes = []
+
+    def fake_run(argv, **kwargs):
+        probes.append(argv)
+        return subprocess.CompletedProcess(argv, probes_rc[0], "", probes_err[0])
+
+    probes_rc, probes_err = [0], [""]
+    monkeypatch.setattr(agent.subprocess, "run", fake_run)
+    return probes, probes_rc, probes_err
+
+
+def test_on_linux_bubblewrap_is_probed_as_claude_code_runs_it(linux):
+    probes, _, _ = linux
+    argv = agent.headless_argv(agent.AgentSpec("claude"))
+    assert _settings(argv)["sandbox"]["enabled"]
+    (probe,) = probes
+    assert probe[0] == "/usr/bin/bwrap"
+    for flag in ("--unshare-user", "--unshare-pid", "--proc"):
+        assert flag in probe
+
+
+def test_on_linux_a_sandbox_that_cant_start_stops_the_run_before_it_begins(linux):
+    """In a Docker container's default seccomp profile bubblewrap can't create namespaces, and
+    Claude Code still starts: every shell command would then fail partway through a build."""
+    _, rc, err = linux
+    rc[0], err[0] = 1, "bwrap: No permissions to create a new namespace"
+    with pytest.raises(LLMError) as caught:
+        agent.headless_argv(agent.AgentSpec("claude"))
+    message = str(caught.value)
+    assert "No permissions to create a new namespace" in message
+    assert "JOB_PIPELINE_AGENT_SANDBOX=off" in message
+
+
+@pytest.mark.parametrize("missing", ["bwrap", "socat"])
+def test_on_linux_a_missing_sandbox_tool_is_named(linux, monkeypatch, missing):
+    monkeypatch.setattr(
+        agent.shutil, "which", lambda name: None if name == missing else f"/usr/bin/{name}"
+    )
+    with pytest.raises(LLMError, match="bubblewrap and socat"):
+        agent.headless_argv(agent.AgentSpec("claude"))
+
+
+def test_the_sandboxed_shell_reaches_only_the_package_index(on_path, posix):
+    network = _settings(agent.headless_argv(agent.AgentSpec("claude")))["sandbox"]["network"]
+    assert network["strictAllowlist"] is True
+    assert sorted(network["allowedDomains"]) == ["files.pythonhosted.org", "pypi.org"]
+
+
+def test_the_sandboxed_shell_writes_only_the_folder_and_its_own_uv_cache(on_path, posix, tmp_path):
+    """Claude Code's sandbox lets a command write the working folder (the packet); the one
+    extra place is a uv cache of the agent's own, never the person's, so nothing it downloads
+    can poison their own uv runs. It can't read the usual credential stores either."""
+    files = _settings(agent.headless_argv(agent.AgentSpec("claude")))["sandbox"]["filesystem"]
+    assert files["allowWrite"] == [str(tmp_path / "agent-uv")]
+    assert (tmp_path / "agent-uv").is_dir()  # bound into the sandbox, so it must exist
+    for secret in ("~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc"):
+        assert secret in files["denyRead"]
+    env = agent.child_env({"PATH": "/bin", "UV_CACHE_DIR": "/home/me/.cache/uv"})
+    assert env == {"PATH": "/bin", "UV_CACHE_DIR": str(tmp_path / "agent-uv")}
+
+
+def test_the_sandbox_can_be_turned_off_explicitly(on_path, posix, monkeypatch):
+    monkeypatch.setenv("JOB_PIPELINE_AGENT_SANDBOX", "off")
+    assert "--settings" not in agent.headless_argv(agent.AgentSpec("claude"))
+    env = agent.child_env({"PATH": "/bin", "JOB_PIPELINE_AGENT_SANDBOX": "off"})
+    assert env == {"PATH": "/bin"}
+
+
+@pytest.mark.parametrize("value", ["yes", "0", "nested"])
+def test_an_unknown_sandbox_setting_is_an_error_not_a_silent_default(
+    on_path, posix, monkeypatch, value
+):
+    monkeypatch.setenv("JOB_PIPELINE_AGENT_SANDBOX", value)
+    with pytest.raises(LLMError, match="JOB_PIPELINE_AGENT_SANDBOX"):
+        agent.headless_argv(agent.AgentSpec("claude"))
+
+
+@pytest.mark.parametrize("value", ["", "on", " ON "])
+def test_the_sandbox_is_on_by_default(on_path, posix, monkeypatch, value):
+    monkeypatch.setenv("JOB_PIPELINE_AGENT_SANDBOX", value)
+    assert _settings(agent.headless_argv(agent.AgentSpec("claude")))["sandbox"]["enabled"]
+
+
+def test_there_is_no_sandbox_on_windows(on_path, windows):
+    assert "--settings" not in agent.headless_argv(agent.AgentSpec("claude"))
+    assert "UV_CACHE_DIR" not in agent.child_env({"PATH": "/bin"})
+
+
+def test_interactive_and_copilot_runs_are_not_sandboxed(on_path, posix):
+    """The person driving an interactive session approves what it runs; Copilot has no
+    sandbox setting (see the README)."""
+    assert "--settings" not in agent.interactive_argv(agent.AgentSpec("claude"), "Go.")
+    assert "--settings" not in agent.headless_argv(agent.AgentSpec("copilot"))
 
 
 def test_interactive_accepts_a_plain_line_up_to_the_limit(on_path):
@@ -325,7 +518,7 @@ REPORT_ENV = """
 """
 
 
-def test_run_headless_works_in_the_folder_with_job_pipeline_settings_hidden(
+def test_run_headless_works_in_the_folder_with_only_the_allowlisted_env(
     monkeypatch, tmp_path, packet
 ):
     monkeypatch.setenv("JOB_PIPELINE_DB", str(tmp_path / "jobs.db"))
@@ -334,7 +527,7 @@ def test_run_headless_works_in_the_folder_with_job_pipeline_settings_hidden(
     res = agent.run_headless(script(tmp_path, "env.py", REPORT_ENV), "", packet, tmp_path, 60)
     seen = json.loads(res.out)
     assert Path(seen["cwd"]).resolve() == packet.resolve()
-    assert (seen["db"], seen["prompts"], seen["keep"]) == (None, None, "yes")
+    assert (seen["db"], seen["prompts"], seen["keep"]) == (None, None, None)
 
 
 def test_run_headless_uses_an_explicit_env_as_given(tmp_path, packet):
@@ -793,7 +986,7 @@ def test_run_interactive_shares_the_console_and_rides_out_ctrl_c(tmp_path, fake_
         assert owned not in proc.kwargs
 
 
-def test_on_an_accounts_own_key_the_agent_signs_in_with_it_alone():
+def test_on_an_accounts_own_key_the_agent_signs_in_with_it_alone(windows):
     env = agent.child_env(
         {
             "PATH": "/bin",

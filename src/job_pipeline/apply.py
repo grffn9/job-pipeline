@@ -302,12 +302,15 @@ def run_note(
     interactive: bool = False,
     questions: Sequence[forms.Field] = (),
     letter_template: str | None = None,
+    folder: Path | None = None,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
     "questions" kind runs the letter prompt in questions mode on the form's essay questions,
     and "template" drafts the applicant's reusable cover letter template with it. A letter
-    run follows letter_template, the applicant's template in the packet, when given."""
+    run follows letter_template, the applicant's template in the packet, when given. Given the
+    packet `folder`, it gives LibreOffice a profile inside it: a sandboxed shell can't write
+    the one in the home folder (agent.sandbox_settings), nor should an agent change it."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
@@ -367,6 +370,12 @@ def run_note(
         "If a step can't be done (no PDF exporter, or Word doesn't finish within about 2 "
         "minutes), skip it and say so rather than stopping.",
     ]
+    if folder is not None:
+        profile = (folder / WORK / "libreoffice").as_uri()
+        points.append(
+            f'Run LibreOffice with its own profile: `soffice "-env:UserInstallation={profile}" '
+            "--headless --convert-to pdf <file>`."
+        )
     if interactive and kind == "questions":
         points.append(
             "The applicant is at the terminal: ask them when the prompt says to. No JSON reply "
@@ -598,10 +607,12 @@ class Runner:
     def headless(
         self, spec: AgentSpec, prompt: str, cwd: Path, log_dir: Path, timeout: float | None
     ) -> RunResult:
-        return agent.run_headless(agent.headless_argv(spec), prompt, cwd, log_dir, timeout)
+        argv, env = agent.headless_argv(spec), agent.child_env(backend=spec.name)
+        return agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
 
     def interactive(self, spec: AgentSpec, line: str, cwd: Path) -> int:
-        return agent.run_interactive(agent.interactive_argv(spec, line), cwd)
+        argv, env = agent.interactive_argv(spec, line), agent.child_env(backend=spec.name)
+        return agent.run_interactive(argv, cwd, env)
 
 
 @dataclass
@@ -1238,6 +1249,7 @@ class _Job:
             interactive=self.opts.interactive,
             questions=self.essays if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
+            folder=self.folder,
         )
         text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
         work = self.folder / WORK
