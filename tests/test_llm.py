@@ -1008,7 +1008,9 @@ def test_suggest_companies_drafts_each_company_type_in_its_own_call_at_once():
     assert "up to 2 " in startup and "up to 3 " in large
 
 
-def test_suggest_companies_merges_the_batches_in_rank_order_each_name_once():
+def test_suggest_companies_mixes_the_batches_each_name_once():
+    # Each type's companies are spread through the list by its share of the mix, so the top of
+    # the list (what the survey's slider picks) keeps it; a name goes to the higher rank.
     replies = {
         "Large enterprises": [{"name": "Globex", "careers": "https://globex.com/jobs"},
                               {"name": "acme"},  # already drafted as a startup
@@ -1019,11 +1021,21 @@ def test_suggest_companies_merges_the_batches_in_rank_order_each_name_once():
     companies = llm.suggest_companies(["Finance"], ["Analyst"], TypeBackend(replies),
                                       company_types=TYPES)  # fmt: skip
     assert companies == [
+        {"name": "Globex", "why": "", "type": "large", "careers": "https://globex.com/jobs"},
         {"name": "Acme", "why": "early-stage", "type": "startup", "careers": ""},
         {"name": "Hooli", "why": "", "type": "startup", "careers": ""},
-        {"name": "Globex", "why": "", "type": "large", "careers": "https://globex.com/jobs"},
         {"name": "Initech", "why": "", "type": "large", "careers": ""},
     ]
+
+
+def test_suggest_companies_keeps_the_ranked_mix_at_the_top_of_the_list():
+    mix = [("startup", "Startups", 6), ("large", "Large enterprises", 3),
+           ("public", "Government", 1)]  # fmt: skip
+    replies = {label: [{"name": f"{value}{n}"} for n in range(count)]
+               for value, label, count in mix}  # fmt: skip
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], TypeBackend(replies),
+                                      company_types=mix)  # fmt: skip
+    assert [c["type"][0] for c in companies] == list("slsslpssls")
 
 
 def test_suggest_companies_keeps_the_total_to_the_limit():
@@ -1031,7 +1043,7 @@ def test_suggest_companies_keeps_the_total_to_the_limit():
                "Large enterprises": [{"name": f"L{n}"} for n in range(3)]}  # fmt: skip
     companies = llm.suggest_companies(["Finance"], ["Analyst"], TypeBackend(replies), limit=4,
                                       company_types=TYPES)  # fmt: skip
-    assert [c["name"] for c in companies] == ["S0", "S1", "L0", "L1"]
+    assert [c["name"] for c in companies] == ["L0", "S0", "L1", "S1"]
 
 
 @pytest.mark.parametrize("failure", [llm.LLMError("timed out after 600s"), '[{"name": "Gl'])
