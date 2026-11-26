@@ -216,6 +216,71 @@ def test_find_root_walks_up_to_the_project(tmp_path):
     assert cli.find_root(elsewhere) == elsewhere
 
 
+def test_sources_and_companies_come_from_env_relative_to_the_project(project, monkeypatch):
+    data = project / "data"
+    data.mkdir()
+    (data / "companies.md").write_text("## AI\n- [ ] Zeta\n", encoding="utf-8")
+    (data / "sources.yaml").write_text(
+        "Zeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(data / "companies.md"))  # absolute
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", "data/sources.yaml")  # relative to the project
+    sub = project / "sub"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    assert cli.main(["scan", "--llm", "none", "--db", str(project / "jobs.db")]) == 0
+    with JobDB(project / "jobs.db") as db:
+        assert [r["title"] for r in db.list()] == ["Forward Deployed Engineer"]
+    assert "- [x] Zeta" in (data / "companies.md").read_text(encoding="utf-8")
+    assert "- [ ] Acme" in (project / "companies.md").read_text(encoding="utf-8")
+
+
+def test_a_missing_env_copy_is_seeded_from_the_project_files(project, monkeypatch):
+    volume = project / "volume"
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    for name in ("sources.yaml", "companies.md"):
+        assert (volume / name).read_bytes() == (project / name).read_bytes()
+
+
+def test_an_existing_env_copy_is_never_overwritten(project, monkeypatch):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = "Acme:\n  source: greenhouse\n  board: acme\n# Found in Setup\nZeta:\n  source: none\n"
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
+    assert (volume / "companies.md").exists()
+
+
+def test_nothing_is_seeded_without_a_project_copy(project, monkeypatch, capsys):
+    (project / "sources.yaml").unlink()
+    volume = project / "volume"
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    assert cli.main(["check"]) == 2
+    assert not (volume / "sources.yaml").exists()
+    assert "sources.yaml" in capsys.readouterr().out
+
+
+def test_without_env_nothing_is_seeded(project, monkeypatch):
+    monkeypatch.chdir(project)
+    assert cli.main(["check"]) == 0
+    assert sorted(p.name for p in project.iterdir()) == ["companies.md", "sources.yaml"]
+
+
+def test_docker_keeps_sources_and_companies_on_the_data_volume():
+    repo = Path(__file__).resolve().parent.parent
+    compose = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+    dockerfile = (repo / "Dockerfile").read_text(encoding="utf-8")
+    for text in (compose, dockerfile):
+        assert "JOB_PIPELINE_SOURCES" in text and "/data/sources.yaml" in text
+        assert "JOB_PIPELINE_COMPANIES" in text and "/data/companies.md" in text
+    assert "COPY sources.yaml companies.md ./" in dockerfile  # the seed copies
+
+
 def test_default_and_relative_env_db_live_in_the_project_root(project, monkeypatch):
     sub = project / "sub"
     sub.mkdir()

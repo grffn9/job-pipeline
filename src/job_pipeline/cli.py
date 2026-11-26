@@ -320,6 +320,51 @@ def _db_path(args) -> Path:
     return ROOT / env if env else ROOT / "jobs.db"  # an absolute env path wins over ROOT
 
 
+SOURCES_VAR = "JOB_PIPELINE_SOURCES"
+COMPANIES_VAR = "JOB_PIPELINE_COMPANIES"
+DATA_FILES = {SOURCES_VAR: "sources.yaml", COMPANIES_VAR: "companies.md"}
+
+
+def _env_file(var: str) -> Path | None:
+    """The file var names, relative to the project unless absolute; None when it is unset."""
+    value = (os.environ.get(var) or "").strip()
+    return ROOT / Path(value).expanduser() if value else None
+
+
+def _data_default(var: str) -> str:
+    """The default for --sources or --companies: var from the environment or .env, else the
+    file's own name in the current folder."""
+    path = _env_file(var)
+    return str(path) if path else DATA_FILES[var]
+
+
+def _seed_data_files() -> None:
+    """Copy the project's sources.yaml and companies.md to where JOB_PIPELINE_SOURCES and
+    JOB_PIPELINE_COMPANIES point (the hosted app's data volume) when no copy is there yet. An
+    existing copy, with the boards Setup found since, is never overwritten."""
+    for var, name in DATA_FILES.items():
+        target, seed = _env_file(var), ROOT / name
+        if target is None or target.exists() or not seed.is_file():
+            continue
+        try:
+            data = seed.read_bytes()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            f = target.open("xb")  # x: another process's copy wins, never replaced
+        except FileExistsError:
+            continue
+        except OSError as e:
+            _print(f"warning: can't copy {seed} to {target} ({var}): {e}")
+            continue
+        try:
+            with f:
+                f.write(data)
+        except OSError as e:  # a half-written copy would never be replaced: take it away
+            target.unlink(missing_ok=True)
+            _print(f"warning: can't copy {seed} to {target} ({var}): {e}")
+            continue
+        _print(f"Copied {seed} to {target} ({var})")
+
+
 def _runs_root() -> Path:
     """Run logs and database backups: JOB_PIPELINE_RUNS (relative to the project unless absolute),
     else runs/ in the project."""
@@ -1541,8 +1586,10 @@ def _account_flag(p: argparse.ArgumentParser) -> None:
 
 DB_HELP = "job database (default: JOB_PIPELINE_DB from .env, else jobs.db)"
 PREFS_HELP = "prefs file (default: JOB_PIPELINE_PREFS from .env, else prefs.yaml if present)"
-COMPANIES_HELP = "the company checklist (default companies.md)"
-SOURCES_HELP = "company sources (default sources.yaml)"
+COMPANIES_HELP = (
+    "the company checklist (default: JOB_PIPELINE_COMPANIES from .env, else companies.md)"
+)
+SOURCES_HELP = "company sources (default: JOB_PIPELINE_SOURCES from .env, else sources.yaml)"
 
 
 def _positive(text: str) -> int:
@@ -1615,8 +1662,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("scan", help="scan companies and add matches to the job database")
-    s.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
-    s.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    s.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
+    s.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     s.add_argument("--db", help=DB_HELP)
     s.add_argument("--only", nargs="+", metavar="NAME", help="scan just these companies")
     s.add_argument("--category", help="scan companies whose heading contains this text")
@@ -1729,7 +1776,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     a.add_argument("--db", help=DB_HELP)
     a.add_argument("--prefs", help=PREFS_HELP)
-    a.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    a.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     _account_flag(a)
     a.set_defaults(func=cmd_apply)
 
@@ -1767,7 +1814,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ad.add_argument("--db", help=DB_HELP)
     ad.add_argument("--prefs", help=PREFS_HELP)
-    ad.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    ad.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     _account_flag(ad)
     ad.set_defaults(func=cmd_add, rebuild=False, essays_only=False, dry_run=False, fill=False)
 
@@ -1858,8 +1905,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="draft answers to the form's required essay questions into answers.md",
     )
-    w.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
-    w.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    w.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
+    w.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     w.set_defaults(func=cmd_ui)
 
     ia = sub.add_parser(
@@ -1908,8 +1955,8 @@ def build_parser() -> argparse.ArgumentParser:
     mo.set_defaults(func=cmd_models)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
-    c.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
-    c.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
+    c.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     c.set_defaults(func=cmd_check)
     return p
 
@@ -1919,6 +1966,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     load_env(ROOT / ".env")
     args = build_parser().parse_args(argv)
+    _seed_data_files()  # before any command reads them
     env: dict[str, str] = {}
     if getattr(args, "account", None):
         try:

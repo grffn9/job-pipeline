@@ -27,6 +27,8 @@ def isolated_root(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(cli, "ROOT", root)
     for var in (
         "JOB_PIPELINE_DB",
+        "JOB_PIPELINE_SOURCES",
+        "JOB_PIPELINE_COMPANIES",
         "JOB_PIPELINE_PROMPTS_DIR",
         "PROMPTS_DIR",
         "JOB_PIPELINE_RESUME_DIR",
