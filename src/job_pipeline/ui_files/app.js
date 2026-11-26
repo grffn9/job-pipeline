@@ -235,7 +235,7 @@ function renderGrid() {
   if (!body.length) {
     const text = state.jobs.length
       ? "No jobs match these filters."
-      : "No jobs yet: run job-pipeline scan, or add one with job-pipeline add.";
+      : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
   $("#grid tbody").replaceChildren(...body);

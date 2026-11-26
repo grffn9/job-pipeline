@@ -489,6 +489,43 @@ def test_a_model_scoped_account_pauses_only_the_model_that_hit_its_limit(keys):
     assert [b.id for b in r.ranked("classify")] == ["lite"]
 
 
+def test_a_limit_hit_while_searching_pauses_only_web_calls(keys):
+    clock = Clock()
+    ledger = ai_usage.Ledger(None, clock)
+    backends = [api("flash", 9, account="g"), api("lite", 8, account="g"),
+                api("other", 7, account="o")]  # fmt: skip
+    script = Script(flash=LimitError("429 quota", retry_after=600))
+    r = limited(backends, script, ledger, scoped=frozenset({"g"}))
+    r.run("p", task="suggest_companies")
+    assert script.calls == [("flash", True), ("lite", True)]
+    assert [b.id for b in r.ranked("suggest_companies")] == ["lite", "other"]
+    assert [b.id for b in r.ranked("classify")] == ["flash", "lite", "other"]  # plain still runs
+    assert r.blocked(backends[0], web=True).startswith("web search paused until ")
+    assert r.blocked(backends[0]) == ""
+    row = next(s for s in r.status() if s["id"] == "flash")
+    assert row["ready"] and row["why"].startswith("ready, but web search paused until ")
+    clock.now += 601
+    assert [b.id for b in r.ranked("suggest_companies")] == ["flash", "lite", "other"]
+
+
+def test_a_limit_on_a_plain_call_pauses_web_calls_too(keys):
+    ledger = ai_usage.Ledger()
+    backends = [api("opus", 9, account="claude"), api("flash", 7, account="g")]
+    r = limited(backends, Script(opus=LimitError("429 slow down")), ledger)
+    r.run("p", task="classify")
+    assert [b.id for b in r.ranked("suggest_companies")] == ["flash"]
+    assert not next(s for s in r.status() if s["id"] == "opus")["ready"]
+
+
+def test_when_only_web_search_is_resting_the_error_says_so(keys):
+    ledger = ai_usage.Ledger()
+    ledger.pause("g" + router.WEB_PAUSE, 600, "HTTP 429")
+    r = limited([api("flash", 9, account="g")], Script(), ledger)
+    with pytest.raises(llm.LLMError, match=r"right now: flash web search paused until \d\d:\d\d"):
+        r.run("p", task="suggest_companies")
+    assert r.run("p", task="classify") == '{"ok": true}'
+
+
 def test_spend_is_counted_and_an_account_at_its_budget_is_skipped(keys):
     clock = Clock()
     ledger = ai_usage.Ledger(None, clock)
