@@ -821,12 +821,14 @@ def test_companies_are_suggested_from_the_saved_fields_titles_types_and_home(sit
     post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
     types = [o["value"] for o in onboarding.step("company_types")["options"]][::-1]
     post(site, "/api/onboarding/answer", {"step": "company_types", "value": types})
+    assert call(site, "GET", "/api/onboarding/companies")[2]["state"] == "idle"
     status, _, data = post(site, "/api/onboarding/companies", {})
-    assert status == 200
+    assert status == 202 and data["state"] == "done"  # the fixture runs background work in place
     basis = {"fields": ["Finance & Banking"], "titles": ["Financial Analyst"],
              "company_types": types, "home": "Boston, MA"}  # fmt: skip
     assert site.suggest.calls == [basis]
     assert data["suggested"] == {"basis": basis, "companies": site.suggest.companies}
+    assert call(site, "GET", "/api/onboarding/companies")[2] == data
     view = call(site, "GET", "/api/onboarding")[2]
     assert view["suggested"] == data["suggested"]  # kept
     assert view["basis"] == basis  # so the page can tell when the list goes stale
@@ -856,7 +858,8 @@ def test_a_failed_title_draft_says_why(site):
     site.app.suggest_titles = FakeTitles(error="all LLM backends failed")
     post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Space Tech"]})
     status, _, data = post(site, "/api/onboarding/titles", {})
-    assert status == 502 and "all LLM backends failed" in data["error"]
+    # 503, not 502: Cloudflare replaces an origin's 502 with its own page, hiding the reason
+    assert status == 503 and "all LLM backends failed" in data["error"]
 
 
 def test_saving_the_basics_drafts_commute_tiers_around_the_new_home(site):
@@ -895,7 +898,22 @@ def test_a_failed_suggestion_says_why(site):
     post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
     post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
     status, _, data = post(site, "/api/onboarding/companies", {})
-    assert status == 502 and "all LLM backends failed" in data["error"]
+    assert status == 202 and data["state"] == "failed"
+    assert "all LLM backends failed" in data["error"] and data["suggested"] is None
+    assert call(site, "GET", "/api/onboarding/companies")[2] == data  # what the page polls
+
+
+def test_a_running_suggestion_carries_on_instead_of_starting_again(site):
+    started = []
+    site.app.background = started.append  # held, so the suggestion stays running
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    assert post(site, "/api/onboarding/companies", {})[2]["state"] == "running"
+    assert post(site, "/api/onboarding/companies", {})[2]["state"] == "running"
+    assert len(started) == 1 and site.suggest.calls == []
+    started[0]()
+    data = call(site, "GET", "/api/onboarding/companies")[2]
+    assert data["state"] == "done" and data["suggested"]["companies"] == site.suggest.companies
 
 
 def test_an_upload_is_saved_in_the_onboarding_folder(site):

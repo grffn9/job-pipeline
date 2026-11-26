@@ -1,0 +1,211 @@
+# The AI models job-pipeline may use, and what each is good at. `--llm auto` (the default) and the
+# ui route each task to the best model that can run here: a CLI that is installed, or an API whose
+# key is set. If that model fails, the task moves to the next best. Set JOB_PIPELINE_AI_MODELS to
+# use your own copy of this file. ${VAR} reads the environment and ${VAR:-default} supplies a
+# fallback.
+#
+# Laid out like model-switchboard's config/switchboard.yaml, so a backend from there carries over
+# with its skills rewritten for the tasks below.
+
+router:
+  # Failures that may repeat (an outage, a bad reply) stop a task after this many fallbacks. A
+  # rate or usage limit moves on to the next model without counting.
+  maxFallbacks: 3
+  # Decision models that pick a backend from the top 8 scores, tried in order. They need
+  # OPENROUTER_API_KEY; with none answering, the top score runs. They read the task, its size
+  # and an excerpt of its prompt (never a pasted posting), on OpenRouter providers that don't
+  # keep data. Leave the list empty to route on scores alone.
+  decisionBackends: [decide-jev, decide-microsoft]
+
+# The AI tasks. web: the task searches the web, so only models with web search can take it.
+# untrusted: only sandboxed models (no tools beyond web search) take it, as read_posting's text
+# can be anything a person pasted or a link returned. costWeight: how much a model's price lowers
+# its score; high for tasks that run in bulk.
+# about: what the task is, for the decision model.
+tasks:
+  classify:
+    { web: false, untrusted: false, costWeight: 1.5,
+      about: "Decide which of about 40 job titles fit early-career AI/ML roles. Runs in bulk." }
+  enrich:
+    { web: false, untrusted: false, costWeight: 1.5,
+      about: "Read 5 job descriptions for deadlines, materials and clearance. Runs in bulk." }
+  read_posting:
+    { web: false, untrusted: true, costWeight: 0.5,
+      about: "Pull the fields of one job posting a person pasted. Once per job." }
+  suggest_titles:
+    { web: false, untrusted: false, costWeight: 0.5,
+      about: "List common job titles for a few fields. Once per setup." }
+  suggest_companies:
+    { web: true, untrusted: false, costWeight: 0.3,
+      about: "Research about 100 real employers that fit a job seeker. Once per setup." }
+  draft_commute:
+    { web: true, untrusted: false, costWeight: 0.5,
+      about: "Look up towns by drive time around a home. Once per setup." }
+  scan_site:
+    { web: true, untrusted: false, costWeight: 1.0,
+      about: "Browse one company's careers site for matching jobs. Once per company per scan." }
+
+# limits: caps YOU choose on what job-pipeline spends through an account, per rolling window
+# (hour, day, week or month), counted from the calls it makes. An account at a cap is skipped
+# until the window rolls on. Change or remove these to suit you; they don't see spend from other
+# apps. limitScope: model when a provider keeps a quota per model, so a limit pauses only it.
+# A provider's own rate or usage limit pauses the account until the reset time it gives, or an
+# hour, for every run on this server (see the ledger in `job-pipeline models`).
+accounts:
+  copilot: { label: GitHub Copilot (CLI), kind: subscription }
+  gemini-cli: { label: Gemini (agy or gemini CLI), kind: subscription }
+  claude-code: { label: Claude Code (CLI), kind: subscription }
+  claude-api:
+    label: Claude API
+    kind: api
+    limits:
+      - { window: month, usd: 20 }
+  gemini-api: { label: Gemini API (free), kind: free, limitScope: model }
+  openai-api: { label: OpenAI API, kind: api }
+  openrouter:
+    label: OpenRouter (decision models)
+    kind: api
+    limits:
+      - { window: month, usd: 5 }
+
+# skills: 0-10 estimates per task. A task left out means the backend can't do it.
+# web: the backend can search the web. sandboxed: it runs with no tools beyond web search.
+# price: USD per million tokens (0 for a subscription), which lowers the score by costWeight;
+# search: USD per web search. Prices count toward an account's limits.
+# bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
+# subscription quota is spent before API money, and Claude quota last.
+# effort: the reasoning effort sent to an API model; left out, the model's default.
+templates:
+  claude-api: &claude-api
+    account: claude-api
+    adapter: anthropic
+    apiKeyEnv: ANTHROPIC_API_KEY
+    web: true
+    sandboxed: true
+  gemini-api: &gemini-api
+    account: gemini-api
+    adapter: gemini
+    apiKeyEnv: GEMINI_API_KEY
+    web: true
+    sandboxed: true
+    price: { input: 0, output: 0 }
+  openai-api: &openai-api
+    account: openai-api
+    adapter: openai
+    baseUrl: https://api.openai.com/v1
+    apiKeyEnv: OPENAI_API_KEY
+    web: false
+    sandboxed: true
+
+backends:
+  - id: copilot-cli
+    label: Copilot CLI
+    account: copilot
+    adapter: cli
+    cli: copilot
+    model: "${JOB_PIPELINE_COPILOT_MODEL:-gpt-6.1-sol}"
+    web: true
+    sandboxed: true
+    bias: 0.5
+    skills:
+      { classify: 8, enrich: 8, read_posting: 8, suggest_titles: 8, suggest_companies: 8,
+        draft_commute: 7, scan_site: 7 }
+  # Gemini's CLIs can't be fully sandboxed, so they never read pasted postings, and agy can't be
+  # limited to web search, so they take no web tasks.
+  - id: gemini-cli
+    label: Gemini CLI
+    account: gemini-cli
+    adapter: cli
+    cli: gemini
+    model: "${JOB_PIPELINE_GEMINI_MODEL:-gemini-3.8-flash-medium}"
+    web: false
+    sandboxed: false
+    bias: 0.3
+    skills: { classify: 7, enrich: 7, suggest_titles: 7 }
+  - id: claude-cli
+    label: Claude Code CLI
+    account: claude-code
+    adapter: cli
+    cli: claude
+    web: true
+    sandboxed: true
+    bias: -1.0
+    skills:
+      { classify: 9, enrich: 9, read_posting: 9, suggest_titles: 9, suggest_companies: 9,
+        draft_commute: 8, scan_site: 9 }
+
+  # Claude API, at the prices on Anthropic's pricing page (2026-11); web search $10 per 1,000.
+  - <<: *claude-api
+    id: claude-api-opus-5-5
+    label: Claude API · Opus 5.5
+    model: claude-opus-5-5
+    price: { input: 4, output: 20, search: 0.01 }
+    skills:
+      { classify: 9, enrich: 9, read_posting: 10, suggest_titles: 9, suggest_companies: 10,
+        draft_commute: 10, scan_site: 10 }
+  - <<: *claude-api
+    id: claude-api-sonnet-5-5
+    label: Claude API · Sonnet 5.5
+    model: claude-sonnet-5-5
+    effort: medium
+    price: { input: 2, output: 10, search: 0.01 }
+    skills:
+      { classify: 9, enrich: 9, read_posting: 9, suggest_titles: 9, suggest_companies: 9,
+        draft_commute: 9, scan_site: 9 }
+  # Haiku takes the basic web search tool; the newer one needs Sonnet or Opus.
+  - <<: *claude-api
+    id: claude-api-haiku-5-5
+    label: Claude API · Haiku 5.5
+    model: claude-haiku-5-5
+    effort: low
+    webTool: web_search_20250305
+    price: { input: 0.1, output: 0.5, search: 0.01 }
+    skills:
+      { classify: 7, enrich: 8, read_posting: 8, suggest_titles: 7, suggest_companies: 6,
+        draft_commute: 6, scan_site: 6 }
+
+  # Gemini API free tier, with Google Search grounding for web tasks. Google may use free-tier
+  # prompts to improve its products: survey answers and postings sent here are not private.
+  - <<: *gemini-api
+    id: gemini-api-3.8-flash
+    label: Gemini API · 3.8 Flash
+    model: gemini-3.8-flash
+    skills:
+      { classify: 7, enrich: 7, read_posting: 7, suggest_titles: 7, suggest_companies: 7,
+        draft_commute: 8, scan_site: 7 }
+
+  # OpenAI API over chat completions, which has no web search.
+  - <<: *openai-api
+    id: openai-gpt-6.1-terra
+    label: OpenAI API · GPT-6.1 Terra
+    model: gpt-6.1-terra
+    price: { input: 1, output: 5 }
+    skills: { classify: 8, enrich: 8, read_posting: 8, suggest_titles: 8 }
+  - <<: *openai-api
+    id: openai-gpt-6-luna
+    label: OpenAI API · GPT-6 Luna
+    model: gpt-6-luna
+    price: { input: 0.1, output: 0.5 }
+    skills: { classify: 6, enrich: 7, read_posting: 7, suggest_titles: 6 }
+
+  # Decision models on OpenRouter's Decisions API: they answer typed questions with
+  # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they
+  # only pick backends and are never routed a task (no skills).
+  - id: decide-jev
+    label: Decision · TypeSafe Jev
+    account: openrouter
+    adapter: decisions
+    baseUrl: https://openrouter.ai/api/alpha
+    apiKeyEnv: OPENROUTER_API_KEY
+    model: typesafe/jev-1.14
+    extraBody: { provider: { data_collection: deny } }
+    price: { input: 0.042, output: 0 }
+  - id: decide-microsoft
+    label: Decision · Microsoft-Decision-1.1
+    account: openrouter
+    adapter: decisions
+    baseUrl: https://openrouter.ai/api/alpha
+    apiKeyEnv: OPENROUTER_API_KEY
+    model: microsoft/microsoft-decision-1.1
+    extraBody: { provider: { data_collection: deny } }
+    price: { input: 0.042, output: 0 }

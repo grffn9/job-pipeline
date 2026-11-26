@@ -28,7 +28,17 @@ ALLOWED_EMAILS=<every invited email, comma-separated>
 TUNNEL_TOKEN=<the tunnel token>
 ```
 
-Put every allowed email in both the Access policy and `ALLOWED_EMAILS`, and start it:
+Put every allowed email in both the Access policy and `ALLOWED_EMAILS`.
+
+The container has no AI CLI, so the AI steps (company suggestions, job titles, commute tiers,
+scans) use API keys. Put at least one of `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in `.env`;
+those two can search the web, which company suggestions and commute tiers need. With
+`OPENROUTER_API_KEY` as well, TypeSafe Jev picks the model for each call. Check which models
+the app can use, which are paused and what each account has spent against its budget with
+`docker compose exec app job-pipeline models`. Compose passes
+them to the app; nothing else in `.env` reaches it unless `docker-compose.yml` names it.
+
+Start it:
 
 ```sh
 docker compose up -d

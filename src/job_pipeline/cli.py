@@ -28,6 +28,7 @@ from . import (
     posting,
     prompts,
     rank,
+    router,
     ui,
 )
 from . import prefs as prefs_file
@@ -100,7 +101,7 @@ def cmd_scan(args) -> int:
         _print("Nothing to scan (all ticked? use --rescan or --only).")
         return 0
 
-    backend = None if args.llm == "none" else llm.Chain.parse(args.llm, args.model)
+    backend = None if args.llm == "none" else router.backend_for(args.llm, args.model, _ai_ledger())
     today = date.today().isoformat()
     run_dir = _runs_root() / today
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -303,6 +304,17 @@ def _runs_root() -> Path:
     return ROOT / Path(value).expanduser() if value else ROOT / "runs"
 
 
+def _ai_ledger() -> Path:
+    """The AI spend and pause ledger every run of this server shares: JOB_PIPELINE_AI_LEDGER
+    (relative to the project unless absolute), else ai-usage.jsonl in the runs folder. The ui
+    passes it on to the runs it starts, whose own runs folders are per account."""
+    value = (os.environ.get(AI_LEDGER_VAR) or "").strip()
+    return ROOT / Path(value).expanduser() if value else _runs_root() / "ai-usage.jsonl"
+
+
+AI_LEDGER_VAR = "JOB_PIPELINE_AI_LEDGER"
+
+
 def _open_db(args, backup: bool = False, create: bool = True) -> JobDB:
     """Open the job database; with backup, copy it to runs/<today>/backup before writing."""
     backup_dir = _runs_root() / date.today().isoformat() / "backup" if backup else None
@@ -396,9 +408,9 @@ def cmd_build_commute(args) -> int:
     """Draft the commute tier table around --home with a web-browsing LLM, into the prefs file."""
     if args.llm.strip().lower() == "none":
         raise llm.LLMError(
-            "build-commute looks up drive times on the web; use --llm with copilot or claude"
+            "build-commute looks up drive times on the web; use --llm auto, copilot or claude"
         )
-    chain = llm.Chain.parse(args.llm, args.model)
+    chain = router.backend_for(args.llm, args.model, _ai_ledger())
     path, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
     if path.exists() and not args.force:  # refuse before a slow web-browsing call
         try:
@@ -948,7 +960,7 @@ def cmd_add(args) -> int:
     spec = agent.parse(args.agent)
     prefs = _prefs(args)
     setup = _apply_setup(args, prefs, spec)  # a bad setting stops here, before any typing
-    backend = llm.posting_chain(args.llm, args.model)
+    backend = llm.posting_chain(args.llm, args.model, ledger=_ai_ledger())
     if args.file:
         return _add_batch(args, setup, backend)
     text = manual.read_posting_file(Path(args.posting_file)) if args.posting_file else ""
@@ -1000,7 +1012,7 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
     pointed at its own files. Without ai its scans classify with the regex prefilter alone."""
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
-    env = paths.environ()
+    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
         environ = dict(env)
@@ -1010,9 +1022,8 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
 
     scan_args = ["scan", "--db", str(paths.db), "--companies", str(Path(args.companies).resolve()),
                  "--sources", str(Path(args.sources).resolve()),
-                 "--llm", args.llm if ai else "none", "--rescan", "--no-tick"]  # fmt: skip
-    if ai and args.model:
-        scan_args += ["--model", args.model]
+                 "--llm", llm.DEFAULT_LLM if ai else "none", "--rescan", "--no-tick"]  # fmt: skip
+    # The ui's --llm and --model pick the Apply agent; a scan routes each AI task itself.
     scan_args += ["--prefs", str(paths.prefs)]
     log_dir = paths.runs / date.today().isoformat() / "ui"
     return ui.Workspace(
@@ -1058,8 +1069,8 @@ def cmd_ui(args) -> int:
         return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map)
 
     # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers may browse; job titles need no web.
-    chain = llm.Chain.parse(llm.DEFAULT_CHAIN)
+    # commute tiers may browse; job titles need no web. Each goes to the best model here.
+    chain = router.Router.load(ledger=_ai_ledger())
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict) -> list[dict]:
@@ -1095,6 +1106,22 @@ def cmd_ui(args) -> int:
             server.serve_forever()
         except KeyboardInterrupt:
             _print("Stopped.")
+    return 0
+
+
+def cmd_models(args) -> int:
+    """List the AI models --llm auto may use, whether each can run here and why not, and
+    each account's spend against the budgets in the model list."""
+    r = router.Router.load(ledger=_ai_ledger())
+    rows = r.status()
+    width = max(len(row["id"]) for row in rows)
+    for row in rows:
+        state = "ready" if row["ready"] else row["why"]
+        budgets = f"  [{'; '.join(row['budgets'])}]" if row["budgets"] else ""
+        _print(f"{'+' if row['ready'] else '-'} {row['id']:<{width}}  {state}{budgets}")
+    deciders = [d.id for d in r.deciders if not d.missing()]
+    _print(f"Decision models: {', '.join(deciders) or 'none (set OPENROUTER_API_KEY)'}")
+    _print(f"Ledger: {_ai_ledger()}")
     return 0
 
 
@@ -1199,11 +1226,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--category", help="scan companies whose heading contains this text")
     s.add_argument(
         "--llm",
-        default=llm.DEFAULT_CHAIN,
-        help="LLM fallback order, comma-separated, each optionally name:model "
-        f"(default {llm.DEFAULT_CHAIN}; models {llm.DEFAULT_MODELS}), or 'none' for regex only",
+        default=llm.DEFAULT_LLM,
+        help="'auto' (default) sends each task to the best model set up here (see "
+        "ai_models.yaml); or a CLI fallback order, comma-separated, each optionally name:model "
+        f"(e.g. {llm.DEFAULT_CHAIN}; models {llm.DEFAULT_MODELS}); or 'none' for regex only",
     )
-    s.add_argument("--model", help="model for the first LLM in the chain")
+    s.add_argument("--model", help="model for the first LLM in an --llm chain")
     s.add_argument("--workers", type=int, default=4, help="companies scanned at once")
     s.add_argument("--rescan", action="store_true", help="include companies already ticked")
     s.add_argument("--dry-run", action="store_true", help="print matches; don't touch the database")
@@ -1310,10 +1338,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ad.add_argument(
         "--llm",
-        default=llm.POSTING_CHAIN,
-        help=f"AI that drafts the details (default {llm.POSTING_CHAIN}), or 'none'",
+        default=llm.DEFAULT_LLM,
+        help=f"AI that drafts the details: 'auto' (default), {llm.POSTING_CHAIN}, or 'none'",
     )
-    ad.add_argument("--model", help="model for the first LLM in the chain")
+    ad.add_argument("--model", help="model for the first LLM in an --llm chain")
     ad.add_argument(
         "--agent", default="claude", help="the agent that builds a packet: claude or copilot"
     )
@@ -1351,10 +1379,10 @@ def build_parser() -> argparse.ArgumentParser:
     bc.add_argument("--force", action="store_true", help="replace an existing commute table")
     bc.add_argument(
         "--llm",
-        default=llm.DEFAULT_CHAIN,
-        help=f"LLM fallback order (default {llm.DEFAULT_CHAIN}); needs copilot or claude",
+        default=llm.DEFAULT_LLM,
+        help="'auto' (default) or a CLI fallback order with copilot or claude",
     )
-    bc.add_argument("--model", help="model for the first LLM in the chain")
+    bc.add_argument("--model", help="model for the first LLM in an --llm chain")
     bc.add_argument("--prefs", help=PREFS_HELP)
     bc.set_defaults(func=cmd_build_commute)
 
@@ -1407,6 +1435,11 @@ def build_parser() -> argparse.ArgumentParser:
     ia.add_argument("--db", help=DB_HELP)
     ia.add_argument("--prefs", help=PREFS_HELP)
     ia.set_defaults(func=cmd_import_account)
+
+    mo = sub.add_parser(
+        "models", help="list the AI models --llm auto may use and whether each can run here"
+    )
+    mo.set_defaults(func=cmd_models)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)

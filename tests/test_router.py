@@ -1,0 +1,622 @@
+import io
+import json
+import types
+import urllib.error
+
+import pytest
+
+from job_pipeline import ai_adapters, ai_usage, llm, router
+from job_pipeline.ai_adapters import Answers, LimitError, MissingError, Reply
+from job_pipeline.router import BackendSpec, Router, Task
+
+TASKS = {
+    "classify": Task("classify", cost_weight=1.5),
+    "read_posting": Task("read_posting", untrusted=True, cost_weight=0.5),
+    "suggest_companies": Task("suggest_companies", web=True, cost_weight=0.3),
+}
+
+
+def api(bid, skill=8, price=0.0, web=True, sandboxed=True, key="KEY_A", **kw):
+    skills = kw.pop("skills", {t: skill for t in TASKS})
+    return BackendSpec(id=bid, adapter="fake", label=bid, model=bid, api_key_env=key, web=web,
+                       sandboxed=sandboxed, price_output=price, skills=skills, **kw)  # fmt: skip
+
+
+class Script:
+    """A fake adapter: each backend id answers with its reply, or raises its error."""
+
+    def __init__(self, **outcomes):
+        self.outcomes, self.calls = outcomes, []
+
+    def __call__(self, spec, prompt, web):
+        self.calls.append((spec.id, web))
+        out = self.outcomes.get(spec.id, '{"ok": true}')
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+
+@pytest.fixture
+def keys(monkeypatch):
+    monkeypatch.setenv("KEY_A", "a")
+    monkeypatch.setenv("KEY_B", "b")
+
+
+def make(backends, script, fallbacks=3):
+    return Router(TASKS, backends, fallbacks, adapters={"fake": script})
+
+
+# ---------------------------------------------------------------- the bundled config
+
+
+def test_the_bundled_model_list_loads_and_covers_every_task_the_prompts_use():
+    c = router.load_config()
+    assert set(c.tasks) == {"classify", "enrich", "read_posting", "suggest_titles",
+                            "suggest_companies", "draft_commute", "scan_site"}  # fmt: skip
+    assert c.max_fallbacks == 3 and c.deciders == ("decide-jev", "decide-microsoft")
+    for name, task in c.tasks.items():
+        able = [b for b in c.backends if name in b.skills and (b.web or not task.web)]
+        assert any(b.adapter != "cli" for b in able), f"no API backend can do {name}"
+        assert task.about, f"{name} has nothing for the decision model to read"
+    adapters = {b.adapter for b in c.backends}
+    assert adapters == {"cli", "anthropic", "gemini", "openai", "decisions"}
+
+
+def test_with_no_key_and_no_cli_a_task_says_what_to_set(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: None)
+    monkeypatch.setattr(router, "_find_gemini", lambda: None)
+    with pytest.raises(llm.LLMError) as e:
+        Router.load().run("p", web=True, task="suggest_companies")
+    message = str(e.value)
+    assert "suggest_companies (it searches the web)" in message
+    assert "ANTHROPIC_API_KEY or GEMINI_API_KEY in .env" in message
+    assert "OPENAI_API_KEY" not in message  # it has no web search here
+    assert "claude or copilot CLI" in message
+
+
+def test_with_a_claude_key_the_web_tasks_go_to_the_claude_api(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: None)
+    monkeypatch.setattr(router, "_find_gemini", lambda: None)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    r = Router.load()
+    assert r.ranked("suggest_companies", web=True)[0].id == "claude-api-opus-5-5"
+    assert r.ranked("classify")[0].id == "claude-api-sonnet-5-5"  # bulk: price counts more
+
+
+def test_a_model_list_of_your_own_is_read_from_the_environment(tmp_path, monkeypatch):
+    path = tmp_path / "mine.yaml"
+    path.write_text(
+        "tasks: {classify: {}}\n"
+        "backends:\n"
+        "  - {id: mine, adapter: openai, baseUrl: 'http://h/v1', model: '${MY_MODEL:-m1}',\n"
+        "     apiKeyEnv: MY_KEY, skills: {classify: 5}}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JOB_PIPELINE_AI_MODELS", str(path))
+    backends = router.load_config().backends
+    assert backends[0].model == "m1" and backends[0].api_key_env == "MY_KEY"
+    monkeypatch.setenv("MY_MODEL", "m2")
+    assert router.load_config().backends[0].model == "m2"
+
+
+@pytest.mark.parametrize(
+    "backend, error",
+    [
+        ("{id: x, adapter: telepathy, skills: {}}", "unknown adapter"),
+        ("{id: x, adapter: cli, cli: bard, skills: {}}", "copilot, gemini or claude"),
+        ("{id: x, adapter: gemini, model: g, skills: {}}", "apiKeyEnv"),
+        ("{id: x, adapter: openai, model: g, apiKeyEnv: K, skills: {}}", "baseUrl"),
+        ("{id: x, adapter: gemini, model: g, apiKeyEnv: K, skills: {dance: 3}}", "unknown dance"),
+        ("{id: x, adapter: gemini, model: g, apiKeyEnv: K, skills: {classify: high}}", "number"),
+        (
+            "{id: x, adapter: decisions, model: d, apiKeyEnv: K, baseUrl: u,"
+            " skills: {classify: 1}}",
+            "takes no skills",
+        ),
+    ],
+)
+def test_a_bad_model_list_is_refused_with_the_reason(tmp_path, backend, error):
+    path = tmp_path / "bad.yaml"
+    path.write_text(f"tasks: {{classify: {{}}}}\nbackends: [{backend}]\n", encoding="utf-8")
+    with pytest.raises(llm.LLMError, match=error):
+        router.load_config(path)
+
+
+def test_auto_takes_no_model_and_anything_else_is_a_cli_chain():
+    assert isinstance(router.backend_for("auto"), Router)
+    assert isinstance(router.backend_for("copilot,claude"), llm.Chain)
+    with pytest.raises(llm.LLMError, match="drop it for --llm auto"):
+        router.backend_for("auto", "opus")
+
+
+# ---------------------------------------------------------------- choosing and falling over
+
+
+def test_the_best_scoring_backend_runs_first(keys):
+    script = Script()
+    r = make([api("cheap", skill=7), api("best", skill=9), api("pricey", skill=9, price=50)],
+             script)  # fmt: skip
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert script.calls == [("best", False)]
+    assert [b.id for b in r.ranked("classify")] == ["best", "cheap", "pricey"]
+
+
+def test_backends_without_a_key_web_search_or_sandbox_are_left_out(keys):
+    r = make(
+        [
+            api("no-key", skill=10, key="UNSET_KEY"),
+            api("no-web", skill=10, web=False),
+            api("loose", skill=10, sandboxed=False),
+            api("fits", skill=5),
+        ],
+        Script(),
+    )
+    assert [b.id for b in r.ranked("suggest_companies", web=True)] == ["loose", "fits"]
+    assert [b.id for b in r.ranked("read_posting")] == ["no-web", "fits"]
+    assert [b.id for b in r.ranked("classify")] == ["no-web", "loose", "fits"]
+
+
+def test_a_failure_moves_the_task_to_the_next_backend(keys):
+    script = Script(first=llm.LLMError("HTTP 500"), second="no json here")
+    r = make([api("first", 9), api("second", 8), api("third", 7)], script)
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["first", "second", "third"]
+    assert r.usage() == "first 1 calls (1 failed), second 1 calls (1 failed), third 1 calls"
+
+
+def test_limits_and_missing_backends_never_use_up_the_fallbacks(keys):
+    script = Script(a=LimitError("429"), b=MissingError("gone"), c=llm.LLMError("500"))
+    backends = [api(x, 9 - i, account=x) for i, x in enumerate("abcd")]
+    r = make(backends, script, fallbacks=1)
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["a", "b", "c", "d"]
+    assert "b" not in [s.id for s in r.ranked("classify")]  # missing for the rest of the run
+
+
+def test_repeated_failures_stop_after_max_fallbacks(keys):
+    script = Script(**{x: llm.LLMError(f"{x} broke") for x in "abc"})
+    r = make([api("a", 9), api("b", 8), api("c", 7)], script, fallbacks=1)
+    with pytest.raises(llm.LLMError, match="every AI model failed at classify: a: a broke"):
+        r.run("p", task="classify")
+    assert [c[0] for c in script.calls] == ["a", "b"]
+
+
+def test_the_prompt_functions_name_their_task(keys):
+    script = Script(only='[{"name": "Acme", "why": "fits", "type": "", "careers": ""}]')
+    r = make([api("only", 9)], script)
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], r)
+    assert companies[0]["name"] == "Acme" and script.calls == [("only", True)]
+    with pytest.raises(llm.LLMError, match="needs the task's name"):
+        r.run("p")
+
+
+# ---------------------------------------------------------------- adapters
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def fake_urlopen(monkeypatch, reply=None, status=None, error_body=b""):
+    sent = []
+
+    def urlopen(req, timeout):
+        sent.append({"url": req.full_url, "headers": dict(req.header_items()),
+                     "body": json.loads(req.data)})  # fmt: skip
+        if status:
+            raise urllib.error.HTTPError(req.full_url, status, "err", {}, io.BytesIO(error_body))
+        return FakeResponse(json.dumps(reply).encode())
+
+    monkeypatch.setattr(ai_adapters.urllib.request, "urlopen", urlopen)
+    return sent
+
+
+def spec(adapter, **kw):
+    base = {"id": "t", "adapter": adapter, "label": "Test", "model": "m-1", "api_key_env": "T_KEY"}
+    return BackendSpec(**(base | kw))
+
+
+def test_gemini_sends_the_key_in_a_header_and_grounds_web_tasks(monkeypatch):
+    monkeypatch.setenv("T_KEY", "g-secret")
+    reply = {"candidates": [{"content": {"parts": [{"thought": True, "text": "hmm"},
+                                                     {"text": '{"A": []}'}]}}]}  # fmt: skip
+    sent = fake_urlopen(monkeypatch, reply)
+    assert ai_adapters.run_gemini(spec("gemini", effort="low"), "p", web=True) == '{"A": []}'
+    assert sent[0]["url"].endswith("/models/m-1:generateContent")
+    assert "g-secret" not in sent[0]["url"]
+    assert sent[0]["headers"]["X-goog-api-key"] == "g-secret"
+    assert sent[0]["body"]["tools"] == [{"google_search": {}}]
+    assert sent[0]["body"]["generationConfig"] == {"thinkingConfig": {"thinkingLevel": "low"}}
+
+
+def test_openai_compatible_hosts_get_a_chat_completion(monkeypatch):
+    monkeypatch.setenv("T_KEY", "o-secret")
+    sent = fake_urlopen(monkeypatch, {"choices": [{"message": {"content": "[1]"}}]})
+    out = ai_adapters.run_openai(spec("openai", base_url="https://h/v1/"), "p", web=False)
+    assert out == "[1]" and sent[0]["url"] == "https://h/v1/chat/completions"
+    assert sent[0]["headers"]["Authorization"] == "Bearer o-secret"
+    with pytest.raises(llm.LLMError, match="no web search"):
+        ai_adapters.run_openai(spec("openai", base_url="https://h/v1"), "p", web=True)
+
+
+def test_http_errors_say_what_happened_without_the_key(monkeypatch):
+    monkeypatch.setenv("T_KEY", "o-secret")
+    body = json.dumps({"error": {"message": "quota exceeded"}}).encode()
+    fake_urlopen(monkeypatch, status=429, error_body=body)
+    with pytest.raises(LimitError, match="quota exceeded") as e:
+        ai_adapters.run_openai(spec("openai", base_url="https://h/v1"), "p", web=False)
+    assert "o-secret" not in str(e.value)
+    fake_urlopen(monkeypatch, status=401, error_body=b"bad key")
+    with pytest.raises(llm.LLMError, match="refused its key"):
+        ai_adapters.run_gemini(spec("gemini"), "p", web=False)
+
+
+def test_an_unset_key_is_a_missing_backend(monkeypatch):
+    monkeypatch.delenv("T_KEY", raising=False)
+    with pytest.raises(MissingError, match="T_KEY is not set"):
+        ai_adapters.run_gemini(spec("gemini"), "p", web=False)
+
+
+class FakeAnthropic:
+    """Plays anthropic.Anthropic: messages.stream returns the queued messages in turn."""
+
+    replies: list = []
+    requests: list = []
+
+    def __init__(self, api_key, timeout):
+        self.api_key = api_key
+        self.messages = self
+
+    def stream(self, **request):
+        FakeAnthropic.requests.append(request)
+        message = FakeAnthropic.replies.pop(0)
+
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def get_final_message(self):
+                return message
+
+        return Stream()
+
+
+def message(stop="end_turn", text='{"ok": 1}', category=None):
+    blocks = [types.SimpleNamespace(type="server_tool_use"),
+              types.SimpleNamespace(type="text", text=text)]  # fmt: skip
+    details = types.SimpleNamespace(category=category) if category else None
+    return types.SimpleNamespace(stop_reason=stop, content=blocks, stop_details=details)
+
+
+@pytest.fixture
+def claude(monkeypatch):
+    import anthropic
+
+    monkeypatch.setenv("T_KEY", "sk-test")
+    monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
+    FakeAnthropic.replies, FakeAnthropic.requests = [], []
+    return FakeAnthropic
+
+
+def test_claude_api_searches_the_web_and_resumes_a_paused_turn(claude):
+    claude.replies = [message("pause_turn", text=""), message()]
+    out = ai_adapters.run_anthropic(spec("anthropic", effort="medium"), "p", web=True)
+    assert out == '{"ok": 1}'
+    first, second = claude.requests
+    assert first["tools"] == [{"type": "web_search_20260209", "name": "web_search",
+                               "max_uses": ai_adapters.WEB_SEARCHES}]  # fmt: skip
+    assert first["output_config"] == {"effort": "medium"} and first["model"] == "m-1"
+    assert [m["role"] for m in second["messages"]] == ["user", "assistant"]
+
+
+def test_claude_api_without_web_sends_no_tools_and_a_refusal_fails_over(claude):
+    claude.replies = [message("refusal", category="cyber")]
+    with pytest.raises(llm.LLMError, match=r"declined the request \(cyber\)"):
+        ai_adapters.run_anthropic(spec("anthropic"), "p", web=False)
+    assert "tools" not in claude.requests[0]
+
+
+def test_decision_models_must_be_deciders(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        "router: {decisionBackends: [g]}\ntasks: {classify: {}}\n"
+        "backends: [{id: g, adapter: gemini, model: g, apiKeyEnv: K, skills: {classify: 5}}]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(llm.LLMError, match="not a decider"):
+        router.load_config(path)
+
+
+# ---------------------------------------------------------------- the decision model
+
+
+JEV = BackendSpec(id="jev", adapter="decisions", label="Jev", model="typesafe/jev-1.14",
+                  api_key_env="KEY_B", base_url="https://or/api/alpha",
+                  extra_body={"provider": {"data_collection": "deny"}})  # fmt: skip
+OTHER = BackendSpec(id="other", adapter="decisions", label="Other", model="m",
+                    api_key_env="KEY_B", base_url="https://or/api/alpha")  # fmt: skip
+
+
+class Decider:
+    """A fake decision model: answers with picks in turn (an Exception raises)."""
+
+    def __init__(self, *picks):
+        self.picks, self.asked = list(picks), []
+
+    def __call__(self, spec, state, questions):
+        self.asked.append((spec.id, state, questions))
+        pick = self.picks.pop(0)
+        if isinstance(pick, Exception):
+            raise pick
+        return {"backend": {"type": "choice", "choice": pick, "confidence": 0.8}}
+
+
+def decided(backends, decider, deciders=(JEV,), script=None, kinds=None):
+    script = script or Script()
+    r = Router(TASKS, [*backends, *deciders], adapters={"fake": script},
+               deciders=tuple(d.id for d in deciders), decide={"decisions": decider},
+               account_kinds=kinds or {})  # fmt: skip
+    return r, script
+
+
+def test_the_decision_model_picks_from_the_shortlist_and_the_rest_stay_fallbacks(keys):
+    decider = Decider("cheap")
+    script = Script(cheap=llm.LLMError("down"))
+    r, _ = decided([api("best", 9), api("cheap", 7, account="sub")], decider, script=script,
+                   kinds={"sub": "subscription"})  # fmt: skip
+    assert r.run("Classify these titles: ...", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["cheap", "best"]  # its pick first, then the scores
+    _, state, questions = decider.asked[0]
+    excerpt = "Classify these titles: ..."
+    assert state == {"task": "classify", "about": "", "searchesTheWeb": False,
+                     "promptCharacters": 26, "promptExcerpt": excerpt}  # fmt: skip
+    options = questions["backend"]["criteria"]
+    assert list(options) == ["best", "cheap"]
+    assert "included in a subscription" in options["cheap"]
+    assert "ranks it 2 of 2" in options["cheap"]
+    assert "paid per token, $0 per million" in options["best"]
+    assert r.decisions == {"classify": 1} and r.usage().startswith("jev 1 calls")
+
+
+def test_a_pasted_posting_never_reaches_the_decision_model(keys):
+    decider = Decider("b")
+    r, _ = decided([api("a", 9), api("b", 8)], decider)
+    r.run("SECRET pasted posting", task="read_posting")
+    state = decider.asked[0][1]
+    assert "promptExcerpt" not in state and "SECRET" not in json.dumps(decider.asked[0])
+
+
+def test_a_bad_or_failed_decision_falls_back_to_the_next_decider_then_the_top_score(keys):
+    decider = Decider(llm.LLMError("timeout"), "made-up-id")
+    r, script = decided([api("a", 9), api("b", 8)], decider, deciders=(JEV, OTHER))
+    r.run("p", task="classify")
+    assert [a[0] for a in decider.asked] == ["jev", "other"]
+    assert script.calls == [("a", False)] and r.decisions == {}
+    assert r.failures == {"jev": 1, "other": 1}
+
+
+def test_no_decision_without_a_key_or_with_one_candidate(keys, monkeypatch):
+    decider = Decider("b")
+    r, script = decided([api("a", 9)], decider)
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("a", False)]
+    monkeypatch.delenv("KEY_B")
+    r, script = decided([api("a", 9), api("b", 8)], decider)
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("a", False)]
+
+
+def test_a_long_prompt_reaches_the_decision_model_as_an_excerpt():
+    text = "start " + "x" * 5000 + " end"
+    cut = router.excerpt(text)
+    assert len(cut) <= router.EXCERPT_CHARS and cut.startswith("start") and cut.endswith("end")
+
+
+def test_decisions_go_to_openrouter_with_the_extra_body(monkeypatch):
+    monkeypatch.setenv("KEY_B", "or-secret")
+    reply = {"answers": {"backend": {"type": "choice", "choice": "a", "confidence": 0.9}}}
+    sent = fake_urlopen(monkeypatch, reply)
+    answers = ai_adapters.run_decision(JEV, {"task": "classify"}, {"backend": {}})
+    assert answers["backend"]["choice"] == "a"
+    assert sent[0]["url"] == "https://or/api/alpha/decisions"
+    assert sent[0]["headers"]["Authorization"] == "Bearer or-secret"
+    assert sent[0]["body"] == {
+        "provider": {"data_collection": "deny"},
+        "model": "typesafe/jev-1.14",
+        "state": {"task": "classify"},
+        "questions": {"backend": {}},
+    }
+    fake_urlopen(monkeypatch, {"usage": {}})
+    with pytest.raises(llm.LLMError, match="sent no answers"):
+        ai_adapters.run_decision(JEV, {}, {})
+
+
+# ---------------------------------------------------------------- limits, pauses and budgets
+
+
+class Clock:
+    def __init__(self, now=1_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def limited(backends, script, ledger, limits=None, scoped=frozenset()):
+    return Router(TASKS, backends, 3, adapters={"fake": script}, limits=limits or {},
+                  model_scoped=scoped, ledger=ledger)  # fmt: skip
+
+
+def test_a_limit_pauses_the_whole_account_for_every_run_sharing_the_ledger(keys, tmp_path):
+    clock = Clock()
+    path = tmp_path / "ai-usage.jsonl"
+    backends = [api("opus", 9, account="claude"), api("haiku", 8, account="claude"),
+                api("flash", 7, account="gemini")]  # fmt: skip
+    script = Script(opus=LimitError("429 slow down", retry_after=120))
+    r = limited(backends, script, ai_usage.Ledger(path, clock))
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["opus", "flash"]  # haiku shares the paused account
+    other = limited(backends, Script(), ai_usage.Ledger(path, clock))  # another run, same file
+    assert [b.id for b in other.ranked("classify")] == ["flash"]
+    assert other.blocked(backends[1]).startswith("paused until ")
+    clock.now += 121
+    assert [b.id for b in other.ranked("classify")] == ["opus", "haiku", "flash"]
+    assert "prompt" not in path.read_text(encoding="utf-8")  # numbers only, never a prompt
+
+
+def test_a_limit_with_no_reset_time_pauses_for_an_hour(keys):
+    clock = Clock()
+    ledger = ai_usage.Ledger(None, clock)
+    r = limited([api("a", 9, account="x"), api("b", 8, account="y")],
+                Script(a=LimitError("quota")), ledger)  # fmt: skip
+    r.run("p", task="classify")
+    assert ledger.paused("x")["until"] == clock.now + ai_usage.DEFAULT_PAUSE
+
+
+def test_a_model_scoped_account_pauses_only_the_model_that_hit_its_limit(keys):
+    backends = [api("pro", 9, account="g"), api("lite", 8, account="g")]
+    script = Script(pro=LimitError("pro quota reached"))
+    r = limited(backends, script, ai_usage.Ledger(), scoped=frozenset({"g"}))
+    r.run("p", task="classify")
+    assert [c[0] for c in script.calls] == ["pro", "lite"]
+    assert [b.id for b in r.ranked("classify")] == ["lite"]
+
+
+def test_spend_is_counted_and_an_account_at_its_budget_is_skipped(keys):
+    clock = Clock()
+    ledger = ai_usage.Ledger(None, clock)
+    priced = api("paid", 9, price=20.0, account="claude", price_input=4.0, price_search=0.01)
+    script = Script(paid=Reply.of('{"ok": 1}', 100_000, 10_000, searches=5))
+    limits = {"claude": (ai_usage.Limit("month", 1.0),)}
+    r = limited([priced, api("free", 5, account="g")], script, ledger, limits)
+    r.run("p", task="classify")
+    cost = 100_000 * 4 / 1e6 + 10_000 * 20 / 1e6 + 5 * 0.01  # 0.4 + 0.2 + 0.05
+    assert ledger.spent("claude", 3600) == pytest.approx(cost)
+    assert r.spent == pytest.approx(cost) and r.usage().endswith(f"about ${cost:.4f} spent")
+    r.run("p", task="classify")  # 1.30 of 1.00 spent now
+    assert r.blocked(priced) == "spent $1.30 of its $1 month budget"
+    assert [b.id for b in r.ranked("classify")] == ["free"]
+    clock.now += ai_usage.WINDOWS["month"] + 1  # the window rolls on
+    assert [b.id for b in r.ranked("classify")] == ["paid", "free"]
+
+
+def test_when_every_model_is_resting_the_error_says_why(keys):
+    ledger = ai_usage.Ledger()
+    ledger.pause("claude", 600, "HTTP 429")
+    r = limited([api("opus", 9, account="claude")], Script(), ledger)
+    with pytest.raises(llm.LLMError, match=r"right now: opus paused until \d\d:\d\d \(HTTP 429\)"):
+        r.run("p", task="classify")
+
+
+def test_decision_models_count_their_spend_and_rest_on_limits(keys):
+    ledger = ai_usage.Ledger()
+    jev = BackendSpec(id="jev", adapter="decisions", label="Jev", model="j", account="or",
+                      api_key_env="KEY_B", base_url="u", price_input=0.042)  # fmt: skip
+    answers = Answers({"backend": {"type": "choice", "choice": "b"}})
+    answers.input_tokens = 1_000_000
+
+    calls = []
+
+    def decide(spec, state, questions):
+        calls.append(spec.id)
+        if len(calls) > 1:
+            raise LimitError("HTTP 402: out of credit")
+        return answers
+
+    r = Router(TASKS, [api("a", 9, account="x"), api("b", 8, account="y"), jev],
+               adapters={"fake": Script()}, deciders=("jev",), decide={"decisions": decide},
+               ledger=ledger)  # fmt: skip
+    r.run("p", task="classify")
+    assert ledger.spent("or", 60) == pytest.approx(0.042)
+    r.run("p", task="classify")
+    assert ledger.paused("or") and calls == ["jev", "jev"]
+    r.run("p", task="classify")
+    assert calls == ["jev", "jev"]  # resting: not asked again
+
+
+def test_a_bad_budget_is_refused(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("accounts: {a: {limits: [{window: fortnight, usd: 3}]}}\n", encoding="utf-8")
+    with pytest.raises(llm.LLMError, match="hour, day, week, month"):
+        router.load_config(path)
+
+
+def test_the_bundled_budgets_load():
+    c = router.load_config()
+    assert c.limits["claude-api"] == (ai_usage.Limit("month", 20.0),)
+    assert "gemini-api" in c.model_scoped
+
+
+def test_the_ledger_skips_a_damaged_line_and_prunes_old_entries(tmp_path, monkeypatch):
+    clock = Clock()
+    path = tmp_path / "l.jsonl"
+    ledger = ai_usage.Ledger(path, clock)
+    ledger.spend("a", "x", 1.0)
+    with path.open("a", encoding="utf-8") as f:
+        f.write('{"t": 1, "kind": "spe')  # cut short by a crash
+    assert ledger.spent("a", 60) == 1.0
+    clock.now += ai_usage.KEEP_SECONDS + 10
+    monkeypatch.setattr(ai_usage, "PRUNE_BYTES", 10)
+    ledger.spend("a", "x", 2.0)
+    assert ledger.spent("a", 10**9) == 2.0 and len(path.read_text().splitlines()) == 1
+
+
+def test_adapters_report_what_a_call_used(monkeypatch):
+    monkeypatch.setenv("T_KEY", "k")
+    reply = {"choices": [{"message": {"content": "[]"}}],
+             "usage": {"prompt_tokens": 10, "completion_tokens": 3}}  # fmt: skip
+    fake_urlopen(monkeypatch, reply)
+    out = ai_adapters.run_openai(spec("openai", base_url="https://h/v1"), "p", web=False)
+    assert (out, out.input_tokens, out.output_tokens) == ("[]", 10, 3)
+    reply = {"candidates": [{"content": {"parts": [{"text": "[]"}]}}],
+             "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2,
+                               "thoughtsTokenCount": 5}}  # fmt: skip
+    fake_urlopen(monkeypatch, reply)
+    out = ai_adapters.run_gemini(spec("gemini"), "p", web=False)
+    assert (out.input_tokens, out.output_tokens) == (7, 7)
+
+
+def test_a_429_with_retry_after_says_when_the_limit_resets(monkeypatch):
+    monkeypatch.setenv("T_KEY", "k")
+
+    def urlopen(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 429, "slow", {"Retry-After": "42"},
+                                     io.BytesIO(b"{}"))  # fmt: skip
+
+    monkeypatch.setattr(ai_adapters.urllib.request, "urlopen", urlopen)
+    with pytest.raises(LimitError) as e:
+        ai_adapters.run_gemini(spec("gemini"), "p", web=False)
+    assert e.value.retry_after == 42
+
+
+def test_claude_api_usage_adds_up_across_a_paused_turn(claude):
+    def used(i, o, s):
+        tools = types.SimpleNamespace(web_search_requests=s)
+        return types.SimpleNamespace(input_tokens=i, output_tokens=o, server_tool_use=tools)
+
+    first, second = message("pause_turn", text=""), message()
+    first.usage, second.usage = used(100, 10, 2), used(200, 20, 1)
+    claude.replies = [first, second]
+    out = ai_adapters.run_anthropic(spec("anthropic"), "p", web=True)
+    assert (out.input_tokens, out.output_tokens, out.searches) == (300, 30, 3)
+
+
+def test_models_lists_what_can_run_and_why_not(monkeypatch, capsys):
+    from job_pipeline import cli
+
+    monkeypatch.setattr(router.shutil, "which", lambda name: None)
+    monkeypatch.setattr(router, "_find_gemini", lambda: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    assert cli.main(["models"]) == 0
+    out = capsys.readouterr().out
+    assert "+ gemini-api-3.8-flash" in out and "ready" in out
+    assert "- claude-api-opus-5-5" in out and "ANTHROPIC_API_KEY isn't set" in out
+    assert "$0.00 of $20 per month" in out
+    assert "Decision models: none (set OPENROUTER_API_KEY)" in out

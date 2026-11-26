@@ -18,8 +18,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
 ## Layout
 
 - `src/job_pipeline/sources/` — one module per job-board API; register new ones in `sources/__init__.py`.
-- `match.py` regex prefilter and clearance rules, `llm.py` CLI-backed classification/enrichment/
-  site browsing/commute drafts, `prefs.py` prefs.yaml load/validate/write, `location.py` place
+- `match.py` regex prefilter and clearance rules, `llm.py` the AI prompts (classification/
+  enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
+  to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
+  adapters in `ai_adapters.py`, spend and limit pauses in the shared `ai_usage.py` ledger, which
+  never holds prompt text), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.

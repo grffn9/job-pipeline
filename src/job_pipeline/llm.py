@@ -1,4 +1,4 @@
-"""LLM helpers that shell out to a logged-in CLI (Claude Code, Copilot or Gemini).
+"""LLM helpers: the prompts and their checks, run by router.Router or a CLI chain.
 
 Jobs where a model beats regex:
 - classify(): decide which prefiltered titles really fit the target roles, and their level.
@@ -51,6 +51,7 @@ MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", 
 
 BACKENDS = ("copilot", "gemini", "claude")
 DEFAULT_CHAIN = "copilot,gemini,claude"  # Claude last: only used when the others fail
+DEFAULT_LLM = "auto"  # router.Router: each task to the best model that can run here
 DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
 WINDOWS = os.name == "nt"
 MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
@@ -221,7 +222,7 @@ class Backend:
                     "--extensions", "none"]  # fmt: skip
         raise LLMError(f"Unknown LLM backend '{self.name}'")
 
-    def run(self, prompt: str, web: bool = False) -> str:
+    def run(self, prompt: str, web: bool = False, task: str | None = None) -> str:
         if web and not self.supports_web:
             raise LLMError(f"{self.name} backend doesn't browse")
         cmd = self._cmd(web)
@@ -284,7 +285,8 @@ class Chain:
     def name(self) -> str:
         return ",".join(b.name for b in self.backends)
 
-    def run(self, prompt: str, web: bool = False) -> str:
+    def run(self, prompt: str, web: bool = False, task: str | None = None) -> str:
+        """task names the job (for the router); a chain runs every task the same way."""
         if web and not any(b.supports_web for b in self.backends):
             raise LLMError(
                 f"no backend in '{self.name}' can browse the web; add copilot or claude to --llm"
@@ -371,7 +373,7 @@ def classify(jobs: list[Job], backend: Backend | Chain, batch: int = 40) -> list
             '"category": "FDE", "reason": "..."}]\n\n'
             "Postings (id | company | title | location | description start):\n" + "\n".join(lines)
         )
-        verdicts = extract_json(backend.run(prompt))
+        verdicts = extract_json(backend.run(prompt, task="classify"))
         if isinstance(verdicts, dict):
             verdicts = verdicts.get("results") or verdicts.get("jobs") or []
         for v in verdicts:
@@ -442,7 +444,7 @@ def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
             + "\n\n".join(_enrich_block(n, j) for n, j in enumerate(chunk))
         )
         try:
-            results = extract_json(backend.run(prompt))
+            results = extract_json(backend.run(prompt, task="enrich"))
         except LLMError:
             continue  # rule-based values already set stay in place
         for r in results if isinstance(results, list) else []:
@@ -490,7 +492,7 @@ def scan_site(
         '"workplace": "", "pay": null, "clearance": "none", '
         '"summary": "two sentences from the posting"}]'
     )
-    items = extract_json(backend.run(prompt, web=True))
+    items = extract_json(backend.run(prompt, web=True, task="scan_site"))
     if isinstance(items, dict):
         items = items.get("jobs") or []
     jobs = []
@@ -572,10 +574,15 @@ POSTING_BACKENDS = ("copilot", "claude")
 POSTING_CHAIN = ",".join(POSTING_BACKENDS)
 
 
-def posting_chain(spec: str, model: str | None = None) -> Chain | None:
-    """The chain for read_posting from an --llm value; None for 'none' (no AI step)."""
+def posting_chain(spec: str, model: str | None = None, ledger=None):
+    """The backend for read_posting from an --llm value: the router for 'auto' (it sends pasted
+    text only to sandboxed models), a chain of copilot and claude, or None for 'none'."""
     if spec.strip().lower() == "none":
         return None
+    if spec.strip().lower() == DEFAULT_LLM:
+        from . import router  # router imports this module
+
+        return router.backend_for(spec, model, ledger)
     chain = Chain.parse(spec, model)
     if other := [b.name for b in chain.backends if b.name not in POSTING_BACKENDS]:
         raise LLMError(f"reading a posting needs copilot or claude, not {', '.join(other)}")
@@ -623,7 +630,7 @@ def read_posting(text: str, backend: Backend | Chain) -> Job:
         '"materials": ["Resume"], "clearance": "none", "pay": null}\n\n'
         f"<{fence}>\n{text[:POSTING_CHARS]}\n</{fence}>"
     )
-    answer = extract_json(backend.run(prompt))
+    answer = extract_json(backend.run(prompt, task="read_posting"))
     if not isinstance(answer, dict):
         raise LLMError(f"expected a JSON object for the posting, got: {str(answer)[:200]}")
     if answer.get("is_posting") is False:
@@ -712,7 +719,7 @@ def suggest_companies(
         + f"</{fence}>"
     )
     try:
-        answer = extract_json(backend.run(prompt, web=True))
+        answer = extract_json(backend.run(prompt, web=True, task="suggest_companies"))
     except LLMError as e:
         raise LLMError(f"the AI suggested no companies: {e}") from e
     if isinstance(answer, dict):
@@ -765,7 +772,7 @@ def suggest_titles(
         f"<{fence}>\n" + "\n".join(fields) + f"\n</{fence}>"
     )
     try:
-        answer = extract_json(backend.run(prompt))
+        answer = extract_json(backend.run(prompt, task="suggest_titles"))
     except LLMError as e:
         raise LLMError(f"the AI suggested no job titles: {e}") from e
     given = {
@@ -804,7 +811,7 @@ def draft_commute(home: str, backend: Backend | Chain) -> dict[str, list[str]]:
         "or province code) and put each place in one tier only.\n\n"
         'Reply with ONLY a JSON object: {"A": ["City, ST"], "B": [], "C": []}'
     )
-    tiers = extract_json(backend.run(prompt, web=True))
+    tiers = extract_json(backend.run(prompt, web=True, task="draft_commute"))
     names = [name for name, _ in COMMUTE_TIERS]
     if not isinstance(tiers, dict) or any(not isinstance(tiers.get(n), list) for n in names):
         raise LLMError(f"commute draft needs lists {names}, got: {str(tiers)[:200]}")

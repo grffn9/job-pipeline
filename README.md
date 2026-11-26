@@ -35,8 +35,8 @@ How `scan` decides, per company:
    "ML Engineer II - NYC" and "ML Engineer - Boston") become one job too: the member with the
    best location wins, then the lowest level, then the first listed, and the others are kept as
    its variants. Only these jobs go on to the LLM, so merging never adds LLM calls.
-5. **Classify** them with an LLM (`--llm copilot,gemini,claude` by default, each tried in
-   turn): is it really a target role, what level (entry/mid kept), which category.
+5. **Classify** them with an LLM (`--llm auto` by default: see [AI models](#ai-models)): is it
+   really a target role, what level (entry/mid kept), which category.
 6. **Enrich** matches: required documents and essays from the job board's application form
    where it exposes one (Greenhouse, Ashby, Workable, Lever), otherwise documents guessed from
    the description; pay from the board's own data (Greenhouse's detail call, Ashby, Lever),
@@ -67,20 +67,20 @@ The same steps work on Windows, macOS and Linux.
    `Copy-Item .env.example .env`) and put your own email in `DEV_AUTH_EMAIL`. Its defaults are
    for running on your own computer; the rest of the file (where the database, prefs, prompts,
    resume sources and packets live) is optional. `.env` is gitignored: never commit it.
-4. **AI:** install and sign in once to at least one of these command-line tools. There are no API
-   keys: job-pipeline runs the tool, which uses its own login and plan.
-   - [Claude Code](https://github.com/anthropics/claude-code) (`claude`): needed for `apply`
-     and `apply --agent-fill`, last in the scan chain.
-   - [GitHub Copilot CLI](https://github.com/github/copilot-cli) (`copilot`; VS Code's
-     Copilot also puts one on the PATH): first in the scan chain, and an experimental `apply`
-     agent.
-   - Gemini, through Antigravity's `agy` or the
-     [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`): second in the scan
-     chain.
+4. **AI:** give it at least one of these ([how it picks](#ai-models)):
+   - An API key in `.env`: `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (free tier) or
+     `OPENAI_API_KEY`. The tasks that search the web (company suggestions, commute tiers,
+     careers sites) need Anthropic, Gemini or a signed-in CLI.
+   - A signed-in command-line tool, which uses its own login and plan:
+     [Claude Code](https://github.com/anthropics/claude-code) (`claude`),
+     [GitHub Copilot CLI](https://github.com/github/copilot-cli) (`copilot`; VS Code's Copilot
+     also puts one on the PATH), or Gemini through Antigravity's `agy` or the
+     [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`). Run each once in a
+     terminal to sign in.
 
-   Run each one once in a terminal to sign in. Scans try them in the order
-   `copilot,gemini,claude` and skip any that is missing or fails; with none, use `--llm none`
-   (regex only).
+   `apply` and `apply --agent-fill` run an agent, so they need Claude Code (or, experimentally
+   for `apply`, Copilot) whatever keys are set. `uv run job-pipeline models` lists which models
+   can run here and why the others can't. With none at all, scan with `--llm none` (regex only).
 5. **PDF export,** for `apply`'s one-page check: Microsoft Word on Windows and macOS, LibreOffice
    (`soffice`) elsewhere.
 6. **Check it:** `uv run job-pipeline scan --dry-run --only Anthropic` prints matches without
@@ -91,6 +91,46 @@ Postings are untrusted text, so scans run every LLM with no tools. Gemini runs t
 a no-tools agent, or else the Gemini CLI with a deny-all policy and an empty tool allowlist from a
 throwaway folder (checked against Gemini CLI 0.70.0). A CLI too old for those options fails, and
 the next LLM in the chain takes over.
+
+### AI models
+
+`--llm auto`, the default, works like [model-switchboard](https://github.com/grffn9/model-switchboard):
+each AI task (classify, enrich, read a pasted posting, suggest job titles or companies, draft
+commute tiers, browse a careers site) goes to the best model that can run here, and to the next
+best if that one fails. [`ai_models.yaml`](src/job_pipeline/ai_models.yaml) lists the models with
+a 0-10 skill per task, their price and whether they can search the web. A model can run when its
+CLI is installed or its key is set:
+
+| Key in `.env` | Models | Web search |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | Claude Opus, Sonnet and Haiku | yes |
+| `GEMINI_API_KEY` | Gemini Flash (free tier) | yes, through Google Search |
+| `OPENAI_API_KEY` | GPT-6.1 Terra and GPT-6 Luna | no |
+| `OPENROUTER_API_KEY` | the decision models below (they pick, never answer) | - |
+
+With `OPENROUTER_API_KEY` set, a decision model picks the model for each call from the eight
+best scores, as in model-switchboard: [TypeSafe Jev](https://openrouter.ai/docs/guides/community/jev)
+first, then Microsoft-Decision-1.1, on OpenRouter's Decisions API (about 150 ms and $0.00006 a
+decision). It reads the task, how long the prompt is and an excerpt of it (never a pasted
+posting), and each candidate's cost and skill, on OpenRouter providers that don't keep data. Its
+pick runs first and the rest stay fallbacks; if no decision model answers, the best score runs.
+Set `router.decisionBackends: []` in your own model list to route on scores alone.
+
+**Limits.** When a provider answers with a rate or usage limit (or an account out of credit),
+that account is paused until the reset time it gives, or for an hour, and the task moves to
+another account. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
+caps the Claude API at $20 and OpenRouter at $5 per rolling 30 days, counted from the tokens and
+web searches job-pipeline's own calls use (not spend from other apps). An account at its cap is
+skipped until the window rolls on. Pauses and spend go in one ledger every run on the machine
+shares, the ui and the scans it starts included: `runs/ai-usage.jsonl`, or
+`JOB_PIPELINE_AI_LEDGER`. It holds numbers only, never a prompt. `job-pipeline models` lists each
+model, whether it can run here and why not, and each account's spend against its budgets.
+
+Tasks that search the web (company suggestions, commute tiers, careers sites) need a model with
+web search. A task no model here can do says which key to set or CLI to install. A rate limit
+moves the task on to the next model; other failures stop it after three fallbacks. Use your own
+list with `JOB_PIPELINE_AI_MODELS=path/to/models.yaml`, or pass an explicit chain such as
+`--llm copilot,claude` to use only those CLIs in that order.
 
 ## Use
 
@@ -130,7 +170,7 @@ another prefs file; `export` also takes `--max-per-company`.
 Example output:
 
 ```
-Scanning 1 companies with LLM=copilot,gemini,claude ...
+Scanning 1 companies with LLM=auto ...
   ✓ Palantir: 302 postings, 81 candidates, 6 matches (4 FDE), 12 filtered
 
 Done: 1 companies, 6 matches, 5 new jobs, 1 existing jobs updated (#41), 0 errors. Reports: runs/2026-11-14
@@ -256,7 +296,7 @@ questions, in order:
    nonprofit employers into your order.
 6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
    split across company types by your ranking (the first of six gets about 29, the last 5),
-   leaning toward employers near your home (through the same `copilot,gemini,claude` chain as
+   leaning toward employers near your home (through the same [AI models](#ai-models) as
    `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
    Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
    board link is never kept, and `scan` drops any posting on one. Untick any, tick them again,
@@ -312,8 +352,9 @@ Build application packet now? [Y/n]:
 - **Details.** An AI step drafts the company, title, location, category, workplace, pay,
   deadline, materials and clearance, and you confirm the first four with Enter or type over them.
   The rule-based parsers win where they can tell, as in a scan. Any category text is fine, so
-  this works for roles outside AI/ML. `--llm` picks the AI (default `copilot,claude`); this step
-  uses only those two, whose no-tools mode is built in, because a posting is untrusted text.
+  this works for roles outside AI/ML. `--llm` picks the AI (default `auto`, or `copilot,claude`); this step
+  uses only models with no tools beyond web search (the APIs, and those two CLIs, whose no-tools
+  mode is built in), because a posting is untrusted text.
   With `--llm none`, or if the AI fails, you type the details yourself.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
@@ -567,7 +608,7 @@ Changing prefs re-orders `list` and `export` straight away, without a rescan. Fi
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
 stored jobs' pay/workplace/clearance (filling in the ones a row doesn't have yet).
 
-`prefs build-commute --home "City, ST"` has a web-browsing LLM (copilot or claude) look up the
+`prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
 and `commute` into the prefs file, keeping every other key and its comments. It refuses to
 replace an existing commute table unless you pass `--force`, and writes nothing when the
