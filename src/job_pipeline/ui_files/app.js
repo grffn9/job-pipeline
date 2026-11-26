@@ -5,7 +5,7 @@
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "essays", "similar_to"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
@@ -165,6 +165,7 @@ function display(job, key, full = false) {
       return job.form_read ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
     case "growth": // kinds of career-growth signal it lists; blank when it lists none
+    case "mission": // fit with the person's causes, 1-5; blank when there is no signal
       return v ? String(v) : "";
     case "similar_to":
       return v ? `#${v}` : "";
@@ -178,7 +179,7 @@ function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
   if (key === "essays") return job.form_read ? job.essays : null;
-  if (key === "benefits" || key === "growth") return job[key] || null; // no signal sorts last
+  if (["benefits", "growth", "mission"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
   if (NUMERIC.has(key)) return job[key] ?? null;

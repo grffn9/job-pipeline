@@ -34,8 +34,11 @@ class Prefs:
     # Ways of working wanted (remote, hybrid, onsite); a job whose workplace is known and none
     # of these is dropped. Empty = no filter.
     workplace: frozenset[str] = frozenset()
-    # Rank keys in priority order: any of location, fde, comp, effort.
+    # Rank keys in priority order: any of RANK_KEYS.
     rank: tuple[str, ...] = ("fde",)
+    # The causes the person wants their work to serve, in their own words ("climate; public
+    # health"): the AI judges each job against them for the mission rank key. "" = none.
+    mission: str = ""
     # Pay is compared in bands of this many dollars of annual base.
     comp_band: int = 10_000
     # Prompts `apply` runs, by name: your prompts folder first, else job-pipeline's bundled ones.
@@ -64,8 +67,8 @@ class PrefsError(ValueError):
     """A prefs file that can't be read or doesn't make sense."""
 
 
-RANK_KEYS = ("location", "fde", "comp", "effort", "benefits", "culture", "growth",
-    "stability",
+RANK_KEYS = (
+    "location", "fde", "comp", "effort", "benefits", "culture", "growth", "mission", "stability",
 )  # fmt: skip
 _TOP_KEYS = (
     "home",
@@ -75,6 +78,7 @@ _TOP_KEYS = (
     "filters",
     "rank",
     "comp_band",
+    "mission",
     "apply",
 )
 _FILTER_KEYS = ("countries", "active_clearance", "workplace")
@@ -274,6 +278,12 @@ def parse_prefs(data: dict | None) -> Prefs:
     if comp_band <= 0:
         raise PrefsError(f"comp_band must be positive, not {comp_band}")
 
+    mission = data.get("mission")
+    if mission is None:
+        mission = d.mission
+    if not isinstance(mission, str):
+        raise PrefsError(f"mission must be text naming the causes you care about, not {mission!r}")
+
     apply = data.get("apply")
     if apply is None:
         apply = {}
@@ -291,6 +301,7 @@ def parse_prefs(data: dict | None) -> Prefs:
         workplace=_workplaces(filters.get("workplace"), "filters.workplace"),
         rank=d.rank if data.get("rank") is None else _rank(data["rank"]),
         comp_band=comp_band,
+        mission=" ".join(mission.split()),
         resume_prompt=_prompt_name(
             apply.get("resume_prompt"), d.resume_prompt, "apply.resume_prompt"
         ),

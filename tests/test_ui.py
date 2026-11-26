@@ -2359,11 +2359,13 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
     unused = view["profile_sync"]["unused"]
     assert "Benefits" not in unused and "Team and culture" not in unused  # rank keys measure them
-    assert "Career growth" not in unused and "Job security" not in unused  # and growth, stability
+    assert "Career growth" not in unused  # and the growth key this
+    assert "Mission and impact" not in unused and "Job security" not in unused
     prefs = load_prefs(site.ws.prefs_path)
-    assert (prefs.home, prefs.rank) == (
+    assert (prefs.home, prefs.rank, prefs.mission) == (
         "Boston, MA",
-        ("comp", "location", "benefits", "growth", "stability", "culture", "fde"),
+        ("comp", "location", "benefits", "growth", "mission", "stability", "culture", "fde"),
+        "Climate and clean energy",
     )
     person = applicant.load(site.ws.applicant_path)
     assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)

@@ -19,7 +19,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -82,13 +82,23 @@ V7_COLUMNS = {"culture": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 8: how many kinds of career-growth signal the posting lists, 0-4
 # (growth.score; 0 = none, so no signal). Scans set it, and `scan --rescan` fills older rows.
 V8_COLUMNS = {"growth": "INTEGER NOT NULL DEFAULT 0"}
-# Column added in version 9: whether the posting looks stable (1) or temporary (-1), 0 = no signal
-# (stability.score). Scans set it, and `scan --rescan` fills it for older rows.
-V9_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 9: how well the company and the work fit the person's causes, 1-5 as
+# the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, `scan --rescan` fills it.
+V9_COLUMNS = {"mission": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 10: whether the posting looks stable (1) or temporary (-1), 0 = no
+# signal (stability.score). Scans set it, and `scan --rescan` fills it for older rows.
+V10_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
 ADDED_COLUMNS = {  # in the order added
-    **V2_COLUMNS, **V3_COLUMNS, **V4_COLUMNS, **V5_COLUMNS, **V6_COLUMNS, **V7_COLUMNS,
-    **V8_COLUMNS, **V9_COLUMNS,
-}  # fmt: skip
+    **V2_COLUMNS,
+    **V3_COLUMNS,
+    **V4_COLUMNS,
+    **V5_COLUMNS,
+    **V6_COLUMNS,
+    **V7_COLUMNS,
+    **V8_COLUMNS,
+    **V9_COLUMNS,
+    **V10_COLUMNS,
+}
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
 
@@ -180,6 +190,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["benefits"] = _count(rec.get("benefits"))
     rec["culture"] = culture.read(rec.get("culture"))
     rec["growth"] = _count(rec.get("growth"))
+    rec["mission"] = _count(rec.get("mission"))
     rec["stability"] = stability.read(rec.get("stability"))
     rec.setdefault("packet", "")
     rec["ai_rule"] = rec.get("ai_rule") or ""
@@ -265,6 +276,7 @@ def _merge(cur: dict, job: Job) -> dict:
         "benefits": max(int(job.benefits), 0),
         "culture": culture.read(job.culture),
         "growth": max(int(job.growth), 0),
+        "mission": max(int(job.mission), 0),
         "stability": stability.read(job.stability),
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
@@ -585,6 +597,7 @@ class JobDB:
             benefits=max(int(job.benefits), 0),
             culture=culture.read(job.culture),
             growth=max(int(job.growth), 0),
+            mission=max(int(job.mission), 0),
             stability=stability.read(job.stability),
             variants=[_variant(v) for v in job.variants],
         )

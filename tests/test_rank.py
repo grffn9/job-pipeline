@@ -586,6 +586,36 @@ def test_record_carries_the_growth_score():
     assert record(Job("Acme", "AI Engineer", "u"))["growth"] == 0
 
 
+def test_a_better_mission_fit_ranks_first():
+    rows = [row("Acme", mission=2), row("Beta", mission=5), row("Cora", mission=4)]
+    assert order(rows, prefs("mission")) == ["Beta", "Cora", "Acme"]
+
+
+def test_a_job_with_no_mission_signal_ranks_neutral_not_last():
+    rows = [row("Acme", mission=0), row("Beta", mission=2), row("Cora", mission=4)]
+    assert order(rows, prefs("mission")) == ["Cora", "Acme", "Beta"]
+    even = [row("Dora"), row("Acme", mission=3)]  # no mission key at all: an older row
+    assert order(even, prefs("mission")) == ["Acme", "Dora"]  # a tie: company order
+    assert order([row("Dora"), row("Beta", mission=2)], prefs("mission")) == ["Dora", "Beta"]
+
+
+@pytest.mark.parametrize("odd", ["lots", None, -2, 9, True])
+def test_odd_stored_mission_counts_as_no_signal_or_the_cap(odd):
+    rows = [row("Acme", mission=odd), row("Beta", mission=4)]
+    assert order(rows, prefs("mission"))[0] == ("Acme" if odd == 9 else "Beta")
+
+
+def test_mission_ranks_after_the_keys_before_it():
+    rows = [row("Acme", mission=5, category="ML Engineer"), row("Beta", mission=1, category="FDE")]
+    assert order(rows, prefs("fde", "mission")) == ["Beta", "Acme"]
+    assert order(rows, prefs("mission", "fde")) == ["Acme", "Beta"]
+
+
+def test_record_carries_the_mission_score():
+    assert record(Job("Acme", "AI Engineer", "u", mission=4))["mission"] == 4
+    assert record(Job("Acme", "AI Engineer", "u"))["mission"] == 0
+
+
 def test_stable_jobs_rank_first_and_temporary_ones_last():
     rows = [row("Acme", stability=-1), row("Beta", stability=1), row("Cora", stability=0)]
     assert order(rows, prefs("stability")) == ["Beta", "Cora", "Acme"]

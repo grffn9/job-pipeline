@@ -342,6 +342,7 @@ NEW_COLUMNS = V2_ONLY | {
     "benefits",
     "culture",
     "growth",
+    "mission",
 }
 
 
@@ -385,7 +386,7 @@ def test_v1_database_reads_without_changing_the_file(tmp_path):
     assert (row["title"], row["locations"], row["status"]) == ("ML Engineer", ["NYC"], "applied")
     assert (row["workplace"], row["countries"], row["pay"]) == ("", [], None)
     assert (row["clearance"], row["variants"], row["benefits"]) == ("", [], 0)
-    assert (row["culture"], row["growth"]) == (0, 0)
+    assert (row["culture"], row["growth"], row["mission"]) == (0, 0, 0)
     assert path.read_bytes() == before
     assert version(path) == [(1,)]
 
@@ -939,7 +940,7 @@ def test_first_write_upgrades_a_v3_database_and_keeps_a_v3_copy(tmp_path):
         db.update(row["id"], notes="later")
         (row,) = db.list()
     assert version(path) == [(SCHEMA_VERSION,)]
-    assert {"packet", "ai_rule", "benefits", "growth"} <= columns(path)
+    assert {"packet", "ai_rule", "benefits", "growth", "mission"} <= columns(path)
     assert (row["packet"], row["notes"], row["status"]) == ("", "later", "applied")
     (copy,) = day.glob("jobs-*-v3.db")
     assert version(copy) == [(3,)]
@@ -1268,6 +1269,57 @@ def test_hand_typed_growth_reads_as_a_count(tmp_path, typed, read):
         assert db.list()[0]["growth"] == read
 
 
+# --- mission: how well the company and work fit the person's causes (llm.rate_mission) ---
+
+
+def test_mission_round_trips_and_defaults_to_no_signal(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=4), make("AI Engineer")], "2026-11-26")
+        rows = {r["title"]: r["mission"] for r in db.list()}
+    assert rows == {"ML Engineer": 4, "AI Engineer": 0}
+
+
+def test_a_v8_database_gains_the_mission_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-26")
+    conn = sqlite3.connect(path)  # back to version 8: before mission was stored
+    conn.execute("ALTER TABLE jobs DROP COLUMN mission")
+    conn.execute("UPDATE schema_version SET version = 8")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["mission"] == 0  # read before the upgrade: no signal
+        db.add([make("ML Engineer", mission=5)], "2026-11-27")
+        assert db.list()[0]["mission"] == 5  # a rescan fills the old row
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "mission" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v8.db"))
+
+
+def test_rescan_fills_a_rows_missing_mission_but_never_replaces_it(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-26")
+        (row,) = db.list()
+        assert db.add([make("ML Engineer", mission=2)], "2026-11-27").updated == [row["id"]]
+        assert db.list()[0]["mission"] == 2
+        assert db.add([make("ML Engineer", mission=5)], "2026-11-28").updated == []
+        assert db.list()[0]["mission"] == 2
+
+
+@pytest.mark.parametrize("typed, read", [("lots", 0), ("4", 4), (-1, 0), (9, 9)])
+def test_hand_typed_mission_reads_as_a_number(tmp_path, typed, read):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-26")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE jobs SET mission = ?", (typed,))
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["mission"] == read
+
+
 # --- stability: whether the posting looks stable or temporary (stability.score) ---
 
 
@@ -1281,13 +1333,13 @@ def test_stability_round_trips_and_defaults_to_no_signal(tmp_path):
     assert rows == {"ML Engineer": 1, "AI Engineer": 0, "FDE": -1}
 
 
-def test_a_v8_database_gains_the_stability_column_at_its_first_write(tmp_path):
+def test_a_v9_database_gains_the_stability_column_at_its_first_write(tmp_path):
     path = tmp_path / "jobs.db"
     with JobDB(path) as db:
         db.add([make("ML Engineer")], "2026-11-14")
-    conn = sqlite3.connect(path)  # back to version 8: before stability was stored
+    conn = sqlite3.connect(path)  # back to version 9: before stability was stored
     conn.execute("ALTER TABLE jobs DROP COLUMN stability")
-    conn.execute("UPDATE schema_version SET version = 8")
+    conn.execute("UPDATE schema_version SET version = 9")
     conn.commit()
     conn.close()
     with JobDB(path) as db:
@@ -1296,7 +1348,7 @@ def test_a_v8_database_gains_the_stability_column_at_its_first_write(tmp_path):
         assert db.list()[0]["stability"] == -1  # a rescan fills the old row
     assert version(path) == [(SCHEMA_VERSION,)]
     assert "stability" in columns(path)
-    assert list(tmp_path.glob("jobs-*-v8.db"))
+    assert list(tmp_path.glob("jobs-*-v9.db"))
 
 
 def test_rescan_fills_a_rows_missing_stability_but_never_replaces_it(tmp_path):

@@ -1103,3 +1103,54 @@ def test_a_careers_site_scan_looks_for_the_survey_titles_at_its_level(monkeypatc
     res = scan.scan_company(site, backend, target=FINANCE)
     assert backend.prompts[0] == FINANCE
     assert titles(res.candidates) == ["Budget Analyst"]  # senior is above a mid-level search
+
+
+class TaskBackend:
+    """Answers each routed task with its own canned reply, recording the tasks asked."""
+
+    def __init__(self, replies):
+        self.replies, self.tasks, self.prompts = replies, [], []
+
+    def run(self, prompt, web=False, task=None):
+        self.tasks.append(task)
+        self.prompts.append(prompt)
+        return json.dumps(self.replies.get(task, []))
+
+
+MATCH = {"id": 0, "match": True, "level": "entry", "category": "AI Engineer", "reason": "ok"}
+
+
+def test_scan_rates_each_match_against_the_causes_in_prefs(monkeypatch):
+    monkeypatch.setattr(
+        scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", "Grid batteries.")])
+    )
+    backend = TaskBackend({"classify": [MATCH], "mission": [{"id": 0, "mission": 5}]})
+    res = scan.scan_company(ACME, backend, Prefs(mission="climate"))
+    assert res.error == ""
+    assert [j.mission for j in res.matches] == [5]
+    assert backend.tasks.count("mission") == 1
+    (prompt,) = [p for p, t in zip(backend.prompts, backend.tasks, strict=True) if t == "mission"]
+    assert "climate" in prompt and "Grid batteries." in prompt
+
+
+def test_scan_records_no_mission_signal_without_causes_or_an_ai(monkeypatch):
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA")]))
+    backend = TaskBackend({"classify": [MATCH], "mission": [{"id": 0, "mission": 5}]})
+    res = scan.scan_company(ACME, backend, Prefs())
+    assert [j.mission for j in res.matches] == [0] and "mission" not in backend.tasks
+    res = scan.scan_company(ACME, None, Prefs(mission="climate"))  # --llm none
+    assert [j.mission for j in res.matches] == [0]
+
+
+def test_mission_ranks_a_companys_matches(monkeypatch):
+    monkeypatch.setattr(
+        scan,
+        "registry",
+        fake_source([posting("AI Engineer", "Boston, MA"), posting("ML Engineer", "Boston, MA")]),
+    )
+    second = {**MATCH, "id": 1, "category": "ML Engineer"}
+    backend = TaskBackend(
+        {"classify": [MATCH, second], "mission": [{"id": 0, "mission": 2}, {"id": 1, "mission": 5}]}
+    )
+    res = scan.scan_company(ACME, backend, Prefs(mission="climate", rank=("mission",)))
+    assert [(j.title, j.mission) for j in res.matches] == [("ML Engineer", 5), ("AI Engineer", 2)]

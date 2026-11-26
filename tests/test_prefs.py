@@ -165,6 +165,13 @@ def test_growth_is_a_rank_key():
     assert parse_prefs({"rank": ["growth", "comp"]}).rank == ("growth", "comp")
 
 
+def test_mission_is_a_rank_key_and_the_causes_are_text():
+    p = parse_prefs({"rank": ["mission", "comp"], "mission": "  climate;  public health "})
+    assert p.rank == ("mission", "comp")
+    assert p.mission == "climate; public health"
+    assert parse_prefs({}).mission == "" and parse_prefs({"mission": None}).mission == ""
+
+
 def test_stability_is_a_rank_key():
     assert parse_prefs({"rank": ["stability", "comp"]}).rank == ("stability", "comp")
 
@@ -199,7 +206,11 @@ def test_empty_rank_is_allowed():
         ({"filters": {"country": ["US"]}}, "filters.*country.*did you mean 'countries'"),
         ({"filters": {"countries": ["United States"]}}, "filters.countries"),
         ({"filters": {"active_clearance": "yes please"}}, "active_clearance.*true or false"),
-        ({"rank": ["location", "salary"]}, "rank.*'salary'.*culture, growth, stability"),
+        (
+            {"rank": ["location", "salary"]},
+            "rank.*'salary'.*effort, benefits, culture, growth, mission, stability",
+        ),
+        ({"mission": ["climate"]}, "mission.*text"),
         ({"rank": ["fde", "fde"]}, "rank.*'fde'.*twice"),
         ({"rank": "fde"}, "rank.*list"),
         ({"comp_band": 0}, "comp_band.*positive"),

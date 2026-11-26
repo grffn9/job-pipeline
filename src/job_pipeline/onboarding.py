@@ -41,7 +41,7 @@ LETTER_DRAFT = "cover_letter.docx"  # the template drafted when the person skipp
 LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a packet's resume/
 # The answers copied beside the resume as setup-answers.json, for the prompts to draw on.
 CONTEXT_KEYS = ("fields", "titles", "links", "location", "workplace", "experience",
-                "authorization", "extra", "priorities")  # fmt: skip
+                "authorization", "extra", "causes", "priorities")  # fmt: skip
 DOCUMENTS = (".docx", ".pdf", ".doc", ".odt", ".rtf", ".md", ".txt")
 
 FIELDS = (
@@ -164,6 +164,7 @@ PRIORITY_RANK = {
     "benefits": "benefits",
     "growth": "growth",
     "culture": "culture",
+    "mission": "mission",
     "stability": "stability",
 }
 
@@ -433,6 +434,19 @@ STEPS: list[dict] = [
         "max": TEXT_LIMIT,
     },
     {
+        "id": "causes",
+        "kind": "text",
+        "label": "Causes",
+        "question": "Which causes do you want your work to serve?",
+        "help": "Optional: the missions you care about, in your own words. When you rank "
+        "Mission and impact, AI judges how well each company fits them.",
+        "placeholder": "e.g. climate and clean energy; public health; education",
+        "max": TEXT_LIMIT,
+        # Asked in turn, but the survey is complete without it: added after people had
+        # finished the survey, it never locks their Jobs and Runs tabs again.
+        "needed": False,
+    },
+    {
         "id": "priorities",
         "kind": "rank",
         "label": "Priorities",
@@ -618,8 +632,9 @@ def validate(step_id: str, value):
 
 
 def next_step(answers: Mapping[str, object]) -> str | None:
-    """The first step not answered yet (a skipped one counts as answered); None when done."""
-    return next((s["id"] for s in STEPS if s["id"] not in answers), None)
+    """The first step not answered yet (a skipped one counts as answered); None when done. A
+    step marked needed False never holds the survey open."""
+    return next((s["id"] for s in STEPS if s["id"] not in answers and s.get("needed", True)), None)
 
 
 # --- what the answers mean for the rest of the pipeline ---
@@ -1035,11 +1050,12 @@ def prefs_for_answers(
     """Overlay survey choices that the current ranker can represent on ``base``.
 
     The survey has broader priorities than the current data model. Pay, location, benefits,
-    career growth, team and culture, and job security map to the ranker's comp, location,
-    benefits, growth, culture and stability keys (PRIORITY_RANK); the established preferences
-    remain as stable fallbacks for priorities the scraper does not yet measure. A home in the
-    basics that isn't base's own brings its commute tiers: those drafted around it (commute),
-    else just the home.
+    career growth, team and culture, mission, and job security map to the ranker's comp, location,
+    benefits, growth, culture, mission and stability keys (PRIORITY_RANK), and the causes answer
+    becomes the mission prefs the AI judges jobs against (a blank one keeps base's own); the
+    established preferences remain as stable fallbacks for priorities the scraper does not yet
+    measure. A home in the basics that isn't base's own brings its commute tiers: those drafted
+    around it (commute), else just the home.
     The ways of working picked (workplace) become the workplace filter.
     """
     requested = answers.get("priorities")
@@ -1054,11 +1070,15 @@ def prefs_for_answers(
     wanted = frozenset(
         key for w in (picked if isinstance(picked, list) else []) if (key := workplace_key(str(w)))
     )
+    causes = answers.get("causes")
     return replace(
         _commute_around(base, place, commute),
         home=place or base.home,
         rank=rank,
         workplace=wanted or base.workplace,
+        mission=" ".join(causes.split())
+        if isinstance(causes, str) and causes.strip()
+        else base.mission,
     )
 
 
