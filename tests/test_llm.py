@@ -1057,3 +1057,39 @@ def test_suggest_companies_needs_a_field_or_a_title():
     with pytest.raises(llm.LLMError, match="field or job title"):
         llm.suggest_companies([], [" "], backend)
     assert backend.prompts == []
+
+
+# --- find_board: a survey company's job board, for sources.yaml ---
+
+
+def test_find_board_fences_the_company_and_browses_for_its_board():
+    answer = {"source": "greenhouse", "params": {"board": "globex"}, "notes": "found it"}
+    backend = FakeBackend(answer)
+    settings = {"greenhouse": ("board",), "workday": ("host", "tenant", "site")}
+    assert llm.find_board("Globex", settings, backend, careers="https://globex.com/jobs") == answer
+    (prompt,) = backend.prompts
+    assert backend.web == [True]
+    fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+    inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
+    assert "Globex" in inside and "https://globex.com/jobs" in inside
+    outside = prompt.replace(inside, "")
+    assert "greenhouse" in outside and "host, tenant, site" in outside
+    assert '"llm"' in outside and '"none"' in outside and "LinkedIn" in outside
+
+
+def test_find_board_runs_as_its_own_routed_task():
+    tasks = []
+
+    class Routed(FakeBackend):
+        def run(self, prompt, web=False, task=None):
+            tasks.append(task)
+            return super().run(prompt, web, task)
+
+    llm.find_board("Globex", {}, Routed({"source": "none"}))
+    assert tasks == ["find_board"]
+
+
+@pytest.mark.parametrize("reply", [[{"source": "none"}], "none", None])
+def test_find_board_needs_one_object_back(reply):
+    with pytest.raises(llm.LLMError, match="find_board"):
+        llm.find_board("Globex", {}, FakeBackend(reply))

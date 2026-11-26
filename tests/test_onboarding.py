@@ -762,6 +762,37 @@ def test_one_company_failing_to_save_never_stops_the_pull():
     assert (second["state"], second["jobs"]) == ("done", 1)
 
 
+def test_the_pull_scans_a_board_its_finder_just_added_and_says_it_was_found():
+    on_file = dict(SOURCES)
+    asked = []
+
+    def find(company):  # stands in for boards.Finder: an AI found Globex's board and saved it
+        asked.append(company)
+        on_file["Globex"] = {"source": "lever", "site": "globex"}
+        return {"state": "done", "source": "lever", "jobs": None,
+                "message": "found its lever job board (4 postings): ready to scan",
+                "found": "found its lever job board (4 postings)"}  # fmt: skip
+
+    jobs = [Job("Globex", "Financial Analyst", "u")]
+    scanned, saved = FakeScan({"Globex": (jobs, "")}), []
+    pull = onboarding.board_scanner(lambda: on_file, scanned, saved.append, find=find)
+    assert pull("globex") == {
+        "state": "done", "source": "lever", "jobs": 1,
+        "message": "found its lever job board (4 postings): 1 job",
+    }  # fmt: skip
+    assert asked == ["globex"]
+    (globex,) = scanned.companies
+    assert (globex.name, globex.source, globex.params) == ("Globex", "lever", {"site": "globex"})
+    assert saved == [jobs]
+
+
+def test_a_finder_that_finds_nothing_is_the_pulls_answer():
+    scanned = FakeScan({})
+    skipped = {"state": "skipped", "source": None, "jobs": None, "message": "no job board found"}
+    pull = onboarding.board_scanner(lambda: SOURCES, scanned, list, find=lambda c: skipped)
+    assert pull("Globex") == skipped and scanned.companies == []
+
+
 @pytest.mark.parametrize("answers", [{}, {"titles": []}, {"experience": "entry"}, {"titles": "x"}])
 def test_no_survey_titles_keeps_the_ai_ml_scan(answers):
     assert onboarding.target_for_answers(answers) is None

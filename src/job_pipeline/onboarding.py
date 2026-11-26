@@ -1081,31 +1081,43 @@ def _jobs(n: int) -> str:
 
 
 def board_scanner(
-    sources: Mapping[str, Mapping],
+    sources: Mapping[str, Mapping] | Callable[[], Mapping[str, Mapping]],
     scan: Callable[[Company], object],
     save: Callable[[list[Job]], object],
+    find: Fetch | None = None,
 ) -> Fetch:
-    """Pull one company's jobs: find its board in sources.yaml (board_finder, which skips a
-    company with none), scan it (scan(company) answers like scan.scan_company: .matches and
-    .error), and save the matches. The company keeps its sources.yaml name, as a scan of the
+    """Pull one company's jobs: find its board (find, else board_finder in sources.yaml,
+    either skipping a company with none), scan it (scan(company) answers like
+    scan.scan_company: .matches and .error), and save the matches. sources may be a function
+    that reads sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the
+    row then says what was found. The company keeps its sources.yaml name, as a scan of the
     checklist would. A scan's error is that company's failure; one that raises fails too."""
-    find = board_finder(sources)
-    names = {str(name).lower(): str(name) for name in sources}
+
+    def on_file() -> Mapping[str, Mapping]:
+        return sources() if callable(sources) else sources
 
     def pull(company: str) -> dict:
-        found = find(company)
+        found = (find or board_finder(on_file()))(company)
         if found["state"] != "done":
             return found
+        current = on_file()
+        names = {str(name).lower(): str(name) for name in current}
+        if company.lower() not in names:
+            return {"state": "failed", "source": found.get("source"), "jobs": None,
+                    "message": "its job board isn't on file"}  # fmt: skip
         board = Company(names[company.lower()])
-        attach_sources([board], {board.name: dict(sources[board.name] or {})})
+        attach_sources([board], {board.name: dict(current[board.name] or {})})
         result = scan(board)
         error = str(getattr(result, "error", "") or "")
         if error:
             return {"state": "failed", "source": found["source"], "jobs": None, "message": error}
         matches = list(getattr(result, "matches", None) or [])
         save(matches)
+        message = _jobs(len(matches))
+        if found.get("found"):  # a board just found: say so
+            message = f"{found['found']}: {message}"
         return {"state": "done", "source": found["source"], "jobs": len(matches),
-                "message": _jobs(len(matches))}  # fmt: skip
+                "message": message}  # fmt: skip
 
     return pull
 

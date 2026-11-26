@@ -362,6 +362,15 @@ drafted from your resume, fields and titles the first time a packet needs a lett
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
 
+Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
+for a company it doesn't list and an account that may use AI (the server's login or its own
+key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system.
+A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
+postings; a careers site the AI reads instead needs a public link) and only then appended to
+`sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under
+`### Added in Setup`, and scanned. Each company's row on the priorities screen says which board
+was found and how many jobs it gave, or why none was found.
+
 Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
 any answer after that, or commute tiers drafted later, updates them):
 

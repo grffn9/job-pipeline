@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import webbrowser
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import date
@@ -21,6 +22,7 @@ from . import (
     agent_fill,
     applicant,
     apply,
+    boards,
     fill,
     from_survey,
     llm,
@@ -1149,15 +1151,28 @@ def _on_own_key(run_args: list[str]) -> list[str]:
 
 
 def _ui_workspace(
-    args, paths: accounts.Paths, ai: bool, sources: dict, credential: accounts.Credential
+    args,
+    paths: accounts.Paths,
+    ai: bool,
+    credential: accounts.Credential,
+    find_board: Callable[..., dict] | None = None,
 ) -> ui.Workspace:
     """One account's Workspace: its database, prefs, survey, packets and runs, every run
     pointed at its own files. With its own AI key saved its runs and drafts use that key and
     none of the server's AI, and keep their spend and pauses in its own ledger; else with ai
     they use the server's, and without either its scans classify with the regex prefilter
-    alone."""
+    alone and its pull has no AI agent find a board sources.yaml lacks (find_board does,
+    given the company, its survey careers link and the account's own AI or None)."""
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
+
+    def careers(company: str) -> str:
+        """The careers link the survey has for this company, a hint for the agent."""
+        for c in store.answers().get("companies") or []:
+            if isinstance(c, dict) and str(c.get("name", "")).lower() == company.lower():
+                return str(c.get("careers") or "")
+        return ""
+
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
     own_ledger = paths.runs / "ai-usage.jsonl"
 
@@ -1200,7 +1215,23 @@ def _ui_workspace(
         with JobDB(paths.db, create=True, timeout=DB_TIMEOUT) as db:
             db.add(matches, date.today().isoformat())
 
-    pull = onboarding.Pull(onboarding.board_scanner(sources, scan_for_survey, save))
+    sources = Path(args.sources).resolve()
+
+    def on_file() -> dict:
+        """sources.yaml as it is now: a board the finder just added is scanned too."""
+        return load_sources(sources) if sources.exists() else {}
+
+    def propose(company: str, link: str) -> dict:
+        return find_board(company, link, own_ai())
+
+    finder = boards.Finder(
+        sources,
+        Path(args.companies).resolve(),
+        propose if find_board else None,
+        careers=careers,
+        can_propose=lambda: ai or credential.saved(),
+    )
+    pull = onboarding.Pull(onboarding.board_scanner(on_file, scan_for_survey, save, find=finder))
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
@@ -1245,8 +1276,6 @@ def cmd_ui(args) -> int:
     if access_settings.bypass:
         _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
-    sources = Path(args.sources)
-    sources_map = load_sources(sources) if sources.exists() else {}
     profiles = onboarding.profiles_folder(ROOT)
     policy = accounts.policy(development_email=access_settings.development_email)
     try:
@@ -1254,16 +1283,20 @@ def cmd_ui(args) -> int:
     except accounts.CredentialError as e:
         _print(f"error: {e}")
         return 2
+    # The survey's answers are the person's own, not scraped text. Drafting companies and
+    # commute tiers and finding job boards may browse; job titles need no web. Each goes to
+    # the best model here, or to the account's own AI (own_ai) when it has its own key.
+    chain = router.Router.load(ledger=_ai_ledger())
+    settings = boards.board_settings()
+
+    def find_board(company: str, careers: str, own_ai=None) -> dict:
+        return llm.find_board(company, settings, own_ai or chain, careers=careers)
 
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
         cred = accounts.credential(paths.folder)
-        return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map, cred)
+        return _ui_workspace(args, paths, policy.may_use_ai(user), cred, find_board)
 
-    # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers may browse; job titles need no web. Each goes to the best model here, or
-    # to the account's own AI (own_ai) when it has its own key.
-    chain = router.Router.load(ledger=_ai_ledger())
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict, own_ai=None) -> list[dict]:
