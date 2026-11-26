@@ -138,9 +138,11 @@ what was filtered out.
 ### Browsing in a web page (job-pipeline ui)
 
 `job-pipeline ui` serves a page on this computer (`http://127.0.0.1:8737/`, `--port` to change it,
-`--no-browser` to not open it) with four tabs:
+`--no-browser` to not open it) with three tabs:
 
-- **Setup**: the setup survey, one question per screen (see [below](#the-setup-survey)).
+- **Profile**: the setup survey, one question per screen (see [below](#the-setup-survey)).
+  Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
+  stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, where, pay, effort, materials, essays,
   locations, variants, notes, …). Click a header to sort (Where sorts by how well the place
@@ -148,11 +150,9 @@ what was filtered out.
   prefs filter out, and show or hide columns. Click a cell to read all of it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈.
-- **Commands**: every `job-pipeline` command with what it does, its usage and each argument with
-  its default, read from the CLI itself so it never goes stale. You run these in a terminal.
 - **Runs**: each apply run the page started, with its output as it builds.
 
-When Setup is complete, the selected companies are scanned in the background and the matching
+When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
 Use **Add job** for a posting you found yourself. Change a job's status directly in the table;
 choose one of the built-ins or add and reuse a custom label.

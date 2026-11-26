@@ -43,6 +43,7 @@
       complete: view.complete,
       folder: view.folder || "",
     });
+    if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
   }
 
   async function uploadFile(stepId, file) {
@@ -856,7 +857,14 @@
         { class: "survey-nav" },
         el("button", { type: "button", text: "Back", onclick: () => go(survey.steps.length - 1) }),
         el("span", { class: "spacer" }),
-        el("button", { type: "button", class: "primary", text: "Go to Jobs", onclick: () => showTab("jobs") }),
+        el("button", {
+          type: "button",
+          class: "primary",
+          text: "Go to Jobs",
+          disabled: missing.length > 0,
+          title: missing.length ? "Finish your profile first" : null,
+          onclick: () => showTab("jobs"),
+        }),
       ),
     );
     showPull();
@@ -981,9 +989,11 @@
       applyView(view);
       const next = survey.steps.findIndex((s) => s.id === view.next);
       survey.index = next >= 0 ? next : survey.steps.length;
-      if (!view.complete && window.showTab) window.showTab("setup");
+      if (window.lockTabs) window.lockTabs(!view.complete); // only Profile until it is set up
+      if (view.complete && window.showTab) window.showTab("jobs");
       render();
     } catch (e) {
+      if (window.lockTabs) window.lockTabs(false); // the survey can't load: don't trap the page
       $("#survey-stage").replaceChildren(
         el("p", { class: "survey-warn", role: "alert", text: `Couldn't load the setup questions: ${e.message}` }),
       );
