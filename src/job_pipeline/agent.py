@@ -301,8 +301,9 @@ def check_linux_sandbox() -> None:
     if done.returncode != 0:
         why = (done.stderr or done.stdout or f"bwrap exited {done.returncode}").strip()
         raise LLMError(
-            f"the agent sandbox can't start here: {why}. Allow unprivileged user namespaces "
-            f"(in Docker, a seccomp profile that permits them) {off}"
+            f"the agent sandbox can't start here: {why.rstrip('.')}. Allow unprivileged user "
+            "namespaces (in Docker, run under the repo's deploy/seccomp.json profile: see "
+            f"docs/DEPLOY.md) {off}"
         )
 
 
