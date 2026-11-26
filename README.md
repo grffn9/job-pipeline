@@ -426,6 +426,15 @@ the draft's length counted against any word or character limit the question stat
 `--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
 defaults to today).
 
+When only the essay run fails (a timeout, an agent error, no answers saved), the resume and
+letter that passed their checks stay in the packet folder, and `job-pipeline apply <id>
+--essays-only` drafts just the answers for them, without running the resume and letter again.
+It works on a `ready` packet too, moving only its last `answers.md` and `notes.md` to `old-N/`.
+It reuses only the documents the job's last build checked (recorded in the packet's
+`.checked.json`), never one left from an older attempt; it re-reads the posting, so the AI-rule
+check, `notes.md` and `answers.md` come out as in a full `--essays` build. Packets built before
+this record existed need `--rebuild --essays` once.
+
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
 `tailor-resume` and `cover-letter`), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
 way a prompt-library MCP server finds them (Markdown files, by frontmatter `name` or file name,

@@ -440,6 +440,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             optional_letters=args.optional_letters,
             force=args.force,
             essays=args.essays,
+            essays_only=getattr(args, "essays_only", False),
             rebuild=args.rebuild,
             agent_fill=getattr(args, "agent_fill", False),
             timeout=args.timeout * 60,
@@ -454,6 +455,15 @@ def cmd_apply(args) -> int:
         return 2
     if args.ids and (args.company or args.category or args.max_per_company):
         _print("--company, --category and --max-per-company pick jobs for --top, not ids")
+        return 2
+    if args.essays_only and args.rebuild:
+        _print(
+            "--essays-only keeps the resume and letter, --rebuild writes them again: use one "
+            "(`--rebuild --essays` builds everything)"
+        )
+        return 2
+    if args.essays_only and args.top is not None:
+        _print("--essays-only redrafts the essays of jobs you name: give ids, e.g. `apply 12`")
         return 2
     spec = agent.parse(args.llm, args.model)
     person = None
@@ -541,7 +551,7 @@ def _plan(row: dict, args, applications: Path) -> tuple[str, str]:
     status = row["status"]
     is_fill = getattr(args, "fill", False)
     is_agent_fill = getattr(args, "agent_fill", False)
-    if status == "ready" and not args.rebuild:
+    if status == "ready" and not (args.rebuild or getattr(args, "essays_only", False)):
         packet = apply.packet_for(row)
         has_packet = row.get("packet") and (applications / packet).is_dir()
         if (args.open or is_fill or is_agent_fill) and has_packet:
@@ -853,7 +863,10 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(f"Resume folder not found: {setup['resume_dir']} (set JOB_PIPELINE_RESUME_DIR)")
     optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
-        if action == "build":
+        if action == "build" and setup["opts"].essays_only:
+            packet = apply.packet_for(row)
+            _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents)")
+        elif action == "build":
             letter = _dry_letter(row["materials"], optional_letters)
             _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
         elif action == "open":
@@ -1293,6 +1306,12 @@ def build_parser() -> argparse.ArgumentParser:
     _packet_flags(a)
     a.add_argument("--rebuild", action="store_true", help="build packets of ready jobs again")
     a.add_argument(
+        "--essays-only",
+        action="store_true",
+        help="draft just the essay answers again, for the resume and letter the job's last "
+        "build checked (after a failed --essays run, or for a ready packet)",
+    )
+    a.add_argument(
         "--open", action="store_true", help="open each job's apply page and packet folder"
     )
     a.add_argument(
@@ -1353,7 +1372,7 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument("--db", help=DB_HELP)
     ad.add_argument("--prefs", help=PREFS_HELP)
     ad.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
-    ad.set_defaults(func=cmd_add, rebuild=False, dry_run=False, fill=False)
+    ad.set_defaults(func=cmd_add, rebuild=False, essays_only=False, dry_run=False, fill=False)
 
     e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
     e.add_argument("file", help="the file to write: .xlsx or .csv")
