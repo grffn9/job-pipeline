@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -694,17 +695,52 @@ def suggest_companies(
     home: str = "",
 ) -> list[dict]:
     """Employers that hire for these job titles in these fields or industries, best fits
-    first, as [{"name", "why", "type", "careers"}], each name once. company_types is the
-    person's ranked (value, label, how many) mix; home leans the list toward employers near
-    them. The model may browse (job boards included) to see who is hiring, but a careers link
-    is kept only when it is the company's own site. The answers are fenced like a posting, so
-    a stray instruction in one stays data."""
+    first, as [{"name", "why", "type", "careers"}], each name once and at most limit.
+    company_types is the person's ranked (value, label, how many) mix: each type is drafted
+    in its own call, all at once, so no one long answer times out or comes back cut short;
+    the batches are merged in rank order, a name a higher-ranked type already has is
+    dropped, and a type whose call fails is left out (an error only when every call fails).
+    home leans the list toward employers near them. The model may browse (job boards
+    included) to see who is hiring, but a careers link is kept only when it is the company's
+    own site. The answers are fenced like a posting, so a stray instruction stays data."""
     fields = [line for line in map(one_line, fields) if line]
     titles = [line for line in map(one_line, titles) if line]
     if not fields and not titles:
         raise LLMError("suggesting companies needs a field or job title")
-    kinds = {value: one_line(label) for value, label, _ in company_types}
-    mix = "; ".join(f"{value} ({one_line(label)}): about {n}" for value, label, n in company_types)
+    batches = [(value, one_line(label), min(n, limit)) for value, label, n in company_types]
+    batches = [batch for batch in batches if batch[2] > 0]
+    if not batches:
+        return _companies_batch(fields, titles, backend, limit, None, home)
+    with ThreadPoolExecutor(len(batches)) as pool:
+        futures = [
+            pool.submit(_companies_batch, fields, titles, backend, n, (value, label), home)
+            for value, label, n in batches
+        ]
+    out: dict[str, dict] = {}
+    errors = []
+    for (value, _, _), future in zip(batches, futures, strict=True):
+        try:
+            companies = future.result()
+        except LLMError as e:
+            errors.append(f"{value}: {e}")
+            continue
+        for company in companies:
+            out.setdefault(company["name"].lower(), company)
+    if not out:
+        raise LLMError("the AI suggested no companies: " + " | ".join(errors))
+    return list(out.values())[:limit]
+
+
+def _companies_batch(
+    fields: list[str],
+    titles: list[str],
+    backend: Backend | Chain,
+    limit: int,
+    kind: tuple[str, str] | None,
+    home: str,
+) -> list[dict]:
+    """One call's companies, each name once and at most limit, of kind (value, label) when
+    one is given. LLMError if the call fails or leaves nothing usable."""
     fence = f"answers-{secrets.token_hex(8)}"
     prompt = (
         "A job seeker answered a setup survey, quoted between the "
@@ -713,10 +749,8 @@ def suggest_companies(
         f"List up to {limit} real companies that hire for these job titles in these fields or "
         "industries, best fits first. Aim for the full number. "
         + (
-            "Split the list across the kinds of company they ranked, and only those kinds, "
-            "about as many of each as the survey's company mix says, and give each company's "
-            "kind as its type. "
-            if company_types
+            "List only companies of the kind the survey names. "
+            if kind
             else "Mix large employers and growing mid-size ones that post such roles regularly. "
         )
         + (
@@ -728,10 +762,10 @@ def suggest_companies(
         + "Give each company's common name, why it fits in under 15 words, and the link to "
         "its own careers site. Never invent a company. Use your own knowledge first; you may "
         f"search the web to find employers hiring for these roles now. {NO_JOB_BOARDS}\n\n"
-        'Reply with ONLY a JSON array: [{"name": "", "why": "", "type": "", "careers": ""}]\n\n'
+        'Reply with ONLY a JSON array: [{"name": "", "why": "", "careers": ""}]\n\n'
         f"<{fence}>\nFields or industries: {'; '.join(fields) or '(none given)'}\n"
         f"Job titles: {'; '.join(titles) or '(none given)'}\n"
-        + (f"Company mix (type: label, how many): {mix}\n" if mix else "")
+        + (f"Kind of company: {kind[1]}\n" if kind else "")
         + (f"Where they live: {one_line(home)}\n" if home else "")
         + f"</{fence}>"
     )
@@ -743,23 +777,22 @@ def suggest_companies(
         answer = answer.get("companies") or []
     out: dict[str, dict] = {}
     for item in answer if isinstance(answer, list) else []:
+        if len(out) == limit:
+            break
         if not isinstance(item, dict):
             continue
         name = _short(item.get("name"))
         if not name or len(name) > COMPANY_NAME:
             continue
-        kind = _short(item.get("type")).lower()
         out.setdefault(
             name.lower(),
             {
                 "name": name,
                 "why": _short(item.get("why")),
-                "type": kind if kind in kinds else "",
+                "type": kind[0] if kind else "",
                 "careers": _careers(item.get("careers")),
             },
         )
-        if len(out) == limit:
-            break
     if not out:
         raise LLMError("the AI suggested no companies")
     return list(out.values())
