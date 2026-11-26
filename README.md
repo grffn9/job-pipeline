@@ -295,6 +295,14 @@ nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile,
 and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
 stay off.
 
+<<<<<<< HEAD
+Because every account's runs share that login and the machine, the server runs at most
+`JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
+own account's queue and show as queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
+application packets each account may start building per day; past it the page says how many
+are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
+(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
+=======
 With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
 instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
 Claude Code), AI-checked scans and survey drafts then use that key and none of the server's AI
@@ -302,6 +310,7 @@ logins or keys, with their spend and limit pauses in the account's own `runs/ai-
 The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
 page, and deleted from disk when the account removes it. The Apply agent gets it only in its
 environment, never as a file in its packet folder.
+>>>>>>> origin/main
 
 #### Profile setup
 

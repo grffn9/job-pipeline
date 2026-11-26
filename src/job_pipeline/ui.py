@@ -23,7 +23,9 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from http import HTTPStatus
@@ -32,7 +34,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import accounts, apply, from_survey, rank, xlsx_io
+from . import accounts, ai_usage, apply, from_survey, rank, xlsx_io
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -212,6 +214,96 @@ class Conflict(Exception):
     """A job asked for again while a run for it is still queued or building."""
 
 
+class OverLimit(Exception):
+    """An apply run that would take the account past its packets for the day."""
+
+
+class Slots:
+    """The agent processes the server runs at once, across every account: at most limit, and
+    the rest wait, still queued, in the order they asked. Every account's runs share the one
+    claude or copilot login and its plan's rate limits, and the machine."""
+
+    def __init__(self, limit: int = 1):
+        if limit < 1:
+            raise ValueError("the server must allow at least one run at a time")
+        self.limit = limit
+        self._lock = threading.Condition()
+        self._running = 0
+        self._waiting: deque[object] = deque()
+
+    @contextmanager
+    def hold(self) -> Iterator[None]:
+        """Wait for this run's turn and a free slot, and keep it while the block runs."""
+        ticket = object()
+        with self._lock:
+            self._waiting.append(ticket)
+            self._lock.wait_for(lambda: self._waiting[0] is ticket and self._running < self.limit)
+            self._waiting.popleft()
+            self._running += 1
+            self._lock.notify_all()  # the next in line may fit too
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._running -= 1
+                self._lock.notify_all()
+
+
+@contextmanager
+def _no_limit() -> Iterator[None]:
+    yield
+
+
+@dataclass
+class Usage:
+    """Where one account's runs are written down: the server's shared ledger (ai_usage.py)
+    under the account's name, with its optional cap on packets started per day."""
+
+    ledger: ai_usage.Ledger
+    account: str
+    daily_jobs: int | None = None  # None: no cap
+
+    def started(self, what: str, **fields) -> float:
+        """Record a run's start; returns when it was."""
+        return self._record(what, "start", fields)
+
+    def ended(self, what: str, started: float | None, code: int | None) -> None:
+        self._record(what, "end", {"started": started, "code": code})
+
+    def _record(self, what: str, event: str, fields: dict) -> float:
+        try:
+            return self.ledger.run(self.account, what, event, **fields)["t"]
+        except OSError as e:  # the run goes on; only its record is missing
+            logging.getLogger(__name__).warning("couldn't record a %s run: %s", what, e)
+            return self.ledger.clock()
+
+    def jobs_today(self) -> int:
+        """The packets the account's apply runs started since local midnight."""
+        now = datetime.fromtimestamp(self.ledger.clock())
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        starts = self.ledger.runs_started(self.account, "apply", midnight)
+        return sum(len(e.get("jobs") or []) for e in starts)
+
+    def check(self, asked: int, queued: int) -> None:
+        """OverLimit when asked more packets, with queued already waiting, pass today's cap."""
+        cap = self.daily_jobs
+        if cap is None:
+            return
+        left = max(0, cap - self.jobs_today() - queued)
+        if asked <= left:
+            return
+        packets = "application packet" if cap == 1 else "application packets"
+        if not left:
+            raise OverLimit(
+                f"Your account has used today's {cap} {packets}: Apply works again tomorrow"
+            )
+        more = "application packet" if left == 1 else "application packets"
+        raise OverLimit(
+            f"Only {left} more {more} can be built today (your limit is {cap} a day): "
+            f"pick fewer jobs, or the rest tomorrow"
+        )
+
+
 def launch(
     args: list[str], log: Path, cwd: Path | None = None, environ: dict[str, str] | None = None
 ) -> int:
@@ -230,12 +322,22 @@ def launch(
 
 
 class Runs:
-    """The apply runs the page started, oldest first. They run one at a time in the order
-    asked, as `job-pipeline apply` builds packets: each takes minutes and its own agent session."""
+    """The apply runs an account's page started, oldest first. They run one at a time in the
+    order asked, as `job-pipeline apply` builds packets: each takes minutes and its own agent
+    session. With slots, a run also waits, queued, for one of the server's slots; with usage,
+    each run's start and end are recorded and its daily cap is kept."""
 
-    def __init__(self, launch: Launch, log_dir: Path):
+    def __init__(
+        self,
+        launch: Launch,
+        log_dir: Path,
+        slots: Slots | None = None,
+        usage: Usage | None = None,
+    ):
         self._launch = launch
         self._log_dir = Path(log_dir)
+        self.slots = slots
+        self.usage = usage
         self._lock = threading.Condition()
         self._runs: list[dict] = []
         self._queue: queue.Queue[dict] = queue.Queue()
@@ -243,13 +345,16 @@ class Runs:
 
     def submit(self, ids: list[int], args: list[str]) -> dict:
         """Queue one run of `job-pipeline <args>` for these job ids. Conflict when one of them is
-        queued or building already."""
+        queued or building already; OverLimit when they would pass the account's daily cap."""
         with self._lock:
             busy = sorted(set(ids) & self._active())
             if busy:
                 which = ", ".join(f"#{i}" for i in busy)
                 verb = "is" if len(busy) == 1 else "are"
                 raise Conflict(f"{which} {verb} already queued or building")
+            if self.usage is not None:
+                queued = sum(len(r["ids"]) for r in self._runs if r["state"] == "queued")
+                self.usage.check(len(ids), queued)
             run = {
                 "id": len(self._runs) + 1,
                 "ids": list(ids),
@@ -289,19 +394,26 @@ class Runs:
     def _work(self) -> None:
         while True:
             run = self._queue.get()
-            log = self._log_dir / f"{datetime.now():%Y%m%d-%H%M%S}-run{run['id']}.log"
-            with self._lock:
-                run |= {"state": "running", "started": time.time(), "log": log}
-            code, error = None, ""
-            try:
-                self._log_dir.mkdir(parents=True, exist_ok=True)
-                code = self._launch(run["args"], log)
-            except Exception as e:  # noqa: BLE001 - shown on the page; the server keeps going
-                error = f"couldn't run job-pipeline: {e}"
-            with self._lock:
-                state = "done" if code == 0 else "failed"
-                run |= {"state": state, "code": code, "error": error, "ended": time.time()}
-                self._lock.notify_all()
+            with self.slots.hold() if self.slots else _no_limit():
+                self._run(run)
+
+    def _run(self, run: dict) -> None:
+        log = self._log_dir / f"{datetime.now():%Y%m%d-%H%M%S}-run{run['id']}.log"
+        with self._lock:  # recorded as it leaves the queue, so the daily cap counts it once
+            run |= {"state": "running", "started": time.time(), "log": log}
+            logged = self.usage.started("apply", jobs=run["ids"]) if self.usage else None
+        code, error = None, ""
+        try:
+            self._log_dir.mkdir(parents=True, exist_ok=True)
+            code = self._launch(run["args"], log)
+        except Exception as e:  # noqa: BLE001 - shown on the page; the server keeps going
+            error = f"couldn't run job-pipeline: {e}"
+        if self.usage:
+            self.usage.ended("apply", logged, code)
+        with self._lock:
+            state = "done" if code == 0 else "failed"
+            run |= {"state": state, "code": code, "error": error, "ended": time.time()}
+            self._lock.notify_all()
 
     @staticmethod
     def _view(run: dict) -> dict:
@@ -322,26 +434,41 @@ class Runs:
 
 
 class ScanRun:
-    """A single background scan kicked off from the UI.  One at a time: a running scan must
-    finish before a new one starts.  The UI polls /api/scan (GET) for progress."""
+    """A single background scan kicked off from the UI.  One at a time: a queued or running
+    scan must finish before a new one starts.  With slots it waits, queued, for one of the
+    server's slots; with usage its start and end are recorded.  The UI polls /api/scan (GET)
+    for progress."""
 
-    def __init__(self, launch: Launch, log_dir: Path, base_args: list[str]):
+    def __init__(
+        self,
+        launch: Launch,
+        log_dir: Path,
+        base_args: list[str],
+        slots: Slots | None = None,
+        usage: Usage | None = None,
+    ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self._base_args = list(base_args)
+        self.slots = slots
+        self.usage = usage
         self._lock = threading.Condition()
         self._run: dict | None = None
 
+    def _busy(self) -> bool:
+        return self._run is not None and self._run["state"] in ("queued", "running")
+
     def start(self, companies: list[str]) -> dict:
-        """Queue a selected-company scan. Return its current view if one is already running."""
+        """Queue a selected-company scan. Return its current view if one is already queued or
+        running."""
         with self._lock:
-            if self._run and self._run["state"] == "running":
+            if self._busy():
                 return self._view()
             log = self._log_dir / f"{datetime.now():%Y%m%d-%H%M%S}-scan.log"
             self._run = {
-                "state": "running",
+                "state": "queued",
                 "companies": list(companies),
-                "started": time.time(),
+                "started": None,
                 "ended": None,
                 "code": None,
                 "error": "",
@@ -355,12 +482,21 @@ class ScanRun:
             return self._view()
 
     def _work(self, run: dict, args: list[str], log: Path) -> None:
+        with self.slots.hold() if self.slots else _no_limit():
+            self._scan(run, args, log)
+
+    def _scan(self, run: dict, args: list[str], log: Path) -> None:
+        with self._lock:
+            run |= {"state": "running", "started": time.time()}
+        logged = self.usage.started("scan", companies=run["companies"]) if self.usage else None
         code, error = None, ""
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             code = self._launch(args, log)
         except Exception as e:  # noqa: BLE001
             error = f"couldn't run scan: {e}"
+        if self.usage:
+            self.usage.ended("scan", logged, code)
         with self._lock:
             run |= {
                 "state": "done" if code == 0 else "failed",
@@ -389,9 +525,7 @@ class ScanRun:
     def wait_idle(self, timeout: float | None = None) -> bool:
         """Wait for the current scan to finish; useful to the local-server tests."""
         with self._lock:
-            return self._lock.wait_for(
-                lambda: self._run is None or self._run["state"] != "running", timeout
-            )
+            return self._lock.wait_for(lambda: not self._busy(), timeout)
 
 
 # --- the server: the page, its JSON API, and nothing reachable from another site ---
@@ -1023,6 +1157,8 @@ class Handler(BaseHTTPRequestHandler):
             return ws.runs.submit(ids, args)
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+        except OverLimit as e:
+            raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
 
     def _open(self, body) -> dict:
         """What the person's own browser opens for a job: its apply page (a web link only) and

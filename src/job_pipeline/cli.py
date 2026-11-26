@@ -12,7 +12,7 @@ import webbrowser
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 
@@ -20,6 +20,7 @@ from . import (
     accounts,
     agent,
     agent_fill,
+    ai_usage,
     applicant,
     apply,
     boards,
@@ -1112,6 +1113,46 @@ def _ui_apply_args(args, db_path: Path, prefs: Path) -> list[str]:
     return out + ["--prefs", str(prefs)]
 
 
+MAX_RUNS_VAR = "JOB_PIPELINE_MAX_RUNS"
+DAILY_APPLY_VAR = "JOB_PIPELINE_DAILY_APPLY_LIMIT"
+
+
+def _env_count(name: str) -> int | None:
+    """A whole number of at least 1 from the environment; None when unset or empty."""
+    value = (os.environ.get(name) or "").strip()
+    if not value:
+        return None
+    if not value.isdigit() or int(value) < 1:
+        raise ValueError(f"{name} must be a whole number of at least 1, not {value!r}")
+    return int(value)
+
+
+@dataclass
+class _UILimits:
+    """What every account's runs share: the agent processes at once, the usage ledger and
+    each account's daily cap on packets."""
+
+    slots: ui.Slots
+    ledger: ai_usage.Ledger
+    daily_jobs: int | None = None
+
+
+def _ui_limits() -> _UILimits:
+    return _UILimits(
+        slots=ui.Slots(_env_count(MAX_RUNS_VAR) or 1),
+        ledger=ai_usage.Ledger(_ai_ledger()),
+        daily_jobs=_env_count(DAILY_APPLY_VAR),
+    )
+
+
+def _limits_line(limits: _UILimits) -> str:
+    """What the server says at start about how many agent runs go at once."""
+    line = f"Apply and scan runs: at most {limits.slots.limit} at once across accounts"
+    if limits.daily_jobs:
+        line += f"; at most {limits.daily_jobs} packets per account per day"
+    return line + f" (set {MAX_RUNS_VAR}, {DAILY_APPLY_VAR})"
+
+
 def _with_flag(argv: list[str], flag: str, value: str) -> list[str]:
     """argv with flag's value set to value (added when argv has no flag)."""
     out = list(argv)
@@ -1143,13 +1184,19 @@ def _ui_workspace(
     ai: bool,
     credential: accounts.Credential,
     find_board: Callable[..., dict] | None = None,
+    limits: _UILimits | None = None,
+    account: str = "",
 ) -> ui.Workspace:
     """One account's Workspace: its database, prefs, survey, packets and runs, every run
     pointed at its own files. With its own AI key saved its runs and drafts use that key and
     none of the server's AI, and keep their spend and pauses in its own ledger; else with ai
     they use the server's, and without either its scans classify with the regex prefilter
     alone and its pull has no AI agent find a board sources.yaml lacks (find_board does,
-    given the company, its survey careers link and the account's own AI or None)."""
+    given the company, its survey careers link and the account's own AI or None). Either way
+    its runs wait for the server's slots in limits and are recorded under account in the
+    server's ledger."""
+    limits = limits or _ui_limits()
+    usage = ui.Usage(limits.ledger, account, limits.daily_jobs)
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
 
@@ -1225,11 +1272,11 @@ def _ui_workspace(
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
         applications=paths.applications,
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
-        runs=ui.Runs(launch_from_ui, log_dir),
+        runs=ui.Runs(launch_from_ui, log_dir, slots=limits.slots, usage=usage),
         onboarding=store,
         pull=pull,
         database=str(paths.db),
-        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
+        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args, slots=limits.slots, usage=usage),
         ai=ai,
         credential=credential,
         own_ai=own_ai,
@@ -1268,7 +1315,8 @@ def cmd_ui(args) -> int:
     policy = accounts.policy(development_email=access_settings.development_email)
     try:
         secret = accounts.credential(profiles).available()  # a bad secret stops here
-    except accounts.CredentialError as e:
+        limits = _ui_limits()
+    except (accounts.CredentialError, ValueError) as e:
         _print(f"error: {e}")
         return 2
     # The survey's answers are the person's own, not scraped text. Drafting companies and
@@ -1283,7 +1331,9 @@ def cmd_ui(args) -> int:
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
         cred = accounts.credential(paths.folder)
-        return _ui_workspace(args, paths, policy.may_use_ai(user), cred, find_board)
+        ai = policy.may_use_ai(user)
+        who = accounts.identity(user)
+        return _ui_workspace(args, paths, ai, cred, find_board, limits, who)
 
     types = dict(onboarding.COMPANY_TYPES)
 
@@ -1316,6 +1366,7 @@ def cmd_ui(args) -> int:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
         _print(_ai_line(policy))
         _print(_own_keys_line(secret))
+        _print(_limits_line(limits))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:
