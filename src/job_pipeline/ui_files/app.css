@@ -880,6 +880,25 @@ dialog::backdrop {
   font-weight: 400;
 }
 
+.packet {
+  display: grid;
+  gap: 12px;
+  padding: 22px;
+}
+
+.packet h2,
+.packet p {
+  margin: 0;
+}
+
+.packet-files {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
