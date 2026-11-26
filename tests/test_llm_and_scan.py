@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from job_pipeline import llm, rank, scan
+from job_pipeline import llm, match, rank, scan
 from job_pipeline.comp import Pay
 from job_pipeline.http import html_to_text
 from job_pipeline.models import Company, Job
@@ -919,3 +919,103 @@ def test_workplace_filter_drops_known_unwanted_postings_and_keeps_unknown(monkey
     assert [(j.title, why) for j, why in res.filtered] == [
         ("Machine Learning Engineer", "onsite, not hybrid")
     ]
+
+
+# --- the setup survey's titles and level instead of the AI/ML roles ---
+
+FINANCE = match.Target(("Financial Analyst", "Budget Analyst"), "mid")
+
+
+def test_classify_judges_against_the_survey_titles_and_level():
+    jobs = [Job("A", "Financial Analyst II", "u1"), Job("A", "Financial Analyst", "u2"),
+            Job("A", "Budget Analyst", "u3")]  # fmt: skip
+    backend = FakeBackend([
+        {"id": 0, "match": True, "level": "mid", "category": "financial analyst", "reason": "ok"},
+        {"id": 1, "match": True, "level": "entry", "category": "Financial Analyst", "reason": "x"},
+        {"id": 2, "match": True, "level": "mid", "category": "Data Scientist", "reason": "ok"},
+    ])  # fmt: skip
+    kept = llm.classify(jobs, backend, target=FINANCE)
+    assert [(j.title, j.category) for j in kept] == [
+        ("Financial Analyst II", "Financial Analyst"),  # the survey's own spelling
+        ("Budget Analyst", "Similar"),  # not one of the survey's titles
+    ]  # a mid-level search leaves the entry-level job out
+    (prompt,) = backend.prompts
+    assert "Financial Analyst; Budget Analyst" in prompt and "2-5 years" in prompt
+    assert "AI/ML" not in prompt and "Forward-deployed" not in prompt
+
+
+def test_scan_site_looks_for_the_survey_titles():
+    backend = FakeBackend([])
+    llm.scan_site("Acme", "https://acme.example/careers", backend, target=FINANCE)
+    (prompt,) = backend.prompts
+    assert "Financial Analyst; Budget Analyst" in prompt and "2-5 years" in prompt
+    assert "machine learning" not in prompt.lower()
+
+
+FINANCE_BOARD = [
+    posting("Financial Analyst II", "Boston, MA", "3 years of FP&A experience."),
+    posting("Senior Financial Analyst", "Boston, MA"),
+    posting("Machine Learning Engineer", "Boston, MA"),
+    posting("Budget Analyst", "Remote"),
+    posting("Office Manager", "Boston, MA"),
+]
+
+
+def test_a_survey_scan_filters_by_its_titles_and_classifies_at_its_level(monkeypatch):
+    monkeypatch.setattr(scan, "registry", fake_source(FINANCE_BOARD))
+    backend = FakeBackend([
+        {"id": 0, "match": True, "level": "mid", "category": "Financial Analyst", "reason": "ok"},
+        {"id": 1, "match": True, "level": "entry", "category": "Budget Analyst", "reason": "ok"},
+    ])  # fmt: skip
+    res = scan.scan_company(ACME, backend, target=FINANCE)
+    assert res.error == ""
+    assert titles(res.candidates) == ["Financial Analyst II", "Budget Analyst"]  # no AI/ML regex
+    assert [(j.title, j.category, j.level) for j in res.matches] == [
+        ("Financial Analyst II", "Financial Analyst", "mid")
+    ]  # the entry-level Budget Analyst is below a mid-level search
+    classify = [p for p in backend.prompts if p.startswith("You screen")]
+    assert len(classify) == 1  # one batched classify call for the company
+    assert "Financial Analyst; Budget Analyst" in classify[0] and "2-5 years" in classify[0]
+
+
+def test_a_survey_scan_without_an_llm_matches_its_titles(monkeypatch):
+    monkeypatch.setattr(scan, "registry", fake_source(FINANCE_BOARD))
+    res = scan.scan_company(ACME, None, target=FINANCE)
+    assert [(j.title, j.category) for j in res.matches] == [
+        ("Budget Analyst", "Budget Analyst"),
+        ("Financial Analyst II", "Financial Analyst"),
+    ]
+
+
+def test_without_survey_titles_the_scan_keeps_the_ai_ml_filter(monkeypatch):
+    monkeypatch.setattr(scan, "registry", fake_source(FINANCE_BOARD))
+    res = scan.scan_company(ACME, None, target=None)
+    assert titles(res.matches) == ["Machine Learning Engineer"]
+
+
+def test_a_large_board_is_searched_for_the_survey_titles(monkeypatch):
+    asked = []
+
+    def fetch(params, queries):
+        asked.append(list(queries))
+        return []
+
+    src = Source("fake", fetch, ("board",), searchable=True)
+    monkeypatch.setattr(scan, "registry", lambda: {"fake": src})
+    scan.scan_company(ACME, None, target=FINANCE)
+    scan.scan_company(ACME, None)
+    assert asked[0] == ["Financial Analyst", "Budget Analyst"]
+    assert asked[1] == scan.SEARCH_QUERIES
+
+
+def test_a_careers_site_scan_looks_for_the_survey_titles_at_its_level(monkeypatch):
+    found = [{"title": "Senior Budget Analyst", "url": "https://acme.example/1"},
+             {"title": "Budget Analyst", "url": "https://acme.example/2"}]  # fmt: skip
+    backend = FakeBackend([])
+    monkeypatch.setattr(llm, "scan_site", lambda *a, **kw: (
+        backend.prompts.append(kw.get("target")) or [Job("", f["title"], f["url"], source="llm")
+                                                     for f in found]))  # fmt: skip
+    site = Company("Acme", source="llm", params={"careers_url": "https://acme.example"})
+    res = scan.scan_company(site, backend, target=FINANCE)
+    assert backend.prompts[0] == FINANCE
+    assert titles(res.candidates) == ["Budget Analyst"]  # senior is above a mid-level search

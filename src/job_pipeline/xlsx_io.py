@@ -443,6 +443,7 @@ EXPORT_COLUMNS = [
     ("Materials Needed to apply", "materials"),
     ("Status", "status"),
     ("Packet", "packet"),  # folder name inside the applications folder (job-pipeline apply)
+    ("AI Rule", "ai_rule"),  # the rule on applicants using AI that apply found in the posting
     ("Date Application Submitted", "submitted"),
     ("Network?", "network"),
     ("Date of Interview", "interview"),

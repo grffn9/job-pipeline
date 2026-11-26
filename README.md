@@ -279,6 +279,14 @@ nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile,
 and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
 stay off.
 
+With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
+instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
+Claude Code), AI-checked scans and survey drafts then use that key and none of the server's AI
+logins or keys, with their spend and limit pauses in the account's own `runs/ai-usage.jsonl`.
+The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
+page, and deleted from disk when the account removes it. The Apply agent gets it only in its
+environment, never as a file in its packet folder.
+
 #### Profile setup
 
 There is no account to create and no password to set: the page has no sign-in of its own. Hosted,
@@ -305,9 +313,11 @@ questions, in order:
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
    field, and titles an AI drafts (once, no web) for a field you added; add any title.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
-   nonprofit employers into your order.
+   nonprofit employers into your order, and switch off any you're not interested in (at least
+   one stays on).
 6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
-   split across company types by your ranking (the first of six gets about 29, the last 5),
+   split across the company types you left on by your ranking (with all six on, the first gets
+   about 29, the last 5; a type you switched off gets none),
    leaning toward employers near your home (through the same [AI models](#ai-models) as
    `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
    Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
@@ -326,9 +336,14 @@ questions, in order:
 15. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, and team and culture into your order.
 
-When you finish the survey, the companies you kept are scanned in the background and their
-matching postings are added to the job table. Your pay and location priorities determine the
-supported ranking keys; the uploaded resume (and optional cover-letter template) become the
+While you rank your priorities, the companies you kept are scanned in the background and their
+matching postings are added to the job table; each company's row shows how many jobs it added,
+or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
+experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
+them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
+page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
+titles answered, a scan looks for the AI/ML roles as before. Your pay and location priorities
+determine the supported ranking keys; the uploaded resume (and optional cover-letter template) become the
 sources for packets started from the page, together with your other Profile answers as prompt
 context. Companies still need a matching `sources.yaml` entry to be scanned.
 
@@ -423,8 +438,8 @@ and Oracle need an account on each employer's site. Every hosted form also runs 
 
 Pick jobs by id (`apply 12 15`, ids before flags) or take the best-ranked `new` ones
 (`apply --top 3`, with `list`'s `--company`, `--category` and `--max-per-company`; jobs your
-prefs filter out and jobs marked "similar to" a better one are passed over). For each job, one
-at a time:
+prefs filter out, jobs marked "similar to" a better one and, unless `--force`, jobs skipped for
+an AI rule are passed over). For each job, one at a time:
 
 1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
    the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
@@ -433,9 +448,10 @@ at a time:
 2. **Check the application's rules.** A posting or form question that asks applicants not to
    use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
    and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
-   A skipped job stays `new`, so `--top` picks it again next time: `update <id> --status
-   rejected` takes it off the list (or `--force` builds it). Boards whose form job-pipeline can't
-   read (Workday, `llm` and others) are noted as unchecked.
+   A skipped job stays `new` with the rule recorded on it: `list` and `export` show it ("AI
+   rule"), and `--top` passes over it (saying how many) unless you add `--force`. `apply <id>`
+   checks the posting again and clears the mark once the rule is gone. Boards whose form
+   job-pipeline can't read (Workday, `llm` and others) are noted as unchecked.
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
    resume. Optional letters are written with `--optional-letters`.
@@ -756,4 +772,13 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 ```bash
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+```
+
+The browser tests (the `job-pipeline ui` page in `tests/test_ui.py`, and `apply --fill` in
+`tests/test_fill_browser.py`) run in the same `uv run pytest`. They drive headless Chrome, else
+Edge, else Playwright's own Chromium, and are skipped when none of them starts. Playwright comes
+with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
+
+```bash
+uv run playwright install chromium
 ```

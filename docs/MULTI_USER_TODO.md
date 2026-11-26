@@ -4,13 +4,15 @@
 (`src/job_pipeline/accounts.py`, `ui.Workspace`), with its own job database, prefs, setup survey,
 application packets, resume copy, applicant and browser profile, apply queue, scan, pull and run
 logs. Every account is the same; `job-pipeline import-account` copies a single-user setup's files
-into one. The server's AI login is used only by `AI_ALLOWED_EMAILS` (`*`: everyone). Packets
-download in the browser; the server opens nothing.
+into one. The server's AI login is used only by `AI_ALLOWED_EMAILS` (`*`: everyone); with
+`JOB_PIPELINE_SECRET_KEY` set, any account may save its own Anthropic API key instead, which its
+runs and drafts then use alone. Packets download in the browser; the server opens nothing.
 
 Remaining limits:
 
 - The command line (`job-pipeline list`, `apply`, `scan` and the rest) works on its own --db and
   packets, not on any account's; accounts are reached through the page.
-- Every AI user shares the server's one claude or copilot login and its plan limits; there is no
-  per-account credential or usage cap.
+- Every account on the server's AI shares its one claude or copilot login and its plan limits;
+  only an Anthropic API key can be an account's own (no Copilot or Gemini sign-in), and an
+  account's own key gets the model list's claude-api budget, not one it sets itself.
 - `apply --fill` and `--agent-fill` drive a browser on the server and are not offered from the page.

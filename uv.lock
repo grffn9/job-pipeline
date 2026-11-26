@@ -455,6 +455,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "cryptography" },
     { name = "openpyxl" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pyyaml" },
@@ -476,6 +477,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=2.14,<3" },
+    { name = "cryptography", specifier = ">=50,<51" },
     { name = "openpyxl", specifier = ">=3.1.5,<4" },
     { name = "playwright", marker = "extra == 'fill'", specifier = ">=1.65.2,<2" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },

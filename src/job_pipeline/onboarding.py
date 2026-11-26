@@ -23,8 +23,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-from .companies import is_job_board
+from .companies import attach_sources, is_job_board
 from .location import state_code
+from .match import LEVELS, Target
+from .models import Company, Job
 from .prefs import Prefs, _place_key, workplace_key
 
 # --- the survey ---
@@ -273,8 +275,10 @@ STEPS: list[dict] = [
         "label": "Company types",
         "question": "What kinds of companies do you want to work for?",
         "help": "Drag to order them, the kind you want most first. Your company list leans "
-        "toward the ones at the top.",
+        "toward the ones at the top. Switch off any you're not interested in and your list "
+        "leaves them out.",
         "options": _options(COMPANY_TYPES),
+        "min": 1,  # the answer lists only the kinds left on; a full list means all on
     },
     {
         "id": "companies",
@@ -559,9 +563,22 @@ def _text(spec: dict, value) -> str:
 
 
 def _rank(spec: dict, value) -> list[str]:
+    """The options in the person's order. A step with a "min" lets them leave options out (the
+    answer lists only the ones they want, at least min); one without needs every option."""
     values = [o["value"] for o in spec["options"]]
-    if not isinstance(value, list) or sorted(map(str, value)) != sorted(values):
-        raise SurveyError(f"{spec['label']}: put each of {', '.join(values)} in order, once")
+    shape = (
+        isinstance(value, list)
+        and all(isinstance(v, str) and v in values for v in value)
+        and len(set(value)) == len(value)
+    )
+    if "min" not in spec:
+        if not shape or len(value) != len(values):
+            raise SurveyError(f"{spec['label']}: put each of {', '.join(values)} in order, once")
+    elif not shape or len(value) < spec["min"]:
+        raise SurveyError(
+            f"{spec['label']}: order the ones you want, each once, keeping at least "
+            f"{spec['min']} of {', '.join(values)}"
+        )
     return list(value)
 
 
@@ -606,7 +623,8 @@ def home(answers: Mapping[str, object], with_zip: bool = False) -> str:
 
 def company_mix(order: list[str], total: int = SUGGEST_TOTAL) -> list[tuple[str, int]]:
     """How many of total companies each ranked company type gets: the first of n types weighs
-    n, the last 1, rounded so the counts add up to total."""
+    n, the last 1, rounded so the counts add up to total. order holds only the types the person
+    left on, so a type they switched off gets none."""
     n = len(order)
     if not n:
         return []
@@ -656,6 +674,18 @@ def titles_for(fields: list[str], drafted: Mapping[str, list[str]]) -> dict[str,
 
 
 TITLES_PER_FIELD = 10  # AI-drafted titles kept for one field
+
+
+def target_for_answers(answers: Mapping[str, object]) -> Target | None:
+    """The roles a scan looks for: the survey's job titles and experience level, or None
+    before any title is answered (the scan then keeps its AI/ML roles)."""
+    raw = answers.get("titles")
+    titles = [t.strip() for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
+    titles = list(dict.fromkeys(t for t in titles if t))
+    if not titles:
+        return None
+    level = answers.get("experience")
+    return Target(tuple(titles), level if level in LEVELS else "")
 
 
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
@@ -1002,8 +1032,8 @@ PULL_STATES = ("done", "skipped", "failed")
 
 
 def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
-    """The first step of pulling a company's jobs: find its job board in sources.yaml. Reading
-    the board's postings comes when the pull is linked to `job-pipeline scan`."""
+    """The first step of pulling a company's jobs: find its job board in sources.yaml
+    (board_scanner then reads it)."""
     boards = {str(name).lower(): (entry or {}).get("source") for name, entry in sources.items()}
 
     def find(company: str) -> dict:
@@ -1015,6 +1045,40 @@ def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
                 "message": f"{source} job board found: ready to scan"}  # fmt: skip
 
     return find
+
+
+def _jobs(n: int) -> str:
+    return f"{n} job" if n == 1 else f"{n} jobs"
+
+
+def board_scanner(
+    sources: Mapping[str, Mapping],
+    scan: Callable[[Company], object],
+    save: Callable[[list[Job]], object],
+) -> Fetch:
+    """Pull one company's jobs: find its board in sources.yaml (board_finder, which skips a
+    company with none), scan it (scan(company) answers like scan.scan_company: .matches and
+    .error), and save the matches. The company keeps its sources.yaml name, as a scan of the
+    checklist would. A scan's error is that company's failure; one that raises fails too."""
+    find = board_finder(sources)
+    names = {str(name).lower(): str(name) for name in sources}
+
+    def pull(company: str) -> dict:
+        found = find(company)
+        if found["state"] != "done":
+            return found
+        board = Company(names[company.lower()])
+        attach_sources([board], {board.name: dict(sources[board.name] or {})})
+        result = scan(board)
+        error = str(getattr(result, "error", "") or "")
+        if error:
+            return {"state": "failed", "source": found["source"], "jobs": None, "message": error}
+        matches = list(getattr(result, "matches", None) or [])
+        save(matches)
+        return {"state": "done", "source": found["source"], "jobs": len(matches),
+                "message": _jobs(len(matches))}  # fmt: skip
+
+    return pull
 
 
 def _outcome(result: object) -> dict:
