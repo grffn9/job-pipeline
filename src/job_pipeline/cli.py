@@ -590,6 +590,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "resume_dir": resume_dir,
         "survey": apply.survey_source(resume_dir),
         "prompts_dir": prompts.prompts_dir(ROOT),
+        "runner": apply.Runner(apply.private_roots(ROOT)),
         "opts": apply.Options(
             spec,
             interactive=args.interactive,

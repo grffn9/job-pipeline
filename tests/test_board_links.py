@@ -422,7 +422,7 @@ def test_a_company_site_job_reaches_apply_with_its_form_read(adding, monkeypatch
         "Acme:\n  source: greenhouse\n  board: acme\n", encoding="utf-8"
     )
     adding.web.replies = {COMPANY_SITE: f"<p>{POSTING}</p>", **BOARDS[GREENHOUSE]}
-    monkeypatch.setattr(apply, "Runner", FakeRunner)
+    monkeypatch.setattr(apply, "Runner", lambda private=(): FakeRunner())
 
     code = cli.main(
         ["add", COMPANY_SITE, "--company", "Acme", "--title", "ML Engineer", "--apply",
