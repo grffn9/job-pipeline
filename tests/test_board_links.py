@@ -183,19 +183,20 @@ LEVER = f"https://jobs.lever.co/acme/{UUID}"
 ASHBY = f"https://jobs.ashbyhq.com/Acme%20AI/{UUID}"
 WORKABLE = "https://apply.workable.com/acme/j/ABC123DEF/"
 BOARDS = {
+    # Greenhouse and Lever are read one posting at a time: their whole boards are never here.
     GREENHOUSE: {
-        "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true": {
-            "jobs": [{"id": 123, "title": "ML Engineer", "absolute_url": GREENHOUSE,
-                      "location": {"name": "Boston, MA"}, "content": f"<p>{POSTING}</p>"}]
-        },
         "https://boards-api.greenhouse.io/v1/boards/acme/jobs/123"
-        "?questions=true&pay_transparency=true": _greenhouse_form(),
+        "?questions=true&pay_transparency=true": {
+            "id": 123, "title": "ML Engineer", "absolute_url": GREENHOUSE,
+            "location": {"name": "Boston, MA"}, "content": f"<p>{POSTING}</p>",
+            **_greenhouse_form(),
+        },
     },
     LEVER: {
-        "https://api.lever.co/v0/postings/acme?mode=json": [
-            {"id": UUID, "text": "ML Engineer", "hostedUrl": LEVER, "descriptionPlain": POSTING,
-             "categories": {"location": "Boston, MA"}}
-        ],
+        f"https://api.lever.co/v0/postings/acme/{UUID}?mode=json": {
+            "id": UUID, "text": "ML Engineer", "hostedUrl": LEVER, "descriptionPlain": POSTING,
+            "categories": {"location": "Boston, MA"},
+        },
         f"{LEVER}/apply": _lever_form(),
     },
     ASHBY: {
@@ -458,8 +459,9 @@ class Drafts:
         return json.dumps(reply)
 
 
-GREENHOUSE_2 = "https://boards.greenhouse.io/acme/jobs/456"
-GREENHOUSE_LIST = "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true"
+UUID_2 = "0b6f3f5e-58a1-4c39-a2c4-9d2c7a1e5f00"
+ASHBY_2 = f"https://jobs.ashbyhq.com/Acme%20AI/{UUID_2}"
+ASHBY_LIST = "https://api.ashbyhq.com/posting-api/job-board/Acme%20AI?includeCompensation=true"
 
 
 def add_batch(ns, monkeypatch, links, *replies):
@@ -474,33 +476,48 @@ def add_batch(ns, monkeypatch, links, *replies):
 
 
 def test_a_batch_downloads_each_board_once(adding, monkeypatch):
-    listing = json.loads(json.dumps(BOARDS[GREENHOUSE][GREENHOUSE_LIST]))
+    listing = json.loads(json.dumps(BOARDS[ASHBY][ASHBY_LIST]))
     listing["jobs"].append(
-        {"id": 456, "title": "AI Engineer", "absolute_url": GREENHOUSE_2,
-         "location": {"name": "Remote"}, "content": f"<p>{POSTING}</p>"}
+        {"id": UUID_2, "title": "AI Engineer", "jobUrl": ASHBY_2, "location": "Remote",
+         "descriptionPlain": POSTING}
     )  # fmt: skip
-    adding.web.replies = {GREENHOUSE_LIST: listing}
+    adding.web.replies = {ASHBY_LIST: listing}
 
-    assert add_batch(adding, monkeypatch, [GREENHOUSE, GREENHOUSE_2], {"company": "Acme"}) == 0
+    assert add_batch(adding, monkeypatch, [ASHBY, ASHBY_2], {"company": "Acme"}) == 0
 
-    assert adding.web.asked.count(GREENHOUSE_LIST) == 1
+    assert adding.web.asked.count(ASHBY_LIST) == 1
     with JobDB(adding.db, create=False) as db:
         saved = {(r["title"], r["locations"][0]) for r in db.list()}
     assert saved == {("ML Engineer", "Boston, MA"), ("AI Engineer", "Remote")}
 
 
 def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch):
-    adding.web.replies = {
-        GREENHOUSE: f"<p>{POSTING}</p>",
-        GREENHOUSE_2: f"<p>{POSTING}</p>",
-    }
+    adding.web.replies = {ASHBY: f"<p>{POSTING}</p>", ASHBY_2: f"<p>{POSTING}</p>"}
     one, two = {"company": "Acme", "title": "One"}, {"company": "Acme", "title": "Two"}
 
-    assert add_batch(adding, monkeypatch, [GREENHOUSE, GREENHOUSE_2], one, two) == 0
+    assert add_batch(adding, monkeypatch, [ASHBY, ASHBY_2], one, two) == 0
 
-    assert adding.web.asked.count(GREENHOUSE_LIST) == 1
+    assert adding.web.asked.count(ASHBY_LIST) == 1
     with JobDB(adding.db, create=False) as db:
         assert {r["title"] for r in db.list()} == {"One", "Two"}
+
+
+@pytest.mark.parametrize(
+    ("link", "asked"),
+    [
+        (
+            GREENHOUSE,
+            ["https://boards-api.greenhouse.io/v1/boards/acme/jobs/123"
+             "?questions=true&pay_transparency=true"],
+        ),
+        (LEVER, [f"https://api.lever.co/v0/postings/acme/{UUID}?mode=json", f"{LEVER}/apply"]),
+    ],
+)  # fmt: skip
+def test_apply_reads_one_posting_and_its_form_without_the_whole_board(web, link, asked):
+    web.replies = BOARDS[link]
+    got = posting.read({"url": link, "learned_via": MANUAL_LABEL}, None)
+    assert (got.text, got.via, got.fields[-1].label) == (POSTING, "board", ESSAY)
+    assert sorted(web.asked) == sorted(asked)  # one request for Greenhouse's text and form
 
 
 @pytest.mark.parametrize("link", list(BOARDS))
@@ -541,7 +558,7 @@ def test_a_pasted_posting_is_drafted_without_the_boards_fields(adding, monkeypat
     assert code == 0
     row = only_row(adding)
     assert (row["title"], row["locations"]) == ("From The Paste", ["Paste City"])
-    assert GREENHOUSE_LIST not in adding.web.asked
+    assert not [url for url in adding.web.asked if url.startswith("https://boards-api.")]
 
 
 def test_a_boards_title_cannot_reach_the_terminals_escape_codes():
