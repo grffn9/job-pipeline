@@ -2,9 +2,10 @@
 
 prefs.yaml gets its home, commute tiers and rank order from the survey: the basics' home, the
 tiers drafted around it, and the priorities mapped onto the rank keys (pay is comp, location and
-commute is location, then whatever the file already ranks). Priorities no rank key measures yet
-stay in the answers and are listed as not used. The applicant profile gets the name, email,
-links and work-authorization answers the person gave, nothing they left blank.
+commute is location, then whatever the file already ranks), and filters.workplace from the
+ways of working picked. Priorities no rank key measures yet stay in the answers and are listed
+as not used. The applicant profile gets the name, email, links, work-authorization answers and
+willingness to relocate the person gave, nothing they left blank.
 
 Each file keeps every other key and its comments. A value already in a file that the survey
 would change is replaced only when the survey wrote it last time (recorded beside the answers)
@@ -20,9 +21,10 @@ from pathlib import Path
 
 from . import applicant
 from .onboarding import Onboarding, prefs_for_answers, unused_priorities
-from .prefs import Prefs, parse_prefs, read_mapping, write_keys
+from .prefs import WORKPLACES, Prefs, parse_prefs, read_mapping, write_keys
 
-PREFS_KEYS = ("home", "commute", "hybrid_only", "rank")
+PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "filters.workplace")
+_YES_NO_KEYS = ("work_authorization.", "relocate")  # yes/no answers, by dotted key or prefix
 
 
 @dataclass(frozen=True)
@@ -87,12 +89,13 @@ def _stated(value: object) -> bool:
 
 
 def _prefs_form(p: Prefs) -> dict:
-    """The keys the survey sets, as prefs.yaml writes them."""
+    """The keys the survey sets (dotted when nested), as prefs.yaml writes them."""
     return {
         "home": p.home,
         "commute": {name: list(places) for name, places in p.commute},
         "hybrid_only": sorted(p.hybrid_only),
         "rank": list(p.rank),
+        "filters.workplace": [w for w in WORKPLACES if w in p.workplace],
     }
 
 
@@ -110,7 +113,7 @@ def _prefs_changes(path: Path, answers: dict, commute: dict | None, ours: dict) 
     now = _prefs_form(base)
 
     def theirs(key: str) -> bool:  # set in the file, and not by the survey last time
-        return _stated(raw.get(key)) and now[key] != ours.get(key)
+        return _stated(_get(raw, key)) and now[key] != ours.get(key)
 
     # A home and commute table the survey wrote are redrawn from the latest answers and drafted
     # tiers; ones the person wrote are kept while the home stays the same.
@@ -120,7 +123,7 @@ def _prefs_changes(path: Path, answers: dict, commute: dict | None, ours: dict) 
         Change(
             path,
             key,
-            now[key] if _stated(raw.get(key)) else None,
+            now[key] if _stated(_get(raw, key)) else None,
             new[key],
             theirs(key) and _reorders(key, now[key], new[key]),
         )
@@ -139,7 +142,7 @@ def _prefs_record(path: Path) -> dict:
 def applicant_values(answers: dict) -> dict[str, object]:
     """The applicant profile values the survey's answers state, by dotted key: the basics'
     name (first word, then the rest as the last name) and email, the links given and the
-    work-authorization questions answered yes or no."""
+    work-authorization and relocation questions answered yes or no."""
     basics = answers.get("personal") if isinstance(answers.get("personal"), dict) else {}
     out: dict[str, object] = {}
     name = str(basics.get("name") or "").split()
@@ -157,6 +160,9 @@ def applicant_values(answers: dict) -> dict[str, object]:
     for key in applicant.ANSWERS:
         if isinstance(auth.get(key), bool):
             out[f"work_authorization.{key}"] = auth[key]
+    moving = answers.get("location") if isinstance(answers.get("location"), dict) else {}
+    if isinstance(moving.get("relocate"), bool):
+        out["relocate"] = moving["relocate"]
     return out
 
 
@@ -164,7 +170,7 @@ def _get(data: dict, dotted: str) -> object:
     value: object = data
     for part in dotted.split("."):
         value = value.get(part) if isinstance(value, dict) else None
-    if dotted.startswith("work_authorization."):
+    if dotted.startswith(_YES_NO_KEYS):
         yes_no = {"yes": True, "no": False}
         return value if isinstance(value, bool) else yes_no.get(str(value).strip().lower(), value)
     if isinstance(value, str | int) and not isinstance(value, bool):
@@ -179,6 +185,15 @@ def _set(data: dict, dotted: str, value: object) -> None:
             data[part] = {}
         data = data[part]
     data[last] = value
+
+
+def _top_level(raw: dict, changes: list[Change]) -> dict:
+    """The top-level keys of raw that changes touch, each as it is with the changes made in it
+    ("filters" keeps its other filters), ready for write_keys."""
+    merged = copy.deepcopy(raw)
+    for c in changes:
+        _set(merged, c.key, c.new)
+    return {c.key.split(".")[0]: merged[c.key.split(".")[0]] for c in changes}
 
 
 def _read_applicant(path: Path) -> dict:
@@ -210,14 +225,13 @@ def sync(
     # (file, its changes, the top-level keys to write, the check they must pass, which file)
     plans: list[tuple[Path, list[Change], dict, Callable[[dict], object], str]] = []
     prefs_changes = _prefs_changes(prefs_path, answers, store.commute(), ours.get("prefs", {}))
-    values = {c.key: c.new for c in prefs_changes}
+    values = _top_level(read_mapping(prefs_path), prefs_changes)
     plans.append((prefs_path, prefs_changes, values, parse_prefs, "prefs"))
 
     if applicant_path is not None:
         raw = _read_applicant(applicant_path)
         mine = ours.get("applicant", {})
         person: list[Change] = []
-        merged = copy.deepcopy(raw)
         for key, new in applicant_values(answers).items():
             old = _get(raw, key)
             if old == new:
@@ -225,12 +239,11 @@ def sync(
             stated = _stated(old)
             person.append(Change(applicant_path, key, old if stated else None, new,
                                  stated and old != mine.get(key)))  # fmt: skip
-            _set(merged, key, new)
-        tops = {c.key.split(".")[0]: merged[c.key.split(".")[0]] for c in person}
+        tops = _top_level(raw, person)
         where = applicant_path.name
         try:
             if person:
-                applicant.parse(merged, where)
+                applicant.parse(raw | tops, where)
         except applicant.ApplicantError as e:
             result.notes.append(f"{where} not filled in: {str(e).removeprefix(where + ': ')}")
         else:

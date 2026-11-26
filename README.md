@@ -354,9 +354,11 @@ any answer after that, or commute tiers drafted later, updates them):
   from your priorities: pay is `comp`, location and commute is `location`, in your order, ahead
   of whatever the file already ranks (`fde` by default). Benefits, career growth, work-life
   balance, mission, job security, and team and culture stay in your answers, but no ranking
-  uses them yet; the summary lists them.
+  uses them yet; the summary lists them. `filters.workplace` gets the ways of working you
+  picked, so jobs known to be only another kind are filtered out.
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
-  links you gave, and the work-authorization questions you answered yes or no.
+  links you gave, the work-authorization questions you answered yes or no, and `relocate` when
+  you said whether you'd move (not when you picked "Not sure").
 
 Every other key and comment in those files stays. A value you wrote yourself that your answers
 would change is kept, and that file is left as it is; the summary says which values. Values the
@@ -547,6 +549,7 @@ links:                       # any of linkedin, github, website, portfolio, twit
 work_authorization:          # optional: leave one out to answer it yourself on each form
   authorized: yes            # legally authorized to work in the job's country
   sponsorship: no            # will need visa sponsorship, now or later
+relocate: yes                # optional: willing to relocate for the job
 ```
 
 What it fills:
@@ -558,6 +561,8 @@ What it fills:
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
   states, and never one that asks both at once. The answers are for the job's country: check
   them on each form.
+- A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
+  about relocation assistance or where you live now are left for you.
 
 What it never does:
 
@@ -644,6 +649,7 @@ remote_from: [US]          # countries a remote job may be based in (empty: anyw
 filters:
   countries: [US]          # drop jobs with no place in these countries (empty: no filter)
   active_clearance: true   # drop jobs that need an active security clearance at start
+  workplace: [remote, hybrid]   # drop jobs known to be only other ways of working (empty: no filter)
 rank: [location, fde, comp, effort]   # default: [fde]
 comp_band: 10000           # pay in the same $10K band counts as equal
 apply:                     # prompts `job-pipeline apply` runs, by name (these are the defaults)
@@ -653,6 +659,12 @@ apply:                     # prompts `job-pipeline apply` runs, by name (these a
 
 Quote each place in a `[ ]` list, or put one per line: YAML splits `[Burlington, VT]` at the
 comma.
+
+`filters.workplace` lists the ways of working you want: any of `remote`, `hybrid` and `onsite`
+(`on-site` and `in office` work too). A job is known to be onsite only when its board says so;
+it is remote or hybrid when its board says so or its location does ("Remote - US", "Hybrid -
+Boston, MA"). A job is dropped only when every one of its places is known and none is one you
+want; a job whose workplace isn't known is kept.
 
 `rank` orders jobs by each key in turn, then by company, title and id:
 
