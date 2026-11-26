@@ -313,9 +313,11 @@ questions, in order:
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
    field, and titles an AI drafts (once, no web) for a field you added; add any title.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
-   nonprofit employers into your order.
+   nonprofit employers into your order, and switch off any you're not interested in (at least
+   one stays on).
 6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
-   split across company types by your ranking (the first of six gets about 29, the last 5),
+   split across the company types you left on by your ranking (with all six on, the first gets
+   about 29, the last 5; a type you switched off gets none),
    leaning toward employers near your home (through the same [AI models](#ai-models) as
    `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
    Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
@@ -334,9 +336,14 @@ questions, in order:
 15. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, and team and culture into your order.
 
-When you finish the survey, the companies you kept are scanned in the background and their
-matching postings are added to the job table. Your pay and location priorities determine the
-supported ranking keys; the uploaded resume (and optional cover-letter template) become the
+While you rank your priorities, the companies you kept are scanned in the background and their
+matching postings are added to the job table; each company's row shows how many jobs it added,
+or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
+experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
+them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
+page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
+titles answered, a scan looks for the AI/ML roles as before. Your pay and location priorities
+determine the supported ranking keys; the uploaded resume (and optional cover-letter template) become the
 sources for packets started from the page, together with your other Profile answers as prompt
 context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md` or `.txt`
 one is its content. Each letter follows your cover letter template. If you skipped it, one is

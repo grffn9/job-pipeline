@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, llm, router
+from job_pipeline import cli, llm, onboarding, router
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
+from job_pipeline.match import Target
 from job_pipeline.models import Company, Job
 from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.scan import Result
@@ -29,6 +30,7 @@ def scanner():
         },
         filtered={},
         prefs=[],
+        targets=[],
     )
 
 
@@ -41,8 +43,9 @@ def project(tmp_path, monkeypatch, scanner):
         encoding="utf-8",
     )
 
-    def fake_scan(company: Company, backend, prefs=None):
+    def fake_scan(company: Company, backend, prefs=None, target=None):
         scanner.prefs.append(prefs)
+        scanner.targets.append(target)
         return Result(
             company,
             fetched=10,
@@ -258,6 +261,33 @@ def test_import_xlsx_command(tmp_path, capsys):
     with JobDB(db_path) as db:
         assert [r["title"] for r in db.list()] == ["Existing role"]
     assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path)]) == 2  # gone now
+
+
+def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Financial Analyst"])
+    store.answer("experience", "mid")
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    assert scanner.targets == [Target(("Financial Analyst",), "mid")] * 2
+    scanner.targets.clear()
+    assert run(project, "scan", "--dry-run") == 0
+    assert scanner.targets == [None, None]  # no survey: the AI/ML roles
+
+
+def test_a_survey_with_no_titles_yet_scans_for_the_ai_ml_roles(project, scanner, capsys):
+    assert run(project, "scan", "--dry-run", "--survey", str(project / "not-answered")) == 0
+    assert "No job titles in the setup survey" in capsys.readouterr().out
+    assert scanner.targets == [None, None]
+
+
+def test_scan_refuses_survey_answers_it_cannot_read(project, scanner, capsys):
+    survey = project / "survey"
+    survey.mkdir()
+    (survey / "answers.json").write_text("{not json", encoding="utf-8")
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 2
+    assert "can't be read" in capsys.readouterr().out
+    assert scanner.targets == []
 
 
 # --- prefs: scan output, ranked list/export, build-commute ---

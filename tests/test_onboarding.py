@@ -1,10 +1,12 @@
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import onboarding
+from job_pipeline import match, onboarding
+from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
 from job_pipeline.prefs import Prefs
 
@@ -179,6 +181,33 @@ def test_company_types_are_ranked_before_the_companies_are_suggested():
     assert ORDER.index("company_types") == ORDER.index("companies") - 1
     order = [o["value"] for o in spec["options"]]
     assert onboarding.validate("company_types", order[::-1]) == order[::-1]
+
+
+def test_company_types_can_be_left_out_but_one_must_stay():
+    order = [o["value"] for o in onboarding.step("company_types")["options"]]
+    wanted = ["startup", "large", "midsize"]  # government and nonprofits switched off
+    assert onboarding.validate("company_types", wanted) == wanted
+    assert onboarding.validate("company_types", ["small"]) == ["small"]
+    assert onboarding.validate("company_types", order) == order  # an older answer: all on
+    for bad in ([], ["startup", "startup"], ["startup", "moon base"], "startup", [1]):
+        with pytest.raises(SurveyError, match="Company types"):
+            onboarding.validate("company_types", bad)
+
+
+def test_priorities_still_rank_every_option():
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    assert onboarding.validate("priorities", order[::-1]) == order[::-1]
+    with pytest.raises(SurveyError, match="Priorities"):
+        onboarding.validate("priorities", order[:-1])
+
+
+def test_the_company_mix_splits_only_across_the_types_left_on():
+    on = onboarding.validate("company_types", ["startup", "large"])
+    assert onboarding.company_mix(on) == [("startup", 67), ("large", 33)]
+    (only,) = onboarding.company_mix(onboarding.validate("company_types", ["small"]))
+    assert only == ("small", onboarding.SUGGEST_TOTAL)
+    every = [o["value"] for o in onboarding.step("company_types")["options"]]
+    assert [t for t, _ in onboarding.company_mix(every)] == every  # an older answer: all on
 
 
 def test_only_the_priorities_screen_starts_the_job_pull():
@@ -652,6 +681,90 @@ def test_finding_a_companys_job_board_is_the_first_pull_step():
             "state": "skipped", "source": None, "jobs": None,
             "message": "no job board on file yet",
         }  # fmt: skip
+
+
+# --- what the scan looks for: the survey's job titles and level ---
+
+
+def test_the_scan_target_is_the_surveys_titles_and_level():
+    answers = {"titles": ["Financial Analyst", "FP&A Analyst"], "experience": "mid"}
+    assert onboarding.target_for_answers(answers) == match.Target(
+        ("Financial Analyst", "FP&A Analyst"), "mid"
+    )
+    assert onboarding.target_for_answers({"titles": ["Analyst"]}) == match.Target(("Analyst",))
+
+
+class FakeScan:
+    """Stands in for scan.scan_company: records each company and answers from results."""
+
+    def __init__(self, results: dict):
+        self.results, self.companies = results, []
+
+    def __call__(self, company):
+        self.companies.append(company)
+        matches, error = self.results[company.name]
+        return SimpleNamespace(matches=matches, error=error)
+
+
+SOURCES = {
+    "Fidelity": {"source": "workday", "tenant": "fmr", "ai_native": False},
+    "Vanguard": {"source": "greenhouse", "board": "vanguard"},
+    "Epic": {"source": "none"},
+}
+
+
+def test_the_pull_scans_each_board_saves_its_matches_and_counts_them():
+    two = [Job("Fidelity", "Financial Analyst", "u1"), Job("Fidelity", "Budget Analyst", "u2")]
+    one = [Job("Vanguard", "Financial Analyst", "u3")]
+    scanned = FakeScan({"Fidelity": (two, ""), "Vanguard": (one, "")})
+    saved = []
+    pull = onboarding.board_scanner(SOURCES, scanned, saved.append)
+    assert pull("fidelity") == {"state": "done", "source": "workday", "jobs": 2,
+                                "message": "2 jobs"}  # fmt: skip
+    assert pull("Vanguard")["message"] == "1 job"
+    (fidelity, _) = scanned.companies
+    assert (fidelity.name, fidelity.source, fidelity.params) == ("Fidelity", "workday",
+                                                                  {"tenant": "fmr"})  # fmt: skip
+    assert saved == [two, one]
+
+
+def test_the_pull_skips_a_company_with_no_board_and_says_why():
+    scanned, saved = FakeScan({}), []
+    pull = onboarding.board_scanner(SOURCES, scanned, saved.append)
+    for name in ("Epic", "Globex"):
+        result = pull(name)
+        assert (result["state"], result["jobs"]) == ("skipped", None)
+        assert result["message"] == "no job board on file yet"
+    assert scanned.companies == [] and saved == []
+
+
+def test_a_failed_scan_reports_its_error_and_saves_nothing():
+    scanned, saved = FakeScan({"Fidelity": ([], "HTTPError: 503")}), []
+    pull = onboarding.board_scanner(SOURCES, scanned, saved.append)
+    assert pull("Fidelity") == {"state": "failed", "source": "workday", "jobs": None,
+                                "message": "HTTPError: 503"}  # fmt: skip
+    assert saved == []
+
+
+def test_one_company_failing_to_save_never_stops_the_pull():
+    jobs = [Job("Vanguard", "Analyst", "u")]
+    scanned = FakeScan({"Fidelity": (jobs, ""), "Vanguard": (jobs, "")})
+
+    def save(found):
+        if found and scanned.companies[-1].name == "Fidelity":
+            raise RuntimeError("database is locked")
+
+    pull = onboarding.Pull(onboarding.board_scanner(SOURCES, scanned, save))
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    first, second = pull.snapshot()["companies"]
+    assert (first["state"], first["message"]) == ("failed", "database is locked")
+    assert (second["state"], second["jobs"]) == ("done", 1)
+
+
+@pytest.mark.parametrize("answers", [{}, {"titles": []}, {"experience": "entry"}, {"titles": "x"}])
+def test_no_survey_titles_keeps_the_ai_ml_scan(answers):
+    assert onboarding.target_for_answers(answers) is None
 
 
 def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
