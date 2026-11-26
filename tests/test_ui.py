@@ -1387,6 +1387,7 @@ def test_survey_changes_need_the_pages_token(site):
         ("/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]}),
         ("/api/onboarding/skip", {"step": "cover_letter"}),
         ("/api/onboarding/companies", {}),
+        ("/api/onboarding/company-count", {"count": 20}),
         ("/api/onboarding/pull", {}),
     ]:
         assert call(site, "POST", path, body)[0] == 403
@@ -1408,13 +1409,49 @@ def test_companies_are_suggested_from_the_saved_fields_titles_types_and_home(sit
     status, _, data = post(site, "/api/onboarding/companies", {})
     assert status == 202 and data["state"] == "done"  # the fixture runs background work in place
     basis = {"fields": ["Finance & Banking"], "titles": ["Financial Analyst"],
-             "company_types": types, "home": "Boston, MA"}  # fmt: skip
+             "company_types": types, "home": "Boston, MA", "count": 100}  # fmt: skip
     assert site.suggest.calls == [basis]
     assert data["suggested"] == {"basis": basis, "companies": site.suggest.companies}
     assert call(site, "GET", "/api/onboarding/companies")[2] == data
     view = call(site, "GET", "/api/onboarding")[2]
     assert view["suggested"] == data["suggested"]  # kept
     assert view["basis"] == basis  # so the page can tell when the list goes stale
+
+
+def test_the_ai_is_asked_for_the_number_of_companies_chosen(site):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    status, _, data = post(site, "/api/onboarding/companies", {"count": 20})
+    assert status == 202 and data["state"] == "done"
+    assert [basis["count"] for basis in site.suggest.calls] == [20]
+    assert data["suggested"]["basis"]["count"] == 20
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["answers"]["company_count"] == 20 and view["basis"]["count"] == 20
+    post(site, "/api/onboarding/companies", {})  # Suggest again without a number: the saved one
+    assert [basis["count"] for basis in site.suggest.calls] == [20, 20]
+
+
+def test_choosing_the_number_of_companies_saves_it_and_stales_the_list(site):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    post(site, "/api/onboarding/companies", {})
+    status, _, view = post(site, "/api/onboarding/company-count", {"count": 35})
+    assert status == 200 and view["answers"]["company_count"] == 35
+    assert view["suggested"]["basis"]["count"] == 100 and view["basis"]["count"] == 35
+    assert len(site.suggest.calls) == 1  # saving the number asks the AI nothing
+
+
+@pytest.mark.parametrize("body", [{"count": 0}, {"count": 101}, {"count": "20"}, {}, [20]])
+def test_a_number_of_companies_outside_1_to_100_is_refused(site, body):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    status, _, data = post(site, "/api/onboarding/company-count", body)
+    assert status == 400 and "1 to 100" in data["error"]
+    if isinstance(body, dict) and body:
+        status, _, data = post(site, "/api/onboarding/companies", body)
+        assert status == 400 and "1 to 100" in data["error"]
+    assert site.suggest.calls == []
+    assert "company_count" not in call(site, "GET", "/api/onboarding")[2]["answers"]
 
 
 def test_custom_fields_get_ai_drafted_titles_once_and_known_fields_need_no_ai(site):
@@ -1907,6 +1944,11 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     labels = dict(onboarding.COMPANY_TYPES)
     assert kw["company_types"] == [("startup", labels["startup"], 67),
                                    ("large", labels["large"], 33)]  # fmt: skip
+    app.suggest(basis | {"count": 20})
+    _, _, kw = asked["companies"]
+    assert kw["limit"] == 20  # only as many as the person chose, split the same way
+    assert kw["company_types"] == [("startup", labels["startup"], 13),
+                                   ("large", labels["large"], 7)]  # fmt: skip
     app.suggest_titles(["Space Tech"])
     app.draft_commute("Boston, MA 02108")
     assert (asked["titles"], asked["commute"]) == (["Space Tech"], "Boston, MA 02108")

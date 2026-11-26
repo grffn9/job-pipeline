@@ -1348,12 +1348,13 @@ def cmd_ui(args) -> int:
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict, own_ai=None) -> list[dict]:
-        mix = onboarding.company_mix(basis["company_types"])
+        count = basis.get("count", onboarding.SUGGEST_TOTAL)  # only as many as they asked for
+        mix = onboarding.company_mix(basis["company_types"], count)
         return llm.suggest_companies(
             basis["fields"],
             basis["titles"],
             own_ai or chain,
-            limit=onboarding.SUGGEST_TOTAL,
+            limit=count,
             company_types=[(value, types.get(value, value), n) for value, n in mix],
             home=basis["home"],
         )

@@ -235,10 +235,46 @@ def test_the_suggestion_basis_is_everything_the_company_list_is_drawn_from():
         "titles": ["Financial Analyst"],
         "company_types": ["startup", "large"],
         "home": "Boston, MA",
+        "count": onboarding.SUGGEST_TOTAL,
     }
     assert onboarding.suggest_basis({}) == {
-        "fields": [], "titles": [], "company_types": [], "home": ""
+        "fields": [], "titles": [], "company_types": [], "home": "", "count": 100
     }  # fmt: skip
+    assert onboarding.suggest_basis({"company_count": 20})["count"] == 20
+
+
+def test_the_companies_screen_offers_1_to_100_companies_to_suggest():
+    assert onboarding.step("companies")["suggest_max"] == onboarding.SUGGEST_TOTAL == 100
+    assert onboarding.check_count(1) == 1 and onboarding.check_count(100) == 100
+
+
+@pytest.mark.parametrize("bad", [0, 101, -5, 2.5, "20", True, None, [20]])
+def test_a_company_count_outside_1_to_100_is_refused(tmp_path, bad):
+    store = Onboarding(tmp_path)
+    with pytest.raises(SurveyError, match="1 to 100"):
+        store.save_count(bad)
+    assert not store.path.exists()
+
+
+def test_the_company_count_is_saved_with_the_answers_and_stales_an_older_list(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    drafted = store.save_suggestions(store.view()["basis"], [{"name": "Fidelity"}])
+    assert drafted["suggested"]["basis"] == drafted["basis"]  # fresh
+    view = store.save_count(20)
+    assert view["answers"]["company_count"] == 20
+    assert view["basis"]["count"] == 20
+    assert view["suggested"]["basis"] != view["basis"]  # drafted for 100: stale now
+    assert Onboarding(tmp_path).view()["basis"]["count"] == 20  # a reload keeps it
+    assert onboarding.next_step(view["answers"]) == "personal"  # not a question of its own
+
+
+def test_a_list_drafted_before_the_count_was_asked_counts_as_100(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    older = {k: v for k, v in store.view()["basis"].items() if k != "count"}
+    view = store.save_suggestions(older, [{"name": "Fidelity"}])
+    assert view["suggested"]["basis"] == view["basis"]  # not stale
 
 
 def test_companies_keep_their_type_and_own_careers_site_but_never_a_job_board():
@@ -667,7 +703,7 @@ def test_company_suggestions_are_kept_with_the_answers_they_came_from(tmp_path):
     basis = {"fields": ["Finance & Banking"], "titles": ["Financial Analyst"]}
     view = store.save_suggestions(basis, [{"name": "Fidelity", "why": "asset manager"}])
     assert view["suggested"] == {
-        "basis": basis,
+        "basis": basis | {"count": onboarding.SUGGEST_TOTAL},  # drafted for the default 100
         "companies": [{"name": "Fidelity", "why": "asset manager"}],
     }
     assert Onboarding(tmp_path).view()["suggested"] == view["suggested"]

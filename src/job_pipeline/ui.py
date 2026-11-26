@@ -874,7 +874,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/onboarding/use-answers":
             self._json(self._use_answers())
         elif path == "/api/onboarding/companies":
-            self._json(self._suggest(), HTTPStatus.ACCEPTED)
+            self._json(self._suggest(body), HTTPStatus.ACCEPTED)
+        elif path == "/api/onboarding/company-count":
+            count = body.get("count") if isinstance(body, dict) else None
+            self._json(self._onboarding().save_count(count))
         elif path == "/api/onboarding/titles":
             self._json(self._titles())
         elif path == "/api/onboarding/commute":
@@ -1022,16 +1025,21 @@ class Handler(BaseHTTPRequestHandler):
         name = unquote(self.headers.get("X-File-Name") or "")
         return self._onboarding().save_file(step_id, name, data)
 
-    def _suggest(self) -> dict:
+    def _suggest(self, body) -> dict:
         """Start asking the AI for companies from the saved fields, job titles, ranked company
         types and home, in the background: it can take minutes, longer than a proxy waits for
         one reply (Cloudflare gives up after 100 seconds), so the page polls _suggestion. A
+        {"count": n} body saves how many to ask for first; without one, the saved number. A
         suggestion already running for this profile carries on instead of starting again."""
         store = self._onboarding()
+        given = isinstance(body, dict) and "count" in body
+        count = survey.check_count(body["count"]) if given else None
         basis = survey.suggest_basis(store.answers())
         if not basis["fields"] or not basis["titles"]:
             raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
         self._need_ai("Suggesting companies")
+        if count is not None:
+            basis = store.save_count(count)["basis"]
         own_ai = self._ws().own_ai
         key = str(store.folder)
         with self.app._drafting_lock:
