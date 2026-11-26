@@ -15,8 +15,8 @@ const state = {
   columns: [],
   jobs: [],
   statuses: [],
-  applyCommand: "",
-  ai: true, // whether this account may use the server's AI account (Apply builds with it)
+  ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
+  ownKey: false, // whether this server can keep the account's own AI key
   sort: null, // {key, dir: 1 | -1}; null = rank order
   query: "",
   statusFilter: new Set(),
@@ -327,7 +327,7 @@ function actionsFor(job) {
         type: "button",
         class: "apply",
         disabled: !job.can_apply || !state.ai,
-        title: why || `Build this job's application packet: ${applyLine([job.id])}`,
+        title: why || "Build this job's application packet",
         text: "Apply",
         onclick: () => applyTo([job]),
       }),
@@ -348,7 +348,11 @@ function actionsFor(job) {
 }
 
 function applyBlocked(job) {
-  if (!state.ai) return "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
+  if (!state.ai) {
+    return state.ownKey
+      ? "Apply needs AI: save your own Anthropic API key in your Profile, or ask the server's owner"
+      : "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
+  }
   if (job.status === "ready") return "Its packet is built: Open it, review it and submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
@@ -443,7 +447,6 @@ function renderStatus() {
     `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
     (picked.length ? ` · ${picked.length} selected` : "") +
     (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "");
-  $("#status-right").textContent = state.applyCommand ? `Apply runs: ${state.applyCommand}` : "";
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
 }
 
@@ -529,17 +532,13 @@ function moveCell(dRow, dCol) {
 
 // --- actions ---
 
-function applyLine(ids) {
-  return state.applyCommand.replace(" ID ", ` ${ids.join(" ")} `).replace(/ ID$/, ` ${ids.join(" ")}`);
-}
-
 async function applyTo(jobs) {
   const ids = jobs.map((j) => j.id);
   const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
   if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
   const ok = window.confirm(
     `Build ${ids.length === 1 ? "an application packet" : `${ids.length} application packets`} for:\n\n` +
-      `${names.join("\n")}\n\nThis runs in the background, one packet at a time:\n${applyLine(ids)}\n\n` +
+      `${names.join("\n")}\n\nThey're built in the background, one packet at a time. ` +
       "Each takes minutes and uses your agent's plan. You review and submit each one yourself.",
   );
   if (!ok) return;
@@ -548,6 +547,7 @@ async function applyTo(jobs) {
     ids.forEach((id) => state.selected.delete(id));
     toast(`Queued run #${run.id} for ${ids.map((id) => `#${id}`).join(", ")}`);
     await refreshRuns();
+    schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
     showError(`Couldn't start apply: ${e.message}`);
   }
@@ -626,7 +626,7 @@ async function refreshScan() {
   renderScanButton();
   if (before === "running" && (next.state === "done" || next.state === "failed")) {
     await loadJobs();
-    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; start it again or check its saved log");
+    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; try it again");
   }
 }
 
@@ -679,17 +679,71 @@ async function loadJobs() {
       columns: data.columns,
       jobs: data.jobs,
       statuses: data.statuses,
-      applyCommand: data.apply_command,
       ai: data.ai !== false,
     });
-    $("#db-path").textContent = data.database;
-    $("#db-path").title = `Job database: ${data.database}`;
     if (first) renderColumnToggles();
     $("#banner").hidden = true;
     renderGrid();
   } catch (e) {
     showError(`Couldn't load jobs: ${e.message}`);
   }
+}
+
+// --- the account's own AI key: sent once when saved, never shown or sent back ---
+
+function showAiKey(view) {
+  state.ownKey = view.available;
+  $("#ai-key").hidden = !view.available;
+  if (!view.available) return;
+  $("#ai-key-status").textContent = view.saved
+    ? "Your own Anthropic API key is saved. Apply, AI-checked scans and setup drafts use it, billed to your Anthropic account. Paste a new key to replace it."
+    : "Apply, AI-checked scans and setup drafts can run on your own Anthropic API key, billed to your Anthropic account. It is stored encrypted and never shown again.";
+  $("#ai-key-remove").hidden = !view.saved;
+  $("#ai-key-save").textContent = view.saved ? "Replace key" : "Save key";
+  const error = $("#ai-key-error");
+  error.textContent = view.error || "";
+  error.hidden = !view.error;
+}
+
+async function loadAiKey() {
+  try {
+    showAiKey(await api("/api/ai-key"));
+  } catch {
+    $("#ai-key").hidden = true;
+  }
+}
+
+async function aiKeyChanged(request, done) {
+  const error = $("#ai-key-error");
+  error.hidden = true;
+  for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = true;
+  try {
+    showAiKey(await request());
+    $("#ai-key-input").value = "";
+    state.ai = (await api("/api/auth/me")).ai !== false;
+    if (state.columns.length) renderGrid();
+    toast(done);
+  } catch (e) {
+    error.textContent = e.message;
+    error.hidden = false;
+  } finally {
+    for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = false;
+  }
+}
+
+function saveAiKey(e) {
+  e.preventDefault();
+  const key = $("#ai-key-input").value.trim();
+  if (!key) {
+    $("#ai-key-error").textContent = "Paste your Anthropic API key first";
+    $("#ai-key-error").hidden = false;
+    return;
+  }
+  aiKeyChanged(() => api("/api/ai-key", { key }), "Saved your AI key");
+}
+
+function removeAiKey() {
+  aiKeyChanged(() => api("/api/ai-key/remove", {}), "Removed your AI key");
 }
 
 async function refreshRuns() {
@@ -729,6 +783,19 @@ function schedulePoll() {
 
 // --- the Runs tab ---
 
+// What a run does, in plain words: "Building packets for #12, #14".
+function runWords(run) {
+  const ids = run.ids.map((id) => `#${id}`).join(", ");
+  const what = run.ids.length === 1 ? "the packet" : "packets";
+  const verb = {
+    queued: `Waiting to build ${what}`,
+    running: `Building ${what}`,
+    done: `Built ${what}`,
+    failed: `Couldn't finish ${what}`,
+  }[run.state];
+  return `${verb} for ${ids}`;
+}
+
 function renderRuns(runs) {
   const list = $("#run-list");
   if (!runs.length) {
@@ -743,7 +810,6 @@ function renderRuns(runs) {
       const meta = [
         run.started ? `started ${clock(run.started)}` : "waiting for the run before it",
         duration(run),
-        run.code !== null && run.code !== undefined ? `exit ${run.code}` : "",
       ].filter(Boolean);
       const pre = el("pre", { class: "log", text: run.output || (run.state === "queued" ? "" : "…") });
       const card = el(
@@ -754,11 +820,10 @@ function renderRuns(runs) {
           {},
           el("span", { class: `badge ${run.state}`, text: label }),
           el("strong", { text: `Run #${run.id}` }),
-          el("code", { text: `job-pipeline ${run.args.join(" ")}` }),
+          el("span", { class: "run-what", text: runWords(run) }),
           el("span", { class: "muted", text: meta.join(" · ") }),
         ),
         run.output || run.state !== "queued" ? pre : null,
-        run.log ? el("p", { class: "muted small", text: `Log: ${run.log}` }) : null,
       );
       return card;
     }),
@@ -821,6 +886,8 @@ function wire() {
   $("#add-job-cancel").addEventListener("click", closeAddJobDialog);
   $("#packet-close").addEventListener("click", closePacket);
   $("#add-job-form").addEventListener("submit", addJob);
+  $("#ai-key-form").addEventListener("submit", saveAiKey);
+  $("#ai-key-remove").addEventListener("click", removeAiKey);
   $("#apply-selected").addEventListener("click", () => {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
   });
@@ -859,11 +926,13 @@ async function start() {
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
     window.jobPipeline = { scanSelected };
+    state.ai = auth.ai !== false;
     showCell();
+    loadAiKey();
     loadJobs();
     Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
   } catch (e) {
-    showToast(`Couldn't open the app: ${e.message}`);
+    showError(`Couldn't open the app: ${e.message}`);
   }
 }
 

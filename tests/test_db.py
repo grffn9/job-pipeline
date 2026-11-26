@@ -334,7 +334,7 @@ VALUES ('ML Engineer', 'Acme', 'https://acme/1', 'ml engineer', 'acme', 'Company
         'cafe notes');
 """
 V2_ONLY = {"workplace", "countries", "pay", "clearance", "variants"}
-NEW_COLUMNS = V2_ONLY | {"form_read", "essays", "packet"}
+NEW_COLUMNS = V2_ONLY | {"form_read", "essays", "packet", "ai_rule"}
 
 
 def v1_db(path, extra=""):
@@ -922,20 +922,63 @@ def test_v3_database_reads_with_no_packet_without_being_written(tmp_path):
     assert version(path) == [(3,)]
 
 
-def test_first_write_upgrades_a_v3_database_to_v4_and_keeps_a_v3_copy(tmp_path):
+def test_first_write_upgrades_a_v3_database_and_keeps_a_v3_copy(tmp_path):
     path = v3_db(tmp_path / "jobs.db")
     day = tmp_path / "backup"
     with JobDB(path, backup_dir=day) as db:
         (row,) = db.list()
         db.update(row["id"], notes="later")
         (row,) = db.list()
-    assert version(path) == [(4,)] == [(SCHEMA_VERSION,)]
+    assert version(path) == [(SCHEMA_VERSION,)]
     assert "packet" in columns(path)
     assert (row["packet"], row["notes"], row["status"]) == ("", "later", "applied")
     (copy,) = day.glob("jobs-*-v3.db")
     assert version(copy) == [(3,)]
     assert "packet" not in columns(copy)
     assert raw(copy, "SELECT notes FROM jobs") == [("cafe notes",)]
+
+
+# --- schema v5: ai_rule ---
+
+
+def v4_db(path):
+    v3_db(path)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "ALTER TABLE jobs ADD COLUMN packet TEXT NOT NULL DEFAULT '';"
+        "UPDATE schema_version SET version = 4;"
+    )
+    conn.close()
+    return path
+
+
+def test_v4_database_reads_with_no_ai_rule_and_upgrades_on_first_write(tmp_path):
+    path = v4_db(tmp_path / "jobs.db")
+    before = path.read_bytes()
+    with JobDB(path, create=False) as db:
+        (row,) = db.list()
+        assert row["ai_rule"] == ""
+    assert path.read_bytes() == before
+    with JobDB(path, backup_dir=tmp_path / "backup") as db:
+        db.set_ai_rule(row["id"], "Do not use AI")
+        assert db.get(row["id"])["ai_rule"] == "Do not use AI"
+    assert version(path) == [(SCHEMA_VERSION,)]
+    (copy,) = (tmp_path / "backup").glob("jobs-*-v4.db")
+    assert "ai_rule" not in columns(copy)
+
+
+def test_set_ai_rule_records_and_clears_the_rule_on_one_row(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer"), make("AI Engineer")], "2026-11-14")
+        ml, ai = sorted(db.list(), key=lambda r: r["id"])
+        db.set_ai_rule(ml["id"], "  Do not use AI\n tools. ")
+        assert db.get(ml["id"])["ai_rule"] == "Do not use AI tools."
+        assert db.get(ml["id"])["status"] == "new"
+        assert db.get(ai["id"]) == ai  # only that row changes
+        db.set_ai_rule(ml["id"], "")
+        assert db.get(ml["id"])["ai_rule"] == ""
+        with pytest.raises(JobNotFound, match="No job with id 999"):
+            db.set_ai_rule(999, "x")
 
 
 # --- get and mark_ready (job-pipeline apply) ---

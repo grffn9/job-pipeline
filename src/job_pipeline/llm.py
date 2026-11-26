@@ -55,6 +55,20 @@ MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", 
 # ANTHROPIC_API_KEY bills that key instead of the subscription, and an agent with tools could
 # read them. The Gemini CLI keeps GEMINI_API_KEY, which it may sign in with.
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY")
+# "1" in a run on a ui account's own key (accounts.Credential): its AI is only the API models
+# that key opens, and the apply agent signs in with it, never with the server's logins.
+OWN_KEY_VAR = "JOB_PIPELINE_OWN_AI_KEY"
+OWN_KEY_VARS = ("ANTHROPIC_API_KEY",)
+
+
+def own_keys(environ=None) -> dict[str, str] | None:
+    """The account's own keys when this run is on them ({var: key}), else None."""
+    env = os.environ if environ is None else environ
+    if (env.get(OWN_KEY_VAR) or "").strip() != "1":
+        return None
+    return {v: (env.get(v) or "").strip() for v in OWN_KEY_VARS}
+
+
 SIGNED_OUT = re.compile(r"/login|not logged in|log ?in (?:again|first|to)|invalid api key", re.I)
 
 
@@ -366,8 +380,62 @@ def _pick(chunk: list[Job], answer) -> Job | None:
     return chunk[n] if n is not None and 0 <= n < len(chunk) else None
 
 
-def classify(jobs: list[Job], backend: Backend | Chain, batch: int = 40) -> list[Job]:
-    """Return the jobs the model accepts, with category/level/reason filled in."""
+_AI_SCREEN = (
+    "You screen job postings for an early-career candidate (new grad, 0-3 years).\n"
+    f"Target roles: {TARGET_ROLES}\n\n"
+    "For each posting below decide:\n"
+    "- match: true only if the job is primarily one of the target roles (hands-on "
+    "building/deploying AI/ML systems). Not pure research scientist PhD roles unless "
+    "applied, not sales/account roles, not generic SWE with no AI/ML focus, not data "
+    "analyst, not hardware unless ML-focused.\n"
+    "- level: 'entry' (new grad / 0-2 yrs / I / Associate), 'mid' (II / 2-4 yrs, or "
+    "unlabelled), 'senior' (5+ yrs, senior/staff/lead), 'intern'.\n"
+    f"- category: one of {list(CATEGORIES)}.\n"
+    "- reason: under 12 words.\n\n"
+    'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
+    '"category": "FDE", "reason": "..."}]\n\n'
+)
+
+
+def _roles(target: match.Target) -> str:
+    return "; ".join(one_line(t) for t in target.titles)
+
+
+def _level_wanted(target: match.Target) -> str:
+    return match.LEVEL_TEXT.get(target.level, "an entry or mid-level role (0-3 years)")
+
+
+def _target_screen(target: match.Target) -> str:
+    """The classify instructions for the roles and level a setup survey asks for."""
+    return (
+        f"You screen job postings for a candidate looking for {_level_wanted(target)}.\n"
+        f"Target roles: {_roles(target)}\n\n"
+        "For each posting below decide:\n"
+        "- match: true only if the job is primarily one of the target roles or a role very "
+        "close to one (the same work under another name), not one that only shares a word.\n"
+        "- level: 'intern' (internship / co-op), 'entry' (new grad / 0-2 yrs / I / "
+        "Associate), 'mid' (II / 2-5 yrs, or unlabelled), 'senior' (5+ yrs, senior/staff/"
+        "principal), 'lead' (lead, people manager, director or above).\n"
+        "- category: the target role it fits best, written exactly as listed above, or "
+        "'Similar'.\n"
+        "- reason: under 12 words.\n\n"
+        'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
+        f'"category": "{one_line(target.titles[0])}", "reason": "..."}}]\n\n'
+    )
+
+
+def classify(
+    jobs: list[Job],
+    backend: Backend | Chain,
+    batch: int = 40,
+    target: match.Target | None = None,
+) -> list[Job]:
+    """Return the jobs the model accepts, with category/level/reason filled in. Without a
+    target it looks for today's AI/ML roles at entry or mid level; with one, for the setup
+    survey's job titles at its level (a match's category is the survey title it fits)."""
+    screen = _AI_SCREEN if target is None else _target_screen(target)
+    wanted = match.ACCEPTED_LEVELS[""] if target is None else target.accepted_levels
+    titles = {} if target is None else {one_line(t).lower(): t for t in target.titles}
     kept: list[Job] = []
     for i in range(0, len(jobs), batch):
         chunk = jobs[i : i + batch]
@@ -376,20 +444,9 @@ def classify(jobs: list[Job], backend: Backend | Chain, batch: int = 40) -> list
             snippet = re.sub(r"\s+", " ", j.description)[:350]
             lines.append(f"{n} | {j.company} | {j.title} | {j.location} | {snippet}")
         prompt = (
-            "You screen job postings for an early-career candidate (new grad, 0-3 years).\n"
-            f"Target roles: {TARGET_ROLES}\n\n"
-            "For each posting below decide:\n"
-            "- match: true only if the job is primarily one of the target roles (hands-on "
-            "building/deploying AI/ML systems). Not pure research scientist PhD roles unless "
-            "applied, not sales/account roles, not generic SWE with no AI/ML focus, not data "
-            "analyst, not hardware unless ML-focused.\n"
-            "- level: 'entry' (new grad / 0-2 yrs / I / Associate), 'mid' (II / 2-4 yrs, or "
-            "unlabelled), 'senior' (5+ yrs, senior/staff/lead), 'intern'.\n"
-            f"- category: one of {list(CATEGORIES)}.\n"
-            "- reason: under 12 words.\n\n"
-            'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
-            '"category": "FDE", "reason": "..."}]\n\n'
-            "Postings (id | company | title | location | description start):\n" + "\n".join(lines)
+            screen
+            + "Postings (id | company | title | location | description start):\n"
+            + "\n".join(lines)
         )
         verdicts = extract_json(backend.run(prompt, task="classify"))
         if isinstance(verdicts, dict):
@@ -399,9 +456,13 @@ def classify(jobs: list[Job], backend: Backend | Chain, batch: int = 40) -> list
             if job is None:
                 continue
             job.level = str(v.get("level", "")).lower()
-            job.category = v.get("category") if v.get("category") in CATEGORIES else "Similar"
+            category = v.get("category")
+            if target is None:
+                job.category = category if category in CATEGORIES else "Similar"
+            else:
+                job.category = titles.get(one_line(str(category or "")).lower(), "Similar")
             job.reason = str(v.get("reason", ""))
-            if v.get("match") and job.level in ("entry", "mid"):
+            if v.get("match") and job.level in wanted:
                 kept.append(job)
     return kept
 
@@ -480,21 +541,40 @@ def enrich(jobs: list[Job], backend: Backend | Chain, batch: int = 5) -> None:
                 job.clearance = answer
 
 
+_AI_SEARCH = (
+    f"Look for roles matching: {TARGET_ROLES}\n"
+    "Search the site for keywords such as: forward deployed, machine learning, AI engineer, "
+    "applied AI, ML engineer, LLM, generative AI, AI automation. "
+)
+_AI_LEVELS = (
+    "Include entry and mid level; skip internships and senior/staff/principal/lead/manager roles."
+)
+
+
 def scan_site(
-    company: str, careers_url: str, backend: Backend | Chain, hint: str = ""
+    company: str,
+    careers_url: str,
+    backend: Backend | Chain,
+    hint: str = "",
+    target: match.Target | None = None,
 ) -> list[Job]:
-    """Have the model browse a careers site and list candidate postings."""
+    """Have the model browse a careers site and list candidate postings: today's AI/ML roles,
+    or with a target the setup survey's job titles at its level."""
+    search, levels = _AI_SEARCH, _AI_LEVELS
+    if target is not None:
+        search = (
+            f"Look for roles matching: {_roles(target)}, and roles very close to them.\n"
+            "Search the site for those job titles. "
+        )
+        levels = f"Only include postings that suit {_level_wanted(target)}."
     prompt = (
         f"Find open job postings at {company} on its official careers site: {careers_url}\n"
         f"{hint}\n"
-        f"Look for roles matching: {TARGET_ROLES}\n"
-        "Search the site for keywords such as: forward deployed, machine learning, AI engineer, "
-        "applied AI, ML engineer, LLM, generative AI, AI automation. Use the site's own search "
-        "or job-search URLs; you may also use web search restricted to the company's careers "
-        "domain. Only include postings you actually saw on the company's careers site or its "
-        "ATS, with a direct link to the posting there, never a LinkedIn, Indeed or other job "
-        "board link. Include entry and mid level; skip internships "
-        "and senior/staff/principal/lead/manager roles. Return at most 40.\n\n"
+        + search
+        + "Use the site's own search or job-search URLs; you may also use web search "
+        "restricted to the company's careers domain. Only include postings you actually saw "
+        "on the company's careers site or its ATS, with a direct link to the posting there, "
+        f"never a LinkedIn, Indeed or other job board link. {levels} Return at most 40.\n\n"
         "For each posting also give:\n"
         '- workplace: "remote", "hybrid" or "onsite" as the posting states it, else "".\n'
         '- pay: the stated base pay range as {"min": 120000, "max": 150000, "currency": "USD", '

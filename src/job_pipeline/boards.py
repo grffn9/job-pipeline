@@ -187,9 +187,10 @@ def _with_company(text: str, name: str) -> str:
 
 
 class Finder:
-    """A Pull's per-company step: the company's board from sources.yaml, or, when it has none
-    and propose is given (an account that may use AI), one the agent finds, probed and saved.
-    The files are read on every company, so a board another account saved is seen."""
+    """A Pull's first step for a company: its board from sources.yaml, or, when it has none
+    and propose is given and can_propose() says the account may use AI now, one the agent
+    finds, probed and saved. A board found this way is "done" with "found" saying what was
+    found. The files are read on every company, so a board another account saved is seen."""
 
     def __init__(
         self,
@@ -198,17 +199,20 @@ class Finder:
         propose: Propose | None,
         boards: Mapping[str, Source] | None = None,
         careers: Callable[[str], str] | None = None,
+        can_propose: Callable[[], bool] | None = None,
     ):
         self.sources, self.companies, self.propose = Path(sources), Path(companies), propose
         self.boards = boards if boards is not None else registry()
         self.careers = careers or (lambda name: "")
+        self.can_propose = can_propose or (lambda: True)
 
     def _on_file(self) -> dict[str, dict]:
         return load_sources(self.sources) if self.sources.exists() else {}
 
     def __call__(self, company: str) -> dict:
         on_file = self._on_file()
-        if company.lower() in {k.lower() for k in on_file} or self.propose is None:
+        known = company.lower() in {k.lower() for k in on_file}
+        if known or self.propose is None or not self.can_propose():
             return onboarding.board_finder(on_file)(company)
         try:
             answer = self.propose(company, self.careers(company) or "")
@@ -222,7 +226,7 @@ class Finder:
             return _row("skipped", "no job board found" + (f": {note}" if note else ""))
         source = entry["source"]
         if source == "llm":
-            found = "found its careers site, which the AI reads: ready to scan"
+            found = "found its careers site, which the AI reads"
         else:
             try:
                 count = probe(entry, self.boards)
@@ -233,13 +237,13 @@ class Finder:
             if not count:
                 return _row("failed", f"the {source} job board it found lists no postings: "
                             "not saved")  # fmt: skip
-            found = f"found its {source} job board ({count} postings): ready to scan"
+            found = f"found its {source} job board ({count} postings)"
         try:
             self._save(company, entry, note)
         except (OSError, BoardError, yaml.YAMLError) as e:
             what = "careers site" if source == "llm" else f"{source} job board"
             return _row("failed", f"found its {what} but couldn't save it: {e}")
-        return _row("done", found, source)
+        return _row("done", f"{found}: ready to scan", source) | {"found": found}
 
     def _save(self, name: str, entry: dict, note: str) -> None:
         with _SAVING:

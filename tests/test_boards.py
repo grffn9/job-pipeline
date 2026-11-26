@@ -104,6 +104,17 @@ def test_without_an_agent_a_missing_company_is_only_reported(files):
     assert unchanged(files)
 
 
+def test_an_account_that_may_not_use_ai_now_is_only_reported(files):
+    sources, companies = files
+    agent, allowed = FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}), []
+    find = boards.Finder(sources, companies, agent, boards={"fakeboard": FakeBoard().source},
+                         can_propose=lambda: bool(allowed))  # fmt: skip
+    assert find("Globex")["message"] == "no job board on file yet"
+    assert agent.asked == [] and unchanged(files)
+    allowed.append(True)  # say the account saved its own AI key since
+    assert find("Globex")["state"] == "done" and agent.asked == [("Globex", "")]
+
+
 # --- found: a supported board that answers ---
 
 
@@ -115,6 +126,7 @@ def test_a_board_the_agent_finds_is_probed_then_saved_with_its_note(files):
     assert find("Globex") == {
         "state": "done", "source": "fakeboard", "jobs": None,
         "message": "found its fakeboard job board (7 postings): ready to scan",
+        "found": "found its fakeboard job board (7 postings)",
     }  # fmt: skip
     assert agent.asked == [("Globex", "https://globex.com/careers")]
     assert board.asked == [({"slug": "globex"}, [])]  # the way probe asks it
@@ -182,6 +194,7 @@ def test_a_careers_site_read_by_ai_is_saved_with_its_hint(files):
     assert finder(files, agent, board)("Globex") == {
         "state": "done", "source": "llm", "jobs": None,
         "message": "found its careers site, which the AI reads: ready to scan",
+        "found": "found its careers site, which the AI reads",
     }  # fmt: skip
     assert board.asked == []
     assert load_sources(files[0])["Globex"] == {

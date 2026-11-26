@@ -23,7 +23,6 @@
     unusedPriorities: [], // ranked priorities that don't rank jobs yet
     profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
-    folder: "",
     index: 0, // the screen shown: a step's index, or steps.length for the summary
     editing: false, // came from the summary's Edit: go back there after saving
     screen: null, // the shown question's {body, value(), valid(), save()?}
@@ -49,7 +48,6 @@
       unusedPriorities: view.unused_priorities || [],
       profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
-      folder: view.folder || "",
     });
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
   }
@@ -606,10 +604,18 @@
   function rankScreen(step, answer) {
     const labels = Object.fromEntries(step.options.map((o) => [o.value, o.label]));
     const values = step.options.map((o) => o.value);
-    let order =
-      Array.isArray(answer) && answer.length === values.length && answer.every((v) => v in labels)
-        ? [...answer]
-        : values;
+    // A step with a min lets options be switched off ("not interested"): its answer lists only
+    // the ones left on, so an older answer that lists every option means all on.
+    const canLeaveOut = step.min !== undefined;
+    const fits =
+      Array.isArray(answer) &&
+      answer.every((v) => v in labels) &&
+      new Set(answer).size === answer.length &&
+      (canLeaveOut ? answer.length >= step.min : answer.length === values.length);
+    let order = fits ? [...answer, ...values.filter((v) => !answer.includes(v))] : values;
+    const off = new Set(fits ? values.filter((v) => !answer.includes(v)) : []);
+    const kept = () => order.filter((v) => !off.has(v));
+    let toggles = {}; // value -> its "not interested" switch, as last drawn
     let dragging = null;
     const list = el("ol", { class: "rank-list", "aria-label": `${step.label}, most important first` });
 
@@ -624,13 +630,23 @@
       }
     }
 
+    function toggle(value) {
+      if (off.has(value)) off.delete(value);
+      else if (kept().length > step.min) off.add(value);
+      draw();
+      toggles[value].focus(); // the drawn item's switch, now saying the opposite
+    }
+
     function draw() {
+      const onList = kept();
+      toggles = {};
       list.replaceChildren(
         ...order.map((value, i) => {
+          const isOff = off.has(value);
           const item = el(
             "li",
             {
-              class: "rank-item",
+              class: isOff ? "rank-item off" : "rank-item",
               draggable: "true",
               ondragstart: (e) => {
                 dragging = i;
@@ -654,8 +670,19 @@
               },
             },
             el("span", { class: "rank-handle", "aria-hidden": "true", text: "⠿" }),
-            el("span", { class: "rank-num", text: String(i + 1) }),
+            el("span", { class: "rank-num", text: isOff ? "–" : String(onList.indexOf(value) + 1) }),
             el("span", { class: "rank-label", text: labels[value] }),
+            canLeaveOut
+              ? (toggles[value] = el("button", {
+                  type: "button",
+                  class: "rank-toggle",
+                  "aria-label": isOff ? `Include ${labels[value]}` : `Not interested in ${labels[value]}`,
+                  title: isOff ? "Include this again" : "Leave this out",
+                  disabled: !isOff && onList.length <= step.min,
+                  text: isOff ? "Include" : "Not interested",
+                  onclick: () => toggle(value),
+                }))
+              : null,
             el("button", {
               type: "button",
               class: "rank-move",
@@ -684,8 +711,8 @@
     if (step.pull) startPull(); // the companies are picked: pull their jobs meanwhile
     return {
       body: el("div", { class: "rank" }, list, step.pull ? pullPanel() : null),
-      value: () => order,
-      valid: () => true,
+      value: () => kept(),
+      valid: () => !canLeaveOut || kept().length >= step.min,
     };
   }
 
@@ -758,7 +785,7 @@
       ),
       el("p", {
         class: "muted small",
-        text: "This first version finds each company's job board, with an AI looking up any we don't know yet; reading its jobs comes when the pull is linked to scanning.",
+        text: "Each company's jobs that match your job titles and level go straight into your Jobs tab. An AI looks up the job board of any company we don't know yet; a company it can't find one for is skipped.",
       }),
     );
   }
@@ -928,8 +955,12 @@
         );
       case "text":
         return v || "Nothing added";
-      case "rank":
-        return v.map((x, i) => `${i + 1}. ${(step.options.find((o) => o.value === x) || { label: x }).label}`).join("  ");
+      case "rank": {
+        const label = (x) => (step.options.find((o) => o.value === x) || { label: x }).label;
+        const left = step.min === undefined ? [] : step.options.filter((o) => !v.includes(o.value));
+        const ranked = v.map((x, i) => `${i + 1}. ${label(x)}`).join("  ");
+        return left.length ? `${ranked}  · Not interested: ${left.map((o) => o.label).join(", ")}` : ranked;
+      }
     }
     return String(v);
   }
@@ -966,7 +997,7 @@
         class: "survey-help",
         text: missing.length
           ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
-          : `Your answers are saved in ${survey.folder || "the onboarding folder"}. Edit any of them below.`,
+          : "Your answers are saved. Edit any of them below.",
       }),
       missing.length ? null : profileNote(),
       el(
