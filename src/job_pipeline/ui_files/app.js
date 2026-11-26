@@ -13,7 +13,6 @@ const DATES = new Set(["submitted", "interview"]);
 const EDIT_HINT = "Double-click or press Enter to edit";
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
-const LOCKED_TITLE = "Finish your profile first";
 
 const state = {
   columns: [],
@@ -34,7 +33,8 @@ const state = {
   cell: null, // {id, key}: the selected cell
   visible: [], // jobs shown, in order
   shown: [], // columns shown, in order
-  locked: true, // only Profile opens until the profile is set up (onboarding.js unlocks it)
+  locked: true, // only Profile shows until the profile is set up (onboarding.js unlocks it)
+  hasData: false, // the account has something for Download my data (the jobs view's has_data)
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -758,7 +758,9 @@ async function loadJobs() {
       jobs: data.jobs,
       statuses: data.statuses,
       ai: data.ai !== false,
+      hasData: data.has_data === true,
     });
+    showDownload();
     if (first) renderColumnToggles();
     $("#banner").hidden = true;
     renderGrid();
@@ -922,17 +924,22 @@ function showTab(name) {
   }
 }
 
-// Lock every tab but Profile (back to it), or unlock them all. onboarding.js calls this with
-// whether the profile is set up; the page starts locked, so Jobs never shows before it is.
+// Hide every tab but Profile (back to it), or show them all. onboarding.js calls this with
+// whether the profile is set up; the page starts locked, so Jobs and Runs never show before it
+// is: not even their tab buttons.
 function lockTabs(locked) {
   state.locked = locked;
   for (const button of document.querySelectorAll("[role=tab]")) {
-    const off = locked && button.dataset.tab !== "setup";
-    button.disabled = off;
-    if (off) button.title = LOCKED_TITLE;
-    else button.removeAttribute("title");
+    button.hidden = locked && button.dataset.tab !== "setup";
   }
+  showDownload();
   if (locked) showTab("setup");
+}
+
+// Download my data shows once the profile is set up and the account has something to put in
+// the zip (the server says which in the jobs view's has_data).
+function showDownload() {
+  $("#download-data").hidden = state.locked || !state.hasData;
 }
 
 // The setup survey's company pull, still adding jobs: onboarding.js hands over each snapshot

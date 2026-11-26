@@ -14,21 +14,20 @@
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
-      <!-- Jobs and Runs stay locked until the profile is set up: onboarding.js unlocks them. -->
+      <!-- Jobs and Runs stay hidden until the profile is set up: onboarding.js shows them. -->
       <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="true">
         Profile <span class="count" id="setup-count"></span>
       </button>
-      <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false"
-              disabled title="Finish your profile first">
+      <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false" hidden>
         Jobs <span class="count" id="jobs-count"></span>
       </button>
-      <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false"
-              disabled title="Finish your profile first">
+      <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false" hidden>
         Runs <span class="count" id="runs-count"></span>
       </button>
     </nav>
     <span class="db" id="signed-in-email"></span>
-    <a class="db" href="/api/export" download>Download my data</a>
+    <!-- Shown once the profile is set up and there is data to download (app.js showDownload). -->
+    <a class="db" id="download-data" href="/api/export" download hidden>Download my data</a>
     <a class="db" href="/cdn-cgi/access/logout">Sign out</a>
   </header>
 
@@ -40,7 +39,7 @@
   <main>
     <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup">
       <div class="survey" id="survey">
-        <div class="survey-progress">
+        <div class="survey-progress" id="survey-progress">
           <div class="survey-bar" role="progressbar" aria-label="Setup progress" id="survey-bar"
                aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>
           <span class="muted small" id="survey-count"></span>

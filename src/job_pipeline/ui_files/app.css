@@ -1485,6 +1485,24 @@ button.link:hover:not(:disabled) {
   background: var(--s-ready-bg);
 }
 
+/* An answer open for editing on the profile page: its editor takes the row's full width. */
+.summary > div.editing {
+  grid-template-columns: 1fr;
+  gap: 8px;
+  background: var(--panel);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.summary-editor-q {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.summary-editor .survey-body {
+  margin: 10px 0;
+}
+
 .summary dt {
   color: var(--muted);
   font-size: 13px;

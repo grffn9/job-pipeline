@@ -291,3 +291,31 @@ def test_only_the_tracking_columns_open_an_editor():
     )
     assert shown["noEditor"] == ["#12 company"]
     assert updates(shown) == []
+
+
+# --- what shows before the profile is set up ---
+
+
+def test_only_the_profile_tab_shows_until_the_profile_is_set_up():
+    shown = run_page(views([job(1)]), actions=["lock"])
+    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False}
+    assert shown["download"] is False
+
+
+def test_jobs_runs_and_the_download_show_once_the_profile_is_set_up():
+    shown = run_page(views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)},
+                     actions=["unlock"])  # fmt: skip
+    assert shown["tabs"] == {"setup": True, "jobs": True, "runs": True}
+    assert shown["download"] is True
+
+
+def test_the_download_stays_hidden_while_there_is_no_data_to_download():
+    shown = run_page(views([]) | {"/api/jobs": jobs_view([], has_data=False)}, actions=["unlock"])
+    assert shown["tabs"]["jobs"] is True and shown["download"] is False
+
+
+def test_locking_again_hides_jobs_runs_and_the_download():
+    view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
+    shown = run_page(view, actions=["unlock", "lock"])
+    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False}
+    assert shown["download"] is False

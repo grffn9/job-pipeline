@@ -23,8 +23,10 @@
     unusedPriorities: [], // ranked priorities that don't rank jobs yet
     profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
-    index: 0, // the screen shown: a step's index, or steps.length for the summary
-    editing: false, // came from the summary's Edit: go back there after saving
+    next: null, // the first question still needed, as the server says: null once set up
+    index: 0, // the screen shown: a step's index, or steps.length for the profile page
+    editing: null, // the step whose answer is open for editing on the profile page
+    labelId: "survey-q", // the id of the heading that names the shown question
     screen: null, // the shown question's {body, value(), valid(), save()?}
     busy: false,
     pull: null,
@@ -49,6 +51,7 @@
       unusedPriorities: view.unused_priorities || [],
       profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
+      next: "next" in view ? view.next : survey.next,
       letterDrafted: !!view.letter_drafted,
     });
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
@@ -266,7 +269,7 @@
     function draw() {
       const chips = el(
         "div",
-        { class: "opts", role: "group", "aria-labelledby": "survey-q" },
+        { class: "opts", role: "group", "aria-labelledby": survey.labelId },
         offered().map((o) => {
           const button = option(o, has(o), () => toggle(button, o));
           return button;
@@ -332,7 +335,7 @@
     let chosen = typeof answer === "string" ? answer : null;
     const box = el(
       "div",
-      { class: "opts column", role: "radiogroup", "aria-labelledby": "survey-q" },
+      { class: "opts column", role: "radiogroup", "aria-labelledby": survey.labelId },
       step.options.map((o) =>
         el("button", {
           type: "button",
@@ -794,7 +797,7 @@
       rows: 6,
       maxlength: max,
       placeholder: step.placeholder || "",
-      "aria-labelledby": "survey-q",
+      "aria-labelledby": survey.labelId,
       oninput: (e) => {
         text = e.target.value;
         counter.textContent = `${text.length} / ${max}`;
@@ -948,7 +951,7 @@
       ),
       el("p", {
         class: "muted small",
-        text: "Each company's jobs that match your job titles and level go straight into your Jobs tab. An AI looks up the job board of any company we don't know yet; a company it can't find one for is skipped.",
+        text: "Each company's jobs that match your job titles and level are saved to your job list. An AI looks up the job board of any company we don't know yet; a company it can't find one for is skipped.",
       }),
     );
   }
@@ -1254,8 +1257,54 @@
     );
   }
 
+  // One answer open for editing in its row: the question's own screen, with Save and Cancel
+  // (and Skip for a question that can be skipped). The profile page stays as it is around it.
+  function editorForm(step) {
+    survey.labelId = "survey-edit-q";
+    survey.screen = SCREENS[step.kind](step, survey.answers[step.id]);
+    const skip = step.optional
+      ? el("button", { type: "button", class: "link", text: step.skip_label || "Skip", onclick: skipStep })
+      : null;
+    return el(
+      "form",
+      {
+        class: "summary-editor",
+        novalidate: true,
+        onsubmit: (e) => {
+          e.preventDefault();
+          submitStep();
+        },
+      },
+      el("p", { class: "summary-editor-q", id: "survey-edit-q", tabindex: "-1", text: step.question }),
+      step.help ? el("p", { class: "survey-help", text: step.help }) : null,
+      el("div", { class: "survey-body" }, survey.screen.body),
+      el("p", { class: "survey-error", id: "survey-error", role: "alert", hidden: true }),
+      el(
+        "div",
+        { class: "survey-nav" },
+        el("button", {
+          type: "button",
+          text: "Cancel",
+          "aria-label": `Cancel editing ${step.label}`,
+          onclick: closeEditor,
+        }),
+        el("span", { class: "spacer" }),
+        skip,
+        el("button", {
+          type: "submit",
+          class: "primary",
+          id: "survey-next",
+          text: "Save",
+          "aria-label": `Save ${step.label}`,
+        }),
+      ),
+    );
+  }
+
   function summaryRow(step) {
-    const i = survey.steps.indexOf(step);
+    if (survey.editing === step.id) {
+      return el("div", { class: "editing" }, el("dt", { text: step.label }), el("dd", {}, editorForm(step)));
+    }
     const verb = answered(step) ? "Edit" : "Answer";
     return el(
       "div",
@@ -1265,14 +1314,24 @@
       el("button", {
         type: "button",
         class: "link",
+        id: `edit-${step.id}`,
         text: verb,
         "aria-label": `${verb} ${step.label}`,
-        onclick: () => {
-          survey.editing = true;
-          go(i);
-        },
+        onclick: () => openEditor(step.id),
       }),
     );
+  }
+
+  function openEditor(stepId) {
+    if (survey.busy) return;
+    survey.editing = stepId;
+    render("#survey-edit-q");
+  }
+
+  function closeEditor() {
+    const stepId = survey.editing;
+    survey.editing = null;
+    render(stepId ? `#edit-${stepId}` : null);
   }
 
   // Every step under its section heading, in the sections' order, then any step none names.
@@ -1349,41 +1408,33 @@
     return el("div", { class: "profile-note" }, lines.map((text) => el("p", { class: "survey-help", text })), button);
   }
 
-  function summaryCard() {
-    const missing = survey.steps.filter((s) => !answered(s));
+  // The Profile tab once it is set up: every answer on one page, each edited in place. The
+  // questions are never walked through again.
+  function profileCard() {
+    const editing = survey.steps.find((s) => s.id === survey.editing);
     survey.screen = null;
+    survey.labelId = "survey-q";
+    const sections = summarySections(); // builds the open editor, if any
     const card = el(
       "div",
-      { class: "survey-card" },
-      el("p", { class: "survey-kicker", text: "Summary" }),
-      el("h1", { class: "survey-q", id: "survey-q", tabindex: "-1", text: missing.length ? "Almost there" : "You're all set" }),
-      el("p", {
-        class: "survey-help",
-        text: missing.length
-          ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
-          : "Your answers are saved. Edit any of them below.",
-      }),
-      missing.length ? null : profileNote(),
+      { class: "survey-card profile" },
+      el("h1", { class: "survey-q", id: "survey-q", tabindex: "-1", text: "Your profile" }),
+      el("p", { class: "survey-help", text: "Your answers are saved. Edit any of them here." }),
+      profileNote(),
       overview(),
-      summarySections(),
+      sections,
       commutePanel(),
-      pullPanel(),
-      el(
-        "div",
-        { class: "survey-nav" },
-        el("button", { type: "button", text: "Back", onclick: () => go(survey.steps.length - 1) }),
-        el("span", { class: "spacer" }),
-        el("button", {
-          type: "button",
-          class: "primary",
-          text: "Go to Jobs",
-          disabled: missing.length > 0,
-          title: missing.length ? "Finish your profile first" : null,
-          onclick: () => showTab("jobs"),
-        }),
-      ),
+      editing && editing.pull ? null : pullPanel(), // the open editor shows the pull itself
+      survey.complete
+        ? el(
+            "div",
+            { class: "survey-nav" },
+            el("span", { class: "spacer" }),
+            el("button", { type: "button", class: "primary", text: "Go to Jobs", onclick: () => showTab("jobs") }),
+          )
+        : null,
     );
-    showPull();
+    if (!(editing && editing.pull)) showPull();
     return card;
   }
 
@@ -1392,13 +1443,14 @@
   function questionCard(step) {
     const i = survey.index;
     const total = survey.steps.length;
+    survey.labelId = "survey-q";
     survey.screen = SCREENS[step.kind](step, survey.answers[step.id]);
     const back = el("button", {
       type: "button",
       id: "survey-back",
-      text: survey.editing ? "Back to summary" : "Back",
-      disabled: i === 0 && !survey.editing,
-      onclick: () => (survey.editing ? finishEdit() : go(i - 1)),
+      text: "Back",
+      disabled: i === 0,
+      onclick: () => go(i - 1),
     });
     const skip = step.optional
       ? el("button", { type: "button", class: "link", text: step.skip_label || "Skip", onclick: skipStep })
@@ -1407,7 +1459,7 @@
       type: "submit",
       class: "primary",
       id: "survey-next",
-      text: survey.editing ? "Save" : i === total - 1 ? "Finish" : "Next",
+      text: i === total - 1 ? "Finish" : "Next",
     });
     return el(
       "form",
@@ -1429,41 +1481,58 @@
     );
   }
 
-  function render() {
+  // Draw the shown screen: the questions one at a time while the profile is being set up, the
+  // profile page once it is. focus names what gets the focus (the page stays where it was
+  // scrolled); without it the screen's heading does and the page goes back to its top.
+  function render(focus = null) {
     const total = survey.steps.length;
     const done = survey.steps.filter(answered).length;
     const pct = total ? Math.round((100 * done) / total) : 0;
+    const atProfile = survey.index >= total;
     $("#survey-bar span").style.width = `${pct}%`;
     $("#survey-bar").setAttribute("aria-valuenow", String(pct));
     $("#survey-count").textContent = total ? `${done} of ${total} answered` : "";
     $("#setup-count").textContent = survey.complete || !total ? "" : `${done}/${total}`;
+    const progress = $("#survey-progress");
+    if (progress) progress.hidden = atProfile; // no question count on the profile page
     clearTimeout(survey.commuteTimer); // a running pull's poll carries on: it feeds the Jobs tab
     survey.pullBox = null;
     survey.commuteBox = null;
-    const atSummary = survey.index >= total;
-    $("#survey-stage").replaceChildren(atSummary ? summaryCard() : questionCard(survey.steps[survey.index]));
+    $("#survey-stage").replaceChildren(atProfile ? profileCard() : questionCard(survey.steps[survey.index]));
     refreshNext();
-    $("#survey-q").focus({ preventScroll: true });
-    $("#survey").scrollTop = 0;
+    const target = (focus && $(focus)) || $("#survey-q");
+    if (target) target.focus({ preventScroll: true });
+    if (!focus) $("#survey").scrollTop = 0;
   }
 
+  // Show the question at index, or the profile page once the profile is set up: a finished
+  // profile is edited in place, never walked through again.
   function go(index) {
-    survey.index = Math.max(0, Math.min(index, survey.steps.length));
+    const total = survey.steps.length;
+    survey.index = survey.complete ? total : Math.max(0, Math.min(index, total));
     render();
   }
 
-  function finishEdit() {
-    survey.editing = false;
-    go(survey.steps.length);
+  // On from the question just answered: the next one, or after the last one the first still
+  // needed (one added since the person started), or the profile page once it is set up.
+  function advance() {
+    const total = survey.steps.length;
+    if (survey.complete || survey.index + 1 < total) {
+      go(survey.index + 1);
+      return;
+    }
+    const needed = survey.steps.findIndex((s) => s.id === survey.next);
+    go(needed >= 0 ? needed : total);
   }
 
-  function advance() {
-    if (survey.editing) finishEdit();
-    else go(survey.index + 1);
+  // The question being answered: the one open on the profile page, else the one shown.
+  function currentStep() {
+    if (survey.editing) return survey.steps.find((s) => s.id === survey.editing);
+    return survey.steps[survey.index];
   }
 
   async function submitStep() {
-    const step = survey.steps[survey.index];
+    const step = currentStep();
     if (!step || !survey.screen || survey.busy || !survey.screen.valid()) return;
     survey.busy = true;
     refreshNext();
@@ -1475,12 +1544,15 @@
         : await api("/api/onboarding/answer", { step: step.id, value: survey.screen.value() });
       applyView(view);
       if (survey.complete && !survey.editing && window.jobPipeline) {
-        // The company list was already saved, so the server can now run the real scan.  It
-        // continues in the background while the summary stays available for review.
+        // The last question set the profile up and the company list is saved, so the server
+        // can now run the real scan. It continues in the background. The jobs view is read
+        // again for the answers now saved (Download my data has something to take).
         window.jobPipeline.scanSelected().catch(() => {});
+        if (window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
       }
       survey.busy = false;
-      advance();
+      if (survey.editing) closeEditor();
+      else advance();
     } catch (e) {
       survey.busy = false;
       showStepError(`Couldn't save this answer: ${e.message}`);
@@ -1489,13 +1561,14 @@
   }
 
   async function skipStep() {
-    const step = survey.steps[survey.index];
+    const step = currentStep();
     if (!step || survey.busy) return;
     survey.busy = true;
     try {
       applyView(await api("/api/onboarding/skip", { step: step.id }));
       survey.busy = false;
-      advance();
+      if (survey.editing) closeEditor();
+      else advance();
     } catch (e) {
       survey.busy = false;
       showStepError(`Couldn't skip this question: ${e.message}`);
@@ -1507,12 +1580,12 @@
       const view = await api("/api/onboarding");
       applyView(view);
       const next = survey.steps.findIndex((s) => s.id === view.next);
-      survey.index = next >= 0 ? next : survey.steps.length;
+      survey.index = next >= 0 && !view.complete ? next : survey.steps.length;
       if (window.lockTabs) window.lockTabs(!view.complete); // only Profile until it is set up
       if (view.complete && window.showTab) window.showTab("jobs");
       render();
     } catch (e) {
-      if (window.lockTabs) window.lockTabs(false); // the survey can't load: don't trap the page
+      // Jobs and Runs stay hidden: they only ever show once the profile is known to be set up.
       $("#survey-stage").replaceChildren(
         el("p", { class: "survey-warn", role: "alert", text: `Couldn't load the setup questions: ${e.message}` }),
       );

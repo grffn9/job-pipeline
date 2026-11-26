@@ -191,6 +191,8 @@ async function main() {
     return { ok: true, status: 200, json: async () => views[path] || {} };
   };
   node("banner").hidden = true; // as in index.html
+  node("download-data").hidden = true;
+  for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
   const store = new Map();
   const window = {
     confirm: (text) => {
@@ -225,6 +227,8 @@ async function main() {
       querySelector("#apply-selected").fire("click");
     } else if (typeof action === "string" && action.startsWith("pull:")) {
       window.showPullProgress(JSON.parse(action.slice("pull:".length)));
+    } else if (action === "lock" || action === "unlock") {
+      window.lockTabs(action === "lock");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
     } else if (action.click) {
@@ -260,6 +264,8 @@ async function main() {
       confirms,
       calls,
       noEditor,
+      tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
+      download: !querySelector("#download-data").hidden,
     }),
   );
 }

@@ -197,6 +197,23 @@ def packet_files(folder: Path) -> list[str]:
 # --- the account's own data, to take away ---
 
 
+def _packet_folders(applications: Path) -> list[Path]:
+    """The account's packet folders, by name: no links and no dot folders."""
+    packets = Path(applications)
+    folders = sorted(packets.iterdir(), key=lambda p: p.name) if packets.is_dir() else []
+    return [f for f in folders if f.is_dir() and not f.is_symlink() and not f.name.startswith(".")]
+
+
+def has_account_data(rows: list[dict], survey_folder: Path, applications: Path) -> bool:
+    """Whether account_archive would hold anything of the account's own: a job, a saved
+    survey file or a packet file. A new account has nothing to download yet."""
+    return (
+        bool(rows)
+        or bool(own_files(survey_folder))
+        or any(own_files(folder) for folder in _packet_folders(applications))
+    )
+
+
 def account_archive(
     rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path, out: BinaryIO
 ) -> None:
@@ -212,12 +229,9 @@ def account_archive(
         zf.write(sheet, "jobs.xlsx")
         for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")
-        packets = Path(applications)
-        folders = sorted(packets.iterdir(), key=lambda p: p.name) if packets.is_dir() else []
-        for folder in folders:
-            if folder.is_dir() and not folder.is_symlink() and not folder.name.startswith("."):
-                for path in own_files(folder):
-                    zf.write(path, f"packets/{folder.name}/{path.name}")
+        for folder in _packet_folders(applications):
+            for path in own_files(folder):
+                zf.write(path, f"packets/{folder.name}/{path.name}")
 
 
 # --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
@@ -565,6 +579,7 @@ PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archive)
 SEND_CHUNK = 64 * 1024  # bytes of a file written to the browser at a time (_send_file)
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
+NOTHING_TO_DOWNLOAD = "There's nothing to download yet: set up your profile first"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -862,6 +877,7 @@ class Handler(BaseHTTPRequestHandler):
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
+            "has_data": has_account_data(rows, ws.onboarding.folder, ws.applications),
         }
 
     def _post(self, path: str) -> None:
@@ -1249,6 +1265,8 @@ class Handler(BaseHTTPRequestHandler):
                 rows = db.list()
         except NoDatabase:
             rows = []
+        if not has_account_data(rows, ws.onboarding.folder, ws.applications):
+            raise _Refused(HTTPStatus.NOT_FOUND, NOTHING_TO_DOWNLOAD)
         name = f"job-pipeline-data-{date.today().isoformat()}.zip"
         # Built in a temporary file, not in memory; it goes when this block ends, even when
         # the browser hangs up partway through the download.
