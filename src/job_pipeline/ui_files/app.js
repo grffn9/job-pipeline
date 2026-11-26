@@ -7,6 +7,10 @@ const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
 const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
+// What you track yourself, edited in place (status has its own picker); the server checks dates.
+const EDITABLE = new Set(["submitted", "network", "interview", "notes"]);
+const DATES = new Set(["submitted", "interview"]);
+const EDIT_HINT = "Double-click or press Enter to edit";
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
 const LOCKED_TITLE = "Finish your profile first";
@@ -353,6 +357,17 @@ function actionsFor(job) {
       }),
     );
   }
+  if (job.status === "ready") {
+    out.push(
+      el("button", {
+        type: "button",
+        class: "mark-applied",
+        title: "You submitted it: mark it applied, with today as its submitted date",
+        text: "Mark applied",
+        onclick: () => saveEdit(job, { status: "applied" }, `#${job.id} marked applied`),
+      }),
+    );
+  }
   return out;
 }
 
@@ -370,6 +385,7 @@ function cellFor(job, col, ci) {
   const text = display(job, col.key);
   const classes = [`c-${col.key}`];
   if (NUMERIC.has(col.key)) classes.push("num");
+  if (EDITABLE.has(col.key)) classes.push("editable");
   if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
   const td = el("td", { class: classes.join(" "), "data-col": ci });
   const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
@@ -381,6 +397,7 @@ function cellFor(job, col, ci) {
     td.textContent = text;
   }
   if (text) td.title = display(job, col.key, true);
+  else if (EDITABLE.has(col.key)) td.title = EDIT_HINT;
   return td;
 }
 
@@ -404,17 +421,61 @@ function statusPicker(job) {
       }
       saveCustomStatus(status);
     }
-    try {
-      await api("/api/status", { id: job.id, status });
-      job.status = status;
-      toast(`#${job.id} is now ${status}`);
-      renderGrid();
-    } catch (e) {
-      select.value = job.status;
-      showError(`Couldn't update #${job.id}: ${e.message}`);
-    }
+    await saveEdit(job, { status }, `#${job.id} is now ${status}`);
   });
   return select;
+}
+
+// --- editing what you track: status, dates, network and notes ---
+
+async function saveEdit(job, fields, done) {
+  // The server checks each value (a bad date saves nothing) and answers with what it stored;
+  // marking a job applied fills in its submitted date.
+  try {
+    const { job: stored } = await api("/api/update", { id: job.id, ...fields });
+    Object.assign(job, stored);
+    toast(done);
+  } catch (e) {
+    showError(`Couldn't update #${job.id}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+function editCell(cell, td = cellElement(cell)) {
+  const job = cell && state.jobs.find((j) => j.id === cell.id);
+  const col = cell && state.columns.find((c) => c.key === cell.key);
+  if (!job || !col || !td || !EDITABLE.has(col.key) || td.querySelector("input")) return;
+  const before = display(job, col.key);
+  const input = el("input", {
+    type: "text",
+    class: "cell-edit",
+    "aria-label": `${col.label} for #${job.id}`,
+    placeholder: DATES.has(col.key) ? "YYYY-MM-DD" : undefined,
+    title: "Enter saves, Escape cancels",
+  });
+  input.value = before;
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    const value = input.value.trim();
+    if (save && value !== before) {
+      await saveEdit(job, { [col.key]: value }, `Saved #${job.id}'s ${col.label.toLowerCase()}`);
+    } else {
+      renderGrid();
+    }
+    $("#grid-wrap").focus(); // the arrow keys move from this cell again
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === "Escape") {
+      e.preventDefault();
+      finish(e.key === "Enter");
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+  td.replaceChildren(input);
+  input.focus();
+  input.select();
 }
 
 function renderChips() {
@@ -924,12 +985,22 @@ function wire() {
     const cell = cellAt(e.target); // a link still opens; its cell is selected too
     if (cell) selectCell(cell);
   });
+  grid.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button, input, select, a")) return;
+    const cell = cellAt(e.target);
+    if (!cell) return;
+    selectCell(cell);
+    editCell(cell, e.target.closest("td[data-col]"));
+  });
   grid.addEventListener("keydown", (e) => {
     if (e.target.closest("input, button")) return;
     const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
     if (moves[e.key]) {
       e.preventDefault();
       moveCell(...moves[e.key]);
+    } else if (e.key === "Enter" && state.cell && EDITABLE.has(state.cell.key)) {
+      e.preventDefault();
+      editCell(state.cell);
     }
   });
 }
