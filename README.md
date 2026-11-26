@@ -118,7 +118,9 @@ Set `router.decisionBackends: []` in your own model list to route on scores alon
 
 **Limits.** When a provider answers with a rate or usage limit (or an account out of credit),
 that account is paused until the reset time it gives, or for an hour, and the task moves to
-another account. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
+another account. A limit hit while searching the web pauses only that account's web searches,
+since search can have its own quota (the Gemini API's free tier, for one); its plain calls keep
+running. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
 caps the Claude API at $20 and OpenRouter at $5 per rolling 30 days, counted from the tokens and
 web searches job-pipeline's own calls use (not spend from other apps). An account at its cap is
 skipped until the window rolls on. Pauses and spend go in one ledger every run on the machine
@@ -221,7 +223,7 @@ browser opens your public hostname and times out, `APP_HOSTNAME` is set.
 
 The page has three tabs:
 
-- **Profile**: the setup survey, one question per screen (see [below](#the-setup-survey)).
+- **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
   Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
   stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
@@ -254,7 +256,8 @@ only to `APP_HOSTNAME`), and only the page
 itself can start a build: it carries a secret token made each time `ui` starts, and requests
 from other sites are refused. Job titles and notes come from scraped postings and are always
 shown as text. The page reads the database and prefs again each time it loads, so Refresh
-shows changes made in a terminal meanwhile. It never creates a database.
+shows changes made in a terminal meanwhile. Viewing it never creates a database: a new
+account starts on Profile with no jobs, and its database is made by its first scan or added job.
 
 #### Accounts
 
@@ -278,8 +281,14 @@ stay off.
 
 #### Profile setup
 
-A new account opens Profile setup; once it is complete, use the **Profile** tab to edit these
-details rather than returning to a separate Setup tab.
+There is no account to create and no password to set: the page has no sign-in of its own. Hosted,
+Cloudflare Access signs you in before the page opens (an invited email and a one-time PIN; see
+[the deployment guide](docs/DEPLOY.md)). On your own computer the development sign-in does it,
+with `APP_ENV=development` and `DEV_AUTH_EMAIL` in `.env` (see
+[above](#browsing-in-a-web-page-job-pipeline-ui)). The email you sign in with is your account.
+
+An account with no profile yet opens on the **Profile** tab, which walks through the survey
+below. Once it is complete, the same tab shows your answers to edit.
 
 Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
 the one before, and a finished profile shows a summary where any answer can be edited. The
@@ -347,9 +356,11 @@ uv run job-pipeline prefs from-survey --survey path/to/onboarding --prefs prefs.
 applicant profile you name (by default `JOB_PIPELINE_PREFS` / `prefs.yaml` and
 `JOB_PIPELINE_APPLICANT` / `applicant.yaml`). It exits 1 when a file was held.
 
-Each answer is checked by the server and saved in that account's
-`profiles/<account>/onboarding/answers.json` (or under `JOB_PIPELINE_PROFILES`), with uploads
-beside it as `resume.<ext>` and `cover_letter.<ext>`. The folder is gitignored. Reloading the page picks up where you left off.
+Each answer is checked by the server and saved in the signed-in account's own folder, as
+`profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
+set; `<account>` is a hash of the email), with uploads beside it as `resume.<ext>` and
+`cover_letter.<ext>`. No other account reads them, and the profiles folder is gitignored.
+Reloading the page picks up where you left off.
 
 ### Adding a job yourself (job-pipeline add)
 
