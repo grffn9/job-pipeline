@@ -39,7 +39,7 @@ from . import accounts, ai_usage, apply, culture, from_survey, rank, xlsx_io
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
-from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
+from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
@@ -585,6 +585,9 @@ class Workspace:
     prefs_path: Path | None = None
     applicant_path: Path | None = None
     credential: accounts.Credential | None = None  # its own AI key; None: none can be kept
+    # Where a table edit backs up its database first, once a day, as `update` does:
+    # <backups>/<YYYY-MM-DD>/backup. None: edits make no backup.
+    backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
 
@@ -652,6 +655,9 @@ class App:
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+
+
+_EDITS = ", ".join(sorted(EDITABLE))  # what the table may change, for error messages
 
 
 def _declared_size(header: str | None) -> int:
@@ -867,8 +873,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._pull(), HTTPStatus.ACCEPTED)
         elif path == "/api/scan":
             self._json(self._scan(body), HTTPStatus.ACCEPTED)
-        elif path == "/api/status":
-            self._json(self._set_status(body))
+        elif path == "/api/update":
+            self._json(self._edit(body))
         elif path == "/api/add":
             self._json(self._add_manual(body), HTTPStatus.CREATED)
         elif path == "/api/ai-key":
@@ -1245,24 +1251,37 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to scan in Setup first")
         return scan_run.start(companies)
 
-    def _set_status(self, body) -> dict:
-        """Update a job's status to any string the user picks (custom statuses supported)."""
-        if not isinstance(body, dict):
-            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job_id, "status": "..."}')
-        job_id = body.get("id")
-        status = body.get("status")
+    def _edit(self, body) -> dict:
+        """Change a job's EDITABLE fields, as `job-pipeline update` does: {"id": job id, field:
+        text, ...}. Marking it applied records today as submitted (JobDB.edit); dates are
+        checked first, so a bad one saves nothing. The day's first edit backs up the database
+        (Workspace.backups). Returns the job's editable fields as stored, and can_apply."""
+        job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
-            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job_id, "status": "..."}')
-        if not isinstance(status, str) or not status.strip():
-            raise _Refused(HTTPStatus.BAD_REQUEST, "status must be a non-empty string")
-        try:
-            with self._ws().open_db() as db:
-                db.update(job_id, status=status.strip())
-        except NoDatabase:
-            raise
-        except (DBError, JobNotFound) as e:
-            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
-        return {"ok": True, "id": job_id, "status": status.strip()}
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, field: value, ...}')
+        fields = {k: v for k, v in body.items() if k != "id"}
+        if not fields:
+            raise _Refused(HTTPStatus.BAD_REQUEST, f"nothing to change: send any of {_EDITS}")
+        unknown = sorted(set(fields) - EDITABLE)
+        if unknown:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST, f"can't edit {', '.join(unknown)}: only {_EDITS}"
+            )
+        if not all(isinstance(v, str) for v in fields.values()):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
+        ws = self._ws()
+        with ws.open_db() as db:
+            if ws.backups is not None:
+                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            try:
+                db.edit(job_id, date.today().isoformat(), **fields)
+            except JobNotFound as e:
+                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+            except DBError as e:  # a bad date or an empty status: nothing saved
+                raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            row = db.get(job_id)
+        job = {k: row[k] for k in sorted(EDITABLE)} | {"can_apply": row["status"] == "new"}
+        return {"ok": True, "id": job_id, "job": job}
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url and notes optional."""

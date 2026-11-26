@@ -238,8 +238,14 @@ The page has three tabs:
 
 When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
-Use **Add job** for a posting you found yourself. Change a job's status directly in the table;
-choose one of the built-ins or add and reuse a custom label.
+Use **Add job** for a posting you found yourself. The table is where you track progress, as
+`job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
+reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
+it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date that can't be
+read is refused with nothing saved. Marking a job `applied` fills in today as its submitted date
+when it has none, and a `ready` job has a **Mark applied** button next to **Open** for when you
+have submitted it. The day's first edit backs up the account's database to
+`runs/<date>/backup/` first.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,

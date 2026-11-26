@@ -149,6 +149,22 @@ def test_update_sets_hand_fields_and_rejects_bad_status_or_id(tmp_path):
             db.update(999, status="offer")
 
 
+def test_edit_marking_applied_records_today_unless_a_date_is_given_or_kept(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer"), make("AI Engineer"), make("FDE")], "2026-11-14")
+        one, two, three = (r["id"] for r in db.list())
+        db.edit(one, "2026-11-26", status=" applied ")
+        assert (db.get(one)["status"], db.get(one)["submitted"]) == ("applied", "2026-11-26")
+        db.edit(one, "2026-11-30", status="applied")  # already has a date: kept
+        assert db.get(one)["submitted"] == "2026-11-26"
+        db.edit(two, "2026-11-26", status="applied", submitted="")  # '' clears: none recorded
+        assert db.get(two)["submitted"] is None
+        db.edit(three, "2026-11-26", status="interviewing", notes="call")
+        assert db.get(three)["submitted"] is None
+        with pytest.raises(JobNotFound):
+            db.edit(999, "2026-11-26", status="applied")
+
+
 def test_statuses_run_new_ready_applied_and_on(tmp_path):
     assert STATUSES == ("new", "ready", "applied", "interviewing", "offer", "rejected")
     with JobDB(tmp_path / "jobs.db") as db:
