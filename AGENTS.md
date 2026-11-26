@@ -26,6 +26,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
   `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key),
+  `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.

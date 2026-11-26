@@ -56,6 +56,7 @@ class Job:
     clearance: str = ""  # active | obtainable | none | unclear (match.clearance_status)
     benefits: int = 0  # kinds of benefit the posting lists, 0-3 (benefits.score); 0 = no signal
     culture: int = 0  # what the posting shows of its team and culture, 0-3 (culture.read, by AI)
+    growth: int = 0  # kinds of career-growth signal it lists, 0-4 (growth.score); 0 = no signal
     balance: int = 0  # signals for minus against work-life balance (balance.score); 0 = none
     # Near-duplicate postings folded into this one: {"title", "url", "location"} each.
     variants: list[dict] = field(default_factory=list)

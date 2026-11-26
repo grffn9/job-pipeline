@@ -1,9 +1,12 @@
 // Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
 // the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
-//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>", ...]}
+//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>" | "wait", ...],
+//    fake_timers?: bool}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
-// path); "upload" picks a file on the shown file question, "click:<label>" clicks the button with
-// that text or aria-label. The output's `text` is every bit of text the survey shows, `posted`
+// path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again.
+// "upload" picks a file on the shown file question, "click:<label>" clicks the button with
+// that text or aria-label. With fake_timers, a timer with a delay waits for a "wait" action,
+// which runs every timer pending then (one poll round); without, timers are real. The output's `text` is every bit of text the survey shows, `posted`
 // each POST's path and body, and `buttons` each labelled button.
 "use strict";
 
@@ -83,7 +86,18 @@ const tick = () => new Promise((r) => setImmediate(r));
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, actions } = JSON.parse(input);
+  const { script, views, actions, fake_timers: fakeTimers } = JSON.parse(input);
+  const pending = new Map();
+  let timerId = 0;
+  const later = fakeTimers
+    ? (fn, ms) => {
+        if (!ms) return setTimeout(fn, 0);
+        pending.set(++timerId, fn);
+        return timerId;
+      }
+    : setTimeout;
+  const cancel = fakeTimers ? (id) => (pending.delete(id) ? undefined : clearTimeout(id)) : clearTimeout;
+  const served = {};
   const calls = [];
   const posted = [];
   let scans = 0;
@@ -92,7 +106,12 @@ async function main() {
     calls.push({ path, method });
     if (method === "POST") posted.push({ path, body: opts.body });
     const key = `${method} ${path}`;
-    const view = key in views ? views[key] : path in views ? views[path] : views["*"];
+    const found = key in views ? key : path in views ? path : "*";
+    let view = views[found];
+    if (view && Array.isArray(view.sequence)) {
+      const n = (served[found] = (served[found] || 0) + 1);
+      view = view.sequence[Math.min(n, view.sequence.length) - 1];
+    }
     return { ok: true, json: async () => view };
   };
   const api = async (path, body) => {
@@ -111,13 +130,17 @@ async function main() {
     api,
     fetch,
     TOKEN: "t",
-    setTimeout,
-    clearTimeout,
+    setTimeout: later,
+    clearTimeout: cancel,
     console,
   });
   await tick();
   for (const action of actions) {
-    if (action === "submit") {
+    if (action === "wait") {
+      const due = [...pending.values()];
+      pending.clear();
+      for (const fn of due) fn();
+    } else if (action === "submit") {
       const form = [...root.walk()].find((n) => n.tag === "form");
       for (const fn of form.listeners.submit || []) fn({ preventDefault() {} });
     } else if (action === "upload") {
