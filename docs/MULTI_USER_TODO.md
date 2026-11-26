@@ -4,7 +4,8 @@
 (`src/job_pipeline/accounts.py`, `ui.Workspace`), with its own job database, prefs, setup survey,
 application packets, resume copy, applicant and browser profile, apply queue, scan, pull and run
 logs. Every account is the same; `job-pipeline import-account` copies a single-user setup's files
-into one. The server's AI login is used only by `AI_ALLOWED_EMAILS` (`*`: everyone). Packets
+into one, `job-pipeline remove-account` deletes one, and Download my data gives an account a zip
+of its own data. The server's AI login is used only by `AI_ALLOWED_EMAILS` (`*`: everyone). Packets
 download in the browser; the server opens nothing.
 
 Remaining limits:

@@ -272,6 +272,13 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
+**Download my data**, at the top of the page, gives the signed-in account a zip of its own data:
+`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers and uploads) and
+`packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
+folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
+email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,
+`DEV_AUTH_EMAIL`'s).
+
 Apply, scan's AI classifier and the survey's AI drafts run on the server's own claude or copilot
 login, so only the accounts in `AI_ALLOWED_EMAILS` use them (`*`: everyone signed in; unset:
 nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile, add companies

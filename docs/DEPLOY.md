@@ -25,6 +25,7 @@ APP_HOSTNAME=jobs.example.com
 CF_ACCESS_TEAM_DOMAIN=https://your-team.cloudflareaccess.com
 CF_ACCESS_AUD=<the application's AUD tag>
 ALLOWED_EMAILS=<every invited email, comma-separated>
+OWNER_EMAIL=<your own sign-in email>
 TUNNEL_TOKEN=<the tunnel token>
 ```
 
@@ -59,6 +60,20 @@ with its own job database, prefs, survey, packets and run logs in `/data/profile
 every account is the same, yours included.
 
 To change membership, update both the Access policy and `ALLOWED_EMAILS`, then restart `app`.
+
+Taking someone out of `ALLOWED_EMAILS` only stops them signing in: their jobs, resume, survey
+answers and packets stay in their account folder. Each person can take a copy first with
+**Download my data** at the top of the page (a zip of their jobs as a spreadsheet, survey
+answers, uploads and packets). Once they are out of `ALLOWED_EMAILS` and `app` has restarted,
+delete their folder:
+
+```sh
+docker compose exec app job-pipeline remove-account them@example.com
+```
+
+It lists what the folder holds and asks you to type the email again (`--yes` skips that). It
+refuses an email that is still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s own account;
+without `OWNER_EMAIL` it removes nothing.
 
 `AI_ALLOWED_EMAILS` says who may use the server's claude or copilot login for Apply, scan's
 classifier and the survey's drafts: comma-separated emails, or `*` for everyone signed in, which

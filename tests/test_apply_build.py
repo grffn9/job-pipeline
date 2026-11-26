@@ -997,7 +997,7 @@ def test_remove_clears_read_only_bits_and_retries(tmp_path, read_only):
     read_only(top / "a.md")
     read_only(top / "sub" / "b.md")
     read_only(top / "sub")
-    assert apply._remove(top) and not top.exists()
+    assert apply.remove_tree(top) and not top.exists()
 
 
 @pytest.mark.parametrize(
