@@ -9,7 +9,6 @@ identity Cloudflare Access verified for it."""
 from __future__ import annotations
 
 import hmac
-import io
 import json
 import logging
 import math
@@ -17,6 +16,7 @@ import mimetypes
 import os
 import queue
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +32,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote, unquote
 
 from . import accounts, ai_usage, apply, culture, from_survey, rank, xlsx_io
@@ -164,21 +165,10 @@ def packet_folder(row: dict, applications: Path) -> Path | None:
     return folder if folder.is_dir() else None
 
 
-def packet_files(folder: Path) -> list[str]:
-    """The files of a packet folder the person downloads, by name: its resume, cover letter,
-    notes, essay drafts and posting. Folders and dot files (the builder's lock and work
-    files) stay out."""
-    return sorted(
-        p.name for p in Path(folder).iterdir() if p.is_file() and not p.name.startswith(".")
-    )
-
-
-# --- the account's own data, to take away ---
-
-
-def _own_files(folder: Path) -> list[Path]:
-    """The plain files directly in folder, by name: no folders, links or dot files (the
-    builder's lock and work files)."""
+def own_files(folder: Path) -> list[Path]:
+    """The person's plain files directly in folder, by name: no folders, no links (one left
+    by an agent run could point anywhere) and no dot files (the builder's lock and work
+    files). What the page downloads from a packet and what the data export takes."""
     folder = Path(folder)
     if not folder.is_dir():
         return []
@@ -186,12 +176,21 @@ def _own_files(folder: Path) -> list[Path]:
     return sorted((p for p in found if not p.name.startswith(".")), key=lambda p: p.name)
 
 
+def packet_files(folder: Path) -> list[str]:
+    """The files of a packet folder the person downloads, by name: its resume, cover letter,
+    notes, essay drafts and posting (own_files)."""
+    return [p.name for p in own_files(folder)]
+
+
+# --- the account's own data, to take away ---
+
+
 def account_archive(
-    rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path
-) -> bytes:
-    """A zip of one account's data: jobs.xlsx (its jobs, best first, as `export` writes them),
-    survey/ (its answers.json and uploads) and packets/<folder>/ (each packet's files)."""
-    out = io.BytesIO()
+    rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path, out: BinaryIO
+) -> None:
+    """Write to out a zip of one account's data: jobs.xlsx (its jobs, best first, as `export`
+    writes them), survey/ (its answers.json and uploads) and packets/<folder>/ (each packet's
+    files). out is a file, so an account with many packets isn't held in memory."""
     with (
         tempfile.TemporaryDirectory() as tmp,
         zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf,
@@ -199,15 +198,14 @@ def account_archive(
         sheet = Path(tmp) / "jobs.xlsx"
         xlsx_io.export(rank.rank_rows(rows, prefs), sheet, prefs)
         zf.write(sheet, "jobs.xlsx")
-        for path in _own_files(survey_folder):
+        for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")
         packets = Path(applications)
         folders = sorted(packets.iterdir(), key=lambda p: p.name) if packets.is_dir() else []
         for folder in folders:
             if folder.is_dir() and not folder.is_symlink() and not folder.name.startswith("."):
-                for path in _own_files(folder):
+                for path in own_files(folder):
                     zf.write(path, f"packets/{folder.name}/{path.name}")
-    return out.getvalue()
 
 
 # --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
@@ -546,6 +544,7 @@ UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archive)
+SEND_CHUNK = 64 * 1024  # bytes of a file written to the browser at a time (_send_file)
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -1213,9 +1212,14 @@ class Handler(BaseHTTPRequestHandler):
                 rows = db.list()
         except NoDatabase:
             rows = []
-        data = account_archive(rows, self._prefs(), ws.onboarding.folder, ws.applications)
         name = f"job-pipeline-data-{date.today().isoformat()}.zip"
-        self._send(data, "application/zip", disposition=f'attachment; filename="{name}"')
+        # Built in a temporary file, not in memory; it goes when this block ends, even when
+        # the browser hangs up partway through the download.
+        with tempfile.TemporaryFile() as archive:
+            account_archive(rows, self._prefs(), ws.onboarding.folder, ws.applications, archive)
+            self._send_file(
+                archive, "application/zip", disposition=f'attachment; filename="{name}"'
+            )
 
     @staticmethod
     def _row(db: JobDB, job_id: int) -> dict:
@@ -1287,11 +1291,28 @@ class Handler(BaseHTTPRequestHandler):
     def _send(
         self, body: bytes, kind: str, status: HTTPStatus = HTTPStatus.OK, disposition: str = ""
     ) -> None:
+        self._start(status, kind, len(body), disposition)
+        self.wfile.write(body)
+
+    def _send_file(self, body: BinaryIO, kind: str, disposition: str = "") -> None:
+        """Send the whole of an open file, a chunk at a time, from its start. A browser that
+        hangs up partway (or a failed read) only ends this connection: the headers have gone,
+        so no error answer can follow them."""
+        size = body.seek(0, os.SEEK_END)
+        body.seek(0)
+        self._start(HTTPStatus.OK, kind, size, disposition)
+        try:
+            shutil.copyfileobj(body, self.wfile, SEND_CHUNK)
+        except OSError:  # ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ...
+            self.close_connection = True
+
+    def _start(self, status: HTTPStatus, kind: str, length: int, disposition: str) -> None:
+        """The status line and headers of an answer of length bytes."""
         self.send_response(status)
         self.send_header("Content-Type", kind)
         if disposition:
             self.send_header("Content-Disposition", disposition)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1301,7 +1322,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
             del self._set_cookie
         self.end_headers()
-        self.wfile.write(body)
 
 
 def _is_id(value) -> bool:
