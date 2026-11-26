@@ -1025,6 +1025,7 @@ button.link:hover:not(:disabled) {
 .survey input[type="text"],
 .survey input[type="url"],
 .survey input[type="email"],
+.survey input[type="number"],
 .survey textarea {
   font: inherit;
   font-size: 14px;
@@ -1052,6 +1053,18 @@ button.link:hover:not(:disabled) {
 
 .list-tools button {
   white-space: nowrap;
+}
+
+.suggest-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.suggest-row input[type="number"] {
+  width: 6em;
 }
 
 .company-slider {
