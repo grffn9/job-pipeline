@@ -778,3 +778,24 @@ def test_import_moves_a_ready_row_on_when_the_workbook_says_you_applied(tmp_path
     assert (applied["status"], applied["submitted"]) == ("applied", "2026-11-18")
     assert applied["packet"] == f"packet-{ids['https://acme/1']}"  # the packet stays on record
     assert (waiting["status"], waiting["notes"]) == ("ready", "draft looks good")
+
+
+def test_export_shows_the_benefits_score_and_blank_for_no_signal(tmp_path):
+    import csv
+
+    from job_pipeline.models import Job
+    from job_pipeline.xlsx_io import export
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "ML Engineer", "https://a/1", benefits=2),
+                Job("Beta", "AI", "https://b/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    export(rows, tmp_path / "out.csv")
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        got = {r["Company"]: r["Benefits"] for r in csv.DictReader(f)}
+    assert got == {"Acme": "2", "Beta": ""}

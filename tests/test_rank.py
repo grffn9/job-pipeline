@@ -477,3 +477,35 @@ def test_essays_rank_and_show_in_summary():
 
 def test_a_manual_job_counts_as_a_form_nobody_has_seen():
     assert effort("Resume", "manual") == effort("Resume", "llm") == 1
+
+
+def test_more_listed_benefits_rank_first():
+    rows = [row("Acme", benefits=1), row("Beta", benefits=3), row("Cora", benefits=2)]
+    assert order(rows, prefs("benefits")) == ["Beta", "Cora", "Acme"]
+
+
+def test_a_job_with_no_benefits_signal_ranks_neutral_not_last():
+    rows = [row("Acme", benefits=0), row("Beta", benefits=1), row("Cora", benefits=3)]
+    assert order(rows, prefs("benefits")) == ["Cora", "Acme", "Beta"]
+    old = row("Dora")  # a row from before benefits were stored: no benefits key
+    assert order([old, row("Beta", benefits=1)], prefs("benefits")) == ["Dora", "Beta"]
+
+
+@pytest.mark.parametrize("odd", ["lots", None, -2, 9, True])
+def test_odd_stored_benefits_count_as_no_signal_or_the_cap(odd):
+    rows = [row("Acme", benefits=odd), row("Beta", benefits=3)]
+    assert order(rows, prefs("benefits"))[0] == ("Acme" if odd == 9 else "Beta")
+
+
+def test_benefits_ranks_after_the_keys_before_it():
+    rows = [
+        row("Acme", benefits=3, category="ML Engineer"),
+        row("Beta", benefits=0, category="FDE"),
+    ]
+    assert order(rows, prefs("fde", "benefits")) == ["Beta", "Acme"]
+    assert order(rows, prefs("benefits", "fde")) == ["Acme", "Beta"]
+
+
+def test_record_carries_the_benefits_score():
+    assert record(Job("Acme", "AI Engineer", "u", benefits=2))["benefits"] == 2
+    assert record(Job("Acme", "AI Engineer", "u"))["benefits"] == 0

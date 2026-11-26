@@ -54,6 +54,7 @@ class Job:
     pays: list[Pay] = field(default_factory=list)  # every pay range found
     pay: Pay | None = None  # the one that counts for ranking (comp.choose)
     clearance: str = ""  # active | obtainable | none | unclear (match.clearance_status)
+    benefits: int = 0  # kinds of benefit the posting lists, 0-3 (benefits.score); 0 = no signal
     # Near-duplicate postings folded into this one: {"title", "url", "location"} each.
     variants: list[dict] = field(default_factory=list)
 

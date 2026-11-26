@@ -6,7 +6,7 @@ import pytest
 
 from job_pipeline import onboarding
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
-from job_pipeline.prefs import Prefs
+from job_pipeline.prefs import RANK_KEYS, Prefs
 
 ORDER = [
     "personal",
@@ -328,6 +328,16 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
     )
     assert prefs.rank == ("comp", "location", "fde", "effort")
     assert prefs.home == "Boston, MA"
+
+
+def test_survey_benefits_priority_ranks_by_the_benefits_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["mission", "benefits", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("benefits", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
+    assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
 
 
 ARDEN = Prefs(

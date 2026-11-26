@@ -129,6 +129,12 @@ def test_the_rules_still_fill_a_draft_when_the_ai_fails_or_is_off():
     assert (off.materials, note) == (["Resume", "Cover Letter"], "")
 
 
+def test_a_draft_scores_the_benefits_the_posting_lists():
+    text = "Medical and dental insurance, a 401(k) match and paid time off."
+    assert manual.draft("", text, None)[0].benefits == 3
+    assert manual.draft("", "Build agents.", None)[0].benefits == 0
+
+
 def test_no_text_means_no_ai_call():
     backend = FakeLLM({"company": "Acme"})
     job, _ = manual.draft("https://example.com/1", "", backend)

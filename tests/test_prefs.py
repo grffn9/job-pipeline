@@ -152,6 +152,10 @@ def test_uk_means_gb():
     assert parse_prefs({"remote_from": ["UK"]}).remote_from == frozenset({"GB"})
 
 
+def test_benefits_is_a_rank_key():
+    assert parse_prefs({"rank": ["benefits", "comp"]}).rank == ("benefits", "comp")
+
+
 def test_empty_rank_is_allowed():
     assert parse_prefs({"rank": []}).rank == ()
 
@@ -182,7 +186,7 @@ def test_empty_rank_is_allowed():
         ({"filters": {"country": ["US"]}}, "filters.*country.*did you mean 'countries'"),
         ({"filters": {"countries": ["United States"]}}, "filters.countries"),
         ({"filters": {"active_clearance": "yes please"}}, "active_clearance.*true or false"),
-        ({"rank": ["location", "salary"]}, "rank.*'salary'.*location, fde, comp, effort"),
+        ({"rank": ["location", "salary"]}, "rank.*'salary'.*location, fde, comp, effort, benefits"),
         ({"rank": ["fde", "fde"]}, "rank.*'fde'.*twice"),
         ({"rank": "fde"}, "rank.*list"),
         ({"comp_band": 0}, "comp_band.*positive"),

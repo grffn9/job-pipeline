@@ -149,6 +149,9 @@ PRIORITIES = (
     ("stability", "Job security"),
     ("culture", "Team and culture"),
 )
+# The survey priorities a prefs rank key measures (prefs.RANK_KEYS). The rest need data per job
+# before they can rank anything.
+PRIORITY_RANK = {"pay": "comp", "location": "location", "benefits": "benefits"}
 
 
 # The kinds of company the person ranks before the AI drafts their company list.
@@ -939,15 +942,15 @@ def prefs_for_answers(
 ) -> Prefs:
     """Overlay survey choices that the current ranker can represent on ``base``.
 
-    The survey has broader priorities than the current data model.  Pay and location map to
-    the ranker's compensation and location keys; the established preferences remain as stable
-    fallbacks for priorities the scraper does not yet measure. A home in the basics that isn't
-    base's own brings its commute tiers: those drafted around it (commute), else just the home.
+    The survey has broader priorities than the current data model. Pay, location and benefits
+    map to the ranker's comp, location and benefits keys (PRIORITY_RANK); the established
+    preferences remain as stable fallbacks for priorities the scraper does not yet measure. A
+    home in the basics that isn't base's own brings its commute tiers: those drafted around it
+    (commute), else just the home.
     """
-    priority_to_rank = {"pay": "comp", "location": "location"}
     requested = answers.get("priorities")
     ranked = (
-        [priority_to_rank[p] for p in requested if p in priority_to_rank]
+        [PRIORITY_RANK[p] for p in requested if p in PRIORITY_RANK]
         if isinstance(requested, list)
         else []
     )

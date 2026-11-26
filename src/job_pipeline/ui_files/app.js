@@ -5,7 +5,7 @@
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "essays", "similar_to"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
@@ -163,6 +163,8 @@ function display(job, key, full = false) {
       return v ? "Yes" : "No";
     case "essays":
       return job.form_read ? String(v ?? "") : "";
+    case "benefits": // kinds of benefit the posting lists; blank when it lists none
+      return v ? String(v) : "";
     case "similar_to":
       return v ? `#${v}` : "";
   }
@@ -175,6 +177,7 @@ function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
   if (key === "essays") return job.form_read ? job.essays : null;
+  if (key === "benefits") return job.benefits || null; // no signal sorts last, like blank text
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
   return text === "" ? null : text.toLowerCase();
