@@ -276,7 +276,7 @@ already has jobs or packets; the originals are left as they are).
 To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
 `list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx` and `prefs build-commute` then
 work on that account's database, prefs, packets, applicant and browser profile and run logs
-instead of the command line's own, and `apply` builds from the resume it uploaded in Setup. It
+instead of the command line's own, and `apply` builds from its own `resume/`, else its Setup uploads. It
 can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
 (as the page's Scan does) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
 `job-pipeline accounts` lists every account folder with its email (once it has signed in since

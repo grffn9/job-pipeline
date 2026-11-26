@@ -1689,8 +1689,8 @@ def test_apply_builds_into_the_accounts_packets_from_its_uploaded_resume(applyin
     (kw,) = applying.built
     assert kw.row["url"] == "https://acme/1"
     assert kw.applications == pat.applications
-    assert kw.resume_dir == pat.onboarding / "resume"
-    assert (pat.onboarding / "resume" / "resume.docx").is_file()
+    assert kw.resume_dir == pat.resume  # its own resume/, never the server's
+    assert kw.survey.folder == pat.onboarding  # which it hasn't got: so its Setup uploads
     assert os.environ["JOB_PIPELINE_RESUME_DIR"] == str(applying.tmp / "resume")  # restored
 
 
@@ -1699,7 +1699,7 @@ def test_apply_for_an_account_without_a_resume_builds_nothing(applying, capsys):
     sources = str(applying.tmp / "sources.yaml")
     assert cli.main(["apply", "1", "--account", "pat@example.com", "--sources", sources]) == 2
     out = capsys.readouterr().out
-    assert "upload a resume in Setup" in out and "resume folder not found" in out
+    assert "no resume to build from: upload one in Setup" in out
     assert applying.built == []
 
 

@@ -1369,8 +1369,8 @@ NOT_RECORDED = "(not recorded)"  # a folder from before account.json, not used s
 def _account_environ(args) -> dict[str, str]:
     """The settings that point this command at the --account's own files, as the ui's runs for
     it get them: its database, prefs, packets, applicant profile, browser profile and runs, the
-    server's one AI ledger, for building packets the resume it uploaded in Setup, and for a
-    scan its survey's job titles and the shared checklist left unticked. AccountError for an
+    server's one AI ledger, for building packets its own resume/ else its Setup uploads, and for
+    a scan its survey's job titles and the shared checklist left unticked. AccountError for an
     account with no folder, or with --db or --prefs given too."""
     if getattr(args, "db", None) or getattr(args, "prefs", None):
         raise accounts.AccountError(
@@ -1378,25 +1378,10 @@ def _account_environ(args) -> dict[str, str]:
         )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
-    if args.cmd in ("apply", "add"):
-        env["JOB_PIPELINE_RESUME_DIR"] = str(_account_resume(paths, args))
     if args.cmd == "scan":  # as the ui scans for it
         args.no_tick = True  # companies.md is the server's, shared by every account
         args.survey = args.survey or str(paths.onboarding)  # its survey's job titles
     return env
-
-
-def _account_resume(paths: accounts.Paths, args) -> Path:
-    """The resume folder an account's packets are built from: the one it uploaded in Setup.
-    Never the server's own resume/, which is somebody else's."""
-    store = onboarding.Onboarding(paths.onboarding)
-    if getattr(args, "dry_run", False):
-        return store.folder / "resume"  # the dry run writes nothing, not even this copy
-    try:
-        return store.resume_dir()
-    except onboarding.OnboardingError as e:
-        _print(f"warning: {paths.identity}: {e}")
-        return store.folder / "resume-not-uploaded"  # missing: building a packet stops
 
 
 @contextlib.contextmanager
