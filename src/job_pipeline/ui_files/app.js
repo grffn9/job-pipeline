@@ -553,6 +553,7 @@ async function applyTo(jobs) {
     ids.forEach((id) => state.selected.delete(id));
     toast(`Queued run #${run.id} for ${ids.map((id) => `#${id}`).join(", ")}`);
     await refreshRuns();
+    schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
     showError(`Couldn't start apply: ${e.message}`);
   }
