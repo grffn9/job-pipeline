@@ -299,10 +299,12 @@ STEPS: list[dict] = [
         "label": "Companies",
         "question": "Which companies should we pull jobs from?",
         "help": f"An AI drafted about {SUGGEST_TOTAL} from your fields, job titles, the kinds of "
-        "company you ranked and where you live. Untick any you don't want, tick them again if "
-        "you change your mind, or add your own. Jobs are always read from each company's own "
-        "careers site, never a job board like LinkedIn or Indeed.",
+        "company you ranked and where you live. Slide to choose how many of the top ones to "
+        "search, untick any you don't want, tick them again if you change your mind, or add "
+        "your own. Jobs are always read from each company's own careers site, never a job "
+        "board like LinkedIn or Indeed.",
         "min": 1,
+        "search_max": SUGGEST_TOTAL,  # the slider ticks at most this many suggestions
     },
     {
         "id": "resume",

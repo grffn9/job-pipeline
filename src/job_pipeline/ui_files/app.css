@@ -1033,6 +1033,18 @@ button.link:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.company-slider {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.company-slider input[type="range"] {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .multi > button.link {
   margin-top: 10px;
 }

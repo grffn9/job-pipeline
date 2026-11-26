@@ -334,22 +334,55 @@
 
     function draw() {
       const count = el("span", { class: "muted", text: `${picked()} of ${list.length} selected` });
+      // The slider ticks the top n of the AI's suggestions (the list keeps the ranked company
+      // mix at any top) and leaves the companies the person added as they are.
+      const most = Math.min(step.search_max || 100, list.filter((c) => !c.custom).length);
+      const pickedSuggested = () => Math.min(most, list.filter((c) => !c.custom && c.selected).length);
+      const reading = el("strong", { text: String(pickedSuggested()) });
+      const boxes = [];
+      const recount = () => {
+        count.textContent = `${picked()} of ${list.length} selected`;
+        reading.textContent = String(pickedSuggested());
+        if (slider) slider.value = String(pickedSuggested());
+        refreshNext();
+      };
+      const slider = most
+        ? el("input", {
+            type: "range",
+            id: "survey-company-count",
+            min: 0,
+            max: most,
+            step: 1,
+            value: pickedSuggested(),
+            "aria-label": "Companies to search",
+            oninput: (e) => {
+              let top = Number(e.target.value);
+              list.forEach((c, i) => {
+                if (c.custom) return;
+                c.selected = top-- > 0;
+                boxes[i].checked = c.selected;
+                boxes[i].closest("li").className = c.selected ? "on" : "";
+              });
+              recount();
+            },
+          })
+        : null;
       const rows = list.map((c, i) => {
         const id = `company-${i}`;
+        boxes[i] = el("input", {
+          type: "checkbox",
+          id,
+          checked: c.selected,
+          onchange: (e) => {
+            c.selected = e.target.checked;
+            e.target.closest("li").className = c.selected ? "on" : "";
+            recount();
+          },
+        });
         return el(
           "li",
           { class: c.selected ? "on" : "" },
-          el("input", {
-            type: "checkbox",
-            id,
-            checked: c.selected,
-            onchange: (e) => {
-              c.selected = e.target.checked;
-              e.target.closest("li").className = c.selected ? "on" : "";
-              count.textContent = `${picked()} of ${list.length} selected`;
-              refreshNext();
-            },
-          }),
+          boxes[i],
           el(
             "label",
             { for: id },
@@ -398,6 +431,15 @@
               el("button", { type: "button", class: "link", text: "Select all", onclick: () => selectAll(true) }),
               el("button", { type: "button", class: "link", text: "Select none", onclick: () => selectAll(false) }),
               el("button", { type: "button", class: "link", text: "Suggest again", disabled: loading, onclick: suggest }),
+            )
+          : null,
+        slider
+          ? el(
+              "div",
+              { class: "company-slider" },
+              el("label", { for: "survey-company-count" }, "Companies to search: ", reading),
+              slider,
+              el("span", { class: "muted", text: `Ticks your top ${most === 1 ? "suggestion" : `${most} suggestions`} or fewer; companies you add stay as you set them.` }),
             )
           : null,
         list.length ? el("ul", { class: "company-list" }, rows) : null,

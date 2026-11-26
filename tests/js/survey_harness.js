@@ -3,8 +3,9 @@
 //   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>", ...]}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
 // path); "upload" picks a file on the shown file question, "click:<label>" clicks the button with
-// that text or aria-label. The output's `text` is every bit of text the survey shows, `posted`
-// each POST's path and body, and `buttons` each labelled button.
+// that text or aria-label, "slide:<n>" moves the shown slider to n, and "toggle:<i>" ticks or
+// unticks the i-th company. The output's `text` is every bit of text the survey shows, `posted`
+// each POST's path and body, `buttons` each labelled button, and `sliders` each slider.
 "use strict";
 
 const vm = require("node:vm");
@@ -43,6 +44,17 @@ class Node {
     this.children = kids;
   }
   focus() {}
+  closest(tag) {
+    const up = (n, path) => {
+      if (n === this) return path;
+      for (const c of n.children) {
+        const found = c instanceof Node && up(c, [...path, n]);
+        if (found) return found;
+      }
+      return null;
+    };
+    return [this, ...(up(root, []) || []).reverse()].find((n) => n.tag === tag) || null;
+  }
   *walk() {
     yield this;
     for (const c of this.children) if (c instanceof Node) yield* c.walk();
@@ -131,6 +143,15 @@ async function main() {
       );
       if (!button) throw new Error(`no button labelled ${label}`);
       for (const fn of button.listeners.click || []) fn({ target: button });
+    } else if (action.startsWith("slide:")) {
+      const range = [...root.walk()].find((n) => n.tag === "input" && n.attrs.type === "range");
+      if (!range) throw new Error("no slider");
+      range.value = action.slice("slide:".length);
+      for (const fn of range.listeners.input || []) fn({ target: range });
+    } else if (action.startsWith("toggle:")) {
+      const box = find(`#company-${action.slice("toggle:".length)}`);
+      box.checked = !("checked" in box ? box.checked : "checked" in box.attrs);
+      for (const fn of box.listeners.change || []) fn({ target: box });
     }
     for (let i = 0; i < 5; i++) await tick();
   }
@@ -146,6 +167,14 @@ async function main() {
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
+  const sliders = [...root.walk()]
+    .filter((n) => n.tag === "input" && n.attrs.type === "range")
+    .map((n) => ({
+      label: n.attrs["aria-label"],
+      value: Number(n.value !== "" ? n.value : n.attrs.value),
+      min: Number(n.attrs.min),
+      max: Number(n.attrs.max),
+    }));
   const texts = [];
   const gather = (n) => {
     if (n.hidden) return;
@@ -170,6 +199,7 @@ async function main() {
       notes,
       summary,
       buttons,
+      sliders,
       reloads,
     }),
   );
