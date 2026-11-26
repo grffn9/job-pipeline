@@ -647,15 +647,6 @@ main {
   white-space: nowrap;
 }
 
-.apply-cmd {
-  font-family: var(--mono);
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
 /* --- tags: a small label beside a name --- */
 
 .tag {
@@ -693,7 +684,7 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
-.run header code {
+.run header .run-what {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
