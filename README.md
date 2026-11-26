@@ -255,7 +255,8 @@ only to `APP_HOSTNAME`), and only the page
 itself can start a build: it carries a secret token made each time `ui` starts, and requests
 from other sites are refused. Job titles and notes come from scraped postings and are always
 shown as text. The page reads the database and prefs again each time it loads, so Refresh
-shows changes made in a terminal meanwhile. It never creates a database.
+shows changes made in a terminal meanwhile. Viewing it never creates a database: a new
+account starts on Profile with no jobs, and its database is made by its first scan or added job.
 
 #### Accounts
 

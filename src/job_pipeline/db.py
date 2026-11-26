@@ -88,6 +88,10 @@ class JobNotFound(DBError):
     pass
 
 
+class NoDatabase(DBError):
+    """Opened without create, and there is no job database at the path yet."""
+
+
 def norm(s) -> str:
     """Case- and whitespace-insensitive key for duplicate checks."""
     return re.sub(r"\s+", " ", str(s or "")).strip().lower()
@@ -268,7 +272,7 @@ class JobDB:
         self.backup_dir = Path(backup_dir) if backup_dir else None
         self._backed_up = False
         if not create and not self.path.is_file():
-            raise DBError(
+            raise NoDatabase(
                 f"No job database at {self.path}; run `job-pipeline scan` or "
                 "`job-pipeline import-xlsx` first, or pass --db / set JOB_PIPELINE_DB"
             )
