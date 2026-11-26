@@ -151,6 +151,9 @@ PRIORITIES = (
     ("stability", "Job security"),
     ("culture", "Team and culture"),
 )
+# The survey priorities a prefs rank key measures (prefs.RANK_KEYS). The rest need data per job
+# before they can rank anything.
+PRIORITY_RANK = {"pay": "comp", "location": "location", "benefits": "benefits"}
 
 
 # The kinds of company the person ranks before the AI drafts their company list.
@@ -981,10 +984,6 @@ def _commute_around(base: Prefs, place: str, drafted: Mapping | None) -> Prefs:
     return replace(base, commute=commute, hybrid_only=base.hybrid_only & names)
 
 
-# The priorities the ranker measures, by the rank key each is: the rest it doesn't yet.
-PRIORITY_RANK = {"pay": "comp", "location": "location"}
-
-
 def unused_priorities(answers: Mapping[str, object]) -> list[str]:
     """The ranked priorities no rank key measures yet, by label, in the person's order: kept in
     the answers, but not ranking jobs."""
@@ -999,10 +998,11 @@ def prefs_for_answers(
 ) -> Prefs:
     """Overlay survey choices that the current ranker can represent on ``base``.
 
-    The survey has broader priorities than the current data model.  Pay and location map to
-    the ranker's compensation and location keys; the established preferences remain as stable
-    fallbacks for priorities the scraper does not yet measure. A home in the basics that isn't
-    base's own brings its commute tiers: those drafted around it (commute), else just the home.
+    The survey has broader priorities than the current data model. Pay, location and benefits
+    map to the ranker's comp, location and benefits keys (PRIORITY_RANK); the established
+    preferences remain as stable fallbacks for priorities the scraper does not yet measure. A
+    home in the basics that isn't base's own brings its commute tiers: those drafted around it
+    (commute), else just the home.
     The ways of working picked (workplace) become the workplace filter.
     """
     requested = answers.get("priorities")

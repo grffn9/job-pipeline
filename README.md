@@ -227,7 +227,7 @@ The page has three tabs:
   Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
   stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
-  stored property as a column (status, category, where, pay, effort, materials, essays,
+  stored property as a column (status, category, where, pay, effort, benefits, materials, essays,
   locations, variants, notes, …). Click a header to sort (Where sorts by how well the place
   suits you, Pay by its annual USD minimum), filter by any text or by status, hide jobs your
   prefs filter out, and show or hide columns. Click a cell to read all of it in the bar above
@@ -367,10 +367,10 @@ or why it was skipped or failed. The scan looks for your job titles (in any word
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
 them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
 page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
-titles answered, a scan looks for the AI/ML roles as before. Your pay and location priorities
-determine the supported ranking keys; the uploaded resume (and optional cover-letter template) become the
-sources for packets started from the page, together with your other Profile answers as prompt
-context. Companies still need a matching `sources.yaml` entry to be scanned.
+titles answered, a scan looks for the AI/ML roles as before. Your pay, location and benefits
+priorities determine the supported ranking keys; the uploaded resume (and optional cover-letter
+template) become the sources for packets started from the page, together with your other Profile
+answers as prompt context. Companies still need a matching `sources.yaml` entry to be scanned.
 
 Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
 for a company it doesn't list and an account that may use AI (the server's login or its own
@@ -385,11 +385,11 @@ Finishing the survey also fills in that account's `prefs.yaml` and `applicant.ya
 any answer after that, or commute tiers drafted later, updates them):
 
 - `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, and `rank`
-  from your priorities: pay is `comp`, location and commute is `location`, in your order, ahead
-  of whatever the file already ranks (`fde` by default). Benefits, career growth, work-life
-  balance, mission, job security, and team and culture stay in your answers, but no ranking
-  uses them yet; the summary lists them. `filters.workplace` gets the ways of working you
-  picked, so jobs known to be only another kind are filtered out.
+  from your priorities: pay is `comp`, location and commute is `location`, benefits is
+  `benefits`, in your order, ahead of whatever the file already ranks (`fde` by default).
+  Career growth, work-life balance, mission, job security, and team and culture stay in your
+  answers, but no ranking uses them yet; the summary lists them. `filters.workplace` gets the
+  ways of working you picked, so jobs known to be only another kind are filtered out.
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
   links you gave, the work-authorization questions you answered yes or no, and `relocate` when
   you said whether you'd move (not when you picked "Not sure").
@@ -715,10 +715,14 @@ want; a job whose workplace isn't known is kept.
   only where the form was read: required long-text answers and short ones that ask for prose
   ("Why us?", "Describe a project"), plus take-home submissions. Names, links, yes/no and
   logistics questions don't count.
+- `benefits`: postings that list more kinds of benefit first: a retirement plan (401(k),
+  403(b), pension), health coverage (medical, dental, vision) and paid time off (PTO, paid
+  holidays, parental leave), one point each. A posting that lists none usually just doesn't
+  say, so it ranks in the middle (between 1 and 2 points), not last.
 
 Changing prefs re-orders `list` and `export` straight away, without a rescan. Filters apply
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
-stored jobs' pay/workplace/clearance (filling in the ones a row doesn't have yet).
+stored jobs' pay/workplace/clearance/benefits (filling in the ones a row doesn't have yet).
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
@@ -744,6 +748,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `countries` | ISO country codes the job board states for this job's own posting, e.g. `["US"]` |
 | `pay` | the base pay range that counts for ranking: min, max, currency, interval, equity |
 | `clearance` | `active` (needed at start), `obtainable`, `none` or `unclear` |
+| `benefits` | how many kinds of benefit the posting lists, 0-3: retirement plan, health coverage, paid time off (0 = none listed) |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |

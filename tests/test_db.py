@@ -334,7 +334,7 @@ VALUES ('ML Engineer', 'Acme', 'https://acme/1', 'ml engineer', 'acme', 'Company
         'cafe notes');
 """
 V2_ONLY = {"workplace", "countries", "pay", "clearance", "variants"}
-NEW_COLUMNS = V2_ONLY | {"form_read", "essays", "packet", "ai_rule"}
+NEW_COLUMNS = V2_ONLY | {"form_read", "essays", "packet", "ai_rule", "benefits"}
 
 
 def v1_db(path, extra=""):
@@ -376,7 +376,7 @@ def test_v1_database_reads_without_changing_the_file(tmp_path):
             assert db.find(make("ML Engineer", company="Acme"))["id"] == row["id"]
     assert (row["title"], row["locations"], row["status"]) == ("ML Engineer", ["NYC"], "applied")
     assert (row["workplace"], row["countries"], row["pay"]) == ("", [], None)
-    assert (row["clearance"], row["variants"]) == ("", [])
+    assert (row["clearance"], row["variants"], row["benefits"]) == ("", [], 0)
     assert path.read_bytes() == before
     assert version(path) == [(1,)]
 
@@ -930,7 +930,7 @@ def test_first_write_upgrades_a_v3_database_and_keeps_a_v3_copy(tmp_path):
         db.update(row["id"], notes="later")
         (row,) = db.list()
     assert version(path) == [(SCHEMA_VERSION,)]
-    assert "packet" in columns(path)
+    assert {"packet", "ai_rule", "benefits"} <= columns(path)
     assert (row["packet"], row["notes"], row["status"]) == ("", "later", "applied")
     (copy,) = day.glob("jobs-*-v3.db")
     assert version(copy) == [(3,)]
@@ -1102,3 +1102,54 @@ def test_find_exact_with_only_a_link_ignores_rows_without_a_company_or_title(tmp
         with db.write():
             db.insert(title="", company="", url="https://x/old")
         assert db.find_exact("https://x/new", "", "") is None
+
+
+# --- benefits: the kinds of benefit a posting lists (benefits.score) ---
+
+
+def test_benefits_round_trip_and_default_to_no_signal(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", benefits=2), make("AI Engineer")], "2026-11-14")
+        rows = {r["title"]: r["benefits"] for r in db.list()}
+    assert rows == {"ML Engineer": 2, "AI Engineer": 0}
+
+
+def test_a_v5_database_gains_the_benefits_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 5: before benefits were stored
+    conn.execute("ALTER TABLE jobs DROP COLUMN benefits")
+    conn.execute("UPDATE schema_version SET version = 5")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["benefits"] == 0  # read before the upgrade: no signal
+        db.add([make("ML Engineer", benefits=3)], "2026-11-15")
+        assert db.list()[0]["benefits"] == 3  # a rescan fills the old row
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "benefits" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v5.db"))
+
+
+def test_rescan_fills_a_rows_missing_benefits_but_never_replaces_them(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        assert db.add([make("ML Engineer", benefits=2)], "2026-11-15").updated == [row["id"]]
+        assert db.list()[0]["benefits"] == 2
+        assert db.add([make("ML Engineer", benefits=3)], "2026-11-16").updated == []
+        assert db.list()[0]["benefits"] == 2
+
+
+@pytest.mark.parametrize("typed, read", [("lots", 0), ("2", 2), (-1, 0), (7, 7)])
+def test_hand_typed_benefits_read_as_a_count(tmp_path, typed, read):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE jobs SET benefits = ?", (typed,))
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["benefits"] == read
