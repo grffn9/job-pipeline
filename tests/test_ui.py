@@ -2637,6 +2637,49 @@ def test_a_date_that_cant_be_read_shows_the_error_and_saves_nothing(site, browse
     assert stored(site, site.ids.ml)["interview"] is None
 
 
+def reload_jobs(page) -> None:
+    """Redraw the table from the server, as a finished scan, run or pull does at any time."""
+    page.evaluate("() => window.jobPipeline.loadJobs()")
+
+
+def test_a_table_reload_keeps_a_cell_that_is_being_edited_open(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-interview"
+    page.dblclick(cell)
+    reload_jobs(page)  # before anything is typed
+    page.fill(f"{cell} input", "2026-12-03")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"{cell}:not(:has(input))")
+    assert page.inner_text(cell) == "2026-12-03"
+    assert stored(site, site.ids.ml)["interview"] == "2026-12-03"
+
+
+def test_a_table_reload_saves_nothing_and_keeps_what_is_being_typed(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-notes"
+    page.dblclick(cell)
+    page.fill(f"{cell} input", "called")
+    reload_jobs(page)
+    assert stored(site, site.ids.ml)["notes"] == "met them at a fair"  # not saved half-typed
+    page.keyboard.type(" Jane")  # still in the editor, at the end of what was typed
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"{cell}:not(:has(input))")
+    assert page.inner_text(cell) == "called Jane"
+    assert stored(site, site.ids.ml)["notes"] == "called Jane"
+    assert page.is_hidden("#banner")
+
+
+def test_a_reload_that_drops_the_job_being_edited_closes_its_editor(site, browser):
+    page = jobs_page(site, browser)
+    page.dblclick(f"#grid tr[data-id='{site.ids.ml}'] td.c-notes")
+    with JobDB(site.db_path) as db, db.write():
+        db.conn.execute("DELETE FROM jobs WHERE id = ?", (site.ids.ml,))
+    reload_jobs(page)
+    page.wait_for_selector(f"#grid tr[data-id='{site.ids.ml}']", state="detached")
+    assert page.locator("#grid input.cell-edit").count() == 0
+    assert page.is_hidden("#banner")
+
+
 def test_mark_applied_records_today_and_the_button_goes(site, browser):
     page = jobs_page(site, browser)
     row = f"#grid tr[data-id='{site.ids.ready}']"
