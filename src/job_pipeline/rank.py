@@ -1,12 +1,12 @@
 """Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
-title), shared by scan and list."""
+mission, title), shared by scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import benefits, culture, dedup, growth, location
+from . import benefits, culture, dedup, growth, llm, location
 from .comp import Pay
 from .db import norm, parse_date
 from .match import Target
@@ -30,6 +30,9 @@ MAX_ESSAY_EFFORT = 4
 NEUTRAL_BENEFITS = (1 + benefits.MAX_SCORE) / 2
 # The same for a job with no career-growth signal (growth.score 0).
 NEUTRAL_GROWTH = (1 + growth.MAX_SCORE) / 2
+# Where a job with no mission signal (0: no causes, no AI, or it couldn't say) ranks: midway
+# between the scores the AI gives (1 to llm.MISSION_MAX), the score of a neutral fit.
+NEUTRAL_MISSION = (1 + llm.MISSION_MAX) / 2
 # Stored lists are ", "-joined; hand-entered workbook cells may use ";" or one item per line.
 _MATERIAL_SPLIT_RE = re.compile(r"[,;\n]")
 
@@ -60,6 +63,7 @@ def record(job: Job) -> dict:
         "benefits": job.benefits,
         "culture": job.culture,
         "growth": job.growth,
+        "mission": job.mission,
         "variants": [dict(v) for v in job.variants],
     }
 
@@ -191,6 +195,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-(culture.read(rec.get("culture")) or culture.NEUTRAL))
         elif key == "growth":
             parts.append(-(_score(rec, "growth", growth.MAX_SCORE) or NEUTRAL_GROWTH))
+        elif key == "mission":
+            parts.append(-(_score(rec, "mission", llm.MISSION_MAX) or NEUTRAL_MISSION))
         elif key == "title":  # no titles: every row ties
             parts.append(title_fit(rec, prefs.titles))
     title_key = rec.get("title_key") or norm(rec.get("title"))

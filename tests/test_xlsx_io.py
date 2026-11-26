@@ -880,3 +880,24 @@ def test_export_shows_the_growth_score_and_blank_for_no_signal(tmp_path):
     with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
         got = {r["Company"]: r["Growth"] for r in csv.DictReader(f)}
     assert got == {"Acme": "3", "Beta": ""}
+
+
+def test_export_shows_the_mission_score_and_blank_for_no_signal(tmp_path):
+    import csv
+
+    from job_pipeline.models import Job
+    from job_pipeline.xlsx_io import export
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "ML Engineer", "https://a/1", mission=4),
+                Job("Beta", "AI", "https://b/1"),
+            ],
+            "2026-11-26",
+        )
+        rows = db.list()
+    export(rows, tmp_path / "out.csv")
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        got = {r["Company"]: r["Mission"] for r in csv.DictReader(f)}
+    assert got == {"Acme": "4", "Beta": ""}

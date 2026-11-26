@@ -57,6 +57,9 @@ class Job:
     benefits: int = 0  # kinds of benefit the posting lists, 0-3 (benefits.score); 0 = no signal
     culture: int = 0  # what the posting shows of its team and culture, 0-3 (culture.read, by AI)
     growth: int = 0  # kinds of career-growth signal it lists, 0-4 (growth.score); 0 = no signal
+    # How well the company and the work fit the person's causes (prefs mission), 1-5 as the AI
+    # judged it (llm.rate_mission); 0 = no signal (no causes, no AI, or it couldn't say).
+    mission: int = 0
     # Near-duplicate postings folded into this one: {"title", "url", "location"} each.
     variants: list[dict] = field(default_factory=list)
 
