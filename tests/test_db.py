@@ -359,6 +359,7 @@ NEW_COLUMNS = V2_ONLY | {
     "culture",
     "growth",
     "mission",
+    "balance",
 }
 
 
@@ -1334,3 +1335,55 @@ def test_hand_typed_mission_reads_as_a_number(tmp_path, typed, read):
     conn.close()
     with JobDB(path) as db:
         assert db.list()[0]["mission"] == read
+
+
+# --- balance: how a posting leans on work-life balance (balance.score) ---
+
+
+def test_balance_round_trips_signed_and_defaults_to_no_signal(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        jobs = [make("ML Engineer", balance=2), make("AI Engineer", balance=-1), make("FDE")]
+        db.add(jobs, "2026-11-14")
+        rows = {r["title"]: r["balance"] for r in db.list()}
+    assert rows == {"ML Engineer": 2, "AI Engineer": -1, "FDE": 0}
+
+
+def test_a_v9_database_gains_the_balance_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 9: before balance was stored
+    conn.execute("ALTER TABLE jobs DROP COLUMN balance")
+    conn.execute("UPDATE schema_version SET version = 9")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["balance"] == 0  # read before the upgrade: no signal
+        db.add([make("ML Engineer", balance=-2)], "2026-11-15")
+        assert db.list()[0]["balance"] == -2  # a rescan fills the old row
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "balance" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v9.db"))
+
+
+def test_rescan_fills_a_rows_missing_balance_but_never_replaces_it(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        assert db.add([make("ML Engineer", balance=-1)], "2026-11-15").updated == [row["id"]]
+        assert db.list()[0]["balance"] == -1
+        assert db.add([make("ML Engineer", balance=3)], "2026-11-16").updated == []
+        assert db.list()[0]["balance"] == -1
+
+
+@pytest.mark.parametrize("typed, read", [("lots", 0), ("2", 2), ("-1", -1), (-3, -3), (2.5, 0)])
+def test_hand_typed_balance_reads_as_a_signed_count(tmp_path, typed, read):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE jobs SET balance = ?", (typed,))
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["balance"] == read
