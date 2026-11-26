@@ -115,3 +115,14 @@ def test_relocate_is_stated_yes_or_no_and_otherwise_unknown(tmp_path):
 def test_a_relocate_answer_other_than_yes_or_no_is_an_error(tmp_path):
     with pytest.raises(ApplicantError, match="relocate must be yes or no"):
         applicant.load(write(tmp_path, BASIC + "relocate: maybe\n"))
+
+
+def test_parse_checks_a_profile_mapping_without_a_file():
+    person = applicant.parse(
+        {"first_name": "Ada", "last_name": "Lovelace", "email": "ada@example.com",
+         "work_authorization": {"authorized": "yes"}},
+        "the survey",
+    )  # fmt: skip
+    assert (person.full_name, person.authorized, person.sponsorship) == ("Ada Lovelace", True, None)
+    with pytest.raises(applicant.ApplicantError, match="the survey: last_name is required"):
+        applicant.parse({"first_name": "Ada", "email": "ada@example.com"}, "the survey")

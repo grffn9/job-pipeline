@@ -12,6 +12,7 @@ from job_pipeline.prefs import (
     load_prefs,
     parse_prefs,
     resolve_prefs_path,
+    write_keys,
 )
 
 
@@ -647,3 +648,69 @@ def test_filters_workplace_lists_the_ways_of_working_wanted():
 def test_filters_workplace_rejects_anything_else(value, message):
     with pytest.raises(PrefsError, match=message):
         parse_prefs({"filters": {"workplace": value}})
+
+
+# --- write_keys: set some top-level keys of a YAML file, keeping the rest ---
+
+
+def test_write_keys_replaces_and_adds_keys_keeping_comments(tmp_path):
+    path = write(tmp_path, YAML)
+    write_keys(path, {"rank": ["comp", "fde"], "home": "Ashford, ME"}, parse_prefs)
+    p = load_prefs(path)
+    assert (p.home, p.rank) == ("Ashford, ME", ("comp", "fde"))
+    assert p.commute == parse_prefs(FULL).commute  # untouched
+    text = path.read_text(encoding="utf-8")
+    assert "# my prefs" in text and "# ordered tiers, best first" in text
+
+
+def test_write_keys_makes_a_missing_file(tmp_path):
+    path = tmp_path / "sub" / "prefs.yaml"
+    write_keys(path, {"home": "Arden, ME"}, parse_prefs)
+    assert load_prefs(path).home == "Arden, ME"
+
+
+def test_write_keys_writes_nothing_when_the_check_refuses(tmp_path):
+    path = write(tmp_path, YAML)
+    with pytest.raises(PrefsError, match="rank"):
+        write_keys(path, {"rank": ["nope"]}, parse_prefs)
+    assert path.read_text(encoding="utf-8") == YAML
+    assert files_in(tmp_path) == ["prefs.yaml"]
+
+
+def test_write_keys_can_add_new_keys_after_the_last(tmp_path):
+    path = write(tmp_path, "# top\nhome: Arden, ME\n")
+    write_keys(path, {"rank": ["comp"]}, parse_prefs, at_end=True)
+    assert path.read_text(encoding="utf-8") == "# top\nhome: Arden, ME\nrank:\n  - comp\n"
+
+
+NESTED = """\
+filters:
+  # Drop jobs with no location in these countries.
+  countries: [US]
+  active_clearance: true   # mine
+rank: [fde]
+"""
+
+
+def test_write_keys_changes_only_the_entries_of_a_mapping_keeping_its_comments(tmp_path):
+    path = write(tmp_path, NESTED)
+    filters = {"countries": ["US"], "active_clearance": True, "workplace": ["remote"]}
+    write_keys(path, {"filters": filters}, parse_prefs)
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("filters:\n  # Drop jobs with no location in these countries.\n")
+    assert "  active_clearance: true   # mine\n  workplace:\n    - remote\nrank: [fde]\n" in text
+    assert load_prefs(path).workplace == frozenset({"remote"})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "filters: {countries: [US], active_clearance: true}\n",  # flow style
+        "filters:\n  countries: [US]\n  active_clearance: true\n",  # an entry dropped
+    ],
+)
+def test_write_keys_rewrites_a_mapping_it_cant_splice_into(tmp_path, text):
+    path = write(tmp_path, text)
+    write_keys(path, {"filters": {"countries": ["CA"]}}, parse_prefs)
+    p = load_prefs(path)
+    assert (p.filter_countries, p.drop_active_clearance) == (frozenset({"CA"}), False)
