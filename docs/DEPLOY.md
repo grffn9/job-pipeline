@@ -21,7 +21,8 @@ Access policy and `ALLOWED_EMAILS`, and start it:
 
 The container has no AI CLI, so the AI steps (company suggestions, job titles, commute tiers,
 scans) use API keys. Put at least one of `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in `.env`;
-those two can search the web, which company suggestions and commute tiers need. Compose passes
+those two can search the web, which company suggestions and commute tiers need. With
+`OPENROUTER_API_KEY` as well, TypeSafe Jev picks the model for each call. Compose passes
 them to the app; nothing else in `.env` reaches it unless `docker-compose.yml` names it.
 
 ```sh

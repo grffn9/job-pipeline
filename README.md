@@ -74,6 +74,15 @@ CLI is installed or its key is set:
 | `ANTHROPIC_API_KEY` | Claude Opus, Sonnet and Haiku | yes |
 | `GEMINI_API_KEY` | Gemini Flash (free tier) | yes, through Google Search |
 | `OPENAI_API_KEY` | GPT-6.1 Terra and GPT-6 Luna | no |
+| `OPENROUTER_API_KEY` | the decision models below (they pick, never answer) | - |
+
+With `OPENROUTER_API_KEY` set, a decision model picks the model for each call from the eight
+best scores, as in model-switchboard: [TypeSafe Jev](https://openrouter.ai/docs/guides/community/jev)
+first, then Microsoft-Decision-1.1, on OpenRouter's Decisions API (about 150 ms and $0.00006 a
+decision). It reads the task, how long the prompt is and an excerpt of it (never a pasted
+posting), and each candidate's cost and skill, on OpenRouter providers that don't keep data. Its
+pick runs first and the rest stay fallbacks; if no decision model answers, the best score runs.
+Set `router.decisionBackends: []` in your own model list to route on scores alone.
 
 Tasks that search the web (company suggestions, commute tiers, careers sites) need a model with
 web search. A task no model here can do says which key to set or CLI to install. A rate limit

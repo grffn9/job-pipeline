@@ -11,19 +11,39 @@ router:
   # Failures that may repeat (an outage, a bad reply) stop a task after this many fallbacks. A
   # rate or usage limit moves on to the next model without counting.
   maxFallbacks: 3
+  # Decision models that pick a backend from the top 8 scores, tried in order. They need
+  # OPENROUTER_API_KEY; with none answering, the top score runs. They read the task, its size
+  # and an excerpt of its prompt (never a pasted posting), on OpenRouter providers that don't
+  # keep data. Leave the list empty to route on scores alone.
+  decisionBackends: [decide-jev, decide-microsoft]
 
 # The AI tasks. web: the task searches the web, so only models with web search can take it.
 # untrusted: only sandboxed models (no tools beyond web search) take it, as read_posting's text
 # can be anything a person pasted or a link returned. costWeight: how much a model's price lowers
 # its score; high for tasks that run in bulk.
+# about: what the task is, for the decision model.
 tasks:
-  classify: { web: false, untrusted: false, costWeight: 1.5 }
-  enrich: { web: false, untrusted: false, costWeight: 1.5 }
-  read_posting: { web: false, untrusted: true, costWeight: 0.5 }
-  suggest_titles: { web: false, untrusted: false, costWeight: 0.5 }
-  suggest_companies: { web: true, untrusted: false, costWeight: 0.3 }
-  draft_commute: { web: true, untrusted: false, costWeight: 0.5 }
-  scan_site: { web: true, untrusted: false, costWeight: 1.0 }
+  classify:
+    { web: false, untrusted: false, costWeight: 1.5,
+      about: "Decide which of about 40 job titles fit early-career AI/ML roles. Runs in bulk." }
+  enrich:
+    { web: false, untrusted: false, costWeight: 1.5,
+      about: "Read 5 job descriptions for deadlines, materials and clearance. Runs in bulk." }
+  read_posting:
+    { web: false, untrusted: true, costWeight: 0.5,
+      about: "Pull the fields of one job posting a person pasted. Once per job." }
+  suggest_titles:
+    { web: false, untrusted: false, costWeight: 0.5,
+      about: "List common job titles for a few fields. Once per setup." }
+  suggest_companies:
+    { web: true, untrusted: false, costWeight: 0.3,
+      about: "Research about 100 real employers that fit a job seeker. Once per setup." }
+  draft_commute:
+    { web: true, untrusted: false, costWeight: 0.5,
+      about: "Look up towns by drive time around a home. Once per setup." }
+  scan_site:
+    { web: true, untrusted: false, costWeight: 1.0,
+      about: "Browse one company's careers site for matching jobs. Once per company per scan." }
 
 accounts:
   copilot: { label: GitHub Copilot (CLI), kind: subscription }
@@ -32,6 +52,7 @@ accounts:
   claude-api: { label: Claude API, kind: api }
   gemini-api: { label: Gemini API (free), kind: free }
   openai-api: { label: OpenAI API, kind: api }
+  openrouter: { label: OpenRouter (decision models), kind: api }
 
 # skills: 0-10 estimates per task. A task left out means the backend can't do it.
 # web: the backend can search the web. sandboxed: it runs with no tools beyond web search.
@@ -151,3 +172,25 @@ backends:
     model: gpt-6-luna
     price: { input: 0.1, output: 0.5 }
     skills: { classify: 6, enrich: 7, read_posting: 7, suggest_titles: 6 }
+
+  # Decision models on OpenRouter's Decisions API: they answer typed questions with
+  # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they
+  # only pick backends and are never routed a task (no skills).
+  - id: decide-jev
+    label: Decision · TypeSafe Jev
+    account: openrouter
+    adapter: decisions
+    baseUrl: https://openrouter.ai/api/alpha
+    apiKeyEnv: OPENROUTER_API_KEY
+    model: typesafe/jev-1.14
+    extraBody: { provider: { data_collection: deny } }
+    price: { input: 0.042, output: 0 }
+  - id: decide-microsoft
+    label: Decision · Microsoft-Decision-1.1
+    account: openrouter
+    adapter: decisions
+    baseUrl: https://openrouter.ai/api/alpha
+    apiKeyEnv: OPENROUTER_API_KEY
+    model: microsoft/microsoft-decision-1.1
+    extraBody: { provider: { data_collection: deny } }
+    price: { input: 0.042, output: 0 }
