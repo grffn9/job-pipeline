@@ -2363,7 +2363,7 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     prefs = load_prefs(site.ws.prefs_path)
     assert (prefs.home, prefs.rank) == (
         "Boston, MA",
-        ("comp", "location", "benefits", "growth", "culture", "fde"),
+        ("comp", "location", "benefits", "growth", "culture", "title", "fde"),
     )
     person = applicant.load(site.ws.applicant_path)
     assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)
