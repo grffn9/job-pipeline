@@ -101,7 +101,7 @@ def cmd_scan(args) -> int:
         _print("Nothing to scan (all ticked? use --rescan or --only).")
         return 0
 
-    backend = None if args.llm == "none" else router.backend_for(args.llm, args.model)
+    backend = None if args.llm == "none" else router.backend_for(args.llm, args.model, _ai_ledger())
     today = date.today().isoformat()
     run_dir = _runs_root() / today
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -304,6 +304,17 @@ def _runs_root() -> Path:
     return ROOT / Path(value).expanduser() if value else ROOT / "runs"
 
 
+def _ai_ledger() -> Path:
+    """The AI spend and pause ledger every run of this server shares: JOB_PIPELINE_AI_LEDGER
+    (relative to the project unless absolute), else ai-usage.jsonl in the runs folder. The ui
+    passes it on to the runs it starts, whose own runs folders are per account."""
+    value = (os.environ.get(AI_LEDGER_VAR) or "").strip()
+    return ROOT / Path(value).expanduser() if value else _runs_root() / "ai-usage.jsonl"
+
+
+AI_LEDGER_VAR = "JOB_PIPELINE_AI_LEDGER"
+
+
 def _open_db(args, backup: bool = False, create: bool = True) -> JobDB:
     """Open the job database; with backup, copy it to runs/<today>/backup before writing."""
     backup_dir = _runs_root() / date.today().isoformat() / "backup" if backup else None
@@ -399,7 +410,7 @@ def cmd_build_commute(args) -> int:
         raise llm.LLMError(
             "build-commute looks up drive times on the web; use --llm auto, copilot or claude"
         )
-    chain = router.backend_for(args.llm, args.model)
+    chain = router.backend_for(args.llm, args.model, _ai_ledger())
     path, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
     if path.exists() and not args.force:  # refuse before a slow web-browsing call
         try:
@@ -949,7 +960,7 @@ def cmd_add(args) -> int:
     spec = agent.parse(args.agent)
     prefs = _prefs(args)
     setup = _apply_setup(args, prefs, spec)  # a bad setting stops here, before any typing
-    backend = llm.posting_chain(args.llm, args.model)
+    backend = llm.posting_chain(args.llm, args.model, ledger=_ai_ledger())
     if args.file:
         return _add_batch(args, setup, backend)
     text = manual.read_posting_file(Path(args.posting_file)) if args.posting_file else ""
@@ -1001,7 +1012,7 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
     pointed at its own files. Without ai its scans classify with the regex prefilter alone."""
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
-    env = paths.environ()
+    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
         environ = dict(env)
@@ -1059,7 +1070,7 @@ def cmd_ui(args) -> int:
 
     # The survey's answers are the person's own, not scraped text. Drafting companies and
     # commute tiers may browse; job titles need no web. Each goes to the best model here.
-    chain = router.Router.load()
+    chain = router.Router.load(ledger=_ai_ledger())
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict) -> list[dict]:
@@ -1095,6 +1106,22 @@ def cmd_ui(args) -> int:
             server.serve_forever()
         except KeyboardInterrupt:
             _print("Stopped.")
+    return 0
+
+
+def cmd_models(args) -> int:
+    """List the AI models --llm auto may use, whether each can run here and why not, and
+    each account's spend against the budgets in the model list."""
+    r = router.Router.load(ledger=_ai_ledger())
+    rows = r.status()
+    width = max(len(row["id"]) for row in rows)
+    for row in rows:
+        state = "ready" if row["ready"] else row["why"]
+        budgets = f"  [{'; '.join(row['budgets'])}]" if row["budgets"] else ""
+        _print(f"{'+' if row['ready'] else '-'} {row['id']:<{width}}  {state}{budgets}")
+    deciders = [d.id for d in r.deciders if not d.missing()]
+    _print(f"Decision models: {', '.join(deciders) or 'none (set OPENROUTER_API_KEY)'}")
+    _print(f"Ledger: {_ai_ledger()}")
     return 0
 
 
@@ -1408,6 +1435,11 @@ def build_parser() -> argparse.ArgumentParser:
     ia.add_argument("--db", help=DB_HELP)
     ia.add_argument("--prefs", help=PREFS_HELP)
     ia.set_defaults(func=cmd_import_account)
+
+    mo = sub.add_parser(
+        "models", help="list the AI models --llm auto may use and whether each can run here"
+    )
+    mo.set_defaults(func=cmd_models)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)

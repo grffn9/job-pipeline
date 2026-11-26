@@ -1,17 +1,21 @@
 """How each kind of AI backend runs one prompt: a logged-in CLI, or an API with a key.
 
-Every adapter takes the prompt and whether to search the web, and returns the model's text. A
-failure is an LLMError; a rate or usage limit is a LimitError, so the router moves on without
-counting it. Keys are read from the environment at call time and never put in an error message.
+Every adapter takes the prompt and whether to search the web, and returns the model's text as
+a Reply, which also says how many tokens (and web searches) the call used, for the budgets. A
+failure is an LLMError; a rate or usage limit is a LimitError, so the router pauses that account
+and moves on without counting it. Keys are read from the environment at call time and never put
+in an error message.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 
 from . import http  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
@@ -26,7 +30,48 @@ DECISION_TIMEOUT = 15  # seconds a decision model gets before the top score runs
 
 
 class LimitError(LLMError):
-    """The provider refused for a rate or usage limit: worth trying another model."""
+    """The provider refused for a rate or usage limit: worth trying another model. retry_after
+    is the seconds until the limit resets, when the provider said."""
+
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class Reply(str):
+    """A model's text, plus what the call used: tokens in and out, and web searches."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    searches: int = 0
+
+    @classmethod
+    def of(cls, text: str, input_tokens=0, output_tokens=0, searches=0) -> Reply:
+        reply = cls(text)
+        reply.input_tokens = int(input_tokens or 0)
+        reply.output_tokens = int(output_tokens or 0)
+        reply.searches = int(searches or 0)
+        return reply
+
+
+class Answers(dict):
+    """A decision model's answers, plus the input tokens it billed."""
+
+    input_tokens: int = 0
+
+
+def retry_after(value) -> float | None:
+    """Seconds from a Retry-After header: a number of seconds, or an HTTP date."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        pass
+    try:
+        return max(0.0, parsedate_to_datetime(str(value)).timestamp() - time.time())
+    except (TypeError, ValueError, IndexError):
+        return None
 
 
 class MissingError(LLMError):
@@ -71,20 +116,31 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
         request["tools"] = [{"type": tool, "name": "web_search", "max_uses": WEB_SEARCHES}]
     if spec.effort:
         request["output_config"] = {"effort": spec.effort}
+    used = {"input_tokens": 0, "output_tokens": 0, "searches": 0}
     try:
         for _ in range(MAX_CONTINUATIONS):
             with client.messages.stream(messages=messages, **request) as stream:
                 message = stream.get_final_message()
+            usage = getattr(message, "usage", None)
+            used["input_tokens"] += getattr(usage, "input_tokens", 0) or 0
+            used["output_tokens"] += getattr(usage, "output_tokens", 0) or 0
+            tools = getattr(usage, "server_tool_use", None)
+            used["searches"] += getattr(tools, "web_search_requests", 0) or 0
             if message.stop_reason != "pause_turn":
                 break
             messages = [*messages, {"role": "assistant", "content": message.content}]
         else:
             raise LLMError(f"{spec.model} kept pausing its web search")
     except anthropic.RateLimitError as e:
-        raise LimitError(f"{spec.model} hit a rate limit (HTTP {e.status_code})") from None
+        wait = retry_after(e.response.headers.get("retry-after"))
+        raise LimitError(f"{spec.model} hit a rate limit (HTTP {e.status_code})", wait) from None
     except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
         raise LLMError(f"{spec.api_key_env} was refused (HTTP {e.status_code})") from None
     except anthropic.APIStatusError as e:
+        if "credit balance" in e.message.lower():  # out of prepaid credit: a limit, not a bug
+            raise LimitError(
+                f"the Claude API account is out of credit: {e.message[:200]}"
+            ) from None
         raise LLMError(f"{spec.model} failed (HTTP {e.status_code}): {e.message[:300]}") from None
     except anthropic.APIConnectionError as e:
         raise LLMError(f"couldn't reach the Claude API: {type(e).__name__}") from None
@@ -97,7 +153,7 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
     text = "".join(block.text for block in message.content if block.type == "text")
     if not text.strip():
         raise LLMError(f"{spec.model} returned nothing")
-    return text
+    return Reply.of(text, **used)
 
 
 # ---------------------------------------------------------------- HTTP APIs
@@ -122,8 +178,11 @@ def _post(url: str, body: dict, headers: dict, what: str, timeout: float = TIMEO
         except (ValueError, AttributeError):
             pass
         detail = " ".join(str(detail).split())[:300]
-        if e.code == 429:
-            raise LimitError(f"{what} hit a rate or usage limit (HTTP 429): {detail}") from None
+        if e.code in (402, 429):  # 402: an OpenRouter account out of credit
+            wait = retry_after(e.headers.get("Retry-After") if e.headers else None)
+            raise LimitError(
+                f"{what} hit a rate or usage limit (HTTP {e.code}): {detail}", wait
+            ) from None
         if e.code in (401, 403):
             raise LLMError(f"{what} refused its key (HTTP {e.code}): {detail}") from None
         raise LLMError(f"{what} failed (HTTP {e.code}): {detail}") from None
@@ -155,7 +214,8 @@ def run_openai(spec, prompt: str, web: bool) -> str:
         raise LLMError(f"{spec.model} declined the request")
     if not text.strip():
         raise LLMError(f"{spec.model} returned nothing")
-    return text
+    usage = reply.get("usage") or {}
+    return Reply.of(text, usage.get("prompt_tokens"), usage.get("completion_tokens"))
 
 
 def run_gemini(spec, prompt: str, web: bool) -> str:
@@ -183,7 +243,9 @@ def run_gemini(spec, prompt: str, web: bool) -> str:
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     if not text.strip():
         raise LLMError(f"{spec.model} returned nothing")
-    return text
+    usage = reply.get("usageMetadata") or {}
+    out = (usage.get("candidatesTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0)
+    return Reply.of(text, usage.get("promptTokenCount"), out)
 
 
 # ---------------------------------------------------------------- decision models
@@ -203,7 +265,9 @@ def run_decision(spec, state: dict, questions: dict) -> dict:
     answers = reply.get("answers") if isinstance(reply, dict) else None
     if not isinstance(answers, dict):
         raise LLMError(f"{spec.label or spec.model} sent no answers")
-    return answers
+    out = Answers(answers)
+    out.input_tokens = int((reply.get("usage") or {}).get("input_tokens") or 0)
+    return out
 
 
 DECIDERS = {"decisions": run_decision}

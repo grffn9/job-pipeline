@@ -45,18 +45,33 @@ tasks:
     { web: true, untrusted: false, costWeight: 1.0,
       about: "Browse one company's careers site for matching jobs. Once per company per scan." }
 
+# limits: caps YOU choose on what job-pipeline spends through an account, per rolling window
+# (hour, day, week or month), counted from the calls it makes. An account at a cap is skipped
+# until the window rolls on. Change or remove these to suit you; they don't see spend from other
+# apps. limitScope: model when a provider keeps a quota per model, so a limit pauses only it.
+# A provider's own rate or usage limit pauses the account until the reset time it gives, or an
+# hour, for every run on this server (see the ledger in `job-pipeline models`).
 accounts:
   copilot: { label: GitHub Copilot (CLI), kind: subscription }
   gemini-cli: { label: Gemini (agy or gemini CLI), kind: subscription }
   claude-code: { label: Claude Code (CLI), kind: subscription }
-  claude-api: { label: Claude API, kind: api }
-  gemini-api: { label: Gemini API (free), kind: free }
+  claude-api:
+    label: Claude API
+    kind: api
+    limits:
+      - { window: month, usd: 20 }
+  gemini-api: { label: Gemini API (free), kind: free, limitScope: model }
   openai-api: { label: OpenAI API, kind: api }
-  openrouter: { label: OpenRouter (decision models), kind: api }
+  openrouter:
+    label: OpenRouter (decision models)
+    kind: api
+    limits:
+      - { window: month, usd: 5 }
 
 # skills: 0-10 estimates per task. A task left out means the backend can't do it.
 # web: the backend can search the web. sandboxed: it runs with no tools beyond web search.
-# price: USD per million tokens (0 for a subscription), which lowers the score by costWeight.
+# price: USD per million tokens (0 for a subscription), which lowers the score by costWeight;
+# search: USD per web search. Prices count toward an account's limits.
 # bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
 # subscription quota is spent before API money, and Claude quota last.
 # effort: the reasoning effort sent to an API model; left out, the model's default.
@@ -119,12 +134,12 @@ backends:
       { classify: 9, enrich: 9, read_posting: 9, suggest_titles: 9, suggest_companies: 9,
         draft_commute: 8, scan_site: 9 }
 
-  # Claude API, at the prices on Anthropic's pricing page (2026-11).
+  # Claude API, at the prices on Anthropic's pricing page (2026-11); web search $10 per 1,000.
   - <<: *claude-api
     id: claude-api-opus-5-5
     label: Claude API · Opus 5.5
     model: claude-opus-5-5
-    price: { input: 4, output: 20 }
+    price: { input: 4, output: 20, search: 0.01 }
     skills:
       { classify: 9, enrich: 9, read_posting: 10, suggest_titles: 9, suggest_companies: 10,
         draft_commute: 10, scan_site: 10 }
@@ -133,7 +148,7 @@ backends:
     label: Claude API · Sonnet 5.5
     model: claude-sonnet-5-5
     effort: medium
-    price: { input: 2, output: 10 }
+    price: { input: 2, output: 10, search: 0.01 }
     skills:
       { classify: 9, enrich: 9, read_posting: 9, suggest_titles: 9, suggest_companies: 9,
         draft_commute: 9, scan_site: 9 }
@@ -144,7 +159,7 @@ backends:
     model: claude-haiku-5-5
     effort: low
     webTool: web_search_20250305
-    price: { input: 0.1, output: 0.5 }
+    price: { input: 0.1, output: 0.5, search: 0.01 }
     skills:
       { classify: 7, enrich: 8, read_posting: 8, suggest_titles: 7, suggest_companies: 6,
         draft_commute: 6, scan_site: 6 }

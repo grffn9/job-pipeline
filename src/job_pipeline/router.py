@@ -5,8 +5,10 @@ router drops the backends that can't take it (CLI missing, key unset, no web sea
 task needs it, not sandboxed for pasted text) and scores the rest on skill, price and bias.
 A decision model (TypeSafe Jev on OpenRouter's Decisions API, by default) then picks one from
 the top of that list; if no decision model answers, the top score runs. A failure moves the
-task to the next. `--llm auto` and the ui use it; an explicit `--llm copilot,claude` still
-runs llm.Chain.
+task to the next. An account that hits a rate or usage limit is paused (until the provider's
+reset time, else an hour), and one over a budget you set is skipped, both recorded in the
+shared ai_usage ledger. `--llm auto` and the ui use it; an explicit `--llm copilot,claude`
+still runs llm.Chain.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import yaml
 
 from . import ai_adapters
 from .ai_adapters import LimitError, MissingError
+from .ai_usage import WINDOWS, Ledger, Limit, when
 from .llm import Chain, LLMError, _find_gemini, extract_json
 
 AUTO = "auto"
@@ -60,6 +63,7 @@ class BackendSpec:
     max_tokens: int = 0
     price_input: float = 0.0
     price_output: float = 0.0
+    price_search: float = 0.0  # USD per web search
     bias: float = 0.0
     skills: dict[str, float] = field(default_factory=dict)
     extra_body: dict = field(default_factory=dict)
@@ -78,6 +82,14 @@ class BackendSpec:
         cost = math.log10(1 + max(self.price_output, 0.0))
         return self.skills[task.name] + self.bias - task.cost_weight * cost
 
+    def cost(self, used) -> float:
+        """USD for what a call used (a Reply or Answers; plain text costs nothing known)."""
+        return (
+            getattr(used, "input_tokens", 0) * self.price_input / 1e6
+            + getattr(used, "output_tokens", 0) * self.price_output / 1e6
+            + getattr(used, "searches", 0) * self.price_search
+        )
+
 
 @dataclass(frozen=True)
 class Config:
@@ -86,6 +98,8 @@ class Config:
     max_fallbacks: int = 3
     deciders: tuple[str, ...] = ()  # decision backends' ids, tried in order
     account_kinds: dict[str, str] = field(default_factory=dict)  # account -> subscription|api|free
+    limits: dict[str, tuple[Limit, ...]] = field(default_factory=dict)  # account -> your caps
+    model_scoped: frozenset[str] = frozenset()  # accounts whose limits are per model
 
 
 def _expand(value):
@@ -144,6 +158,7 @@ def _backend(b: dict, tasks: dict[str, Task], where: str) -> BackendSpec:
         max_tokens=int(b.get("maxTokens") or 0),
         price_input=_number(price.get("input", 0), f"{bid}.price.input"),
         price_output=_number(price.get("output", 0), f"{bid}.price.output"),
+        price_search=_number(price.get("search", 0), f"{bid}.price.search"),
         bias=_number(b.get("bias", 0), f"{bid}.bias"),
         skills=skills,
         extra_body=extra,
@@ -184,10 +199,31 @@ def load_config(path: Path | None = None) -> Config:
     for d in deciders:
         if d not in by_id or by_id[d].adapter not in ai_adapters.DECIDERS:
             raise LLMError(f"{path.name}: router.decisionBackends names {d!r}, not a decider")
-    kinds = {
-        str(a): str((v or {}).get("kind") or "") for a, v in (raw.get("accounts") or {}).items()
-    }
-    return Config(tasks, backends, fallbacks, deciders, kinds)
+    kinds: dict[str, str] = {}
+    limits: dict[str, tuple[Limit, ...]] = {}
+    scoped: set[str] = set()
+    for account, value in (raw.get("accounts") or {}).items():
+        value = value or {}
+        kinds[str(account)] = str(value.get("kind") or "")
+        caps = []
+        for cap in value.get("limits") or []:
+            window = str((cap or {}).get("window") or "")
+            if window not in WINDOWS:
+                raise LLMError(
+                    f"{path.name}: account {account} limit window must be one of "
+                    f"{', '.join(WINDOWS)}, not {window!r}"
+                )
+            usd = _number(cap.get("usd"), f"{account} limit usd")
+            if usd <= 0:
+                raise LLMError(f"{path.name}: account {account} limit usd must be above 0")
+            caps.append(Limit(window, usd))
+        limits[str(account)] = tuple(caps)
+        scope = value.get("limitScope", "account")
+        if scope not in ("account", "model"):
+            raise LLMError(f"{path.name}: account {account} limitScope is account or model")
+        if scope == "model":
+            scoped.add(str(account))
+    return Config(tasks, backends, fallbacks, deciders, kinds, limits, frozenset(scoped))
 
 
 def excerpt(text: str, limit: int = EXCERPT_CHARS) -> str:
@@ -218,6 +254,9 @@ class Router:
         deciders: tuple[str, ...] = (),
         decide: dict | None = None,
         account_kinds: dict[str, str] | None = None,
+        limits: dict[str, tuple[Limit, ...]] | None = None,
+        model_scoped: frozenset[str] = frozenset(),
+        ledger: Ledger | None = None,
     ):
         self.tasks, self.backends, self.max_fallbacks = tasks, backends, max_fallbacks
         self.adapters = adapters or ai_adapters.ADAPTERS
@@ -225,6 +264,9 @@ class Router:
         by_id = {b.id: b for b in backends}
         self.deciders = [by_id[d] for d in deciders]
         self.account_kinds = account_kinds or {}
+        self.limits, self.model_scoped = limits or {}, model_scoped
+        self.ledger = ledger or Ledger()
+        self.spent = 0.0  # USD this router spent
         self.calls: dict[str, int] = {}
         self.failures: dict[str, int] = {}
         self.decisions: dict[str, int] = {}  # task -> times a decision model picked
@@ -232,11 +274,46 @@ class Router:
         self._lock = threading.Lock()
 
     @classmethod
-    def load(cls, path: Path | None = None) -> Router:
+    def load(cls, path: Path | None = None, ledger: Path | None = None) -> Router:
+        """The router for ai_models.yaml (or path), sharing pauses and spend through the
+        ledger file; without one they last as long as this router."""
         c = load_config(path)
         return cls(
-            c.tasks, c.backends, c.max_fallbacks, deciders=c.deciders, account_kinds=c.account_kinds
+            c.tasks,
+            c.backends,
+            c.max_fallbacks,
+            deciders=c.deciders,
+            account_kinds=c.account_kinds,
+            limits=c.limits,
+            model_scoped=c.model_scoped,
+            ledger=Ledger(ledger),
         )
+
+    # --- pauses and budgets
+
+    def _pause_key(self, b: BackendSpec) -> str:
+        return f"{b.account}/{b.model}" if b.account in self.model_scoped else b.account
+
+    def blocked(self, b: BackendSpec) -> str:
+        """Why this backend's account is resting (paused, or over a budget you set), or ""."""
+        for key in {b.account, self._pause_key(b)}:
+            if pause := self.ledger.paused(key):
+                return f"paused until {when(pause['until'])} ({pause.get('reason', 'a limit')})"
+        for cap in self.limits.get(b.account, ()):
+            spent = self.ledger.spent(b.account, cap.seconds)
+            if spent >= cap.usd:
+                return f"spent ${spent:.2f} of its ${cap.usd:g} {cap.window} budget"
+        return ""
+
+    def _record(self, b: BackendSpec, used) -> None:
+        usd = b.cost(used)
+        if usd > 0:
+            self.ledger.spend(b.account, b.id, usd)
+            with self._lock:
+                self.spent += usd
+
+    def _rest(self, b: BackendSpec, error: LimitError) -> None:
+        self.ledger.pause(self._pause_key(b), error.retry_after, str(error))
 
     def _task(self, task: str | None, web: bool) -> Task:
         if task is None:
@@ -259,6 +336,7 @@ class Router:
             and (b.sandboxed or not t.untrusted)
             and b.id not in self._missing
             and not b.missing()
+            and not self.blocked(b)
         ]
         order = {b.id: i for i, b in enumerate(self.backends)}
         return sorted(able, key=lambda b: (-b.score(t), order[b.id]))
@@ -270,6 +348,10 @@ class Router:
             for b in self.backends
             if t.name in b.skills and (b.web or not t.web) and (b.sandboxed or not t.untrusted)
         ]
+        resting = [(b, why) for b in fits if not b.missing() and (why := self.blocked(b))]
+        if resting:
+            shown = "; ".join(f"{b.label} {why}" for b, why in resting[:4])
+            return LLMError(f"no AI model can do {t.name} right now: {shown}")
         keys = sorted({b.api_key_env for b in fits if b.adapter != "cli"})
         clis = sorted({b.cli for b in fits if b.adapter == "cli"})
         need = " (it searches the web)" if t.web else ""
@@ -330,13 +412,14 @@ class Router:
             return ranked
         request = None
         for d in self.deciders:
-            if d.id in self._missing or d.missing():
+            if d.id in self._missing or d.missing() or self.blocked(d):
                 continue
             request = request or self.decision_request(t, prompt, shortlist)
             with self._lock:
                 self.calls[d.id] = self.calls.get(d.id, 0) + 1
             try:
                 answers = self.decide[d.adapter](d, request["state"], request["questions"])
+                self._record(d, answers)
                 pick = answers.get("backend") if isinstance(answers, dict) else None
                 choice = pick.get("choice") if isinstance(pick, dict) else None
                 chosen = next((b for b in shortlist if b.id == choice), None)
@@ -347,6 +430,8 @@ class Router:
                     self.failures[d.id] = self.failures.get(d.id, 0) + 1
                     if isinstance(e, MissingError):
                         self._missing.add(d.id)
+                if isinstance(e, LimitError):
+                    self._rest(d, e)
                 continue
             with self._lock:
                 self.decisions[t.name] = self.decisions.get(t.name, 0) + 1
@@ -364,10 +449,14 @@ class Router:
         errors: list[str] = []
         failed = 0
         for b in ranked:
+            if b is not ranked[0] and (why := self.blocked(b)):  # paused since the ranking
+                errors.append(f"{b.label}: {why}")
+                continue
             with self._lock:
                 self.calls[b.id] = self.calls.get(b.id, 0) + 1
             try:
                 out = self.adapters[b.adapter](b, prompt, t.web)
+                self._record(b, out)
                 extract_json(out)  # only accept answers we can parse, as Chain does
                 return out
             except LLMError as e:
@@ -375,6 +464,8 @@ class Router:
                     self.failures[b.id] = self.failures.get(b.id, 0) + 1
                     if isinstance(e, MissingError):
                         self._missing.add(b.id)
+                if isinstance(e, LimitError):
+                    self._rest(b, e)
                 errors.append(f"{b.label}: {e}")
                 if not isinstance(e, LimitError | MissingError):
                     failed += 1
@@ -385,17 +476,33 @@ class Router:
     def usage(self) -> str:
         if not self.calls:
             return "no AI calls"
-        return ", ".join(
+        calls = ", ".join(
             f"{n} {c} calls" + (f" ({self.failures[n]} failed)" if self.failures.get(n) else "")
             for n, c in self.calls.items()
         )
+        return calls + (f"; about ${self.spent:.4f} spent" if self.spent else "")
+
+    def status(self) -> list[dict]:
+        """Each backend: whether it can run here, and if not why; its account's spend against
+        each budget. For `job-pipeline models`."""
+        rows = []
+        for b in self.backends:
+            why = b.missing() or self.blocked(b)
+            budgets = [
+                f"${self.ledger.spent(b.account, cap.seconds):.2f} of ${cap.usd:g} per {cap.window}"
+                for cap in self.limits.get(b.account, ())
+            ]
+            rows.append({"id": b.id, "label": b.label, "ready": not why, "why": why,
+                         "budgets": budgets})  # fmt: skip
+        return rows
 
 
-def backend_for(spec: str, model: str | None = None) -> Router | Chain:
-    """The AI backend for an --llm value: 'auto' routes by task; anything else is the CLI
-    fallback chain it names ('copilot,claude'). 'none' is the caller's to handle."""
+def backend_for(spec: str, model: str | None = None, ledger: Path | None = None) -> Router | Chain:
+    """The AI backend for an --llm value: 'auto' routes by task (sharing pauses and spend
+    through the ledger file); anything else is the CLI fallback chain it names
+    ('copilot,claude'). 'none' is the caller's to handle."""
     if spec.strip().lower() == AUTO:
         if model:
             raise LLMError("--model picks a model for an --llm chain; drop it for --llm auto")
-        return Router.load()
+        return Router.load(ledger=ledger)
     return Chain.parse(spec, model)

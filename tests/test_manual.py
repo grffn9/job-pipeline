@@ -190,7 +190,9 @@ def adding(tmp_path, monkeypatch):
     monkeypatch.setattr(manual, "interactive", lambda: True)
     monkeypatch.setattr(posting, "get_text", lambda url: ns.pages.get(url, ""))
     monkeypatch.setattr(
-        llm, "posting_chain", lambda spec, model=None: None if spec == "none" else ns.ai
+        llm,
+        "posting_chain",
+        lambda spec, model=None, ledger=None: None if spec == "none" else ns.ai,
     )
     monkeypatch.setattr(apply, "build", fake_build)
     return ns
