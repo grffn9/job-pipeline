@@ -1,0 +1,258 @@
+"""Fill prefs.yaml and the applicant profile (applicant.yaml) from the setup survey's answers.
+
+prefs.yaml gets its home, commute tiers and rank order from the survey: the basics' home, the
+tiers drafted around it, and the priorities mapped onto the rank keys (pay is comp, location and
+commute is location, then whatever the file already ranks). Priorities no rank key measures yet
+stay in the answers and are listed as not used. The applicant profile gets the name, email,
+links and work-authorization answers the person gave, nothing they left blank.
+
+Each file keeps every other key and its comments. A value already in a file that the survey
+would change is replaced only when the survey wrote it last time (recorded beside the answers)
+or with force: otherwise that file is held, unchanged, and the change is listed as a conflict.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from . import applicant
+from .onboarding import Onboarding, prefs_for_answers, unused_priorities
+from .prefs import Prefs, parse_prefs, read_mapping, write_keys
+
+PREFS_KEYS = ("home", "commute", "hybrid_only", "rank")
+
+
+@dataclass(frozen=True)
+class Change:
+    path: Path  # the file it is in
+    key: str  # its key there, dotted when nested: "links.github"
+    old: object  # None: not set
+    new: object
+    conflict: bool = False  # replaces a value the person wrote themselves
+
+
+@dataclass
+class Result:
+    changes: list[Change] = field(default_factory=list)
+    written: list[Path] = field(default_factory=list)
+    held: list[Path] = field(default_factory=list)  # left unchanged over a conflict
+    unused: list[str] = field(default_factory=list)  # priorities no rank key measures yet
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def conflicts(self) -> list[Change]:
+        return [c for c in self.changes if c.conflict]
+
+    def view(self) -> dict:
+        """The result as the page shows it: file names, not paths, and values as text."""
+        return {
+            "written": [p.name for p in self.written],
+            "held": [p.name for p in self.held],
+            "changes": [
+                {
+                    "file": c.path.name,
+                    "key": c.key,
+                    "old": shown(c.old),
+                    "new": shown(c.new),
+                    "conflict": c.conflict,
+                }
+                for c in self.changes
+            ],  # fmt: skip
+            "unused": self.unused,
+            "notes": self.notes,
+        }
+
+
+def shown(value: object) -> str:
+    """A value as one line of text: (not set), yes/no, [a, b], A: x, y; B: z."""
+    if value is None:
+        return "(not set)"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, list):
+        return f"[{', '.join(map(str, value))}]"
+    if isinstance(value, dict):
+        return "; ".join(f"{k}: {', '.join(map(str, v)) or '-'}" for k, v in value.items()) or "{}"
+    return str(value)
+
+
+def _stated(value: object) -> bool:
+    return value not in (None, "", [], {})
+
+
+# --- prefs.yaml ---
+
+
+def _prefs_form(p: Prefs) -> dict:
+    """The keys the survey sets, as prefs.yaml writes them."""
+    return {
+        "home": p.home,
+        "commute": {name: list(places) for name, places in p.commute},
+        "hybrid_only": sorted(p.hybrid_only),
+        "rank": list(p.rank),
+    }
+
+
+def _reorders(key: str, old: object, new: object) -> bool:
+    """Whether new replaces old rather than adding to it: a rank that only puts keys old didn't
+    rank ahead of it keeps the person's own order, so it isn't a different value."""
+    if key == "rank" and isinstance(old, list) and isinstance(new, list):
+        return [k for k in new if k in old] != old
+    return True
+
+
+def _prefs_changes(path: Path, answers: dict, commute: dict | None, ours: dict) -> list[Change]:
+    raw = read_mapping(path)
+    base = parse_prefs(raw)
+    now = _prefs_form(base)
+
+    def theirs(key: str) -> bool:  # set in the file, and not by the survey last time
+        return _stated(raw.get(key)) and now[key] != ours.get(key)
+
+    # A home and commute table the survey wrote are redrawn from the latest answers and drafted
+    # tiers; ones the person wrote are kept while the home stays the same.
+    start = base if theirs("home") or theirs("commute") else replace(base, home="")
+    new = _prefs_form(prefs_for_answers(start, answers, commute))
+    return [
+        Change(
+            path,
+            key,
+            now[key] if _stated(raw.get(key)) else None,
+            new[key],
+            theirs(key) and _reorders(key, now[key], new[key]),
+        )
+        for key in PREFS_KEYS
+        if new[key] != now[key]
+    ]
+
+
+def _prefs_record(path: Path) -> dict:
+    return _prefs_form(parse_prefs(read_mapping(path)))
+
+
+# --- applicant.yaml ---
+
+
+def applicant_values(answers: dict) -> dict[str, object]:
+    """The applicant profile values the survey's answers state, by dotted key: the basics'
+    name (first word, then the rest as the last name) and email, the links given and the
+    work-authorization questions answered yes or no."""
+    basics = answers.get("personal") if isinstance(answers.get("personal"), dict) else {}
+    out: dict[str, object] = {}
+    name = str(basics.get("name") or "").split()
+    if name:
+        out["first_name"] = name[0]
+    if len(name) > 1:
+        out["last_name"] = " ".join(name[1:])
+    if basics.get("email"):
+        out["email"] = str(basics["email"])
+    links = answers.get("links") if isinstance(answers.get("links"), dict) else {}
+    for key in applicant.LINKS:
+        if links.get(key):
+            out[f"links.{key}"] = str(links[key])
+    auth = answers.get("authorization") if isinstance(answers.get("authorization"), dict) else {}
+    for key in applicant.ANSWERS:
+        if isinstance(auth.get(key), bool):
+            out[f"work_authorization.{key}"] = auth[key]
+    return out
+
+
+def _get(data: dict, dotted: str) -> object:
+    value: object = data
+    for part in dotted.split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    if dotted.startswith("work_authorization."):
+        yes_no = {"yes": True, "no": False}
+        return value if isinstance(value, bool) else yes_no.get(str(value).strip().lower(), value)
+    if isinstance(value, str | int) and not isinstance(value, bool):
+        return str(value).strip()
+    return value
+
+
+def _set(data: dict, dotted: str, value: object) -> None:
+    *parents, last = dotted.split(".")
+    for part in parents:
+        if not isinstance(data.get(part), dict):
+            data[part] = {}
+        data = data[part]
+    data[last] = value
+
+
+def _read_applicant(path: Path) -> dict:
+    try:
+        return read_mapping(path)
+    except ValueError as e:  # not YAML, or not a mapping
+        raise applicant.ApplicantError(str(e)) from None
+
+
+# --- both ---
+
+
+def sync(
+    store: Onboarding,
+    prefs_path: Path,
+    applicant_path: Path | None,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> Result:
+    """Bring prefs_path and applicant_path (None: no applicant profile) in line with the
+    survey's answers, as the module docstring describes. A file with a conflict is held unless
+    force; dry_run works out the changes and writes nothing. A file that can't be read raises
+    (PrefsError or ApplicantError) before anything is written."""
+    answers = store.answers()
+    ours = store.synced()
+    result = Result(unused=unused_priorities(answers))
+
+    # (file, its changes, the top-level keys to write, the check they must pass, which file)
+    plans: list[tuple[Path, list[Change], dict, Callable[[dict], object], str]] = []
+    prefs_changes = _prefs_changes(prefs_path, answers, store.commute(), ours.get("prefs", {}))
+    values = {c.key: c.new for c in prefs_changes}
+    plans.append((prefs_path, prefs_changes, values, parse_prefs, "prefs"))
+
+    if applicant_path is not None:
+        raw = _read_applicant(applicant_path)
+        mine = ours.get("applicant", {})
+        person: list[Change] = []
+        merged = copy.deepcopy(raw)
+        for key, new in applicant_values(answers).items():
+            old = _get(raw, key)
+            if old == new:
+                continue
+            stated = _stated(old)
+            person.append(Change(applicant_path, key, old if stated else None, new,
+                                 stated and old != mine.get(key)))  # fmt: skip
+            _set(merged, key, new)
+        tops = {c.key.split(".")[0]: merged[c.key.split(".")[0]] for c in person}
+        where = applicant_path.name
+        try:
+            if person:
+                applicant.parse(merged, where)
+        except applicant.ApplicantError as e:
+            result.notes.append(f"{where} not filled in: {str(e).removeprefix(where + ': ')}")
+        else:
+            plans.append((applicant_path, person, tops, lambda d: applicant.parse(d, where),
+                          "applicant"))  # fmt: skip
+
+    record = dict(ours)
+    for path, file_changes, values, check, name in plans:
+        result.changes += file_changes
+        if not file_changes:
+            continue
+        if any(c.conflict for c in file_changes) and not force:
+            result.held.append(path)
+            continue
+        if dry_run:
+            continue
+        write_keys(path, values, check, at_end=name == "applicant")
+        result.written.append(path)
+        if name == "prefs":
+            record["prefs"] = _prefs_record(path)
+        else:
+            record["applicant"] = applicant_values(answers)
+    if result.written:
+        store.save_synced(record)
+    return result

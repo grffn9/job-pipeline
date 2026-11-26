@@ -120,8 +120,11 @@ async function main() {
   }
   const error = find("#survey-error");
   const q = find("#survey-q");
+  const notes = [...root.walk()]
+    .filter((n) => n.className === "profile-note")
+    .flatMap((n) => n.children.map((c) => c.textContent));
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans }),
+    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, notes }),
   );
 }
 
