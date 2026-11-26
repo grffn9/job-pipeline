@@ -44,6 +44,9 @@ tasks:
   scan_site:
     { web: true, untrusted: false, costWeight: 1.0,
       about: "Browse one company's careers site for matching jobs. Once per company per scan." }
+  find_board:
+    { web: true, untrusted: false, costWeight: 0.5,
+      about: "Find one company's careers site and the job board (ATS) behind it. Once per new company in setup." }
 
 # limits: caps YOU choose on what job-pipeline spends through an account, per rolling window
 # (hour, day, week or month), counted from the calls it makes. An account at a cap is skipped
@@ -109,7 +112,7 @@ backends:
     bias: 0.5
     skills:
       { classify: 8, enrich: 8, read_posting: 8, suggest_titles: 8, suggest_companies: 8,
-        draft_commute: 7, scan_site: 7 }
+        draft_commute: 7, scan_site: 7, find_board: 7 }
   # Gemini's CLIs can't be fully sandboxed, so they never read pasted postings, and agy can't be
   # limited to web search, so they take no web tasks.
   - id: gemini-cli
@@ -132,7 +135,7 @@ backends:
     bias: -1.0
     skills:
       { classify: 9, enrich: 9, read_posting: 9, suggest_titles: 9, suggest_companies: 9,
-        draft_commute: 8, scan_site: 9 }
+        draft_commute: 8, scan_site: 9, find_board: 9 }
 
   # Claude API, at the prices on Anthropic's pricing page (2026-11); web search $10 per 1,000.
   - <<: *claude-api
@@ -142,7 +145,7 @@ backends:
     price: { input: 4, output: 20, search: 0.01 }
     skills:
       { classify: 9, enrich: 9, read_posting: 10, suggest_titles: 9, suggest_companies: 10,
-        draft_commute: 10, scan_site: 10 }
+        draft_commute: 10, scan_site: 10, find_board: 10 }
   - <<: *claude-api
     id: claude-api-sonnet-5-5
     label: Claude API · Sonnet 5.5
@@ -151,7 +154,7 @@ backends:
     price: { input: 2, output: 10, search: 0.01 }
     skills:
       { classify: 9, enrich: 9, read_posting: 9, suggest_titles: 9, suggest_companies: 9,
-        draft_commute: 9, scan_site: 9 }
+        draft_commute: 9, scan_site: 9, find_board: 9 }
   # Haiku takes the basic web search tool; the newer one needs Sonnet or Opus.
   - <<: *claude-api
     id: claude-api-haiku-5-5
@@ -162,7 +165,7 @@ backends:
     price: { input: 0.1, output: 0.5, search: 0.01 }
     skills:
       { classify: 7, enrich: 8, read_posting: 8, suggest_titles: 7, suggest_companies: 6,
-        draft_commute: 6, scan_site: 6 }
+        draft_commute: 6, scan_site: 6, find_board: 6 }
 
   # Gemini API free tier, with Google Search grounding for web tasks. Google may use free-tier
   # prompts to improve its products: survey answers and postings sent here are not private.
@@ -172,7 +175,7 @@ backends:
     model: gemini-3.8-flash
     skills:
       { classify: 7, enrich: 7, read_posting: 7, suggest_titles: 7, suggest_companies: 7,
-        draft_commute: 8, scan_site: 7 }
+        draft_commute: 8, scan_site: 7, find_board: 7 }
 
   # OpenAI API over chat completions, which has no web search.
   - <<: *openai-api
