@@ -59,6 +59,7 @@ COLUMNS = [
         ("pay", "Pay"),
         ("effort", "Effort"),
         ("benefits", "Benefits"),
+        ("balance", "Balance"),
         ("workplace", "Workplace"),
         ("clearance", "Clearance"),
         ("deadline", "Deadline"),

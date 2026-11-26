@@ -135,6 +135,12 @@ def test_a_draft_scores_the_benefits_the_posting_lists():
     assert manual.draft("", "Build agents.", None)[0].benefits == 0
 
 
+def test_a_draft_scores_how_the_posting_leans_on_balance():
+    assert manual.draft("", "Flexible hours, core hours 10-3.", None)[0].balance == 2
+    assert manual.draft("", "Fast-paced, with an on-call rotation.", None)[0].balance == -2
+    assert manual.draft("", "Build agents.", None)[0].balance == 0
+
+
 def test_no_text_means_no_ai_call():
     backend = FakeLLM({"company": "Acme"})
     job, _ = manual.draft("https://example.com/1", "", backend)

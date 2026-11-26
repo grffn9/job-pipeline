@@ -369,6 +369,16 @@ def test_survey_benefits_priority_ranks_by_the_benefits_key():
     assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
 
 
+def test_survey_balance_priority_ranks_by_the_balance_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["growth", "balance", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("balance", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["balance"] == "balance"
+    assert "Work-life balance" not in onboarding.unused_priorities({"priorities": ["balance"]})
+
+
 ARDEN = Prefs(
     home="Arden, ME",
     commute=(("A", ("Arden, ME", "Ashford, ME")), ("C", ("Boston, MA",))),
@@ -739,10 +749,9 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     assert view["unused_priorities"] == [
         "Team and culture",
         "Career growth",
-        "Work-life balance",
         "Mission and impact",
         "Job security",
-    ]  # fmt: skip: benefits ranks by the benefits key
+    ]  # fmt: skip: benefits and balance rank by their own keys
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):

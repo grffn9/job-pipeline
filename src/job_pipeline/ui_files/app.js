@@ -5,7 +5,7 @@
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "benefits", "essays", "similar_to"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "balance", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
@@ -165,6 +165,8 @@ function display(job, key, full = false) {
       return job.form_read ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
       return v ? String(v) : "";
+    case "balance": // signals for minus against work-life balance; blank when there are none
+      return v > 0 ? `+${v}` : v ? String(v) : "";
     case "similar_to":
       return v ? `#${v}` : "";
   }

@@ -2,6 +2,7 @@ import random
 
 import pytest
 
+from job_pipeline import balance
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
 from job_pipeline.models import Job
@@ -520,3 +521,42 @@ def test_benefits_ranks_after_the_keys_before_it():
 def test_record_carries_the_benefits_score():
     assert record(Job("Acme", "AI Engineer", "u", benefits=2))["benefits"] == 2
     assert record(Job("Acme", "AI Engineer", "u"))["benefits"] == 0
+
+
+def test_jobs_leaning_toward_balance_rank_first():
+    rows = [row("Acme", balance=1), row("Beta", balance=3), row("Cora", balance=-2)]
+    assert order(rows, prefs("balance")) == ["Beta", "Acme", "Cora"]
+
+
+def test_a_job_with_no_balance_signal_ranks_neutral_not_last():
+    rows = [row("Acme", balance=-1), row("Beta", balance=0), row("Cora", balance=1)]
+    assert order(rows, prefs("balance")) == ["Cora", "Beta", "Acme"]
+    old = row("Dora")  # a row from before balance was stored: no balance key
+    assert order([row("Acme", balance=-1), old], prefs("balance")) == ["Dora", "Acme"]
+
+
+@pytest.mark.parametrize("odd", ["lots", None, True, 2.5])
+def test_odd_stored_balance_counts_as_no_signal(odd):
+    rows = [row("Acme", balance=odd), row("Beta", balance=1), row("Cora", balance=-1)]
+    assert order(rows, prefs("balance")) == ["Beta", "Acme", "Cora"]
+
+
+def test_stored_balance_past_the_limits_reads_as_the_limit():
+    top = [row("Zeta", balance=9), row("Beta", balance=balance.MAX_SCORE)]
+    assert order(top, prefs("balance")) == ["Beta", "Zeta"]  # level, so by company
+    bottom = [row("Acme", balance=-9), row("Beta", balance=balance.MIN_SCORE)]
+    assert order(bottom, prefs("balance")) == ["Acme", "Beta"]
+
+
+def test_balance_ranks_after_the_keys_before_it():
+    rows = [
+        row("Acme", balance=3, category="ML Engineer"),
+        row("Beta", balance=-1, category="FDE"),
+    ]
+    assert order(rows, prefs("fde", "balance")) == ["Beta", "Acme"]
+    assert order(rows, prefs("balance", "fde")) == ["Acme", "Beta"]
+
+
+def test_record_carries_the_balance_score():
+    assert record(Job("Acme", "AI Engineer", "u", balance=-2))["balance"] == -2
+    assert record(Job("Acme", "AI Engineer", "u"))["balance"] == 0

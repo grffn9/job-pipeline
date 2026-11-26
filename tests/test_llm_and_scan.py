@@ -431,6 +431,25 @@ def test_scan_scores_the_benefits_each_match_lists(monkeypatch):
     }
 
 
+def test_scan_scores_how_each_match_leans_on_balance(monkeypatch):
+    def details(job, params):
+        if "Detailed" in job.title:  # the fuller description from the board's detail call
+            job.description += " Expect an on-call rotation and travel up to 50%."
+
+    postings = [
+        posting("AI Engineer", "Boston, MA", "Flexible hours and a four-day week."),
+        posting("ML Engineer", "Boston, MA", "We build agents."),
+        posting("Detailed AI Engineer", "Boston, MA", "A fast-paced team."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None)
+    assert {j.title: j.balance for j in res.matches} == {
+        "AI Engineer": 2,
+        "ML Engineer": 0,  # says nothing either way: no signal
+        "Detailed AI Engineer": -3,
+    }
+
+
 def test_materials_hook_still_used_without_details(monkeypatch):
     calls = {}
     monkeypatch.setattr(

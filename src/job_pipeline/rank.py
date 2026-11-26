@@ -1,12 +1,12 @@
-"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits), shared by scan and
-list."""
+"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, balance), shared by
+scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import benefits, dedup, location
+from . import balance, benefits, dedup, location
 from .comp import Pay
 from .db import norm, parse_date
 from .models import CATEGORIES, Job
@@ -55,6 +55,7 @@ def record(job: Job) -> dict:
         "pay": job.pay.to_dict() if job.pay else None,
         "clearance": job.clearance,
         "benefits": job.benefits,
+        "balance": job.balance,
         "variants": [dict(v) for v in job.variants],
     }
 
@@ -90,6 +91,15 @@ def _benefits(rec: dict) -> int:
     if isinstance(value, bool):
         return 0
     return min(max(_int(value), 0), benefits.MAX_SCORE)
+
+
+def _balance(rec: dict) -> int:
+    """The row's stored balance score, balance.MIN_SCORE to MAX_SCORE (0 = no signal, which ranks
+    between the jobs leaning either way); odd values read as 0 and ones past a limit as it."""
+    value = rec.get("balance")
+    if isinstance(value, bool):
+        return 0
+    return min(max(_int(value), balance.MIN_SCORE), balance.MAX_SCORE)
 
 
 def _effort(rec: dict) -> int:
@@ -170,6 +180,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(_effort(rec))
         elif key == "benefits":
             parts.append(-(_benefits(rec) or NEUTRAL_BENEFITS))
+        elif key == "balance":
+            parts.append(-_balance(rec))
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 
