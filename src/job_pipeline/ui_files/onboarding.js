@@ -371,9 +371,17 @@
     let list = Array.isArray(answer) ? answer.map((c) => ({ ...c })) : fromSuggested();
     let loading = false;
     let error = "";
+    // How many companies to ask the AI for (1 to suggest_max): the saved number, else the most.
+    const suggestMax = step.suggest_max || 100;
+    let asked = (survey.basis && survey.basis.count) || suggestMax;
+    let note = null; // says when the list no longer matches what it would be drafted from now
     const box = el("div", { class: "companies" });
-    const stale = () =>
-      survey.suggested && survey.basis && JSON.stringify(survey.suggested.basis) !== JSON.stringify(survey.basis);
+    const stale = () => {
+      if (!survey.suggested || !survey.basis) return false;
+      const was = survey.suggested.basis || {};
+      const now = { ...survey.basis, count: asked };
+      return Object.keys(now).some((k) => JSON.stringify(was[k]) !== JSON.stringify(now[k]));
+    };
     const picked = () => list.filter((c) => c.selected).length;
     const host = (url) => {
       try {
@@ -383,7 +391,9 @@
       }
     };
 
-    async function suggest() {
+    const suggest = () => follow(api("/api/onboarding/companies", { count: asked }));
+
+    async function follow(started) {
       loading = true;
       error = "";
       draw();
@@ -391,7 +401,7 @@
       try {
         // The AI can take minutes, so the server works in the background and the page asks
         // how it is going until it is done.
-        let job = await api("/api/onboarding/companies", {});
+        let job = await started;
         while (job.state === "running") {
           await new Promise((resolve) => setTimeout(resolve, 3000));
           if (!box.isConnected) return; // left this step: coming back picks the run up again
@@ -401,6 +411,7 @@
         const suggested = job.suggested;
         if (!suggested) throw new Error("the AI suggested no companies");
         survey.suggested = suggested;
+        if (survey.basis && suggested.basis) survey.basis = { ...survey.basis, count: suggested.basis.count };
         const before = new Map(list.map((c) => [c.name.toLowerCase(), c]));
         const fresh = suggested.companies.map((c) => {
           const old = before.get(c.name.toLowerCase());
@@ -428,6 +439,33 @@
       draw();
       refreshNext();
       $("#survey-company").focus();
+    }
+
+    // Keep the number typed, within 1 to suggestMax, and save it so a reload keeps it (Suggest
+    // sends it too, so a save that fails loses nothing but that).
+    function setCount(input) {
+      const typed = input.value.trim() === "" ? NaN : Math.round(Number(input.value));
+      const next = Number.isFinite(typed) ? Math.min(suggestMax, Math.max(1, typed)) : asked;
+      input.value = String(next);
+      if (next === asked) return;
+      asked = next;
+      api("/api/onboarding/company-count", { count: asked }).catch(() => {});
+      showNote();
+    }
+
+    function showNote() {
+      if (!note) return;
+      fill(
+        note,
+        !loading && !error && stale()
+          ? el(
+              "p",
+              { class: "survey-note" },
+              "Your fields, job titles, company types, home or number of companies changed since these were suggested. ",
+              el("button", { type: "button", class: "link", text: "Suggest again", onclick: suggest }),
+            )
+          : null,
+      );
     }
 
     function selectAll(on) {
@@ -499,13 +537,17 @@
         );
       });
       const titles = (basis.titles || []).slice(0, 3).join(", ") + ((basis.titles || []).length > 3 ? "…" : "");
+      const asking = asked === 1 ? "1 company" : `about ${asked} companies`;
+      const first = !list.length && !survey.suggested;
+      note = el("div");
+      showNote();
       fill(box,
         loading
           ? el(
               "p",
               { class: "survey-note", role: "status" },
               el("span", { class: "spinner", "aria-hidden": "true" }),
-              ` Asking an AI for about 100 companies that hire ${titles || "for your job titles"}, ` +
+              ` Asking an AI for ${asking} that hire ${titles || "for your job titles"}, ` +
                 "mixed the way you ranked company types. This can take a few minutes.",
             )
           : null,
@@ -518,14 +560,29 @@
               el("button", { type: "button", text: "Try again", onclick: suggest }),
             )
           : null,
-        !loading && !error && stale()
-          ? el(
-              "p",
-              { class: "survey-note" },
-              "Your fields, job titles, company types or home changed since these were suggested. ",
-              el("button", { type: "button", class: "link", text: "Suggest again", onclick: suggest }),
-            )
-          : null,
+        note,
+        loading
+          ? null
+          : el(
+              "div",
+              { class: "suggest-row" },
+              el("label", { for: "survey-suggest-count" }, "Companies to suggest"),
+              el("input", {
+                type: "number",
+                id: "survey-suggest-count",
+                min: 1,
+                max: suggestMax,
+                step: 1,
+                value: asked,
+                inputmode: "numeric",
+                "aria-label": "Companies to suggest",
+                onchange: (e) => setCount(e.target),
+              }),
+              el("button", { type: "button", text: first ? "Suggest companies" : "Suggest again", onclick: suggest }),
+              first
+                ? el("span", { class: "muted", text: `Choose 1 to ${suggestMax}: fewer is quicker.` })
+                : null,
+            ),
         list.length
           ? el(
               "div",
@@ -534,7 +591,6 @@
               el("span", { class: "spacer" }),
               el("button", { type: "button", class: "link", text: "Select all", onclick: () => selectAll(true) }),
               el("button", { type: "button", class: "link", text: "Select none", onclick: () => selectAll(false) }),
-              el("button", { type: "button", class: "link", text: "Suggest again", disabled: loading, onclick: suggest }),
             )
           : null,
         slider
@@ -568,8 +624,13 @@
       );
     }
 
-    if (!list.length && !survey.suggested) setTimeout(suggest, 0); // first visit: ask the AI
-    else draw();
+    draw();
+    // A suggestion still running (started before leaving this step) is followed, not restarted.
+    api("/api/onboarding/companies")
+      .then((job) => {
+        if (job && job.state === "running" && !loading) follow(Promise.resolve(job));
+      })
+      .catch(() => {});
     return {
       body: box,
       value: () => list,

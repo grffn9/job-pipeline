@@ -19,14 +19,18 @@ HARNESS = Path(__file__).parent / "js" / "survey_harness.js"
 SCRIPT = Path(ui.__file__).parent / "ui_files" / "onboarding.js"
 
 
-def run_survey(views: dict, actions: list[str], fake_timers: bool = False) -> dict:
+def run_survey(
+    views: dict, actions: list[str], fake_timers: bool = False, connected: bool = False
+) -> dict:
     """Show the survey with each API path answering views[path] (views["*"] otherwise). With
-    fake_timers each "wait" action runs one round of the page's pending timers."""
+    fake_timers each "wait" action runs one round of the page's pending timers; with
+    connected the page's nodes know they are on the page (isConnected)."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "actions": actions,
         "fake_timers": fake_timers,
+        "connected": connected,
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -51,7 +55,6 @@ def survey_view(answers: dict, at: str, complete: bool = False) -> dict:
         "answers": answers,
         "suggested": None,
         "complete": complete,
-        "folder": "",
         "next": at,
     }
 
@@ -563,6 +566,82 @@ def test_there_is_no_company_slider_without_suggestions():
     view["suggested"] = None
     shown = run_survey({"*": view}, [])
     assert shown["sliders"] == []
+
+
+BASIS = {"fields": ["x"], "titles": ["x"], "company_types": [], "home": "", "count": 100}
+
+
+def counted_view(suggested: int, count: int = 100, drafted_for: int = 100) -> dict:
+    """The Companies screen with count chosen now and the list drafted for drafted_for."""
+    view = companies_view(suggested)
+    view["basis"] = BASIS | {"count": count}
+    if view["suggested"]["companies"]:
+        view["suggested"]["basis"] = BASIS | {"count": drafted_for}
+    else:
+        view["suggested"] = None
+    return view
+
+
+def suggested_job(n: int, count: int) -> dict:
+    view = companies_view(n)
+    return {"state": "done", "error": "", "suggested": view["suggested"] | {
+        "basis": BASIS | {"count": count}}}  # fmt: skip
+
+
+def posts_to(shown: dict, path: str) -> list:
+    return [p["body"] for p in shown["posted"] if p["path"] == path]
+
+
+def test_the_first_visit_asks_how_many_companies_before_suggesting():
+    shown = run_survey({"*": counted_view(0)}, [])
+    assert shown["numbers"] == [{"label": "Companies to suggest", "value": 100, "min": 1,
+                                 "max": 100}]  # fmt: skip
+    assert posts_to(shown, "/api/onboarding/companies") == []  # nothing asked of the AI yet
+    assert "Suggest companies" in shown["text"]
+
+
+def test_suggesting_asks_the_ai_for_the_number_chosen():
+    views = {"*": counted_view(0), "POST /api/onboarding/companies": suggested_job(20, 20)}
+    shown = run_survey(
+        views, ["set:survey-suggest-count=20", "click:Suggest companies"], connected=True
+    )
+    assert posts_to(shown, "/api/onboarding/company-count") == [{"count": 20}]  # kept on reload
+    assert posts_to(shown, "/api/onboarding/companies") == [{"count": 20}]
+    assert "20 of 20 selected" in shown["text"]
+    assert shown["sliders"][0]["max"] == 20  # the slider still ticks the top of the list
+
+
+def test_a_number_past_100_or_below_1_stops_at_the_edge():
+    views = {"*": counted_view(0), "POST /api/onboarding/companies": suggested_job(3, 1)}
+    shown = run_survey(views, ["set:survey-suggest-count=250", "set:survey-suggest-count=0",
+                               "click:Suggest companies"])  # fmt: skip
+    assert posts_to(shown, "/api/onboarding/company-count") == [{"count": 1}]  # 100: no change
+    assert posts_to(shown, "/api/onboarding/companies") == [{"count": 1}]
+
+
+def test_the_saved_number_is_shown_and_used_again():
+    view = counted_view(30, count=30, drafted_for=30)
+    shown = run_survey({"*": view}, [])
+    assert shown["numbers"][0]["value"] == 30
+    assert "changed since" not in shown["text"]
+    shown = run_survey({"*": view}, ["click:Suggest again"])
+    assert posts_to(shown, "/api/onboarding/companies") == [{"count": 30}]
+
+
+def test_changing_the_number_marks_the_list_stale():
+    view = counted_view(10)
+    assert "changed since" not in run_survey({"*": view}, [])["text"]
+    shown = run_survey({"*": view}, ["set:survey-suggest-count=40"])
+    assert "number of companies changed since these were suggested" in shown["text"]
+    assert run_survey({"*": counted_view(10, count=40)}, [])["text"].count("changed since") == 1
+
+
+def test_coming_back_to_a_suggestion_still_running_picks_it_up():
+    views = {"*": counted_view(0), "/api/onboarding/companies": {"state": "running", "error": "",
+                                                                 "suggested": None}}  # fmt: skip
+    shown = run_survey(views, [], fake_timers=True)
+    assert "Asking an AI for about 100 companies" in shown["text"]
+    assert posts_to(shown, "/api/onboarding/companies") == []  # followed, not started again
 
 
 # --- the job titles: picked, then put in priority order ---

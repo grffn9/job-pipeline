@@ -350,14 +350,16 @@ questions, in order:
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
    nonprofit employers into your order, and switch off any you're not interested in (at least
    one stays on).
-6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
-   split across the company types you left on by your ranking (with all six on, the first gets
-   about 29, the last 5; a type you switched off gets none),
+6. **Companies**: choose how many employers to ask for (1 to 100, 100 unless you change it;
+   fewer is quicker and costs less), then an AI drafts that many that hire those titles in
+   those fields, split across the company types you left on by your ranking (with all six on
+   and 100 asked for, the first gets about 29, the last 5; a type you switched off gets none),
    leaning toward employers near your home (through the same [AI models](#ai-models) as
    `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
    Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
    board link is never kept, and `scan` drops any posting on one. Untick any, tick them again,
-   add your own, or ask again after changing an answer it was drafted from. If no AI answers,
+   add your own, or ask again after changing an answer it was drafted from or the number to
+   ask for (the number is saved with your answers). If no AI answers,
    you can still add companies yourself.
 7. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
 8. **Cover letter**: upload a template, or skip it to have one written for you.
@@ -729,10 +731,11 @@ Quote each place in a `[ ]` list, or put one per line: YAML splits `[Burlington,
 comma.
 
 `filters.workplace` lists the ways of working you want: any of `remote`, `hybrid` and `onsite`
-(`on-site` and `in office` work too). A job is known to be onsite only when its board says so;
-it is remote or hybrid when its board says so or its location does ("Remote - US", "Hybrid -
-Boston, MA"). A job is dropped only when every one of its places is known and none is one you
-want; a job whose workplace isn't known is kept.
+(`on-site` and `in office` work too). A job's workplace is known when its board says so or its
+location does ("Remote - US", "Hybrid - Boston, MA", "Boston, MA (On-site)"); the board's field
+wins, and a place marked both hybrid and onsite counts as hybrid. A job is dropped only when
+every one of its places is known and none is one you want; a job whose workplace isn't known is
+kept.
 
 `rank` orders jobs by each key in turn, then by company, title and id:
 

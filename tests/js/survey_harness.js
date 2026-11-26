@@ -1,17 +1,18 @@
 // Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
 // the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
 //   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>" | "wait", ...],
-//    fake_timers?: bool}
+//    fake_timers?: bool, connected?: bool}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
 // path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again.
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
-// that text or aria-label, "slide:<n>" moves the shown slider to n, and "toggle:<i>" ticks or
-// unticks the i-th company. With fake_timers, a timer with a delay waits for a "wait" action,
+// that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
+// unticks the i-th company, and "set:<id>=<value>" types value into the input with that id.
+// With fake_timers, a timer with a delay waits for a "wait" action,
 // which runs every timer pending then (one poll round); without, timers are real. The output's
 // `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
-// each labelled button, `sliders` each slider, `summary`, `sections` and `overview` what the
-// summary shows, and `progress` each pull progress the survey handed the Jobs tab
-// (window.showPullProgress).
+// each labelled button, `sliders` each slider, `numbers` each number input, `summary`,
+// `sections` and `overview` what the summary shows, and `progress` each pull progress the
+// survey handed the Jobs tab (window.showPullProgress).
 "use strict";
 
 const vm = require("node:vm");
@@ -50,6 +51,13 @@ class Node {
     this.children = kids;
   }
   focus() {}
+  // Undefined (never connected) unless the setup asks for `connected`: then whether the node
+  // is on the page, so the survey redraws after work it waited on.
+  get isConnected() {
+    if (!connected) return undefined;
+    for (const n of root.walk()) if (n === this) return true;
+    return false;
+  }
   closest(tag) {
     const up = (n, path) => {
       if (n === this) return path;
@@ -67,6 +75,7 @@ class Node {
   }
 }
 
+let connected = false;
 const root = new Node("body");
 for (const id of ["survey-bar", "survey-count", "setup-count", "survey-stage", "survey"]) {
   const n = new Node("div");
@@ -101,7 +110,8 @@ const tick = () => new Promise((r) => setImmediate(r));
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, actions, fake_timers: fakeTimers } = JSON.parse(input);
+  const { script, views, actions, fake_timers: fakeTimers, connected: on } = JSON.parse(input);
+  connected = Boolean(on);
   const pending = new Map();
   let timerId = 0;
   const later = fakeTimers
@@ -176,6 +186,12 @@ async function main() {
       if (!range) throw new Error("no slider");
       range.value = action.slice("slide:".length);
       for (const fn of range.listeners.input || []) fn({ target: range });
+    } else if (action.startsWith("set:")) {
+      const [id, value] = action.slice("set:".length).split("=");
+      const input = find(`#${id}`);
+      if (!input) throw new Error(`no input #${id}`);
+      input.value = value;
+      for (const type of ["input", "change"]) for (const fn of input.listeners[type] || []) fn({ target: input });
     } else if (action.startsWith("toggle:")) {
       const box = find(`#company-${action.slice("toggle:".length)}`);
       box.checked = !("checked" in box ? box.checked : "checked" in box.attrs);
@@ -228,6 +244,14 @@ async function main() {
       min: Number(n.attrs.min),
       max: Number(n.attrs.max),
     }));
+  const numbers = [...root.walk()]
+    .filter((n) => n.tag === "input" && n.attrs.type === "number")
+    .map((n) => ({
+      label: n.attrs["aria-label"],
+      value: Number(n.value !== "" ? n.value : n.attrs.value),
+      min: Number(n.attrs.min),
+      max: Number(n.attrs.max),
+    }));
   const texts = [];
   const gather = (n) => {
     if (n.hidden) return;
@@ -257,6 +281,7 @@ async function main() {
       overview,
       buttons,
       sliders,
+      numbers,
       reloads,
       progress,
     }),
