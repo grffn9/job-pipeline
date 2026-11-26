@@ -152,6 +152,67 @@ def test_import_skips_what_the_server_does_not_have(tmp_path):
         accounts.import_files(paths, tmp_path / "missing.db", tmp_path / "none", None)
 
 
+# --- removing an account's files ---
+
+
+def account_with_files(tmp_path):
+    """An account that has signed in and used the page: jobs, a packet and survey answers."""
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "gone@example.com"})
+    paths.prepare()
+    with JobDB(paths.db) as jobs, jobs.write():
+        jobs.insert(company="Acme", title="AI Engineer", url="https://example.com/1")
+        jobs.insert(company="Zeta", title="FDE", url="https://example.com/2")
+    (paths.applications / "1_Acme_AI").mkdir(parents=True)
+    (paths.applications / "1_Acme_AI" / "resume.docx").write_bytes(b"PK")
+    paths.onboarding.mkdir()
+    (paths.onboarding / "answers.json").write_text("{}", encoding="utf-8")
+    (paths.onboarding / "resume.docx").write_bytes(b"PK")
+    return paths
+
+
+def test_an_accounts_contents_say_what_removing_it_deletes(tmp_path):
+    paths = account_with_files(tmp_path)
+    assert accounts.contents(paths) == [
+        "job database (2 jobs)",
+        "1 packet folder",
+        "survey answers and uploads",
+    ]
+    empty = accounts.own_paths(tmp_path / "profiles", {"email": "new@example.com"})
+    empty.prepare()
+    assert accounts.contents(empty) == []
+
+
+def test_remove_deletes_the_accounts_whole_folder_and_nothing_else(tmp_path):
+    paths = account_with_files(tmp_path)
+    other = accounts.own_paths(tmp_path / "profiles", {"email": "stays@example.com"})
+    other.prepare()
+    (paths.applications / "1_Acme_AI" / "resume.docx").chmod(0o444)  # read-only goes too
+    accounts.remove_files(paths)
+    assert not paths.folder.exists()
+    assert other.folder.is_dir() and other.prefs.is_file()
+
+
+def test_remove_refuses_an_account_with_no_folder(tmp_path):
+    paths = accounts.own_paths(tmp_path / "profiles", {"email": "never@example.com"})
+    with pytest.raises(accounts.AccountError, match="no account folder"):
+        accounts.remove_files(paths)
+
+
+def test_the_owner_is_owner_email_or_locally_the_development_user():
+    assert accounts.owner({"OWNER_EMAIL": " Me@Example.com "}) == "me@example.com"
+    local = {"APP_ENV": "development", "DEV_AUTH_EMAIL": "Dev@Example.com"}
+    assert accounts.owner(local) == "dev@example.com"
+    # Hosted, a leftover development email never stands in for the owner.
+    assert accounts.owner({"APP_ENV": "production", "DEV_AUTH_EMAIL": "dev@example.com"}) is None
+
+
+def test_may_sign_in_reads_allowed_emails():
+    env = {"ALLOWED_EMAILS": "a@example.com, B@Example.com"}
+    assert accounts.may_sign_in("b@example.com", env)
+    assert not accounts.may_sign_in("c@example.com", env)
+    assert not accounts.may_sign_in("a@example.com", {})
+
+
 # --- finding and listing the accounts already there ---
 
 

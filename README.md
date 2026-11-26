@@ -273,6 +273,13 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
+**Download my data**, at the top of the page, gives the signed-in account a zip of its own data:
+`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers and uploads) and
+`packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
+folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
+email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,
+`DEV_AUTH_EMAIL`'s).
+
 To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
 `list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx` and `prefs build-commute` then
 work on that account's database, prefs, packets, applicant and browser profile and run logs
@@ -355,6 +362,15 @@ titles answered, a scan looks for the AI/ML roles as before. Your pay, location 
 priorities determine the supported ranking keys; the uploaded resume (and optional cover-letter
 template) become the sources for packets started from the page, together with your other Profile
 answers as prompt context. Companies still need a matching `sources.yaml` entry to be scanned.
+
+Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
+for a company it doesn't list and an account that may use AI (the server's login or its own
+key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system.
+A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
+postings; a careers site the AI reads instead needs a public link) and only then appended to
+`sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under
+`### Added in Setup`, and scanned. Each company's row on the priorities screen says which board
+was found and how many jobs it gave, or why none was found.
 
 Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
 any answer after that, or commute tiers drafted later, updates them):

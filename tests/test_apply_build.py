@@ -1023,7 +1023,7 @@ def test_remove_clears_read_only_bits_and_retries(tmp_path, read_only):
     read_only(top / "a.md")
     read_only(top / "sub" / "b.md")
     read_only(top / "sub")
-    assert apply._remove(top) and not top.exists()
+    assert apply.remove_tree(top) and not top.exists()
 
 
 @pytest.mark.parametrize(
@@ -1379,7 +1379,7 @@ def test_essays_only_drafts_the_essays_for_the_documents_the_failed_run_checked(
 
 
 def _remove_packet(env):
-    apply._remove(env.folder())
+    apply.remove_tree(env.folder())
     with JobDB(env.db_path) as db:
         db.conn.execute("UPDATE jobs SET status = 'new', packet = '' WHERE id = 1")
         db.conn.commit()

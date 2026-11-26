@@ -783,7 +783,8 @@ class _Job:
                     failed = self.folder / WORK / was.name
                     (self.folder / WORK).mkdir(exist_ok=True)
                     if failed.is_dir() and not failed.is_symlink():
-                        _remove(failed)  # an earlier failed run's: os.replace won't overwrite it
+                        # an earlier failed run's: os.replace won't overwrite it
+                        remove_tree(failed)
                     os.replace(was, failed)
                 os.replace(now, was)
             except OSError:
@@ -997,7 +998,7 @@ class _Job:
         """Copy the sources into resume/, contents only: a read-only source's bit, copied
         too, would make the copy undeletable on Windows and fail every later build."""
         dest = self.folder / RESUME_COPY
-        if not _remove(dest):
+        if not remove_tree(dest):
             raise _Failed(
                 f"couldn't copy the resume sources into {dest}: the last copy couldn't be "
                 "removed (a file is in use or read-only)"
@@ -1306,14 +1307,14 @@ class _Job:
         """Remove the resume copy and the agent's scratch folder, best effort: a file Word
         still has open can't be deleted on Windows."""
         for name in (RESUME_COPY, WORK):
-            if not _remove(self.folder / name):
+            if not remove_tree(self.folder / name):
                 self.flags.append(f"couldn't remove {name} (a file is in use or read-only)")
 
 
 _DELETES = (os.unlink, os.remove, os.rmdir)
 
 
-def _remove(path: Path) -> bool:
+def remove_tree(path: Path) -> bool:
     """Delete a folder tree as far as possible; whether it all went. What won't go for want
     of write permission (Windows won't delete a read-only file; POSIX won't delete from a
     read-only folder) is made writable and tried once more. Links are never chmod-ed: that
