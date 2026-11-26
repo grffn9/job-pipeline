@@ -138,8 +138,18 @@ async function main() {
     }
   };
   gather(find("#survey-stage"));
+  const notes = [...root.walk()]
+    .filter((n) => n.className === "profile-note")
+    .flatMap((n) => n.children.map((c) => c.textContent));
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, text: texts.join(" | "), calls, scans }),
+    JSON.stringify({
+      error: error ? error.textContent : null,
+      question: q ? q.textContent : null,
+      text: texts.join(" | "),
+      calls,
+      scans,
+      notes,
+    }),
   );
 }
 

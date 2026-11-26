@@ -78,12 +78,44 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
     assert shown["scans"] == 1
 
 
+IDLE_PULL = {"state": "idle", "companies": []}
+
+
+def test_the_summary_says_what_your_own_settings_kept_and_what_doesnt_rank_jobs_yet():
+    answers = {i: ["x"] for i in IDS if i != "priorities"}
+    done = survey_view(answers | {"priorities": ["pay"]}, at=None, complete=True) | {
+        "unused_priorities": ["Benefits", "Career growth"],
+        "profile_sync": {
+            "written": ["applicant.yaml"], "held": ["prefs.yaml"], "notes": [], "unused": [],
+            "error": "",
+            "changes": [{"file": "prefs.yaml", "key": "home", "old": "Arden, ME",
+                         "new": "Boston, MA", "conflict": True}],
+        },
+    }  # fmt: skip
+    shown = run_survey(
+        {
+            "/api/onboarding": survey_view(answers, at="priorities"),
+            "/api/onboarding/answer": done,
+            "/api/onboarding/pull": IDLE_PULL,
+        },  # fmt: skip
+        ["submit"],
+    )
+    assert shown["question"] == "You're all set"  # the summary
+    assert any("home (Arden, ME → Boston, MA)" in n for n in shown["notes"])
+    assert any("Benefits, Career growth" in n for n in shown["notes"])
+
+
+def test_the_summary_has_no_settings_note_when_everything_was_used():
+    answers = {i: ["x"] for i in IDS}
+    shown = run_survey(
+        {"*": survey_view(answers, at=None, complete=True), "/api/onboarding/pull": IDLE_PULL}, []
+    )
+    assert shown["notes"] == []
+
+
 # --- the commute tiers drafted around the home ---
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
-
-
-IDLE_PULL = {"state": "idle", "companies": []}
 
 
 def commute(state: str, **extra) -> dict:
