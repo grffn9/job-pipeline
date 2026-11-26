@@ -520,3 +520,40 @@ def test_benefits_ranks_after_the_keys_before_it():
 def test_record_carries_the_benefits_score():
     assert record(Job("Acme", "AI Engineer", "u", benefits=2))["benefits"] == 2
     assert record(Job("Acme", "AI Engineer", "u"))["benefits"] == 0
+
+
+def test_stable_jobs_rank_first_and_temporary_ones_last():
+    rows = [row("Acme", stability=-1), row("Beta", stability=1), row("Cora", stability=0)]
+    assert order(rows, prefs("stability")) == ["Beta", "Cora", "Acme"]
+
+
+def test_a_job_with_no_stability_signal_ranks_neutral_not_last():
+    old = row("Dora")  # a row from before stability was stored: no stability key
+    rows = [old, row("Beta", stability=1), row("Acme", stability=-1)]
+    assert order(rows, prefs("stability")) == ["Beta", "Dora", "Acme"]
+
+
+@pytest.mark.parametrize("odd", ["lots", None, True, 5, -9])
+def test_odd_stored_stability_reads_as_no_signal_or_its_sign(odd):
+    rows = [row("Acme", stability=odd), row("Beta", stability=0), row("Cora", stability=1)]
+    got = order(rows, prefs("stability"))
+    if odd == 5:
+        assert got[0] in {"Acme", "Cora"} and got[2] == "Beta"
+    elif odd == -9:
+        assert got == ["Cora", "Beta", "Acme"]
+    else:
+        assert got == ["Cora", "Acme", "Beta"]  # no signal: ties with Beta, company order
+
+
+def test_stability_ranks_after_the_keys_before_it():
+    rows = [
+        row("Acme", stability=1, category="ML Engineer"),
+        row("Beta", stability=-1, category="FDE"),
+    ]
+    assert order(rows, prefs("fde", "stability")) == ["Beta", "Acme"]
+    assert order(rows, prefs("stability", "fde")) == ["Acme", "Beta"]
+
+
+def test_record_carries_the_stability_signal():
+    assert record(Job("Acme", "AI Engineer", "u", stability=-1))["stability"] == -1
+    assert record(Job("Acme", "AI Engineer", "u"))["stability"] == 0

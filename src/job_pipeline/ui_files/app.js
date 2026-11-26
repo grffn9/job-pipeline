@@ -165,6 +165,8 @@ function display(job, key, full = false) {
       return job.form_read ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
       return v ? String(v) : "";
+    case "stability": // whether the posting looks stable or temporary; blank for no signal
+      return v > 0 ? "Stable" : v < 0 ? "Temporary" : "";
     case "similar_to":
       return v ? `#${v}` : "";
   }
@@ -178,6 +180,7 @@ function sortValue(job, key) {
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
   if (key === "essays") return job.form_read ? job.essays : null;
   if (key === "benefits") return job.benefits || null; // no signal sorts last, like blank text
+  if (key === "stability") return job.stability ? -job.stability : null; // stable first
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
   return text === "" ? null : text.toLowerCase();

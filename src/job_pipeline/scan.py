@@ -6,7 +6,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
-from . import benefits, comp, dedup, llm, location, match, rank
+from . import benefits, comp, dedup, llm, location, match, rank, stability
 from .match import excluded_level, prefilter, rule_category, rule_deadline, rule_materials
 from .models import Company, Job
 from .prefs import Prefs
@@ -215,7 +215,7 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
 
 def _fill(matches: list[Job], src: Source | None, params: dict, backend) -> None:
     """Details (the application form where the board has one), rule-based materials/deadline/
-    clearance, pay, the benefits score and LLM enrichment, in place."""
+    clearance, pay, the benefits score, the stability signal and LLM enrichment, in place."""
     own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda j: _details(src, j, params), own))
@@ -230,6 +230,7 @@ def _fill(matches: list[Job], src: Source | None, params: dict, backend) -> None
         if not j.pays:
             j.pays = comp.parse_pay(j.description)
         j.benefits = j.benefits or benefits.score(j.description)
+        j.stability = j.stability or stability.score(j.title, j.description, j.company)
     if backend is not None and own:
         llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
 

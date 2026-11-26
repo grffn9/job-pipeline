@@ -135,6 +135,12 @@ def test_a_draft_scores_the_benefits_the_posting_lists():
     assert manual.draft("", "Build agents.", None)[0].benefits == 0
 
 
+def test_a_draft_reads_the_postings_job_security_signal():
+    assert manual.draft("", "This is a 6-month contract role.", None)[0].stability == -1
+    assert manual.draft("", "A permanent, full-time position.", None)[0].stability == 1
+    assert manual.draft("", "Build agents.", None)[0].stability == 0
+
+
 def test_no_text_means_no_ai_call():
     backend = FakeLLM({"company": "Acme"})
     job, _ = manual.draft("https://example.com/1", "", backend)
