@@ -23,8 +23,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-from .companies import is_job_board
+from .companies import attach_sources, is_job_board
 from .location import state_code
+from .match import LEVELS, Target
+from .models import Company, Job
 from .prefs import Prefs, _place_key
 
 # --- the survey ---
@@ -674,6 +676,18 @@ def titles_for(fields: list[str], drafted: Mapping[str, list[str]]) -> dict[str,
 TITLES_PER_FIELD = 10  # AI-drafted titles kept for one field
 
 
+def target_for_answers(answers: Mapping[str, object]) -> Target | None:
+    """The roles a scan looks for: the survey's job titles and experience level, or None
+    before any title is answered (the scan then keeps its AI/ML roles)."""
+    raw = answers.get("titles")
+    titles = [t.strip() for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
+    titles = list(dict.fromkeys(t for t in titles if t))
+    if not titles:
+        return None
+    level = answers.get("experience")
+    return Target(tuple(titles), level if level in LEVELS else "")
+
+
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
 
 VERSION = 1
@@ -1008,8 +1022,8 @@ PULL_STATES = ("done", "skipped", "failed")
 
 
 def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
-    """The first step of pulling a company's jobs: find its job board in sources.yaml. Reading
-    the board's postings comes when the pull is linked to `job-pipeline scan`."""
+    """The first step of pulling a company's jobs: find its job board in sources.yaml
+    (board_scanner then reads it)."""
     boards = {str(name).lower(): (entry or {}).get("source") for name, entry in sources.items()}
 
     def find(company: str) -> dict:
@@ -1021,6 +1035,40 @@ def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
                 "message": f"{source} job board found: ready to scan"}  # fmt: skip
 
     return find
+
+
+def _jobs(n: int) -> str:
+    return f"{n} job" if n == 1 else f"{n} jobs"
+
+
+def board_scanner(
+    sources: Mapping[str, Mapping],
+    scan: Callable[[Company], object],
+    save: Callable[[list[Job]], object],
+) -> Fetch:
+    """Pull one company's jobs: find its board in sources.yaml (board_finder, which skips a
+    company with none), scan it (scan(company) answers like scan.scan_company: .matches and
+    .error), and save the matches. The company keeps its sources.yaml name, as a scan of the
+    checklist would. A scan's error is that company's failure; one that raises fails too."""
+    find = board_finder(sources)
+    names = {str(name).lower(): str(name) for name in sources}
+
+    def pull(company: str) -> dict:
+        found = find(company)
+        if found["state"] != "done":
+            return found
+        board = Company(names[company.lower()])
+        attach_sources([board], {board.name: dict(sources[board.name] or {})})
+        result = scan(board)
+        error = str(getattr(result, "error", "") or "")
+        if error:
+            return {"state": "failed", "source": found["source"], "jobs": None, "message": error}
+        matches = list(getattr(result, "matches", None) or [])
+        save(matches)
+        return {"state": "done", "source": found["source"], "jobs": len(matches),
+                "message": _jobs(len(matches))}  # fmt: skip
+
+    return pull
 
 
 def _outcome(result: object) -> dict:
