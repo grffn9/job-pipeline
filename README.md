@@ -421,8 +421,8 @@ and Oracle need an account on each employer's site. Every hosted form also runs 
 
 Pick jobs by id (`apply 12 15`, ids before flags) or take the best-ranked `new` ones
 (`apply --top 3`, with `list`'s `--company`, `--category` and `--max-per-company`; jobs your
-prefs filter out and jobs marked "similar to" a better one are passed over). For each job, one
-at a time:
+prefs filter out, jobs marked "similar to" a better one and, unless `--force`, jobs skipped for
+an AI rule are passed over). For each job, one at a time:
 
 1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
    the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
@@ -431,9 +431,10 @@ at a time:
 2. **Check the application's rules.** A posting or form question that asks applicants not to
    use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
    and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
-   A skipped job stays `new`, so `--top` picks it again next time: `update <id> --status
-   rejected` takes it off the list (or `--force` builds it). Boards whose form job-pipeline can't
-   read (Workday, `llm` and others) are noted as unchecked.
+   A skipped job stays `new` with the rule recorded on it: `list` and `export` show it ("AI
+   rule"), and `--top` passes over it (saying how many) unless you add `--force`. `apply <id>`
+   checks the posting again and clears the mark once the rule is gone. Boards whose form
+   job-pipeline can't read (Workday, `llm` and others) are noted as unchecked.
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
    resume. Optional letters are written with `--optional-letters`.

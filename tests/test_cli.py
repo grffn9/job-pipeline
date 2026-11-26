@@ -760,6 +760,44 @@ def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
     assert [b.row["id"] for b in applying.built] == [ids["https://acme/2"]]
 
 
+def test_apply_top_passes_over_jobs_skipped_for_an_ai_rule_unless_forced(applying, capsys):
+    with JobDB(applying.db) as db:
+        zeta, acme = (r["id"] for r in db.list())  # FDE first
+        db.set_ai_rule(zeta, "Do not use AI")
+    assert run_apply(applying, "--top", "2") == 0
+    assert [b.row["id"] for b in applying.built] == [acme]
+    out = capsys.readouterr().out
+    assert (
+        "Passed over 1 new job whose posting has a rule on applicants using AI: "
+        "--force builds it anyway." in out
+    )
+    assert "filtered out by your prefs" not in out
+
+    applying.built.clear()
+    assert run_apply(applying, "--top", "2", "--force") == 0
+    assert [b.row["id"] for b in applying.built] == [zeta, acme]
+    assert "rule on applicants using AI" not in capsys.readouterr().out
+
+    applying.built.clear()
+    with JobDB(applying.db) as db:
+        db.set_ai_rule(acme, "No AI-written applications")
+    assert run_apply(applying, "--top", "2") == 0
+    out = capsys.readouterr().out
+    assert applying.built == [] and "No new jobs to apply to." in out
+    assert "Passed over 2 new jobs whose postings have a rule on applicants using AI" in out
+
+
+def test_list_marks_jobs_whose_posting_has_an_ai_rule(tmp_path, capsys):
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        zeta, acme = (r["id"] for r in db.list())
+        db.set_ai_rule(zeta, "Do not use AI")
+    assert cli.main(["list", "--db", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"{zeta:>5}") and lines[0].endswith(" · AI rule")
+    assert "AI rule" not in lines[1]
+
+
 def test_apply_top_with_nothing_new_builds_nothing(applying, capsys):
     with JobDB(applying.db) as db:
         for r in db.list():

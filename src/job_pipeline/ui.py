@@ -66,6 +66,7 @@ COLUMNS = [
         ("similar_to", "Similar to"),
         ("filtered", "Filtered out"),
         ("packet", "Packet"),
+        ("ai_rule", "AI rule"),
         ("submitted", "Submitted"),
         ("network", "Network"),
         ("interview", "Interview"),

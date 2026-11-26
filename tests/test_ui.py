@@ -1520,6 +1520,16 @@ def test_hiding_a_column_drops_it_from_the_table_and_is_remembered(site, browser
     assert len(column(page, "company")) == 6
 
 
+def sheet_column(index: int) -> str:
+    """A spreadsheet column's letters from its 0-based index: A … Z, then AA, AB …"""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(65 + rest) + letters
+    return letters
+
+
 def test_clicking_a_cell_shows_all_of_it_in_the_formula_bar(site, browser):
     page = jobs_page(site, browser)
     assert page.inner_text("#cell-ref") == "—"
@@ -1527,11 +1537,11 @@ def test_clicking_a_cell_shows_all_of_it_in_the_formula_bar(site, browser):
     row = ranked_ids(site).index(ml) + 1
     page.click(f"#grid tr[data-id='{ml}'] td.c-notes")
     notes = [c["key"] for c in ui.COLUMNS].index("notes")
-    assert page.inner_text("#cell-ref") == f"{chr(65 + notes)}{row} · #{ml} Notes"
+    assert page.inner_text("#cell-ref") == f"{sheet_column(notes)}{row} · #{ml} Notes"
     assert page.inner_text("#cell-value") == "met them at a fair"
     assert page.get_attribute(f"#grid tr[data-id='{ml}'] td.c-notes", "class") == "c-notes sel"
     page.keyboard.press("ArrowLeft")  # the arrow keys move the selected cell, as in a sheet
-    assert page.inner_text("#cell-ref") == f"{chr(64 + notes)}{row} · #{ml} Interview"
+    assert page.inner_text("#cell-ref") == f"{sheet_column(notes - 1)}{row} · #{ml} Interview"
     assert page.locator("#grid td.sel").count() == 1
 
 
