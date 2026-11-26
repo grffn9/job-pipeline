@@ -4,7 +4,8 @@
 //   {script, views: {path: view}, failing: {path: message}, actions: ["apply" | "apply-selected"]}
 // `views` maps each API path to what it answers; a path in `failing` answers 500 with that error.
 // "apply" presses the first row's Apply button; "apply-selected" ticks every row and presses
-// Apply to selected. Prints {banner, text, confirms, calls}: `text` is every string the page
+// Apply to selected; "pull:<json>" hands the page a pull's progress as onboarding.js does
+// (window.showPullProgress), "load" reloads the jobs. Prints {banner, text, confirms, calls}: `text` is every string the page
 // shows (text and title attributes) in the order it was drawn.
 "use strict";
 
@@ -140,6 +141,7 @@ function shown() {
     for (const n of root.walk()) {
       if (seen.has(n)) continue;
       seen.add(n);
+      if (n.hidden) continue;
       if (n.textContent) out.push(n.textContent);
       if (n.attrs.title) out.push(n.attrs.title);
     }
@@ -192,6 +194,10 @@ async function main() {
         box.fire("change");
       }
       querySelector("#apply-selected").fire("click");
+    } else if (action.startsWith("pull:")) {
+      window.showPullProgress(JSON.parse(action.slice("pull:".length)));
+    } else if (action === "load") {
+      await window.jobPipeline.loadJobs();
     }
     for (let i = 0; i < 5; i++) await tick();
   }

@@ -755,7 +755,7 @@
       return;
     }
     const all = pull.companies;
-    const done = all.filter((c) => c.state !== "queued" && c.state !== "running").length;
+    const done = all.filter(checked).length;
     const running = pull.state === "running";
     const fill = el("span");
     fill.style.width = `${all.length ? (100 * done) / all.length : 0}%`; // CSSOM: the CSP blocks style=""
@@ -798,11 +798,23 @@
     return (pull.companies || []).reduce((n, c) => n + (Number.isInteger(c.jobs) ? c.jobs : 0), 0);
   }
 
+  // How far a running pull has got, for the Jobs tab's progress line: null when none is running.
+  function pullProgress(pull) {
+    if (pull.error || pull.state !== "running") return null;
+    const all = pull.companies || [];
+    return { done: all.filter(checked).length, total: all.length, jobs: pulledJobs(pull) };
+  }
+
+  function checked(company) {
+    return company.state !== "queued" && company.state !== "running";
+  }
+
   // A newer snapshot of the pull: when it has saved more jobs since the last one, reload the
   // Jobs tab so they show while the rest of the companies are still being checked. The first
   // snapshot only sets the count: the Jobs tab loads what was saved before the page opened.
   function sawPull(pull) {
     survey.pull = pull;
+    if (window.showPullProgress) window.showPullProgress(pullProgress(pull));
     if (pull.error) return;
     const jobs = pulledJobs(pull);
     const more = survey.pulledJobs !== null && jobs > survey.pulledJobs;
@@ -830,7 +842,7 @@
     try {
       sawPull(await api("/api/onboarding/pull", {}));
     } catch (e) {
-      survey.pull = { state: "error", error: e.message, companies: [] };
+      sawPull({ state: "error", error: e.message, companies: [] });
     }
     drawPull();
     pollPull();
@@ -840,7 +852,7 @@
     try {
       sawPull(await api("/api/onboarding/pull"));
     } catch (e) {
-      survey.pull = { state: "error", error: e.message, companies: [] };
+      sawPull({ state: "error", error: e.message, companies: [] });
     }
     drawPull();
     pollPull();

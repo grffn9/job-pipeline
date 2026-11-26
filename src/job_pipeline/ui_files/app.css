@@ -374,6 +374,16 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
+.pull-progress {
+  margin: 0;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  flex: none;
+}
+
 .formula-bar {
   display: flex;
   align-items: center;
