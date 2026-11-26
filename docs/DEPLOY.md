@@ -85,6 +85,13 @@ docker compose exec app job-pipeline import-account you@example.com
 
 The originals stay where they are; remove them once your account looks right.
 
+To see the accounts, or inspect and fix one's jobs from the server:
+
+```sh
+docker compose exec app job-pipeline accounts
+docker compose exec app job-pipeline list --account you@example.com
+```
+
 Packets download from the page (**Open**); nothing opens on the server.
 If the tunnel token leaks, rotate it in the Cloudflare tunnel dashboard, replace it in `.env`, and
 restart `cloudflared`.

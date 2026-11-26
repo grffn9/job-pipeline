@@ -1388,6 +1388,84 @@ def cmd_import_account(args) -> int:
     return 0
 
 
+def cmd_accounts(args) -> int:
+    """List the ui's accounts: whose each folder is, its jobs and when it was last used."""
+    profiles = onboarding.profiles_folder(ROOT)
+    rows = accounts.listing(profiles)
+    if not rows:
+        _print(f"No accounts in {profiles}")
+        return 0
+    width = max(len(r.identity or NOT_RECORDED) for r in rows)
+    for r in rows:
+        jobs = "no database" if r.jobs is None else f"{r.jobs} job{'s' if r.jobs != 1 else ''}"
+        when = r.last_active.strftime("%Y-%m-%d %H:%M") if r.last_active else "never"
+        _print(f"{r.identity or NOT_RECORDED:<{width}}  {jobs:<11}  last active {when}  "
+               f"{r.folder.name}")  # fmt: skip
+    _print(f"{len(rows)} account{'s' if len(rows) != 1 else ''} in {profiles}")
+    return 0
+
+
+NOT_RECORDED = "(not recorded)"  # a folder from before account.json, not used since
+
+
+def _account_environ(args) -> dict[str, str]:
+    """The settings that point this command at the --account's own files, as the ui's runs for
+    it get them: its database, prefs, packets, applicant profile, browser profile and runs, the
+    server's one AI ledger, for building packets the resume it uploaded in Setup, and for a
+    scan its survey's job titles and the shared checklist left unticked. AccountError for an
+    account with no folder, or with --db or --prefs given too."""
+    if getattr(args, "db", None) or getattr(args, "prefs", None):
+        raise accounts.AccountError(
+            "--account uses the account's own database and prefs: drop --db and --prefs"
+        )
+    paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
+    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
+    if args.cmd in ("apply", "add"):
+        env["JOB_PIPELINE_RESUME_DIR"] = str(_account_resume(paths, args))
+    if args.cmd == "scan":  # as the ui scans for it
+        args.no_tick = True  # companies.md is the server's, shared by every account
+        args.survey = args.survey or str(paths.onboarding)  # its survey's job titles
+    return env
+
+
+def _account_resume(paths: accounts.Paths, args) -> Path:
+    """The resume folder an account's packets are built from: the one it uploaded in Setup.
+    Never the server's own resume/, which is somebody else's."""
+    store = onboarding.Onboarding(paths.onboarding)
+    if getattr(args, "dry_run", False):
+        return store.folder / "resume"  # the dry run writes nothing, not even this copy
+    try:
+        return store.resume_dir()
+    except onboarding.OnboardingError as e:
+        _print(f"warning: {paths.identity}: {e}")
+        return store.folder / "resume-not-uploaded"  # missing: building a packet stops
+
+
+@contextlib.contextmanager
+def _environ(values: dict[str, str]):
+    """os.environ with values set, put back as it was afterwards."""
+    before = {k: os.environ.get(k) for k in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for k, v in before.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+ACCOUNT_HELP = (
+    "work on this `job-pipeline ui` account's own files (its sign-in email); "
+    "`job-pipeline accounts` lists them"
+)
+
+
+def _account_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--account", metavar="EMAIL", help=ACCOUNT_HELP)
+
+
 DB_HELP = "job database (default: JOB_PIPELINE_DB from .env, else jobs.db)"
 PREFS_HELP = "prefs file (default: JOB_PIPELINE_PREFS from .env, else prefs.yaml if present)"
 COMPANIES_HELP = "the company checklist (default companies.md)"
@@ -1483,6 +1561,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-tick", action="store_true", help="don't tick companies in the checklist")
     s.add_argument("--prefs", help=PREFS_HELP)
     s.add_argument(
+        "--account",
+        metavar="EMAIL",
+        help=ACCOUNT_HELP + "; it never ticks the shared checklist",
+    )
+    s.add_argument(
         "--survey",
         metavar="FOLDER",
         help="a ui account's setup survey folder (holding answers.json): look for its job "
@@ -1501,6 +1584,7 @@ def build_parser() -> argparse.ArgumentParser:
     ls = sub.add_parser("list", help="show jobs in the database, best first (see prefs.yaml)")
     _filters(ls)
     ls.add_argument("--db", help=DB_HELP)
+    _account_flag(ls)
     ls.set_defaults(func=cmd_list)
 
     u = sub.add_parser("update", help="record progress on one job, e.g. update 12 --status applied")
@@ -1516,6 +1600,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--interview", metavar="DATE", help="interview date (YYYY-MM-DD); '' clears")
     u.add_argument("--notes", help="your notes on the job (replaces them)")
     u.add_argument("--db", help=DB_HELP)
+    _account_flag(u)
     u.set_defaults(func=cmd_update)
 
     a = sub.add_parser(
@@ -1572,6 +1657,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--db", help=DB_HELP)
     a.add_argument("--prefs", help=PREFS_HELP)
     a.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    _account_flag(a)
     a.set_defaults(func=cmd_apply)
 
     ad = sub.add_parser(
@@ -1609,12 +1695,14 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument("--db", help=DB_HELP)
     ad.add_argument("--prefs", help=PREFS_HELP)
     ad.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    _account_flag(ad)
     ad.set_defaults(func=cmd_add, rebuild=False, essays_only=False, dry_run=False, fill=False)
 
     e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
     e.add_argument("file", help="the file to write: .xlsx or .csv")
     _filters(e)
     e.add_argument("--db", help=DB_HELP)
+    _account_flag(e)
     e.set_defaults(func=cmd_export)
 
     im = sub.add_parser("import-xlsx", help="one-time import of the old Excel job log")
@@ -1625,6 +1713,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="delete the workbook after checking every row made it into the database",
     )
     im.add_argument("--db", help=DB_HELP)
+    _account_flag(im)
     im.set_defaults(func=cmd_import_xlsx)
 
     pf = sub.add_parser("prefs", help="manage your prefs file")
@@ -1641,6 +1730,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bc.add_argument("--model", help="model for the first LLM in an --llm chain")
     bc.add_argument("--prefs", help=PREFS_HELP)
+    _account_flag(bc)
     bc.set_defaults(func=cmd_build_commute)
     fs = pfs.add_parser(
         "from-survey",
@@ -1712,6 +1802,12 @@ def build_parser() -> argparse.ArgumentParser:
     ia.add_argument("--prefs", help=PREFS_HELP)
     ia.set_defaults(func=cmd_import_account)
 
+    ac = sub.add_parser(
+        "accounts",
+        help="list the ui's accounts: each one's email, job count and last activity",
+    )
+    ac.set_defaults(func=cmd_accounts)
+
     sk = sub.add_parser(
         "secret-key",
         help=f"print a new {accounts.SECRET_VAR} for the ui accounts' own AI keys",
@@ -1738,8 +1834,16 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     load_env(ROOT / ".env")
     args = build_parser().parse_args(argv)
+    env: dict[str, str] = {}
+    if getattr(args, "account", None):
+        try:
+            env = _account_environ(args)
+        except accounts.AccountError as e:
+            _print(f"error: {e}")
+            return 2
     try:
-        return args.func(args)
+        with _environ(env):
+            return args.func(args)
     except (FileNotFoundError, ValueError, llm.LLMError, DBError, sqlite3.Error) as e:
         _print(f"error: {e}")
         return 2

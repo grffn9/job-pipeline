@@ -11,7 +11,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 
-from .prefs import Prefs
+from .prefs import WORKPLACES, Prefs, workplace_key
 
 
 @dataclass(frozen=True)
@@ -478,7 +478,6 @@ _AMBIGUOUS = frozenset(
     ]
 )  # fmt: skip
 _NORTH_AMERICA = frozenset({"US", "CA", "MX"})
-_WORKPLACES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite", "inoffice": "onsite"}
 
 
 def _outside(p: Place, allowed: frozenset[str]) -> bool:
@@ -564,8 +563,22 @@ class _Scale:
         return self.unknown, "unknown", ""
 
 
+def _workplaces(p: Place, mode: str) -> set[str]:
+    """The ways of working a place is known to offer: the structured mode, else its text's
+    remote/hybrid markers (none: unknown)."""
+    if mode:
+        return {mode}
+    return {w for w, on in (("remote", p.remote), ("hybrid", p.hybrid)) if on}
+
+
 def _drop_reason(prefs: Prefs, excluded: list[tuple[str, str]]) -> str:
     kinds = {kind for kind, _ in excluded}
+    if kinds == {"workplace"}:
+        found = {w for _, label in excluded for w in label.split()}
+        have = " or ".join(w for w in WORKPLACES if w in found)
+        return f"{have}, not " + " or ".join(w for w in WORKPLACES if w in prefs.workplace)
+    excluded = [e for e in excluded if e[0] != "workplace"]
+    kinds -= {"workplace"}
     if kinds == {"state"}:
         return "remote only in " + ", ".join(sorted({state for _, state in excluded}))
     if "country" not in kinds:
@@ -583,10 +596,11 @@ def judge(
 
     workplace ("remote" | "hybrid" | "onsite" | "") and countries (ISO2) come from structured
     API fields and beat what the text says. A job is dropped only when every place has positive
-    evidence against it; an unknown place always keeps it.
+    evidence against it, its known workplace not among prefs.workplace included; an unknown
+    place always keeps it.
     """
     scale = _Scale(prefs)
-    mode = _WORKPLACES.get(re.sub(r"[\s_-]", "", (workplace or "").lower()), "")
+    mode = workplace_key(workplace or "")
     codes = frozenset(c.strip().upper() for c in countries if c and c.strip())
     fill = ""  # country for places the text leaves unplaced
     if len(codes) == 1:
@@ -604,6 +618,11 @@ def judge(
                 p = replace(p, remote=mode == "remote", hybrid=mode == "hybrid")
             if fill and not p.country:
                 p = replace(p, country=fill)
+            offered = _workplaces(p, mode)
+            if prefs.workplace and offered and not offered & prefs.workplace:
+                excluded.append(("workplace", " ".join(sorted(offered))))
+                order += 1
+                continue
             sort, bucket, label = scale.assess(p)
             if sort is None:
                 excluded.append((bucket, label))

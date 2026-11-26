@@ -1,4 +1,7 @@
 import hashlib
+import json
+import os
+from datetime import datetime
 
 import pytest
 
@@ -147,6 +150,75 @@ def test_import_skips_what_the_server_does_not_have(tmp_path):
     assert copied == ["job database (1 job)"]
     with pytest.raises(accounts.AccountError, match="No job database"):
         accounts.import_files(paths, tmp_path / "missing.db", tmp_path / "none", None)
+
+
+# --- finding and listing the accounts already there ---
+
+
+def test_prepare_records_who_the_folder_belongs_to_once(tmp_path):
+    paths = accounts.own_paths(tmp_path, {"email": "Pat@Example.com"})
+    paths.prepare()
+    info = paths.folder / accounts.ACCOUNT_FILE
+    assert json.loads(info.read_text(encoding="utf-8")) == {"identity": "pat@example.com"}
+    robot = accounts.own_paths(tmp_path, {"common_name": "robot.access"})
+    robot.prepare()
+    assert json.loads((robot.folder / accounts.ACCOUNT_FILE).read_text(encoding="utf-8")) == {
+        "identity": "robot.access"
+    }
+
+
+def test_an_existing_account_is_found_by_its_email_or_service_token(tmp_path):
+    accounts.own_paths(tmp_path, {"email": "pat@example.com"}).folder.mkdir(parents=True)
+    paths = accounts.existing(tmp_path, " PAT@example.com ")
+    assert paths.folder == accounts.own_paths(tmp_path, {"email": "pat@example.com"}).folder
+    # A folder made before account.json existed gets it now, so the listing can name it.
+    assert json.loads((paths.folder / accounts.ACCOUNT_FILE).read_text(encoding="utf-8")) == {
+        "identity": "pat@example.com"
+    }
+    accounts.own_paths(tmp_path, {"common_name": "robot.access"}).folder.mkdir()
+    assert accounts.existing(tmp_path, "robot.access").folder.is_dir()
+
+
+def test_an_unknown_account_is_refused_and_nothing_is_made(tmp_path):
+    profiles = tmp_path / "profiles"
+    with pytest.raises(accounts.AccountError, match="No account for nobody@example.com"):
+        accounts.existing(profiles, "nobody@example.com")
+    assert not profiles.exists()
+    with pytest.raises(accounts.AccountError, match="give the account's sign-in email"):
+        accounts.existing(profiles, "  ")
+
+
+def test_the_listing_names_each_account_with_its_jobs_and_last_activity(tmp_path):
+    pat = accounts.own_paths(tmp_path, {"email": "pat@example.com"})
+    pat.prepare()
+    with JobDB(pat.db) as jobs, jobs.write():
+        jobs.insert(company="Acme", title="AI Engineer", url="https://example.com/1")
+        jobs.insert(company="Zeta", title="FDE", url="https://example.com/2")
+    os.utime(pat.db, (2_000_000_000, 2_000_000_000))
+    old = tmp_path / ("0" * 64)  # a folder from before account.json, never opened since
+    (old / "onboarding").mkdir(parents=True)
+    (old / "onboarding" / "answers.json").write_text("{}", encoding="utf-8")
+    os.utime(old / "onboarding" / "answers.json", (1_000_000_000, 1_000_000_000))
+    (tmp_path / "stray.txt").write_text("not an account", encoding="utf-8")
+
+    rows = accounts.listing(tmp_path)
+    assert [(r.identity, r.jobs) for r in rows] == [("pat@example.com", 2), ("", None)]
+    assert rows[0].folder == pat.folder and rows[1].folder == old
+    assert rows[0].last_active.timestamp() >= 2_000_000_000
+    assert rows[1].last_active == datetime.fromtimestamp(1_000_000_000)
+    assert accounts.listing(tmp_path / "none") == []
+
+
+def test_the_listing_ignores_the_browser_profiles_own_files(tmp_path):
+    pat = accounts.own_paths(tmp_path, {"email": "pat@example.com"})
+    pat.prepare()
+    for f in (pat.prefs, pat.folder / accounts.ACCOUNT_FILE):
+        os.utime(f, (1_000_000_000, 1_000_000_000))
+    (pat.browser_profile / "Default").mkdir(parents=True)
+    (pat.browser_profile / "Default" / "Cookies").write_bytes(b"x")  # Chrome writes it anytime
+    (row,) = accounts.listing(tmp_path)
+    assert row.last_active == datetime.fromtimestamp(1_000_000_000)
+    assert row.jobs is None  # no database yet
 
 
 # --- an account's own AI key ---

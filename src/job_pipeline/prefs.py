@@ -31,6 +31,9 @@ class Prefs:
     filter_countries: frozenset[str] = frozenset()
     # Drop jobs that need an active security clearance at start.
     drop_active_clearance: bool = False
+    # Ways of working wanted (remote, hybrid, onsite); a job whose workplace is known and none
+    # of these is dropped. Empty = no filter.
+    workplace: frozenset[str] = frozenset()
     # Rank keys in priority order: any of location, fde, comp, effort.
     rank: tuple[str, ...] = ("fde",)
     # Pay is compared in bands of this many dollars of annual base.
@@ -72,7 +75,11 @@ _TOP_KEYS = (
     "comp_band",
     "apply",
 )
-_FILTER_KEYS = ("countries", "active_clearance")
+_FILTER_KEYS = ("countries", "active_clearance", "workplace")
+WORKPLACES = ("remote", "hybrid", "onsite")
+# Spellings of each workplace, with spaces, "-" and "_" removed: On-site, in office...
+_WORKPLACE_ALIASES = {"remote": "remote", "hybrid": "hybrid", "onsite": "onsite",
+                      "inoffice": "onsite"}  # fmt: skip
 _APPLY_KEYS = ("resume_prompt", "letter_prompt")
 _COUNTRY_ALIASES = {"UK": "GB"}  # people write UK; ISO 3166 says GB
 _PLACE = re.compile(r"^([^,]*[^,\s][^,]*),\s*([A-Za-z]{2})$")
@@ -125,6 +132,23 @@ def _countries(value: object, where: str) -> frozenset[str]:
             )
         codes.add(_COUNTRY_ALIASES.get(code, code))
     return frozenset(codes)
+
+
+def workplace_key(value: str) -> str:
+    """The workplace a spelling such as "On-site" or "in office" names, "" for none."""
+    return _WORKPLACE_ALIASES.get(re.sub(r"[\s_-]+", "", value.lower()), "")
+
+
+def _workplaces(value: object, where: str) -> frozenset[str]:
+    if isinstance(value, dict):
+        raise PrefsError(f"{where} must be a list drawn from {', '.join(WORKPLACES)}")
+    kept = set()
+    for item in _list(value, where):
+        key = workplace_key(item) if isinstance(item, str) else ""
+        if not key:
+            raise PrefsError(f"{where}: '{item}' isn't remote, hybrid or onsite")
+        kept.add(key)
+    return frozenset(kept)
 
 
 def _place(value: object, where: str) -> str:
@@ -232,7 +256,7 @@ def parse_prefs(data: dict | None) -> Prefs:
     if filters is None:
         filters = {}
     if not isinstance(filters, dict):
-        raise PrefsError("filters must be a mapping with countries and/or active_clearance")
+        raise PrefsError("filters must be a mapping of countries, active_clearance, workplace")
     _check_keys(filters, _FILTER_KEYS, "filters")
     active = filters.get("active_clearance")
     if active is None:
@@ -262,6 +286,7 @@ def parse_prefs(data: dict | None) -> Prefs:
         remote_from=_countries(data.get("remote_from"), "remote_from"),
         filter_countries=_countries(filters.get("countries"), "filters.countries"),
         drop_active_clearance=active,
+        workplace=_workplaces(filters.get("workplace"), "filters.workplace"),
         rank=d.rank if data.get("rank") is None else _rank(data["rank"]),
         comp_band=comp_band,
         resume_prompt=_prompt_name(
@@ -338,14 +363,15 @@ def _dump(data: dict) -> str:
 _TOP_KEY = re.compile(r"([A-Za-z_][\w-]*)\s*:(?:\s|$)")
 
 
-def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
-    """Replace these top-level keys' blocks in YAML text, leaving every other line, comments
-    included, as it is; comments directly above a key stay with that key. A key the file
-    lacks goes right after the one before it in `blocks`, else right above the one after it,
-    else above the file's first key (at_end: after its last), else at the end."""
+def _lines(text: str) -> list[str]:
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
+    return lines
+
+
+def _spans(lines: list[str]) -> tuple[list[tuple[int, str]], dict[str, tuple[int, int]]]:
+    """Each top-level key's (first line, key) in order, and its block's [start, end) lines."""
     starts = [(i, m.group(1)) for i, line in enumerate(lines) if (m := _TOP_KEY.match(line))]
     spans: dict[str, tuple[int, int]] = {}
     for n, (i, key) in enumerate(starts):
@@ -353,6 +379,37 @@ def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
         while end > i + 1 and (not lines[end - 1].strip() or lines[end - 1].startswith("#")):
             end -= 1  # trailing blanks and column-0 comments belong to the next key
         spans[key] = (i, end)
+    return starts, spans
+
+
+def _nested(text: str, key: str, old: object, new: dict) -> str | None:
+    """key's block in text with only the entries of new that differ from old rewritten (new
+    ones last), every other line and comment in it kept; None when the block isn't an
+    indented mapping, or new drops one of old's entries."""
+    if not isinstance(old, dict) or set(old) - set(new):
+        return None
+    lines = _lines(text)
+    span = _spans(lines)[1].get(key)
+    if span is None or not re.fullmatch(rf"{re.escape(key)}\s*:\s*(#.*)?\n", lines[span[0]]):
+        return None  # missing, or "key: {flow}" / a scalar
+    body = lines[span[0] + 1 : span[1]]
+    first = next((line for line in body if line.strip() and line.lstrip()[0] != "#"), "")
+    pad = first[: len(first) - len(first.lstrip(" "))]
+    if not pad or any(line.strip() and not line.startswith(pad) for line in body):
+        return None
+    inner = "".join(line.removeprefix(pad) for line in body)
+    changed = {k: _dump({k: v}) for k, v in new.items() if k not in old or old[k] != v}
+    spliced = _lines(_splice(inner, changed, at_end=True))
+    return lines[span[0]] + "".join(pad + line if line.strip() else line for line in spliced)
+
+
+def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
+    """Replace these top-level keys' blocks in YAML text, leaving every other line, comments
+    included, as it is; comments directly above a key stay with that key. A key the file
+    lacks goes right after the one before it in `blocks`, else right above the one after it,
+    else above the file's first key (at_end: after its last), else at the end."""
+    lines = _lines(text)
+    starts, spans = _spans(lines)
 
     def above(i: int) -> int:  # first line of the comment directly above line i
         while i > 0 and lines[i - 1].startswith("#"):
@@ -425,12 +482,17 @@ def write_keys(
 ) -> None:
     """Set these top-level keys in the YAML file at path (made if missing), keeping every other
     key and its comments; a key it lacks goes above its first key (at_end: after its last).
-    check(the whole new mapping) raises on one that doesn't make sense, and then nothing is
-    written. Written atomically."""
+    A mapping already in the file has only its changed entries rewritten, so the comments in
+    it stay too. check(the whole new mapping) raises on one that doesn't make sense, and then
+    nothing is written. Written atomically."""
     text, bom, newline = _file_text(path)
     data = read_mapping(path)
     check(data | values)
-    new_text = _splice(text, {k: _dump({k: v}) for k, v in values.items()}, at_end)
+    blocks = {
+        k: (isinstance(v, dict) and _nested(text, k, data.get(k), v)) or _dump({k: v})
+        for k, v in values.items()
+    }
+    new_text = _splice(text, blocks, at_end)
     try:
         ok = yaml.load(new_text, Loader=_Loader) == data | values
     except yaml.YAMLError:
