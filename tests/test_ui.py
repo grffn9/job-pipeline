@@ -776,6 +776,26 @@ def test_only_a_file_listed_in_the_packet_downloads(site, name):
     assert download(site, site.ids.ready, name)[0] == 404
 
 
+def link_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks can't be made here")
+
+
+def test_a_link_in_a_packet_folder_is_neither_listed_nor_downloaded(site, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("someone else's", encoding="utf-8")
+    folder = site.applications / "4_Acme_AI"
+    (folder / "notes.md").write_text("review", encoding="utf-8")
+    link_or_skip(folder / "secret.txt", secret)  # say, left there by an agent run
+    status, _, data = post(site, "/api/open", {"id": site.ids.ready})
+    assert status == 200 and data["files"] == ["notes.md"]
+    assert download(site, site.ids.ready, "secret.txt")[0] == 404
+    assert export(site)[2].keys() >= {"packets/4_Acme_AI/notes.md"}
+    assert "packets/4_Acme_AI/secret.txt" not in export(site)[2]
+
+
 def test_a_job_without_a_packet_has_nothing_to_download(site):
     assert download(site, site.ids.ml, "x.docx")[0] == 409
     assert download(site, 999, "x.docx")[0] == 404
@@ -845,6 +865,66 @@ def test_a_new_account_downloads_an_empty_job_list_and_gets_no_database(new_site
     status, _, files = export(new_site)
     assert status == 200 and sheet_titles(files["jobs.xlsx"]) == []
     assert not new_site.missing.exists()
+
+
+@pytest.fixture
+def temp_dir(tmp_path, monkeypatch):
+    """An empty folder the server's temporary files go to."""
+    import tempfile
+
+    folder = tmp_path / "server-tmp"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir, monkeypatch):
+    import shutil
+
+    streamed = []
+    real = shutil.copyfileobj
+
+    def copy(src, dst, *args):
+        if type(dst).__module__ == "socketserver":  # the reply, not a zip or sheet being built
+            streamed.append(src.tell())  # sent from the start of a file, not held as bytes
+        return real(src, dst, *args)
+
+    monkeypatch.setattr(shutil, "copyfileobj", copy)
+    (site.applications / "4_Acme_AI" / "notes.md").write_text("review", encoding="utf-8")
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and streamed == [0]
+    assert int(resp.getheader("Content-Length")) == len(body) > 0
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_dir, monkeypatch):
+    import shutil
+
+    calls = []
+    real = shutil.copyfileobj
+
+    def hang_up(src, dst, *args):
+        if type(dst).__module__ != "socketserver":  # a zip or sheet being built
+            return real(src, dst, *args)
+        calls.append(src)
+        raise ConnectionResetError("the browser went away")
+
+    monkeypatch.setattr(shutil, "copyfileobj", hang_up)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    assert resp.status == 200  # the headers went before the body failed
+    conn.close()
+    deadline = time.monotonic() + 5
+    while not (calls and calls[0].closed) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls and calls[0].closed
+    assert list(temp_dir.iterdir()) == []
+    assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
 
 
 def test_the_page_offers_the_download(site):
@@ -2066,6 +2146,29 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert "job-pipeline" not in note  # a user-facing page: no commands to run
     assert page.is_hidden("#banner")  # no error
     assert not new_site.missing.exists()
+
+
+def test_a_page_that_cant_start_says_why_and_throws_nothing(site, browser):
+    def no_account(user):
+        raise accounts.AccountError("this account is switched off")
+
+    site.app.workspace_for = no_account
+    page = browser.new_page()
+    thrown = []
+    page.on("pageerror", lambda e: thrown.append(str(e)))
+
+    def logged(message):  # the browser's own "Failed to load resource" lines aren't errors
+        if message.type == "error" and not message.text.startswith("Failed to load resource"):
+            thrown.append(message.text)
+
+    page.on("console", logged)
+    page.goto(f"http://127.0.0.1:{site.port}/")
+    page.wait_for_selector("#banner", state="visible", timeout=10_000)
+    assert page.inner_text("#banner-text") == (
+        "Couldn't open the app: this account is switched off"
+    )
+    page.wait_for_load_state("networkidle")  # the other start-up requests have answered
+    assert thrown == []
 
 
 # --- the Jobs tab in a browser: what the table shows and what its clicks do ---
