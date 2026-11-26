@@ -294,7 +294,8 @@ To look at or fix an account's jobs from a terminal, give a command `--account E
 work on that account's database, prefs, packets, applicant and browser profile and run logs
 instead of the command line's own, and `apply` builds from its own `resume/`, else its Setup uploads. It
 can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
-(as the page's Scan does) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
+(as the page's Scan does; add `--survey-companies` to scan its Setup companies, as the page does,
+instead of the checklist) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
 `job-pipeline accounts` lists every account folder with its email (once it has signed in since
 this was added), job count and last activity.
 
@@ -378,9 +379,12 @@ While you rank your priorities, the companies you kept are scanned in the backgr
 matching postings are added to the job table; each company's row shows how many jobs it added,
 or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
-them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
-page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
-titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits,
+them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
+the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`
+(`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
+no board yet is listed as skipped in the run's log, one that fails doesn't stop the rest, and
+before you pick companies in Setup the page asks you to. With no job titles answered, a scan
+looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
 determine the supported ranking keys; the uploaded resume (and optional cover-letter template)
