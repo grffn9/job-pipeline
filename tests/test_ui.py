@@ -2068,6 +2068,29 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert not new_site.missing.exists()
 
 
+def test_a_page_that_cant_start_says_why_and_throws_nothing(site, browser):
+    def no_account(user):
+        raise accounts.AccountError("this account is switched off")
+
+    site.app.workspace_for = no_account
+    page = browser.new_page()
+    thrown = []
+    page.on("pageerror", lambda e: thrown.append(str(e)))
+
+    def logged(message):  # the browser's own "Failed to load resource" lines aren't errors
+        if message.type == "error" and not message.text.startswith("Failed to load resource"):
+            thrown.append(message.text)
+
+    page.on("console", logged)
+    page.goto(f"http://127.0.0.1:{site.port}/")
+    page.wait_for_selector("#banner", state="visible", timeout=10_000)
+    assert page.inner_text("#banner-text") == (
+        "Couldn't open the app: this account is switched off"
+    )
+    page.wait_for_load_state("networkidle")  # the other start-up requests have answered
+    assert thrown == []
+
+
 # --- the Jobs tab in a browser: what the table shows and what its clicks do ---
 
 
