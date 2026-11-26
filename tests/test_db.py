@@ -1387,3 +1387,57 @@ def test_hand_typed_balance_reads_as_a_signed_count(tmp_path, typed, read):
     conn.close()
     with JobDB(path) as db:
         assert db.list()[0]["balance"] == read
+
+
+# --- stability: whether the posting looks stable or temporary (stability.score) ---
+
+
+def test_stability_round_trips_and_defaults_to_no_signal(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [make("ML Engineer", stability=1), make("AI Engineer"), make("FDE", stability=-1)],
+            "2026-11-14",
+        )
+        rows = {r["title"]: r["stability"] for r in db.list()}
+    assert rows == {"ML Engineer": 1, "AI Engineer": 0, "FDE": -1}
+
+
+def test_a_v10_database_gains_the_stability_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 10: before stability was stored
+    conn.execute("ALTER TABLE jobs DROP COLUMN stability")
+    conn.execute("UPDATE schema_version SET version = 10")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["stability"] == 0  # read before the upgrade: no signal
+        db.add([make("ML Engineer", stability=-1)], "2026-11-15")
+        assert db.list()[0]["stability"] == -1  # a rescan fills the old row
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "stability" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v10.db"))
+
+
+def test_rescan_fills_a_rows_missing_stability_but_never_replaces_it(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        assert db.add([make("ML Engineer", stability=-1)], "2026-11-15").updated == [row["id"]]
+        assert db.list()[0]["stability"] == -1
+        assert db.add([make("ML Engineer", stability=1)], "2026-11-16").updated == []
+        assert db.list()[0]["stability"] == -1
+
+
+@pytest.mark.parametrize("typed, read", [("lots", 0), ("1", 1), ("-1", -1), (-4, -1), (7, 1)])
+def test_hand_typed_stability_reads_as_its_sign(tmp_path, typed, read):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE jobs SET stability = ?", (typed,))
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["stability"] == read

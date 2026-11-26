@@ -25,7 +25,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
-from . import culture, rank
+from . import culture, rank, stability
 from .db import DBError, JobDB, norm, parse_date
 from .models import CATEGORIES
 from .prefs import Prefs
@@ -461,6 +461,7 @@ EXPORT_COLUMNS = [
     ("Growth", "growth"),  # career-growth signals it lists (growth.score); blank = none
     ("Mission", "mission"),  # fit with the person's causes, 1-5 (llm.rate_mission); blank = none
     ("Balance", "balance"),  # signals for minus against work-life balance; blank = no signal
+    ("Job security", "stability"),  # Stable or Temporary (stability.label); blank = no signal
     ("Essays", "essays"),
     ("Variants", "variants"),
     ("Reason", "reason"),
@@ -488,6 +489,8 @@ def _cell(rec: dict, field: str, summary: dict):
         return v or ""
     if field == "culture":
         return culture.label(v)
+    if field == "stability":
+        return stability.label(v)
     if field == "locations":
         return "; ".join(v or [])
     if field == "variants":  # each folded-in posting's link
