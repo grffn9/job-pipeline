@@ -239,7 +239,7 @@ def test_the_runner_gets_the_rendered_prompt_then_the_run_note(env):
     )
     out, runner = env.build(prompts_dir=prompts_dir)
     assert out.status == "built"
-    note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx")
+    note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx", folder=env.folder())
     assert runner.prompts == [f"Tailor the resume for 1_Acme_MLEngineer.\n\n{note}"]
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     assert str(prompts_dir / "tailor-resume.md") in notes and "bundled" not in notes
@@ -262,7 +262,7 @@ CRLF_RENDERED = "Tailor the resume\n\nfor 1_Acme_MLEngineer.\nThanks."
 def test_a_headless_agent_gets_lf_line_endings_from_a_crlf_prompt_file(env):
     out, runner = env.build(prompts_dir=crlf_prompts(env))
     assert out.status == "built", out.message
-    note = apply.run_note("resume", output=RESUME)
+    note = apply.run_note("resume", output=RESUME, folder=env.folder())
     assert runner.prompts == [f"{CRLF_RENDERED}\n\n{note}"]
 
 
@@ -272,7 +272,7 @@ def test_an_interactive_agent_reads_lf_line_endings_from_a_crlf_prompt_file(env)
     run = Run(during=lambda: held.append((env.folder() / ".work" / "prompt.md").read_bytes()))
     out, _ = env.build(FakeRunner([run]), prompts_dir=crlf_prompts(env), interactive=True)
     assert out.status == "built", out.message
-    note = apply.run_note("resume", output=RESUME, interactive=True)
+    note = apply.run_note("resume", output=RESUME, interactive=True, folder=env.folder())
     assert held == [f"{CRLF_RENDERED}\n\n{note}".encode()]
 
 
@@ -932,7 +932,9 @@ def test_an_interactive_build_opens_a_session_on_the_prompt_file(env):
     assert [c[0] for c in runner.calls] == ["interactive", "interactive"]
     line = "Read .work/prompt.md in this folder and follow it."
     assert runner.lines == [line, line]
-    resume_note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx", interactive=True)
+    resume_note = apply.run_note(
+        "resume", output="1_Acme_MLEngineer_Resume.docx", interactive=True, folder=env.folder()
+    )
     assert runner.prompts[0].endswith("\n\n" + resume_note)  # what .work/prompt.md held
     assert "The resume being sent is `1_Acme_MLEngineer_Resume.docx`" in runner.prompts[1]
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
@@ -1193,7 +1195,11 @@ def test_essays_are_drafted_with_the_letter_prompt_in_questions_mode(env):
     letter = prompts.render(prompts.find("cover-letter", None), {"name": "1_Acme_MLEngineer"})
     letter = letter.replace("\r\n", "\n")  # as the agent gets it, from a CRLF checkout too
     note = apply.run_note(
-        "questions", output=".work/answers.json", resume=RESUME, questions=[ESSAY, CHANGED]
+        "questions",
+        output=".work/answers.json",
+        resume=RESUME,
+        questions=[ESSAY, CHANGED],
+        folder=env.folder(),
     )
     assert runner.prompts[1] == f"{letter}\n\n{note}"
     assert runner.logs[1] == env.folder() / ".work" / "questions"
@@ -1322,7 +1328,8 @@ def test_an_interactive_build_drafts_the_answers_in_a_session(env):
     assert out.status == "built" and out.drafted == 2
     assert [c[0] for c in runner.calls] == ["interactive", "interactive"]
     note = apply.run_note("questions", output=".work/answers.json", resume=RESUME,
-                          interactive=True, questions=[ESSAY, CHANGED])  # fmt: skip
+                          interactive=True, questions=[ESSAY, CHANGED],
+                          folder=env.folder())  # fmt: skip
     assert runner.prompts[1].endswith("\n\n" + note)  # the prompt's own rounds, at the terminal
     assert WHY in (env.folder() / "answers.md").read_text(encoding="utf-8")
 
@@ -1651,3 +1658,33 @@ def test_an_interactive_essays_only_run_drafts_in_a_session(env):
     out, _ = env.build(runner, essays_only=True, interactive=True)
     assert out.status == "built" and out.drafted == 2
     assert [c[0] for c in runner.calls] == ["interactive"]
+
+
+@pytest.mark.parametrize("backend", ["claude", "copilot"])
+def test_the_runner_gives_each_agent_its_own_clis_environment(monkeypatch, tmp_path, backend):
+    """Copilot signs in with a GitHub token claude's allowlist leaves out, so each run gets the
+    environment built for its own CLI."""
+    monkeypatch.setattr(agent, "WINDOWS", True)  # no sandbox: the env is just the allowlist
+    monkeypatch.setattr(agent.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "copilot-sign-in")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-sign-in")
+    seen = {}
+
+    def fake_headless(argv, prompt, cwd, log_dir, timeout, env=None):
+        seen["headless"] = env
+        return RunResult(0, False, "", "")
+
+    def fake_interactive(argv, cwd, env=None):
+        seen["interactive"] = env
+        return 0
+
+    monkeypatch.setattr(agent, "run_headless", fake_headless)
+    monkeypatch.setattr(agent, "run_interactive", fake_interactive)
+    runner, spec = apply.Runner(), AgentSpec(backend)
+    runner.headless(spec, "Go.", tmp_path, tmp_path / "logs", 60)
+    runner.interactive(spec, "Go.", tmp_path)
+    want = agent.child_env(backend=backend)
+    assert seen == {"headless": want, "interactive": want}
+    token = "COPILOT_GITHUB_TOKEN" if backend == "copilot" else "CLAUDE_CODE_OAUTH_TOKEN"
+    other = "CLAUDE_CODE_OAUTH_TOKEN" if backend == "copilot" else "COPILOT_GITHUB_TOKEN"
+    assert token in want and other not in want

@@ -44,6 +44,15 @@ to Claude Code, run `claude setup-token` and put the token it prints in `.env` a
 fails with "isn't signed in". With it, Claude Code also becomes one of the models the AI steps
 may use.
 
+The agent's shell runs outside Claude Code's OS sandbox in the container by default
+(`JOB_PIPELINE_AGENT_SANDBOX=off` in `docker-compose.yml`): the sandbox is bubblewrap, which the
+image includes, and Docker's default seccomp profile refuses the user namespaces it creates.
+Turning it on means giving the `app` service a seccomp profile that allows them (for example
+`security_opt: ["seccomp=unconfined"]`, which also loosens the container's own syscall
+filter), then setting `JOB_PIPELINE_AGENT_SANDBOX=on` in `.env`. Apply checks bubblewrap before
+each run and stops with the reason if it still can't start. Either way the agent gets only an
+allowlisted environment: no API keys, GitHub tokens or cloud credentials.
+
 Compose passes these to the app; nothing else in `.env` reaches it unless
 `docker-compose.yml` names it.
 

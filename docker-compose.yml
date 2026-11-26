@@ -29,6 +29,9 @@ services:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       # Apply's Claude Code agent (and the claude-cli model): a sign-in from `claude setup-token`.
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      # Apply's OS sandbox for the agent's shell. Off here: Docker's default seccomp profile
+      # refuses the namespaces it needs (see docs/DEPLOY.md before turning it on).
+      JOB_PIPELINE_AGENT_SANDBOX: ${JOB_PIPELINE_AGENT_SANDBOX:-off}
       # Encrypts each account's own Anthropic API key (`job-pipeline secret-key` makes one).
       JOB_PIPELINE_SECRET_KEY: ${JOB_PIPELINE_SECRET_KEY:-}
     expose:
