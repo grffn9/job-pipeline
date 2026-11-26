@@ -226,3 +226,69 @@ def test_a_broken_prefs_file_is_reported_and_left_alone(files):
     with pytest.raises(ValueError, match="YAML"):
         sync(files)
     assert prefs.read_text(encoding="utf-8") == "rank: [unclosed\n"
+
+
+# --- workplace and relocation ---
+
+
+def test_workplace_and_relocation_answers_fill_prefs_and_the_applicant_profile(files):
+    store, prefs, person = files
+    store.answer("workplace", ["Remote", "Hybrid"])
+    store.answer("location", {"relocate": True})
+    result = sync(files)
+    assert load_prefs(prefs).workplace == frozenset({"remote", "hybrid"})
+    assert changes(result, prefs)["filters.workplace"] == (None, ["remote", "hybrid"])
+    assert applicant.load(person).relocate is True
+    assert changes(result, person)["relocate"] == (None, True)
+
+
+def test_an_unsure_relocation_answer_leaves_relocate_out(files):
+    store, _, person = files
+    store.answer("location", {"relocate": None})
+    sync(files)
+    assert applicant.load(person).relocate is None
+    assert "relocate" not in person.read_text(encoding="utf-8")
+
+
+def test_a_hand_written_workplace_filter_is_held_unless_forced_keeping_other_filters(files):
+    store, prefs, _ = files
+    store.answer("workplace", ["Remote"])
+    prefs.write_text(HAND_PREFS.replace("filters:\n", "filters:\n  workplace: [onsite]\n"),
+                     encoding="utf-8")  # fmt: skip
+    result = sync(files)
+    assert prefs in result.held
+    (conflict,) = [c for c in result.conflicts if c.path == prefs]
+    assert (conflict.key, conflict.old, conflict.new) == (
+        "filters.workplace",
+        ["onsite"],
+        ["remote"],
+    )
+    sync(files, force=True)
+    p = load_prefs(prefs)
+    assert p.workplace == frozenset({"remote"}) and p.drop_active_clearance is True
+    assert "# no active-clearance jobs" in prefs.read_text(encoding="utf-8")
+
+
+def test_a_hand_written_relocate_answer_is_a_conflict(files):
+    store, _, person = files
+    store.answer("location", {"relocate": True})
+    person.write_text(
+        "first_name: Ada\nlast_name: Lovelace\nemail: ada@example.com\nrelocate: no\n",
+        encoding="utf-8",
+    )
+    result = sync(files)
+    assert person in result.held
+    assert [(c.key, c.old, c.new) for c in result.conflicts] == [("relocate", False, True)]
+
+
+def test_workplace_and_relocate_the_survey_wrote_follow_new_answers(files):
+    store, prefs, person = files
+    store.answer("workplace", ["Remote"])
+    store.answer("location", {"relocate": True})
+    sync(files)
+    store.answer("workplace", ["Hybrid", "On-site"])
+    store.answer("location", {"relocate": False})
+    result = sync(files)
+    assert result.conflicts == []
+    assert load_prefs(prefs).workplace == frozenset({"hybrid", "onsite"})
+    assert applicant.load(person).relocate is False

@@ -377,8 +377,8 @@ def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
     assert [j["id"] for j in data["jobs"]] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml,
                                                ids.uk]  # fmt: skip
     assert data["statuses"] == ["new", "ready", "applied", "interviewing", "offer", "rejected"]
-    assert data["apply_command"] == f"job-pipeline apply ID --db {site.db_path} --llm claude"
-    assert data["database"] == str(site.db_path)
+    # The page is user-facing: no command line or server file path to show.
+    assert "apply_command" not in data and "database" not in data
 
 
 def test_jobs_api_reports_a_database_problem(site):
@@ -705,7 +705,6 @@ def test_each_account_sees_only_its_own_jobs(accounts_site):
     b = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]
     assert [j["title"] for j in a["jobs"]] == ["Job for a@example.com"]
     assert [j["title"] for j in b["jobs"]] == ["Job for b@example.com"]
-    assert a["database"] != b["database"]
 
 
 def test_an_accounts_changes_stay_in_its_own_database(accounts_site):

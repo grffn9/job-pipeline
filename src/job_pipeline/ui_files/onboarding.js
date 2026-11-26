@@ -23,7 +23,6 @@
     unusedPriorities: [], // ranked priorities that don't rank jobs yet
     profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
-    folder: "",
     index: 0, // the screen shown: a step's index, or steps.length for the summary
     editing: false, // came from the summary's Edit: go back there after saving
     screen: null, // the shown question's {body, value(), valid(), save()?}
@@ -49,7 +48,6 @@
       unusedPriorities: view.unused_priorities || [],
       profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
-      folder: view.folder || "",
       letterDrafted: !!view.letter_drafted,
     });
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
@@ -1003,7 +1001,7 @@
         class: "survey-help",
         text: missing.length
           ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
-          : `Your answers are saved in ${survey.folder || "the onboarding folder"}. Edit any of them below.`,
+          : "Your answers are saved. Edit any of them below.",
       }),
       missing.length ? null : profileNote(),
       el(
