@@ -41,8 +41,8 @@ def stored(**kw):
 class Board:
     """A fake Source's hooks: canned replies (an Exception is raised) and every call made."""
 
-    def __init__(self, *, text=LONG, fields=(), jobs=(), searchable=False, describe=True):
-        self.text, self.fields, self.jobs, self.calls = text, fields, jobs, []
+    def __init__(self, *, text=LONG, fields=(), jobs=(), searchable=False, describe=True, one=None):
+        self.text, self.fields, self.jobs, self.one, self.calls = text, fields, jobs, one, []
         self.source = Source(
             "fake",
             self.fetch,
@@ -50,6 +50,7 @@ class Board:
             describe=self.describe if describe else None,
             searchable=searchable,
             form=self.form if fields != () else None,
+            read_one=self.read_one if one is not None else None,
         )
 
     def _reply(self, name, reply, *args):
@@ -66,6 +67,9 @@ class Board:
 
     def fetch(self, params, queries):
         return self._reply("fetch", self.jobs, params, queries)
+
+    def read_one(self, job, params, form):
+        return self._reply("read_one", self.one, job, params, form)
 
 
 class Page:
@@ -131,6 +135,39 @@ def test_read_finds_the_posting_on_the_board_without_describe(
     board = use(monkeypatch, Board(describe=False, jobs=jobs, searchable=searchable))
     assert posting.read(stored(), ENTRY) == Posting(LONG, None, "board")
     assert board.calls == [("fetch", {"board": "acme"}, queries)]
+
+
+def test_read_asks_the_board_for_the_one_posting_and_its_form_when_it_can(monkeypatch, page):
+    found = listed("fake:acme:42", LONG)
+    board = use(monkeypatch, Board(fields=FIELDS, jobs=[found], one=(found, FIELDS)))
+    got = posting.read(stored(), ENTRY)
+    assert got == Posting(LONG, FIELDS, "board") and got.listed is found
+    [(name, job, params, form)] = board.calls  # no board download, describe or second form read
+    assert (name, job.job_id, params, form) == ("read_one", "fake:acme:42", {"board": "acme"}, True)
+    assert page.calls == []
+
+
+def test_read_without_the_form_asks_the_one_posting_for_no_form(monkeypatch, page):
+    found = listed("fake:acme:42", LONG)
+    board = use(monkeypatch, Board(fields=FIELDS, one=(found, None)))
+    assert posting.read(stored(), ENTRY, form=False) == Posting(LONG, None, "board")
+    assert [c[-1] for c in board.calls] == [False]
+
+
+def test_a_posting_the_board_no_longer_has_is_read_from_its_page(monkeypatch, page):
+    board = use(monkeypatch, Board(jobs=[listed("fake:acme:42", LONG)], one=(None, None)))
+    page.reply = PAGE
+    got = posting.read(stored(), ENTRY)
+    assert (got.via, got.fields, got.listed) == ("page", None, None)
+    assert [c[0] for c in board.calls] == ["read_one"]  # the whole board isn't downloaded
+
+
+def test_a_one_posting_read_that_fails_still_reads_the_form(monkeypatch, page):
+    board = use(monkeypatch, Board(fields=FIELDS, one=KeyError("changed")))
+    page.reply = PAGE
+    got = posting.read(stored(), ENTRY)
+    assert (got.via, got.fields) == ("page", FIELDS)
+    assert [c[0] for c in board.calls] == ["read_one", "form"]
 
 
 PAGE = (

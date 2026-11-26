@@ -1,8 +1,10 @@
 // Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
 // the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
-//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<aria-label>", ...]}
-// `views` maps each API path to what it answers ("*" for any other path); "upload" picks a file
-// on the shown file question; "click:<label>" clicks the button with that aria-label.
+//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>", ...]}
+// `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
+// path); "upload" picks a file on the shown file question, "click:<label>" clicks the button with
+// that text or aria-label. The output's `text` is every bit of text the survey shows, `posted`
+// each POST's path and body, and `buttons` each labelled button.
 "use strict";
 
 const vm = require("node:vm");
@@ -83,10 +85,14 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const { script, views, actions } = JSON.parse(input);
   const calls = [];
+  const posted = [];
   let scans = 0;
   const fetch = async (path, opts = {}) => {
-    calls.push({ path, method: opts.method || "GET", ...(opts.body === undefined ? {} : { body: opts.body }) });
-    const view = path in views ? views[path] : views["*"];
+    const method = opts.method || "GET";
+    calls.push({ path, method });
+    if (method === "POST") posted.push({ path, body: opts.body });
+    const key = `${method} ${path}`;
+    const view = key in views ? views[key] : path in views ? views[path] : views["*"];
     return { ok: true, json: async () => view };
   };
   const api = async (path, body) => {
@@ -117,9 +123,11 @@ async function main() {
       for (const fn of input.listeners.change || []) fn({});
     } else if (action.startsWith("click:")) {
       const label = action.slice("click:".length);
-      const button = [...root.walk()].find((n) => n.tag === "button" && n.attrs["aria-label"] === label);
+      const button = [...root.walk()].find(
+        (n) => n.tag === "button" && (n.textContent === label || n.attrs["aria-label"] === label),
+      );
       if (!button) throw new Error(`no button labelled ${label}`);
-      for (const fn of button.listeners.click || []) fn({});
+      for (const fn of button.listeners.click || []) fn({ target: button });
     }
     for (let i = 0; i < 5; i++) await tick();
   }
@@ -128,11 +136,30 @@ async function main() {
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
+  const texts = [];
+  const gather = (n) => {
+    if (n.hidden) return;
+    if (n.textContent) texts.push(n.textContent);
+    for (const c of n.children) {
+      if (c instanceof Node) gather(c);
+      else if (typeof c === "string") texts.push(c);
+    }
+  };
+  gather(find("#survey-stage"));
   const notes = [...root.walk()]
     .filter((n) => n.className === "profile-note")
     .flatMap((n) => n.children.map((c) => c.textContent));
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, notes, buttons }),
+    JSON.stringify({
+      error: error ? error.textContent : null,
+      question: q ? q.textContent : null,
+      text: texts.join(" | "),
+      calls,
+      posted,
+      scans,
+      notes,
+      buttons,
+    }),
   );
 }
 

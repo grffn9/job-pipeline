@@ -113,13 +113,89 @@ def test_the_summary_has_no_settings_note_when_everything_was_used():
     assert shown["notes"] == []
 
 
+# --- the commute tiers drafted around the home ---
+
+BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
+
+
+def commute(state: str, **extra) -> dict:
+    return {"state": state, "home": "Boston, MA", "sizes": {}, "error": ""} | extra
+
+
+def test_the_basics_screen_says_a_commute_draft_failed_and_try_again_redrafts_it():
+    shown = run_survey(
+        {
+            "*": survey_view({"personal": BASICS}, at="personal"),
+            "/api/onboarding/commute": commute("failed", error="no AI here can browse the web"),
+            "POST /api/onboarding/commute": commute("ready", sizes={"A": 4, "B": 1, "C": 0}),
+        },
+        [],
+    )
+    assert shown["question"] == question("personal")
+    assert (
+        "Couldn't draft commute tiers around Boston, MA: no AI here can browse the web"
+        in (shown["text"])
+    )
+    assert "only Boston, MA counts as nearby" in shown["text"]
+    shown = run_survey(
+        {
+            "*": survey_view({"personal": BASICS}, at="personal"),
+            "/api/onboarding/commute": commute("failed", error="no AI here can browse the web"),
+            "POST /api/onboarding/commute": commute("ready", sizes={"A": 4, "B": 1, "C": 0}),
+        },
+        ["click:Try again"],
+    )
+    posts = [c for c in shown["calls"] if c["method"] == "POST"]
+    assert posts == [{"path": "/api/onboarding/commute", "method": "POST"}]  # no answer saved
+    assert "Couldn't draft" not in shown["text"]
+    assert "tier A: 4 places, tier B: 1 place, tier C: none" in shown["text"]
+
+
+def test_the_summary_says_the_commute_tiers_are_ready_with_their_sizes():
+    answers = {i: ["x"] for i in IDS} | {"personal": BASICS}
+    shown = run_survey(
+        {
+            "*": survey_view(answers, at=None),
+            "/api/onboarding/pull": IDLE_PULL,
+            "/api/onboarding/commute": commute("ready", sizes={"A": 1, "B": 2}),
+        },
+        [],
+    )
+    assert (
+        "Commute tiers around Boston, MA are ready: tier A: 1 place, tier B: 2 places"
+        in (shown["text"])
+    )
+
+
+def test_the_summary_says_commute_tiers_are_being_drafted():
+    answers = {i: ["x"] for i in IDS} | {"personal": BASICS}
+    shown = run_survey(
+        {
+            "*": survey_view(answers, at=None),
+            "/api/onboarding/pull": IDLE_PULL,
+            "/api/onboarding/commute": commute("drafting"),
+        },
+        [],
+    )
+    assert "Drafting commute tiers around Boston, MA" in shown["text"]
+    assert "Try again" not in shown["text"]
+
+
+def test_no_commute_status_shows_before_there_is_a_home():
+    shown = run_survey(
+        {"*": survey_view({}, at="personal"), "/api/onboarding/commute": commute("none", home="")},
+        [],
+    )
+    assert "ommute tiers" not in shown["text"]
+
+
 TYPE_LABELS = dict(onboarding.COMPANY_TYPES)
 TYPE_ORDER = [value for value, _ in onboarding.COMPANY_TYPES]
 BEFORE_TYPES = {i: ["x"] for i in IDS[: IDS.index("company_types")]}
 
 
 def sent_answer(shown: dict) -> dict:
-    (call,) = [c for c in shown["calls"] if c["path"] == "/api/onboarding/answer"]
+    (call,) = [c for c in shown["posted"] if c["path"] == "/api/onboarding/answer"]
     return call["body"]
 
 

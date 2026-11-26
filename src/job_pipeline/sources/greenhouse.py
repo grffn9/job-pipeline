@@ -32,24 +32,24 @@ def _workplace(metadata: list | None) -> str:
     return ""
 
 
+def _job(j: dict, board: str) -> Job:
+    """A posting as the board lists it (the listing and a posting's own endpoint agree)."""
+    return Job(
+        company="",
+        title=j.get("title", "").strip(),
+        url=j.get("absolute_url", ""),
+        location=(j.get("location") or {}).get("name", ""),
+        description=html_to_text(j.get("content", "")),
+        source="greenhouse",
+        job_id=f"gh:{board}:{j.get('id')}",
+        workplace=_workplace(j.get("metadata")),
+    )
+
+
 def fetch(params: dict, queries: list[str]) -> list[Job]:
     board = params["board"]
     data = get_json(f"{API.format(board=board)}/jobs", {"content": "true"})
-    jobs = []
-    for j in data.get("jobs", []):
-        jobs.append(
-            Job(
-                company="",
-                title=j.get("title", "").strip(),
-                url=j.get("absolute_url", ""),
-                location=(j.get("location") or {}).get("name", ""),
-                description=html_to_text(j.get("content", "")),
-                source="greenhouse",
-                job_id=f"gh:{board}:{j.get('id')}",
-                workplace=_workplace(j.get("metadata")),
-            )
-        )
-    return jobs
+    return [_job(j, board) for j in data.get("jobs", [])]
 
 
 def _fields(questions: list) -> list[forms.Field]:
@@ -86,6 +86,21 @@ def form(job: Job, params: dict) -> list[forms.Field] | None:
         return _form(_posting(job, params))
     except FetchError:
         return None
+
+
+def read_one(
+    job: Job, params: dict, with_form: bool
+) -> tuple[Job | None, list[forms.Field] | None]:
+    """The posting and, when asked, its form, from the one request form() makes: its content
+    comes with the questions, so apply never downloads the whole board (several MB on big
+    ones). (None, None) when the board no longer has it."""
+    try:
+        data = _posting(job, params)
+    except FetchError:
+        return None, None
+    if not isinstance(data, dict) or not data.get("id"):
+        return None, None
+    return _job(data, params["board"]), (_form(data) if with_form else None)
 
 
 def details(job: Job, params: dict) -> None:
@@ -144,4 +159,5 @@ SOURCE = Source(
     link=link,
     site_link=site_link,
     apply_page=apply_page,
+    read_one=read_one,
 )
