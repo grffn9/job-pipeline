@@ -22,6 +22,7 @@ from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.db import DBError, JobDB
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
+from job_pipeline.onboarding import Onboarding
 from job_pipeline.posting import Posting
 from job_pipeline.prefs import Prefs
 
@@ -164,7 +165,9 @@ class Env:
     posting: Posting
     reads: list = field(default_factory=list)
 
-    def build(self, runner=None, job_id=1, prompts_dir=None, prefs=None, row=None, **opts):
+    def build(
+        self, runner=None, job_id=1, prompts_dir=None, prefs=None, row=None, survey=None, **opts
+    ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
         runner = FakeRunner() if runner is None else runner
         with JobDB(self.db_path, create=False) as db:
@@ -175,6 +178,7 @@ class Env:
                 prefs=prefs or Prefs(),
                 applications=self.apps,
                 resume_dir=self.resume,
+                survey=survey,
                 prompts_dir=prompts_dir,
                 opts=apply.Options(AgentSpec("claude"), **opts),
                 runner=runner,
@@ -1330,6 +1334,99 @@ def test_a_rebuild_moves_the_last_answers_aside(env):
     assert out.status == "built"
     assert not (env.folder() / "answers.md").exists()
     assert WHY in (env.folder() / "old-1" / "answers.md").read_text(encoding="utf-8")
+
+
+# --- the setup survey's templates as the sources ---
+
+TEMPLATE_NOTE = "Follow the applicant's cover letter template `resume/cover_letter_template"
+
+
+def survey(env, letter=None, skip=False) -> Onboarding:
+    """A setup survey with an uploaded .docx resume, and a cover letter template (a file name
+    and its bytes) or the letter skipped."""
+    store = Onboarding(env.tmp / "survey")
+    store.save_file(
+        "resume", "My CV.docx", write_docx(env.tmp / "cv.docx", ["Ada Survey"]).read_bytes()
+    )
+    store.answer("titles", ["AI Engineer"])
+    if letter:
+        store.save_file("cover_letter", *letter)
+    elif skip:
+        store.skip("cover_letter")
+    return store
+
+
+def test_the_surveys_resume_is_the_packets_source_and_the_notes_say_so(env):
+    folder = env.folder()
+    seen = []
+    copied = Run(during=lambda: seen.append(sorted(p.name for p in (folder / "resume").iterdir())))
+    store = survey(env)
+    out, _ = env.build(FakeRunner([copied]), survey=store)
+    assert out.status == "built", out.message
+    assert seen == [["setup-answers.json", "template.docx"]]  # not the resume folder's files
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    assert f"- {apply.sources_line(env.resume, store)}" in notes
+    assert not (folder / "resume").exists()
+
+
+def test_a_letter_follows_the_surveys_cover_letter_template(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, runner = env.build(survey=survey(env, letter=("Mine.md", b"Dear [Company],")))
+    assert out.status == "built", out.message
+    assert len(runner.prompts) == 2
+    assert f"{TEMPLATE_NOTE}.md`" in runner.prompts[1]
+    assert TEMPLATE_NOTE not in runner.prompts[0]
+
+
+def test_a_skipped_cover_letter_is_drafted_once_into_the_survey_then_followed(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    store = survey(env, skip=True)
+    folder = env.folder()
+    seen = []
+    letter = Run(
+        during=lambda: seen.append((folder / "resume" / "cover_letter_template.docx").is_file())
+    )
+    runner = FakeRunner([Run(), Run(paragraphs=("Dear [Company],", "Ada Survey")), letter])
+    out, _ = env.build(runner, survey=store)
+    assert out.status == "built", out.message
+    assert len(runner.prompts) == 3  # resume, template, letter
+    assert "template mode" in runner.prompts[1] and "template mode" not in runner.prompts[2]
+    assert f"{TEMPLATE_NOTE}.docx`" in runner.prompts[2] and seen == [True]
+    drafted = env.tmp / "survey" / "cover_letter.docx"
+    assert apply.docx_text(drafted).startswith("Dear [Company],")
+    assert not store.needs_letter_draft() and store.view()["letter_drafted"] is True
+    assert any("cover_letter.docx" in f for f in out.flags)
+    assert "### Cover letter template" in (folder / "notes.md").read_text(encoding="utf-8")
+
+    again, runner = env.build(survey=store, rebuild=True)  # used from then on, not redrafted
+    assert again.status == "built", again.message
+    assert len(runner.prompts) == 2 and f"{TEMPLATE_NOTE}.docx`" in runner.prompts[1]
+    assert apply.docx_text(drafted).startswith("Dear [Company],")
+
+
+def test_no_template_is_drafted_for_a_packet_without_a_letter(env):
+    store = survey(env, skip=True)
+    out, runner = env.build(survey=store)
+    assert out.status == "built" and len(runner.prompts) == 1
+    assert store.needs_letter_draft()
+
+
+def test_a_template_the_agent_didnt_save_is_flagged_and_the_letter_still_written(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    store = survey(env, skip=True)
+    out, runner = env.build(FakeRunner([Run(), Run(save=False)]), survey=store)
+    assert out.status == "built", out.message
+    assert len(runner.prompts) == 3 and TEMPLATE_NOTE not in runner.prompts[2]
+    assert any("cover letter template" in f and "wasn't drafted" in f for f in out.flags)
+    assert store.needs_letter_draft()  # tried again with the next letter
+
+
+def test_a_template_in_your_own_resume_folder_is_followed_too(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    (env.resume / "cover_letter_template.txt").write_text("Dear [Company],", encoding="utf-8")
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert f"{TEMPLATE_NOTE}.txt`" in runner.prompts[1]
 
 
 # --- redrafting only the essays (--essays-only) ---
