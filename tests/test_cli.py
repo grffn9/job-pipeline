@@ -599,7 +599,9 @@ def from_survey(tmp_path, *extra):
 def test_from_survey_writes_prefs_and_the_applicant_profile(tmp_path, capsys):
     survey_in(tmp_path / "onboarding")
     assert from_survey(tmp_path) == 0
-    assert load_prefs(tmp_path / "prefs.yaml").rank == ("comp", "location", "benefits", "fde")
+    assert load_prefs(tmp_path / "prefs.yaml").rank == (
+        "comp", "location", "benefits", "culture", "fde",
+    )  # fmt: skip
     assert "github: https://github.com/ada" in (tmp_path / "applicant.yaml").read_text("utf-8")
     out = capsys.readouterr().out
     assert "home: (not set) -> Boston, MA" in out
