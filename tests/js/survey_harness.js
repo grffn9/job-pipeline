@@ -128,8 +128,11 @@ async function main() {
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
+  const notes = [...root.walk()]
+    .filter((n) => n.className === "profile-note")
+    .flatMap((n) => n.children.map((c) => c.textContent));
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, buttons }),
+    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, notes, buttons }),
   );
 }
 

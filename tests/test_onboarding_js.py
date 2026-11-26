@@ -78,6 +78,41 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
     assert shown["scans"] == 1
 
 
+IDLE_PULL = {"state": "idle", "companies": []}
+
+
+def test_the_summary_says_what_your_own_settings_kept_and_what_doesnt_rank_jobs_yet():
+    answers = {i: ["x"] for i in IDS if i != "priorities"}
+    done = survey_view(answers | {"priorities": ["pay"]}, at=None, complete=True) | {
+        "unused_priorities": ["Benefits", "Career growth"],
+        "profile_sync": {
+            "written": ["applicant.yaml"], "held": ["prefs.yaml"], "notes": [], "unused": [],
+            "error": "",
+            "changes": [{"file": "prefs.yaml", "key": "home", "old": "Arden, ME",
+                         "new": "Boston, MA", "conflict": True}],
+        },
+    }  # fmt: skip
+    shown = run_survey(
+        {
+            "/api/onboarding": survey_view(answers, at="priorities"),
+            "/api/onboarding/answer": done,
+            "/api/onboarding/pull": IDLE_PULL,
+        },  # fmt: skip
+        ["submit"],
+    )
+    assert shown["question"] == "You're all set"  # the summary
+    assert any("home (Arden, ME → Boston, MA)" in n for n in shown["notes"])
+    assert any("Benefits, Career growth" in n for n in shown["notes"])
+
+
+def test_the_summary_has_no_settings_note_when_everything_was_used():
+    answers = {i: ["x"] for i in IDS}
+    shown = run_survey(
+        {"*": survey_view(answers, at=None, complete=True), "/api/onboarding/pull": IDLE_PULL}, []
+    )
+    assert shown["notes"] == []
+
+
 TYPE_LABELS = dict(onboarding.COMPANY_TYPES)
 TYPE_ORDER = [value for value, _ in onboarding.COMPANY_TYPES]
 BEFORE_TYPES = {i: ["x"] for i in IDS[: IDS.index("company_types")]}
@@ -126,9 +161,8 @@ def test_an_older_full_company_type_ranking_shows_every_type_on():
 
 def test_priorities_have_no_not_interested_switch():
     answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]}
-    idle = {"state": "idle", "companies": []}
     shown = run_survey(
-        {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": idle}, []
+        {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL}, []
     )
     assert any(b["label"].startswith("Move ") for b in shown["buttons"])
     assert not any(b["label"].startswith("Not interested") for b in shown["buttons"])

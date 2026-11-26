@@ -19,6 +19,8 @@
     suggested: null, // {basis, companies: [{name, why, type, careers}]}
     basis: null, // what a company list would be drafted from now: stale when it differs
     titlesSuggested: {}, // AI-drafted job titles for fields with no built-in list
+    unusedPriorities: [], // ranked priorities that don't rank jobs yet
+    profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
     folder: "",
     index: 0, // the screen shown: a step's index, or steps.length for the summary
@@ -40,6 +42,8 @@
       suggested: view.suggested,
       basis: view.basis || null,
       titlesSuggested: view.titles_suggested || {},
+      unusedPriorities: view.unused_priorities || [],
+      profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
       folder: view.folder || "",
     });
@@ -858,6 +862,26 @@
     return String(v);
   }
 
+  // What a finished survey couldn't put into the preferences jobs are ranked by: values the
+  // person set themselves (kept), anything that couldn't be filled in, and priorities no
+  // ranking uses yet. Nothing when every answer was used.
+  function profileNote() {
+    const sync = survey.profileSync || {};
+    const lines = [];
+    if (sync.error) lines.push(sync.error);
+    const kept = (sync.changes || []).filter((c) => c.conflict);
+    if (kept.length) {
+      const what = kept.map((c) => `${c.key} (${c.old} → ${c.new})`).join(", ");
+      lines.push(`Your own settings were kept, so these answers aren't used there yet: ${what}.`);
+    }
+    lines.push(...(sync.notes || []));
+    if (survey.unusedPriorities.length) {
+      lines.push(`${survey.unusedPriorities.join(", ")}: saved, but jobs aren't ranked by them yet.`);
+    }
+    if (!lines.length) return null;
+    return el("div", { class: "profile-note" }, lines.map((text) => el("p", { class: "survey-help", text })));
+  }
+
   function summaryCard() {
     const missing = survey.steps.filter((s) => !answered(s));
     survey.screen = null;
@@ -872,6 +896,7 @@
           ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
           : `Your answers are saved in ${survey.folder || "the onboarding folder"}. Edit any of them below.`,
       }),
+      missing.length ? null : profileNote(),
       el(
         "dl",
         { class: "summary" },
