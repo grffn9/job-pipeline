@@ -16,7 +16,7 @@ class FakeBackend:
     def __init__(self, verdicts, enrich=None):
         self.verdicts, self.enrich_reply, self.prompts = verdicts, enrich or [], []
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         self.prompts.append(prompt)
         if "extract" in prompt.lower():
             return "```json\n" + json.dumps(self.enrich_reply) + "\n```"
@@ -139,7 +139,7 @@ class Stub:
         self.name, self.reply, self.error, self.supports_web = name, reply, error, web
         self.calls = 0
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         self.calls += 1
         if self.error:
             raise llm.LLMError(self.error)

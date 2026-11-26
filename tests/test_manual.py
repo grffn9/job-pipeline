@@ -85,7 +85,7 @@ class FakeLLM:
     def __init__(self, reply=None, error=None):
         self.reply, self.error, self.calls = reply or {}, error, 0
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         self.calls += 1
         if self.error:
             raise llm.LLMError(self.error)
@@ -459,7 +459,7 @@ UNREADABLE = "https://example.com/jobs/gone"
 class TwoJobs(FakeLLM):
     """A different job for each posting read."""
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         self.calls += 1
         return json.dumps({"company": "Acme", "title": f"ML Engineer {self.calls}"})
 

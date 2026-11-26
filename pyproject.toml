@@ -5,6 +5,7 @@ description = "Scan company career sites for AI/ML and forward-deployed roles an
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "anthropic>=2.14,<3",
     "openpyxl>=3.1.5,<4",
     "pyjwt[crypto]>=2.10,<3",
     "pyyaml>=6.0.2,<7",

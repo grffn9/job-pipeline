@@ -1,6 +1,6 @@
 import pytest
 
-from job_pipeline import cli
+from job_pipeline import ai_adapters, cli, llm
 
 
 @pytest.fixture(autouse=True)
@@ -38,3 +38,17 @@ def isolated_root(tmp_path_factory, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     return root
+
+
+@pytest.fixture(autouse=True)
+def no_real_ai(monkeypatch):
+    """Keep every test off real AI models: --llm auto is the default, and this machine may have
+    a signed-in CLI or a key in its environment. A routed call fails unless a test fakes it."""
+
+    def refuse(spec, prompt, web):
+        raise llm.LLMError(f"tests never call a real AI ({spec.id})")
+
+    for name in list(ai_adapters.ADAPTERS):
+        monkeypatch.setitem(ai_adapters.ADAPTERS, name, refuse)
+    for var in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "JOB_PIPELINE_AI_MODELS"):
+        monkeypatch.delenv(var, raising=False)
