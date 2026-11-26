@@ -147,6 +147,12 @@ def test_a_draft_keeps_the_culture_the_ai_read_and_none_without_it():
     assert manual.draft("", text, None)[0].culture == 0
 
 
+def test_a_draft_scores_the_growth_signals_the_posting_lists():
+    text = "Join our new grad program with a dedicated mentor and a learning stipend."
+    assert manual.draft("", text, None)[0].growth == 3
+    assert manual.draft("", "Join a growth-stage startup.", None)[0].growth == 0
+
+
 def test_no_text_means_no_ai_call():
     backend = FakeLLM({"company": "Acme"})
     job, _ = manual.draft("https://example.com/1", "", backend)

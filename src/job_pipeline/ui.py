@@ -61,6 +61,7 @@ COLUMNS = [
         ("effort", "Effort"),
         ("benefits", "Benefits"),
         ("culture", "Culture"),
+        ("growth", "Growth"),
         ("stability", "Job security"),
         ("workplace", "Workplace"),
         ("clearance", "Clearance"),

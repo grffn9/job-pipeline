@@ -96,22 +96,6 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert rows[jobs.ids.fde]["similar_to"] is None
 
 
-def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
-    with JobDB(tmp_path / "jobs.db") as db:
-        db.add(
-            [
-                Job("Acme", "AI Engineer", "https://a/1", culture=3),
-                Job("Beta", "AI", "https://b/1"),
-            ],
-            "2026-11-14",
-        )
-        rows = db.list()
-    got = {r["company"]: r for r in ui.job_rows(rows, Prefs(rank=("culture",)), tmp_path)}
-    assert (got["Acme"]["culture"], got["Acme"]["culture_sort"]) == ("good signs", 3)
-    assert (got["Beta"]["culture"], got["Beta"]["culture_sort"]) == ("", None)  # no signal
-    assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
-
-
 def test_job_rows_show_job_security_as_a_word_and_sort_stable_first(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         db.add(
@@ -129,6 +113,22 @@ def test_job_rows_show_job_security_as_a_word_and_sort_stable_first(tmp_path):
     assert (got["Cora"]["stability"], got["Cora"]["stability_sort"]) == ("", None)  # no signal
     assert [got[c]["rank"] for c in ("Acme", "Cora", "Beta")] == [1, 2, 3]
     assert ("stability", "Job security") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
+def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "AI Engineer", "https://a/1", culture=3),
+                Job("Beta", "AI", "https://b/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, Prefs(rank=("culture",)), tmp_path)}
+    assert (got["Acme"]["culture"], got["Acme"]["culture_sort"]) == ("good signs", 3)
+    assert (got["Beta"]["culture"], got["Beta"]["culture_sort"]) == ("", None)  # no signal
+    assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
 def test_job_rows_sort_where_by_how_well_the_place_suits_you(jobs):
@@ -2358,11 +2358,12 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     assert status == 200 and view["complete"]
     assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
     unused = view["profile_sync"]["unused"]
-    assert not {"Benefits", "Team and culture", "Job security"} & set(unused)  # rank keys do
+    assert "Benefits" not in unused and "Team and culture" not in unused  # rank keys measure them
+    assert "Career growth" not in unused and "Job security" not in unused  # and growth, stability
     prefs = load_prefs(site.ws.prefs_path)
     assert (prefs.home, prefs.rank) == (
         "Boston, MA",
-        ("comp", "location", "benefits", "stability", "culture", "fde"),
+        ("comp", "location", "benefits", "growth", "stability", "culture", "fde"),
     )
     person = applicant.load(site.ws.applicant_path)
     assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)

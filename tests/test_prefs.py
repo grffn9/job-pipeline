@@ -161,6 +161,10 @@ def test_culture_is_a_rank_key():
     assert parse_prefs({"rank": ["culture", "comp"]}).rank == ("culture", "comp")
 
 
+def test_growth_is_a_rank_key():
+    assert parse_prefs({"rank": ["growth", "comp"]}).rank == ("growth", "comp")
+
+
 def test_stability_is_a_rank_key():
     assert parse_prefs({"rank": ["stability", "comp"]}).rank == ("stability", "comp")
 
@@ -195,7 +199,7 @@ def test_empty_rank_is_allowed():
         ({"filters": {"country": ["US"]}}, "filters.*country.*did you mean 'countries'"),
         ({"filters": {"countries": ["United States"]}}, "filters.countries"),
         ({"filters": {"active_clearance": "yes please"}}, "active_clearance.*true or false"),
-        ({"rank": ["location", "salary"]}, "rank.*'salary'.*benefits, culture, stability"),
+        ({"rank": ["location", "salary"]}, "rank.*'salary'.*culture, growth, stability"),
         ({"rank": ["fde", "fde"]}, "rank.*'fde'.*twice"),
         ({"rank": "fde"}, "rank.*list"),
         ({"comp_band": 0}, "comp_band.*positive"),

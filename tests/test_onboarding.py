@@ -445,15 +445,6 @@ def test_survey_culture_priority_ranks_by_the_culture_key():
     assert onboarding.PRIORITY_RANK["culture"] == "culture"
 
 
-def test_survey_job_security_priority_ranks_by_the_stability_key():
-    prefs = onboarding.prefs_for_answers(
-        Prefs(rank=("fde",)),
-        {"priorities": ["stability", "mission", "pay"], "personal": BASICS},
-    )
-    assert prefs.rank == ("stability", "comp", "fde")
-    assert onboarding.PRIORITY_RANK["stability"] == "stability"
-
-
 def test_survey_benefits_priority_ranks_by_the_benefits_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
@@ -462,6 +453,24 @@ def test_survey_benefits_priority_ranks_by_the_benefits_key():
     assert prefs.rank == ("benefits", "comp", "fde")
     assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
     assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
+
+
+def test_survey_growth_priority_ranks_by_the_growth_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["growth", "mission", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("growth", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["growth"] == "growth"
+
+
+def test_survey_job_security_priority_ranks_by_the_stability_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["stability", "mission", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("stability", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["stability"] == "stability"
 
 
 ARDEN = Prefs(
@@ -832,10 +841,9 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == [
-        "Career growth",
         "Work-life balance",
         "Mission and impact",
-    ]  # fmt: skip: benefits, culture and job security rank by their own keys
+    ]  # fmt: skip: benefits, growth, culture and job security rank by their own keys
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):
