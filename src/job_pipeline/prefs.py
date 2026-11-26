@@ -39,6 +39,8 @@ class Prefs:
     # The causes the person wants their work to serve, in their own words ("climate; public
     # health"): the AI judges each job against them for the mission rank key. "" = none.
     mission: str = ""
+    # Job titles wanted, most wanted first: the title rank key ranks jobs by the first they fit.
+    titles: tuple[str, ...] = ()
     # Pay is compared in bands of this many dollars of annual base.
     comp_band: int = 10_000
     # Prompts `apply` runs, by name: your prompts folder first, else job-pipeline's bundled ones.
@@ -67,7 +69,18 @@ class PrefsError(ValueError):
     """A prefs file that can't be read or doesn't make sense."""
 
 
-RANK_KEYS = ("location", "fde", "comp", "effort", "benefits", "culture", "growth", "mission")
+RANK_KEYS = (
+    "location",
+    "fde",
+    "comp",
+    "effort",
+    "benefits",
+    "culture",
+    "growth",
+    "mission",
+    "balance",
+    "title",
+)
 _TOP_KEYS = (
     "home",
     "commute",
@@ -75,6 +88,7 @@ _TOP_KEYS = (
     "remote_from",
     "filters",
     "rank",
+    "titles",
     "comp_band",
     "mission",
     "apply",
@@ -206,6 +220,21 @@ def _commute(value: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
     return tuple(tiers)
 
 
+def _titles(value: object) -> tuple[str, ...]:
+    """Job titles, most wanted first: each trimmed, a repeat (any case) kept once."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise PrefsError("titles must be a list of job titles, the one you want most first")
+    out: dict[str, str] = {}
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PrefsError(f"titles: each must be a job title, not {item!r}")
+        title = " ".join(item.split())
+        out.setdefault(title.lower(), title)
+    return tuple(out.values())
+
+
 def _rank(value: object) -> tuple[str, ...]:
     if not isinstance(value, list):
         raise PrefsError(f"rank must be a list drawn from {', '.join(RANK_KEYS)}")
@@ -298,6 +327,7 @@ def parse_prefs(data: dict | None) -> Prefs:
         drop_active_clearance=active,
         workplace=_workplaces(filters.get("workplace"), "filters.workplace"),
         rank=d.rank if data.get("rank") is None else _rank(data["rank"]),
+        titles=_titles(data.get("titles")),
         comp_band=comp_band,
         mission=" ".join(mission.split()),
         resume_prompt=_prompt_name(

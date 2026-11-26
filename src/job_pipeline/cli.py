@@ -392,10 +392,7 @@ def cmd_update(args) -> int:
     with _open_db(args, backup=True, create=False) as db:
         try:
             # Marking it applied records when, unless you gave the date (or '' to clear it).
-            if fields.get("status") == "applied" and args.submitted is None:
-                if not db.get(args.id)["submitted"]:
-                    fields["submitted"] = date.today().isoformat()
-            db.update(args.id, **fields)
+            db.edit(args.id, date.today().isoformat(), **fields)
         except JobNotFound as e:
             _print(f"error: {e}")
             return 1
@@ -1291,6 +1288,7 @@ def _ui_workspace(
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args, slots=limits.slots, usage=usage),
         ai=ai,
         credential=credential,
+        backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
         own_ai=own_ai,
         prefs_path=paths.prefs,
         applicant_path=paths.applicant,

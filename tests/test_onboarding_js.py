@@ -503,3 +503,51 @@ def test_priorities_have_no_not_interested_switch():
     )
     assert any(b["label"].startswith("Move ") for b in shown["buttons"])
     assert not any(b["label"].startswith("Not interested") for b in shown["buttons"])
+
+
+# --- the job titles: picked, then put in priority order ---
+
+BEFORE_TITLES = {"personal": {"name": "Ada"}, "education": {}, "fields": ["AI / Machine Learning"]}
+TITLE_PICKS = ["Machine Learning Engineer", "AI Engineer", "Research Scientist"]
+
+
+def test_picked_titles_are_listed_in_priority_order_with_move_buttons():
+    answers = BEFORE_TITLES | {"titles": TITLE_PICKS}
+    shown = run_survey({"*": survey_view(answers, at="titles")}, [])
+    moves = {b["label"]: b["disabled"] for b in shown["buttons"]}
+    assert moves["Move Machine Learning Engineer up"] is True  # already first
+    assert moves["Move Research Scientist down"] is True  # already last
+    assert moves["Move AI Engineer up"] is False
+    assert "Your order" in shown["text"]
+
+
+def test_moving_a_title_up_saves_the_new_priority_order():
+    answers = BEFORE_TITLES | {"titles": TITLE_PICKS}
+    shown = run_survey(
+        {"*": survey_view(answers, at="titles")}, ["click:Move Research Scientist up", "submit"]
+    )
+    assert sent_answer(shown) == {
+        "step": "titles",
+        "value": ["Machine Learning Engineer", "Research Scientist", "AI Engineer"],
+    }
+
+
+def test_a_newly_picked_title_joins_the_order_last_and_an_unpicked_one_leaves_it():
+    answers = BEFORE_TITLES | {"titles": TITLE_PICKS}
+    view = {"*": survey_view(answers, at="titles")}
+    picks = ["click:AI Engineer", "click:Applied Scientist"]
+    labels = [b["label"] for b in run_survey(view, picks)["buttons"]]
+    assert "Move Applied Scientist down" in labels and "Move AI Engineer down" not in labels
+    assert sent_answer(run_survey(view, [*picks, "submit"]))["value"] == [
+        "Machine Learning Engineer", "Research Scientist", "Applied Scientist",
+    ]  # fmt: skip
+
+
+def test_an_older_priorities_answer_keeps_its_order_and_adds_job_title_fit_last():
+    older = [p for p, _ in onboarding.PRIORITIES if p != "titles"][::-1]
+    answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]} | {"priorities": older}
+    shown = run_survey(
+        {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL},
+        ["submit"],
+    )
+    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles"]}

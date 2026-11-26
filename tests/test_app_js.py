@@ -201,3 +201,93 @@ def test_index_html_has_a_place_for_the_pull_progress():
 def test_run_cards_say_what_the_run_does_in_plain_words(state, ids, words):
     shown = run_page(views([job(12), job(14)], [run(1, ids, state)]))
     assert words in shown["text"]
+
+
+# --- editing status, dates and notes in the table ---
+
+TRACKING = [
+    {"key": "company", "label": "Company"},
+    {"key": "status", "label": "Status"},
+    {"key": "submitted", "label": "Submitted"},
+    {"key": "notes", "label": "Notes"},
+]
+
+
+def edit_views(jobs: list[dict], saved: dict | None = None) -> dict:
+    """The page over jobs with the tracking columns; /api/update answers with saved."""
+    out = views(jobs)
+    out["/api/jobs"] = jobs_view(jobs, columns=TRACKING)
+    out["/api/update"] = {"ok": True, "id": jobs[0]["id"], "job": saved or {}}
+    return out
+
+
+def updates(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/update"]
+
+
+def saved(**fields) -> dict:
+    base = {"status": "new", "submitted": None, "network": None, "interview": None, "notes": None}
+    return base | fields | {"can_apply": (base | fields)["status"] == "new"}
+
+
+def test_a_ready_job_has_a_mark_applied_button_next_to_open():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    shown = run_page(edit_views([ready, job(14)]))
+    assert shown["text"].count("Mark applied") == 1  # only the ready job has one
+    shown = run_page(
+        edit_views([ready, job(14)], saved(status="applied", submitted="2026-11-26")),
+        actions=[{"click": "mark-applied", "id": 12}],
+    )
+    assert updates(shown) == [{"id": 12, "status": "applied"}]
+    assert "Mark applied" not in shown["text"]  # it is applied now
+    assert "2026-11-26" in shown["text"]  # with the submitted date the server recorded
+    assert shown["banner"] == ""
+
+
+def test_picking_a_status_saves_it():
+    shown = run_page(
+        edit_views([job(12)], saved(status="interviewing")),
+        actions=[{"status": "interviewing", "id": 12}],
+    )
+    assert updates(shown) == [{"id": 12, "status": "interviewing"}]
+    assert "#12 is now interviewing" in shown["text"]
+
+
+@pytest.mark.parametrize("how", ["dblclick", "enter"])
+def test_a_notes_cell_is_edited_in_place_and_saved_on_enter(how):
+    shown = run_page(
+        edit_views([job(12, notes="met at a fair")], saved(notes="called Jane")),
+        actions=[{"edit": "notes", "id": 12, "how": how, "value": "called Jane"}],
+    )
+    assert shown["noEditor"] == []
+    assert updates(shown) == [{"id": 12, "notes": "called Jane"}]
+    assert "called Jane" in shown["text"] and "met at a fair" not in shown["text"]
+
+
+def test_escape_cancels_an_edit():
+    shown = run_page(
+        edit_views([job(12, notes="met at a fair")]),
+        actions=[{"edit": "notes", "id": 12, "value": "oops", "press": "Escape"}],
+    )
+    assert updates(shown) == []
+    assert "met at a fair" in shown["text"]
+
+
+def test_a_refused_date_shows_the_error_and_keeps_the_old_value():
+    error = "Not a date for submitted: 'next week' (try YYYY-MM-DD)"
+    shown = run_page(
+        edit_views([job(12, submitted="2026-11-02")]),
+        failing={"/api/update": error},
+        actions=[{"edit": "submitted", "id": 12, "value": "next week"}],
+    )
+    assert updates(shown) == [{"id": 12, "submitted": "next week"}]
+    assert shown["banner"] == f"Couldn't update #12: {error}"
+    assert "2026-11-02" in shown["text"]
+
+
+def test_only_the_tracking_columns_open_an_editor():
+    shown = run_page(
+        edit_views([job(12)]), actions=[{"edit": "company", "id": 12, "value": "Evil Corp"}]
+    )
+    assert shown["noEditor"] == ["#12 company"]
+    assert updates(shown) == []
