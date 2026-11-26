@@ -19,7 +19,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -79,8 +79,12 @@ V6_COLUMNS = {"benefits": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 7: what the posting shows of its team and culture, 0-3 (culture.read,
 # by the AI; 0 = no signal). AI scans set it, and `scan --rescan` fills it for older rows.
 V7_COLUMNS = {"culture": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 8: how many kinds of career-growth signal the posting lists, 0-4
+# (growth.score; 0 = none, so no signal). Scans set it, and `scan --rescan` fills older rows.
+V8_COLUMNS = {"growth": "INTEGER NOT NULL DEFAULT 0"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS, **V3_COLUMNS, **V4_COLUMNS, **V5_COLUMNS, **V6_COLUMNS, **V7_COLUMNS,
+    **V8_COLUMNS,
 }  # fmt: skip
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
@@ -172,6 +176,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["essays"] = _count(rec.get("essays"))
     rec["benefits"] = _count(rec.get("benefits"))
     rec["culture"] = culture.read(rec.get("culture"))
+    rec["growth"] = _count(rec.get("growth"))
     rec.setdefault("packet", "")
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
@@ -255,6 +260,7 @@ def _merge(cur: dict, job: Job) -> dict:
         "clearance": job.clearance,
         "benefits": max(int(job.benefits), 0),
         "culture": culture.read(job.culture),
+        "growth": max(int(job.growth), 0),
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
     }
@@ -573,6 +579,7 @@ class JobDB:
             clearance=job.clearance,
             benefits=max(int(job.benefits), 0),
             culture=culture.read(job.culture),
+            growth=max(int(job.growth), 0),
             variants=[_variant(v) for v in job.variants],
         )
 
