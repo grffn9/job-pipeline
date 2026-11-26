@@ -55,6 +55,7 @@ COLUMNS = [
         ("status", "Status"),
         ("category", "Category"),
         ("title", "Position"),
+        ("title_fit", "Title fit"),
         ("company", "Company"),
         ("where", "Where"),
         ("pay", "Pay"),
@@ -99,7 +100,8 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     with every stored property plus: its rank, where (place and tier, and where_sort), pay as
     text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
     score, None for no signal), stability as text (and stability_sort, -1 stable or 1 temporary,
-    None for no signal), the better job it is similar_to, why
+    None for no signal), the prefs job title it fits (title_fit, "" for none, and
+    title_fit_sort, 1 for the most wanted, None for none), the better job it is similar_to, why
     the prefs filter it out ("" when they keep it), and whether it can be applied or opened."""
     ranked = rank.rank_rows(rows, prefs)
     similar = rank.similar_to(ranked)
@@ -121,6 +123,10 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "culture_sort": culture.read(row.get("culture")) or None,
             "stability": stability.label(row.get("stability")),
             "stability_sort": -stability.read(row.get("stability")) or None,  # stable first
+            "title_fit": summary["title_fit"],
+            "title_fit_sort": prefs.titles.index(summary["title_fit"]) + 1
+            if summary["title_fit"]
+            else None,
             "similar_to": similar.get(row["id"]),
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",

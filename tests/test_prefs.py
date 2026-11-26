@@ -745,3 +745,20 @@ def test_write_keys_rewrites_a_mapping_it_cant_splice_into(tmp_path, text):
     write_keys(path, {"filters": {"countries": ["CA"]}}, parse_prefs)
     p = load_prefs(path)
     assert (p.filter_countries, p.drop_active_clearance) == (frozenset({"CA"}), False)
+
+
+def test_title_is_a_rank_key():
+    assert parse_prefs({"rank": ["title", "comp"]}).rank == ("title", "comp")
+
+
+def test_titles_are_kept_in_their_priority_order_each_once():
+    p = parse_prefs({"titles": [" AI Engineer ", "Research Scientist", "ai engineer"]})
+    assert p.titles == ("AI Engineer", "Research Scientist")
+    assert parse_prefs({}).titles == ()
+    assert parse_prefs({"titles": None}).titles == ()
+
+
+@pytest.mark.parametrize("value", ["AI Engineer", [""], [3], {"a": 1}])
+def test_titles_must_be_a_list_of_job_titles(value):
+    with pytest.raises(PrefsError, match="titles"):
+        parse_prefs({"titles": value})
