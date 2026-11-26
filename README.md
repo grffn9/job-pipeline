@@ -283,7 +283,7 @@ email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (loca
 To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
 `list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx` and `prefs build-commute` then
 work on that account's database, prefs, packets, applicant and browser profile and run logs
-instead of the command line's own, and `apply` builds from the resume it uploaded in Setup. It
+instead of the command line's own, and `apply` builds from its own `resume/`, else its Setup uploads. It
 can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
 (as the page's Scan does) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
 `job-pipeline accounts` lists every account folder with its email (once it has signed in since
@@ -295,14 +295,13 @@ nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile,
 and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
 stay off.
 
-<<<<<<< HEAD
 Because every account's runs share that login and the machine, the server runs at most
 `JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
 own account's queue and show as queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
 application packets each account may start building per day; past it the page says how many
 are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
 (`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
-=======
+
 With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
 instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
 Claude Code), AI-checked scans and survey drafts then use that key and none of the server's AI
@@ -310,7 +309,6 @@ logins or keys, with their spend and limit pauses in the account's own `runs/ai-
 The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
 page, and deleted from disk when the account removes it. The Apply agent gets it only in its
 environment, never as a file in its packet folder.
->>>>>>> origin/main
 
 #### Profile setup
 
@@ -370,7 +368,13 @@ page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`);
 titles answered, a scan looks for the AI/ML roles as before. Your pay, location and benefits
 priorities determine the supported ranking keys; the uploaded resume (and optional cover-letter
 template) become the sources for packets started from the page, together with your other Profile
-answers as prompt context. Companies still need a matching `sources.yaml` entry to be scanned.
+answers as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a
+`.pdf`, `.md` or `.txt` one is its content. Each letter follows your cover letter template. If
+you skipped it, one is drafted from your resume, fields and titles the first time a packet needs
+a letter, saved as `cover_letter.docx` beside your other uploads and shown on the summary, and
+used from then on (upload your own to replace it). An account's own `resume/` folder
+(`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
+matching `sources.yaml` entry to be scanned.
 
 Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
 for a company it doesn't list and an account that may use AI (the server's login or its own
@@ -524,7 +528,11 @@ spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. Both prompts and the agent's CLI are checked before any
-posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`).
+posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
+when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with an
+uploaded resume, its uploads are used instead (see the setup survey above). The run says which
+source it used, and so does each packet's `notes.md`. A `cover_letter_template.<ext>` among the
+sources is the template every cover letter follows.
 
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 
