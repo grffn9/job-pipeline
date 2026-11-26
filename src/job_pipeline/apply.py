@@ -32,7 +32,7 @@ from xml.etree import ElementTree
 from . import agent, agent_fill, forms, posting, prompts
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
-from .llm import LLMError
+from .llm import SIGNED_OUT, LLMError
 from .prefs import Prefs
 
 # Where a title's qualifiers start: "Engineer, Applied AI", "Engineer (LLM)", "Engineer - NYC",
@@ -1039,6 +1039,12 @@ class _Job:
                 raise _Failed(f"the {_KINDS[kind]} run timed out after {minutes} min {logs}")
             if res.returncode != 0:
                 last = _last_line(res.err) or _last_line(res.out)
+                if SIGNED_OUT.search(f"{res.err}\n{res.out}"):
+                    raise _Failed(
+                        f"the {self.opts.agent.name} agent isn't signed in ({last}). Sign it in "
+                        "here, or on a server set CLAUDE_CODE_OAUTH_TOKEN from `claude "
+                        f"setup-token` {logs}"
+                    )
                 code = f"{res.returncode}{last and ': ' + last}"
                 raise _Failed(f"the agent exited with code {code} {logs}")
             self.replies.append((kind, res.out))

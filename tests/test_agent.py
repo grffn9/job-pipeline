@@ -255,9 +255,13 @@ def test_child_env_hides_job_pipeline_settings_and_the_prompts_folder():
             "PROMPTS_DIR": "d",
             "MY_JOB_PIPELINE_NOTE": "kept",
             "HOME": "/home/me",
+            "ANTHROPIC_API_KEY": "sk-billed",
+            "openrouter_api_key": "or-key",
+            "CLAUDE_CODE_OAUTH_TOKEN": "the agent's own sign-in",
         }
     )
-    assert env == {"PATH": "/bin", "MY_JOB_PIPELINE_NOTE": "kept", "HOME": "/home/me"}
+    assert env == {"PATH": "/bin", "MY_JOB_PIPELINE_NOTE": "kept", "HOME": "/home/me",
+                   "CLAUDE_CODE_OAUTH_TOKEN": "the agent's own sign-in"}  # fmt: skip
 
 
 def test_child_env_copies_os_environ_by_default(monkeypatch):

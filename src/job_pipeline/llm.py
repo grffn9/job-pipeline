@@ -49,6 +49,20 @@ WORKPLACES = ("remote", "hybrid", "onsite")
 MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", "Writing Sample")
 
 
+# Keys the router's API adapters use. A CLI never gets them: a signed-in claude given
+# ANTHROPIC_API_KEY bills that key instead of the subscription, and an agent with tools could
+# read them. The Gemini CLI keeps GEMINI_API_KEY, which it may sign in with.
+API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY")
+SIGNED_OUT = re.compile(r"/login|not logged in|log ?in (?:again|first|to)|invalid api key", re.I)
+
+
+def cli_env(keep: tuple[str, ...] = (), environ=None) -> dict[str, str]:
+    """Our environment for a CLI, minus the API keys it isn't meant to use."""
+    env = os.environ if environ is None else environ
+    drop = {v for v in API_KEY_VARS if v not in keep}
+    return {k: v for k, v in env.items() if k.upper() not in drop}
+
+
 BACKENDS = ("copilot", "gemini", "claude")
 DEFAULT_CHAIN = "copilot,gemini,claude"  # Claude last: only used when the others fail
 DEFAULT_LLM = "auto"  # router.Router: each task to the best model that can run here
@@ -227,10 +241,10 @@ class Backend:
             raise LLMError(f"{self.name} backend doesn't browse")
         cmd = self._cmd(web)
         files = AGY_FILES if AGY_AGENT in cmd else GEMINI_FILES if GEMINI_POLICY in cmd else None
-        # In the environment because --skip-trust comes too late to load the folder's settings.
-        env = (
-            {**os.environ, "GEMINI_CLI_TRUST_WORKSPACE": "true"} if files is GEMINI_FILES else None
-        )
+        env = cli_env(keep=("GEMINI_API_KEY",) if self.name == "gemini" else ())
+        if files is GEMINI_FILES:
+            # In the environment because --skip-trust comes too late to load the folder's settings.
+            env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
         try:
             with _no_tools_workspace(files) if files else nullcontext() as cwd:
                 proc = subprocess.run(
@@ -248,6 +262,8 @@ class Backend:
             raise LLMError(f"{self.name} timed out after {self.timeout}s") from e
         if proc.returncode != 0:
             err = (proc.stderr.strip() or proc.stdout.strip())[:500]
+            if SIGNED_OUT.search(err):
+                raise LLMError(f"the {self.name} CLI isn't signed in: {err[:200]}")
             raise LLMError(f"{self.name} exited {proc.returncode}: {err}")
         if not proc.stdout.strip():
             raise LLMError(f"{self.name} returned nothing")

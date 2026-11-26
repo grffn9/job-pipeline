@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .llm import LLMError, check_model, launch_command
+from .llm import API_KEY_VARS, LLMError, check_model, launch_command
 
 WINDOWS = os.name == "nt"
 AGENT_BACKENDS = ("claude", "copilot")
@@ -129,13 +129,17 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
 
 def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The agent's environment: ours minus JOB_PIPELINE_* and PROMPTS_DIR, so nothing points it at
-    the real job database, prefs or prompt files outside its folder. (Case-insensitive, since
+    the real job database, prefs or prompt files outside its folder, and minus the AI API keys:
+    the agent runs on its own sign-in (CLAUDE_CODE_OAUTH_TOKEN in the container), never billing
+    a key, and a posting it reads can't talk it into handing one out. (Case-insensitive, since
     Windows variable names are.)"""
     env = os.environ if environ is None else environ
     return {
         k: v
         for k, v in env.items()
-        if not k.upper().startswith("JOB_PIPELINE_") and k.upper() != "PROMPTS_DIR"
+        if not k.upper().startswith("JOB_PIPELINE_")
+        and k.upper() != "PROMPTS_DIR"
+        and k.upper() not in API_KEY_VARS
     }
 
 

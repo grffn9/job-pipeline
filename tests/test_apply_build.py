@@ -415,8 +415,13 @@ def test_a_file_that_is_not_a_word_document_fails_the_build(env):
     [
         (Run(save=True, timed_out=True, returncode=None), "the resume run timed out after 30 min"),
         (
-            Run(save=True, returncode=1, err="starting\nError: not logged in\n\n"),
-            "the agent exited with code 1: Error: not logged in",
+            Run(save=True, returncode=1, err="starting\nError: it broke\n\n"),
+            "the agent exited with code 1: Error: it broke",
+        ),
+        (
+            Run(save=True, returncode=1, err="Not logged in · Please run /login\n"),
+            "the claude agent isn't signed in (Not logged in · Please run /login). Sign it in "
+            "here, or on a server set CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`",
         ),
     ],
 )
