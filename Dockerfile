@@ -11,4 +11,4 @@ RUN useradd --create-home --uid 10001 appuser && mkdir /data && chown appuser:ap
 USER appuser
 ENV PATH="/app/.venv/bin:$PATH" JOB_PIPELINE_DB=/data/jobs.db JOB_PIPELINE_APPLICATIONS=/data/applications \
     JOB_PIPELINE_PROFILES=/data/profiles JOB_PIPELINE_RUNS=/data/runs
-CMD ["job-pipeline", "ui", "--db", "/data/jobs.db", "--no-browser"]
+CMD ["job-pipeline", "ui", "--no-browser"]

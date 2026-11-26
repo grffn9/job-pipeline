@@ -26,19 +26,25 @@ docker compose logs -f cloudflared
 ```
 
 The named `app-data` volume holds every account's files. Each allowed email is its own account
-with its own job database, prefs, survey, packets and run logs in `/data/profiles/<account>/`.
-The owner's account uses `/data/jobs.db` and `/data/applications` instead.
+with its own job database, prefs, survey, packets and run logs in `/data/profiles/<account>/`;
+every account is the same, yours included.
 
 To change membership, update both the Access policy and `ALLOWED_EMAILS`, then restart `app`.
-With more than one email, also set in `.env`:
 
-- `JOB_PIPELINE_OWNER`: your own email, so your account keeps the server's database
-  (`/data/jobs.db`). With one allowed email it is that one; with several and none named,
-  nobody's account uses it and the server says so when it starts.
-- `AI_ALLOWED_EMAILS`: who may use the server's claude or copilot login for Apply, scan's
-  classifier and the survey's drafts (comma-separated, or `*`). Unset, it is the owner alone,
-  so an invited friend never spends your AI plan unless you list them. Everyone else scans with
-  the regex prefilter only and can't start Apply.
+`AI_ALLOWED_EMAILS` says who may use the server's claude or copilot login for Apply, scan's
+classifier and the survey's drafts: comma-separated emails, or `*` for everyone signed in, which
+is the compose file's default. Everyone's AI use then counts against that one login's plan. To
+limit it, set a list in `.env`; anyone not on it scans with the regex prefilter only and can't
+start Apply.
+
+If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
+copy them into your account once, before it has jobs of its own:
+
+```sh
+docker compose exec app job-pipeline import-account you@example.com
+```
+
+The originals stay where they are; remove them once your account looks right.
 
 Packets download from the page (**Open**); nothing opens on the server.
 If the tunnel token leaks, rotate it in the Cloudflare tunnel dashboard, replace it in `.env`, and
