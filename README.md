@@ -297,7 +297,9 @@ questions, in order:
 1. **About you**: full name, contact email, and where you live: city, state (a US state name
    becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the
    background (`draft_commute`, a browsing AI); until they arrive, or if no AI can browse, your
-   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers.
+   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers. This
+   screen and the summary say whether the tiers are drafting, ready (with each tier's size) or
+   failed (with why), and **Try again** drafts them again without changing any answer.
 2. **Education**: college or university, major(s), and optional degree and graduation date.
 3. **Field or industry**: pick any number, or add your own.
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
@@ -747,4 +749,13 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 ```bash
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+```
+
+The browser tests (the `job-pipeline ui` page in `tests/test_ui.py`, and `apply --fill` in
+`tests/test_fill_browser.py`) run in the same `uv run pytest`. They drive headless Chrome, else
+Edge, else Playwright's own Chromium, and are skipped when none of them starts. Playwright comes
+with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
+
+```bash
+uv run playwright install chromium
 ```
