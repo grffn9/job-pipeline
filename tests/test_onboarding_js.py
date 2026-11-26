@@ -486,6 +486,62 @@ def test_priorities_have_no_not_interested_switch():
     assert not any(b["label"].startswith("Not interested") for b in shown["buttons"])
 
 
+BEFORE_COMPANIES = {i: ["x"] for i in IDS[: IDS.index("companies")]}
+
+
+def company(n: int, selected: bool = True, custom: bool = False) -> dict:
+    return {"name": f"Co{n}", "why": "", "type": "", "careers": "", "selected": selected,
+            "custom": custom}  # fmt: skip
+
+
+def companies_view(suggested: int, answer: list[dict] | None = None) -> dict:
+    view = survey_view(
+        BEFORE_COMPANIES | ({"companies": answer} if answer is not None else {}), at="companies"
+    )
+    drafted = [{k: v for k, v in company(n).items() if k in ("name", "why", "type", "careers")}
+               for n in range(suggested)]  # fmt: skip
+    view["suggested"] = {"basis": {}, "companies": drafted}
+    return view
+
+
+def test_the_company_slider_starts_at_how_many_suggestions_are_ticked():
+    answer = [company(n, selected=n < 4) for n in range(10)]
+    shown = run_survey({"*": companies_view(10, answer)}, [])
+    assert shown["sliders"] == [{"label": "Companies to search", "value": 4, "min": 0, "max": 10}]
+    assert "Companies to search: 4" in shown["text"].replace(" | ", "")
+
+
+def test_the_company_slider_ticks_the_top_suggestions_and_keeps_your_own():
+    answer = [company(n, selected=n % 2 == 0) for n in range(10)]
+    answer.append(company(99, selected=True, custom=True))
+    shown = run_survey({"*": companies_view(10, answer)}, ["slide:3", "submit"])
+    sent = sent_answer(shown)["value"]
+    assert [c["name"] for c in sent if c["selected"]] == ["Co0", "Co1", "Co2", "Co99"]
+    assert len(sent) == 11
+
+
+def test_the_company_slider_stops_at_100():
+    shown = run_survey({"*": companies_view(120)}, [])
+    (slider,) = shown["sliders"]
+    assert slider["max"] == 100
+    assert slider["value"] == 100
+
+
+def test_the_company_slider_follows_a_ticked_box():
+    answer = [company(n) for n in range(10)]
+    shown = run_survey({"*": companies_view(10, answer)}, ["toggle:2", "toggle:5"])
+    assert shown["sliders"][0]["value"] == 8
+    assert "8 of 10 selected" in shown["text"]
+
+
+def test_there_is_no_company_slider_without_suggestions():
+    answer = [company(n, custom=True) for n in range(3)]
+    view = companies_view(0, answer)
+    view["suggested"] = None
+    shown = run_survey({"*": view}, [])
+    assert shown["sliders"] == []
+
+
 # --- the job titles: picked, then put in priority order ---
 
 BEFORE_TITLES = {"personal": {"name": "Ada"}, "education": {}, "fields": ["AI / Machine Learning"]}
