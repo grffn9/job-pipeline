@@ -1,6 +1,6 @@
-"""job-pipeline ui: a web page with every command and the job table, spreadsheet-style, an
-Apply button per job that runs `job-pipeline apply <id>` in the background, and the setup survey
-(onboarding.py) that asks a new user what they are looking for.
+"""job-pipeline ui: a web page with the job table, spreadsheet-style, an Apply button per job
+that runs `job-pipeline apply <id>` in the background, and the setup survey (onboarding.py) that
+asks a new user what they are looking for.
 
 Each signed-in account works in its own Workspace (accounts.py says where its files are): its
 jobs, survey, apply and scan runs and packets. A request only ever reaches the Workspace of the
@@ -8,7 +8,6 @@ identity Cloudflare Access verified for it."""
 
 from __future__ import annotations
 
-import argparse
 import hmac
 import json
 import logging
@@ -38,66 +37,6 @@ from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
-
-# --- commands: what the page's Commands tab shows, read from the CLI's own parser ---
-
-
-def commands(parser: argparse.ArgumentParser, prefix: str = "") -> list[dict]:
-    """Every command the parser runs, nested ones by their full name ("prefs build-commute"),
-    with its help, description, usage and arguments, in the parser's order. Read from the
-    parser itself, so the page always matches the CLI."""
-    out: list[dict] = []
-    for action in parser._actions:
-        if not isinstance(action, argparse._SubParsersAction):
-            continue
-        helps = {a.dest: a.help or "" for a in action._choices_actions}
-        for name, sub in action.choices.items():
-            full = f"{prefix}{name}"
-            if any(isinstance(a, argparse._SubParsersAction) for a in sub._actions):
-                out += commands(sub, f"{full} ")  # a group: only its subcommands run
-                continue
-            out.append(
-                {
-                    "name": full,
-                    "help": helps.get(name, ""),
-                    "description": sub.description or "",
-                    "usage": _usage(sub),
-                    "example": f"uv run {parser.prog.split()[0]} {full}",
-                    "arguments": [_argument(a) for a in sub._actions if not _is_help(a)],
-                }
-            )
-    return out
-
-
-def _is_help(action: argparse.Action) -> bool:
-    return isinstance(action, argparse._HelpAction)
-
-
-def _usage(parser: argparse.ArgumentParser) -> str:
-    text = " ".join(parser.format_usage().split()).removeprefix("usage: ")
-    return text.replace(" [-h]", "")
-
-
-def _argument(action: argparse.Action) -> dict:
-    positional = not action.option_strings
-    takes_value = action.nargs != 0
-    metavar = action.metavar or (action.dest if positional else action.dest.upper())
-    long = [f for f in action.option_strings if f.startswith("--")]
-    default = action.default
-    if default is None or isinstance(default, bool) or default == argparse.SUPPRESS:
-        default = None  # a switch's False says nothing; 0 is still shown
-    elif not isinstance(default, (str, int, float, list)):
-        default = str(default)
-    return {
-        "name": metavar if positional else (long or action.option_strings)[0],
-        "flags": list(action.option_strings),
-        "positional": positional,
-        "metavar": str(metavar) if takes_value else "",
-        "help": action.help or "",
-        "default": default,
-        "choices": [str(c) for c in action.choices] if action.choices else None,
-    }
-
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
@@ -480,7 +419,6 @@ class Workspaces:
 class App:
     """What the server works from; `job-pipeline ui` builds it from its flags (tests from fakes)."""
 
-    commands: list[dict]
     workspace_for: Callable[[dict | None], Workspace]  # the signed-in account's Workspace
     suggest: Callable[[dict], list[dict]]  # survey.suggest_basis(answers) -> companies
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
@@ -591,8 +529,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/auth/me":
             self._json({"user": self._user(), "authenticated": True, "ai": self._ws().ai})
-        elif path == "/api/commands":
-            self._json({"commands": self.app.commands})
         elif path == "/api/jobs":
             self._json(self._jobs())
         elif path == "/api/runs":

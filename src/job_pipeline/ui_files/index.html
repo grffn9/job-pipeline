@@ -14,16 +14,16 @@
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
-      <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="false">
+      <!-- Jobs and Runs stay locked until the profile is set up: onboarding.js unlocks them. -->
+      <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="true">
         Profile <span class="count" id="setup-count"></span>
       </button>
-      <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="true">
+      <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false"
+              disabled title="Finish your profile first">
         Jobs <span class="count" id="jobs-count"></span>
       </button>
-      <button type="button" role="tab" id="tab-btn-commands" data-tab="commands" aria-selected="false">
-        Commands <span class="count" id="commands-count"></span>
-      </button>
-      <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false">
+      <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false"
+              disabled title="Finish your profile first">
         Runs <span class="count" id="runs-count"></span>
       </button>
     </nav>
@@ -37,7 +37,7 @@
   </div>
 
   <main>
-    <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup" hidden>
+    <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup">
       <div class="survey" id="survey">
         <div class="survey-progress">
           <div class="survey-bar" role="progressbar" aria-label="Setup progress" id="survey-bar"
@@ -50,7 +50,7 @@
       </div>
     </section>
 
-    <section class="tab" id="tab-jobs" role="tabpanel" aria-labelledby="tab-btn-jobs">
+    <section class="tab" id="tab-jobs" role="tabpanel" aria-labelledby="tab-btn-jobs" hidden>
       <div class="toolbar">
         <input type="search" id="search" placeholder="Filter every column…" aria-label="Filter jobs">
         <div class="chips" id="status-chips" role="group" aria-label="Status"></div>
@@ -86,13 +86,6 @@
         <span id="status-left"></span>
         <span class="apply-cmd" id="status-right"></span>
       </footer>
-    </section>
-
-    <section class="tab" id="tab-commands" role="tabpanel" aria-labelledby="tab-btn-commands" hidden>
-      <div class="commands">
-        <nav class="command-index" id="command-index" aria-label="Commands"></nav>
-        <div class="command-list" id="command-list"></div>
-      </div>
     </section>
 
     <section class="tab" id="tab-runs" role="tabpanel" aria-labelledby="tab-btn-runs" hidden>

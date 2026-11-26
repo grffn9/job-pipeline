@@ -1122,7 +1122,6 @@ def cmd_ui(args) -> int:
         )
 
     app = ui.App(
-        commands=ui.commands(build_parser()),
         workspace_for=ui.Workspaces(build),
         suggest=suggest,
         suggest_titles=lambda fields: llm.suggest_titles(fields, chain),

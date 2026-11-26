@@ -23,14 +23,15 @@ and builds per-job application packets (tailored resume and cover letter) for th
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
-- `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the command reference from
-  the argparse parser, the ranked job table, and Apply buttons that queue `job-pipeline apply`
-  processes. The page is `ui_files/` (no build step, no CDN); it must only set job data as text.
+- `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table and
+  Apply buttons that queue `job-pipeline apply` processes. The page is `ui_files/` (no build step,
+  no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs and
+  Runs stay locked until the profile survey is complete (`lockTabs` in `app.js`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; the
   owner keeps the server's configured paths) and decides who may use the server's AI login
   (`AI_ALLOWED_EMAILS`). Every ui request works only on `Handler._ws()`, the signed-in account's
   `ui.Workspace` (built in `cli._ui_workspace`); never reach another account's files.
-- Setup survey (the ui's Setup tab): `onboarding.py` defines the questions as data (`STEPS`),
+- Setup survey (the ui's Profile tab): `onboarding.py` defines the questions as data (`STEPS`),
   checks and saves each answer to `onboarding/answers.json` plus uploads (and the AI drafts:
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
   (`prefs_for_answers`) and the company-type mix (`company_mix`), and runs the background
