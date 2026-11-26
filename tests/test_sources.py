@@ -295,6 +295,57 @@ def test_greenhouse_source_reads_the_form():
     assert greenhouse.SOURCE.form is greenhouse.form
 
 
+GH_POSTING = {
+    **GH_DETAIL,
+    "title": "Forward Deployed Engineer ",
+    "absolute_url": "https://job-boards.greenhouse.io/anthropic/jobs/5456619008",
+    "location": {"name": "New York, NY"},
+    "content": "&lt;p&gt;Deploy &amp;amp; ship.&lt;/p&gt;",
+    "metadata": [{"name": "Location Type", "value": "Hybrid"}],
+}
+
+
+def test_greenhouse_reads_one_posting_and_its_form_in_one_request(monkeypatch):
+    fake = FakeHTTP(GH_POSTING)
+    monkeypatch.setattr(greenhouse, "get_json", fake)
+    found, fields = greenhouse.read_one(gh_job(), {"board": "anthropic"}, True)
+    assert fake.calls == [
+        (
+            "https://boards-api.greenhouse.io/v1/boards/anthropic/jobs/5456619008",
+            {"questions": "true", "pay_transparency": "true"},
+        )
+    ]  # the form's own request: the board's listing (several MB) isn't downloaded
+    assert found == Job(
+        "",
+        "Forward Deployed Engineer",
+        "https://job-boards.greenhouse.io/anthropic/jobs/5456619008",
+        location="New York, NY",
+        description="Deploy & ship.",
+        source="greenhouse",
+        job_id="gh:anthropic:5456619008",
+        workplace="hybrid",
+    )
+    assert fields == greenhouse.form(gh_job(), {"board": "anthropic"})
+
+
+def test_greenhouse_reads_one_posting_without_its_form_when_not_asked(monkeypatch):
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(GH_POSTING))
+    found, fields = greenhouse.read_one(gh_job(), {"board": "anthropic"}, False)
+    assert (found.title, fields) == ("Forward Deployed Engineer", None)
+
+
+def test_greenhouse_one_posting_that_is_gone_is_none(monkeypatch):
+    monkeypatch.setattr(greenhouse, "get_json", FakeHTTP(FetchError("HTTP 404")))
+    assert greenhouse.read_one(gh_job(), {"board": "anthropic"}, True) == (None, None)
+
+
+@pytest.mark.parametrize("source", [greenhouse.SOURCE, lever.SOURCE])
+def test_one_posting_reads_are_for_apply_only_so_scans_make_no_extra_requests(source):
+    # scan describes only through describe(): a board that lists its text needs none.
+    assert source.read_one is not None
+    assert source.describe is None
+
+
 @pytest.mark.parametrize(
     ("value", "workplace"),
     [("On-Site", "onsite"), ("Remote", "remote"), ("Hybrid (Travel-Required)", "hybrid"),
@@ -358,6 +409,42 @@ def test_lever_unspecified_fields_stay_empty(monkeypatch):
     monkeypatch.setattr(lever, "get_json", FakeHTTP([raw]))
     [job] = lever.fetch({"site": "palantir"}, [])
     assert (job.workplace, job.countries, job.pays) == ("", [], [])
+
+
+def lever_job():
+    return Job("Palantir", "FDE", "u", source="lever", job_id="lever:palantir:p1")
+
+
+def test_lever_reads_one_posting_from_its_own_endpoint(monkeypatch):
+    fake = FakeHTTP(lever_posting())
+    monkeypatch.setattr(lever, "get_json", fake)
+    found, fields = lever.read_one(lever_job(), {"site": "palantir"}, False)
+    assert fake.calls == [("https://api.lever.co/v0/postings/palantir/p1", {"mode": "json"})]
+    monkeypatch.setattr(lever, "get_json", FakeHTTP([lever_posting()]))
+    assert (found, fields) == (lever.fetch({"site": "palantir"}, [])[0], None)
+
+
+def test_lever_reads_one_posting_on_the_eu_host(monkeypatch):
+    fake = FakeHTTP(lever_posting())
+    monkeypatch.setattr(lever, "get_json", fake)
+    lever.read_one(Job("X", "FDE", "u", job_id="lever:x:p1"), {"site": "x", "region": "eu"}, False)
+    assert fake.calls[0][0] == "https://api.eu.lever.co/v0/postings/x/p1"
+
+
+def test_lever_reads_one_posting_and_its_form_from_the_apply_page(monkeypatch):
+    monkeypatch.setattr(lever, "get_json", FakeHTTP(lever_posting()))
+    pages = FakeHTTP(lever_page())
+    monkeypatch.setattr(lever, "get_text", pages)
+    found, fields = lever.read_one(lever_job(), {"site": "palantir"}, True)
+    assert found.title == "Forward Deployed Engineer"
+    assert fields == [Field("Resume", "file", True, "resume")]
+    assert pages.calls == [("https://jobs.lever.co/palantir/p1/apply", None)]
+
+
+@pytest.mark.parametrize("reply", [FetchError("HTTP 404"), {"ok": False}, []])
+def test_lever_one_posting_that_is_gone_is_none(monkeypatch, reply):
+    monkeypatch.setattr(lever, "get_json", FakeHTTP(reply))
+    assert lever.read_one(lever_job(), {"site": "palantir"}, False) == (None, None)
 
 
 # ---------------------------------------------------------------- workday

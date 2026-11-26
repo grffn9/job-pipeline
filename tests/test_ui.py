@@ -889,6 +889,10 @@ def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
             {"step": "personal", "value": BASICS})  # fmt: skip
     assert (accounts_site.suggest.calls, accounts_site.titles.calls,
             accounts_site.commute.calls) == ([], [], [])  # fmt: skip
+    status, _, data = as_user(accounts_site, b, "GET", "/api/onboarding/commute")
+    assert status == 200 and data["state"] == "unavailable" and "AI_ALLOWED_EMAILS" in data["error"]
+    status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/commute", {})
+    assert status == 403 and accounts_site.commute.calls == []
 
 
 def test_apply_past_the_daily_cap_is_refused_with_why(accounts_site):
@@ -1069,6 +1073,57 @@ def test_a_failed_commute_draft_is_kept_and_the_home_still_ranks_first(site):
                                "error": "no backend can browse"}  # fmt: skip
     rows = {r["id"]: r for r in call(site, "GET", "/api/jobs")[2]["jobs"]}
     assert rows[site.ids.ml]["where"] == "Boston, MA (A)"
+
+
+def test_the_commute_status_follows_the_draft_for_the_current_home(site):
+    held = []
+    site.app.background = held.append  # the draft waits until the test runs it
+    assert call(site, "GET", "/api/onboarding/commute")[2] == {
+        "state": "none", "home": "", "sizes": {}, "error": ""}  # fmt: skip
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    status, _, data = call(site, "GET", "/api/onboarding/commute")
+    assert status == 200 and (data["state"], data["home"]) == ("drafting", "Boston, MA")
+    held.pop()()
+    ready = call(site, "GET", "/api/onboarding/commute")[2]
+    assert ready == {"state": "ready", "home": "Boston, MA", "sizes": {"A": 2, "B": 1, "C": 0},
+                     "error": ""}  # fmt: skip
+
+
+def test_try_again_redrafts_a_failed_commute_without_changing_any_answer(site):
+    site.app.draft_commute = FakeCommute(error="no backend can browse")
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    failed = call(site, "GET", "/api/onboarding/commute")[2]
+    assert (failed["state"], failed["error"]) == ("failed", "no backend can browse")
+    answers = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))["answers"]
+    site.app.draft_commute = site.commute
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 202 and data["state"] == "ready" and data["sizes"]["A"] == 2
+    assert site.commute.calls == ["Boston, MA 02108"]
+    saved = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))
+    assert saved["answers"] == answers
+    assert saved["commute"]["tiers"]["B"] == ["Lowell, MA"] and saved["commute"]["error"] == ""
+
+
+def test_try_again_redrafts_tiers_already_drafted(site):
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert post(site, "/api/onboarding/commute", {})[0] == 202
+    assert site.commute.calls == ["Boston, MA 02108", "Boston, MA 02108"]
+
+
+def test_a_commute_draft_already_running_is_not_started_again(site):
+    held = []
+    site.app.background = held.append
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 202 and data["state"] == "drafting" and len(held) == 1
+
+
+def test_redrafting_the_commute_needs_a_home_and_the_pages_token(site):
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 409 and "basics" in data["error"]
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert call(site, "POST", "/api/onboarding/commute", {})[0] == 403
+    assert site.commute.calls == ["Boston, MA 02108"]
 
 
 def test_companies_wait_for_the_field_and_title_answers(site):
@@ -1315,6 +1370,8 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
     assert environ["JOB_PIPELINE_APPLICATIONS"] == str(folder / "applications")
     assert environ["JOB_PIPELINE_RUNS"] == str(folder / "runs")
     assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
+    # a finished survey fills this account's own prefs and applicant profile, no other
+    assert (ws.prefs_path, ws.applicant_path) == (folder / "prefs.yaml", folder / "applicant.yaml")
 
 
 def test_ui_logs_each_accounts_runs_in_its_own_folder(served, monkeypatch):
@@ -1557,3 +1614,196 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert "job-pipeline" not in note  # a user-facing page: no commands to run
     assert page.is_hidden("#banner")  # no error
     assert not new_site.missing.exists()
+
+
+# --- the Jobs tab in a browser: what the table shows and what its clicks do ---
+
+
+def jobs_page(site, browser):
+    """The page on a set-up profile, open on Jobs with the table drawn."""
+    set_up_profile(site)
+    page = open_page(browser, site)
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert shown_tabs(page) == ["tab-jobs"]
+    return page
+
+
+def row_ids(page) -> list[int]:
+    return [int(i) for i in page.eval_on_selector_all(
+        "#grid tbody tr[data-id]", "rows => rows.map(r => r.dataset.id)")]  # fmt: skip
+
+
+def column(page, key: str) -> list[str]:
+    return page.eval_on_selector_all(
+        f"#grid tbody td.c-{key}", "cells => cells.map(c => c.textContent)"
+    )
+
+
+def ranked_ids(site) -> list[int]:
+    return [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+def test_the_table_shows_every_job_in_rank_order(site, browser):
+    page = jobs_page(site, browser)
+    assert row_ids(page) == ranked_ids(site)
+    assert column(page, "rank") == [str(n) for n in range(1, len(ranked_ids(site)) + 1)]
+    assert page.inner_text("#status-left") == "6 of 6 jobs shown"
+
+
+def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):
+    page = jobs_page(site, browser)
+    ids = site.ids
+    by_title = [ids.uk, ids.ready, ids.gone, ids.fde, ids.fde2, ids.ml]  # A to Z
+    header = "#grid th:has(button.sort:text-is('{}'))"
+    page.click("#grid button.sort:text-is('Position')")
+    assert row_ids(page) == by_title
+    assert page.get_attribute(header.format("Position ▲"), "aria-sort") == "ascending"
+    page.click("#grid button.sort:text-is('Position ▲')")
+    assert row_ids(page) == by_title[::-1]
+    assert page.get_attribute(header.format("Position ▼"), "aria-sort") == "descending"
+    page.click("#grid button.sort:text-is('Position ▼')")
+    assert row_ids(page) == ranked_ids(site)
+    assert page.get_attribute(header.format("Position"), "aria-sort") == "none"
+
+
+def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
+    page = jobs_page(site, browser)
+    chips = "#status-chips button"
+    assert page.eval_on_selector_all(chips, "bs => bs.map(b => b.textContent)") == [
+        "All 6", "new 3", "ready 2", "applied 1"]  # fmt: skip
+    page.click(f"{chips}:text-is('ready 2')")
+    assert row_ids(page) == [i for i in ranked_ids(site) if i in (site.ids.ready, site.ids.gone)]
+    assert page.get_attribute(f"{chips}:text-is('ready 2')", "aria-pressed") == "true"
+    page.click(f"{chips}:text-is('applied 1')")  # a second status adds to the first
+    assert sorted(row_ids(page)) == sorted([site.ids.ready, site.ids.gone, site.ids.uk])
+    assert page.inner_text("#status-left") == "3 of 6 jobs shown"
+    page.click(f"{chips}:text-is('All 6')")
+    assert row_ids(page) == ranked_ids(site)
+    assert page.get_attribute(f"{chips}:text-is('ready 2')", "aria-pressed") == "false"
+
+
+def test_hiding_a_column_drops_it_from_the_table_and_is_remembered(site, browser):
+    page = jobs_page(site, browser)
+    assert len(column(page, "company")) == 6
+    page.click("#columns-menu summary")
+    page.uncheck("#column-toggles label:has-text('Company') input")
+    assert column(page, "company") == []
+    assert page.locator("#grid button.sort:text-is('Company')").count() == 0
+    assert page.inner_text("#status-left") == "6 of 6 jobs shown · 1 column hidden"
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert column(page, "company") == [] and len(column(page, "title")) == 6
+    page.click("#columns-menu summary")
+    page.click("#columns-all")
+    assert len(column(page, "company")) == 6
+
+
+def test_clicking_a_cell_shows_all_of_it_in_the_formula_bar(site, browser):
+    page = jobs_page(site, browser)
+    assert page.inner_text("#cell-ref") == "—"
+    ml = site.ids.ml
+    row = ranked_ids(site).index(ml) + 1
+    page.click(f"#grid tr[data-id='{ml}'] td.c-notes")
+    notes = [c["key"] for c in ui.COLUMNS].index("notes")
+    assert page.inner_text("#cell-ref") == f"{chr(65 + notes)}{row} · #{ml} Notes"
+    assert page.inner_text("#cell-value") == "met them at a fair"
+    assert page.get_attribute(f"#grid tr[data-id='{ml}'] td.c-notes", "class") == "c-notes sel"
+    page.keyboard.press("ArrowLeft")  # the arrow keys move the selected cell, as in a sheet
+    assert page.inner_text("#cell-ref") == f"{chr(64 + notes)}{row} · #{ml} Interview"
+    assert page.locator("#grid td.sel").count() == 1
+
+
+def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browser):
+    page = jobs_page(site, browser)
+    ids = site.ids
+    page.check(f"#grid input[data-id='{ids.ml}']")
+    page.check(f"#grid input[data-id='{ids.fde}']")
+    assert page.inner_text("#apply-selected") == "Apply to 2 jobs"
+    assert page.is_disabled(f"#grid input[data-id='{ids.ready}']")  # only new jobs are built
+    page.once("dialog", lambda d: d.dismiss())  # Cancel on the confirm: nothing starts
+    page.click("#apply-selected")
+    assert site.launch.calls == [] and site.ws.runs.snapshot() == []
+    site.launch.release.clear()  # hold the run so the page can show it building
+    page.once("dialog", lambda d: d.accept())
+    page.click("#apply-selected")
+    page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge")
+    in_rank = [str(i) for i in ranked_ids(site) if i in (ids.ml, ids.fde)]
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    wait_for(lambda: site.launch.calls)  # the run starts in its own thread
+    assert site.launch.calls == [["apply", *in_rank, *tail]]
+    assert page.is_disabled("#apply-selected")  # the picked jobs are building
+    site.launch.release.set()
+    page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge", state="detached", timeout=10000)
+    page.click("#tab-btn-runs")
+    assert "Done" in page.inner_text("#run-list .run")
+    page.click("#tab-btn-jobs")
+    page.once("dialog", lambda d: d.accept())
+    page.click(f"#grid tr[data-id='{ids.fde2}'] button.apply")  # one row's own Apply
+    wait_for(lambda: len(site.launch.calls) == 2)
+    assert site.launch.calls[-1] == ["apply", str(ids.fde2), *tail]
+
+
+def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
+    title = '<img src=x onerror="window.injected = 1"><b>Bold</b> Engineer'
+    with JobDB(site.db_path) as db:
+        hostile = insert(db, title=title, url="javascript:window.injected = 2", notes=title)
+    page = jobs_page(site, browser)
+    row = f"#grid tr[data-id='{hostile}']"
+    assert page.inner_text(f"{row} td.c-title") == title
+    assert page.inner_text(f"{row} td.c-notes") == title
+    assert page.locator("#grid img, #grid b").count() == 0
+    assert page.locator(f"{row} a").count() == 0  # not a web link: never a link
+    page.click(f"{row} td.c-notes")
+    assert page.inner_text("#cell-value") == title
+    assert page.locator(".formula-bar img").count() == 0
+    assert page.evaluate("() => window.injected") is None
+
+
+# --- finishing the survey fills the account's prefs and applicant profile ---
+
+
+def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
+    from job_pipeline import applicant
+    from job_pipeline.prefs import load_prefs
+
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.applicant_path = site.tmp_path / "applicant.yaml"
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    status, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    assert status == 200 and view["complete"]
+    assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
+    assert "Benefits" in view["profile_sync"]["unused"]
+    prefs = load_prefs(site.ws.prefs_path)
+    assert (prefs.home, prefs.rank) == ("Boston, MA", ("comp", "location", "fde"))
+    person = applicant.load(site.ws.applicant_path)
+    assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)
+
+
+def test_a_prefs_file_with_its_own_values_is_kept_and_the_page_is_told(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.prefs_path.write_text("home: Arden, ME\n", encoding="utf-8")
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    synced = view["profile_sync"]
+    assert synced["held"] == ["prefs.yaml"] and synced["written"] == []
+    assert {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
+            "conflict": True} in synced["changes"]  # fmt: skip
+    assert site.ws.prefs_path.read_text(encoding="utf-8") == "home: Arden, ME\n"
+
+
+def test_an_unfinished_survey_writes_no_prefs(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert "profile_sync" not in view
+    assert not site.ws.prefs_path.exists()
+
+
+def test_commute_tiers_drafted_after_the_survey_reach_the_prefs_file(site):
+    from job_pipeline.prefs import load_prefs
+
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    set_up_profile(site)
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})  # drafts tiers
+    assert load_prefs(site.ws.prefs_path).tier_of("Lowell, MA") == "B"

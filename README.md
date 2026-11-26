@@ -162,6 +162,7 @@ uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
+uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
 
 uv run job-pipeline ui                         # every job and command in a web page, Apply buttons
 ```
@@ -303,7 +304,9 @@ questions, in order:
 1. **About you**: full name, contact email, and where you live: city, state (a US state name
    becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the
    background (`draft_commute`, a browsing AI); until they arrive, or if no AI can browse, your
-   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers.
+   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers. This
+   screen and the summary say whether the tiers are drafting, ready (with each tier's size) or
+   failed (with why), and **Try again** drafts them again without changing any answer.
 2. **Education**: college or university, major(s), and optional degree and graduation date.
 3. **Field or industry**: pick any number, or add your own.
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
@@ -335,6 +338,32 @@ matching postings are added to the job table. Your pay and location priorities d
 supported ranking keys; the uploaded resume (and optional cover-letter template) become the
 sources for packets started from the page, together with your other Profile answers as prompt
 context. Companies still need a matching `sources.yaml` entry to be scanned.
+
+Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
+any answer after that, or commute tiers drafted later, updates them):
+
+- `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, and `rank`
+  from your priorities: pay is `comp`, location and commute is `location`, in your order, ahead
+  of whatever the file already ranks (`fde` by default). Benefits, career growth, work-life
+  balance, mission, job security, and team and culture stay in your answers, but no ranking
+  uses them yet; the summary lists them.
+- `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
+  links you gave, and the work-authorization questions you answered yes or no.
+
+Every other key and comment in those files stays. A value you wrote yourself that your answers
+would change is kept, and that file is left as it is; the summary says which values. Values the
+survey wrote earlier are updated freely. To do the same from the command line, or to replace
+your own values:
+
+```sh
+uv run job-pipeline prefs from-survey --email you@example.com --dry-run   # what would change
+uv run job-pipeline prefs from-survey --email you@example.com --force     # replace your values too
+uv run job-pipeline prefs from-survey --survey path/to/onboarding --prefs prefs.yaml
+```
+
+`--email` uses that account's own files; `--survey` reads a survey folder into the prefs file and
+applicant profile you name (by default `JOB_PIPELINE_PREFS` / `prefs.yaml` and
+`JOB_PIPELINE_APPLICANT` / `applicant.yaml`). It exits 1 when a file was held.
 
 Each answer is checked by the server and saved in the signed-in account's own folder, as
 `profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
@@ -432,6 +461,15 @@ don't cover. `answers.md` has each question with its help text, its draft ready 
 the draft's length counted against any word or character limit the question states. Without
 `--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
 defaults to today).
+
+When only the essay run fails (a timeout, an agent error, no answers saved), the resume and
+letter that passed their checks stay in the packet folder, and `job-pipeline apply <id>
+--essays-only` drafts just the answers for them, without running the resume and letter again.
+It works on a `ready` packet too, moving only its last `answers.md` and `notes.md` to `old-N/`.
+It reuses only the documents the job's last build checked (recorded in the packet's
+`.checked.json`), never one left from an older attempt; it re-reads the posting, so the AI-rule
+check, `notes.md` and `answers.md` come out as in a full `--essays` build. Packets built before
+this record existed need `--rebuild --essays` once.
 
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
 `tailor-resume` and `cover-letter`), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
@@ -713,4 +751,13 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 ```bash
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+```
+
+The browser tests (the `job-pipeline ui` page in `tests/test_ui.py`, and `apply --fill` in
+`tests/test_fill_browser.py`) run in the same `uv run pytest`. They drive headless Chrome, else
+Edge, else Playwright's own Chromium, and are skipped when none of them starts. Playwright comes
+with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
+
+```bash
+uv run playwright install chromium
 ```
