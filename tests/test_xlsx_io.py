@@ -842,3 +842,20 @@ def test_export_shows_the_culture_label_and_blank_for_no_signal(tmp_path):
     with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
         got = {r["Company"]: r["Culture"] for r in csv.DictReader(f)}
     assert got == {"Acme": "good signs", "Beta": "warning signs", "Cora": ""}
+
+
+def test_export_shows_the_survey_title_each_job_fits(tmp_path):
+    import csv
+
+    from job_pipeline.models import Job
+    from job_pipeline.prefs import Prefs
+    from job_pipeline.xlsx_io import export
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([Job("Acme", "Senior AI Engineer", "https://a/1"), Job("Beta", "Analyst", "u")],
+               "2026-11-14")  # fmt: skip
+        rows = db.list()
+    export(rows, tmp_path / "out.csv", Prefs(titles=("Research Engineer", "AI Engineer")))
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        got = {r["Company"]: r["Title Fit"] for r in csv.DictReader(f)}
+    assert got == {"Acme": "AI Engineer", "Beta": ""}

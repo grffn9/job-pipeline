@@ -179,6 +179,7 @@ function sortValue(job, key) {
   if (key === "essays") return job.form_read ? job.essays : null;
   if (key === "benefits") return job.benefits || null; // no signal sorts last, like blank text
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
+  if (key === "title_fit") return job.title_fit_sort ?? null; // your title order, not A to Z
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
   return text === "" ? null : text.toLowerCase();

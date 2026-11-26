@@ -1,5 +1,5 @@
-"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture), shared by
-scan and list."""
+"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, title),
+shared by scan and list."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import re
 from . import benefits, culture, dedup, location
 from .comp import Pay
 from .db import norm, parse_date
+from .match import Target
 from .models import CATEGORIES, Job
 from .prefs import Prefs
 
@@ -155,6 +156,18 @@ def _pay(rec: dict) -> Pay | None:
     return pay
 
 
+def title_fit(rec: dict, titles: tuple[str, ...]) -> int:
+    """Which of titles (most wanted first) the row fits, as its index; len(titles) for none.
+
+    A row fits the title the AI classified it as (its category names one of titles) and the
+    first title whose every word is in the posting's title, whichever is wanted more."""
+    by_name = {t.lower(): i for i, t in enumerate(titles)}
+    fits = [by_name.get(str(rec.get("category") or "").strip().lower(), len(titles))]
+    if hit := Target(titles).title_match(str(rec.get("title") or "")):
+        fits.append(titles.index(hit))
+    return min(fits)
+
+
 def sort_key(rec: dict, prefs: Prefs) -> tuple:
     """Lower is better: each prefs.rank key in order, then company, title and id."""
     parts: list = []
@@ -173,6 +186,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-(_benefits(rec) or NEUTRAL_BENEFITS))
         elif key == "culture":  # no signal (0) ranks with the ordinary postings
             parts.append(-(culture.read(rec.get("culture")) or culture.NEUTRAL))
+        elif key == "title":  # no titles: every row ties
+            parts.append(title_fit(rec, prefs.titles))
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 
@@ -215,11 +230,14 @@ def similar_to(rows: list[dict]) -> dict[int, int]:
 
 
 def summary(rec: dict, prefs: Prefs) -> dict:
-    """What a listing shows: where (the winning place, or the bucket), pay and effort."""
+    """What a listing shows: where (the winning place, or the bucket), pay, effort and the
+    prefs title the job fits ("" for none)."""
     best = verdict(rec, prefs)
     pay = _pay(rec)
+    fit = title_fit(rec, prefs.titles)
     return {
         "where": best.reason or best.bucket,
         "pay": f"${int(pay.annual_min / 1000 + 0.5)}K" if pay else "",
         "effort": _effort(rec),
+        "title_fit": prefs.titles[fit] if fit < len(prefs.titles) else "",
     }

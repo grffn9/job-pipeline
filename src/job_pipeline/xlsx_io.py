@@ -436,6 +436,7 @@ def import_xlsx(path: Path, db: JobDB, delete: bool = False) -> ImportResult:
 EXPORT_COLUMNS = [
     ("ID", "id"),
     ("Position", "title"),
+    ("Title Fit", "title_fit"),  # the prefs job title the posting fits; blank = none
     ("Company", "company"),
     ("Link to Application", "url"),
     ("How did you learn about this position?", "learned_via"),
@@ -466,7 +467,7 @@ EXPORT_COLUMNS = [
 DATE_FIELDS = {"deadline", "submitted", "interview", "scan_date"}
 
 
-SUMMARY_FIELDS = {"where", "pay", "effort"}  # from rank.summary, not stored
+SUMMARY_FIELDS = {"where", "pay", "effort", "title_fit"}  # from rank.summary, not stored
 
 
 def _cell(rec: dict, field: str, summary: dict):

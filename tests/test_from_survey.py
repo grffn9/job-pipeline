@@ -8,7 +8,8 @@ from job_pipeline.onboarding import Onboarding
 from job_pipeline.prefs import load_prefs
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
-PRIORITIES = ["pay", "benefits", "location", "growth", "balance", "mission", "stability", "culture"]
+PRIORITIES = ["pay", "benefits", "location", "growth", "balance", "mission", "stability", "culture",
+              "titles"]  # fmt: skip
 LINKS = {"linkedin": "https://www.linkedin.com/in/ada", "portfolio": "", "github": "",
          "website": "https://ada.dev"}  # fmt: skip
 AUTH = {"authorized": True, "sponsorship": None}
@@ -51,12 +52,21 @@ def test_a_new_prefs_file_gets_the_home_commute_and_rank_from_the_survey(files):
         "benefits",
         "location",
         "culture",
+        "title",
         "fde",
     )  # survey order, then as today
     assert p.commute == (
         ("A", ("Boston, MA", "Cambridge, MA")), ("B", ("Lowell, MA",))
     )  # fmt: skip
     assert changes(result, prefs)["home"] == (None, "Boston, MA")
+
+
+def test_prefs_get_the_survey_job_titles_in_priority_order(files):
+    store, prefs, _ = files
+    store.answer("titles", ["Research Engineer", "AI Engineer"])
+    result = sync(files)
+    assert load_prefs(prefs).titles == ("Research Engineer", "AI Engineer")
+    assert changes(result, prefs)["titles"] == (None, ["Research Engineer", "AI Engineer"])
 
 
 def test_priorities_with_no_rank_key_are_listed_as_not_used_yet(files):
@@ -115,7 +125,7 @@ def test_existing_prefs_keep_their_other_keys_and_comments(files):
     text = prefs.read_text(encoding="utf-8")
     assert "# my prefs" in text and "# no active-clearance jobs" in text
     p = load_prefs(prefs)
-    assert p.rank == ("comp", "benefits", "location", "culture", "fde", "effort")
+    assert p.rank == ("comp", "benefits", "location", "culture", "title", "fde", "effort")
     assert p.drop_active_clearance is True
 
 
@@ -179,11 +189,13 @@ def test_values_the_survey_wrote_are_updated_when_the_answers_change(files):
     store, prefs, person = files
     sync(files)
     store.answer("personal", BASICS | {"city": "Austin", "state": "TX", "email": "a@b.co"})
-    store.answer("priorities", ["location", "pay", *PRIORITIES[1:2], *PRIORITIES[3:]])
+    store.answer("priorities", ["location", "pay", "titles", *PRIORITIES[1:2], *PRIORITIES[3:-1]])
     result = sync(files)
     assert result.conflicts == [] and sorted(result.written) == sorted([prefs, person])
     p = load_prefs(prefs)
-    assert (p.home, p.rank) == ("Austin, TX", ("location", "comp", "benefits", "culture", "fde"))
+    assert (p.home, p.rank) == (
+        "Austin, TX", ("location", "comp", "title", "benefits", "culture", "fde"),
+    )  # fmt: skip
     assert p.commute == (("A", ("Austin, TX",)),)
     assert applicant.load(person).email == "a@b.co"
 

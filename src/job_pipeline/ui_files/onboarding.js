@@ -109,6 +109,81 @@
     });
   }
 
+  // A list put in order by dragging an item or with its ↑ and ↓ buttons: the rank steps and
+  // the job titles' priority order. draw(items) shows items ({label, num, off, extra}); a move
+  // calls onMove(from, to), which reorders and draws again.
+  function orderList(ariaLabel, onMove) {
+    const list = el("ol", { class: "rank-list", "aria-label": ariaLabel });
+    let dragging = null;
+    let moves = []; // each drawn item's {up, down} buttons, to keep focus on a moved item
+
+    function focusMoved(to, dir) {
+      const buttons = moves[to];
+      if (!buttons) return;
+      const button = buttons[dir];
+      (button.disabled ? buttons[dir === "up" ? "down" : "up"] : button).focus();
+    }
+
+    function draw(items) {
+      moves = [];
+      list.replaceChildren(
+        ...items.map((it, i) => {
+          const button = (dir, to, text) =>
+            el("button", {
+              type: "button",
+              class: "rank-move",
+              "data-dir": dir,
+              "aria-label": `Move ${it.label} ${dir}`,
+              disabled: to < 0 || to >= items.length,
+              text,
+              onclick: () => {
+                onMove(i, to);
+                focusMoved(to, dir);
+              },
+            });
+          const buttons = { up: button("up", i - 1, "↑"), down: button("down", i + 1, "↓") };
+          moves.push(buttons);
+          const item = el(
+            "li",
+            {
+              class: it.off ? "rank-item off" : "rank-item",
+              draggable: "true",
+              ondragstart: (e) => {
+                dragging = i;
+                item.classList.add("dragging");
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", it.label);
+              },
+              ondragend: () => {
+                dragging = null;
+                item.classList.remove("dragging");
+              },
+              ondragover: (e) => {
+                e.preventDefault();
+                item.classList.add("over");
+              },
+              ondragleave: () => item.classList.remove("over"),
+              ondrop: (e) => {
+                e.preventDefault();
+                item.classList.remove("over");
+                if (dragging !== null && dragging !== i) onMove(dragging, i);
+              },
+            },
+            el("span", { class: "rank-handle", "aria-hidden": "true", text: "⠿" }),
+            el("span", { class: "rank-num", text: it.num }),
+            el("span", { class: "rank-label", text: it.label }),
+            it.extra || null,
+            buttons.up,
+            buttons.down,
+          );
+          return item;
+        }),
+      );
+    }
+
+    return { list, draw };
+  }
+
   // --- the screens, one per kind of question ---
 
   function multiScreen(step, answer) {
@@ -118,6 +193,16 @@
     let draftError = "";
     const has = (x) => chosen.some((c) => same(c, x));
     const box = el("div", { class: "multi" });
+    // An ordered step (the job titles) keeps its picks in the person's order, most wanted first.
+    const orderBox = el("div", { class: "pick-order" });
+    const picks = step.ordered
+      ? orderList(`${step.label}, the one you want most first`, (from, to) => {
+          if (to < 0 || to >= chosen.length || from === to) return;
+          const [item] = chosen.splice(from, 1);
+          chosen.splice(to, 0, item);
+          drawOrder();
+        })
+      : null;
     const fields = () => survey.answers.fields || [];
     const titlesOf = (f) => step.suggestions[f] || survey.titlesSuggested[f] || [];
     const fromFields = () => (step.suggestions ? fields().flatMap(titlesOf) : []);
@@ -144,10 +229,27 @@
       return [...base, ...chosen].filter((o) => !seen.has(o.toLowerCase()) && seen.add(o.toLowerCase()));
     }
 
+    function drawOrder() {
+      if (!picks) return;
+      if (chosen.length < 2) {
+        orderBox.replaceChildren(); // nothing to put in order yet
+        return;
+      }
+      picks.draw(chosen.map((c, i) => ({ label: c, num: String(i + 1) })));
+      orderBox.replaceChildren(
+        el("p", {
+          class: "order-hint",
+          text: "Your order: drag a title or use the arrows, the one you want most first.",
+        }),
+        picks.list,
+      );
+    }
+
     function toggle(button, value) {
       if (has(value)) chosen = chosen.filter((c) => !same(c, value));
       else chosen.push(value);
       button.setAttribute("aria-pressed", String(has(value)));
+      drawOrder();
       refreshNext();
     }
 
@@ -216,7 +318,8 @@
               el("button", { type: "button", text: "Try again", onclick: draftTitles }),
             )
           : null;
-      fill(box, status, chips, more, custom);
+      fill(box, status, chips, more, custom, picks ? orderBox : null);
+      drawOrder();
     }
 
     if (undrafted().length) setTimeout(draftTitles, 0); // a field the person added: ask the AI
@@ -606,29 +709,28 @@
     const labels = Object.fromEntries(step.options.map((o) => [o.value, o.label]));
     const values = step.options.map((o) => o.value);
     // A step with a min lets options be switched off ("not interested"): its answer lists only
-    // the ones left on, so an older answer that lists every option means all on.
+    // the ones left on, so an older answer that lists every option means all on. A step without
+    // one ranks every option: an answer saved before an option was asked keeps its order, with
+    // the newer option after it.
     const canLeaveOut = step.min !== undefined;
     const fits =
       Array.isArray(answer) &&
+      answer.length > 0 &&
       answer.every((v) => v in labels) &&
       new Set(answer).size === answer.length &&
-      (canLeaveOut ? answer.length >= step.min : answer.length === values.length);
-    let order = fits ? [...answer, ...values.filter((v) => !answer.includes(v))] : values;
-    const off = new Set(fits ? values.filter((v) => !answer.includes(v)) : []);
+      (!canLeaveOut || answer.length >= step.min);
+    const order = fits ? [...answer, ...values.filter((v) => !answer.includes(v))] : values;
+    const off = new Set(fits && canLeaveOut ? values.filter((v) => !answer.includes(v)) : []);
     const kept = () => order.filter((v) => !off.has(v));
     let toggles = {}; // value -> its "not interested" switch, as last drawn
-    let dragging = null;
-    const list = el("ol", { class: "rank-list", "aria-label": `${step.label}, most important first` });
+    const ranked = orderList(`${step.label}, most important first`, move);
+    const list = ranked.list;
 
-    function move(from, to, focus) {
+    function move(from, to) {
       if (to < 0 || to >= order.length || from === to) return;
       const [item] = order.splice(from, 1);
       order.splice(to, 0, item);
       draw();
-      if (focus) {
-        const button = list.children[to].querySelector(`.rank-move[data-dir="${focus}"]`);
-        (button && !button.disabled ? button : list.children[to].querySelector(".rank-move:not(:disabled)")).focus();
-      }
     }
 
     function toggle(value) {
@@ -641,39 +743,14 @@
     function draw() {
       const onList = kept();
       toggles = {};
-      list.replaceChildren(
-        ...order.map((value, i) => {
+      ranked.draw(
+        order.map((value) => {
           const isOff = off.has(value);
-          const item = el(
-            "li",
-            {
-              class: isOff ? "rank-item off" : "rank-item",
-              draggable: "true",
-              ondragstart: (e) => {
-                dragging = i;
-                item.classList.add("dragging");
-                e.dataTransfer.effectAllowed = "move";
-                e.dataTransfer.setData("text/plain", labels[value]);
-              },
-              ondragend: () => {
-                dragging = null;
-                item.classList.remove("dragging");
-              },
-              ondragover: (e) => {
-                e.preventDefault();
-                item.classList.add("over");
-              },
-              ondragleave: () => item.classList.remove("over"),
-              ondrop: (e) => {
-                e.preventDefault();
-                item.classList.remove("over");
-                if (dragging !== null) move(dragging, i);
-              },
-            },
-            el("span", { class: "rank-handle", "aria-hidden": "true", text: "⠿" }),
-            el("span", { class: "rank-num", text: isOff ? "–" : String(onList.indexOf(value) + 1) }),
-            el("span", { class: "rank-label", text: labels[value] }),
-            canLeaveOut
+          return {
+            label: labels[value],
+            num: isOff ? "–" : String(onList.indexOf(value) + 1),
+            off: isOff,
+            extra: canLeaveOut
               ? (toggles[value] = el("button", {
                   type: "button",
                   class: "rank-toggle",
@@ -684,26 +761,7 @@
                   onclick: () => toggle(value),
                 }))
               : null,
-            el("button", {
-              type: "button",
-              class: "rank-move",
-              "data-dir": "up",
-              "aria-label": `Move ${labels[value]} up`,
-              disabled: i === 0,
-              text: "↑",
-              onclick: () => move(i, i - 1, "up"),
-            }),
-            el("button", {
-              type: "button",
-              class: "rank-move",
-              "data-dir": "down",
-              "aria-label": `Move ${labels[value]} down`,
-              disabled: i === order.length - 1,
-              text: "↓",
-              onclick: () => move(i, i + 1, "down"),
-            }),
-          );
-          return item;
+          };
         }),
       );
     }

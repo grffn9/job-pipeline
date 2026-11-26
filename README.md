@@ -191,8 +191,9 @@ Filtered out 12: 11 no location in US, 1 active clearance required
 where "where" is the place that ranks the job best and its commute tier (or `remote`,
 `unknown`, `other`), and `· similar to #12` marks a job whose title is close to a better-ranked
 one at the same company (it is only marked, never hidden), and `· packet <folder>` a job whose
-application packet `apply` built. `export` adds Where, Pay, Workplace, Clearance, Effort,
-Essays (blank when the form wasn't read), Packet and Variants columns.
+application packet `apply` built. `export` adds Title Fit (the prefs `titles` entry the job
+fits), Where, Pay, Workplace, Clearance, Effort, Essays (blank when the form wasn't read), Packet
+and Variants columns.
 
 The database lives in the project folder (`jobs.db`, or `JOB_PIPELINE_DB`; a relative path is
 relative to the project, `--db` to the current folder). Before the first change each day
@@ -227,8 +228,9 @@ The page has three tabs:
   Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
   stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
-  stored property as a column (status, category, where, pay, effort, benefits, culture,
-  materials, essays, locations, variants, notes, …). Click a header to sort (Where sorts by how
+  stored property as a column (status, category, title fit, where, pay, effort, benefits,
+  culture, materials, essays, locations, variants, notes, …). Click a header to sort (Title fit
+  sorts by your job title order, Where by how
   well the place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by status, hide jobs your
   prefs filter out, and show or hide columns. Click a cell to read all of it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
@@ -334,7 +336,9 @@ questions, in order:
 2. **Education**: college or university, major(s), and optional degree and graduation date.
 3. **Field or industry**: pick any number, or add your own.
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
-   field, and titles an AI drafts (once, no web) for a field you added; add any title.
+   field, and titles an AI drafts (once, no web) for a field you added; add any title. Then put
+   the titles you picked in order (drag them, or use the arrows), the one you want most first:
+   the job title fit priority ranks jobs by this order.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
    nonprofit employers into your order, and switch off any you're not interested in (at least
    one stays on).
@@ -357,7 +361,8 @@ questions, in order:
     answer on each form (the same answers `applicant.yaml` takes).
 14. **Anything else**: free text, such as a clearance, languages or companies to avoid.
 15. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
-    job security, and team and culture into your order.
+    job security, team and culture, and job title fit into your order. A priorities answer
+    saved before job title fit was asked keeps its order, with job title fit last.
 
 While you rank your priorities, the companies you kept are scanned in the background and their
 matching postings are added to the job table; each company's row shows how many jobs it added,
@@ -365,8 +370,8 @@ or why it was skipped or failed. The scan looks for your job titles (in any word
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
 them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
 page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
-titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits and
-team and culture priorities determine the supported ranking keys; the uploaded resume (and optional cover-letter
+titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits,
+team and culture, and job title fit priorities determine the supported ranking keys; the uploaded resume (and optional cover-letter
 template) become the sources for packets started from the page, together with your other Profile
 answers as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a
 `.pdf`, `.md` or `.txt` one is its content. Each letter follows your cover letter template. If
@@ -388,10 +393,10 @@ was found and how many jobs it gave, or why none was found.
 Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
 any answer after that, or commute tiers drafted later, updates them):
 
-- `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, and `rank`
-  from your priorities: pay is `comp`, location and commute is `location`, benefits is
-  `benefits`, team and culture is `culture`, in your order, ahead of whatever the file already
-  ranks (`fde` by default). Career growth, work-life balance, mission and job security stay in
+- `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, `titles`
+  from your job titles in your order, and `rank` from your priorities: pay is `comp`, location
+  and commute is `location`, benefits is `benefits`, team and culture is `culture`, job title
+  fit is `title`, in your order, ahead of whatever the file already ranks (`fde` by default). Career growth, work-life balance, mission and job security stay in
   your answers, but no ranking uses them yet; the summary lists them. `filters.workplace` gets the
   ways of working you picked, so jobs known to be only another kind are filtered out.
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
@@ -694,6 +699,7 @@ filters:
   active_clearance: true   # drop jobs that need an active security clearance at start
   workplace: [remote, hybrid]   # drop jobs known to be only other ways of working (empty: no filter)
 rank: [location, fde, comp, effort]   # default: [fde]
+titles: [Research Engineer, AI Engineer]   # job titles you want, most wanted first (for `title`)
 comp_band: 10000           # pay in the same $10K band counts as equal
 apply:                     # prompts `job-pipeline apply` runs, by name (these are the defaults)
   resume_prompt: tailor-resume
@@ -734,6 +740,11 @@ want; a job whose workplace isn't known is kept.
   signs ("work hard, play hard", "like a family", always on call, long hours). A posting that
   says nothing, or one scanned with the AI off (`--llm none`), has no culture signal and ranks
   with the ordinary ones, not last.
+- `title`: jobs whose title fits a higher entry in `titles` first, then jobs that fit none. A
+  job fits the title the AI classifier matched it to (its category, when scanned for your
+  survey's titles) and the first title whose every word is in the posting's title, in any
+  order ("Engineer, Machine Learning" fits Machine Learning Engineer), whichever you want
+  more. With no `titles`, every job ties and the next key decides.
 
 Changing prefs re-orders `list` and `export` straight away, without a rescan. Filters apply
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
