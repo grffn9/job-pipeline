@@ -8,9 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, apply, cli, llm, onboarding, ui
+from job_pipeline import accounts, apply, cli, llm, onboarding, scan, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
+from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
+from job_pipeline.sources import Source
 
 SECRET = "u0ROuRSRJKBDyfD0kfXzb6k3yVxkFyTA3B8D7RKyQ4M="  # a Fernet key, made for these tests
 API_KEY = "sk-ant-api03-" + "k" * 40
@@ -375,8 +377,8 @@ def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
     assert [j["id"] for j in data["jobs"]] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml,
                                                ids.uk]  # fmt: skip
     assert data["statuses"] == ["new", "ready", "applied", "interviewing", "offer", "rejected"]
-    assert data["apply_command"] == f"job-pipeline apply ID --db {site.db_path} --llm claude"
-    assert data["database"] == str(site.db_path)
+    # The page is user-facing: no command line or server file path to show.
+    assert "apply_command" not in data and "database" not in data
 
 
 def test_jobs_api_reports_a_database_problem(site):
@@ -703,7 +705,6 @@ def test_each_account_sees_only_its_own_jobs(accounts_site):
     b = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]
     assert [j["title"] for j in a["jobs"]] == ["Job for a@example.com"]
     assert [j["title"] for j in b["jobs"]] == ["Job for b@example.com"]
-    assert a["database"] != b["database"]
 
 
 def test_an_accounts_changes_stay_in_its_own_database(accounts_site):
@@ -1438,17 +1439,84 @@ def test_ui_passes_its_packet_flags_to_every_apply_run(served):
     ]  # fmt: skip
 
 
-def test_ui_pulls_each_accounts_companies_from_the_sources_file(tmp_path, served):
+FINANCE_POSTINGS = [
+    ("Financial Analyst", "Boston, MA"),
+    ("Senior Financial Analyst", "Boston, MA"),
+    ("Machine Learning Engineer", "Boston, MA"),
+    ("Budget Analyst", "Remote"),
+]
+
+
+@pytest.fixture
+def finance_board(tmp_path, monkeypatch):
+    """A sources file whose boards (a fake "fake" source) list FINANCE_POSTINGS, except
+    Broken's, which is down."""
+
+    def fetch(params, queries):
+        if params["board"] == "broken":
+            raise RuntimeError("board is down")
+        return [Job("", t, f"https://{params['board']}.example/{i}", location=loc)
+                for i, (t, loc) in enumerate(FINANCE_POSTINGS)]  # fmt: skip
+
+    monkeypatch.setattr(scan, "registry", lambda: {"fake": Source("fake", fetch, ("board",))})
     sources = tmp_path / "sources.yaml"
-    sources.write_text("Fidelity:\n  source: workday\n", encoding="utf-8")
-    assert cli.main(["ui", "--no-browser", "--sources", str(sources)]) == 0
+    sources.write_text("Fidelity:\n  source: fake\n  board: fmr\n"
+                       "Broken:\n  source: fake\n  board: broken\n", encoding="utf-8")  # fmt: skip
+    return sources
+
+
+def survey_of(user, **answers):
+    store = onboarding.Onboarding(folder_of(user) / "onboarding")
+    for step_id, value in answers.items():
+        store.answer(step_id, value)
+
+
+def test_ui_pull_scans_the_surveys_companies_for_its_titles_and_saves_them(finance_board, served):
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
     app = served.servers[0].app
-    pull = app.workspace_for(FRIEND).pull
+    survey_of(FRIEND, titles=["Financial Analyst", "Budget Analyst"], experience="entry")
+    pull = app.workspace_for(FRIEND).pull  # no AI for this account: the title rules alone
     assert pull is not app.workspace_for(ME).pull
-    pull.start(["Fidelity", "Globex"])  # the pull finds each company's board in sources
+    pull.start(["Fidelity", "Broken", "Globex"])
     assert pull.wait_idle(10)
-    states = [c["state"] for c in pull.snapshot()["companies"]]
-    assert states == ["done", "skipped"]
+    fidelity, broken, globex = pull.snapshot()["companies"]
+    assert (fidelity["state"], fidelity["jobs"], fidelity["message"]) == ("done", 2, "2 jobs")
+    assert (broken["state"], broken["message"]) == ("failed", "RuntimeError: board is down")
+    assert (globex["state"], globex["message"]) == ("skipped", "no job board on file yet")
+    with JobDB(folder_of(FRIEND) / "jobs.db") as db:
+        saved = {(r["company"], r["title"], r["category"]) for r in db.list()}
+    assert saved == {("Fidelity", "Financial Analyst", "Financial Analyst"),
+                     ("Fidelity", "Budget Analyst", "Budget Analyst")}  # fmt: skip
+
+
+def test_ui_pull_classifies_with_the_surveys_level(finance_board, served, monkeypatch):
+    prompts = []
+
+    class Classifier:
+        def run(self, prompt, web=False, task=None):
+            prompts.append(prompt)
+            if task != "classify":
+                return "[]"
+            return json.dumps([{"id": 0, "match": True, "level": "mid",
+                                "category": "Budget Analyst", "reason": "ok"}])  # fmt: skip
+
+    monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier())
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    survey_of(ME, titles=["Budget Analyst"], experience="mid")
+    pull = served.servers[0].app.workspace_for(ME).pull  # the local developer has AI
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10)
+    assert pull.snapshot()["companies"][0]["message"] == "1 job"
+    assert "Target roles: Budget Analyst" in prompts[0] and "2-5 years" in prompts[0]
+
+
+def test_ui_pull_without_survey_titles_keeps_the_ai_ml_scan(finance_board, served):
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    pull = served.servers[0].app.workspace_for(FRIEND).pull
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10)
+    with JobDB(folder_of(FRIEND) / "jobs.db") as db:
+        assert [r["title"] for r in db.list()] == ["Machine Learning Engineer"]
 
 
 def test_ui_refuses_an_agent_apply_cannot_run(served, capsys):
@@ -1788,6 +1856,59 @@ def test_a_prefs_file_with_its_own_values_is_kept_and_the_page_is_told(site):
     assert {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
             "conflict": True} in synced["changes"]  # fmt: skip
     assert site.ws.prefs_path.read_text(encoding="utf-8") == "home: Arden, ME\n"
+
+
+def finish_with_a_kept_home(site) -> dict:
+    """Finish the survey over a prefs file whose own home differs: what the save answers."""
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.prefs_path.write_text("# mine\nhome: Arden, ME\ncomp_band: 7000\n", encoding="utf-8")
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    assert view["profile_sync"]["held"] == ["prefs.yaml"]
+    return view
+
+
+def test_using_the_answers_replaces_the_kept_values(site):
+    from job_pipeline.prefs import load_prefs
+
+    finish_with_a_kept_home(site)
+    site.ws.prefs = lambda: load_prefs(site.ws.prefs_path)  # as `job-pipeline ui` reads it
+    status, _, view = post(site, "/api/onboarding/use-answers", {})
+    assert status == 200 and view["complete"]
+    synced = view["profile_sync"]
+    assert (synced["written"], synced["held"], synced["error"]) == (["prefs.yaml"], [], "")
+    prefs = load_prefs(site.ws.prefs_path)
+    assert (prefs.home, prefs.comp_band) == ("Boston, MA", 7000)  # the person's other keys stay
+    assert "# mine" in site.ws.prefs_path.read_text(encoding="utf-8")
+    assert call(site, "GET", "/api/jobs")[0] == 200  # the table ranks from the new file
+    # the survey wrote it now, so a later save updates it without holding it again
+    _, _, again = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    assert again["profile_sync"]["held"] == []
+
+
+def test_using_the_answers_needs_the_page_token_and_a_finished_survey(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    status, _, _ = call(site, "POST", "/api/onboarding/use-answers", {})
+    assert status == 403  # no page token
+    status, _, body = post(site, "/api/onboarding/use-answers", {})
+    assert status == 409 and "finish" in body["error"]
+    assert not site.ws.prefs_path.exists()
+
+
+def test_using_the_answers_changes_only_the_signed_in_accounts_files(accounts_site):
+    paths = {}
+    for email, ws in accounts_site.spaces.items():
+        ws.prefs_path = ws.onboarding.folder.parent / "prefs.yaml"
+        ws.prefs_path.write_text("home: Arden, ME\n", encoding="utf-8")
+        set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
+        assert ws.sync_profile(ws.onboarding.view())["profile_sync"]["held"] == ["prefs.yaml"]
+        paths[email] = ws.prefs_path
+    status, _, view = as_user(accounts_site, "a@example.com", "POST",
+                              "/api/onboarding/use-answers", {})  # fmt: skip
+    assert status == 200 and view["profile_sync"]["written"] == ["prefs.yaml"]
+    assert "Boston, MA" in paths["a@example.com"].read_text(encoding="utf-8")
+    assert paths["b@example.com"].read_text(encoding="utf-8") == "home: Arden, ME\n"
 
 
 def test_an_unfinished_survey_writes_no_prefs(site):

@@ -479,6 +479,17 @@ def test_a_manual_job_counts_as_a_form_nobody_has_seen():
     assert effort("Resume", "manual") == effort("Resume", "llm") == 1
 
 
+def test_a_stored_job_with_an_unwanted_workplace_ranks_last_as_filtered():
+    remote_only = prefs("location", workplace=frozenset({"remote"}))
+    rows = [
+        row("Onsite", locations=["Portsmouth, NH"], workplace="onsite"),
+        row("Unknown", locations=["Austin, TX"]),
+        row("Remote", locations=["Remote - US"]),
+    ]
+    assert order(rows, remote_only) == ["Remote", "Unknown", "Onsite"]
+    assert summary(rows[0], remote_only)["where"] == "onsite, not remote"
+
+
 def test_more_listed_benefits_rank_first():
     rows = [row("Acme", benefits=1), row("Beta", benefits=3), row("Cora", benefits=2)]
     assert order(rows, prefs("benefits")) == ["Beta", "Cora", "Acme"]

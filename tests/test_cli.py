@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, llm, router
+from job_pipeline import cli, llm, onboarding, router
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
+from job_pipeline.match import Target
 from job_pipeline.models import Company, Job
 from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.scan import Result
@@ -29,6 +30,7 @@ def scanner():
         },
         filtered={},
         prefs=[],
+        targets=[],
     )
 
 
@@ -41,8 +43,9 @@ def project(tmp_path, monkeypatch, scanner):
         encoding="utf-8",
     )
 
-    def fake_scan(company: Company, backend, prefs=None):
+    def fake_scan(company: Company, backend, prefs=None, target=None):
         scanner.prefs.append(prefs)
+        scanner.targets.append(target)
         return Result(
             company,
             fetched=10,
@@ -258,6 +261,33 @@ def test_import_xlsx_command(tmp_path, capsys):
     with JobDB(db_path) as db:
         assert [r["title"] for r in db.list()] == ["Existing role"]
     assert cli.main(["import-xlsx", str(xlsx), "--db", str(db_path)]) == 2  # gone now
+
+
+def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Financial Analyst"])
+    store.answer("experience", "mid")
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    assert scanner.targets == [Target(("Financial Analyst",), "mid")] * 2
+    scanner.targets.clear()
+    assert run(project, "scan", "--dry-run") == 0
+    assert scanner.targets == [None, None]  # no survey: the AI/ML roles
+
+
+def test_a_survey_with_no_titles_yet_scans_for_the_ai_ml_roles(project, scanner, capsys):
+    assert run(project, "scan", "--dry-run", "--survey", str(project / "not-answered")) == 0
+    assert "No job titles in the setup survey" in capsys.readouterr().out
+    assert scanner.targets == [None, None]
+
+
+def test_scan_refuses_survey_answers_it_cannot_read(project, scanner, capsys):
+    survey = project / "survey"
+    survey.mkdir()
+    (survey / "answers.json").write_text("{not json", encoding="utf-8")
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 2
+    assert "can't be read" in capsys.readouterr().out
+    assert scanner.targets == []
 
 
 # --- prefs: scan output, ranked list/export, build-commute ---
@@ -1516,6 +1546,135 @@ def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
     assert run_apply(filling, "3", "--agent-fill") == 1
     out = capsys.readouterr().out
     assert "stopped by a CAPTCHA" in out
+
+
+# --- --account: the command line on one ui account's own files ---
+
+
+def make_account(root, email, jobs):
+    """A ui account under root/profiles with these jobs in its own database."""
+    from job_pipeline import accounts
+
+    paths = accounts.own_paths(root / "profiles", {"email": email})
+    paths.prepare()
+    with JobDB(paths.db) as db:
+        db.add(jobs, "2026-11-14")
+    return paths
+
+
+def upload_resume(paths):
+    """The resume an account uploaded in Setup, as the survey saves it."""
+    paths.onboarding.mkdir(parents=True, exist_ok=True)
+    (paths.onboarding / "resume.docx").write_bytes(b"PK")
+    answers = {"answers": {"resume": {"file": "resume.docx", "name": "Me.docx"}}, "suggested": None}
+    (paths.onboarding / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+
+
+def test_list_and_update_work_on_the_named_accounts_files(capsys, empty_prefs):
+    pat = make_account(cli.ROOT, "pat@example.com", [Job("Acme", "ML Engineer", "https://acme/1")])
+    make_account(cli.ROOT, "sam@example.com", [Job("Zeta", "Sams Job", "https://zeta/1")])
+    server = make_db(cli.ROOT)  # the server's own default database
+    assert cli.main(["list", "--account", "Pat@Example.com"]) == 0
+    out = capsys.readouterr().out
+    assert "ML Engineer" in out and "Sams Job" not in out and "Forward Deployed" not in out
+    assert cli.main(["update", "1", "--account", "pat@example.com", "--status", "applied"]) == 0
+    with JobDB(pat.db) as db:
+        assert db.get(1)["status"] == "applied"
+    with JobDB(server) as db:
+        assert {r["status"] for r in db.list()} == {"new"}
+    assert list((pat.runs / date.today().isoformat() / "backup").glob("jobs-*.db"))
+    assert not (cli.ROOT / "runs").exists()
+    # The run's settings last only for that command.
+    assert "JOB_PIPELINE_DB" not in os.environ and "JOB_PIPELINE_RUNS" not in os.environ
+    assert os.environ["JOB_PIPELINE_PREFS"] == str(empty_prefs)
+
+
+def test_an_account_ranks_and_exports_with_its_own_prefs(tmp_path, capsys):
+    pat = make_account(cli.ROOT, "pat@example.com", [Job("Acme", "ML Engineer", "https://acme/1")])
+    pat.prefs.write_text("rank: [nonsense\n", encoding="utf-8")
+    assert cli.main(["export", str(tmp_path / "x.csv"), "--account", "pat@example.com"]) == 2
+    assert "prefs.yaml" in capsys.readouterr().out
+    pat.prefs.write_text("", encoding="utf-8")
+    assert cli.main(["export", str(tmp_path / "x.csv"), "--account", "pat@example.com"]) == 0
+    assert "ML Engineer" in (tmp_path / "x.csv").read_text(encoding="utf-8")
+
+
+def test_scan_adds_to_the_accounts_database_and_leaves_the_shared_checklist(project):
+    pat = make_account(project, "pat@example.com", [])
+    assert run(project, "scan", "--account", "pat@example.com") == 0
+    with JobDB(pat.db) as db:
+        assert len(db.list()) == 2
+    assert not (project / "jobs.db").exists()
+    assert "- [ ] Acme" in (project / "companies.md").read_text(encoding="utf-8")
+    assert (pat.runs / date.today().isoformat() / "Acme.json").is_file()
+
+
+def test_scan_for_an_account_looks_for_its_survey_titles_like_the_ui(project, capsys):
+    pat = make_account(project, "pat@example.com", [])
+    assert run(project, "scan", "--account", "pat@example.com", "--dry-run") == 0
+    assert f"setup survey at {pat.onboarding} yet" in capsys.readouterr().out
+
+
+def test_an_unknown_account_is_refused_and_nothing_is_made(project, capsys):
+    assert run(project, "scan", "--account", "nobody@example.com") == 2
+    assert cli.main(["list", "--account", "nobody@example.com"]) == 2
+    out = capsys.readouterr().out
+    assert "error: No account for nobody@example.com" in out
+    assert not (project / "profiles").exists() and not (project / "jobs.db").exists()
+    assert not (project / "runs").exists()
+
+
+def test_account_with_db_or_prefs_is_refused(tmp_path, capsys):
+    make_account(cli.ROOT, "pat@example.com", [])
+    assert cli.main(["list", "--account", "pat@example.com", "--db", str(tmp_path / "x.db")]) == 2
+    assert cli.main(["list", "--account", "pat@example.com", "--prefs", "p.yaml"]) == 2
+    out = capsys.readouterr().out
+    assert out.count("--account uses the account's own database and prefs") == 2
+    assert not (tmp_path / "x.db").exists()
+
+
+def test_apply_builds_into_the_accounts_packets_from_its_uploaded_resume(applying):
+    pat = make_account(cli.ROOT, "pat@example.com", [Job("Acme", "ML Engineer", "https://acme/1")])
+    upload_resume(pat)
+    sources = str(applying.tmp / "sources.yaml")
+    assert cli.main(["apply", "1", "--account", "pat@example.com", "--sources", sources]) == 0
+    (kw,) = applying.built
+    assert kw.row["url"] == "https://acme/1"
+    assert kw.applications == pat.applications
+    assert kw.resume_dir == pat.onboarding / "resume"
+    assert (pat.onboarding / "resume" / "resume.docx").is_file()
+    assert os.environ["JOB_PIPELINE_RESUME_DIR"] == str(applying.tmp / "resume")  # restored
+
+
+def test_apply_for_an_account_without_a_resume_builds_nothing(applying, capsys):
+    make_account(cli.ROOT, "pat@example.com", [Job("Acme", "ML Engineer", "https://acme/1")])
+    sources = str(applying.tmp / "sources.yaml")
+    assert cli.main(["apply", "1", "--account", "pat@example.com", "--sources", sources]) == 2
+    out = capsys.readouterr().out
+    assert "upload a resume in Setup" in out and "resume folder not found" in out
+    assert applying.built == []
+
+
+def test_accounts_lists_each_account_with_its_jobs_and_last_activity(capsys):
+    make_account(cli.ROOT, "pat@example.com", [Job("Acme", "A", "https://acme/1"),
+                                               Job("Acme", "B", "https://acme/2")])  # fmt: skip
+    old = cli.ROOT / "profiles" / ("0" * 64) / "onboarding" / "answers.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("{}", encoding="utf-8")
+    os.utime(old, (1_000_000_000, 1_000_000_000))  # used long ago: listed after pat
+    assert cli.main(["accounts"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("pat@example.com") and "2 jobs" in lines[0]
+    assert f"last active {date.today().isoformat()}" in lines[0]
+    assert lines[1].startswith("(not recorded)") and "no database" in lines[1]
+    assert lines[1].endswith("0" * 64)
+    assert lines[2] == f"2 accounts in {cli.ROOT / 'profiles'}"
+
+
+def test_accounts_with_none_says_so(capsys):
+    assert cli.main(["accounts"]) == 0
+    assert capsys.readouterr().out == f"No accounts in {cli.ROOT / 'profiles'}\n"
+    assert not (cli.ROOT / "profiles").exists()
 
 
 def test_secret_key_prints_a_new_key_for_own_ai_keys(capsys):

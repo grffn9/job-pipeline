@@ -23,7 +23,6 @@
     unusedPriorities: [], // ranked priorities that don't rank jobs yet
     profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
-    folder: "",
     index: 0, // the screen shown: a step's index, or steps.length for the summary
     editing: false, // came from the summary's Edit: go back there after saving
     screen: null, // the shown question's {body, value(), valid(), save()?}
@@ -49,7 +48,6 @@
       unusedPriorities: view.unused_priorities || [],
       profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
-      folder: view.folder || "",
     });
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
   }
@@ -787,7 +785,7 @@
       ),
       el("p", {
         class: "muted small",
-        text: "This first version finds each company's job board; reading its jobs comes when the pull is linked to scanning.",
+        text: "Each company's jobs that match your job titles and level go straight into your Jobs tab. A company we have no job board for yet is skipped.",
       }),
     );
   }
@@ -967,24 +965,50 @@
     return String(v);
   }
 
-  // What a finished survey couldn't put into the preferences jobs are ranked by: values the
-  // person set themselves (kept), anything that couldn't be filled in, and priorities no
-  // ranking uses yet. Nothing when every answer was used.
+  // Replace the values kept in the person's own files with their answers, then rank the jobs
+  // table again by them.
+  async function useAnswers() {
+    if (survey.busy) return;
+    survey.busy = true;
+    try {
+      applyView(await api("/api/onboarding/use-answers", {}));
+      if (window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+    } catch (e) {
+      survey.profileSync = { ...(survey.profileSync || {}), error: `Couldn't use your answers: ${e.message}` };
+    }
+    survey.busy = false;
+    render();
+  }
+
+  // What a finished survey put into the preferences jobs are ranked by, and what it couldn't:
+  // values the person set themselves (kept, with a button to use the answers instead),
+  // anything that couldn't be filled in, and priorities no ranking uses yet. Nothing when every
+  // answer was used and no file changed.
   function profileNote() {
     const sync = survey.profileSync || {};
+    const held = sync.held || [];
     const lines = [];
     if (sync.error) lines.push(sync.error);
-    const kept = (sync.changes || []).filter((c) => c.conflict);
-    if (kept.length) {
-      const what = kept.map((c) => `${c.key} (${c.old} → ${c.new})`).join(", ");
-      lines.push(`Your own settings were kept, so these answers aren't used there yet: ${what}.`);
-    }
+    if ((sync.written || []).length) lines.push(`Updated ${sync.written.join(", ")} from your answers.`);
+    const kept = (sync.changes || []).filter((c) => c.conflict && held.includes(c.file));
+    const what = kept.map((c) => `${c.key} (${c.old} → ${c.new})`).join(", ");
+    if (kept.length) lines.push(`Your own settings were kept, so these answers aren't used there yet: ${what}.`);
     lines.push(...(sync.notes || []));
     if (survey.unusedPriorities.length) {
       lines.push(`${survey.unusedPriorities.join(", ")}: saved, but jobs aren't ranked by them yet.`);
     }
     if (!lines.length) return null;
-    return el("div", { class: "profile-note" }, lines.map((text) => el("p", { class: "survey-help", text })));
+    const button = kept.length
+      ? el("button", {
+          type: "button",
+          id: "use-answers",
+          text: "Use my answers instead",
+          title: `Replaces ${what}`,
+          "aria-label": `Use my answers instead: replaces ${what}`,
+          onclick: useAnswers,
+        })
+      : null;
+    return el("div", { class: "profile-note" }, lines.map((text) => el("p", { class: "survey-help", text })), button);
   }
 
   function summaryCard() {
@@ -999,7 +1023,7 @@
         class: "survey-help",
         text: missing.length
           ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
-          : `Your answers are saved in ${survey.folder || "the onboarding folder"}. Edit any of them below.`,
+          : "Your answers are saved. Edit any of them below.",
       }),
       missing.length ? null : profileNote(),
       el(

@@ -282,9 +282,36 @@ def _promote(
     return None
 
 
-def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | None = None) -> Result:
+def _level_ok(job: Job, target: match.Target | None) -> bool:
+    """Whether a careers-site posting's title is at a level the search wants."""
+    if target is None:
+        return not excluded_level(job.title)
+    return not excluded_level(job.title, target.level, target.title_match(job.title) or "")
+
+
+def _rule_matches(cands: list[Job], target: match.Target | None) -> list[Job]:
+    """The candidates the title rules alone accept, with category and level set."""
+    out = []
+    for j in cands:
+        if target is None:
+            found = (cat, "unknown") if (cat := rule_category(j.title)) else None
+        else:
+            found = target.rule_match(j.title)
+        if found:
+            j.category, j.level = found
+            out.append(j)
+    return out
+
+
+def scan_company(
+    company: Company,
+    backend: llm.Chain | None,
+    prefs: Prefs | None = None,
+    target: match.Target | None = None,
+) -> Result:
     """Fetch, filter, merge, classify and enrich one company's postings. Without prefs nothing
-    is filtered and matches rank FDE first."""
+    is filtered and matches rank FDE first. Without a target (the setup survey's job titles and
+    level) it looks for AI/ML and forward-deployed roles at entry or mid level."""
     prefs = prefs or Prefs()
     res = Result(company)
     try:
@@ -300,11 +327,12 @@ def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | Non
                 company.params.get("careers_url", ""),
                 backend,
                 hint=company.params.get("hint", ""),
+                target=target,
             )
             for j in jobs:
                 j.company = company.name
             res.fetched = len(jobs)
-            cands = [j for j in jobs if not excluded_level(j.title)]
+            cands = [j for j in jobs if _level_ok(j, target)]
         else:
             src = registry().get(company.source)
             if src is None:
@@ -314,12 +342,13 @@ def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | Non
             if missing:
                 res.error = f"sources.yaml entry missing {missing}"
                 return res
-            queries = SEARCH_QUERIES if src.searchable else []
+            queries = SEARCH_QUERIES if target is None else target.queries(SEARCH_QUERIES)
+            queries = queries if src.searchable else []
             jobs = src.fetch(company.params, queries)
             for j in jobs:
                 j.company = company.name
             res.fetched = len(jobs)
-            cands = [j for j in jobs if prefilter(j, company.ai_native)]
+            cands = [j for j in jobs if prefilter(j, company.ai_native, target)]
         buckets = _buckets(_keep(cands, prefs, res))
         if len(buckets) > MAX_CANDIDATES:
             res.notes.append(f"{len(buckets)} candidates, kept the first {MAX_CANDIDATES}")
@@ -349,16 +378,11 @@ def scan_company(company: Company, backend: llm.Chain | None, prefs: Prefs | Non
             originals = {id(j): j.description for j in cands}
             for j in cands:  # classify on the parts that show role and level
                 j.description = snippet_for_level(j.description)
-            matches = llm.classify(cands, backend)
+            matches = llm.classify(cands, backend, target=target)
             for j in cands:
                 j.description = originals[id(j)]
         else:
-            matches = []
-            for j in cands:
-                cat = rule_category(j.title)
-                if cat:
-                    j.category, j.level = cat, "unknown"
-                    matches.append(j)
+            matches = _rule_matches(cands, target)
 
         _fill(matches, src, company.params, backend)
 

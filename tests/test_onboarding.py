@@ -1,10 +1,12 @@
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import onboarding
+from job_pipeline import match, onboarding
+from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
 from job_pipeline.prefs import RANK_KEYS, Prefs
 
@@ -614,6 +616,90 @@ def test_finding_a_companys_job_board_is_the_first_pull_step():
         }  # fmt: skip
 
 
+# --- what the scan looks for: the survey's job titles and level ---
+
+
+def test_the_scan_target_is_the_surveys_titles_and_level():
+    answers = {"titles": ["Financial Analyst", "FP&A Analyst"], "experience": "mid"}
+    assert onboarding.target_for_answers(answers) == match.Target(
+        ("Financial Analyst", "FP&A Analyst"), "mid"
+    )
+    assert onboarding.target_for_answers({"titles": ["Analyst"]}) == match.Target(("Analyst",))
+
+
+class FakeScan:
+    """Stands in for scan.scan_company: records each company and answers from results."""
+
+    def __init__(self, results: dict):
+        self.results, self.companies = results, []
+
+    def __call__(self, company):
+        self.companies.append(company)
+        matches, error = self.results[company.name]
+        return SimpleNamespace(matches=matches, error=error)
+
+
+SOURCES = {
+    "Fidelity": {"source": "workday", "tenant": "fmr", "ai_native": False},
+    "Vanguard": {"source": "greenhouse", "board": "vanguard"},
+    "Epic": {"source": "none"},
+}
+
+
+def test_the_pull_scans_each_board_saves_its_matches_and_counts_them():
+    two = [Job("Fidelity", "Financial Analyst", "u1"), Job("Fidelity", "Budget Analyst", "u2")]
+    one = [Job("Vanguard", "Financial Analyst", "u3")]
+    scanned = FakeScan({"Fidelity": (two, ""), "Vanguard": (one, "")})
+    saved = []
+    pull = onboarding.board_scanner(SOURCES, scanned, saved.append)
+    assert pull("fidelity") == {"state": "done", "source": "workday", "jobs": 2,
+                                "message": "2 jobs"}  # fmt: skip
+    assert pull("Vanguard")["message"] == "1 job"
+    (fidelity, _) = scanned.companies
+    assert (fidelity.name, fidelity.source, fidelity.params) == ("Fidelity", "workday",
+                                                                  {"tenant": "fmr"})  # fmt: skip
+    assert saved == [two, one]
+
+
+def test_the_pull_skips_a_company_with_no_board_and_says_why():
+    scanned, saved = FakeScan({}), []
+    pull = onboarding.board_scanner(SOURCES, scanned, saved.append)
+    for name in ("Epic", "Globex"):
+        result = pull(name)
+        assert (result["state"], result["jobs"]) == ("skipped", None)
+        assert result["message"] == "no job board on file yet"
+    assert scanned.companies == [] and saved == []
+
+
+def test_a_failed_scan_reports_its_error_and_saves_nothing():
+    scanned, saved = FakeScan({"Fidelity": ([], "HTTPError: 503")}), []
+    pull = onboarding.board_scanner(SOURCES, scanned, saved.append)
+    assert pull("Fidelity") == {"state": "failed", "source": "workday", "jobs": None,
+                                "message": "HTTPError: 503"}  # fmt: skip
+    assert saved == []
+
+
+def test_one_company_failing_to_save_never_stops_the_pull():
+    jobs = [Job("Vanguard", "Analyst", "u")]
+    scanned = FakeScan({"Fidelity": (jobs, ""), "Vanguard": (jobs, "")})
+
+    def save(found):
+        if found and scanned.companies[-1].name == "Fidelity":
+            raise RuntimeError("database is locked")
+
+    pull = onboarding.Pull(onboarding.board_scanner(SOURCES, scanned, save))
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    first, second = pull.snapshot()["companies"]
+    assert (first["state"], first["message"]) == ("failed", "database is locked")
+    assert (second["state"], second["jobs"]) == ("done", 1)
+
+
+@pytest.mark.parametrize("answers", [{}, {"titles": []}, {"experience": "entry"}, {"titles": "x"}])
+def test_no_survey_titles_keeps_the_ai_ml_scan(answers):
+    assert onboarding.target_for_answers(answers) is None
+
+
 def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     store = Onboarding(tmp_path)
     assert store.view()["unused_priorities"] == []
@@ -634,3 +720,10 @@ def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):
     store.save_synced({"prefs": {"home": "Boston, MA"}})
     store.answer("personal", BASICS)  # later saves keep it
     assert Onboarding(tmp_path).synced() == {"prefs": {"home": "Boston, MA"}}
+
+
+def test_the_survey_workplace_answer_filters_what_the_ui_ranks():
+    prefs = onboarding.prefs_for_answers(Prefs(), {"workplace": ["Remote", "On-site"]})
+    assert prefs.workplace == frozenset({"remote", "onsite"})
+    base = Prefs(workplace=frozenset({"hybrid"}))
+    assert onboarding.prefs_for_answers(base, {}).workplace == {"hybrid"}  # unanswered: kept
