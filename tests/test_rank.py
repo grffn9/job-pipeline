@@ -502,6 +502,20 @@ def test_a_job_with_no_benefits_signal_ranks_neutral_not_last():
     assert order([old, row("Beta", benefits=1)], prefs("benefits")) == ["Dora", "Beta"]
 
 
+def test_a_job_with_no_benefits_signal_ties_with_the_two_point_postings():
+    # Midway between the scores a posting can earn (1 to 3) is 2, so the next rank key decides.
+    rows = [
+        row("Acme", benefits=2, category="ML Engineer"),
+        row("Beta", benefits=0, category="FDE"),
+    ]
+    assert order(rows, prefs("benefits", "fde")) == ["Beta", "Acme"]
+    rows = [
+        row("Acme", benefits=2, category="FDE"),
+        row("Beta", benefits=0, category="ML Engineer"),
+    ]
+    assert order(rows, prefs("benefits", "fde")) == ["Acme", "Beta"]
+
+
 @pytest.mark.parametrize("odd", ["lots", None, -2, 9, True])
 def test_odd_stored_benefits_count_as_no_signal_or_the_cap(odd):
     rows = [row("Acme", benefits=odd), row("Beta", benefits=3)]

@@ -25,7 +25,8 @@ _SOURCE_EFFORT = {"workday": 2, "oracle_hcm": 1, "amazon": 1, "llm": 1, "manual"
 # Each required essay on a read application form costs 1, up to this much in all.
 MAX_ESSAY_EFFORT = 4
 # Where a job with no benefits signal (score 0: the posting lists none) ranks: midway between the
-# scores a posting can earn (1 to benefits.MAX_SCORE), so silence neither helps nor sinks it.
+# scores a posting can earn (1 to benefits.MAX_SCORE, so 2: it ties with postings that list two
+# kinds), so silence neither helps nor sinks it.
 NEUTRAL_BENEFITS = (1 + benefits.MAX_SCORE) / 2
 # The same for a job with no career-growth signal (growth.score 0).
 NEUTRAL_GROWTH = (1 + growth.MAX_SCORE) / 2

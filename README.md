@@ -733,7 +733,7 @@ want; a job whose workplace isn't known is kept.
 - `benefits`: postings that list more kinds of benefit first: a retirement plan (401(k),
   403(b), pension), health coverage (medical, dental, vision) and paid time off (PTO, paid
   holidays, parental leave), one point each. A posting that lists none usually just doesn't
-  say, so it ranks in the middle (between 1 and 2 points), not last.
+  say, so it ranks in the middle, with the postings that list two kinds, not last.
 - `culture`: postings that show a better team and culture first. Postings rarely say anything
   concrete about it, so the AI reads each description while it enriches a scan (or reads a
   posting for `add`): good signs (mentorship or an onboarding plan, how the team works
