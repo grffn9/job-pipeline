@@ -19,9 +19,15 @@ HARNESS = Path(__file__).parent / "js" / "survey_harness.js"
 SCRIPT = Path(ui.__file__).parent / "ui_files" / "onboarding.js"
 
 
-def run_survey(views: dict, actions: list[str]) -> dict:
-    """Show the survey with each API path answering views[path] (views["*"] otherwise)."""
-    setup = {"script": SCRIPT.read_text(encoding="utf-8"), "views": views, "actions": actions}
+def run_survey(views: dict, actions: list[str], fake_timers: bool = False) -> dict:
+    """Show the survey with each API path answering views[path] (views["*"] otherwise). With
+    fake_timers each "wait" action runs one round of the page's pending timers."""
+    setup = {
+        "script": SCRIPT.read_text(encoding="utf-8"),
+        "views": views,
+        "actions": actions,
+        "fake_timers": fake_timers,
+    }
     done = subprocess.run(
         [NODE, str(HARNESS)],
         input=json.dumps(setup),
@@ -166,6 +172,63 @@ def test_the_summary_does_not_show_the_servers_folder():
     shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
     assert shown["question"] == "You're all set"
     assert "/data/" not in shown["text"]
+
+
+# --- the job pull feeding the Jobs tab as each company finishes ---
+
+
+def pull_view(*companies: tuple[str, str, int | None], running: bool = True) -> dict:
+    return {
+        "state": "running" if running else "done",
+        "companies": [
+            {"name": n, "state": state, "jobs": jobs, "source": None, "message": ""}
+            for n, state, jobs in companies
+        ],
+    }
+
+
+PULLING = [
+    pull_view(("Anthropic", "running", None), ("OpenAI", "queued", None)),
+    pull_view(("Anthropic", "done", 2), ("OpenAI", "running", None)),
+    pull_view(("Anthropic", "done", 2), ("OpenAI", "running", None)),
+    pull_view(("Anthropic", "done", 2), ("OpenAI", "done", 3), running=False),
+]
+
+
+def pulling(sequence: list[dict], actions: list[str]) -> dict:
+    view = survey_view({i: ["x"] for i in IDS}, at=None, complete=True)
+    views = {"*": view, "/api/onboarding/pull": {"sequence": sequence}}
+    return run_survey(views, actions, fake_timers=True)
+
+
+@pytest.mark.parametrize("polls, reloads", [(0, 0), (1, 1), (2, 1), (3, 2)])
+def test_the_jobs_table_reloads_each_time_a_company_in_the_pull_adds_jobs(polls, reloads):
+    # The summary shows the first snapshot; each poll after it that finds more jobs reloads.
+    shown = pulling(PULLING, ["wait"] * polls)
+    assert shown["reloads"] == reloads
+
+
+def test_a_company_that_adds_no_jobs_leaves_the_jobs_table_alone():
+    sequence = [
+        pull_view(("Suno", "running", None)),
+        pull_view(("Suno", "done", 0), running=False),
+    ]
+    shown = pulling(sequence, ["wait", "wait"])
+    assert shown["reloads"] == 0
+
+
+def test_jobs_the_pull_already_found_before_the_page_opened_are_not_reloaded_again():
+    # The Jobs tab loads them itself when the page opens.
+    sequence = [pull_view(("Anthropic", "done", 4), ("OpenAI", "running", None))]
+    shown = pulling(sequence, ["wait", "wait"])
+    assert shown["reloads"] == 0
+
+
+def test_the_pull_keeps_filling_the_jobs_table_after_its_panel_leaves_the_screen():
+    edit = f"Edit {onboarding.STEPS[0]['label']}"
+    shown = pulling(PULLING[:2], [f"click:{edit}", "wait"])
+    assert shown["question"] == question(IDS[0])  # no pull panel on this screen
+    assert shown["reloads"] == 1
 
 
 # --- the commute tiers drafted around the home ---
