@@ -4,7 +4,8 @@ and hand it over before Submit.
 Only Greenhouse, Lever, Ashby and Workable forms, whose fields job-pipeline reads with their board
 keys (the element ids or names on the hosted form). plan() decides, from the form and the
 applicant profile, what goes into which field and what is left for the person: contact fields,
-links, the packet's resume and letter, and the work-authorization answers the profile states.
+links, the packet's resume and letter, and the work-authorization and relocation answers the
+profile states.
 EEO, demographic and self-identification questions are never touched; legal and attestation
 questions, essays and everything else are left. blocker() spots a CAPTCHA or bot check, a
 sign-in or account step, or a verification code, which stop the fill: it never tries one.
@@ -85,6 +86,16 @@ _AUTHORIZED_RE = re.compile(
     r"\bwork (authori[sz]ation|permit)\b"
 )
 _SPONSORSHIP_RE = re.compile(r"\bsponsor\w*")
+# Willing to move for the job: "relocate", "relocating", or open/willing to "relocation".
+_RELOCATE_RE = re.compile(
+    r"\brelocat(e|ing)\b|\b(willing|open|able|prepared|happy|interested)\b.*\brelocation\b"
+)
+# Relocation help, or where the person lives now: left, whatever they'd move.
+_RELOCATE_OTHER_RE = re.compile(
+    r"\brelocation (assistance|package|support|benefits?|expenses?|costs?|reimburse\w*|"
+    r"bonus|stipend|help)\b|\b(need|require\w*)\b.*\brelocat|"
+    r"\b(located|live|living|reside\w*|based|currently in)\b"
+)
 _LINK_KINDS = (
     ("linkedin", re.compile(r"linked ?in")),
     ("github", re.compile(r"git ?hub")),
@@ -134,12 +145,21 @@ def _link_kinds(question: str) -> str:
 
 
 def _answer(question: str, person: Applicant) -> tuple[str, str]:
-    """A choice question's (option, why left): the work-authorization answer the profile
-    states, or ("", why) for anything else."""
+    """A choice question's (option, why left): the work-authorization or willing-to-relocate
+    answer the profile states, or ("", why) for anything else."""
     authorized = bool(_AUTHORIZED_RE.search(question))
     sponsorship = bool(_SPONSORSHIP_RE.search(question))
+    relocate = bool(_RELOCATE_RE.search(question))
     if authorized and sponsorship:
         return "", "two questions in one (authorization and sponsorship): yours to answer"
+    if relocate and (authorized or sponsorship):
+        return "", "two questions in one (relocation and work authorization): yours to answer"
+    if relocate:
+        if _RELOCATE_OTHER_RE.search(question):
+            return "", f"relocation help or where you live: {YOURS}"
+        if person.relocate is None:
+            return "", f"relocation: {NOT_STATED}"
+        return ("Yes" if person.relocate else "No"), ""
     stated = person.authorized if authorized else person.sponsorship if sponsorship else None
     if not (authorized or sponsorship):
         return "", YOURS

@@ -588,3 +588,50 @@ def test_judge_same_city_in_two_tiers_matches_on_state():
     assert judge(["Bedford, NH"], prefs).bucket == "tier:B"
     assert judge(["Bedford, MA"], prefs).bucket == "tier:C:onsite"
     assert judge(["Bedford"], prefs).bucket == "unknown"
+
+
+# filters.workplace: a job whose workplace is known and not wanted is dropped; unknown is kept.
+REMOTE_OR_HYBRID = Prefs(workplace=frozenset({"remote", "hybrid"}))
+
+
+@pytest.mark.parametrize(
+    "locations,workplace,keep",
+    [
+        (["Boston, MA"], "onsite", False),
+        (["Boston, MA"], "On-site", False),
+        (["Boston, MA"], "hybrid", True),
+        (["Boston, MA"], "", True),  # unknown: kept
+        (["2 Locations"], "", True),
+        (["Remote - US"], "", True),
+        (["Hybrid - Boston, MA"], "", True),
+        (["Remote - US"], "onsite", False),  # the structured field beats the text
+    ],
+)
+def test_judge_workplace_filter_drops_only_known_unwanted(locations, workplace, keep):
+    assert judge(locations, REMOTE_OR_HYBRID, workplace=workplace).keep is keep
+
+
+def test_judge_workplace_filter_reason_names_the_workplace_and_the_wanted_ones():
+    verdict = judge(["Boston, MA"], REMOTE_OR_HYBRID, workplace="onsite")
+    assert (verdict.bucket, verdict.reason) == ("dropped", "onsite, not remote or hybrid")
+    onsite_only = Prefs(workplace=frozenset({"onsite"}))
+    verdict = judge(["Remote - US", "Hybrid - Boston, MA"], onsite_only)
+    assert (verdict.keep, verdict.reason) == (False, "remote or hybrid, not onsite")
+
+
+def test_judge_workplace_filter_keeps_a_job_with_any_wanted_place():
+    onsite_only = Prefs(workplace=frozenset({"onsite"}))
+    assert judge(["Remote - US", "Boston, MA"], onsite_only).bucket == "other"
+    assert judge(["Boston (Remote/Hybrid)"], Prefs(workplace=frozenset({"hybrid"}))).keep
+    assert not judge(["Remote - US"], Prefs(workplace=frozenset({"hybrid"}))).keep
+
+
+def test_judge_workplace_filter_reason_defers_to_a_location_reason():
+    prefs = Prefs(workplace=frozenset({"remote"}), filter_countries=frozenset({"US"}))
+    verdict = judge(["Hybrid - London, UK", "Toronto, ON"], prefs)
+    assert (verdict.keep, verdict.reason) == (False, "no location in US")
+
+
+def test_judge_every_workplace_wanted_is_no_filter():
+    every = Prefs(workplace=frozenset({"remote", "hybrid", "onsite"}))
+    assert judge(["Boston, MA"], every, workplace="onsite").keep

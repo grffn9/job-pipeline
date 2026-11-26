@@ -738,3 +738,10 @@ def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):
     store.save_synced({"prefs": {"home": "Boston, MA"}})
     store.answer("personal", BASICS)  # later saves keep it
     assert Onboarding(tmp_path).synced() == {"prefs": {"home": "Boston, MA"}}
+
+
+def test_the_survey_workplace_answer_filters_what_the_ui_ranks():
+    prefs = onboarding.prefs_for_answers(Prefs(), {"workplace": ["Remote", "On-site"]})
+    assert prefs.workplace == frozenset({"remote", "onsite"})
+    base = Prefs(workplace=frozenset({"hybrid"}))
+    assert onboarding.prefs_for_answers(base, {}).workplace == {"hybrid"}  # unanswered: kept

@@ -925,7 +925,7 @@ async function start() {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
-    window.jobPipeline = { scanSelected };
+    window.jobPipeline = { scanSelected, loadJobs };
     state.ai = auth.ai !== false;
     showCell();
     loadAiKey();
