@@ -33,7 +33,7 @@ from . import accounts, apply, rank
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
-from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound
+from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
@@ -361,6 +361,7 @@ TOKEN_HEADER = "X-Job-Pipeline-Token"
 MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD_LIMIT
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
+NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -381,7 +382,9 @@ def _in_thread(work: Callable[[], None]) -> None:
 class Workspace:
     """One account's data and runs: everything a request of theirs reads, writes or starts."""
 
-    open_db: Callable[[], JobDB]  # the account's job database, opened for each request
+    # The account's job database, opened for each request: open_db() to read, which never
+    # creates it (NoDatabase when there is none yet), open_db(create=True) to add a job.
+    open_db: Callable[..., JobDB]
     prefs: Callable[[], Prefs]  # read for each request, so a prefs change shows on refresh
     applications: Path  # where its packets are built
     apply_args: list[str]  # the flags every apply run gets after its ids
@@ -516,6 +519,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, e.status)
         except accounts.AccountError as e:
             self._json({"error": str(e)}, HTTPStatus.FORBIDDEN)
+        except NoDatabase:  # a new account: it has no jobs to read yet
+            self._json({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
         except survey.SurveyError as e:
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
         except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
@@ -557,11 +562,17 @@ class Handler(BaseHTTPRequestHandler):
     def _jobs(self) -> dict:
         ws = self._ws()
         prefs = self._prefs()
-        with ws.open_db() as db:
-            rows = db.list()
+        try:
+            with ws.open_db() as db:
+                rows = db.list()
+        except NoDatabase:  # a new account: viewing the page never creates its database
+            rows, missing = [], True
+        else:
+            missing = False
         return {
             "columns": COLUMNS,
             "jobs": job_rows(rows, prefs, ws.applications),
+            "no_database": missing,
             "statuses": list(STATUSES),
             "apply_command": ws.apply_command(),
             "database": ws.database,
@@ -861,6 +872,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with self._ws().open_db() as db:
                 db.update(job_id, status=status.strip())
+        except NoDatabase:
+            raise
         except (DBError, JobNotFound) as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
         return {"ok": True, "id": job_id, "status": status.strip()}
@@ -878,7 +891,7 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
-            with ws.open_db() as db:
+            with ws.open_db(create=True) as db:
                 job_id, added = db.add_manual(job, date.today().isoformat())
                 if notes:
                     db.update(job_id, notes=notes)
