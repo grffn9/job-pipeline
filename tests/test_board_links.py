@@ -463,7 +463,9 @@ GREENHOUSE_LIST = "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=
 
 
 def add_batch(ns, monkeypatch, links, *replies):
-    monkeypatch.setattr(llm, "posting_chain", lambda spec, model=None: Drafts(*replies))
+    monkeypatch.setattr(
+        llm, "posting_chain", lambda spec, model=None, ledger=None: Drafts(*replies)
+    )
     path = ns.tmp / "links.txt"
     path.write_text("\n".join(links), encoding="utf-8")
     return cli.main(
@@ -531,7 +533,7 @@ def test_a_pasted_posting_is_drafted_without_the_boards_fields(adding, monkeypat
     path.write_text(POSTING, encoding="utf-8")
     adding.web.replies = {GREENHOUSE: STUB_PAGE, **BOARDS[GREENHOUSE]}
     reply = {"company": "Acme", "title": "From The Paste", "location": "Paste City"}
-    monkeypatch.setattr(llm, "posting_chain", lambda spec, model=None: Drafts(reply))
+    monkeypatch.setattr(llm, "posting_chain", lambda spec, model=None, ledger=None: Drafts(reply))
     code = cli.main(
         ["add", GREENHOUSE, "--posting-file", str(path), "--no-apply",
          "--db", str(adding.db), "--sources", str(adding.tmp / "sources.yaml")]

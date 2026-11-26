@@ -5,8 +5,8 @@ import urllib.error
 
 import pytest
 
-from job_pipeline import ai_adapters, llm, router
-from job_pipeline.ai_adapters import LimitError, MissingError
+from job_pipeline import ai_adapters, ai_usage, llm, router
+from job_pipeline.ai_adapters import Answers, LimitError, MissingError, Reply
 from job_pipeline.router import BackendSpec, Router, Task
 
 TASKS = {
@@ -166,7 +166,8 @@ def test_a_failure_moves_the_task_to_the_next_backend(keys):
 
 def test_limits_and_missing_backends_never_use_up_the_fallbacks(keys):
     script = Script(a=LimitError("429"), b=MissingError("gone"), c=llm.LLMError("500"))
-    r = make([api("a", 9), api("b", 8), api("c", 7), api("d", 6)], script, fallbacks=1)
+    backends = [api(x, 9 - i, account=x) for i, x in enumerate("abcd")]
+    r = make(backends, script, fallbacks=1)
     assert r.run("p", task="classify") == '{"ok": true}'
     assert [c[0] for c in script.calls] == ["a", "b", "c", "d"]
     assert "b" not in [s.id for s in r.ranked("classify")]  # missing for the rest of the run
@@ -435,3 +436,187 @@ def test_decisions_go_to_openrouter_with_the_extra_body(monkeypatch):
     fake_urlopen(monkeypatch, {"usage": {}})
     with pytest.raises(llm.LLMError, match="sent no answers"):
         ai_adapters.run_decision(JEV, {}, {})
+
+
+# ---------------------------------------------------------------- limits, pauses and budgets
+
+
+class Clock:
+    def __init__(self, now=1_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def limited(backends, script, ledger, limits=None, scoped=frozenset()):
+    return Router(TASKS, backends, 3, adapters={"fake": script}, limits=limits or {},
+                  model_scoped=scoped, ledger=ledger)  # fmt: skip
+
+
+def test_a_limit_pauses_the_whole_account_for_every_run_sharing_the_ledger(keys, tmp_path):
+    clock = Clock()
+    path = tmp_path / "ai-usage.jsonl"
+    backends = [api("opus", 9, account="claude"), api("haiku", 8, account="claude"),
+                api("flash", 7, account="gemini")]  # fmt: skip
+    script = Script(opus=LimitError("429 slow down", retry_after=120))
+    r = limited(backends, script, ai_usage.Ledger(path, clock))
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["opus", "flash"]  # haiku shares the paused account
+    other = limited(backends, Script(), ai_usage.Ledger(path, clock))  # another run, same file
+    assert [b.id for b in other.ranked("classify")] == ["flash"]
+    assert other.blocked(backends[1]).startswith("paused until ")
+    clock.now += 121
+    assert [b.id for b in other.ranked("classify")] == ["opus", "haiku", "flash"]
+    assert "prompt" not in path.read_text(encoding="utf-8")  # numbers only, never a prompt
+
+
+def test_a_limit_with_no_reset_time_pauses_for_an_hour(keys):
+    clock = Clock()
+    ledger = ai_usage.Ledger(None, clock)
+    r = limited([api("a", 9, account="x"), api("b", 8, account="y")],
+                Script(a=LimitError("quota")), ledger)  # fmt: skip
+    r.run("p", task="classify")
+    assert ledger.paused("x")["until"] == clock.now + ai_usage.DEFAULT_PAUSE
+
+
+def test_a_model_scoped_account_pauses_only_the_model_that_hit_its_limit(keys):
+    backends = [api("pro", 9, account="g"), api("lite", 8, account="g")]
+    script = Script(pro=LimitError("pro quota reached"))
+    r = limited(backends, script, ai_usage.Ledger(), scoped=frozenset({"g"}))
+    r.run("p", task="classify")
+    assert [c[0] for c in script.calls] == ["pro", "lite"]
+    assert [b.id for b in r.ranked("classify")] == ["lite"]
+
+
+def test_spend_is_counted_and_an_account_at_its_budget_is_skipped(keys):
+    clock = Clock()
+    ledger = ai_usage.Ledger(None, clock)
+    priced = api("paid", 9, price=20.0, account="claude", price_input=4.0, price_search=0.01)
+    script = Script(paid=Reply.of('{"ok": 1}', 100_000, 10_000, searches=5))
+    limits = {"claude": (ai_usage.Limit("month", 1.0),)}
+    r = limited([priced, api("free", 5, account="g")], script, ledger, limits)
+    r.run("p", task="classify")
+    cost = 100_000 * 4 / 1e6 + 10_000 * 20 / 1e6 + 5 * 0.01  # 0.4 + 0.2 + 0.05
+    assert ledger.spent("claude", 3600) == pytest.approx(cost)
+    assert r.spent == pytest.approx(cost) and r.usage().endswith(f"about ${cost:.4f} spent")
+    r.run("p", task="classify")  # 1.30 of 1.00 spent now
+    assert r.blocked(priced) == "spent $1.30 of its $1 month budget"
+    assert [b.id for b in r.ranked("classify")] == ["free"]
+    clock.now += ai_usage.WINDOWS["month"] + 1  # the window rolls on
+    assert [b.id for b in r.ranked("classify")] == ["paid", "free"]
+
+
+def test_when_every_model_is_resting_the_error_says_why(keys):
+    ledger = ai_usage.Ledger()
+    ledger.pause("claude", 600, "HTTP 429")
+    r = limited([api("opus", 9, account="claude")], Script(), ledger)
+    with pytest.raises(llm.LLMError, match=r"right now: opus paused until \d\d:\d\d \(HTTP 429\)"):
+        r.run("p", task="classify")
+
+
+def test_decision_models_count_their_spend_and_rest_on_limits(keys):
+    ledger = ai_usage.Ledger()
+    jev = BackendSpec(id="jev", adapter="decisions", label="Jev", model="j", account="or",
+                      api_key_env="KEY_B", base_url="u", price_input=0.042)  # fmt: skip
+    answers = Answers({"backend": {"type": "choice", "choice": "b"}})
+    answers.input_tokens = 1_000_000
+
+    calls = []
+
+    def decide(spec, state, questions):
+        calls.append(spec.id)
+        if len(calls) > 1:
+            raise LimitError("HTTP 402: out of credit")
+        return answers
+
+    r = Router(TASKS, [api("a", 9, account="x"), api("b", 8, account="y"), jev],
+               adapters={"fake": Script()}, deciders=("jev",), decide={"decisions": decide},
+               ledger=ledger)  # fmt: skip
+    r.run("p", task="classify")
+    assert ledger.spent("or", 60) == pytest.approx(0.042)
+    r.run("p", task="classify")
+    assert ledger.paused("or") and calls == ["jev", "jev"]
+    r.run("p", task="classify")
+    assert calls == ["jev", "jev"]  # resting: not asked again
+
+
+def test_a_bad_budget_is_refused(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("accounts: {a: {limits: [{window: fortnight, usd: 3}]}}\n", encoding="utf-8")
+    with pytest.raises(llm.LLMError, match="hour, day, week, month"):
+        router.load_config(path)
+
+
+def test_the_bundled_budgets_load():
+    c = router.load_config()
+    assert c.limits["claude-api"] == (ai_usage.Limit("month", 20.0),)
+    assert "gemini-api" in c.model_scoped
+
+
+def test_the_ledger_skips_a_damaged_line_and_prunes_old_entries(tmp_path, monkeypatch):
+    clock = Clock()
+    path = tmp_path / "l.jsonl"
+    ledger = ai_usage.Ledger(path, clock)
+    ledger.spend("a", "x", 1.0)
+    with path.open("a", encoding="utf-8") as f:
+        f.write('{"t": 1, "kind": "spe')  # cut short by a crash
+    assert ledger.spent("a", 60) == 1.0
+    clock.now += ai_usage.KEEP_SECONDS + 10
+    monkeypatch.setattr(ai_usage, "PRUNE_BYTES", 10)
+    ledger.spend("a", "x", 2.0)
+    assert ledger.spent("a", 10**9) == 2.0 and len(path.read_text().splitlines()) == 1
+
+
+def test_adapters_report_what_a_call_used(monkeypatch):
+    monkeypatch.setenv("T_KEY", "k")
+    reply = {"choices": [{"message": {"content": "[]"}}],
+             "usage": {"prompt_tokens": 10, "completion_tokens": 3}}  # fmt: skip
+    fake_urlopen(monkeypatch, reply)
+    out = ai_adapters.run_openai(spec("openai", base_url="https://h/v1"), "p", web=False)
+    assert (out, out.input_tokens, out.output_tokens) == ("[]", 10, 3)
+    reply = {"candidates": [{"content": {"parts": [{"text": "[]"}]}}],
+             "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2,
+                               "thoughtsTokenCount": 5}}  # fmt: skip
+    fake_urlopen(monkeypatch, reply)
+    out = ai_adapters.run_gemini(spec("gemini"), "p", web=False)
+    assert (out.input_tokens, out.output_tokens) == (7, 7)
+
+
+def test_a_429_with_retry_after_says_when_the_limit_resets(monkeypatch):
+    monkeypatch.setenv("T_KEY", "k")
+
+    def urlopen(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 429, "slow", {"Retry-After": "42"},
+                                     io.BytesIO(b"{}"))  # fmt: skip
+
+    monkeypatch.setattr(ai_adapters.urllib.request, "urlopen", urlopen)
+    with pytest.raises(LimitError) as e:
+        ai_adapters.run_gemini(spec("gemini"), "p", web=False)
+    assert e.value.retry_after == 42
+
+
+def test_claude_api_usage_adds_up_across_a_paused_turn(claude):
+    def used(i, o, s):
+        tools = types.SimpleNamespace(web_search_requests=s)
+        return types.SimpleNamespace(input_tokens=i, output_tokens=o, server_tool_use=tools)
+
+    first, second = message("pause_turn", text=""), message()
+    first.usage, second.usage = used(100, 10, 2), used(200, 20, 1)
+    claude.replies = [first, second]
+    out = ai_adapters.run_anthropic(spec("anthropic"), "p", web=True)
+    assert (out.input_tokens, out.output_tokens, out.searches) == (300, 30, 3)
+
+
+def test_models_lists_what_can_run_and_why_not(monkeypatch, capsys):
+    from job_pipeline import cli
+
+    monkeypatch.setattr(router.shutil, "which", lambda name: None)
+    monkeypatch.setattr(router, "_find_gemini", lambda: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    assert cli.main(["models"]) == 0
+    out = capsys.readouterr().out
+    assert "+ gemini-api-3.8-flash" in out and "ready" in out
+    assert "- claude-api-opus-5-5" in out and "ANTHROPIC_API_KEY isn't set" in out
+    assert "$0.00 of $20 per month" in out
+    assert "Decision models: none (set OPENROUTER_API_KEY)" in out

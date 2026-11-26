@@ -574,7 +574,7 @@ POSTING_BACKENDS = ("copilot", "claude")
 POSTING_CHAIN = ",".join(POSTING_BACKENDS)
 
 
-def posting_chain(spec: str, model: str | None = None):
+def posting_chain(spec: str, model: str | None = None, ledger=None):
     """The backend for read_posting from an --llm value: the router for 'auto' (it sends pasted
     text only to sandboxed models), a chain of copilot and claude, or None for 'none'."""
     if spec.strip().lower() == "none":
@@ -582,7 +582,7 @@ def posting_chain(spec: str, model: str | None = None):
     if spec.strip().lower() == DEFAULT_LLM:
         from . import router  # router imports this module
 
-        return router.backend_for(spec, model)
+        return router.backend_for(spec, model, ledger)
     chain = Chain.parse(spec, model)
     if other := [b.name for b in chain.backends if b.name not in POSTING_BACKENDS]:
         raise LLMError(f"reading a posting needs copilot or claude, not {', '.join(other)}")

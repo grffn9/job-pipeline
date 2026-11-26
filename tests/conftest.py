@@ -63,5 +63,6 @@ def no_real_ai(monkeypatch):
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
         "JOB_PIPELINE_AI_MODELS",
+        "JOB_PIPELINE_AI_LEDGER",
     ):
         monkeypatch.delenv(var, raising=False)

@@ -84,6 +84,16 @@ posting), and each candidate's cost and skill, on OpenRouter providers that don'
 pick runs first and the rest stay fallbacks; if no decision model answers, the best score runs.
 Set `router.decisionBackends: []` in your own model list to route on scores alone.
 
+**Limits.** When a provider answers with a rate or usage limit (or an account out of credit),
+that account is paused until the reset time it gives, or for an hour, and the task moves to
+another account. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
+caps the Claude API at $20 and OpenRouter at $5 per rolling 30 days, counted from the tokens and
+web searches job-pipeline's own calls use (not spend from other apps). An account at its cap is
+skipped until the window rolls on. Pauses and spend go in one ledger every run on the machine
+shares, the ui and the scans it starts included: `runs/ai-usage.jsonl`, or
+`JOB_PIPELINE_AI_LEDGER`. It holds numbers only, never a prompt. `job-pipeline models` lists each
+model, whether it can run here and why not, and each account's spend against its budgets.
+
 Tasks that search the web (company suggestions, commute tiers, careers sites) need a model with
 web search. A task no model here can do says which key to set or CLI to install. A rate limit
 moves the task on to the next model; other failures stop it after three fallbacks. Use your own
