@@ -1550,7 +1550,6 @@ def own_key_server(served, monkeypatch, *argv):
         return 0
 
     monkeypatch.setattr(ui, "launch", fake_launch)
-    monkeypatch.setattr(onboarding.Onboarding, "resume_dir", lambda self: self.folder)
     assert cli.main(["ui", "--no-browser", *argv]) == 0
     return served.servers[0].app, launched
 
@@ -1642,16 +1641,17 @@ def test_ui_lets_everyone_use_the_servers_ai_with_a_star(served, monkeypatch, ca
     assert "AI: every signed-in account" in capsys.readouterr().out
 
 
-def test_an_accounts_apply_run_needs_its_uploaded_resume(served, monkeypatch):
+def test_an_accounts_apply_run_builds_from_its_own_resume_or_setup_uploads(served, monkeypatch):
     launched = []
     monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(kw) or 0)
     assert cli.main(["ui", "--no-browser"]) == 0
     ws = served.servers[0].app.workspace_for(ME)
     ws.runs.submit([1], ["apply", "1", *ws.apply_args])
     assert ws.runs.wait_idle(10)
-    run = ws.runs.snapshot()[0]
-    assert run["state"] == "failed" and "upload a resume in Setup" in run["output"]
-    assert launched == []  # never built from the server's resume folder
+    paths = accounts.own_paths(onboarding.profiles_folder(cli.ROOT), ME)
+    env = launched[0]["environ"]
+    assert env["JOB_PIPELINE_RESUME_DIR"] == str(paths.resume)  # never the server's resume/
+    assert env["JOB_PIPELINE_ONBOARDING"] == str(paths.onboarding)
 
 
 def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commute(
