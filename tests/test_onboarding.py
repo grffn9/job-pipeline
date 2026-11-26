@@ -661,3 +661,22 @@ def test_one_company_failing_to_save_never_stops_the_pull():
 @pytest.mark.parametrize("answers", [{}, {"titles": []}, {"experience": "entry"}, {"titles": "x"}])
 def test_no_survey_titles_keeps_the_ai_ml_scan(answers):
     assert onboarding.target_for_answers(answers) is None
+
+
+def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.view()["unused_priorities"] == []
+    order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
+    view = store.answer("priorities", order)
+    assert view["unused_priorities"] == [
+        "Team and culture", "Benefits", "Career growth", "Work-life balance",
+        "Mission and impact", "Job security",
+    ]  # fmt: skip
+
+
+def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.synced() == {}
+    store.save_synced({"prefs": {"home": "Boston, MA"}})
+    store.answer("personal", BASICS)  # later saves keep it
+    assert Onboarding(tmp_path).synced() == {"prefs": {"home": "Boston, MA"}}

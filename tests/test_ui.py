@@ -978,6 +978,19 @@ def test_an_upload_the_survey_cant_take_is_refused(site):
     assert not site.onboarding.exists()
 
 
+def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(site):
+    # Closing a connection with request bytes still unread resets it, and the client can
+    # lose the answer (issue #77): a body bigger than the socket buffers shows it at once.
+    big = DOCX + b"\x00" * 2_000_000
+    for _ in range(5):
+        assert upload(site, "resume", big, **{"Content-Type": "application/json"})[0] == 415
+        assert upload(site, "nope", big)[0] == 400
+        assert upload(site, "fields", big)[0] == 400
+        status, _, data = post(site, "/api/apply", {"ids": [1], "pad": "x" * 2_000_000})
+        assert status == 413 and "too big" in data["error"]
+    assert not site.onboarding.exists()
+
+
 def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
     assert call(site, "GET", "/api/onboarding/pull")[2] == {"state": "idle", "companies": []}
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": False},
@@ -1126,6 +1139,8 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
     assert environ["JOB_PIPELINE_APPLICATIONS"] == str(folder / "applications")
     assert environ["JOB_PIPELINE_RUNS"] == str(folder / "runs")
     assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
+    # a finished survey fills this account's own prefs and applicant profile, no other
+    assert (ws.prefs_path, ws.applicant_path) == (folder / "prefs.yaml", folder / "applicant.yaml")
 
 
 def test_ui_logs_each_accounts_runs_in_its_own_folder(served, monkeypatch):
@@ -1435,3 +1450,53 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert "job-pipeline" not in note  # a user-facing page: no commands to run
     assert page.is_hidden("#banner")  # no error
     assert not new_site.missing.exists()
+
+
+# --- finishing the survey fills the account's prefs and applicant profile ---
+
+
+def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
+    from job_pipeline import applicant
+    from job_pipeline.prefs import load_prefs
+
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.applicant_path = site.tmp_path / "applicant.yaml"
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    status, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    assert status == 200 and view["complete"]
+    assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
+    assert "Benefits" in view["profile_sync"]["unused"]
+    prefs = load_prefs(site.ws.prefs_path)
+    assert (prefs.home, prefs.rank) == ("Boston, MA", ("comp", "location", "fde"))
+    person = applicant.load(site.ws.applicant_path)
+    assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)
+
+
+def test_a_prefs_file_with_its_own_values_is_kept_and_the_page_is_told(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.prefs_path.write_text("home: Arden, ME\n", encoding="utf-8")
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    synced = view["profile_sync"]
+    assert synced["held"] == ["prefs.yaml"] and synced["written"] == []
+    assert {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
+            "conflict": True} in synced["changes"]  # fmt: skip
+    assert site.ws.prefs_path.read_text(encoding="utf-8") == "home: Arden, ME\n"
+
+
+def test_an_unfinished_survey_writes_no_prefs(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert "profile_sync" not in view
+    assert not site.ws.prefs_path.exists()
+
+
+def test_commute_tiers_drafted_after_the_survey_reach_the_prefs_file(site):
+    from job_pipeline.prefs import load_prefs
+
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    set_up_profile(site)
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})  # drafts tiers
+    assert load_prefs(site.ws.prefs_path).tier_of("Lowell, MA") == "B"

@@ -100,3 +100,14 @@ def test_the_profile_path_comes_from_the_environment_relative_to_the_project(tmp
         applicant.profile_path(tmp_path / "p", {"JOB_PIPELINE_APPLICANT": str(absolute)})
         == absolute
     )
+
+
+def test_parse_checks_a_profile_mapping_without_a_file():
+    person = applicant.parse(
+        {"first_name": "Ada", "last_name": "Lovelace", "email": "ada@example.com",
+         "work_authorization": {"authorized": "yes"}},
+        "the survey",
+    )  # fmt: skip
+    assert (person.full_name, person.authorized, person.sponsorship) == ("Ada Lovelace", True, None)
+    with pytest.raises(applicant.ApplicantError, match="the survey: last_name is required"):
+        applicant.parse({"first_name": "Ada", "email": "ada@example.com"}, "the survey")
