@@ -21,6 +21,7 @@ from . import (
     agent_fill,
     applicant,
     apply,
+    boards,
     fill,
     llm,
     manual,
@@ -1007,11 +1008,28 @@ def _ui_apply_args(args, db_path: Path, prefs: Path) -> list[str]:
     return out + ["--prefs", str(prefs)]
 
 
-def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Workspace:
+def _ui_workspace(
+    args, paths: accounts.Paths, ai: bool, find_board: boards.Propose | None = None
+) -> ui.Workspace:
     """One account's Workspace: its database, prefs, survey, packets and runs, every run
-    pointed at its own files. Without ai its scans classify with the regex prefilter alone."""
+    pointed at its own files. Without ai its scans classify with the regex prefilter alone,
+    and its pull has no AI agent find a board sources.yaml lacks (find_board does with ai)."""
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
+
+    def careers(company: str) -> str:
+        """The careers link the survey has for this company, a hint for the agent."""
+        for c in store.answers().get("companies") or []:
+            if isinstance(c, dict) and str(c.get("name", "")).lower() == company.lower():
+                return str(c.get("careers") or "")
+        return ""
+
+    finder = boards.Finder(
+        Path(args.sources).resolve(),
+        Path(args.companies).resolve(),
+        find_board if ai else None,
+        careers=careers,
+    )
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
@@ -1033,7 +1051,7 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
         runs=ui.Runs(launch_from_ui, log_dir),
         onboarding=store,
-        pull=onboarding.Pull(onboarding.board_finder(sources)),
+        pull=onboarding.Pull(finder),
         database=str(paths.db),
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
         ai=ai,
@@ -1059,18 +1077,21 @@ def cmd_ui(args) -> int:
     if access_settings.bypass:
         _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
-    sources = Path(args.sources)
-    sources_map = load_sources(sources) if sources.exists() else {}
     profiles = onboarding.profiles_folder(ROOT)
     policy = accounts.policy(development_email=access_settings.development_email)
+    # The survey's answers are the person's own, not scraped text. Drafting companies and
+    # commute tiers and finding job boards may browse; job titles need no web. Each goes to
+    # the best model here.
+    chain = router.Router.load(ledger=_ai_ledger())
+    settings = boards.board_settings()
+
+    def find_board(company: str, careers: str) -> dict:
+        return llm.find_board(company, settings, chain, careers=careers)
 
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
-        return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map)
+        return _ui_workspace(args, paths, policy.may_use_ai(user), find_board)
 
-    # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers may browse; job titles need no web. Each goes to the best model here.
-    chain = router.Router.load(ledger=_ai_ledger())
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict) -> list[dict]:

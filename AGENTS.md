@@ -38,7 +38,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   checks and saves each answer to `onboarding/answers.json` plus uploads (and the AI drafts:
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
   (`prefs_for_answers`) and the company-type mix (`company_mix`), and runs the background
-  company pull (`Pull`, with a per-company fetch seam); `llm.suggest_companies` drafts the
+  company pull (`Pull`, with a per-company fetch seam: `boards.Finder` finds a board
+  sources.yaml lacks with `llm.find_board`, probes it, and appends it to sources.yaml and
+  companies.md); `llm.suggest_companies` drafts the
   company list, `llm.suggest_titles` the titles; `ui_files/onboarding.js` draws each screen from
   the step definitions. `companies.is_job_board` keeps LinkedIn/Indeed-style links out: jobs
   only ever come from a company's own careers site or ATS.

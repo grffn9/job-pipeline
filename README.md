@@ -329,6 +329,14 @@ supported ranking keys; the uploaded resume (and optional cover-letter template)
 sources for packets started from the page, together with your other Profile answers as prompt
 context. Companies still need a matching `sources.yaml` entry to be scanned.
 
+While you rank your priorities, each kept company's job board is looked up: in `sources.yaml`,
+or, for a company it doesn't list and an account that may use the server's AI login, by a
+browsing AI (`find_board`) that finds the careers site's applicant tracking system. A board it
+proposes is checked the way `job-pipeline probe` checks one (it must answer with postings; a
+careers site the AI reads instead needs a public link) and only then appended to `sources.yaml`
+with a `# Found in Setup` comment, and the company to `companies.md` under `### Added in Setup`.
+Each company's row on the priorities screen says which board was found, or why none was.
+
 Each answer is checked by the server and saved in the signed-in account's own folder, as
 `profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
 set; `<account>` is a hash of the email), with uploads beside it as `resume.<ext>` and

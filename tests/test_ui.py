@@ -1229,6 +1229,38 @@ def test_ui_pulls_each_accounts_companies_from_the_sources_file(tmp_path, served
     assert states == ["done", "skipped"]
 
 
+def test_ui_has_an_ai_agent_find_boards_missing_from_the_sources_file(
+    tmp_path, served, monkeypatch
+):
+    sources, companies = tmp_path / "sources.yaml", tmp_path / "companies.md"
+    sources.write_text("# kept\nFidelity:\n  source: workday\n", encoding="utf-8")
+    asked = []
+
+    def find_board(company, settings, backend, careers=""):
+        asked.append((company, careers, "greenhouse" in settings, backend.__class__.__name__))
+        return {"source": "llm", "careers_url": "https://globex.com/jobs", "notes": "custom"}
+
+    monkeypatch.setattr(cli.llm, "find_board", find_board)
+    argv = ["ui", "--no-browser", "--sources", str(sources), "--companies", str(companies)]
+    assert cli.main(argv) == 0
+    app = served.servers[0].app
+    mine, theirs = app.workspace_for(ME), app.workspace_for(FRIEND)
+    mine.onboarding.answer("companies", [
+        {"name": "Globex", "careers": "https://globex.com/careers"}, {"name": "Fidelity"},
+    ])  # fmt: skip
+    theirs.pull.start(["Initech"])  # an account without the AI login: reported, not found
+    assert theirs.pull.wait_idle(10)
+    assert theirs.pull.snapshot()["companies"][0]["message"] == "no job board on file yet"
+    mine.pull.start(["Globex", "Fidelity"])
+    assert mine.pull.wait_idle(10)
+    rows = mine.pull.snapshot()["companies"]
+    assert [(c["state"], c["source"]) for c in rows] == [("done", "llm"), ("done", "workday")]
+    assert asked == [("Globex", "https://globex.com/careers", True, "Router")]
+    assert sources.read_text(encoding="utf-8").startswith("# kept\nFidelity:")
+    assert "careers_url: https://globex.com/jobs" in sources.read_text(encoding="utf-8")
+    assert "- [ ] Globex" in companies.read_text(encoding="utf-8")
+
+
 def test_ui_refuses_an_agent_apply_cannot_run(served, capsys):
     assert cli.main(["ui", "--llm", "gemini"]) == 2
     assert "apply runs claude or copilot" in capsys.readouterr().out

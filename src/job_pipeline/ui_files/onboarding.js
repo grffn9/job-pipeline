@@ -750,7 +750,7 @@
       ),
       el("p", {
         class: "muted small",
-        text: "This first version finds each company's job board; reading its jobs comes when the pull is linked to scanning.",
+        text: "This first version finds each company's job board, with an AI looking up any we don't know yet; reading its jobs comes when the pull is linked to scanning.",
       }),
     );
   }
