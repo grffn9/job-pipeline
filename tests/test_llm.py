@@ -633,7 +633,8 @@ def test_chain_falls_through_when_agy_cannot_load_the_no_tools_agent(monkeypatch
 
 
 @pytest.mark.parametrize("name", ["claude", "copilot"])
-def test_other_clis_keep_the_current_folder_and_environment(monkeypatch, name):
+def test_other_clis_keep_the_folder_and_environment_but_never_get_api_keys(monkeypatch, name):
+    """A signed-in claude given ANTHROPIC_API_KEY would bill the key, not the subscription."""
     seen = []
 
     def fake_run(command, **kw):
@@ -642,8 +643,29 @@ def test_other_clis_keep_the_current_folder_and_environment(monkeypatch, name):
 
     monkeypatch.setattr(llm.shutil, "which", lambda cli: f"/opt/bin/{cli}")
     monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setenv("CLI_TEST_KEEP", "yes")
+    for var in llm.API_KEY_VARS:
+        monkeypatch.setenv(var, "secret")
     llm.Backend(name).run("Fit?")
-    assert seen == [(None, None)]
+    ((cwd, env),) = seen
+    assert cwd is None and env["CLI_TEST_KEEP"] == "yes"
+    assert not set(llm.API_KEY_VARS) & set(env)
+
+
+def test_the_gemini_cli_keeps_its_own_key_only():
+    environ = {"GEMINI_API_KEY": "g", "ANTHROPIC_API_KEY": "a", "PATH": "/bin"}
+    env = llm.cli_env(keep=("GEMINI_API_KEY",), environ=environ)
+    assert env == {"GEMINI_API_KEY": "g", "PATH": "/bin"}
+
+
+def test_a_signed_out_cli_says_so(monkeypatch):
+    def fake_run(command, **kw):
+        return subprocess.CompletedProcess(command, 1, "", "Invalid API key · Please run /login")
+
+    monkeypatch.setattr(llm.shutil, "which", lambda cli: f"/opt/bin/{cli}")
+    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    with pytest.raises(llm.LLMError, match="the claude CLI isn't signed in"):
+        llm.Backend("claude").run("Fit?")
 
 
 def test_find_gemini_makes_agy_absolute_since_it_runs_from_another_folder(monkeypatch):

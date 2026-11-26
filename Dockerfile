@@ -1,6 +1,19 @@
 FROM ghcr.io/astral-sh/uv:0.7.13 AS uv
+FROM node:22-trixie-slim AS node
 FROM python:3.12.11-slim
 COPY --from=uv /uv /uvx /bin/
+# Apply's agent is Claude Code, which runs on Node. It writes the documents with Python through
+# uv, and LibreOffice exports them to PDF for the one-page check. It signs in with
+# CLAUDE_CODE_OAUTH_TOKEN (see docs/DEPLOY.md).
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends libreoffice-writer-nogui fonts-liberation \
+        fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+ARG CLAUDE_CODE_VERSION=2.1.268
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PYTHONUNBUFFERED=1
 COPY pyproject.toml uv.lock README.md ./
@@ -10,5 +23,5 @@ RUN uv sync --frozen --no-dev
 RUN useradd --create-home --uid 10001 appuser && mkdir /data && chown appuser:appuser /data
 USER appuser
 ENV PATH="/app/.venv/bin:$PATH" JOB_PIPELINE_DB=/data/jobs.db JOB_PIPELINE_APPLICATIONS=/data/applications \
-    JOB_PIPELINE_PROFILES=/data/profiles JOB_PIPELINE_RUNS=/data/runs
+    JOB_PIPELINE_PROFILES=/data/profiles JOB_PIPELINE_RUNS=/data/runs DISABLE_AUTOUPDATER=1
 CMD ["job-pipeline", "ui", "--no-browser"]

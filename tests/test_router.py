@@ -620,3 +620,12 @@ def test_models_lists_what_can_run_and_why_not(monkeypatch, capsys):
     assert "- claude-api-opus-5-5" in out and "ANTHROPIC_API_KEY isn't set" in out
     assert "$0.00 of $20 per month" in out
     assert "Decision models: none (set OPENROUTER_API_KEY)" in out
+
+
+def test_a_signed_out_cli_is_dropped_without_using_up_fallbacks(monkeypatch):
+    def signed_out(self, prompt, web=False, task=None):
+        raise llm.LLMError("the claude CLI isn't signed in: Please run /login")
+
+    monkeypatch.setattr(llm.Backend, "run", signed_out)
+    with pytest.raises(MissingError):
+        ai_adapters.run_cli(BackendSpec(id="c", adapter="cli", cli="claude"), "p", web=False)

@@ -30,13 +30,21 @@ TUNNEL_TOKEN=<the tunnel token>
 
 Put every allowed email in both the Access policy and `ALLOWED_EMAILS`.
 
-The container has no AI CLI, so the AI steps (company suggestions, job titles, commute tiers,
-scans) use API keys. Put at least one of `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in `.env`;
-those two can search the web, which company suggestions and commute tiers need. With
-`OPENROUTER_API_KEY` as well, TypeSafe Jev picks the model for each call. Check which models
-the app can use, which are paused and what each account has spent against its budget with
-`docker compose exec app job-pipeline models`. Compose passes
-them to the app; nothing else in `.env` reaches it unless `docker-compose.yml` names it.
+The AI steps (company suggestions, job titles, commute tiers, scans) use API keys. Put at least
+one of `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in `.env`; those two can search the web, which
+company suggestions and commute tiers need. With `OPENROUTER_API_KEY` as well, TypeSafe Jev
+picks the model for each call. Check which models the app can use, which are paused and what
+each account has spent against its budget with `docker compose exec app job-pipeline models`.
+
+Apply runs Claude Code in the container, which the image includes with LibreOffice for the
+PDF check. It signs in to your Claude subscription, never an API key. On any machine signed in
+to Claude Code, run `claude setup-token` and put the token it prints in `.env` as
+`CLAUDE_CODE_OAUTH_TOKEN`. The token lasts a year; treat it like a password. Without it Apply
+fails with "isn't signed in". With it, Claude Code also becomes one of the models the AI steps
+may use.
+
+Compose passes these to the app; nothing else in `.env` reaches it unless
+`docker-compose.yml` names it.
 
 Start it:
 

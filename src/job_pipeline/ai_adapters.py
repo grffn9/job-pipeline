@@ -75,7 +75,7 @@ def retry_after(value) -> float | None:
 
 
 class MissingError(LLMError):
-    """The backend can't run here: no CLI installed or no key set."""
+    """The backend can't run here: no CLI installed or signed in, or no key set."""
 
 
 def api_key(env: str) -> str:
@@ -94,7 +94,7 @@ def run_cli(spec, prompt: str, web: bool) -> str:
     try:
         return backend.run(prompt, web=web)
     except LLMError as e:
-        if "not found" in str(e) or "no Gemini CLI found" in str(e):
+        if any(t in str(e) for t in ("not found", "no Gemini CLI found", "isn't signed in")):
             raise MissingError(str(e)) from None
         raise
 
