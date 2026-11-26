@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from job_pipeline import accounts, apply, cli, llm, onboarding, ui
-from job_pipeline.db import COLUMNS, DBError, JobDB
+from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.prefs import Prefs
 
 # --- the job table ---
@@ -286,7 +286,7 @@ def site(jobs, tmp_path):
     titles = FakeTitles()
     commute = FakeCommute()
     ws = ui.Workspace(
-        open_db=lambda: JobDB(db_path, create=False),
+        open_db=lambda create=False: JobDB(db_path, create=create),
         prefs=Prefs,
         applications=jobs.applications,
         apply_args=["--db", str(db_path), "--llm", "claude"],
@@ -371,12 +371,53 @@ def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
 
 
 def test_jobs_api_reports_a_database_problem(site):
-    def broken():
-        raise DBError("No job database at x.db")
+    def broken(create=False):
+        raise DBError("database disk image is malformed")
 
     site.ws.open_db = broken
     status, _, data = call(site, "GET", "/api/jobs")
-    assert status == 500 and data == {"error": "No job database at x.db"}
+    assert status == 500 and data == {"error": "database disk image is malformed"}
+
+
+@pytest.fixture
+def new_site(site):
+    """The server for an account that has no job database yet: a new user."""
+    missing = site.tmp_path / "new" / "jobs.db"
+    site.ws.open_db = lambda create=False: JobDB(missing, create=create)
+    site.ws.database = str(missing)
+    site.missing = missing
+    return site
+
+
+def test_jobs_api_without_a_database_says_so_and_creates_nothing(new_site):
+    status, _, data = call(new_site, "GET", "/api/jobs")
+    assert status == 200
+    assert data["jobs"] == [] and data["no_database"] is True
+    assert data["columns"] == ui.COLUMNS
+    assert not new_site.missing.exists() and not new_site.missing.parent.exists()
+
+
+def test_jobs_api_with_a_database_says_it_has_one(site):
+    assert call(site, "GET", "/api/jobs")[2]["no_database"] is False
+
+
+def test_reading_a_job_without_a_database_is_not_found_and_creates_nothing(new_site):
+    assert post(new_site, "/api/apply", {"ids": [1]})[0] == 404
+    assert post(new_site, "/api/open", {"id": 1})[0] == 404
+    assert download(new_site, 1, "x.docx")[0] == 404
+    status, _, data = post(new_site, "/api/status", {"id": 1, "status": "applied"})
+    assert status == 404 and "job-pipeline" not in data["error"]
+    assert not new_site.missing.exists()
+
+
+def test_adding_a_job_without_a_database_creates_it(new_site):
+    body = {"company": "Manual Co", "title": "Applied AI Engineer"}
+    status, _, data = post(new_site, "/api/add", body)
+    assert status == 201 and data["added"] is True
+    assert new_site.missing.is_file()
+    assert [j["title"] for j in call(new_site, "GET", "/api/jobs")[2]["jobs"]] == [
+        "Applied AI Engineer"
+    ]
 
 
 def tab_button(page: str, tab: str) -> str:
@@ -609,7 +650,7 @@ def accounts_site(tmp_path):
         with JobDB(db_path) as db:
             insert(db, title=f"Job for {email}")
         spaces[email] = ui.Workspace(
-            open_db=lambda p=db_path: JobDB(p, create=False),
+            open_db=lambda create=False, p=db_path: JobDB(p, create=create),
             prefs=Prefs,
             applications=root / "applications",
             apply_args=["--db", str(db_path)],
@@ -719,6 +760,10 @@ def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
             {"step": "personal", "value": BASICS})  # fmt: skip
     assert (accounts_site.suggest.calls, accounts_site.titles.calls,
             accounts_site.commute.calls) == ([], [], [])  # fmt: skip
+    status, _, data = as_user(accounts_site, b, "GET", "/api/onboarding/commute")
+    assert status == 200 and data["state"] == "unavailable" and "AI_ALLOWED_EMAILS" in data["error"]
+    status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/commute", {})
+    assert status == 403 and accounts_site.commute.calls == []
 
 
 def test_a_request_with_no_signed_in_account_is_refused(accounts_site):
@@ -886,6 +931,57 @@ def test_a_failed_commute_draft_is_kept_and_the_home_still_ranks_first(site):
     assert rows[site.ids.ml]["where"] == "Boston, MA (A)"
 
 
+def test_the_commute_status_follows_the_draft_for_the_current_home(site):
+    held = []
+    site.app.background = held.append  # the draft waits until the test runs it
+    assert call(site, "GET", "/api/onboarding/commute")[2] == {
+        "state": "none", "home": "", "sizes": {}, "error": ""}  # fmt: skip
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    status, _, data = call(site, "GET", "/api/onboarding/commute")
+    assert status == 200 and (data["state"], data["home"]) == ("drafting", "Boston, MA")
+    held.pop()()
+    ready = call(site, "GET", "/api/onboarding/commute")[2]
+    assert ready == {"state": "ready", "home": "Boston, MA", "sizes": {"A": 2, "B": 1, "C": 0},
+                     "error": ""}  # fmt: skip
+
+
+def test_try_again_redrafts_a_failed_commute_without_changing_any_answer(site):
+    site.app.draft_commute = FakeCommute(error="no backend can browse")
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    failed = call(site, "GET", "/api/onboarding/commute")[2]
+    assert (failed["state"], failed["error"]) == ("failed", "no backend can browse")
+    answers = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))["answers"]
+    site.app.draft_commute = site.commute
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 202 and data["state"] == "ready" and data["sizes"]["A"] == 2
+    assert site.commute.calls == ["Boston, MA 02108"]
+    saved = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))
+    assert saved["answers"] == answers
+    assert saved["commute"]["tiers"]["B"] == ["Lowell, MA"] and saved["commute"]["error"] == ""
+
+
+def test_try_again_redrafts_tiers_already_drafted(site):
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert post(site, "/api/onboarding/commute", {})[0] == 202
+    assert site.commute.calls == ["Boston, MA 02108", "Boston, MA 02108"]
+
+
+def test_a_commute_draft_already_running_is_not_started_again(site):
+    held = []
+    site.app.background = held.append
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 202 and data["state"] == "drafting" and len(held) == 1
+
+
+def test_redrafting_the_commute_needs_a_home_and_the_pages_token(site):
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 409 and "basics" in data["error"]
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert call(site, "POST", "/api/onboarding/commute", {})[0] == 403
+    assert site.commute.calls == ["Boston, MA 02108"]
+
+
 def test_companies_wait_for_the_field_and_title_answers(site):
     post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
     status, _, data = post(site, "/api/onboarding/companies", {})
@@ -932,6 +1028,19 @@ def test_an_upload_the_survey_cant_take_is_refused(site):
     assert upload(site, "nope", DOCX)[0] == 400
     too_big = {"Content-Length": str(onboarding.UPLOAD_LIMIT + 1)}
     assert upload(site, "resume", b"", **too_big)[0] == 413
+    assert not site.onboarding.exists()
+
+
+def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(site):
+    # Closing a connection with request bytes still unread resets it, and the client can
+    # lose the answer (issue #77): a body bigger than the socket buffers shows it at once.
+    big = DOCX + b"\x00" * 2_000_000
+    for _ in range(5):
+        assert upload(site, "resume", big, **{"Content-Type": "application/json"})[0] == 415
+        assert upload(site, "nope", big)[0] == 400
+        assert upload(site, "fields", big)[0] == 400
+        status, _, data = post(site, "/api/apply", {"ids": [1], "pad": "x" * 2_000_000})
+        assert status == 413 and "too big" in data["error"]
     assert not site.onboarding.exists()
 
 
@@ -1036,11 +1145,29 @@ def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, mo
     for user in (ME, FRIEND):
         ws = app.workspace_for(user)
         assert ws.database == str(folder_of(user) / "jobs.db")
-        with ws.open_db() as db:  # made the first time, empty
+        assert not (folder_of(user) / "jobs.db").exists()  # made only when a job is written
+        with ws.open_db(create=True) as db:  # then empty
             assert db.list() == []
     assert (folder_of(FRIEND) / "prefs.yaml").is_file()
     assert app.workspace_for({"email": "Friend@Example.com"}) is app.workspace_for(FRIEND)
     assert app.workspace_for(ME) is not app.workspace_for(FRIEND)
+
+
+def test_ui_starts_for_a_new_account_without_creating_its_database(served):
+    # A new user's first stop is the Profile tab: viewing the page writes no job database.
+    assert cli.main(["ui", "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(FRIEND)
+    with pytest.raises(NoDatabase):
+        ws.open_db()
+    assert not (folder_of(FRIEND) / "jobs.db").exists()
+
+
+def test_ui_takes_no_db_flag_so_a_mistyped_one_is_refused(served, capsys):
+    # Every account's database lives in its own folder; a --db would be silently ignored.
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["ui", "--no-browser", "--db", "jobz.db"])
+    assert stopped.value.code == 2
+    assert "--db" in capsys.readouterr().err and served.servers == []
 
 
 def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
@@ -1126,6 +1253,7 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     assert app.suggest(basis) == [{"name": "Acme"}]
     fields, titles, kw = asked["companies"]
     assert (fields, titles, kw["home"]) == (["Finance"], ["Analyst"], "Boston, MA")
+    assert kw["limit"] == onboarding.SUGGEST_TOTAL
     labels = dict(onboarding.COMPANY_TYPES)
     assert kw["company_types"] == [("startup", labels["startup"], 67),
                                    ("large", labels["large"], 33)]  # fmt: skip
@@ -1293,6 +1421,21 @@ def test_a_set_up_profile_opens_on_jobs_with_every_tab_open(site, browser):
     assert shown_tabs(page) == ["tab-jobs"]
     assert page.is_enabled("#tab-btn-jobs") and page.is_enabled("#tab-btn-runs")
     assert page.get_attribute("#tab-btn-jobs", "title") in (None, "")
+
+
+def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_jobs(
+    new_site, browser
+):
+    page = open_page(browser, new_site)
+    assert shown_tabs(page) == ["tab-setup"]  # the survey isn't done: the first stop
+    set_up_profile(new_site)
+    page = open_page(browser, new_site)
+    page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
+    note = page.inner_text("#grid tbody")
+    assert "No jobs yet" in note and "Scan selected companies" in note
+    assert "job-pipeline" not in note  # a user-facing page: no commands to run
+    assert page.is_hidden("#banner")  # no error
+    assert not new_site.missing.exists()
 
 
 # --- finishing the survey fills the account's prefs and applicant profile ---

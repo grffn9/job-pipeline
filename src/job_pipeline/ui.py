@@ -33,7 +33,7 @@ from . import accounts, apply, from_survey, rank
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
-from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound
+from .db import MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
@@ -359,8 +359,12 @@ HOST = "127.0.0.1"  # this machine only: the page starts agents on it
 DEFAULT_PORT = 8737
 TOKEN_HEADER = "X-Job-Pipeline-Token"
 MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD_LIMIT
+DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before closing (_drain)
+DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
+NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
+NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -381,7 +385,9 @@ def _in_thread(work: Callable[[], None]) -> None:
 class Workspace:
     """One account's data and runs: everything a request of theirs reads, writes or starts."""
 
-    open_db: Callable[[], JobDB]  # the account's job database, opened for each request
+    # The account's job database, opened for each request: open_db() to read, which never
+    # creates it (NoDatabase when there is none yet), open_db(create=True) to add a job.
+    open_db: Callable[..., JobDB]
     prefs: Callable[[], Prefs]  # read for each request, so a prefs change shows on refresh
     applications: Path  # where its packets are built
     apply_args: list[str]  # the flags every apply run gets after its ids
@@ -460,6 +466,14 @@ def _shown(arg: str) -> str:
     return f'"{arg}"' if not arg or any(c.isspace() for c in arg) else arg
 
 
+def _declared_size(header: str | None) -> int:
+    """A request's Content-Length as a byte count, 0 when it is missing or not a count."""
+    try:
+        return max(0, int(header or 0))
+    except ValueError:
+        return 0
+
+
 class _Refused(Exception):
     def __init__(self, status: HTTPStatus, message: str):
         super().__init__(message)
@@ -517,6 +531,39 @@ class Handler(BaseHTTPRequestHandler):
         self._handle(self._post)
 
     def _handle(self, route: Callable[[str], None]) -> None:
+        self._unread = _declared_size(self.headers.get("Content-Length"))
+        try:
+            self._route(route)
+        finally:
+            self._drain()
+
+    def _drain(self) -> None:
+        """Read and drop what's left of the request body once the answer is sent. Closing a
+        socket with bytes still unread resets the connection, and the client can lose the
+        answer, as a refused upload did on Windows (issue #77). A body declared bigger than
+        DRAIN_LIMIT isn't waited for, and a client that stops sending only holds the thread
+        for DRAIN_TIMEOUT."""
+        left = self._unread
+        if not 0 < left <= DRAIN_LIMIT:
+            return
+        try:
+            self.connection.settimeout(DRAIN_TIMEOUT)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 64 * 1024))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            pass  # the client went away or stalled: nothing more to answer
+        self._unread = 0
+
+    def _read(self, size: int) -> bytes:
+        """The next size bytes of the request body."""
+        data = self.rfile.read(size)
+        self._unread = max(0, self._unread - len(data))
+        return data
+
+    def _route(self, route: Callable[[str], None]) -> None:
         try:
             # Every request must name this server: a site that points its own name at
             # 127.0.0.1 (DNS rebinding) then can't read the job list or the page's token.
@@ -536,6 +583,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, e.status)
         except accounts.AccountError as e:
             self._json({"error": str(e)}, HTTPStatus.FORBIDDEN)
+        except NoDatabase:  # a new account: it has no jobs to read yet
+            self._json({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
         except survey.SurveyError as e:
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
         except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
@@ -559,6 +608,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._onboarding().view())
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
+        elif path == "/api/onboarding/commute":
+            self._json(self._commute(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
         elif path == "/api/scan":
@@ -577,11 +628,17 @@ class Handler(BaseHTTPRequestHandler):
     def _jobs(self) -> dict:
         ws = self._ws()
         prefs = self._prefs()
-        with ws.open_db() as db:
-            rows = db.list()
+        try:
+            with ws.open_db() as db:
+                rows = db.list()
+        except NoDatabase:  # a new account: viewing the page never creates its database
+            rows, missing = [], True
+        else:
+            missing = False
         return {
             "columns": COLUMNS,
             "jobs": job_rows(rows, prefs, ws.applications),
+            "no_database": missing,
             "statuses": list(STATUSES),
             "apply_command": ws.apply_command(),
             "database": ws.database,
@@ -612,6 +669,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._suggest(), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/titles":
             self._json(self._titles())
+        elif path == "/api/onboarding/commute":
+            self._json(self._redraft_commute(), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/pull":
             self._json(self._pull(), HTTPStatus.ACCEPTED)
         elif path == "/api/scan":
@@ -652,15 +711,20 @@ class Handler(BaseHTTPRequestHandler):
     def _onboarding(self) -> survey.Onboarding:
         return self._ws().onboarding
 
+    def _no_ai(self, what: str) -> str:
+        """Why this account can't do what (it would spend the server's AI account), or ""."""
+        if self._ws().ai:
+            return ""
+        who = accounts.identity(self._user() or {})
+        return (
+            f"{what} uses the server's AI account, which {who} isn't allowed to use: "
+            f"ask whoever runs this server to add you to {accounts.AI_VAR}"
+        )
+
     def _need_ai(self, what: str) -> None:
         """Refuse what would spend the server's AI account for an account not allowed to."""
-        if not self._ws().ai:
-            who = accounts.identity(self._user() or {})
-            raise _Refused(
-                HTTPStatus.FORBIDDEN,
-                f"{what} uses the server's AI account, which {who} isn't allowed to use: "
-                f"ask whoever runs this server to add you to {accounts.AI_VAR}",
-            )
+        if reason := self._no_ai(what):
+            raise _Refused(HTTPStatus.FORBIDDEN, reason)
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -668,7 +732,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send JSON")
         size = self._size(MAX_BODY)
         try:
-            return json.loads(self.rfile.read(size) or b"null")
+            return json.loads(self._read(size) or b"null")
         except ValueError:
             raise _Refused(HTTPStatus.BAD_REQUEST, "not valid JSON") from None
 
@@ -700,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
         if kind != "application/octet-stream":
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send the file's bytes")
         survey.step(step_id)  # an unknown step is refused before anything is read
-        data = self.rfile.read(self._size(survey.UPLOAD_LIMIT))
+        data = self._read(self._size(survey.UPLOAD_LIMIT))
         name = unquote(self.headers.get("X-File-Name") or "")
         return self._onboarding().save_file(step_id, name, data)
 
@@ -761,14 +825,53 @@ class Handler(BaseHTTPRequestHandler):
             drafted = store.save_titles(new)["titles_suggested"]
         return {"titles": survey.titles_for(fields, drafted), "titles_suggested": drafted}
 
-    def _draft_commute(self, store: survey.Onboarding) -> None:
+    def _redraft_commute(self) -> dict:
+        """Draft the commute tiers around the saved home again (Try again), whatever the last
+        draft was; no answer changes. A draft already running carries on instead."""
+        store = self._onboarding()
+        if not survey.home(store.answers()):
+            raise _Refused(HTTPStatus.CONFLICT, "answer the basics (your city and state) first")
+        self._need_ai("Drafting commute tiers")
+        if self.app.draft_commute is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_COMMUTE_DRAFTER)
+        self._draft_commute(store, again=True)
+        return self._commute(store)
+
+    def _commute(self, store: survey.Onboarding) -> dict:
+        """Where the commute tiers around the saved home stand: none (no home yet), drafting,
+        ready (with each tier's size), failed (with why), idle (not drafted for this home) or
+        unavailable (this account can't use the AI that drafts them)."""
+        place = survey.home(store.answers())
+        shown = {"state": "none", "home": place, "sizes": {}, "error": ""}
+        if not place:
+            return shown
+        with self.app._drafting_lock:
+            drafting = (str(store.folder), place) in self.app._drafting
+        saved = store.commute() or {}
+        tiers = saved.get("tiers")
+        if drafting:
+            return shown | {"state": "drafting"}
+        if saved.get("home") == place and isinstance(tiers, dict) and tiers:
+            sizes = {str(n): len(ps) for n, ps in tiers.items() if isinstance(ps, list)}
+            return shown | {"state": "ready", "sizes": sizes}
+        if saved.get("home") == place and saved.get("error"):
+            return shown | {"state": "failed", "error": str(saved["error"])}
+        if reason := self._no_ai("Drafting commute tiers"):
+            return shown | {"state": "unavailable", "error": reason}
+        if self.app.draft_commute is None:
+            return shown | {"state": "unavailable", "error": NO_COMMUTE_DRAFTER}
+        return shown | {"state": "idle"}
+
+    def _draft_commute(self, store: survey.Onboarding, again: bool = False) -> None:
         """Draft commute tiers around the basics' home in the background, unless they are
-        drafted (or being drafted) for that home already. The jobs table ranks by them."""
+        being drafted for that home already, or (unless again) drafted for it already. The jobs
+        table ranks by them."""
         draft = self.app.draft_commute if self._ws().ai else None
         answers = store.answers()
         place = survey.home(answers)
         saved = store.commute() or {}
-        if draft is None or not place or (saved.get("home") == place and saved.get("tiers")):
+        drafted = saved.get("home") == place and saved.get("tiers")
+        if draft is None or not place or (drafted and not again):
             return
         key = (str(store.folder), place)
         with self.app._drafting_lock:
@@ -895,6 +998,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with self._ws().open_db() as db:
                 db.update(job_id, status=status.strip())
+        except NoDatabase:
+            raise
         except (DBError, JobNotFound) as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
         return {"ok": True, "id": job_id, "status": status.strip()}
@@ -912,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
-            with ws.open_db() as db:
+            with ws.open_db(create=True) as db:
                 job_id, added = db.add_manual(job, date.today().isoformat())
                 if notes:
                     db.update(job_id, notes=notes)
