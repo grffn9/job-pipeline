@@ -20,7 +20,6 @@
     basis: null, // what a company list would be drafted from now: stale when it differs
     titlesSuggested: {}, // AI-drafted job titles for fields with no built-in list
     complete: false,
-    folder: "",
     index: 0, // the screen shown: a step's index, or steps.length for the summary
     editing: false, // came from the summary's Edit: go back there after saving
     screen: null, // the shown question's {body, value(), valid(), save()?}
@@ -41,7 +40,6 @@
       basis: view.basis || null,
       titlesSuggested: view.titles_suggested || {},
       complete: view.complete,
-      folder: view.folder || "",
     });
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
   }
@@ -837,7 +835,7 @@
         class: "survey-help",
         text: missing.length
           ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
-          : `Your answers are saved in ${survey.folder || "the onboarding folder"}. Edit any of them below.`,
+          : "Your answers are saved. Edit any of them below.",
       }),
       el(
         "dl",

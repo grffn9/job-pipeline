@@ -121,7 +121,13 @@ async function main() {
   const error = find("#survey-error");
   const q = find("#survey-q");
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans }),
+    JSON.stringify({
+      error: error ? error.textContent : null,
+      question: q ? q.textContent : null,
+      text: [...root.walk()].map((n) => n.textContent).filter(Boolean),
+      calls,
+      scans,
+    }),
   );
 }
 

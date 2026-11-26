@@ -76,3 +76,11 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
     )
     assert shown["error"] == ""
     assert shown["scans"] == 1
+
+
+def test_the_summary_does_not_show_the_servers_folder():
+    view = survey_view({i: ["x"] for i in IDS if i != "resume"} | {"resume": RESUME}, at=None,
+                       complete=True) | {"folder": "/data/profiles/abc123/onboarding"}  # fmt: skip
+    shown = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])
+    assert shown["question"] == "You're all set"
+    assert not [t for t in shown["text"] if "/data/" in t]
