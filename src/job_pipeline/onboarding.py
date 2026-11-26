@@ -7,7 +7,7 @@ most to them in a job, as a ranked list. While they rank those, the approved com
 are pulled in the background.
 
 Every answer is checked here, then saved in the onboarding folder: answers.json plus the
-uploaded templates. The rest of the pipeline reads them from there once it is linked up.
+uploaded templates. from_survey.py turns them into prefs.yaml and the applicant profile.
 """
 
 from __future__ import annotations
@@ -276,8 +276,10 @@ STEPS: list[dict] = [
         "label": "Company types",
         "question": "What kinds of companies do you want to work for?",
         "help": "Drag to order them, the kind you want most first. Your company list leans "
-        "toward the ones at the top.",
+        "toward the ones at the top. Switch off any you're not interested in and your list "
+        "leaves them out.",
         "options": _options(COMPANY_TYPES),
+        "min": 1,  # the answer lists only the kinds left on; a full list means all on
     },
     {
         "id": "companies",
@@ -562,9 +564,22 @@ def _text(spec: dict, value) -> str:
 
 
 def _rank(spec: dict, value) -> list[str]:
+    """The options in the person's order. A step with a "min" lets them leave options out (the
+    answer lists only the ones they want, at least min); one without needs every option."""
     values = [o["value"] for o in spec["options"]]
-    if not isinstance(value, list) or sorted(map(str, value)) != sorted(values):
-        raise SurveyError(f"{spec['label']}: put each of {', '.join(values)} in order, once")
+    shape = (
+        isinstance(value, list)
+        and all(isinstance(v, str) and v in values for v in value)
+        and len(set(value)) == len(value)
+    )
+    if "min" not in spec:
+        if not shape or len(value) != len(values):
+            raise SurveyError(f"{spec['label']}: put each of {', '.join(values)} in order, once")
+    elif not shape or len(value) < spec["min"]:
+        raise SurveyError(
+            f"{spec['label']}: order the ones you want, each once, keeping at least "
+            f"{spec['min']} of {', '.join(values)}"
+        )
     return list(value)
 
 
@@ -609,7 +624,8 @@ def home(answers: Mapping[str, object], with_zip: bool = False) -> str:
 
 def company_mix(order: list[str], total: int = SUGGEST_TOTAL) -> list[tuple[str, int]]:
     """How many of total companies each ranked company type gets: the first of n types weighs
-    n, the last 1, rounded so the counts add up to total."""
+    n, the last 1, rounded so the counts add up to total. order holds only the types the person
+    left on, so a type they switched off gets none."""
     n = len(order)
     if not n:
         return []
@@ -720,7 +736,8 @@ class Onboarding:
 
     def _read(self) -> dict:
         if not self.path.exists():
-            return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {}}
+            return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {},
+                    "synced": {}}  # fmt: skip
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except ValueError as e:
@@ -732,11 +749,13 @@ class Onboarding:
         ):
             raise OnboardingError(f"{self.path} can't be read: it isn't the survey's answers")
         commute, titles = data.get("commute"), data.get("titles_suggested")
+        synced = data.get("synced")
         return {
             "answers": data["answers"],
             "suggested": data.get("suggested"),
             "commute": commute if isinstance(commute, dict) else None,
             "titles_suggested": titles if isinstance(titles, dict) else {},
+            "synced": synced if isinstance(synced, dict) else {},
         }
 
     def _write(self, data: dict) -> None:
@@ -748,6 +767,7 @@ class Onboarding:
             "suggested": data["suggested"],
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "synced": data["synced"],
         }
         text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         _write_atomic(self.path, text.encode("utf-8"))
@@ -762,6 +782,7 @@ class Onboarding:
             "basis": suggest_basis(data["answers"]),
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "unused_priorities": unused_priorities(data["answers"]),
             "next": upcoming,
             "complete": upcoming is None,
         }
@@ -863,6 +884,18 @@ class Onboarding:
             self._write(data)
             return self._shown(data)
 
+    def synced(self) -> dict:
+        """What the survey last wrote into prefs.yaml and the applicant profile:
+        {"prefs": {key: value}, "applicant": {dotted key: value}} (from_survey.sync)."""
+        with self._lock:
+            return self._read()["synced"]
+
+    def save_synced(self, record: dict) -> None:
+        with self._lock:
+            data = self._read()
+            data["synced"] = record
+            self._write(data)
+
     def selected_companies(self) -> list[str]:
         """The companies the person kept ticked, in their list's order."""
         companies = self.answers().get("companies") or []
@@ -935,6 +968,15 @@ def _commute_around(base: Prefs, place: str, drafted: Mapping | None) -> Prefs:
     commute = tuple((name, tuple(ps)) for (name, _), ps in zip(named, lists, strict=True) if ps)
     names = {name for name, _ in commute}
     return replace(base, commute=commute, hybrid_only=base.hybrid_only & names)
+
+
+def unused_priorities(answers: Mapping[str, object]) -> list[str]:
+    """The ranked priorities no rank key measures yet, by label, in the person's order: kept in
+    the answers, but not ranking jobs."""
+    labels = dict(PRIORITIES)
+    ranked = answers.get("priorities")
+    order = ranked if isinstance(ranked, list) else []
+    return [labels.get(p, str(p)) for p in order if p not in PRIORITY_RANK]
 
 
 def prefs_for_answers(

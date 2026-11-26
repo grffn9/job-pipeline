@@ -12,40 +12,52 @@ from . import SLUG_RE, UUID_RE, Source
 _WORKPLACES = {"onsite": "onsite", "remote": "remote", "hybrid": "hybrid"}  # else "unspecified"
 
 
-def fetch(params: dict, queries: list[str]) -> list[Job]:
-    site = params["site"]
+def _api(params: dict) -> str:
     host = "api.eu.lever.co" if params.get("region") == "eu" else "api.lever.co"
-    data = get_json(f"https://{host}/v0/postings/{site}", {"mode": "json"})
-    jobs = []
-    for j in data:
-        cats = j.get("categories") or {}
-        lists = "\n".join(
-            f"{x.get('text', '')}\n{x.get('content', '')}" for x in j.get("lists") or []
-        )
-        desc = "\n".join(
-            p for p in (j.get("descriptionPlain"), lists, j.get("additionalPlain")) if p
-        )
-        everywhere = [x for x in cats.get("allLocations") or [] if x]
-        loc = cats.get("location") or ", ".join(everywhere)
-        extra = []
-        if cats.get("location"):
-            extra = [x for x in dict.fromkeys(everywhere) if x != loc]
-        jobs.append(
-            Job(
-                company="",
-                title=j.get("text", "").strip(),
-                url=j.get("hostedUrl", ""),
-                location=loc,
-                description=desc,
-                source="lever",
-                job_id=f"lever:{site}:{j.get('id')}",
-                extra_locations=extra,
-                workplace=_WORKPLACES.get(str(j.get("workplaceType") or "").lower(), ""),
-                countries=[j["country"].upper()] if j.get("country") else [],
-                pays=comp.from_lever(j.get("salaryRange")),
-            )
-        )
-    return jobs
+    return f"https://{host}/v0/postings/{params['site']}"
+
+
+def _job(j: dict, site: str) -> Job:
+    """A posting as the board lists it (the listing and a posting's own endpoint agree)."""
+    cats = j.get("categories") or {}
+    lists = "\n".join(f"{x.get('text', '')}\n{x.get('content', '')}" for x in j.get("lists") or [])
+    desc = "\n".join(p for p in (j.get("descriptionPlain"), lists, j.get("additionalPlain")) if p)
+    everywhere = [x for x in cats.get("allLocations") or [] if x]
+    loc = cats.get("location") or ", ".join(everywhere)
+    extra = []
+    if cats.get("location"):
+        extra = [x for x in dict.fromkeys(everywhere) if x != loc]
+    return Job(
+        company="",
+        title=j.get("text", "").strip(),
+        url=j.get("hostedUrl", ""),
+        location=loc,
+        description=desc,
+        source="lever",
+        job_id=f"lever:{site}:{j.get('id')}",
+        extra_locations=extra,
+        workplace=_WORKPLACES.get(str(j.get("workplaceType") or "").lower(), ""),
+        countries=[j["country"].upper()] if j.get("country") else [],
+        pays=comp.from_lever(j.get("salaryRange")),
+    )
+
+
+def fetch(params: dict, queries: list[str]) -> list[Job]:
+    return [_job(j, params["site"]) for j in get_json(_api(params), {"mode": "json"})]
+
+
+def read_one(
+    job: Job, params: dict, with_form: bool
+) -> tuple[Job | None, list[forms.Field] | None]:
+    """The posting from its own endpoint, so apply never downloads the whole board, and when
+    asked its form from the apply page. (None, None) when the board no longer has it."""
+    try:
+        data = get_json(f"{_api(params)}/{job.job_id.rsplit(':', 1)[-1]}", {"mode": "json"})
+    except FetchError:
+        return None, None
+    if not isinstance(data, dict) or not data.get("id"):
+        return None, None
+    return _job(data, params["site"]), (form(job, params) if with_form else None)
 
 
 # The apply page (about 2 MB, read for matches only) holds each custom question card as JSON in
@@ -118,5 +130,12 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
 
 
 SOURCE = Source(
-    "lever", fetch, ("site",), details=details, form=form, link=link, apply_page=apply_page
+    "lever",
+    fetch,
+    ("site",),
+    details=details,
+    form=form,
+    link=link,
+    apply_page=apply_page,
+    read_one=read_one,
 )

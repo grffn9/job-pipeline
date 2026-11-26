@@ -1,0 +1,228 @@
+"""Turning the setup survey's answers into prefs.yaml and applicant.yaml (from_survey.py)."""
+
+import pytest
+import yaml
+
+from job_pipeline import applicant, from_survey
+from job_pipeline.onboarding import Onboarding
+from job_pipeline.prefs import load_prefs
+
+BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
+PRIORITIES = ["pay", "benefits", "location", "growth", "balance", "mission", "stability", "culture"]
+LINKS = {"linkedin": "https://www.linkedin.com/in/ada", "portfolio": "", "github": "",
+         "website": "https://ada.dev"}  # fmt: skip
+AUTH = {"authorized": True, "sponsorship": None}
+TIERS = {"home": "Boston, MA", "tiers": {"A": ["Cambridge, MA"], "B": ["Lowell, MA"], "C": []}}
+
+
+@pytest.fixture
+def files(tmp_path):
+    """A survey with the basics, links, work authorization and priorities answered, and where
+    its prefs and applicant profile go."""
+    store = Onboarding(tmp_path / "onboarding")
+    store.answer("personal", BASICS)
+    store.answer("links", LINKS)
+    store.answer("authorization", AUTH)
+    store.answer("priorities", PRIORITIES)
+    return store, tmp_path / "prefs.yaml", tmp_path / "applicant.yaml"
+
+
+def sync(files, **kw):
+    store, prefs, person = files
+    return from_survey.sync(store, prefs, person, **kw)
+
+
+def changes(result, path):
+    return {c.key: (c.old, c.new) for c in result.changes if c.path == path}
+
+
+# --- the mapping ---
+
+
+def test_a_new_prefs_file_gets_the_home_commute_and_rank_from_the_survey(files):
+    store, prefs, _ = files
+    store.save_commute("Boston, MA", tiers=TIERS["tiers"])
+    result = sync(files)
+    assert prefs in result.written
+    p = load_prefs(prefs)
+    assert p.home == "Boston, MA"
+    assert p.rank == ("comp", "benefits", "location", "fde")  # in the survey order, then as today
+    assert p.commute == (
+        ("A", ("Boston, MA", "Cambridge, MA")), ("B", ("Lowell, MA",))
+    )  # fmt: skip
+    assert changes(result, prefs)["home"] == (None, "Boston, MA")
+
+
+def test_priorities_with_no_rank_key_are_listed_as_not_used_yet(files):
+    result = sync(files)
+    assert result.unused == [
+        "Career growth", "Work-life balance", "Mission and impact", "Job security",
+        "Team and culture",
+    ]  # fmt: skip
+    store, _, _ = files
+    assert store.answers()["priorities"] == PRIORITIES  # kept in the answers
+
+
+def test_the_applicant_profile_gets_only_what_the_person_stated(files):
+    _, _, person = files
+    result = sync(files)
+    assert person in result.written
+    a = applicant.load(person)
+    assert (a.first_name, a.last_name, a.email) == ("Ada", "Lovelace", "ada@example.com")
+    assert a.links == {"linkedin": "https://www.linkedin.com/in/ada", "website": "https://ada.dev"}
+    assert (a.authorized, a.sponsorship) == (True, None)  # sponsorship left for each form
+    assert "sponsorship" not in person.read_text(encoding="utf-8")
+
+
+def test_a_multi_word_name_keeps_everything_after_the_first_word_as_the_last_name(files):
+    store, _, person = files
+    store.answer("personal", BASICS | {"name": "Juan de la Cruz"})
+    sync(files)
+    a = applicant.load(person)
+    assert (a.first_name, a.last_name) == ("Juan", "de la Cruz")
+
+
+def test_a_one_word_name_leaves_a_new_applicant_profile_unwritten_and_says_why(files):
+    store, prefs, person = files
+    store.answer("personal", BASICS | {"name": "Ada"})
+    result = sync(files)
+    assert not person.exists()
+    assert prefs in result.written  # prefs still written
+    assert any("last_name" in note for note in result.notes)
+
+
+# --- merging with files that already exist ---
+
+HAND_PREFS = """\
+# my prefs
+home: Boston, MA
+filters:
+  active_clearance: true   # no active-clearance jobs
+rank: [fde, effort]
+"""
+
+
+def test_existing_prefs_keep_their_other_keys_and_comments(files):
+    _, prefs, _ = files
+    prefs.write_text(HAND_PREFS, encoding="utf-8")
+    result = sync(files)
+    assert result.conflicts == []  # adding location and comp to a rank isn't a different value
+    text = prefs.read_text(encoding="utf-8")
+    assert "# my prefs" in text and "# no active-clearance jobs" in text
+    p = load_prefs(prefs)
+    assert p.rank == ("comp", "benefits", "location", "fde", "effort")
+    assert p.drop_active_clearance is True
+
+
+def test_an_applicant_profile_gets_missing_values_filled_without_force(files):
+    _, _, person = files
+    person.write_text(
+        "# mine\nfirst_name: Ada\nlast_name: Lovelace\nemail: ada@example.com\nphone: '555'\n",
+        encoding="utf-8",
+    )
+    result = sync(files)
+    assert person in result.written
+    a = applicant.load(person)
+    assert a.phone == "555" and a.links["website"] == "https://ada.dev" and a.authorized is True
+    assert person.read_text(encoding="utf-8").startswith("# mine\n")
+
+
+# --- never replacing a value the person wrote without --force ---
+
+
+def test_a_different_hand_written_value_is_not_replaced_without_force(files):
+    _, prefs, person = files
+    prefs.write_text("home: Arden, ME\nrank: [comp, location, fde]\n", encoding="utf-8")
+    hand = "first_name: Ada\nlast_name: Lovelace\nemail: ada@work.example\n"
+    person.write_text(hand, encoding="utf-8")
+    result = sync(files)
+    assert result.written == []
+    assert sorted(result.held) == sorted([prefs, person])
+    assert prefs.read_text(encoding="utf-8") == "home: Arden, ME\nrank: [comp, location, fde]\n"
+    assert person.read_text(encoding="utf-8") == hand
+    conflicts = {(c.path, c.key): (c.old, c.new) for c in result.conflicts}
+    assert conflicts[(prefs, "home")] == ("Arden, ME", "Boston, MA")
+    assert conflicts[(person, "email")] == ("ada@work.example", "ada@example.com")
+    assert (person, "links.website") not in conflicts  # filling a blank isn't a conflict
+
+
+def test_force_replaces_the_different_values(files):
+    _, prefs, person = files
+    prefs.write_text("home: Arden, ME\n", encoding="utf-8")
+    person.write_text("first_name: Ada\nlast_name: L\nemail: ada@work.example\n", encoding="utf-8")
+    result = sync(files, force=True)
+    assert sorted(result.written) == sorted([prefs, person])
+    assert load_prefs(prefs).home == "Boston, MA"
+    assert applicant.load(person).email == "ada@example.com"
+
+
+def test_only_the_file_with_a_conflict_is_held(files):
+    _, prefs, person = files
+    prefs.write_text("home: Arden, ME\n", encoding="utf-8")
+    result = sync(files)
+    assert result.held == [prefs] and result.written == [person]
+
+
+def test_a_dry_run_lists_the_changes_and_writes_nothing(files):
+    _, prefs, person = files
+    result = sync(files, dry_run=True)
+    assert result.written == [] and result.changes
+    assert not prefs.exists() and not person.exists()
+
+
+def test_values_the_survey_wrote_are_updated_when_the_answers_change(files):
+    store, prefs, person = files
+    sync(files)
+    store.answer("personal", BASICS | {"city": "Austin", "state": "TX", "email": "a@b.co"})
+    store.answer("priorities", ["location", "pay", *PRIORITIES[1:2], *PRIORITIES[3:]])
+    result = sync(files)
+    assert result.conflicts == [] and sorted(result.written) == sorted([prefs, person])
+    p = load_prefs(prefs)
+    assert (p.home, p.rank) == ("Austin, TX", ("location", "comp", "benefits", "fde"))
+    assert p.commute == (("A", ("Austin, TX",)),)
+    assert applicant.load(person).email == "a@b.co"
+
+
+def test_commute_tiers_drafted_after_the_survey_replace_the_ones_it_wrote(files):
+    store, prefs, _ = files
+    sync(files)
+    assert load_prefs(prefs).commute == (("A", ("Boston, MA",)),)
+    store.save_commute("Boston, MA", tiers=TIERS["tiers"])
+    result = sync(files)
+    assert result.conflicts == []
+    assert load_prefs(prefs).tier_of("Lowell, MA") == "B"
+
+
+def test_a_hand_edited_commute_table_is_kept_when_the_home_is_the_same(files):
+    store, prefs, _ = files
+    sync(files)
+    data = yaml.safe_load(prefs.read_text(encoding="utf-8"))
+    data["commute"] = {"A": ["Boston, MA", "Quincy, MA"]}
+    prefs.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    store.save_commute("Boston, MA", tiers=TIERS["tiers"])
+    result = sync(files)
+    assert result.changes == []
+    assert load_prefs(prefs).tier_of("Quincy, MA") == "A"
+
+
+def test_nothing_to_change_writes_nothing(files):
+    _, prefs, _ = files
+    sync(files)
+    before = prefs.stat().st_mtime_ns, prefs.read_bytes()
+    result = sync(files)
+    assert result.changes == [] and result.written == []
+    assert (prefs.stat().st_mtime_ns, prefs.read_bytes()) == before
+
+
+def test_without_an_applicant_path_only_prefs_are_written(files):
+    store, prefs, person = files
+    result = from_survey.sync(store, prefs, None)
+    assert result.written == [prefs] and not person.exists()
+
+
+def test_a_broken_prefs_file_is_reported_and_left_alone(files):
+    _, prefs, _ = files
+    prefs.write_text("rank: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="YAML"):
+        sync(files)
+    assert prefs.read_text(encoding="utf-8") == "rank: [unclosed\n"

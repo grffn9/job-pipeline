@@ -757,6 +757,27 @@ def test_export_shows_each_jobs_packet_after_its_status(tmp_path):
     assert "0001-acme-ml-engineer" in [ws.cell(r, heads.index("Packet") + 1).value for r in (2, 3)]
 
 
+def test_export_shows_the_ai_rule_apply_found_after_the_packet(tmp_path):
+    import csv
+
+    from job_pipeline.models import Job
+    from job_pipeline.xlsx_io import export
+
+    jobs = [Job("Acme", "ML Engineer", "https://a/1"), Job("Zeta", "AI Engineer", "https://z/1")]
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(jobs, "2026-11-14")
+        acme = next(r["id"] for r in db.list() if r["company"] == "Acme")
+        db.set_ai_rule(acme, "Do not use AI")
+        rows = db.list()
+    export(rows, tmp_path / "out.csv")
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        table = {r["Company"]: r for r in reader}
+    heads = reader.fieldnames
+    assert heads.index("AI Rule") == heads.index("Packet") + 1
+    assert (table["Acme"]["AI Rule"], table["Zeta"]["AI Rule"]) == ("Do not use AI", "")
+
+
 def test_import_moves_a_ready_row_on_when_the_workbook_says_you_applied(tmp_path):
     from job_pipeline.models import Job
 

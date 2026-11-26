@@ -9,6 +9,7 @@
 
 (() => {
   const PULL_POLL = 1200;
+  const COMMUTE_POLL = 3000;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
   const AUTOCOMPLETE = { url: "url", email: "email", state: "address-level1", zip: "postal-code" };
@@ -19,6 +20,8 @@
     suggested: null, // {basis, companies: [{name, why, type, careers}]}
     basis: null, // what a company list would be drafted from now: stale when it differs
     titlesSuggested: {}, // AI-drafted job titles for fields with no built-in list
+    unusedPriorities: [], // ranked priorities that don't rank jobs yet
+    profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
     folder: "",
     index: 0, // the screen shown: a step's index, or steps.length for the summary
@@ -28,6 +31,9 @@
     pull: null,
     pullBox: null,
     pullTimer: null,
+    commute: null, // the commute tiers around the saved home: {state, home, sizes, error}
+    commuteBox: null,
+    commuteTimer: null,
   };
 
   // --- talking to the server ---
@@ -40,6 +46,8 @@
       suggested: view.suggested,
       basis: view.basis || null,
       titlesSuggested: view.titles_suggested || {},
+      unusedPriorities: view.unused_priorities || [],
+      profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
       folder: view.folder || "",
     });
@@ -598,10 +606,18 @@
   function rankScreen(step, answer) {
     const labels = Object.fromEntries(step.options.map((o) => [o.value, o.label]));
     const values = step.options.map((o) => o.value);
-    let order =
-      Array.isArray(answer) && answer.length === values.length && answer.every((v) => v in labels)
-        ? [...answer]
-        : values;
+    // A step with a min lets options be switched off ("not interested"): its answer lists only
+    // the ones left on, so an older answer that lists every option means all on.
+    const canLeaveOut = step.min !== undefined;
+    const fits =
+      Array.isArray(answer) &&
+      answer.every((v) => v in labels) &&
+      new Set(answer).size === answer.length &&
+      (canLeaveOut ? answer.length >= step.min : answer.length === values.length);
+    let order = fits ? [...answer, ...values.filter((v) => !answer.includes(v))] : values;
+    const off = new Set(fits ? values.filter((v) => !answer.includes(v)) : []);
+    const kept = () => order.filter((v) => !off.has(v));
+    let toggles = {}; // value -> its "not interested" switch, as last drawn
     let dragging = null;
     const list = el("ol", { class: "rank-list", "aria-label": `${step.label}, most important first` });
 
@@ -616,13 +632,23 @@
       }
     }
 
+    function toggle(value) {
+      if (off.has(value)) off.delete(value);
+      else if (kept().length > step.min) off.add(value);
+      draw();
+      toggles[value].focus(); // the drawn item's switch, now saying the opposite
+    }
+
     function draw() {
+      const onList = kept();
+      toggles = {};
       list.replaceChildren(
         ...order.map((value, i) => {
+          const isOff = off.has(value);
           const item = el(
             "li",
             {
-              class: "rank-item",
+              class: isOff ? "rank-item off" : "rank-item",
               draggable: "true",
               ondragstart: (e) => {
                 dragging = i;
@@ -646,8 +672,19 @@
               },
             },
             el("span", { class: "rank-handle", "aria-hidden": "true", text: "⠿" }),
-            el("span", { class: "rank-num", text: String(i + 1) }),
+            el("span", { class: "rank-num", text: isOff ? "–" : String(onList.indexOf(value) + 1) }),
             el("span", { class: "rank-label", text: labels[value] }),
+            canLeaveOut
+              ? (toggles[value] = el("button", {
+                  type: "button",
+                  class: "rank-toggle",
+                  "aria-label": isOff ? `Include ${labels[value]}` : `Not interested in ${labels[value]}`,
+                  title: isOff ? "Include this again" : "Leave this out",
+                  disabled: !isOff && onList.length <= step.min,
+                  text: isOff ? "Include" : "Not interested",
+                  onclick: () => toggle(value),
+                }))
+              : null,
             el("button", {
               type: "button",
               class: "rank-move",
@@ -676,8 +713,8 @@
     if (step.pull) startPull(); // the companies are picked: pull their jobs meanwhile
     return {
       body: el("div", { class: "rank" }, list, step.pull ? pullPanel() : null),
-      value: () => order,
-      valid: () => true,
+      value: () => kept(),
+      valid: () => !canLeaveOut || kept().length >= step.min,
     };
   }
 
@@ -790,6 +827,107 @@
     pollPull();
   }
 
+  // --- the commute tiers drafted around the home, shown on the basics screen and the summary ---
+
+  function commutePanel() {
+    survey.commuteBox = el("section", { class: "commute", "aria-live": "polite", hidden: true });
+    showCommute();
+    return survey.commuteBox;
+  }
+
+  function tierSizes(sizes) {
+    const places = (n) => (n ? `${n} ${n === 1 ? "place" : "places"}` : "none");
+    return Object.entries(sizes || {})
+      .map(([tier, n]) => `tier ${tier}: ${places(n)}`)
+      .join(", ");
+  }
+
+  function drawCommute() {
+    const box = survey.commuteBox;
+    if (!box) return;
+    const c = survey.commute;
+    const home = (c && c.home) || "";
+    const nearby = `only ${home} counts as nearby`;
+    const button = (text, cls) =>
+      el("button", { type: "button", class: cls, text, onclick: redraftCommute });
+    let shown = null; // nothing before a home is saved
+    if (!home) shown = null;
+    else if (c.state === "drafting")
+      shown = el(
+        "p",
+        { class: "survey-note", role: "status" },
+        el("span", { class: "spinner", "aria-hidden": "true" }),
+        ` Drafting commute tiers around ${home}: the towns near enough to commute to. ` +
+          `Until they're ready, ${nearby}.`,
+      );
+    else if (c.state === "ready")
+      shown = el(
+        "p",
+        { class: "survey-note" },
+        `Commute tiers around ${home} are ready: ${tierSizes(c.sizes)}. Jobs nearer you rank first. `,
+        button("Draft again", "link"),
+      );
+    else if (c.state === "failed")
+      shown = el(
+        "div",
+        { class: "survey-warn", role: "alert" },
+        el("p", { text: `Couldn't draft commute tiers around ${home}: ${c.error || "something went wrong"}` }),
+        el("p", { class: "muted", text: `Until they're drafted, ${nearby}.` }),
+        button("Try again"),
+      );
+    else if (c.state === "idle")
+      shown = el(
+        "p",
+        { class: "survey-note" },
+        `Commute tiers around ${home} haven't been drafted yet, so ${nearby}. `,
+        button("Draft them", "link"),
+      );
+    else if (c.state === "unavailable")
+      shown = el("p", { class: "survey-note", text: `For now, ${nearby}. ${c.error}` });
+    else if (c.state === "error")
+      shown = el("p", { class: "muted", text: `Couldn't check the commute tiers: ${c.error}` });
+    box.hidden = !shown;
+    fill(box, shown);
+  }
+
+  function pollCommute() {
+    clearTimeout(survey.commuteTimer);
+    if (!survey.commute || survey.commute.state !== "drafting") return;
+    survey.commuteTimer = setTimeout(async () => {
+      if (!survey.commuteBox || !survey.commuteBox.isConnected) return; // left the screen
+      try {
+        survey.commute = await api("/api/onboarding/commute");
+      } catch {
+        // the server may be restarting; try again next time
+      }
+      drawCommute();
+      pollCommute();
+    }, COMMUTE_POLL);
+  }
+
+  async function showCommute() {
+    try {
+      survey.commute = await api("/api/onboarding/commute");
+    } catch (e) {
+      survey.commute = { state: "error", home: "", error: e.message };
+    }
+    drawCommute();
+    pollCommute();
+  }
+
+  async function redraftCommute() {
+    const before = survey.commute || {};
+    survey.commute = { ...before, state: "drafting", error: "" };
+    drawCommute();
+    try {
+      survey.commute = await api("/api/onboarding/commute", {});
+    } catch (e) {
+      survey.commute = { ...before, state: "failed", error: e.message };
+    }
+    drawCommute();
+    pollCommute();
+  }
+
   // --- the summary ---
 
   function answerText(step) {
@@ -819,10 +957,34 @@
         );
       case "text":
         return v || "Nothing added";
-      case "rank":
-        return v.map((x, i) => `${i + 1}. ${(step.options.find((o) => o.value === x) || { label: x }).label}`).join("  ");
+      case "rank": {
+        const label = (x) => (step.options.find((o) => o.value === x) || { label: x }).label;
+        const left = step.min === undefined ? [] : step.options.filter((o) => !v.includes(o.value));
+        const ranked = v.map((x, i) => `${i + 1}. ${label(x)}`).join("  ");
+        return left.length ? `${ranked}  · Not interested: ${left.map((o) => o.label).join(", ")}` : ranked;
+      }
     }
     return String(v);
+  }
+
+  // What a finished survey couldn't put into the preferences jobs are ranked by: values the
+  // person set themselves (kept), anything that couldn't be filled in, and priorities no
+  // ranking uses yet. Nothing when every answer was used.
+  function profileNote() {
+    const sync = survey.profileSync || {};
+    const lines = [];
+    if (sync.error) lines.push(sync.error);
+    const kept = (sync.changes || []).filter((c) => c.conflict);
+    if (kept.length) {
+      const what = kept.map((c) => `${c.key} (${c.old} → ${c.new})`).join(", ");
+      lines.push(`Your own settings were kept, so these answers aren't used there yet: ${what}.`);
+    }
+    lines.push(...(sync.notes || []));
+    if (survey.unusedPriorities.length) {
+      lines.push(`${survey.unusedPriorities.join(", ")}: saved, but jobs aren't ranked by them yet.`);
+    }
+    if (!lines.length) return null;
+    return el("div", { class: "profile-note" }, lines.map((text) => el("p", { class: "survey-help", text })));
   }
 
   function summaryCard() {
@@ -839,6 +1001,7 @@
           ? `Still to answer: ${missing.map((s) => s.label).join(", ")}.`
           : `Your answers are saved in ${survey.folder || "the onboarding folder"}. Edit any of them below.`,
       }),
+      missing.length ? null : profileNote(),
       el(
         "dl",
         { class: "summary" },
@@ -861,6 +1024,7 @@
           ),
         ),
       ),
+      commutePanel(),
       pullPanel(),
       el(
         "div",
@@ -917,6 +1081,7 @@
       el("h1", { class: "survey-q", id: "survey-q", tabindex: "-1", text: step.question }),
       step.help ? el("p", { class: "survey-help", text: step.help }) : null,
       el("div", { class: "survey-body" }, survey.screen.body),
+      step.id === "personal" ? commutePanel() : null, // the home saved here sets the commute
       el("p", { class: "survey-error", id: "survey-error", role: "alert", hidden: true }),
       el("div", { class: "survey-nav" }, back, el("span", { class: "spacer" }), skip, next),
     );
@@ -931,7 +1096,9 @@
     $("#survey-count").textContent = total ? `${done} of ${total} answered` : "";
     $("#setup-count").textContent = survey.complete || !total ? "" : `${done}/${total}`;
     clearTimeout(survey.pullTimer);
+    clearTimeout(survey.commuteTimer);
     survey.pullBox = null;
+    survey.commuteBox = null;
     const atSummary = survey.index >= total;
     $("#survey-stage").replaceChildren(atSummary ? summaryCard() : questionCard(survey.steps[survey.index]));
     refreshNext();

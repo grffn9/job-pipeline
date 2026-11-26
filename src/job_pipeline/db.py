@@ -18,7 +18,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -68,10 +68,14 @@ V3_COLUMNS = {
 # Column added in version 4: the application packet folder `job-pipeline apply` built, by its name
 # inside the applications folder ("" = none). Only apply sets it, so it is not in EDITABLE.
 V4_COLUMNS = {"packet": "TEXT NOT NULL DEFAULT ''"}
-# Column added in version 5: how many kinds of benefit the posting lists, 0-3 (benefits.score;
+# Column added in version 5: the rule on applicants using AI that `job-pipeline apply` last found
+# in the job's posting or form ("" = none found, or never checked). A job skipped for one stays
+# "new", and `apply --top` passes over it unless --force. Only apply sets it.
+V5_COLUMNS = {"ai_rule": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 6: how many kinds of benefit the posting lists, 0-3 (benefits.score;
 # 0 = it lists none, so no signal). Scans set it, and `scan --rescan` fills it for older rows.
-V5_COLUMNS = {"benefits": "INTEGER NOT NULL DEFAULT 0"}
-ADDED_COLUMNS = {**V2_COLUMNS, **V3_COLUMNS, **V4_COLUMNS, **V5_COLUMNS}  # in the order added
+V6_COLUMNS = {"benefits": "INTEGER NOT NULL DEFAULT 0"}
+ADDED_COLUMNS = {**V2_COLUMNS, **V3_COLUMNS, **V4_COLUMNS, **V5_COLUMNS, **V6_COLUMNS}  # in order
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
 
@@ -162,6 +166,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["essays"] = _count(rec.get("essays"))
     rec["benefits"] = _count(rec.get("benefits"))
     rec.setdefault("packet", "")
+    rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
 
 
@@ -620,6 +625,15 @@ class JobDB:
             if self.conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone() is None:
                 raise JobNotFound(f"No job with id {job_id}")
         return False
+
+    def set_ai_rule(self, job_id: int, rule: str) -> None:
+        """Record the rule on applicants using AI that apply found in one job's posting, on one
+        line ("" clears it). Its own short write; the status is left as it is.
+
+        JobNotFound if there is no such job.
+        """
+        with self.write():
+            self.set_fields(job_id, ai_rule=" ".join(str(rule or "").split()))
 
     def get(self, job_id: int) -> dict:
         """One job's row, decoded as list() gives it. JobNotFound if there is none."""

@@ -16,7 +16,8 @@ const state = {
   jobs: [],
   statuses: [],
   applyCommand: "",
-  ai: true, // whether this account may use the server's AI account (Apply builds with it)
+  ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
+  ownKey: false, // whether this server can keep the account's own AI key
   sort: null, // {key, dir: 1 | -1}; null = rank order
   query: "",
   statusFilter: new Set(),
@@ -351,7 +352,11 @@ function actionsFor(job) {
 }
 
 function applyBlocked(job) {
-  if (!state.ai) return "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
+  if (!state.ai) {
+    return state.ownKey
+      ? "Apply needs AI: save your own Anthropic API key in your Profile, or ask the server's owner"
+      : "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
+  }
   if (job.status === "ready") return "Its packet is built: Open it, review it and submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
@@ -551,6 +556,7 @@ async function applyTo(jobs) {
     ids.forEach((id) => state.selected.delete(id));
     toast(`Queued run #${run.id} for ${ids.map((id) => `#${id}`).join(", ")}`);
     await refreshRuns();
+    schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
     showError(`Couldn't start apply: ${e.message}`);
   }
@@ -695,6 +701,63 @@ async function loadJobs() {
   }
 }
 
+// --- the account's own AI key: sent once when saved, never shown or sent back ---
+
+function showAiKey(view) {
+  state.ownKey = view.available;
+  $("#ai-key").hidden = !view.available;
+  if (!view.available) return;
+  $("#ai-key-status").textContent = view.saved
+    ? "Your own Anthropic API key is saved. Apply, AI-checked scans and setup drafts use it, billed to your Anthropic account. Paste a new key to replace it."
+    : "Apply, AI-checked scans and setup drafts can run on your own Anthropic API key, billed to your Anthropic account. It is stored encrypted and never shown again.";
+  $("#ai-key-remove").hidden = !view.saved;
+  $("#ai-key-save").textContent = view.saved ? "Replace key" : "Save key";
+  const error = $("#ai-key-error");
+  error.textContent = view.error || "";
+  error.hidden = !view.error;
+}
+
+async function loadAiKey() {
+  try {
+    showAiKey(await api("/api/ai-key"));
+  } catch {
+    $("#ai-key").hidden = true;
+  }
+}
+
+async function aiKeyChanged(request, done) {
+  const error = $("#ai-key-error");
+  error.hidden = true;
+  for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = true;
+  try {
+    showAiKey(await request());
+    $("#ai-key-input").value = "";
+    state.ai = (await api("/api/auth/me")).ai !== false;
+    if (state.columns.length) renderGrid();
+    toast(done);
+  } catch (e) {
+    error.textContent = e.message;
+    error.hidden = false;
+  } finally {
+    for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = false;
+  }
+}
+
+function saveAiKey(e) {
+  e.preventDefault();
+  const key = $("#ai-key-input").value.trim();
+  if (!key) {
+    $("#ai-key-error").textContent = "Paste your Anthropic API key first";
+    $("#ai-key-error").hidden = false;
+    return;
+  }
+  aiKeyChanged(() => api("/api/ai-key", { key }), "Saved your AI key");
+}
+
+function removeAiKey() {
+  aiKeyChanged(() => api("/api/ai-key/remove", {}), "Removed your AI key");
+}
+
 async function refreshRuns() {
   const { runs } = await api("/api/runs");
   const active = new Map();
@@ -824,6 +887,8 @@ function wire() {
   $("#add-job-cancel").addEventListener("click", closeAddJobDialog);
   $("#packet-close").addEventListener("click", closePacket);
   $("#add-job-form").addEventListener("submit", addJob);
+  $("#ai-key-form").addEventListener("submit", saveAiKey);
+  $("#ai-key-remove").addEventListener("click", removeAiKey);
   $("#apply-selected").addEventListener("click", () => {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
   });
@@ -862,7 +927,9 @@ async function start() {
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
     window.jobPipeline = { scanSelected };
+    state.ai = auth.ai !== false;
     showCell();
+    loadAiKey();
     loadJobs();
     Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
   } catch (e) {

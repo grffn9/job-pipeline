@@ -76,3 +76,169 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
     )
     assert shown["error"] == ""
     assert shown["scans"] == 1
+
+
+IDLE_PULL = {"state": "idle", "companies": []}
+
+
+def test_the_summary_says_what_your_own_settings_kept_and_what_doesnt_rank_jobs_yet():
+    answers = {i: ["x"] for i in IDS if i != "priorities"}
+    done = survey_view(answers | {"priorities": ["pay"]}, at=None, complete=True) | {
+        "unused_priorities": ["Benefits", "Career growth"],
+        "profile_sync": {
+            "written": ["applicant.yaml"], "held": ["prefs.yaml"], "notes": [], "unused": [],
+            "error": "",
+            "changes": [{"file": "prefs.yaml", "key": "home", "old": "Arden, ME",
+                         "new": "Boston, MA", "conflict": True}],
+        },
+    }  # fmt: skip
+    shown = run_survey(
+        {
+            "/api/onboarding": survey_view(answers, at="priorities"),
+            "/api/onboarding/answer": done,
+            "/api/onboarding/pull": IDLE_PULL,
+        },  # fmt: skip
+        ["submit"],
+    )
+    assert shown["question"] == "You're all set"  # the summary
+    assert any("home (Arden, ME → Boston, MA)" in n for n in shown["notes"])
+    assert any("Benefits, Career growth" in n for n in shown["notes"])
+
+
+def test_the_summary_has_no_settings_note_when_everything_was_used():
+    answers = {i: ["x"] for i in IDS}
+    shown = run_survey(
+        {"*": survey_view(answers, at=None, complete=True), "/api/onboarding/pull": IDLE_PULL}, []
+    )
+    assert shown["notes"] == []
+
+
+# --- the commute tiers drafted around the home ---
+
+BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
+
+
+def commute(state: str, **extra) -> dict:
+    return {"state": state, "home": "Boston, MA", "sizes": {}, "error": ""} | extra
+
+
+def test_the_basics_screen_says_a_commute_draft_failed_and_try_again_redrafts_it():
+    shown = run_survey(
+        {
+            "*": survey_view({"personal": BASICS}, at="personal"),
+            "/api/onboarding/commute": commute("failed", error="no AI here can browse the web"),
+            "POST /api/onboarding/commute": commute("ready", sizes={"A": 4, "B": 1, "C": 0}),
+        },
+        [],
+    )
+    assert shown["question"] == question("personal")
+    assert (
+        "Couldn't draft commute tiers around Boston, MA: no AI here can browse the web"
+        in (shown["text"])
+    )
+    assert "only Boston, MA counts as nearby" in shown["text"]
+    shown = run_survey(
+        {
+            "*": survey_view({"personal": BASICS}, at="personal"),
+            "/api/onboarding/commute": commute("failed", error="no AI here can browse the web"),
+            "POST /api/onboarding/commute": commute("ready", sizes={"A": 4, "B": 1, "C": 0}),
+        },
+        ["click:Try again"],
+    )
+    posts = [c for c in shown["calls"] if c["method"] == "POST"]
+    assert posts == [{"path": "/api/onboarding/commute", "method": "POST"}]  # no answer saved
+    assert "Couldn't draft" not in shown["text"]
+    assert "tier A: 4 places, tier B: 1 place, tier C: none" in shown["text"]
+
+
+def test_the_summary_says_the_commute_tiers_are_ready_with_their_sizes():
+    answers = {i: ["x"] for i in IDS} | {"personal": BASICS}
+    shown = run_survey(
+        {
+            "*": survey_view(answers, at=None),
+            "/api/onboarding/pull": IDLE_PULL,
+            "/api/onboarding/commute": commute("ready", sizes={"A": 1, "B": 2}),
+        },
+        [],
+    )
+    assert (
+        "Commute tiers around Boston, MA are ready: tier A: 1 place, tier B: 2 places"
+        in (shown["text"])
+    )
+
+
+def test_the_summary_says_commute_tiers_are_being_drafted():
+    answers = {i: ["x"] for i in IDS} | {"personal": BASICS}
+    shown = run_survey(
+        {
+            "*": survey_view(answers, at=None),
+            "/api/onboarding/pull": IDLE_PULL,
+            "/api/onboarding/commute": commute("drafting"),
+        },
+        [],
+    )
+    assert "Drafting commute tiers around Boston, MA" in shown["text"]
+    assert "Try again" not in shown["text"]
+
+
+def test_no_commute_status_shows_before_there_is_a_home():
+    shown = run_survey(
+        {"*": survey_view({}, at="personal"), "/api/onboarding/commute": commute("none", home="")},
+        [],
+    )
+    assert "ommute tiers" not in shown["text"]
+
+
+TYPE_LABELS = dict(onboarding.COMPANY_TYPES)
+TYPE_ORDER = [value for value, _ in onboarding.COMPANY_TYPES]
+BEFORE_TYPES = {i: ["x"] for i in IDS[: IDS.index("company_types")]}
+
+
+def sent_answer(shown: dict) -> dict:
+    (call,) = [c for c in shown["posted"] if c["path"] == "/api/onboarding/answer"]
+    return call["body"]
+
+
+def test_a_company_type_switched_off_is_left_out_of_the_answer():
+    off = f"Not interested in {TYPE_LABELS['public']}"
+    shown = run_survey(
+        {"*": survey_view(BEFORE_TYPES, at="company_types")}, [f"click:{off}", "submit"]
+    )
+    assert shown["error"] == ""
+    assert sent_answer(shown) == {
+        "step": "company_types",
+        "value": [t for t in TYPE_ORDER if t != "public"],
+    }
+
+
+def test_the_last_company_type_left_on_cant_be_switched_off():
+    answers = BEFORE_TYPES | {"company_types": ["startup"]}  # the others were switched off
+    shown = run_survey({"*": survey_view(answers, at="company_types")}, [])
+    toggles = {b["label"]: b["disabled"] for b in shown["buttons"]}
+    assert toggles[f"Not interested in {TYPE_LABELS['startup']}"] is True
+    assert toggles[f"Include {TYPE_LABELS['large']}"] is False
+
+
+def test_a_switched_off_company_type_can_be_switched_back_on():
+    answers = BEFORE_TYPES | {"company_types": ["startup", "large"]}
+    back_on = f"Include {TYPE_LABELS['public']}"
+    shown = run_survey(
+        {"*": survey_view(answers, at="company_types")}, [f"click:{back_on}", "submit"]
+    )
+    assert sent_answer(shown)["value"] == ["startup", "large", "public"]
+
+
+def test_an_older_full_company_type_ranking_shows_every_type_on():
+    answers = BEFORE_TYPES | {"company_types": TYPE_ORDER[::-1]}
+    shown = run_survey({"*": survey_view(answers, at="company_types")}, ["submit"])
+    assert not any(b["label"].startswith("Include ") for b in shown["buttons"])
+    assert sent_answer(shown)["value"] == TYPE_ORDER[::-1]
+
+
+def test_priorities_have_no_not_interested_switch():
+    answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]}
+    shown = run_survey(
+        {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL}, []
+    )
+    assert any(b["label"].startswith("Move ") for b in shown["buttons"])
+    assert not any(b["label"].startswith("Not interested") for b in shown["buttons"])

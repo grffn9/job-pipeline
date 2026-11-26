@@ -181,6 +181,33 @@ def test_company_types_are_ranked_before_the_companies_are_suggested():
     assert onboarding.validate("company_types", order[::-1]) == order[::-1]
 
 
+def test_company_types_can_be_left_out_but_one_must_stay():
+    order = [o["value"] for o in onboarding.step("company_types")["options"]]
+    wanted = ["startup", "large", "midsize"]  # government and nonprofits switched off
+    assert onboarding.validate("company_types", wanted) == wanted
+    assert onboarding.validate("company_types", ["small"]) == ["small"]
+    assert onboarding.validate("company_types", order) == order  # an older answer: all on
+    for bad in ([], ["startup", "startup"], ["startup", "moon base"], "startup", [1]):
+        with pytest.raises(SurveyError, match="Company types"):
+            onboarding.validate("company_types", bad)
+
+
+def test_priorities_still_rank_every_option():
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    assert onboarding.validate("priorities", order[::-1]) == order[::-1]
+    with pytest.raises(SurveyError, match="Priorities"):
+        onboarding.validate("priorities", order[:-1])
+
+
+def test_the_company_mix_splits_only_across_the_types_left_on():
+    on = onboarding.validate("company_types", ["startup", "large"])
+    assert onboarding.company_mix(on) == [("startup", 67), ("large", 33)]
+    (only,) = onboarding.company_mix(onboarding.validate("company_types", ["small"]))
+    assert only == ("small", onboarding.SUGGEST_TOTAL)
+    every = [o["value"] for o in onboarding.step("company_types")["options"]]
+    assert [t for t, _ in onboarding.company_mix(every)] == every  # an older answer: all on
+
+
 def test_only_the_priorities_screen_starts_the_job_pull():
     assert [s["id"] for s in onboarding.STEPS if s.get("pull")] == ["priorities"]
 
@@ -585,3 +612,25 @@ def test_finding_a_companys_job_board_is_the_first_pull_step():
             "state": "skipped", "source": None, "jobs": None,
             "message": "no job board on file yet",
         }  # fmt: skip
+
+
+def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.view()["unused_priorities"] == []
+    order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
+    view = store.answer("priorities", order)
+    assert view["unused_priorities"] == [
+        "Team and culture",
+        "Career growth",
+        "Work-life balance",
+        "Mission and impact",
+        "Job security",
+    ]  # fmt: skip: benefits ranks by the benefits key
+
+
+def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.synced() == {}
+    store.save_synced({"prefs": {"home": "Boston, MA"}})
+    store.answer("personal", BASICS)  # later saves keep it
+    assert Onboarding(tmp_path).synced() == {"prefs": {"home": "Boston, MA"}}

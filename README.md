@@ -162,6 +162,7 @@ uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
+uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
 
 uv run job-pipeline ui                         # every job and command in a web page, Apply buttons
 ```
@@ -278,6 +279,14 @@ nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile,
 and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
 stay off.
 
+With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
+instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
+Claude Code), AI-checked scans and survey drafts then use that key and none of the server's AI
+logins or keys, with their spend and limit pauses in the account's own `runs/ai-usage.jsonl`.
+The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
+page, and deleted from disk when the account removes it. The Apply agent gets it only in its
+environment, never as a file in its packet folder.
+
 #### Profile setup
 
 There is no account to create and no password to set: the page has no sign-in of its own. Hosted,
@@ -296,15 +305,19 @@ questions, in order:
 1. **About you**: full name, contact email, and where you live: city, state (a US state name
    becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the
    background (`draft_commute`, a browsing AI); until they arrive, or if no AI can browse, your
-   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers.
+   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers. This
+   screen and the summary say whether the tiers are drafting, ready (with each tier's size) or
+   failed (with why), and **Try again** drafts them again without changing any answer.
 2. **Education**: college or university, major(s), and optional degree and graduation date.
 3. **Field or industry**: pick any number, or add your own.
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
    field, and titles an AI drafts (once, no web) for a field you added; add any title.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
-   nonprofit employers into your order.
+   nonprofit employers into your order, and switch off any you're not interested in (at least
+   one stays on).
 6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
-   split across company types by your ranking (the first of six gets about 29, the last 5),
+   split across the company types you left on by your ranking (with all six on, the first gets
+   about 29, the last 5; a type you switched off gets none),
    leaning toward employers near your home (through the same [AI models](#ai-models) as
    `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
    Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
@@ -325,9 +338,35 @@ questions, in order:
 
 When you finish the survey, the companies you kept are scanned in the background and their
 matching postings are added to the job table. Your pay, location and benefits priorities
-determine the supported ranking keys; the uploaded resume (and optional cover-letter template) become the
-sources for packets started from the page, together with your other Profile answers as prompt
+determine the supported ranking keys; the uploaded resume (and optional cover-letter template)
+become the sources for packets started from the page, together with your other Profile answers as prompt
 context. Companies still need a matching `sources.yaml` entry to be scanned.
+
+Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
+any answer after that, or commute tiers drafted later, updates them):
+
+- `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, and `rank`
+  from your priorities: pay is `comp`, location and commute is `location`, benefits is
+  `benefits`, in your order, ahead of whatever the file already ranks (`fde` by default).
+  Career growth, work-life balance, mission, job security, and team and culture stay in your
+  answers, but no ranking uses them yet; the summary lists them.
+- `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
+  links you gave, and the work-authorization questions you answered yes or no.
+
+Every other key and comment in those files stays. A value you wrote yourself that your answers
+would change is kept, and that file is left as it is; the summary says which values. Values the
+survey wrote earlier are updated freely. To do the same from the command line, or to replace
+your own values:
+
+```sh
+uv run job-pipeline prefs from-survey --email you@example.com --dry-run   # what would change
+uv run job-pipeline prefs from-survey --email you@example.com --force     # replace your values too
+uv run job-pipeline prefs from-survey --survey path/to/onboarding --prefs prefs.yaml
+```
+
+`--email` uses that account's own files; `--survey` reads a survey folder into the prefs file and
+applicant profile you name (by default `JOB_PIPELINE_PREFS` / `prefs.yaml` and
+`JOB_PIPELINE_APPLICANT` / `applicant.yaml`). It exits 1 when a file was held.
 
 Each answer is checked by the server and saved in the signed-in account's own folder, as
 `profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
@@ -392,8 +431,8 @@ and Oracle need an account on each employer's site. Every hosted form also runs 
 
 Pick jobs by id (`apply 12 15`, ids before flags) or take the best-ranked `new` ones
 (`apply --top 3`, with `list`'s `--company`, `--category` and `--max-per-company`; jobs your
-prefs filter out and jobs marked "similar to" a better one are passed over). For each job, one
-at a time:
+prefs filter out, jobs marked "similar to" a better one and, unless `--force`, jobs skipped for
+an AI rule are passed over). For each job, one at a time:
 
 1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
    the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
@@ -402,9 +441,10 @@ at a time:
 2. **Check the application's rules.** A posting or form question that asks applicants not to
    use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
    and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
-   A skipped job stays `new`, so `--top` picks it again next time: `update <id> --status
-   rejected` takes it off the list (or `--force` builds it). Boards whose form job-pipeline can't
-   read (Workday, `llm` and others) are noted as unchecked.
+   A skipped job stays `new` with the rule recorded on it: `list` and `export` show it ("AI
+   rule"), and `--top` passes over it (saying how many) unless you add `--force`. `apply <id>`
+   checks the posting again and clears the mark once the rule is gone. Boards whose form
+   job-pipeline can't read (Workday, `llm` and others) are noted as unchecked.
 3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
    requires a cover letter, **write the letter** with your letter prompt and the tailored
    resume. Optional letters are written with `--optional-letters`.
@@ -425,6 +465,15 @@ don't cover. `answers.md` has each question with its help text, its draft ready 
 the draft's length counted against any word or character limit the question states. Without
 `--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
 defaults to today).
+
+When only the essay run fails (a timeout, an agent error, no answers saved), the resume and
+letter that passed their checks stay in the packet folder, and `job-pipeline apply <id>
+--essays-only` drafts just the answers for them, without running the resume and letter again.
+It works on a `ready` packet too, moving only its last `answers.md` and `notes.md` to `old-N/`.
+It reuses only the documents the job's last build checked (recorded in the packet's
+`.checked.json`), never one left from an older attempt; it re-reads the posting, so the AI-rule
+check, `notes.md` and `answers.md` come out as in a full `--essays` build. Packets built before
+this record existed need `--rebuild --essays` once.
 
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
 `tailor-resume` and `cover-letter`), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
@@ -711,4 +760,13 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 ```bash
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+```
+
+The browser tests (the `job-pipeline ui` page in `tests/test_ui.py`, and `apply --fill` in
+`tests/test_fill_browser.py`) run in the same `uv run pytest`. They drive headless Chrome, else
+Edge, else Playwright's own Chromium, and are skipped when none of them starts. Playwright comes
+with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
+
+```bash
+uv run playwright install chromium
 ```
