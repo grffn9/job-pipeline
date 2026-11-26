@@ -279,6 +279,14 @@ nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile,
 and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
 stay off.
 
+With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
+instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
+Claude Code), AI-checked scans and survey drafts then use that key and none of the server's AI
+logins or keys, with their spend and limit pauses in the account's own `runs/ai-usage.jsonl`.
+The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
+page, and deleted from disk when the account removes it. The Apply agent gets it only in its
+environment, never as a file in its packet folder.
+
 #### Profile setup
 
 There is no account to create and no password to set: the page has no sign-in of its own. Hosted,

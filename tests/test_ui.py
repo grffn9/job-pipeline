@@ -12,6 +12,9 @@ from job_pipeline import accounts, apply, cli, llm, onboarding, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.prefs import Prefs
 
+SECRET = "u0ROuRSRJKBDyfD0kfXzb6k3yVxkFyTA3B8D7RKyQ4M="  # a Fernet key, made for these tests
+API_KEY = "sk-ant-api03-" + "k" * 40
+
 # --- the job table ---
 
 
@@ -160,9 +163,11 @@ class FakeSuggest:
                                        {"name": "Vanguard", "why": "index funds"}]  # fmt: skip
         self.error = error
         self.calls: list[dict] = []
+        self.backends: list = []
 
-    def __call__(self, basis):
+    def __call__(self, basis, backend=None):
         self.calls.append(basis)
+        self.backends.append(backend)
         if self.error:
             raise llm.LLMError(self.error)
         return self.companies
@@ -174,9 +179,11 @@ class FakeTitles:
     def __init__(self, error=None):
         self.error = error
         self.calls: list[list[str]] = []
+        self.backends: list = []
 
-    def __call__(self, fields):
+    def __call__(self, fields, backend=None):
         self.calls.append(fields)
+        self.backends.append(backend)
         if self.error:
             raise llm.LLMError(self.error)
         return {f: [f"{f} Analyst", f"{f} Engineer"] for f in fields}
@@ -188,9 +195,11 @@ class FakeCommute:
     def __init__(self, error=None):
         self.error = error
         self.calls: list[str] = []
+        self.backends: list = []
 
-    def __call__(self, home):
+    def __call__(self, home, backend=None):
         self.calls.append(home)
+        self.backends.append(backend)
         if self.error:
             raise llm.LLMError(self.error)
         return {"A": ["Boston, MA", "Cambridge, MA"], "B": ["Lowell, MA"], "C": []}
@@ -660,6 +669,8 @@ def accounts_site(tmp_path):
             database=str(db_path),
             scan_run=ui.ScanRun(launch, root / "logs", ["scan", "--db", str(db_path)]),
             ai=ai,
+            credential=(cred := accounts.Credential(root, SECRET)),
+            own_ai=lambda cred=cred, email=email: f"{email}'s own" if cred.saved() else None,
         )
     titles, commute, suggest = FakeTitles(), FakeCommute(), FakeSuggest()
     app = ui.App(
@@ -764,6 +775,83 @@ def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
     assert status == 200 and data["state"] == "unavailable" and "AI_ALLOWED_EMAILS" in data["error"]
     status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/commute", {})
     assert status == 403 and accounts_site.commute.calls == []
+
+
+# --- an account's own AI key ---
+
+
+def test_an_account_saves_its_own_ai_key_and_the_page_never_gets_it_back(accounts_site):
+    b = "b@example.com"
+    assert as_user(accounts_site, b, "GET", "/api/ai-key")[2] == {
+        "available": True, "saved": False, "error": ""}  # fmt: skip
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
+    assert status == 200 and data == {"available": True, "saved": True, "error": ""}
+    for path in ("/api/ai-key", "/api/auth/me", "/api/jobs", "/api/onboarding"):
+        assert API_KEY not in json.dumps(as_user(accounts_site, b, "GET", path)[2])
+    stored = accounts_site.spaces[b].credential.path
+    assert stored.is_file() and API_KEY.encode() not in stored.read_bytes()
+    assert as_user(accounts_site, b, "GET", "/api/auth/me")[2]["ai"] is True  # counts as allowed
+    assert as_user(accounts_site, b, "GET", "/api/jobs")[2]["ai"] is True
+    a = as_user(accounts_site, "a@example.com", "GET", "/api/ai-key")[2]
+    assert a["saved"] is False  # another account's key is its own
+
+
+def test_removing_an_accounts_ai_key_deletes_it_and_its_ai(accounts_site):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/remove", {})
+    assert status == 200 and data["saved"] is False
+    assert not accounts_site.spaces[b].credential.path.exists()
+    assert as_user(accounts_site, b, "GET", "/api/auth/me")[2]["ai"] is False
+
+
+def test_a_key_that_isnt_an_anthropic_api_key_is_refused(accounts_site):
+    b = "b@example.com"
+    for body in ({"key": "hunter2"}, {"key": 5}, {}, ["sk-ant"]):
+        status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", body)
+        assert status == 400 and data["error"]
+    assert not accounts_site.spaces[b].credential.saved()
+
+
+def test_only_the_page_may_save_an_ai_key(accounts_site):
+    sent = {ui.cloudflare_access.HEADER: "b@example.com"}
+    status, _, _ = call(accounts_site, "POST", "/api/ai-key", {"key": API_KEY}, sent)
+    assert status == 403 and not accounts_site.spaces["b@example.com"].credential.saved()
+
+
+def test_without_the_servers_secret_no_account_can_keep_a_key(site):
+    assert call(site, "GET", "/api/ai-key")[2] == {"available": False, "saved": False,
+                                                   "error": ""}  # fmt: skip
+    status, _, data = post(site, "/api/ai-key", {"key": API_KEY})
+    assert status == 409 and "can't keep" in data["error"]
+
+
+def test_with_its_own_key_an_account_may_apply_and_gets_its_own_drafts(accounts_site):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
+    b_job = as_user(accounts_site, b, "GET", "/api/jobs")[2]["jobs"][0]["id"]
+    status, _, _ = as_user(accounts_site, b, "POST", "/api/apply", {"ids": [b_job]})
+    assert status == 202
+    as_user(accounts_site, b, "POST", "/api/onboarding/answer",
+            {"step": "fields", "value": ["Space Tech"]})  # fmt: skip
+    as_user(accounts_site, b, "POST", "/api/onboarding/answer",
+            {"step": "titles", "value": ["Engineer"]})  # fmt: skip
+    assert as_user(accounts_site, b, "POST", "/api/onboarding/titles", {})[0] == 200
+    assert as_user(accounts_site, b, "POST", "/api/onboarding/companies", {})[0] == 202
+    as_user(accounts_site, b, "POST", "/api/onboarding/answer",
+            {"step": "personal", "value": BASICS})  # fmt: skip
+    own = f"{b}'s own"
+    assert accounts_site.titles.backends == [own]
+    assert accounts_site.suggest.backends == [own]
+    assert accounts_site.commute.backends == [own]
+
+
+def test_an_account_on_the_servers_ai_drafts_with_the_servers_backend(accounts_site):
+    a = "a@example.com"
+    as_user(accounts_site, a, "POST", "/api/onboarding/answer",
+            {"step": "fields", "value": ["Space Tech"]})  # fmt: skip
+    as_user(accounts_site, a, "POST", "/api/onboarding/titles", {})
+    assert accounts_site.titles.backends == [None]  # None: the server's
 
 
 def test_a_request_with_no_signed_in_account_is_refused(accounts_site):
@@ -1194,6 +1282,83 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
     assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
     # a finished survey fills this account's own prefs and applicant profile, no other
     assert (ws.prefs_path, ws.applicant_path) == (folder / "prefs.yaml", folder / "applicant.yaml")
+
+
+def own_key_server(served, monkeypatch, *argv):
+    """`job-pipeline ui` with a server secret and its launches recorded."""
+    launched = []
+    monkeypatch.setenv(accounts.SECRET_VAR, SECRET)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the server's sign-in")
+
+    def fake_launch(args, log, cwd=None, environ=None):
+        launched.append((args, environ))
+        return 0
+
+    monkeypatch.setattr(ui, "launch", fake_launch)
+    monkeypatch.setattr(onboarding.Onboarding, "resume_dir", lambda self: self.folder)
+    assert cli.main(["ui", "--no-browser", *argv]) == 0
+    return served.servers[0].app, launched
+
+
+def test_an_accounts_runs_on_its_own_key_get_it_and_none_of_the_servers(served, monkeypatch):
+    monkeypatch.setenv("AI_ALLOWED_EMAILS", "test@example.com")
+    app, launched = own_key_server(served, monkeypatch, "--llm", "copilot")
+    friend = app.workspace_for(FRIEND)
+    friend.credential.save(API_KEY)
+    assert friend.may_use_ai()
+    friend.scan_run.start(["Fidelity"])
+    assert friend.scan_run.wait_idle(10)
+    args, environ = launched[-1]
+    assert args[args.index("--llm") + 1] == "auto"  # its own key classifies its scans
+    assert environ["ANTHROPIC_API_KEY"] == API_KEY and environ[llm.OWN_KEY_VAR] == "1"
+    assert environ["CLAUDE_CODE_OAUTH_TOKEN"] == "" and environ[accounts.SECRET_VAR] == ""
+    assert environ["JOB_PIPELINE_AI_LEDGER"] == str(folder_of(FRIEND) / "runs" / "ai-usage.jsonl")
+    friend.runs.submit([1], ["apply", "1", *friend.apply_args])
+    assert friend.runs.wait_idle(10)
+    args, environ = launched[-1]
+    assert args[args.index("--llm") + 1] == "claude"  # copilot would sign in as the server
+    assert environ["ANTHROPIC_API_KEY"] == API_KEY
+    me = app.workspace_for(ME)  # on the server's AI: nobody else's key
+    me.scan_run.start(["Fidelity"])
+    assert me.scan_run.wait_idle(10)
+    args, environ = launched[-1]
+    assert API_KEY not in json.dumps(environ) and llm.OWN_KEY_VAR not in environ
+    assert args[args.index("--llm") + 1] == "auto"
+
+
+def test_an_account_without_a_key_or_the_servers_ai_scans_without_ai(served, monkeypatch):
+    app, launched = own_key_server(served, monkeypatch)
+    friend = app.workspace_for(FRIEND)
+    friend.credential.save(API_KEY)
+    friend.credential.remove()
+    friend.scan_run.start(["Fidelity"])
+    assert friend.scan_run.wait_idle(10)
+    args, environ = launched[-1]
+    assert args[args.index("--llm") + 1] == "none" and llm.OWN_KEY_VAR not in environ
+
+
+def test_an_accounts_drafts_on_its_own_key_use_only_its_key(served, monkeypatch):
+    app, _ = own_key_server(served, monkeypatch)
+    friend = app.workspace_for(FRIEND)
+    assert friend.own_ai() is None
+    friend.credential.save(API_KEY)
+    backend = friend.own_ai()
+    assert backend.backends and all(b.key == API_KEY for b in backend.backends)
+    assert backend.ledger.path == folder_of(FRIEND) / "runs" / "ai-usage.jsonl"
+
+
+def test_ui_refuses_to_start_with_a_bad_secret(served, monkeypatch, capsys):
+    monkeypatch.setenv(accounts.SECRET_VAR, "not a key")
+    assert cli.main(["ui", "--no-browser"]) == 2
+    assert accounts.SECRET_VAR in capsys.readouterr().out and served.servers == []
+
+
+def test_ui_says_whether_accounts_may_keep_their_own_keys(served, monkeypatch, capsys):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert f"set {accounts.SECRET_VAR}" in capsys.readouterr().out
+    monkeypatch.setenv(accounts.SECRET_VAR, SECRET)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert "may save their own Anthropic API key" in capsys.readouterr().out
 
 
 def test_ui_logs_each_accounts_runs_in_its_own_folder(served, monkeypatch):

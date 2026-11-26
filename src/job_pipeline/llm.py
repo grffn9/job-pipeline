@@ -54,6 +54,20 @@ MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", 
 # ANTHROPIC_API_KEY bills that key instead of the subscription, and an agent with tools could
 # read them. The Gemini CLI keeps GEMINI_API_KEY, which it may sign in with.
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY")
+# "1" in a run on a ui account's own key (accounts.Credential): its AI is only the API models
+# that key opens, and the apply agent signs in with it, never with the server's logins.
+OWN_KEY_VAR = "JOB_PIPELINE_OWN_AI_KEY"
+OWN_KEY_VARS = ("ANTHROPIC_API_KEY",)
+
+
+def own_keys(environ=None) -> dict[str, str] | None:
+    """The account's own keys when this run is on them ({var: key}), else None."""
+    env = os.environ if environ is None else environ
+    if (env.get(OWN_KEY_VAR) or "").strip() != "1":
+        return None
+    return {v: (env.get(v) or "").strip() for v in OWN_KEY_VARS}
+
+
 SIGNED_OUT = re.compile(r"/login|not logged in|log ?in (?:again|first|to)|invalid api key", re.I)
 
 

@@ -887,6 +887,47 @@ dialog::backdrop {
   padding: 7px 16px;
 }
 
+/* --- the account's own AI key, under the survey --- */
+
+.ai-key {
+  max-width: 720px;
+  margin: 24px auto 0;
+  padding: 20px 32px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+}
+
+.ai-key h2 {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+
+.ai-key-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.ai-key-label {
+  width: 100%;
+  font-weight: 600;
+}
+
+.ai-key-form input[type="password"] {
+  flex: 1;
+  min-width: 220px;
+  font: inherit;
+  font-family: var(--mono);
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
 .survey-error {
   margin: 14px 0 0;
   padding: 8px 12px;
