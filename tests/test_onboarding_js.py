@@ -105,6 +105,38 @@ def test_the_summary_says_what_your_own_settings_kept_and_what_doesnt_rank_jobs_
     assert any("Benefits, Career growth" in n for n in shown["notes"])
 
 
+KEPT_HOME = {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
+             "conflict": True}  # fmt: skip
+
+
+def test_kept_values_can_be_replaced_with_the_answers_from_the_summary():
+    done = survey_view({i: ["x"] for i in IDS}, at=None, complete=True)
+
+    def synced(written: list, held: list) -> dict:
+        return {"written": written, "held": held, "notes": [], "unused": [], "error": "",
+                "changes": [KEPT_HOME]}  # fmt: skip
+
+    held = done | {"profile_sync": synced([], ["prefs.yaml"])}
+    replaced = done | {"profile_sync": synced(["prefs.yaml"], [])}
+    first = survey_view({i: ["x"] for i in IDS if i != "priorities"}, at="priorities")
+    views = {
+        "/api/onboarding": first,
+        "/api/onboarding/answer": held,
+        "/api/onboarding/use-answers": replaced,
+        "/api/onboarding/pull": IDLE_PULL,
+    }
+    offered = run_survey(views, ["submit"])
+    assert any("home (Arden, ME → Boston, MA)" in n for n in offered["notes"])
+    assert "Use my answers instead" in offered["notes"]  # the button, in the note
+
+    shown = run_survey(views, ["submit", "click:Use my answers instead"])
+    assert {"path": "/api/onboarding/use-answers", "method": "POST"} in shown["calls"]
+    assert "Use my answers instead" not in shown["notes"]  # nothing held any more
+    assert not any("were kept" in n for n in shown["notes"])
+    assert any("Updated prefs.yaml" in n for n in shown["notes"])
+    assert shown["reloads"] == 1  # the jobs table is ranked again by the new values
+
+
 def test_the_summary_has_no_settings_note_when_everything_was_used():
     answers = {i: ["x"] for i in IDS}
     shown = run_survey(
