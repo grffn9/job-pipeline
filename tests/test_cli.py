@@ -1564,3 +1564,13 @@ def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
     assert run_apply(filling, "3", "--agent-fill") == 1
     out = capsys.readouterr().out
     assert "stopped by a CAPTCHA" in out
+
+
+def test_secret_key_prints_a_new_key_for_own_ai_keys(capsys):
+    from job_pipeline import accounts
+
+    assert cli.main(["secret-key"]) == 0
+    key = capsys.readouterr().out.strip()
+    accounts.Credential(Path("."), key)  # a valid secret
+    assert cli.main(["secret-key"]) == 0
+    assert capsys.readouterr().out.strip() != key

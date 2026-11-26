@@ -9,23 +9,36 @@ account's folder is read for another, and none of them uses the server's own --d
 
 The AI that apply, scan's classifier and the survey's drafts use runs on the server's own CLI
 login (claude or copilot), so it is spent only for the accounts AI_ALLOWED_EMAILS lists, or for
-everyone signed in with "*".
+everyone signed in with "*". An account may instead save its own Anthropic API key (Credential):
+it is encrypted with the server's JOB_PIPELINE_SECRET_KEY in the account's folder, and that
+account's runs then use it and none of the server's AI logins.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from cryptography.fernet import Fernet, InvalidToken
+
 from .db import DBError, JobDB
+from .llm import API_KEY_VARS, OWN_KEY_VAR
 
 AI_VAR = "AI_ALLOWED_EMAILS"
 EVERYONE = "*"
+SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
+CREDENTIAL_FILE = "ai-key.enc"
+KEY_VAR = "ANTHROPIC_API_KEY"  # what an account's own key is, for its runs
+# The server's AI sign-ins, blanked in a run on an account's own key. Blank, not removed: a run
+# loads .env without overriding what is set, so a removed one would come back.
+SERVER_AI_VARS = (*API_KEY_VARS, "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
+API_KEY_RE = re.compile(r"sk-ant-(?!oat)[A-Za-z0-9_-]{20,500}")
 
 
 class AccountError(Exception):
@@ -105,8 +118,9 @@ def own_paths(profiles: Path, user: Mapping) -> Paths:
 class Policy:
     ai_users: frozenset[str] | None  # who may use the server's AI login; None: everyone
 
-    def may_use_ai(self, user: Mapping) -> bool:
-        if self.ai_users is None:
+    def may_use_ai(self, user: Mapping, own_key: bool = False) -> bool:
+        """Whether this account may use AI: on its own key, or on the server's login."""
+        if own_key or self.ai_users is None:
             return True
         try:
             return identity(user) in self.ai_users
@@ -128,6 +142,88 @@ def policy(
     if development_email:
         return Policy(frozenset({development_email.strip().lower()}))
     return Policy(frozenset())
+
+
+# --- an account's own AI key ---
+
+
+class CredentialError(Exception):
+    """No server secret to encrypt with, a key that isn't an Anthropic API key, or a saved one
+    that can't be read."""
+
+
+class Credential:
+    """One account's own Anthropic API key, encrypted at rest in its folder with the server's
+    secret. Never sent to the page: saved(), not the key, is what it shows."""
+
+    def __init__(self, folder: Path, secret: str | None):
+        self.path = Path(folder) / CREDENTIAL_FILE
+        self._fernet = None
+        if secret and secret.strip():
+            try:
+                self._fernet = Fernet(secret.strip().encode("ascii"))
+            except (ValueError, UnicodeEncodeError):
+                raise CredentialError(
+                    f"{SECRET_VAR} isn't a valid key: make one with "
+                    "`uv run job-pipeline secret-key`"
+                ) from None
+
+    def available(self) -> bool:
+        """Whether this server can keep own keys: it has a secret to encrypt them with."""
+        return self._fernet is not None
+
+    def saved(self) -> bool:
+        return self.path.is_file()
+
+    def save(self, key: str) -> None:
+        """Encrypt and save key, replacing any saved before."""
+        if self._fernet is None:
+            raise CredentialError(
+                f"this server can't keep your own AI key: its owner hasn't set {SECRET_VAR}"
+            )
+        key = (key or "").strip() if isinstance(key, str) else ""
+        if not API_KEY_RE.fullmatch(key):
+            raise CredentialError(
+                "that isn't an Anthropic API key: paste one that starts with sk-ant- from "
+                "console.anthropic.com (a Claude subscription sign-in token won't work)"
+            )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.path.with_name(self.path.name + ".part")
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(self._fernet.encrypt(key.encode("ascii")))
+        os.replace(part, self.path)
+
+    def remove(self) -> None:
+        """Delete the saved key from disk, if there is one."""
+        self.path.unlink(missing_ok=True)
+
+    def key(self) -> str:
+        """The saved key. CredentialError when none is saved or it can't be decrypted."""
+        if self._fernet is None:
+            raise CredentialError(f"can't read your AI key: the server has no {SECRET_VAR}")
+        try:
+            return self._fernet.decrypt(self.path.read_bytes()).decode("ascii")
+        except FileNotFoundError:
+            raise CredentialError("no AI key is saved") from None
+        except (InvalidToken, UnicodeDecodeError):
+            raise CredentialError(
+                "can't read your saved AI key (the server's secret changed): save it again"
+            ) from None
+
+    def environ(self) -> dict[str, str]:
+        """The settings a run on this key gets: the key, the flag that keeps it to the key, and
+        every server AI sign-in (and the secret) blanked."""
+        return dict.fromkeys((*SERVER_AI_VARS, SECRET_VAR), "") | {
+            KEY_VAR: self.key(),
+            OWN_KEY_VAR: "1",
+        }
+
+
+def credential(folder: Path, environ: Mapping[str, str] | None = None) -> Credential:
+    """The account's Credential, encrypted with SECRET_VAR from the environment."""
+    env = os.environ if environ is None else environ
+    return Credential(folder, env.get(SECRET_VAR))
 
 
 # --- copying a single-user setup's files into one account ---

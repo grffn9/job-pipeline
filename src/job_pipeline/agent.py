@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .llm import API_KEY_VARS, LLMError, check_model, launch_command
+from .llm import API_KEY_VARS, LLMError, check_model, launch_command, own_keys
 
 WINDOWS = os.name == "nt"
 AGENT_BACKENDS = ("claude", "copilot")
@@ -94,6 +94,7 @@ def headless_argv(spec: AgentSpec) -> list[str]:
     servers out, and dontAsk denies anything off the allow list instead of waiting for an
     answer. Copilot support is experimental: its flags are less proven than Claude's.
     """
+    check_own_key(spec)
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-s", "--no-ask-user", *_copilot_allow(), *_model(spec)]
@@ -121,10 +122,15 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     else. The line goes right after the exe because --allowedTools takes every value after it.
     """
     _check_line(line)
+    check_own_key(spec)
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-i", line, *_copilot_allow(), *_model(spec)]
     return [exe, line, "--restricted", "--strict-mcp-config", *_claude_allow(), *_model(spec)]
+
+
+# The server's own Claude sign-ins, which an agent on a ui account's own key never gets.
+SERVER_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
 
 
 def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -132,15 +138,30 @@ def child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     the real job database, prefs or prompt files outside its folder, and minus the AI API keys:
     the agent runs on its own sign-in (CLAUDE_CODE_OAUTH_TOKEN in the container), never billing
     a key, and a posting it reads can't talk it into handing one out. (Case-insensitive, since
-    Windows variable names are.)"""
+    Windows variable names are.)
+
+    A run on a ui account's own key (llm.OWN_KEY_VAR) is the exception: the agent signs in with
+    that key, the one thing it can hand out being the account's own, and gets none of the
+    server's sign-ins. The key reaches it only here, never as a file in its folder."""
     env = os.environ if environ is None else environ
+    own = own_keys(env)
+    drop = set(API_KEY_VARS) - set(own or ())
+    if own is not None:
+        drop |= set(SERVER_SIGN_INS)
     return {
         k: v
         for k, v in env.items()
         if not k.upper().startswith("JOB_PIPELINE_")
         and k.upper() != "PROMPTS_DIR"
-        and k.upper() not in API_KEY_VARS
+        and k.upper() not in drop
+        and (own is None or v.strip())
     }
+
+
+def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:
+    """On a ui account's own key only Claude Code runs: Copilot would sign in as the server."""
+    if own_keys(environ) is not None and spec.name != "claude":
+        raise LLMError(f"apply on your own AI key runs claude, not {spec.name}")
 
 
 @dataclass
