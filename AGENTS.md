@@ -32,7 +32,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   Runs stay locked until the profile survey is complete (`lockTabs` in `app.js`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
-  (`AI_ALLOWED_EMAILS`); `job-pipeline import-account` copies existing files into one account,
+  (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with
+  `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`; its runs then get `llm.OWN_KEY_VAR` and
+  route only to that key); `job-pipeline import-account` copies existing files into one account,
   `remove-account` deletes one (never `OWNER_EMAIL`'s), and `ui.account_archive` is the page's
   Download my data zip. Every ui request works only on `Handler._ws()`, the signed-in account's
   `ui.Workspace` (built in `cli._ui_workspace`); never reach another account's files.

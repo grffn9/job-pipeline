@@ -1091,22 +1091,64 @@ def _ui_apply_args(args, db_path: Path, prefs: Path) -> list[str]:
     return out + ["--prefs", str(prefs)]
 
 
-def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Workspace:
+def _with_flag(argv: list[str], flag: str, value: str) -> list[str]:
+    """argv with flag's value set to value (added when argv has no flag)."""
+    out = list(argv)
+    if flag in out and out.index(flag) + 1 < len(out):
+        out[out.index(flag) + 1] = value
+    else:
+        out += [flag, value]
+    return out
+
+
+def _on_own_key(run_args: list[str]) -> list[str]:
+    """A ui run's arguments on the account's own key: its apply agent is claude, which signs in
+    with that key (copilot would sign in as the server)."""
+    if not run_args or run_args[0] != "apply" or "--llm" not in run_args:
+        return run_args
+    spec = run_args[run_args.index("--llm") + 1]
+    if agent.parse(spec).name == "claude":
+        return run_args
+    argv = _with_flag(run_args, "--llm", "claude")
+    if "--model" in argv:  # the model was for the other agent
+        at = argv.index("--model")
+        del argv[at : at + 2]
+    return argv
+
+
+def _ui_workspace(
+    args, paths: accounts.Paths, ai: bool, sources: dict, credential: accounts.Credential
+) -> ui.Workspace:
     """One account's Workspace: its database, prefs, survey, packets and runs, every run
-    pointed at its own files. Without ai its scans classify with the regex prefilter alone."""
+    pointed at its own files. With its own AI key saved its runs and drafts use that key and
+    none of the server's AI, and keep their spend and pauses in its own ledger; else with ai
+    they use the server's, and without either its scans classify with the regex prefilter
+    alone."""
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
+    own_ledger = paths.runs / "ai-usage.jsonl"
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
         environ = dict(env)
         if run_args and run_args[0] == "apply":  # the resume uploaded in Setup, no other
             environ["JOB_PIPELINE_RESUME_DIR"] = str(store.resume_dir())
+        if credential.saved():  # read at each launch: the key may be saved or removed since
+            environ |= credential.environ() | {AI_LEDGER_VAR: str(own_ledger)}
+            run_args = _on_own_key(run_args)
+        elif not ai and run_args and run_args[0] == "scan":
+            run_args = _with_flag(run_args, "--llm", "none")
         return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+
+    def own_ai() -> router.Router | None:
+        """The AI the account's survey drafts use on its own key, or None for the server's."""
+        if not credential.saved():
+            return None
+        return router.Router.load(ledger=own_ledger, own={accounts.KEY_VAR: credential.key()})
 
     scan_args = ["scan", "--db", str(paths.db), "--companies", str(Path(args.companies).resolve()),
                  "--sources", str(Path(args.sources).resolve()),
-                 "--llm", llm.DEFAULT_LLM if ai else "none", "--rescan", "--no-tick"]  # fmt: skip
+                 "--llm", llm.DEFAULT_LLM, "--rescan", "--no-tick"]  # fmt: skip
     # The ui's --llm and --model pick the Apply agent; a scan routes each AI task itself.
     scan_args += ["--prefs", str(paths.prefs)]
     log_dir = paths.runs / date.today().isoformat() / "ui"
@@ -1121,6 +1163,8 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
         database=str(paths.db),
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
         ai=ai,
+        credential=credential,
+        own_ai=own_ai,
         prefs_path=paths.prefs,
         applicant_path=paths.applicant,
     )
@@ -1132,6 +1176,13 @@ def _ai_line(policy: accounts.Policy) -> str:
         return "AI: every signed-in account may use the server's AI login"
     who = ", ".join(sorted(policy.ai_users)) or "nobody"
     return f"AI: {who} (others: set {accounts.AI_VAR})"
+
+
+def _own_keys_line(secret: bool) -> str:
+    """What the server says at start about accounts' own AI keys."""
+    if secret:
+        return "Own AI keys: every account may save their own Anthropic API key in its Profile"
+    return f"Own AI keys: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
 
 
 def cmd_ui(args) -> int:
@@ -1149,22 +1200,29 @@ def cmd_ui(args) -> int:
     sources_map = load_sources(sources) if sources.exists() else {}
     profiles = onboarding.profiles_folder(ROOT)
     policy = accounts.policy(development_email=access_settings.development_email)
+    try:
+        secret = accounts.credential(profiles).available()  # a bad secret stops here
+    except accounts.CredentialError as e:
+        _print(f"error: {e}")
+        return 2
 
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
-        return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map)
+        cred = accounts.credential(paths.folder)
+        return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map, cred)
 
     # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers may browse; job titles need no web. Each goes to the best model here.
+    # commute tiers may browse; job titles need no web. Each goes to the best model here, or
+    # to the account's own AI (own_ai) when it has its own key.
     chain = router.Router.load(ledger=_ai_ledger())
     types = dict(onboarding.COMPANY_TYPES)
 
-    def suggest(basis: dict) -> list[dict]:
+    def suggest(basis: dict, own_ai=None) -> list[dict]:
         mix = onboarding.company_mix(basis["company_types"])
         return llm.suggest_companies(
             basis["fields"],
             basis["titles"],
-            chain,
+            own_ai or chain,
             limit=onboarding.SUGGEST_TOTAL,
             company_types=[(value, types.get(value, value), n) for value, n in mix],
             home=basis["home"],
@@ -1173,8 +1231,8 @@ def cmd_ui(args) -> int:
     app = ui.App(
         workspace_for=ui.Workspaces(build),
         suggest=suggest,
-        suggest_titles=lambda fields: llm.suggest_titles(fields, chain),
-        draft_commute=lambda home: llm.draft_commute(home, chain),
+        suggest_titles=lambda fields, own_ai=None: llm.suggest_titles(fields, own_ai or chain),
+        draft_commute=lambda home, own_ai=None: llm.draft_commute(home, own_ai or chain),
         hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
         bind_host=os.environ.get("APP_HOST", ui.HOST),
         access=cloudflare_access.Verifier(access_settings),
@@ -1187,12 +1245,21 @@ def cmd_ui(args) -> int:
     with server:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
         _print(_ai_line(policy))
+        _print(_own_keys_line(secret))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             _print("Stopped.")
+    return 0
+
+
+def cmd_secret_key(args) -> int:
+    """Print a new secret for JOB_PIPELINE_SECRET_KEY, which encrypts accounts' own AI keys."""
+    from cryptography.fernet import Fernet
+
+    print(Fernet.generate_key().decode("ascii"))
     return 0
 
 
@@ -1606,6 +1673,15 @@ def build_parser() -> argparse.ArgumentParser:
     ra.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
     ra.add_argument("--yes", action="store_true", help="don't ask to confirm")
     ra.set_defaults(func=cmd_remove_account)
+
+    sk = sub.add_parser(
+        "secret-key",
+        help=f"print a new {accounts.SECRET_VAR} for the ui accounts' own AI keys",
+        description=f"Print a new secret to put in .env as {accounts.SECRET_VAR}: `job-pipeline "
+        "ui` encrypts each account's own AI key with it. Changing it later means every account "
+        "saves its key again.",
+    )
+    sk.set_defaults(func=cmd_secret_key)
 
     mo = sub.add_parser(
         "models", help="list the AI models --llm auto may use and whether each can run here"

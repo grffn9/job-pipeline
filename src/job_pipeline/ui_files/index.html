@@ -48,6 +48,19 @@
         <div class="survey-stage" id="survey-stage">
           <p class="muted">Loading the setup questions…</p>
         </div>
+        <!-- Shown when this server can keep an account's own key (app.js loadAiKey). -->
+        <section class="ai-key" id="ai-key" aria-labelledby="ai-key-title" hidden>
+          <h2 id="ai-key-title">Your own AI key</h2>
+          <p class="muted" id="ai-key-status"></p>
+          <form class="ai-key-form" id="ai-key-form">
+            <label for="ai-key-input" class="ai-key-label">Anthropic API key</label>
+            <input type="password" id="ai-key-input" autocomplete="off" spellcheck="false"
+                   maxlength="600" placeholder="sk-ant-…">
+            <button type="submit" class="primary" id="ai-key-save">Save key</button>
+            <button type="button" id="ai-key-remove" hidden>Remove key</button>
+          </form>
+          <p class="survey-error" id="ai-key-error" role="alert" hidden></p>
+        </section>
       </div>
     </section>
 
