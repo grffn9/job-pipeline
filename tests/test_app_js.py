@@ -24,12 +24,21 @@ DB = "/data/profiles/abc123/jobs.db"
 LOG = "/data/profiles/abc123/logs/20261126-101500-run1.log"
 
 
-def run_page(views: dict, failing: dict | None = None, actions: list[str] | None = None) -> dict:
+def run_page(
+    views: dict,
+    failing: dict | None = None,
+    actions: list[str] | None = None,
+    *,
+    locked: bool = False,
+) -> dict:
+    """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
+    until an "unlock" action), else it is unlocked once started, as onboarding.js does."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "failing": failing or {},
         "actions": actions or [],
+        "locked": locked,
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -312,6 +321,40 @@ def test_jobs_runs_and_the_download_show_once_the_profile_is_set_up():
 def test_the_download_stays_hidden_while_there_is_no_data_to_download():
     shown = run_page(views([]) | {"/api/jobs": jobs_view([], has_data=False)}, actions=["unlock"])
     assert shown["tabs"]["jobs"] is True and shown["download"] is False
+
+
+def requested(shown: dict, path: str) -> int:
+    return sum(c["path"] == path for c in shown["calls"])
+
+
+def test_jobs_and_runs_are_not_asked_for_while_the_profile_is_being_set_up():
+    shown = run_page(views([job(1)], [run(1, [1], "done")]), locked=True)
+    assert requested(shown, "/api/jobs") == 0 and requested(shown, "/api/runs") == 0
+    assert "ML Engineer 1" not in shown["text"] and shown["banner"] == ""
+
+
+def test_the_survey_reloading_jobs_during_setup_does_nothing():
+    # The company pull saves jobs during setup and asks the page to reload them.
+    shown = run_page(views([job(1)]), actions=["load"], locked=True)
+    assert requested(shown, "/api/jobs") == 0
+
+
+def test_no_jobs_error_shows_on_the_profile_during_setup():
+    failing = {"/api/jobs": "Finish your profile first", "/api/runs": "Finish your profile first"}
+    shown = run_page(views([job(1)]), failing=failing, actions=["load"], locked=True)
+    assert shown["banner"] == ""
+    assert not [s for s in shown["text"] if "jobs" in s.lower() and "couldn't" in s.lower()]
+
+
+def test_jobs_and_runs_load_once_the_profile_is_set_up():
+    shown = run_page(views([job(1)], [run(1, [1], "done")]), actions=["unlock"], locked=True)
+    assert requested(shown, "/api/jobs") == 1 and requested(shown, "/api/runs") == 1
+    assert "ML Engineer 1" in shown["text"] and "Built the packet for #1" in shown["text"]
+
+
+def test_unlocking_again_does_not_load_everything_again():
+    shown = run_page(views([job(1)]), actions=["unlock", "lock", "unlock"], locked=True)
+    assert requested(shown, "/api/jobs") == 1 and requested(shown, "/api/runs") == 1
 
 
 def test_locking_again_hides_jobs_runs_and_the_download():

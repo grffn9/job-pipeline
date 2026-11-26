@@ -37,7 +37,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   and scan processes at once across accounts, `ui.Slots`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs and
   Runs (and Download my data) stay hidden until the profile survey is complete (`lockTabs` in
-  `app.js`); a complete profile is edited in place on the Profile page, never walked again.
+  `app.js`, which loads them only once unlocked), and the server answers their routes 409 until
+  then (`ui.SET_UP_GETS`/`SET_UP_POSTS`); a complete profile is edited in place on the Profile
+  page, never walked again.
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
   (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with

@@ -580,6 +580,12 @@ EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archiv
 SEND_CHUNK = 64 * 1024  # bytes of a file written to the browser at a time (_send_file)
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
 NOTHING_TO_DOWNLOAD = "There's nothing to download yet: set up your profile first"
+SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is set up"
+# What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
+# until its setup survey is complete, as the page hides them until then. The survey, sign-in,
+# AI key and scan routes it needs stay open.
+SET_UP_GETS = frozenset({"/api/jobs", "/api/runs"})
+SET_UP_POSTS = frozenset({"/api/apply", "/api/open", "/api/update", "/api/add"})
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -830,6 +836,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = text.replace("{{TOKEN}}", self.app.token)
             self._send(text.encode("utf-8"), kind)
             return
+        if path in SET_UP_GETS or path.startswith(PACKET_PATH):
+            self._need_profile()
         if path == "/api/auth/me":
             self._json({"user": self._user(), "authenticated": True, "ai": self._ws().may_use_ai()})
         elif path == "/api/jobs":
@@ -885,6 +893,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(UPLOAD_PATH):
             self._json(self._ws().sync_profile(self._upload(path.removeprefix(UPLOAD_PATH))))
             return
+        if path in SET_UP_POSTS:
+            self._need_profile()
         body = self._body()
         if path == "/api/apply":
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
@@ -932,6 +942,11 @@ class Handler(BaseHTTPRequestHandler):
         if not view.get("complete"):
             raise _Refused(HTTPStatus.CONFLICT, "finish the survey first")
         return ws.sync_profile(view, force=True)
+
+    def _need_profile(self) -> None:
+        """Refuse a jobs or runs request while the account's setup survey is incomplete."""
+        if not self._onboarding().view().get("complete"):
+            raise _Refused(HTTPStatus.CONFLICT, SET_UP_FIRST)
 
     def _check_caller(self) -> None:
         """Only the page itself may start or open anything: it alone has the token, and a

@@ -34,6 +34,8 @@ const state = {
   visible: [], // jobs shown, in order
   shown: [], // columns shown, in order
   locked: true, // only Profile shows until the profile is set up (onboarding.js unlocks it)
+  started: false, // start() has signed in and wired the page
+  opened: false, // Jobs and Runs have been loaded and their polls started (openJobs)
   hasData: false, // the account has something for Download my data (the jobs view's has_data)
 };
 
@@ -737,7 +739,7 @@ async function refreshScan() {
   state.scan = next;
   renderScanButton();
   const wasBusy = before === "running" || before === "queued";
-  if (wasBusy && (next.state === "done" || next.state === "failed")) {
+  if (wasBusy && (next.state === "done" || next.state === "failed") && !state.locked) {
     await loadJobs();
     toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; try it again");
   }
@@ -784,7 +786,12 @@ async function addJob(event) {
 
 // --- loading ---
 
+// The jobs and runs aren't asked for until the profile is set up: the server refuses them
+// before then, and nothing about them may show over the survey. So loadJobs and refreshRuns do
+// nothing while the page is locked (the survey's company pull still calls loadJobs), and
+// unlocking opens them (openJobs).
 async function loadJobs() {
+  if (state.locked) return;
   try {
     const data = await api("/api/jobs");
     const first = !state.columns.length;
@@ -862,6 +869,7 @@ function removeAiKey() {
 }
 
 async function refreshRuns() {
+  if (state.locked) return;
   const { runs } = await api("/api/runs");
   const active = new Map();
   for (const run of runs) {
@@ -969,6 +977,16 @@ function lockTabs(locked) {
   }
   showDownload();
   if (locked) showTab("setup");
+  else openJobs();
+}
+
+// Load the jobs and runs and start their polls, once: the first time the page is both started
+// and unlocked, whichever comes last.
+function openJobs() {
+  if (state.opened || state.locked || !state.started) return;
+  state.opened = true;
+  loadJobs();
+  Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
 }
 
 // Download my data shows once the profile is set up and the account has something to put in
@@ -1077,8 +1095,8 @@ async function start() {
     state.ai = auth.ai !== false;
     showCell();
     loadAiKey();
-    loadJobs();
-    Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
+    state.started = true;
+    openJobs(); // now if onboarding.js has already unlocked the page, else when it does
   } catch (e) {
     showError(`Couldn't open the app: ${e.message}`);
   }
