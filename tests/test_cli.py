@@ -941,6 +941,37 @@ def test_apply_passes_the_options_through(applying):
     assert applying.built[1].opts.essays is False
 
 
+def test_apply_essays_only_redrafts_a_ready_jobs_essays_without_rebuild(applying, capsys):
+    with JobDB(applying.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")
+    assert run_apply(applying, "1", "2", "--essays-only") == 0
+    assert [b.row["id"] for b in applying.built] == [1, 2]  # a new job's failed build too
+    opts = applying.built[0].opts
+    assert opts.essays_only and not opts.rebuild
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["1", "--essays-only", "--rebuild"], "--essays-only keeps the resume and letter"),
+        (["--top", "2", "--essays-only"], "--essays-only redrafts the essays of jobs you name"),
+    ],
+)
+def test_apply_essays_only_refuses_rebuild_and_top(applying, capsys, argv, message):
+    assert run_apply(applying, *argv) == 2
+    assert message in capsys.readouterr().out and applying.built == []
+
+
+def test_apply_dry_run_says_essays_only_redrafts_the_essays(applying, capsys):
+    with JobDB(applying.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")
+    assert run_apply(applying, "1", "--essays-only", "--dry-run") == 0
+    out = capsys.readouterr().out
+    line = "  #1 Acme — ML Engineer -> 1_Acme_MLEngineer (essays only, reusing its documents)"
+    assert line in out
+    assert applying.built == []
+
+
 def test_add_takes_the_packet_flags_too():
     args = cli.build_parser().parse_args(["add", "https://acme/jobs/1", "--essays"])
     assert args.essays is True
