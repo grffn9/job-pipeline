@@ -220,7 +220,7 @@ browser opens your public hostname and times out, `APP_HOSTNAME` is set.
 
 The page has three tabs:
 
-- **Profile**: the setup survey, one question per screen (see [below](#the-setup-survey)).
+- **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
   Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
   stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
@@ -277,8 +277,14 @@ stay off.
 
 #### Profile setup
 
-A new account opens Profile setup; once it is complete, use the **Profile** tab to edit these
-details rather than returning to a separate Setup tab.
+There is no account to create and no password to set: the page has no sign-in of its own. Hosted,
+Cloudflare Access signs you in before the page opens (an invited email and a one-time PIN; see
+[the deployment guide](docs/DEPLOY.md)). On your own computer the development sign-in does it,
+with `APP_ENV=development` and `DEV_AUTH_EMAIL` in `.env` (see
+[above](#browsing-in-a-web-page-job-pipeline-ui)). The email you sign in with is your account.
+
+An account with no profile yet opens on the **Profile** tab, which walks through the survey
+below. Once it is complete, the same tab shows your answers to edit.
 
 Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
 the one before, and a finished profile shows a summary where any answer can be edited. The
@@ -320,9 +326,11 @@ supported ranking keys; the uploaded resume (and optional cover-letter template)
 sources for packets started from the page, together with your other Profile answers as prompt
 context. Companies still need a matching `sources.yaml` entry to be scanned.
 
-Each answer is checked by the server and saved in that account's
-`profiles/<account>/onboarding/answers.json` (or under `JOB_PIPELINE_PROFILES`), with uploads
-beside it as `resume.<ext>` and `cover_letter.<ext>`. The folder is gitignored. Reloading the page picks up where you left off.
+Each answer is checked by the server and saved in the signed-in account's own folder, as
+`profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
+set; `<account>` is a hash of the email), with uploads beside it as `resume.<ext>` and
+`cover_letter.<ext>`. No other account reads them, and the profiles folder is gitignored.
+Reloading the page picks up where you left off.
 
 ### Adding a job yourself (job-pipeline add)
 
