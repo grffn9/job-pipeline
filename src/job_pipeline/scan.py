@@ -213,9 +213,10 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
         pass
 
 
-def _fill(matches: list[Job], src: Source | None, params: dict, backend) -> None:
+def _fill(matches: list[Job], src: Source | None, params: dict, backend, causes: str = "") -> None:
     """Details (the application form where the board has one), rule-based materials/deadline/
-    clearance, pay, the benefits and growth scores and LLM enrichment, in place."""
+    clearance, pay, the benefits and growth scores, LLM enrichment and, with causes (prefs
+    mission), the AI's mission score, in place."""
     own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda j: _details(src, j, params), own))
@@ -233,6 +234,8 @@ def _fill(matches: list[Job], src: Source | None, params: dict, backend) -> None
         j.growth = j.growth or growth.score(j.description)
     if backend is not None and own:
         llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
+    if backend is not None and causes:
+        llm.rate_mission(matches, causes, backend)
 
 
 def _copy(job: Job) -> Job:
@@ -266,7 +269,7 @@ def _promote(
         alt.category, alt.level, alt.reason = rep.category, rep.level, rep.reason
         if src is not None and src.describe and not alt.description:
             alt.description = src.describe(alt, params)  # only the best one was described
-        _fill([alt], src, params, backend)
+        _fill([alt], src, params, backend, prefs.mission)
         if alt.clearance == "active":
             res.filtered.append((alt, ACTIVE_CLEARANCE))
             others = [m for m in others if m is not alt]
@@ -385,7 +388,7 @@ def scan_company(
         else:
             matches = _rule_matches(cands, target)
 
-        _fill(matches, src, company.params, backend)
+        _fill(matches, src, company.params, backend, prefs.mission)
 
         kept_matches = []
         for j in matches:

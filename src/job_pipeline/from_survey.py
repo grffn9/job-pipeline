@@ -2,8 +2,9 @@
 
 prefs.yaml gets its home, commute tiers and rank order from the survey: the basics' home, the
 tiers drafted around it, and the priorities mapped onto the rank keys (pay is comp, location and
-commute is location, then whatever the file already ranks), and filters.workplace from the
-ways of working picked. Priorities no rank key measures yet stay in the answers and are listed
+commute is location, benefits is benefits, mission and impact is mission, then whatever the file
+already ranks), filters.workplace from the ways of working picked, and mission from the causes
+the person named. Priorities no rank key measures yet stay in the answers and are listed
 as not used. The applicant profile gets the name, email, links, work-authorization answers and
 willingness to relocate the person gave, nothing they left blank.
 
@@ -23,7 +24,7 @@ from . import applicant
 from .onboarding import Onboarding, prefs_for_answers, unused_priorities
 from .prefs import WORKPLACES, Prefs, parse_prefs, read_mapping, write_keys
 
-PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "filters.workplace")
+PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "filters.workplace", "mission")
 _YES_NO_KEYS = ("work_authorization.", "relocate")  # yes/no answers, by dotted key or prefix
 
 
@@ -96,6 +97,7 @@ def _prefs_form(p: Prefs) -> dict:
         "hybrid_only": sorted(p.hybrid_only),
         "rank": list(p.rank),
         "filters.workplace": [w for w in WORKPLACES if w in p.workplace],
+        "mission": p.mission,
     }
 
 
