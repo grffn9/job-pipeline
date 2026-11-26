@@ -1,0 +1,68 @@
+"""How secure a job looks from its posting and employer: STABLE, TEMPORARY or NO_SIGNAL.
+
+A contract, temporary, fixed-term or seasonal role counts against it. A permanent or
+tenure-track role, a civil service post, or an employer whose name marks it as public (a
+university, a city or state department, a national laboratory) counts for it. A temporary role
+counts as temporary even at a public employer. Most postings say neither, so NO_SIGNAL ranks in
+the middle, not last (see rank.sort_key).
+"""
+
+from __future__ import annotations
+
+import re
+
+STABLE = 1
+NO_SIGNAL = 0
+TEMPORARY = -1
+_LABELS = {STABLE: "Stable", TEMPORARY: "Temporary"}
+
+_TEMP_WORD = r"(?:contract|temporary|temp|fixed[- ]term|limited[- ]term|term[- ]limited|seasonal)"
+# A title word that makes the role itself temporary. "Contract" also names work on contracts
+# (Contract Manager, Smart Contract Engineer), so those don't count.
+_TEMP_TITLE = re.compile(
+    r"(?<!smart )\b(?:contract(?:or)?|temporary|temp|fixed[- ]term|seasonal)\b"
+    r"(?!\s+(?:manag|admin|special|analy|negotiat|review|attorney|lawyer|officer|counsel|"
+    r"compliance|lifecycle))",
+    re.IGNORECASE,
+)
+# Phrases in a posting that say the role is temporary. Plain mentions ("government contracts",
+# "our contract work") don't count: an employment noun must follow, or the type must be stated.
+_TEMP_TEXT = re.compile(
+    rf"(?<!not a )(?<!not an )\b{_TEMP_WORD}\s+(?:position|role|job|assignment|basis|employee"
+    r"|employment|opportunity|contract|hire|engagement|worker)s?\b"
+    r"|\b(?:contract|temp)[- ]to[- ](?:hire|perm\w*)\b"
+    r"|\b\d+[- ]?(?:months?|weeks?|years?)\s+(?:contract|assignment|engagement)\b"
+    rf"|\b(?:employment|job|position|worker)\s+type\s*:?\s*{_TEMP_WORD}\b"
+    r"|\bcorp[- ]to[- ]corp\b|\b1099\s+contract",
+    re.IGNORECASE,
+)
+_STABLE_TEXT = re.compile(
+    r"\bpermanent\s*,?\s*(?:full[- ]time\s+)?(?:position|role|job|employee|employment|hire"
+    r"|opportunity|appointment)s?\b"
+    r"|\bfull[- ]time\s*,?\s*permanent\b|\btenure[- ]track\b|\btenured\b|\bcivil\s+service\b"
+    r"|\bpublic\s+service\s+loan\s+forgiveness\b|\bPSLF\b"
+    r"|\bpublic\s+employees?'?\s+retirement\b|\bstate\s+(?:teachers'?\s+)?retirement\s+system\b",
+    re.IGNORECASE,
+)
+# Employer names that mark a public employer: universities, colleges, schools and government.
+_PUBLIC_NAME = re.compile(
+    r"\b(?:university|college|school\s+district|public\s+schools|department\s+of|state\s+of"
+    r"|city\s+of|county\s+of|town\s+of|commonwealth\s+of|federal\s+reserve"
+    r"|national\s+laborator(?:y|ies))\b",
+    re.IGNORECASE,
+)
+
+
+def score(title: str | None, text: str | None, company: str | None = None) -> int:
+    """TEMPORARY if the title or posting text says the role is temporary, else STABLE if the
+    posting says it is permanent or the company name marks a public employer, else NO_SIGNAL."""
+    if _TEMP_TITLE.search(title or "") or _TEMP_TEXT.search(text or ""):
+        return TEMPORARY
+    if _STABLE_TEXT.search(text or "") or _PUBLIC_NAME.search(company or ""):
+        return STABLE
+    return NO_SIGNAL
+
+
+def label(value: int) -> str:
+    """The signal as a word: "Stable", "Temporary", or "" for no signal."""
+    return _LABELS.get(value, "")
