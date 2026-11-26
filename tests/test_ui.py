@@ -1124,6 +1124,7 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     assert app.suggest(basis) == [{"name": "Acme"}]
     fields, titles, kw = asked["companies"]
     assert (fields, titles, kw["home"]) == (["Finance"], ["Analyst"], "Boston, MA")
+    assert kw["limit"] == onboarding.SUGGEST_TOTAL
     labels = dict(onboarding.COMPANY_TYPES)
     assert kw["company_types"] == [("startup", labels["startup"], 67),
                                    ("large", labels["large"], 33)]  # fmt: skip

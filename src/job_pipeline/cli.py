@@ -1079,6 +1079,7 @@ def cmd_ui(args) -> int:
             basis["fields"],
             basis["titles"],
             chain,
+            limit=onboarding.SUGGEST_TOTAL,
             company_types=[(value, types.get(value, value), n) for value, n in mix],
             home=basis["home"],
         )
