@@ -25,7 +25,7 @@ from pathlib import Path, PurePosixPath
 
 from .companies import is_job_board
 from .location import state_code
-from .prefs import Prefs, _place_key
+from .prefs import Prefs, _place_key, workplace_key
 
 # --- the survey ---
 
@@ -973,6 +973,7 @@ def prefs_for_answers(
     the ranker's compensation and location keys; the established preferences remain as stable
     fallbacks for priorities the scraper does not yet measure. A home in the basics that isn't
     base's own brings its commute tiers: those drafted around it (commute), else just the home.
+    The ways of working picked (workplace) become the workplace filter.
     """
     requested = answers.get("priorities")
     ranked = (
@@ -982,7 +983,16 @@ def prefs_for_answers(
     )
     rank = tuple(dict.fromkeys([*ranked, *base.rank]))
     place = home(answers)
-    return replace(_commute_around(base, place, commute), home=place or base.home, rank=rank)
+    picked = answers.get("workplace")
+    wanted = frozenset(
+        key for w in (picked if isinstance(picked, list) else []) if (key := workplace_key(str(w)))
+    )
+    return replace(
+        _commute_around(base, place, commute),
+        home=place or base.home,
+        rank=rank,
+        workplace=wanted or base.workplace,
+    )
 
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---

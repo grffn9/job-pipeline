@@ -363,14 +363,15 @@ def _dump(data: dict) -> str:
 _TOP_KEY = re.compile(r"([A-Za-z_][\w-]*)\s*:(?:\s|$)")
 
 
-def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
-    """Replace these top-level keys' blocks in YAML text, leaving every other line, comments
-    included, as it is; comments directly above a key stay with that key. A key the file
-    lacks goes right after the one before it in `blocks`, else right above the one after it,
-    else above the file's first key (at_end: after its last), else at the end."""
+def _lines(text: str) -> list[str]:
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
+    return lines
+
+
+def _spans(lines: list[str]) -> tuple[list[tuple[int, str]], dict[str, tuple[int, int]]]:
+    """Each top-level key's (first line, key) in order, and its block's [start, end) lines."""
     starts = [(i, m.group(1)) for i, line in enumerate(lines) if (m := _TOP_KEY.match(line))]
     spans: dict[str, tuple[int, int]] = {}
     for n, (i, key) in enumerate(starts):
@@ -378,6 +379,37 @@ def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
         while end > i + 1 and (not lines[end - 1].strip() or lines[end - 1].startswith("#")):
             end -= 1  # trailing blanks and column-0 comments belong to the next key
         spans[key] = (i, end)
+    return starts, spans
+
+
+def _nested(text: str, key: str, old: object, new: dict) -> str | None:
+    """key's block in text with only the entries of new that differ from old rewritten (new
+    ones last), every other line and comment in it kept; None when the block isn't an
+    indented mapping, or new drops one of old's entries."""
+    if not isinstance(old, dict) or set(old) - set(new):
+        return None
+    lines = _lines(text)
+    span = _spans(lines)[1].get(key)
+    if span is None or not re.fullmatch(rf"{re.escape(key)}\s*:\s*(#.*)?\n", lines[span[0]]):
+        return None  # missing, or "key: {flow}" / a scalar
+    body = lines[span[0] + 1 : span[1]]
+    first = next((line for line in body if line.strip() and line.lstrip()[0] != "#"), "")
+    pad = first[: len(first) - len(first.lstrip(" "))]
+    if not pad or any(line.strip() and not line.startswith(pad) for line in body):
+        return None
+    inner = "".join(line.removeprefix(pad) for line in body)
+    changed = {k: _dump({k: v}) for k, v in new.items() if k not in old or old[k] != v}
+    spliced = _lines(_splice(inner, changed, at_end=True))
+    return lines[span[0]] + "".join(pad + line if line.strip() else line for line in spliced)
+
+
+def _splice(text: str, blocks: dict[str, str], at_end: bool = False) -> str:
+    """Replace these top-level keys' blocks in YAML text, leaving every other line, comments
+    included, as it is; comments directly above a key stay with that key. A key the file
+    lacks goes right after the one before it in `blocks`, else right above the one after it,
+    else above the file's first key (at_end: after its last), else at the end."""
+    lines = _lines(text)
+    starts, spans = _spans(lines)
 
     def above(i: int) -> int:  # first line of the comment directly above line i
         while i > 0 and lines[i - 1].startswith("#"):
@@ -450,12 +482,17 @@ def write_keys(
 ) -> None:
     """Set these top-level keys in the YAML file at path (made if missing), keeping every other
     key and its comments; a key it lacks goes above its first key (at_end: after its last).
-    check(the whole new mapping) raises on one that doesn't make sense, and then nothing is
-    written. Written atomically."""
+    A mapping already in the file has only its changed entries rewritten, so the comments in
+    it stay too. check(the whole new mapping) raises on one that doesn't make sense, and then
+    nothing is written. Written atomically."""
     text, bom, newline = _file_text(path)
     data = read_mapping(path)
     check(data | values)
-    new_text = _splice(text, {k: _dump({k: v}) for k, v in values.items()}, at_end)
+    blocks = {
+        k: (isinstance(v, dict) and _nested(text, k, data.get(k), v)) or _dump({k: v})
+        for k, v in values.items()
+    }
+    new_text = _splice(text, blocks, at_end)
     try:
         ok = yaml.load(new_text, Loader=_Loader) == data | values
     except yaml.YAMLError:

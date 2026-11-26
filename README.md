@@ -339,9 +339,11 @@ any answer after that, or commute tiers drafted later, updates them):
   from your priorities: pay is `comp`, location and commute is `location`, in your order, ahead
   of whatever the file already ranks (`fde` by default). Benefits, career growth, work-life
   balance, mission, job security, and team and culture stay in your answers, but no ranking
-  uses them yet; the summary lists them.
+  uses them yet; the summary lists them. `filters.workplace` gets the ways of working you
+  picked, so jobs known to be only another kind are filtered out.
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
-  links you gave, and the work-authorization questions you answered yes or no.
+  links you gave, the work-authorization questions you answered yes or no, and `relocate` when
+  you said whether you'd move (not when you picked "Not sure").
 
 Every other key and comment in those files stays. A value you wrote yourself that your answers
 would change is kept, and that file is left as it is; the summary says which values. Values the
