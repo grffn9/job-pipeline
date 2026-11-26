@@ -1,0 +1,337 @@
+import threading
+
+import pytest
+
+from job_pipeline import boards, llm
+from job_pipeline.companies import load_sources, parse_checklist
+from job_pipeline.models import Job
+from job_pipeline.sources import Source
+
+SOURCES = """# How job-pipeline fetches each company's postings.
+
+# Probe OK 12 postings.
+Fidelity:
+  source: workday
+  host: fmr.wd1.myworkdayjobs.com
+  tenant: fmr
+  site: FidelityCareers
+
+Epic:
+  source: none
+"""
+
+COMPANIES = """# Companies
+
+### General
+- [x] Fidelity
+- [ ] Epic
+"""
+
+
+class FakeBoard:
+    """A job board: answers with its postings, or raises its error; records each ask."""
+
+    def __init__(self, postings=2, error=None, searchable=False):
+        self.postings, self.error, self.asked = postings, error, []
+        self.source = Source("fakeboard", self.fetch, ("slug",), searchable=searchable)
+
+    def fetch(self, params, queries):
+        self.asked.append((dict(params), list(queries)))
+        if self.error:
+            raise self.error
+        return [
+            Job("Globex", f"ML Engineer {n}", f"https://x.test/{n}") for n in range(self.postings)
+        ]
+
+
+class FakeAgent:
+    """The AI agent: answers each company with its proposal, or raises its error."""
+
+    def __init__(self, answer=None, error=None):
+        self.answer, self.error, self.asked = answer, error, []
+        self._lock = threading.Lock()
+
+    def __call__(self, company, careers):
+        with self._lock:
+            self.asked.append((company, careers))
+        if self.error:
+            raise self.error
+        return self.answer
+
+
+@pytest.fixture
+def files(tmp_path):
+    sources, companies = tmp_path / "sources.yaml", tmp_path / "companies.md"
+    sources.write_text(SOURCES, encoding="utf-8")
+    companies.write_text(COMPANIES, encoding="utf-8")
+    return sources, companies
+
+
+def finder(files, agent, board=None, careers=None):
+    sources, companies = files
+    board = board or FakeBoard()
+    return boards.Finder(sources, companies, agent, boards={"fakeboard": board.source},
+                         careers=careers)  # fmt: skip
+
+
+def unchanged(files):
+    sources, companies = files
+    return (sources.read_text(encoding="utf-8"), companies.read_text(encoding="utf-8")) == (
+        SOURCES,
+        COMPANIES,
+    )
+
+
+# --- a company already in sources.yaml: no AI ---
+
+
+def test_a_company_on_file_is_answered_from_sources_yaml_without_the_agent(files):
+    agent = FakeAgent()
+    find = finder(files, agent)
+    assert find("fidelity") == {
+        "state": "done", "source": "workday", "jobs": None,
+        "message": "workday job board found: ready to scan",
+    }  # fmt: skip
+    assert find("Epic")["state"] == "skipped"  # source: none is a choice someone made
+    assert agent.asked == [] and unchanged(files)
+
+
+def test_without_an_agent_a_missing_company_is_only_reported(files):
+    find = finder(files, None)
+    assert find("Globex") == {
+        "state": "skipped", "source": None, "jobs": None, "message": "no job board on file yet",
+    }  # fmt: skip
+    assert unchanged(files)
+
+
+def test_an_account_that_may_not_use_ai_now_is_only_reported(files):
+    sources, companies = files
+    agent, allowed = FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}), []
+    find = boards.Finder(sources, companies, agent, boards={"fakeboard": FakeBoard().source},
+                         can_propose=lambda: bool(allowed))  # fmt: skip
+    assert find("Globex")["message"] == "no job board on file yet"
+    assert agent.asked == [] and unchanged(files)
+    allowed.append(True)  # say the account saved its own AI key since
+    assert find("Globex")["state"] == "done" and agent.asked == [("Globex", "")]
+
+
+# --- found: a supported board that answers ---
+
+
+def test_a_board_the_agent_finds_is_probed_then_saved_with_its_note(files):
+    agent = FakeAgent({"source": "FakeBoard", "params": {"slug": "globex", "extra": "dropped"},
+                       "notes": "Careers page links\nto fakeboard 'globex'."})  # fmt: skip
+    board = FakeBoard(postings=7)
+    find = finder(files, agent, board, careers=lambda name: "https://globex.com/careers")
+    assert find("Globex") == {
+        "state": "done", "source": "fakeboard", "jobs": None,
+        "message": "found its fakeboard job board (7 postings): ready to scan",
+        "found": "found its fakeboard job board (7 postings)",
+    }  # fmt: skip
+    assert agent.asked == [("Globex", "https://globex.com/careers")]
+    assert board.asked == [({"slug": "globex"}, [])]  # the way probe asks it
+    sources, companies = files
+    text = sources.read_text(encoding="utf-8")
+    assert text.startswith(SOURCES)  # comments and entries kept as they were
+    assert "# Found in Setup: Careers page links to fakeboard 'globex'.\nGlobex:\n" in text
+    assert load_sources(sources)["Globex"] == {"source": "fakeboard", "slug": "globex"}
+    listed = parse_checklist(companies.read_text(encoding="utf-8"))
+    assert [(c.name, c.category, c.checked) for c in listed][-1] == (
+        "Globex", boards.SURVEY_HEADING, False,
+    )  # fmt: skip
+    assert companies.read_text(encoding="utf-8").startswith(COMPANIES)
+
+
+def test_a_searchable_board_is_probed_with_the_first_search_queries(files):
+    board = FakeBoard(searchable=True)
+    finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "globex"}}), board)("Globex")
+    assert board.asked[0][1] == boards.SEARCH_QUERIES[:3]
+
+
+def test_a_second_company_joins_the_survey_heading_and_nothing_is_added_twice(files):
+    sources, companies = files
+    agent = FakeAgent({"source": "fakeboard", "params": {"slug": "x"}})
+    find = finder(files, agent)
+    find("Globex")
+    find("Initech")
+    assert find("globex")["message"] == "fakeboard job board found: ready to scan"  # on file now
+    assert [name for name, _ in agent.asked] == ["Globex", "Initech"]
+    text = companies.read_text(encoding="utf-8")
+    assert text.count(f"### {boards.SURVEY_HEADING}\n") == 1
+    listed = parse_checklist(text)
+    assert [c.name for c in listed if c.category == boards.SURVEY_HEADING] == ["Globex", "Initech"]
+    assert list(load_sources(sources)) == ["Fidelity", "Epic", "Globex", "Initech"]
+
+
+def test_a_company_already_on_the_checklist_is_not_listed_again(files):
+    sources, companies = files
+    sources.write_text("# only comments\n", encoding="utf-8")
+    find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "fmr"}}))
+    assert find("Fidelity")["state"] == "done"
+    assert companies.read_text(encoding="utf-8") == COMPANIES
+    assert load_sources(sources) == {"Fidelity": {"source": "fakeboard", "slug": "fmr"}}
+
+
+def test_missing_files_are_started(tmp_path):
+    sources, companies = tmp_path / "sources.yaml", tmp_path / "companies.md"
+    find = finder((sources, companies), FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
+    assert find("Globex")["state"] == "done"
+    assert load_sources(sources) == {"Globex": {"source": "fakeboard", "slug": "g"}}
+    assert [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))] == ["Globex"]
+
+
+def test_a_name_yaml_would_misread_is_quoted(files):
+    sources, _ = files
+    finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "yes"}}))("Yes: Inc #1")
+    assert load_sources(sources)["Yes: Inc #1"] == {"source": "fakeboard", "slug": "yes"}
+
+
+def test_a_careers_site_read_by_ai_is_saved_with_its_hint(files):
+    agent = FakeAgent({"source": "llm", "careers_url": "https://jobs.globex.com/search?q=ml",
+                       "hint": "Server-rendered list; job links are /job/<id>.",
+                       "notes": "Custom site."})  # fmt: skip
+    board = FakeBoard()
+    assert finder(files, agent, board)("Globex") == {
+        "state": "done", "source": "llm", "jobs": None,
+        "message": "found its careers site, which the AI reads: ready to scan",
+        "found": "found its careers site, which the AI reads",
+    }  # fmt: skip
+    assert board.asked == []
+    assert load_sources(files[0])["Globex"] == {
+        "source": "llm", "careers_url": "https://jobs.globex.com/search?q=ml",
+        "hint": "Server-rendered list; job links are /job/<id>.",
+    }  # fmt: skip
+
+
+# --- not found ---
+
+
+def test_no_board_found_is_reported_with_the_agents_reason_and_nothing_saved(files):
+    agent = FakeAgent({"source": "none", "notes": "No careers page;\nhires by referral."})
+    assert finder(files, agent)("Globex") == {
+        "state": "skipped", "source": None, "jobs": None,
+        "message": "no job board found: No careers page; hires by referral.",
+    }  # fmt: skip
+    assert unchanged(files)
+
+
+def test_the_agent_failing_is_reported_and_nothing_saved(files):
+    find = finder(files, FakeAgent(error=llm.LLMError("no backend can browse the web")))
+    assert find("Globex") == {
+        "state": "failed", "source": None, "jobs": None,
+        "message": "couldn't look for its job board: no backend can browse the web",
+    }  # fmt: skip
+    assert unchanged(files)
+
+
+# --- failed probe: reported on the row, never saved ---
+
+
+@pytest.mark.parametrize(
+    ("board", "message"),
+    [
+        (FakeBoard(error=RuntimeError("HTTP 404")),
+         "the fakeboard job board it found didn't answer (RuntimeError: HTTP 404): not saved"),
+        (FakeBoard(postings=0),
+         "the fakeboard job board it found lists no postings: not saved"),
+    ],
+)  # fmt: skip
+def test_a_board_that_fails_its_probe_is_reported_and_not_saved(files, board, message):
+    agent = FakeAgent({"source": "fakeboard", "params": {"slug": "globex"}})
+    assert finder(files, agent, board)("Globex") == {
+        "state": "failed", "source": None, "jobs": None, "message": message,
+    }  # fmt: skip
+    assert unchanged(files)
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        ("not an object", "its answer wasn't a board"),
+        ({"source": "taleo", "params": {}}, "taleo isn't a board job-pipeline reads"),
+        ({"source": "fakeboard", "params": {}}, "fakeboard needs slug"),
+        ({"source": "fakeboard", "params": {"slug": "../admin"}}, "slug '../admin' isn't one"),
+        ({"source": "fakeboard", "params": {"slug": "a b"}}, "slug 'a b' isn't one"),
+        ({"source": "fakeboard", "params": "slug=x"}, "fakeboard needs slug"),
+        ({"source": "llm", "careers_url": "ftp://globex.com"}, "careers_url"),
+        ({"source": "llm", "careers_url": "https://www.linkedin.com/company/globex/jobs"},
+         "job board"),
+        ({"source": "llm"}, "careers_url"),
+    ],
+)  # fmt: skip
+def test_an_unusable_answer_is_reported_and_not_saved(files, answer, why):
+    result = finder(files, FakeAgent(answer))("Globex")
+    assert result["state"] == "failed"
+    assert result["message"].startswith("the AI's answer wasn't usable: ")
+    assert why in result["message"] and result["message"].endswith(": not saved")
+    assert unchanged(files)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("host", "127.0.0.1"),
+        ("host", "localhost"),
+        ("host", "metadata.google.internal"),
+        ("host", "169.254.169.254"),
+        ("host", "fmr.wd1.myworkdayjobs.com/evil"),
+        ("base", "http://searchjobs.globex.com"),
+        ("base", "https://10.0.0.1"),
+        ("base", "https://searchjobs.globex.com/path"),
+    ],
+)
+def test_a_board_is_only_ever_asked_at_a_public_address(files, key, value):
+    board = FakeBoard()
+    board.source.required = (key,)
+    result = finder(files, FakeAgent({"source": "fakeboard", "params": {key: value}}), board)("G")
+    assert result["state"] == "failed" and "wasn't usable" in result["message"]
+    assert board.asked == [] and unchanged(files)
+
+
+def test_public_board_addresses_pass(files):
+    board = FakeBoard()
+    board.source.required = ("host", "base", "org")
+    params = {"host": "fmr.wd1.myworkdayjobs.com", "base": "https://searchjobs.globex.com/",
+              "org": "Hippocratic%20AI"}  # fmt: skip
+    assert (
+        finder(files, FakeAgent({"source": "fakeboard", "params": params}), board)("G")["state"]
+        == "done"
+    )
+    assert board.asked[0][0] == params | {"base": "https://searchjobs.globex.com"}
+
+
+def test_a_save_that_fails_is_reported(files, monkeypatch):
+    sources, _ = files
+
+    def refuse(*a, **kw):
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(boards, "_write", refuse)
+    result = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))("Globex")
+    assert result == {
+        "state": "failed", "source": None, "jobs": None,
+        "message": "found its fakeboard job board but couldn't save it: read-only file system",
+    }  # fmt: skip
+    assert unchanged(files)
+
+
+def test_accounts_finding_at_once_never_lose_or_repeat_an_entry(files):
+    sources, companies = files
+    find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
+    names = [f"Company {n}" for n in range(12)] * 2
+    threads = [threading.Thread(target=find, args=(name,)) for name in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    saved = load_sources(sources)
+    assert sorted(n for n in saved if n.startswith("Company")) == sorted(set(names))
+    listed = [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
+    assert sorted(n for n in listed if n.startswith("Company")) == sorted(set(names))
+
+
+def test_the_settings_the_agent_is_told_about_are_the_readable_boards():
+    settings = boards.board_settings()
+    assert settings["greenhouse"] == ("board",)
+    assert settings["workday"] == ("host", "tenant", "site")
+    assert "llm" not in settings and "none" not in settings

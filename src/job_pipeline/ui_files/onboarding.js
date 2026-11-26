@@ -785,7 +785,7 @@
       ),
       el("p", {
         class: "muted small",
-        text: "Each company's jobs that match your job titles and level go straight into your Jobs tab. A company we have no job board for yet is skipped.",
+        text: "Each company's jobs that match your job titles and level go straight into your Jobs tab. An AI looks up the job board of any company we don't know yet; a company it can't find one for is skipped.",
       }),
     );
   }

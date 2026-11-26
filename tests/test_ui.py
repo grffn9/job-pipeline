@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, apply, cli, llm, onboarding, scan, ui
+from job_pipeline import accounts, apply, boards, cli, llm, onboarding, scan, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
@@ -1517,6 +1517,49 @@ def test_ui_pull_without_survey_titles_keeps_the_ai_ml_scan(finance_board, serve
     assert pull.wait_idle(10)
     with JobDB(folder_of(FRIEND) / "jobs.db") as db:
         assert [r["title"] for r in db.list()] == ["Machine Learning Engineer"]
+
+
+def test_ui_pull_has_an_ai_find_a_board_missing_from_the_sources_file_then_scans_it(
+    finance_board, tmp_path, served, monkeypatch
+):
+    sources, companies = finance_board, tmp_path / "companies.md"
+    before = sources.read_text(encoding="utf-8")
+    monkeypatch.setattr(boards, "registry", scan.registry)  # the fake board, for the probe
+    asked = []
+
+    def find_board(company, settings, backend, careers=""):
+        asked.append((company, careers, "fake" in settings, backend.__class__.__name__))
+        return {"source": "fake", "params": {"board": "globex"}, "notes": "custom"}
+
+    class Classifier:
+        def run(self, prompt, web=False, task=None):
+            return json.dumps([{"id": 0, "match": True, "level": "entry",
+                                "category": "Financial Analyst", "reason": "ok"}])  # fmt: skip
+
+    monkeypatch.setattr(cli.llm, "find_board", find_board)
+    monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier())
+    argv = ["ui", "--no-browser", "--sources", str(sources), "--companies", str(companies)]
+    assert cli.main(argv) == 0
+    app = served.servers[0].app
+    survey_of(ME, titles=["Financial Analyst"], experience="entry",
+              companies=[{"name": "Globex", "careers": "https://globex.com/careers"}])  # fmt: skip
+    theirs = app.workspace_for(FRIEND).pull  # an account without AI: reported, not found
+    theirs.start(["Initech"])
+    assert theirs.wait_idle(10)
+    assert theirs.snapshot()["companies"][0]["message"] == "no job board on file yet"
+    mine = app.workspace_for(ME).pull
+    mine.start(["Globex", "Fidelity"])
+    assert mine.wait_idle(10)
+    globex, fidelity = mine.snapshot()["companies"]
+    assert (globex["state"], globex["source"], globex["jobs"]) == ("done", "fake", 1)
+    assert globex["message"] == "found its fake job board (4 postings): 1 job"
+    assert (fidelity["state"], fidelity["message"]) == ("done", "1 job")  # on file: no AI
+    assert asked == [("Globex", "https://globex.com/careers", True, "Router")]
+    text = sources.read_text(encoding="utf-8")
+    assert text.startswith(before) and "Globex:\n  source: fake\n  board: globex\n" in text
+    assert "- [ ] Globex" in companies.read_text(encoding="utf-8")
+    with JobDB(folder_of(ME) / "jobs.db") as db:
+        assert ("Globex", "Financial Analyst") in {(r["company"], r["title"]) for r in db.list()}
 
 
 def test_ui_refuses_an_agent_apply_cannot_run(served, capsys):
