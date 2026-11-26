@@ -4,7 +4,8 @@
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
 // path); "upload" picks a file on the shown file question, "click:<label>" clicks the button with
 // that text or aria-label. The output's `text` is every bit of text the survey shows, `posted`
-// each POST's path and body, and `buttons` each labelled button.
+// each POST's path and body, `buttons` each labelled button, and `summary`, `sections` and
+// `overview` what the summary shows.
 "use strict";
 
 const vm = require("node:vm");
@@ -136,13 +137,38 @@ async function main() {
   }
   const error = find("#survey-error");
   const q = find("#survey-q");
-  // The summary's rows, label to answer, when the summary is shown.
+  // Every bit of text a node and the nodes in it show, in order.
+  const parts = (n) =>
+    n.hidden
+      ? []
+      : [
+          ...(n.textContent ? [n.textContent] : []),
+          ...n.children.flatMap((c) => (c instanceof Node ? parts(c) : typeof c === "string" ? [c] : [])),
+        ];
+  const hasClass = (n, name) => n.className.split(/\s+/).includes(name);
+  // The summary's rows, label to answer (its text joined by spaces, and each bit apart in
+  // summaryParts, its tags in summaryTags), when the summary is shown.
   const summary = {};
+  const summaryParts = {};
+  const summaryTags = {};
   for (const row of root.walk()) {
     const dt = row.children.find((c) => c instanceof Node && c.tag === "dt");
     const dd = row.children.find((c) => c instanceof Node && c.tag === "dd");
-    if (dt && dd) summary[dt.textContent] = dd.textContent;
+    if (!dt || !dd) continue;
+    summaryParts[dt.textContent] = parts(dd);
+    summary[dt.textContent] = parts(dd).join(" ");
+    summaryTags[dt.textContent] = [...dd.walk()].filter((n) => hasClass(n, "tag")).map((n) => parts(n).join(" "));
   }
+  // The summary's sections: each heading, what it says of its answers, and its rows' labels.
+  const sections = [...root.walk()]
+    .filter((n) => hasClass(n, "summary-section"))
+    .map((s) => ({
+      title: [...s.walk()].find((n) => n.tag === "h2").textContent,
+      status: [...s.walk()].filter((n) => hasClass(n, "summary-status")).map((n) => n.textContent)[0] || "",
+      rows: [...s.walk()].filter((n) => n.tag === "dt").map((n) => n.textContent),
+    }));
+  // The overview at the summary's top, one entry per figure.
+  const overview = [...root.walk()].filter((n) => hasClass(n, "summary-stat")).map((n) => parts(n).join(" "));
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
@@ -169,6 +195,10 @@ async function main() {
       scans,
       notes,
       summary,
+      summaryParts,
+      summaryTags,
+      sections,
+      overview,
       buttons,
       reloads,
     }),

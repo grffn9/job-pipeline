@@ -168,6 +168,126 @@ def test_the_summary_does_not_show_the_servers_folder():
     assert "/data/" not in shown["text"]
 
 
+# --- how the summary lays out each answer ---
+
+ALL_ANSWERED = {
+    "personal": {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston",
+                 "state": "MA", "zip": ""},
+    "education": {"college": "Analytical College", "degree": "B.S."},
+    "fields": ["Software Engineering", "AI / Machine Learning", "Research"],
+    "titles": ["Machine Learning Engineer", "AI Engineer"],
+    "company_types": ["startup", "large"],
+    "companies": [{"name": f"Co {n}", "selected": n <= 15} for n in range(1, 21)],
+    "resume": RESUME,
+    "cover_letter": None,
+    "links": {},
+    "location": {"relocate": True},
+    "workplace": ["Remote", "Hybrid"],
+    "experience": "entry",
+    "authorization": {"authorized": True, "sponsorship": False},
+    "extra": "",
+    "priorities": ["pay", "location"],
+}  # fmt: skip
+
+
+def summary_of(answers: dict, steps: list | None = None) -> dict:
+    view = survey_view(answers, at=None, complete=len(answers) == len(IDS))
+    if steps is not None:
+        view["steps"] = steps
+    return run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
+
+
+def test_the_summary_groups_every_answer_under_a_heading_in_survey_order():
+    shown = summary_of(ALL_ANSWERED)
+    assert [(s["title"], s["rows"]) for s in shown["sections"]] == [
+        ("You", ["About you", "Education", "Links"]),
+        ("The work", ["Field", "Job titles", "Experience", "Workplace", "Relocation"]),
+        ("Employers", ["Company types", "Companies"]),
+        ("Documents", ["Resume", "Cover letter"]),
+        ("Eligibility and priorities", ["Work authorization", "Priorities", "Anything else"]),
+    ]
+
+
+def test_a_question_no_heading_names_still_shows_under_more():
+    steps = json.loads(json.dumps(onboarding.STEPS)) + [
+        {"id": "pets", "kind": "text", "label": "Pets", "question": "Pets?"}
+    ]
+    shown = summary_of(ALL_ANSWERED | {"pets": "A cat"}, steps)
+    assert shown["sections"][-1]["title"] == "More"
+    assert shown["sections"][-1]["rows"] == ["Pets"]
+    assert shown["summary"]["Pets"] == "A cat"
+
+
+def test_each_heading_says_how_many_of_its_questions_are_answered():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k not in ("links", "education")}
+    status = {s["title"]: s["status"] for s in summary_of(answers)["sections"]}
+    assert status["You"] == "1 of 3 answered"
+    assert status["Employers"] == "All answered"
+
+
+def test_picked_options_show_as_one_tag_each():
+    tags = summary_of(ALL_ANSWERED)["summaryTags"]
+    assert tags["Job titles"] == ["Machine Learning Engineer", "AI Engineer"]
+    assert tags["Workplace"] == ["Remote", "Hybrid"]
+    assert tags["Experience"] == ["Entry level (0-2 years)"]
+
+
+def test_ranked_answers_list_in_order_and_set_apart_what_was_left_out():
+    parts = summary_of(ALL_ANSWERED)["summaryParts"]
+    left = ["Mid-size companies (500 to 10,000)", "Scale-ups (fast-growing, late-stage)",
+            "Small businesses (under 500)", "Government, nonprofits and universities"]  # fmt: skip
+    assert parts["Company types"] == [
+        "1", "Startups (early-stage)", "2", "Large enterprises (10,000+ employees)",
+        "Not interested", *left,
+    ]  # fmt: skip
+    assert parts["Priorities"] == ["1", "Pay", "2", "Location and commute"]  # no "Not interested"
+
+
+def test_field_answers_pair_each_label_with_its_value_and_leave_out_blank_ones():
+    parts = summary_of(ALL_ANSWERED)["summaryParts"]
+    assert parts["About you"] == [
+        "Full name", "Ada Lovelace", "Contact email", "ada@example.com",
+        "City", "Boston", "State", "MA",
+    ]  # fmt: skip
+    assert parts["Work authorization"] == [
+        "Legally authorized to work in the job's country?", "Yes",
+        "Will you need visa sponsorship, now or later?", "No",
+    ]  # fmt: skip
+    assert parts["Links"] == ["Left blank"]
+    assert parts["Anything else"] == ["Nothing added"]
+
+
+def test_companies_show_how_many_were_picked_and_name_the_first_dozen():
+    shown = summary_of(ALL_ANSWERED)
+    assert shown["summaryParts"]["Companies"][0] == "15 selected"
+    assert shown["summaryTags"]["Companies"] == [f"Co {n}" for n in range(1, 13)] + ["+3 more"]
+
+
+def test_the_summary_opens_with_an_overview_of_the_search():
+    shown = summary_of(ALL_ANSWERED)
+    assert shown["overview"] == ["15 companies", "2 job titles", "3 fields", "Pay top priority"]
+
+
+def test_the_overview_leaves_out_what_isnt_answered_yet():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k not in ("companies", "priorities")}
+    assert summary_of(answers)["overview"] == ["2 job titles", "3 fields"]
+    assert summary_of({})["overview"] == []
+
+
+def test_an_unanswered_question_says_so_and_offers_to_answer_it():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k != "titles"}
+    shown = summary_of(answers)
+    assert shown["summary"]["Job titles"] == "Not answered yet"
+    assert {"label": "Answer Job titles", "disabled": False} in shown["buttons"]
+
+
+def test_edit_on_the_summary_opens_that_question_and_returns_to_the_summary():
+    view = survey_view(ALL_ANSWERED, at=None, complete=True)
+    shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, ["click:Edit Job titles"])
+    assert shown["question"] == question("titles")
+    assert "Back to summary" in shown["text"]
+
+
 # --- the commute tiers drafted around the home ---
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}

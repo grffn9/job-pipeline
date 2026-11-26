@@ -929,44 +929,185 @@
 
   // --- the summary ---
 
-  function answerText(step) {
-    if (!answered(step)) return "Not answered yet";
+  // The summary's sections, in order, by the steps each holds. A step none names goes under
+  // "More", so a new question always shows.
+  const SECTIONS = [
+    ["You", ["personal", "education", "links"]],
+    ["The work", ["fields", "titles", "experience", "workplace", "location"]],
+    ["Employers", ["company_types", "companies"]],
+    ["Documents", ["resume", "cover_letter"]],
+    ["Eligibility and priorities", ["authorization", "priorities", "extra"]],
+  ];
+  const COMPANIES_SHOWN = 12;
+
+  const tag = (text, extra = "") => el("span", { class: `tag${extra}`, text });
+  const tags = (texts, extra) => el("span", { class: "tags" }, texts.map((t) => tag(t, extra)));
+  const quiet = (text) => el("span", { class: "summary-empty", text });
+  const optionLabel = (step, x) => (step.options.find((o) => o.value === x) || { label: x }).label;
+  const selectedCompanies = () => (survey.answers.companies || []).filter((c) => c.selected);
+
+  // One answer drawn for the summary: tags for picks, a numbered list for a ranking, label and
+  // value pairs for a form, the file for an upload. Answer values are only ever set as text.
+  function answerView(step) {
+    if (!answered(step)) return quiet("Not answered yet");
     const v = survey.answers[step.id];
     switch (step.kind) {
       case "multi":
-        return v.join(", ");
+        return v.length ? tags(v) : quiet("None picked");
       case "single":
-        return (step.options.find((o) => o.value === v) || { label: v }).label;
+        return tags([optionLabel(step, v)]);
       case "companies": {
         const kept = v.filter((c) => c.selected).map((c) => c.name);
-        return `${kept.length} selected: ${kept.slice(0, 8).join(", ")}${kept.length > 8 ? ", …" : ""}`;
+        const more = kept.length - COMPANIES_SHOWN;
+        return el(
+          "div",
+          { class: "summary-companies" },
+          el("span", { class: "summary-count", text: `${kept.length} selected` }),
+          el(
+            "span",
+            { class: "tags" },
+            kept.slice(0, COMPANIES_SHOWN).map((name) => tag(name)),
+            more > 0 ? tag(`+${more} more`, " more") : null,
+          ),
+        );
       }
       case "file":
-        if (v) return `${v.name} (${bytes(v.size)})`;
-        return step.id === "cover_letter" && survey.letterDrafted
-          ? "Written for you from your resume (cover_letter.docx), used for every letter"
-          : "Skipped: we'll write one for you";
-      case "fields":
-        return (
-          step.inputs
-            .map((f) => {
-              const x = v[f.key];
-              if (f.type === "yesno") return `${f.label} ${x === true ? "Yes" : x === false ? "No" : f.unset_label || "—"}`;
-              return x ? `${f.label}: ${x}` : "";
-            })
-            .filter(Boolean)
-            .join(" · ") || "Left blank"
+        if (v) {
+          return el(
+            "span",
+            { class: "summary-file" },
+            el("span", { class: "summary-file-name", text: v.name }),
+            el("span", { class: "muted", text: bytes(v.size) }),
+          );
+        }
+        return quiet(
+          step.id === "cover_letter" && survey.letterDrafted
+            ? "Written for you from your resume (cover_letter.docx), used for every letter"
+            : "Skipped: we'll write one for you",
         );
+      case "fields": {
+        const pairs = step.inputs
+          .map((f) => {
+            const x = v[f.key];
+            if (f.type === "yesno") {
+              const said = x === true ? "Yes" : x === false ? "No" : f.unset_label || "Not sure";
+              return [f.label, el("span", { class: `yesno ${x === true ? "yes" : x === false ? "no" : ""}`, text: said })];
+            }
+            return x ? [f.label, el("span", { text: x })] : null;
+          })
+          .filter(Boolean);
+        if (!pairs.length) return quiet("Left blank");
+        return el(
+          "div",
+          { class: "summary-pairs" },
+          pairs.map(([label, value]) =>
+            el("div", { class: "summary-pair" }, el("span", { class: "muted", text: label }), value),
+          ),
+        );
+      }
       case "text":
-        return v || "Nothing added";
+        return v ? el("p", { class: "summary-text", text: v }) : quiet("Nothing added");
       case "rank": {
-        const label = (x) => (step.options.find((o) => o.value === x) || { label: x }).label;
         const left = step.min === undefined ? [] : step.options.filter((o) => !v.includes(o.value));
-        const ranked = v.map((x, i) => `${i + 1}. ${label(x)}`).join("  ");
-        return left.length ? `${ranked}  · Not interested: ${left.map((o) => o.label).join(", ")}` : ranked;
+        return el(
+          "div",
+          { class: "summary-rank" },
+          el(
+            "ol",
+            { class: "summary-ranks" },
+            v.map((x, i) =>
+              el("li", {}, el("span", { class: "rank-num", text: String(i + 1) }), el("span", { text: optionLabel(step, x) })),
+            ),
+          ),
+          left.length
+            ? el(
+                "div",
+                { class: "summary-left" },
+                el("span", { class: "muted", text: "Not interested" }),
+                tags(
+                  left.map((o) => o.label),
+                  " off",
+                ),
+              )
+            : null,
+        );
       }
     }
-    return String(v);
+    return el("span", { text: String(v) });
+  }
+
+  // The figures at the top of the summary, for the answers there are so far.
+  function overview() {
+    const stats = [];
+    const count = (n, one, many) => stats.push([String(n), n === 1 ? one : many]);
+    if (survey.answers.companies) count(selectedCompanies().length, "company", "companies");
+    if (survey.answers.titles) count(survey.answers.titles.length, "job title", "job titles");
+    if (survey.answers.fields) count(survey.answers.fields.length, "field", "fields");
+    const priorities = survey.steps.find((s) => s.id === "priorities");
+    const top = (survey.answers.priorities || [])[0];
+    if (priorities && top) stats.push([optionLabel(priorities, top), "top priority"]);
+    if (!stats.length) return null;
+    return el(
+      "div",
+      { class: "summary-overview" },
+      stats.map(([value, label]) =>
+        el(
+          "div",
+          { class: "summary-stat" },
+          el("span", { class: "summary-stat-value", text: value }),
+          el("span", { class: "summary-stat-label", text: label }),
+        ),
+      ),
+    );
+  }
+
+  function summaryRow(step) {
+    const i = survey.steps.indexOf(step);
+    const verb = answered(step) ? "Edit" : "Answer";
+    return el(
+      "div",
+      { class: answered(step) ? "" : "missing" },
+      el("dt", { text: step.label }),
+      el("dd", {}, answerView(step)),
+      el("button", {
+        type: "button",
+        class: "link",
+        text: verb,
+        "aria-label": `${verb} ${step.label}`,
+        onclick: () => {
+          survey.editing = true;
+          go(i);
+        },
+      }),
+    );
+  }
+
+  // Every step under its section heading, in the sections' order, then any step none names.
+  function summarySections() {
+    const byId = new Map(survey.steps.map((s) => [s.id, s]));
+    const named = new Set(SECTIONS.flatMap(([, ids]) => ids));
+    const groups = SECTIONS.map(([title, ids]) => [title, ids.map((id) => byId.get(id)).filter(Boolean)]);
+    groups.push(["More", survey.steps.filter((s) => !named.has(s.id))]);
+    return groups
+      .filter(([, steps]) => steps.length)
+      .map(([title, steps]) => {
+        const done = steps.filter(answered).length;
+        const all = done === steps.length;
+        return el(
+          "section",
+          { class: `summary-section${all ? " done" : ""}` },
+          el(
+            "div",
+            { class: "summary-head" },
+            el("h2", { text: title }),
+            el("span", {
+              class: "summary-status",
+              text: all ? "All answered" : `${done} of ${steps.length} answered`,
+            }),
+          ),
+          el("dl", { class: "summary" }, steps.map(summaryRow)),
+        );
+      });
   }
 
   // Replace the values kept in the person's own files with their answers, then rank the jobs
@@ -1030,28 +1171,8 @@
           : "Your answers are saved. Edit any of them below.",
       }),
       missing.length ? null : profileNote(),
-      el(
-        "dl",
-        { class: "summary" },
-        survey.steps.map((s, i) =>
-          el(
-            "div",
-            { class: answered(s) ? "" : "missing" },
-            el("dt", { text: s.label }),
-            el("dd", { text: answerText(s) }),
-            el("button", {
-              type: "button",
-              class: "link",
-              text: answered(s) ? "Edit" : "Answer",
-              "aria-label": `${answered(s) ? "Edit" : "Answer"} ${s.label}`,
-              onclick: () => {
-                survey.editing = true;
-                go(i);
-              },
-            }),
-          ),
-        ),
-      ),
+      overview(),
+      summarySections(),
       commutePanel(),
       pullPanel(),
       el(
