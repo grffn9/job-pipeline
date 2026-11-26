@@ -412,6 +412,27 @@ def test_details_runs_for_matches_only_and_fills_pay(monkeypatch):
     assert (broken.pay.min, broken.pay.basis) == (90_000, "text")
 
 
+def test_scan_reads_each_matches_job_security_signal(monkeypatch):
+    def details(job, params):
+        if "Detailed" in job.title:  # the fuller description from the board's detail call
+            job.description += " This is a temporary position."
+
+    postings = [
+        posting("AI Engineer (Contract)", "Boston, MA", "Build agents."),
+        posting("ML Engineer", "Boston, MA", "A permanent, full-time position."),
+        posting("FDE", "Boston, MA", "Build agents."),
+        posting("Detailed AI Engineer", "Boston, MA", "Build agents."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None)
+    assert {j.title: j.stability for j in res.matches} == {
+        "AI Engineer (Contract)": -1,
+        "ML Engineer": 1,
+        "FDE": 0,  # says neither: no signal
+        "Detailed AI Engineer": -1,
+    }
+
+
 def test_scan_scores_the_benefits_each_match_lists(monkeypatch):
     def details(job, params):
         if "Detailed" in job.title:  # the fuller description from the board's detail call

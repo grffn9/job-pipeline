@@ -54,6 +54,7 @@ def test_a_new_prefs_file_gets_the_home_commute_and_rank_from_the_survey(files):
         "growth",
         "balance",
         "mission",
+        "stability",
         "culture",
         "title",
         "fde",
@@ -74,9 +75,7 @@ def test_prefs_get_the_survey_job_titles_in_priority_order(files):
 
 def test_priorities_with_no_rank_key_are_listed_as_not_used_yet(files):
     result = sync(files)
-    assert result.unused == [
-        "Job security",
-    ]  # fmt: skip
+    assert result.unused == []  # every priority ranks by its own key
     store, _, _ = files
     assert store.answers()["priorities"] == PRIORITIES  # kept in the answers
 
@@ -129,8 +128,8 @@ def test_existing_prefs_keep_their_other_keys_and_comments(files):
     assert "# my prefs" in text and "# no active-clearance jobs" in text
     p = load_prefs(prefs)
     assert p.rank == (
-        "comp", "benefits", "location", "growth", "balance", "mission", "culture", "title", "fde",
-        "effort",
+        "comp", "benefits", "location", "growth", "balance", "mission", "stability", "culture",
+        "title", "fde", "effort",
     )  # fmt: skip
     assert p.drop_active_clearance is True
 
@@ -201,7 +200,8 @@ def test_values_the_survey_wrote_are_updated_when_the_answers_change(files):
     p = load_prefs(prefs)
     assert p.home == "Austin, TX"
     assert p.rank == (
-        "location", "comp", "title", "benefits", "growth", "balance", "mission", "culture", "fde"
+        "location", "comp", "title", "benefits", "growth", "balance", "mission", "stability",
+        "culture", "fde",
     )  # fmt: skip
     assert p.commute == (("A", ("Austin, TX",)),)
     assert applicant.load(person).email == "a@b.co"

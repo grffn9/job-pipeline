@@ -176,6 +176,10 @@ def test_balance_is_a_rank_key():
     assert parse_prefs({"rank": ["balance", "comp"]}).rank == ("balance", "comp")
 
 
+def test_stability_is_a_rank_key():
+    assert parse_prefs({"rank": ["stability", "comp"]}).rank == ("stability", "comp")
+
+
 def test_empty_rank_is_allowed():
     assert parse_prefs({"rank": []}).rank == ()
 
@@ -208,7 +212,7 @@ def test_empty_rank_is_allowed():
         ({"filters": {"active_clearance": "yes please"}}, "active_clearance.*true or false"),
         (
             {"rank": ["location", "salary"]},
-            "rank.*'salary'.*effort, benefits, culture, growth, mission, balance",
+            "rank.*'salary'.*culture, growth, mission, balance, stability",
         ),
         ({"mission": ["climate"]}, "mission.*text"),
         ({"rank": ["fde", "fde"]}, "rank.*'fde'.*twice"),

@@ -359,6 +359,29 @@ def test_the_pull_keeps_filling_the_jobs_table_after_its_panel_leaves_the_screen
     assert shown["reloads"] == 1
 
 
+@pytest.mark.parametrize(
+    "polls, progress",
+    [
+        (0, {"done": 0, "total": 2, "jobs": 0}),
+        (1, {"done": 1, "total": 2, "jobs": 2}),
+        (3, None),  # the pull is over: the Jobs tab's progress line goes
+    ],
+)
+def test_the_jobs_tab_is_told_how_far_the_pull_has_got(polls, progress):
+    shown = pulling(PULLING, ["wait"] * polls)
+    assert shown["progress"][-1] == progress
+
+
+def test_a_pull_that_could_not_start_shows_no_progress_on_the_jobs_tab():
+    shown = pulling([{"state": "error", "error": "no companies", "companies": []}], [])
+    assert shown["progress"] == [None]
+
+
+def test_an_idle_pull_shows_no_progress_on_the_jobs_tab():
+    shown = pulling([{"state": "idle"}], [])
+    assert shown["progress"] == [None]
+
+
 # --- the commute tiers drafted around the home ---
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}

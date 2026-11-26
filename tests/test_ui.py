@@ -97,6 +97,25 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert rows[jobs.ids.fde]["similar_to"] is None
 
 
+def test_job_rows_show_job_security_as_a_word_and_sort_stable_first(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "AI Engineer", "https://a/1", stability=1),
+                Job("Beta", "AI", "https://b/1", stability=-1),
+                Job("Cora", "AI", "https://c/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, Prefs(rank=("stability",)), tmp_path)}
+    assert (got["Acme"]["stability"], got["Acme"]["stability_sort"]) == ("Stable", -1)
+    assert (got["Beta"]["stability"], got["Beta"]["stability_sort"]) == ("Temporary", 1)
+    assert (got["Cora"]["stability"], got["Cora"]["stability_sort"]) == ("", None)  # no signal
+    assert [got[c]["rank"] for c in ("Acme", "Cora", "Beta")] == [1, 2, 3]
+    assert ("stability", "Job security") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
 def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         db.add(
@@ -167,7 +186,7 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    sort_only = {"pay_sort", "where_sort", "culture_sort", "title_fit_sort"}
+    sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
     assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
@@ -2549,11 +2568,22 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     unused = view["profile_sync"]["unused"]
     assert "Benefits" not in unused and "Team and culture" not in unused  # rank keys measure them
     assert "Career growth" not in unused  # and the growth key this
-    assert "Mission and impact" not in unused and "Work-life balance" not in unused
+    assert unused == []  # every priority ranks by its own key
     prefs = load_prefs(site.ws.prefs_path)
     assert (prefs.home, prefs.rank, prefs.mission) == (
         "Boston, MA",
-        ("comp", "location", "benefits", "growth", "balance", "mission", "culture", "title", "fde"),
+        (
+            "comp",
+            "location",
+            "benefits",
+            "growth",
+            "balance",
+            "mission",
+            "stability",
+            "culture",
+            "title",
+            "fde",
+        ),  # fmt: skip
         "Climate and clean energy",
     )
     person = applicant.load(site.ws.applicant_path)

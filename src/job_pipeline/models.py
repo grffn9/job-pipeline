@@ -61,6 +61,7 @@ class Job:
     # judged it (llm.rate_mission); 0 = no signal (no causes, no AI, or it couldn't say).
     mission: int = 0
     balance: int = 0  # signals for minus against work-life balance (balance.score); 0 = none
+    stability: int = 0  # 1 stable, -1 temporary, 0 no signal (stability.score)
     # Near-duplicate postings folded into this one: {"title", "url", "location"} each.
     variants: list[dict] = field(default_factory=list)
 

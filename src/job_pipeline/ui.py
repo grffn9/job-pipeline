@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote, unquote
 
-from . import accounts, ai_usage, apply, culture, from_survey, rank, xlsx_io
+from . import accounts, ai_usage, apply, culture, from_survey, rank, stability, xlsx_io
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -65,6 +65,7 @@ COLUMNS = [
         ("growth", "Growth"),
         ("mission", "Mission"),
         ("balance", "Balance"),
+        ("stability", "Job security"),
         ("workplace", "Workplace"),
         ("clearance", "Clearance"),
         ("deadline", "Deadline"),
@@ -98,7 +99,8 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     """rows (as JobDB.list gives them) in the prefs' rank order, as `list` shows them, each
     with every stored property plus: its rank, where (place and tier, and where_sort), pay as
     text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
-    score, None for no signal), the prefs job title it fits (title_fit, "" for none, and
+    score, None for no signal), stability as text (and stability_sort, -1 stable or 1 temporary,
+    None for no signal), the prefs job title it fits (title_fit, "" for none, and
     title_fit_sort, 1 for the most wanted, None for none), the better job it is similar_to, why
     the prefs filter it out ("" when they keep it), and whether it can be applied or opened."""
     ranked = rank.rank_rows(rows, prefs)
@@ -119,6 +121,8 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "effort": summary["effort"],
             "culture": culture.label(row.get("culture")),
             "culture_sort": culture.read(row.get("culture")) or None,
+            "stability": stability.label(row.get("stability")),
+            "stability_sort": -stability.read(row.get("stability")) or None,  # stable first
             "title_fit": summary["title_fit"],
             "title_fit_sort": prefs.titles.index(summary["title_fit"]) + 1
             if summary["title_fit"]
