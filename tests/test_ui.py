@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, ai_usage, apply, cli, llm, onboarding, scan, ui
+from job_pipeline import accounts, ai_usage, apply, boards, cli, llm, onboarding, scan, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
@@ -765,6 +765,75 @@ def test_a_job_without_a_packet_has_nothing_to_download(site):
     assert download(site, "abc", "x.docx")[0] == 404
 
 
+# --- the account's own data, to take away ---
+
+
+def export(site, email: str | None = None):
+    """GET /api/export: (status, headers, the zip's files by name)."""
+    import io
+    import zipfile
+
+    sent = {"Host": f"127.0.0.1:{site.port}"}
+    if email:
+        sent[ui.cloudflare_access.HEADER] = email
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", "/api/export", headers=sent)
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    headers = {k.lower(): v for k, v in resp.getheaders()}
+    if resp.status != 200:
+        return resp.status, headers, {}
+    with zipfile.ZipFile(io.BytesIO(body)) as zf:
+        return resp.status, headers, {n: zf.read(n) for n in zf.namelist()}
+
+
+def sheet_titles(data: bytes) -> list[str]:
+    import io
+
+    from openpyxl import load_workbook
+
+    ws = load_workbook(io.BytesIO(data)).active
+    heads = [c.value for c in ws[1]]
+    col = heads.index("Position")
+    return [row[col] for row in ws.iter_rows(min_row=2, values_only=True)]
+
+
+def test_the_accounts_data_downloads_as_one_zip(site):
+    from test_onboarding import DOCX
+
+    store = onboarding.Onboarding(site.onboarding)
+    store.answer("fields", ["Machine Learning"])
+    store.save_file("resume", "My CV.docx", DOCX)
+    folder = site.applications / "4_Acme_AI"
+    (folder / "4_Acme_AI Resume.docx").write_bytes(b"PK resume")
+    (folder / ".lock").write_text("", encoding="utf-8")  # the builder's, not the person's
+    status, headers, files = export(site)
+    assert status == 200 and headers["content-type"] == "application/zip"
+    assert headers["content-disposition"].startswith("attachment; filename=")
+    assert headers["content-disposition"].endswith('.zip"')
+    assert sorted(files) == [
+        "jobs.xlsx",
+        "packets/4_Acme_AI/4_Acme_AI Resume.docx",
+        "survey/answers.json",
+        "survey/resume.docx",
+    ]
+    assert files["survey/resume.docx"] == DOCX
+    assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
+    assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
+    assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
+
+
+def test_a_new_account_downloads_an_empty_job_list_and_gets_no_database(new_site):
+    status, _, files = export(new_site)
+    assert status == 200 and sheet_titles(files["jobs.xlsx"]) == []
+    assert not new_site.missing.exists()
+
+
+def test_the_page_offers_the_download(site):
+    assert 'href="/api/export"' in call(site, "GET", "/")[2]
+
+
 # --- accounts: each signed-in person's own jobs, survey, runs and packets ---
 
 
@@ -834,6 +903,13 @@ def test_each_account_sees_only_its_own_jobs(accounts_site):
     b = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]
     assert [j["title"] for j in a["jobs"]] == ["Job for a@example.com"]
     assert [j["title"] for j in b["jobs"]] == ["Job for b@example.com"]
+
+
+def test_each_account_downloads_only_its_own_data(accounts_site):
+    for email in ("a@example.com", "b@example.com"):
+        status, _, files = export(accounts_site, email)
+        assert status == 200 and sheet_titles(files["jobs.xlsx"]) == [f"Job for {email}"]
+    assert export(accounts_site)[0] == 403  # nobody signed in
 
 
 def test_an_accounts_changes_stay_in_its_own_database(accounts_site):
@@ -1697,6 +1773,49 @@ def test_ui_pull_without_survey_titles_keeps_the_ai_ml_scan(finance_board, serve
         assert [r["title"] for r in db.list()] == ["Machine Learning Engineer"]
 
 
+def test_ui_pull_has_an_ai_find_a_board_missing_from_the_sources_file_then_scans_it(
+    finance_board, tmp_path, served, monkeypatch
+):
+    sources, companies = finance_board, tmp_path / "companies.md"
+    before = sources.read_text(encoding="utf-8")
+    monkeypatch.setattr(boards, "registry", scan.registry)  # the fake board, for the probe
+    asked = []
+
+    def find_board(company, settings, backend, careers=""):
+        asked.append((company, careers, "fake" in settings, backend.__class__.__name__))
+        return {"source": "fake", "params": {"board": "globex"}, "notes": "custom"}
+
+    class Classifier:
+        def run(self, prompt, web=False, task=None):
+            return json.dumps([{"id": 0, "match": True, "level": "entry",
+                                "category": "Financial Analyst", "reason": "ok"}])  # fmt: skip
+
+    monkeypatch.setattr(cli.llm, "find_board", find_board)
+    monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier())
+    argv = ["ui", "--no-browser", "--sources", str(sources), "--companies", str(companies)]
+    assert cli.main(argv) == 0
+    app = served.servers[0].app
+    survey_of(ME, titles=["Financial Analyst"], experience="entry",
+              companies=[{"name": "Globex", "careers": "https://globex.com/careers"}])  # fmt: skip
+    theirs = app.workspace_for(FRIEND).pull  # an account without AI: reported, not found
+    theirs.start(["Initech"])
+    assert theirs.wait_idle(10)
+    assert theirs.snapshot()["companies"][0]["message"] == "no job board on file yet"
+    mine = app.workspace_for(ME).pull
+    mine.start(["Globex", "Fidelity"])
+    assert mine.wait_idle(10)
+    globex, fidelity = mine.snapshot()["companies"]
+    assert (globex["state"], globex["source"], globex["jobs"]) == ("done", "fake", 1)
+    assert globex["message"] == "found its fake job board (4 postings): 1 job"
+    assert (fidelity["state"], fidelity["message"]) == ("done", "1 job")  # on file: no AI
+    assert asked == [("Globex", "https://globex.com/careers", True, "Router")]
+    text = sources.read_text(encoding="utf-8")
+    assert text.startswith(before) and "Globex:\n  source: fake\n  board: globex\n" in text
+    assert "- [ ] Globex" in companies.read_text(encoding="utf-8")
+    with JobDB(folder_of(ME) / "jobs.db") as db:
+        assert ("Globex", "Financial Analyst") in {(r["company"], r["title"]) for r in db.list()}
+
+
 def test_ui_refuses_an_agent_apply_cannot_run(served, capsys):
     assert cli.main(["ui", "--llm", "gemini"]) == 2
     assert "apply runs claude or copilot" in capsys.readouterr().out
@@ -1754,6 +1873,89 @@ def test_import_account_refuses_an_account_with_jobs(tmp_path, capsys):
 def test_import_account_needs_an_email(capsys):
     assert cli.main(["import-account", "not-an-email"]) == 2
     assert "an email" in capsys.readouterr().out
+
+
+# --- job-pipeline remove-account: delete the files of someone who may no longer sign in ---
+
+
+@pytest.fixture
+def gone(monkeypatch):
+    """An account with jobs that the owner, owner@example.com, is removing."""
+    monkeypatch.setenv("OWNER_EMAIL", "Owner@Example.com")
+    monkeypatch.delenv("ALLOWED_EMAILS", raising=False)
+    folder = folder_of({"email": "gone@example.com"})
+    with JobDB(folder / "jobs.db") as db:
+        insert(db, title="Their job")
+    return folder
+
+
+def answer(monkeypatch, text: str) -> list[str]:
+    """Have input() answer text; the questions it was asked."""
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda q="": asked.append(q) or text)
+    return asked
+
+
+def test_remove_account_deletes_the_folder_once_the_email_is_typed_again(gone, monkeypatch, capsys):
+    asked = answer(monkeypatch, " Gone@Example.com ")
+    assert cli.main(["remove-account", "gone@example.com"]) == 0
+    assert not gone.exists() and len(asked) == 1
+    out = capsys.readouterr().out
+    assert "job database (1 job)" in out and "Deleted gone@example.com's account" in out
+
+
+def test_remove_account_deletes_nothing_without_the_confirmation(gone, monkeypatch, capsys):
+    answer(monkeypatch, "yes")
+    assert cli.main(["remove-account", "gone@example.com"]) == 1
+    assert gone.is_dir() and "Nothing was deleted" in capsys.readouterr().out
+
+    def no_terminal(q=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_terminal)
+    assert cli.main(["remove-account", "gone@example.com"]) == 1
+    assert gone.is_dir()
+
+
+def test_remove_account_with_yes_asks_nothing(gone, monkeypatch):
+    asked = answer(monkeypatch, "")
+    assert cli.main(["remove-account", "gone@example.com", "--yes"]) == 0
+    assert not gone.exists() and asked == []
+
+
+def test_remove_account_refuses_the_owners_own_account(gone, monkeypatch, capsys):
+    folder = folder_of({"email": "owner@example.com"})
+    folder.mkdir(parents=True)
+    assert cli.main(["remove-account", "OWNER@example.com", "--yes"]) == 1
+    assert folder.is_dir() and "your own account" in capsys.readouterr().out
+
+
+def test_remove_account_locally_takes_the_development_user_as_the_owner(gone, monkeypatch):
+    monkeypatch.delenv("OWNER_EMAIL")
+    monkeypatch.setenv("DEV_AUTH_EMAIL", "me@example.com")
+    folder = folder_of({"email": "me@example.com"})
+    folder.mkdir(parents=True)
+    assert cli.main(["remove-account", "me@example.com", "--yes"]) == 1
+    assert folder.is_dir()
+
+
+def test_remove_account_needs_to_know_whose_account_is_the_owners(gone, monkeypatch, capsys):
+    monkeypatch.delenv("OWNER_EMAIL")
+    monkeypatch.delenv("DEV_AUTH_EMAIL")
+    assert cli.main(["remove-account", "gone@example.com", "--yes"]) == 2
+    assert gone.is_dir() and "OWNER_EMAIL" in capsys.readouterr().out
+
+
+def test_remove_account_refuses_someone_who_may_still_sign_in(gone, monkeypatch, capsys):
+    monkeypatch.setenv("ALLOWED_EMAILS", "owner@example.com, GONE@example.com")
+    assert cli.main(["remove-account", "gone@example.com", "--yes"]) == 1
+    assert gone.is_dir() and "ALLOWED_EMAILS" in capsys.readouterr().out
+
+
+def test_remove_account_says_when_there_is_no_such_account(gone, capsys):
+    assert cli.main(["remove-account", "never@example.com", "--yes"]) == 1
+    assert "no account folder" in capsys.readouterr().out
+    assert cli.main(["remove-account", "not-an-email", "--yes"]) == 2
 
 
 # --- the page in a browser: the tabs before and after the profile is set up ---

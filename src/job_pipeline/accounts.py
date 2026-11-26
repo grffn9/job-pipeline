@@ -370,3 +370,64 @@ def import_files(
         shutil.copyfile(prefs, paths.prefs)
         copied.append("prefs")
     return copied
+
+
+# --- removing an account that may no longer sign in ---
+
+
+OWNER_VAR = "OWNER_EMAIL"
+SIGN_IN_VAR = "ALLOWED_EMAILS"
+
+
+def owner(environ: Mapping[str, str] | None = None) -> str | None:
+    """The server owner's sign-in email, whose account is never removed: OWNER_EMAIL, else,
+    running locally (APP_ENV=development), the development user's. None when neither is set."""
+    env = os.environ if environ is None else environ
+    email = (env.get(OWNER_VAR) or "").strip()
+    if not email and env.get("APP_ENV") == "development":
+        email = (env.get("DEV_AUTH_EMAIL") or "").strip()
+    return email.lower() or None
+
+
+def may_sign_in(email: str, environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ALLOWED_EMAILS still lets this email sign in to the page."""
+    env = os.environ if environ is None else environ
+    listed = {e.strip().lower() for e in (env.get(SIGN_IN_VAR) or "").split(",") if e.strip()}
+    return email.strip().lower() in listed
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'s' if n != 1 else ''}"
+
+
+def contents(paths: Paths) -> list[str]:
+    """What the account's folder holds that a person would miss, for the person removing it to
+    read: its jobs, packet folders and survey. [] for an account that never used the page."""
+    found = []
+    if paths.db.is_file():
+        try:
+            found.append(f"job database ({_plural(_job_count(paths.db), 'job')})")
+        except DBError:
+            found.append("job database (unreadable)")
+    if paths.applications.is_dir():
+        packets = [p for p in paths.applications.iterdir() if p.is_dir()]
+        if packets:
+            found.append(_plural(len(packets), "packet folder"))
+    if paths.onboarding.is_dir() and any(paths.onboarding.iterdir()):
+        found.append("survey answers and uploads")
+    return found
+
+
+def remove_files(paths: Paths) -> None:
+    """Delete the account's whole folder: its database, prefs, survey and uploads, packets,
+    applicant and browser profile and run logs. AccountError when it has no folder, or when
+    something in it couldn't be deleted (a file in use)."""
+    from .apply import remove_tree  # apply is heavy; only removing an account needs it
+
+    if not paths.folder.is_dir():
+        raise AccountError(f"no account folder at {paths.folder}")
+    if not remove_tree(paths.folder):
+        raise AccountError(
+            f"couldn't delete everything in {paths.folder} (a file is in use?): stop the app "
+            "and run it again"
+        )

@@ -9,6 +9,7 @@ identity Cloudflare Access verified for it."""
 from __future__ import annotations
 
 import hmac
+import io
 import json
 import logging
 import math
@@ -18,8 +19,10 @@ import queue
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -31,7 +34,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import accounts, ai_usage, apply, from_survey, rank
+from . import accounts, ai_usage, apply, from_survey, rank, xlsx_io
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -162,6 +165,43 @@ def packet_files(folder: Path) -> list[str]:
     return sorted(
         p.name for p in Path(folder).iterdir() if p.is_file() and not p.name.startswith(".")
     )
+
+
+# --- the account's own data, to take away ---
+
+
+def _own_files(folder: Path) -> list[Path]:
+    """The plain files directly in folder, by name: no folders, links or dot files (the
+    builder's lock and work files)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    found = [p for p in folder.iterdir() if p.is_file() and not p.is_symlink()]
+    return sorted((p for p in found if not p.name.startswith(".")), key=lambda p: p.name)
+
+
+def account_archive(
+    rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path
+) -> bytes:
+    """A zip of one account's data: jobs.xlsx (its jobs, best first, as `export` writes them),
+    survey/ (its answers.json and uploads) and packets/<folder>/ (each packet's files)."""
+    out = io.BytesIO()
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf,
+    ):
+        sheet = Path(tmp) / "jobs.xlsx"
+        xlsx_io.export(rank.rank_rows(rows, prefs), sheet, prefs)
+        zf.write(sheet, "jobs.xlsx")
+        for path in _own_files(survey_folder):
+            zf.write(path, f"survey/{path.name}")
+        packets = Path(applications)
+        folders = sorted(packets.iterdir(), key=lambda p: p.name) if packets.is_dir() else []
+        for folder in folders:
+            if folder.is_dir() and not folder.is_symlink() and not folder.name.startswith("."):
+                for path in _own_files(folder):
+                    zf.write(path, f"packets/{folder.name}/{path.name}")
+    return out.getvalue()
 
 
 # --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
@@ -499,6 +539,7 @@ DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops c
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
+EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archive)
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -761,6 +802,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
         elif path.startswith(PACKET_PATH):
             self._download(path.removeprefix(PACKET_PATH))
+        elif path == EXPORT_PATH:
+            self._export()
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such page: {path}")
 
@@ -1154,6 +1197,19 @@ class Handler(BaseHTTPRequestHandler):
         data = (folder / name).read_bytes()
         kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         self._send(data, kind, disposition=f"attachment; filename*=UTF-8''{quote(name)}")
+
+    def _export(self) -> None:
+        """GET EXPORT_PATH: the signed-in account's jobs, survey, uploads and packets as one
+        zip attachment. Never creates the account's database."""
+        ws = self._ws()
+        try:
+            with ws.open_db() as db:
+                rows = db.list()
+        except NoDatabase:
+            rows = []
+        data = account_archive(rows, self._prefs(), ws.onboarding.folder, ws.applications)
+        name = f"job-pipeline-data-{date.today().isoformat()}.zip"
+        self._send(data, "application/zip", disposition=f'attachment; filename="{name}"')
 
     @staticmethod
     def _row(db: JobDB, job_id: int) -> dict:

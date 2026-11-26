@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import webbrowser
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -22,6 +23,7 @@ from . import (
     ai_usage,
     applicant,
     apply,
+    boards,
     fill,
     from_survey,
     llm,
@@ -1180,8 +1182,8 @@ def _ui_workspace(
     args,
     paths: accounts.Paths,
     ai: bool,
-    sources: dict,
     credential: accounts.Credential,
+    find_board: Callable[..., dict] | None = None,
     limits: _UILimits | None = None,
     account: str = "",
 ) -> ui.Workspace:
@@ -1189,12 +1191,22 @@ def _ui_workspace(
     pointed at its own files. With its own AI key saved its runs and drafts use that key and
     none of the server's AI, and keep their spend and pauses in its own ledger; else with ai
     they use the server's, and without either its scans classify with the regex prefilter
-    alone. Either way its runs wait for the server's slots in limits and are recorded under
-    account in the server's ledger."""
+    alone and its pull has no AI agent find a board sources.yaml lacks (find_board does,
+    given the company, its survey careers link and the account's own AI or None). Either way
+    its runs wait for the server's slots in limits and are recorded under account in the
+    server's ledger."""
     limits = limits or _ui_limits()
     usage = ui.Usage(limits.ledger, account, limits.daily_jobs)
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
+
+    def careers(company: str) -> str:
+        """The careers link the survey has for this company, a hint for the agent."""
+        for c in store.answers().get("companies") or []:
+            if isinstance(c, dict) and str(c.get("name", "")).lower() == company.lower():
+                return str(c.get("careers") or "")
+        return ""
+
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
     own_ledger = paths.runs / "ai-usage.jsonl"
 
@@ -1238,7 +1250,23 @@ def _ui_workspace(
         with JobDB(paths.db, create=True, timeout=DB_TIMEOUT) as db:
             db.add(matches, date.today().isoformat())
 
-    pull = onboarding.Pull(onboarding.board_scanner(sources, scan_for_survey, save))
+    sources = Path(args.sources).resolve()
+
+    def on_file() -> dict:
+        """sources.yaml as it is now: a board the finder just added is scanned too."""
+        return load_sources(sources) if sources.exists() else {}
+
+    def propose(company: str, link: str) -> dict:
+        return find_board(company, link, own_ai())
+
+    finder = boards.Finder(
+        sources,
+        Path(args.companies).resolve(),
+        propose if find_board else None,
+        careers=careers,
+        can_propose=lambda: ai or credential.saved(),
+    )
+    pull = onboarding.Pull(onboarding.board_scanner(on_file, scan_for_survey, save, find=finder))
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
@@ -1283,8 +1311,6 @@ def cmd_ui(args) -> int:
     if access_settings.bypass:
         _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
-    sources = Path(args.sources)
-    sources_map = load_sources(sources) if sources.exists() else {}
     profiles = onboarding.profiles_folder(ROOT)
     policy = accounts.policy(development_email=access_settings.development_email)
     try:
@@ -1293,18 +1319,22 @@ def cmd_ui(args) -> int:
     except (accounts.CredentialError, ValueError) as e:
         _print(f"error: {e}")
         return 2
+    # The survey's answers are the person's own, not scraped text. Drafting companies and
+    # commute tiers and finding job boards may browse; job titles need no web. Each goes to
+    # the best model here, or to the account's own AI (own_ai) when it has its own key.
+    chain = router.Router.load(ledger=_ai_ledger())
+    settings = boards.board_settings()
+
+    def find_board(company: str, careers: str, own_ai=None) -> dict:
+        return llm.find_board(company, settings, own_ai or chain, careers=careers)
 
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
         cred = accounts.credential(paths.folder)
         ai = policy.may_use_ai(user)
         who = accounts.identity(user)
-        return _ui_workspace(args, paths, ai, sources_map, cred, limits, who)
+        return _ui_workspace(args, paths, ai, cred, find_board, limits, who)
 
-    # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers may browse; job titles need no web. Each goes to the best model here, or
-    # to the account's own AI (own_ai) when it has its own key.
-    chain = router.Router.load(ledger=_ai_ledger())
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict, own_ai=None) -> list[dict]:
@@ -1385,6 +1415,53 @@ def cmd_import_account(args) -> int:
         return 1
     _print(f"Copied into {email}'s account ({paths.folder}): {', '.join(copied)}.")
     _print("The originals are untouched; delete them once the account looks right.")
+    return 0
+
+
+def cmd_remove_account(args) -> int:
+    """Delete the folder of a ui account that may no longer sign in, once confirmed; never the
+    owner's own."""
+    email = args.email.strip().lower()
+    if "@" not in email:
+        _print(f"error: {args.email!r} isn't an email: give the account's sign-in email")
+        return 2
+    owner = accounts.owner()
+    if owner is None:
+        _print(
+            f"error: set {accounts.OWNER_VAR} in .env to your own sign-in email first, so your "
+            "own account can't be removed by mistake"
+        )
+        return 2
+    if email == owner:
+        _print(f"error: {email} is your own account ({accounts.OWNER_VAR}); it is never removed")
+        return 1
+    if accounts.may_sign_in(email):
+        _print(
+            f"error: {email} is still in {accounts.SIGN_IN_VAR}: take it out there and from the "
+            "Access policy, restart the app, then remove the account"
+        )
+        return 1
+    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
+    if not paths.folder.is_dir():
+        _print(f"error: {email} has no account folder at {paths.folder}")
+        return 1
+    held = accounts.contents(paths)
+    _print(f"{email}'s account folder: {paths.folder}")
+    _print(f"It holds: {', '.join(held) if held else 'no jobs, packets or survey answers'}.")
+    if not args.yes:
+        try:
+            typed = input(f"This can't be undone. Type {email} to delete it: ")
+        except EOFError:
+            typed = ""
+        if typed.strip().lower() != email:
+            _print("Nothing was deleted.")
+            return 1
+    try:
+        accounts.remove_files(paths)
+    except accounts.AccountError as e:
+        _print(f"error: {e}")
+        return 1
+    _print(f"Deleted {email}'s account and all of its files.")
     return 0
 
 
@@ -1801,6 +1878,18 @@ def build_parser() -> argparse.ArgumentParser:
     ia.add_argument("--db", help=DB_HELP)
     ia.add_argument("--prefs", help=PREFS_HELP)
     ia.set_defaults(func=cmd_import_account)
+
+    ra = sub.add_parser(
+        "remove-account",
+        help="delete the files of a ui account that may no longer sign in",
+        description="Delete the `job-pipeline ui` account that signed in with EMAIL: its whole "
+        "folder, with its job database, prefs, survey answers and uploads, packets and run "
+        "logs. Run it after taking EMAIL out of ALLOWED_EMAILS. It asks you to type the email "
+        "again, and never removes OWNER_EMAIL's own account.",
+    )
+    ra.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
+    ra.add_argument("--yes", action="store_true", help="don't ask to confirm")
+    ra.set_defaults(func=cmd_remove_account)
 
     ac = sub.add_parser(
         "accounts",
