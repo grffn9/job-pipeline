@@ -1,8 +1,8 @@
 // Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
 // the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
-//   {script, views: {path: view}, actions: ["submit" | "upload", ...]}
+//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<id>", ...]}
 // `views` maps each API path to what it answers ("*" for any other path); "upload" picks a file
-// on the shown file question.
+// on the shown file question; "click:<id>" clicks the element with that id.
 "use strict";
 
 const vm = require("node:vm");
@@ -93,7 +93,10 @@ async function main() {
     const resp = await fetch(path, body === undefined ? {} : { method: "POST" });
     return resp.json();
   };
-  const window = { jobPipeline: { scanSelected: async () => void scans++ } };
+  let reloads = 0;
+  const window = {
+    jobPipeline: { scanSelected: async () => void scans++, loadJobs: async () => void reloads++ },
+  };
   vm.runInNewContext(script, {
     window,
     document: { querySelector: find },
@@ -115,6 +118,10 @@ async function main() {
       const input = [...root.walk()].find((n) => n.tag === "input" && n.attrs.type === "file");
       input.files = [{ name: "My CV.docx", size: 1000 }];
       for (const fn of input.listeners.change || []) fn({});
+    } else if (action.startsWith("click:")) {
+      const button = find(`#${action.slice("click:".length)}`);
+      if (!button) throw new Error(`no button ${action}`);
+      for (const fn of button.listeners.click || []) fn({});
     }
     for (let i = 0; i < 5; i++) await tick();
   }
@@ -124,7 +131,7 @@ async function main() {
     .filter((n) => n.className === "profile-note")
     .flatMap((n) => n.children.map((c) => c.textContent));
   process.stdout.write(
-    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, notes }),
+    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans, notes, reloads }),
   );
 }
 

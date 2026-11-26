@@ -333,9 +333,10 @@ any answer after that, or commute tiers drafted later, updates them):
   links you gave, and the work-authorization questions you answered yes or no.
 
 Every other key and comment in those files stays. A value you wrote yourself that your answers
-would change is kept, and that file is left as it is; the summary says which values. Values the
-survey wrote earlier are updated freely. To do the same from the command line, or to replace
-your own values:
+would change is kept, and that file is left as it is; the summary says which values (old → new)
+and offers **Use my answers instead**, which replaces them in your own files and re-ranks the
+Jobs table. Values the survey wrote earlier are updated freely. To do the same from the command
+line:
 
 ```sh
 uv run job-pipeline prefs from-survey --email you@example.com --dry-run   # what would change

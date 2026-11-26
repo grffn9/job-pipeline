@@ -858,7 +858,7 @@ async function start() {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
-    window.jobPipeline = { scanSelected };
+    window.jobPipeline = { scanSelected, loadJobs };
     showCell();
     loadJobs();
     Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
