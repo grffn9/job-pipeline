@@ -355,6 +355,77 @@ def test_scan_refuses_survey_answers_it_cannot_read(project, scanner, capsys):
     assert scanner.targets == []
 
 
+def survey_picks(project, *companies):
+    """A setup survey that kept these (name, selected) companies; returns its folder."""
+    survey = project / "profile" / "onboarding"
+    picks = [{"name": name, "selected": selected} for name, selected in companies]
+    onboarding.Onboarding(survey).answer("companies", picks)
+    return survey
+
+
+def test_scan_survey_companies_scans_the_surveys_picks_not_the_checklist(project, capsys):
+    survey = survey_picks(project, ("zeta", True), ("Acme", False), ("Globex", True))
+    db_path = project / "pat.db"
+    args = ("scan", "--db", str(db_path), "--survey", str(survey), "--survey-companies")
+    assert run(project, *args) == 0
+    with JobDB(db_path) as db:  # Zeta under its sources.yaml name; Acme wasn't kept
+        assert [(r["company"], r["title"]) for r in db.list()] == [
+            ("Zeta", "Forward Deployed Engineer")
+        ]
+    out = capsys.readouterr().out
+    assert "No sources.yaml entry (skipped): Globex" in out
+    assert "Scanning 1 companies" in out
+    checklist = (project / "companies.md").read_text(encoding="utf-8")
+    assert "- [ ] Acme\n- [ ] Zeta" in checklist  # the shared checklist is never ticked
+
+
+def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, monkeypatch):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    fake = cli.scan_company
+
+    def acme_down(company, backend, prefs=None, target=None):
+        if company.name == "Acme":
+            return Result(company, error="board is down")
+        return fake(company, backend, prefs, target)
+
+    monkeypatch.setattr(cli, "scan_company", acme_down)
+    db_path = project / "pat.db"
+    args = ("scan", "--db", str(db_path), "--survey", str(survey), "--survey-companies")
+    assert run(project, *args) == 1  # an error, but Zeta is still saved
+    with JobDB(db_path) as db:
+        assert [r["company"] for r in db.list()] == ["Zeta"]
+
+
+def test_scan_survey_companies_only_narrows_the_surveys_picks(project, scanner, capsys):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    args = ("scan", "--dry-run", "--survey", str(survey), "--survey-companies")
+    assert run(project, *args, "--only", "Zeta") == 0
+    assert len(scanner.prefs) == 1
+    assert run(project, *args, "--only", "Vanguard") == 2
+    assert "Not among the setup survey's companies: vanguard" in capsys.readouterr().out
+
+
+def test_scan_survey_companies_before_any_are_picked_says_so(project, scanner, capsys):
+    survey = project / "not-answered"
+    assert run(project, "scan", "--survey", str(survey), "--survey-companies") == 2
+    assert "No companies picked in the setup survey" in capsys.readouterr().out
+    assert scanner.prefs == [] and not (project / "jobs.db").exists()
+
+
+def test_scan_survey_companies_needs_a_survey(project, scanner, capsys):
+    assert run(project, "scan", "--survey-companies") == 2
+    assert "--survey-companies needs --survey" in capsys.readouterr().out
+    assert scanner.prefs == []
+
+
+def test_scan_for_an_account_can_scan_its_survey_companies(project, capsys):
+    pat = make_account(project, "pat@example.com", [])
+    onboarding.Onboarding(pat.onboarding).answer("companies", [{"name": "Acme", "selected": True}])
+    assert run(project, "scan", "--account", "pat@example.com", "--survey-companies") == 0
+    with JobDB(pat.db) as db:
+        assert [r["company"] for r in db.list()] == ["Acme"]
+
+
 # --- prefs: scan output, ranked list/export, build-commute ---
 
 NEAR_HOME = "commute:\n  A:\n    - Portsmouth, NH\nrank: [location, fde]\n"

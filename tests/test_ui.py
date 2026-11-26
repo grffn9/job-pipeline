@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import json
 import re
@@ -2085,6 +2086,69 @@ def test_ui_pull_scans_the_surveys_companies_for_its_titles_and_saves_them(finan
         saved = {(r["company"], r["title"], r["category"]) for r in db.list()}
     assert saved == {("Fidelity", "Financial Analyst", "Financial Analyst"),
                      ("Fidelity", "Budget Analyst", "Budget Analyst")}  # fmt: skip
+
+
+REAL_SERVE = ui.serve  # served swaps ui.serve for a fake; this test serves the page for real
+
+
+def in_process(args, log, cwd=None, environ=None):
+    """ui.launch run in this process, so the fake job board stands: its output to log."""
+    with (
+        log.open("w", encoding="utf-8") as out,
+        contextlib.redirect_stdout(out),
+        cli._environ(environ or {}),
+    ):
+        return cli.main(args)
+
+
+def test_ui_scan_scans_the_surveys_companies_for_its_titles_and_saves_them(
+    finance_board, served, monkeypatch
+):
+    launched = []
+    monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(args)
+                        or in_process(args, log, **kw))  # fmt: skip
+    monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: None)  # the title rules
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    app = served.servers[0].app
+    picks = [{"name": n, "selected": n != "Vanguard"}
+             for n in ("Fidelity", "Broken", "Globex", "Vanguard")]  # fmt: skip
+    survey_of(ME, titles=["Financial Analyst", "Budget Analyst"], experience="entry",
+              companies=picks)  # fmt: skip
+    server = REAL_SERVE(app, port=0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    site = SimpleNamespace(app=app, port=server.server_address[1])
+    try:
+        status, _, run = post(site, "/api/scan", {})  # the page's Scan button
+        assert status == 202 and run["companies"] == ["Fidelity", "Broken", "Globex"]
+        assert app.workspace_for(ME).scan_run.wait_idle(30)
+        view = call(site, "GET", "/api/scan")[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+    (args,) = launched
+    assert "--survey-companies" in args and "--companies" not in args  # not the server's list
+    assert "No sources.yaml entry (skipped): Globex" in view["output"]
+    assert "✗ Broken: RuntimeError: board is down" in view["output"]  # the rest still scanned
+    assert view["state"] == "failed"  # Broken's error is the run's
+    with JobDB(folder_of(ME) / "jobs.db") as db:
+        saved = {(r["company"], r["title"]) for r in db.list()}
+    assert saved == {("Fidelity", "Financial Analyst"), ("Fidelity", "Budget Analyst")}
+
+
+def test_ui_scan_before_any_companies_are_picked_says_so(served, monkeypatch):
+    launched = []
+    monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(args) or 0)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    server = REAL_SERVE(served.servers[0].app, port=0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    site = SimpleNamespace(app=served.servers[0].app, port=server.server_address[1])
+    try:
+        status, _, body = post(site, "/api/scan", {})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == 409 and "pick the companies to scan in Setup first" in body["error"]
+    assert launched == []
 
 
 def test_ui_pull_classifies_with_the_surveys_level(finance_board, served, monkeypatch):
