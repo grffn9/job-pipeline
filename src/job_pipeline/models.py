@@ -60,6 +60,7 @@ class Job:
     # How well the company and the work fit the person's causes (prefs mission), 1-5 as the AI
     # judged it (llm.rate_mission); 0 = no signal (no causes, no AI, or it couldn't say).
     mission: int = 0
+    balance: int = 0  # signals for minus against work-life balance (balance.score); 0 = none
     # Near-duplicate postings folded into this one: {"title", "url", "location"} each.
     variants: list[dict] = field(default_factory=list)
 

@@ -448,6 +448,7 @@ EXPORT_COLUMNS = [
     ("Network?", "network"),
     ("Date of Interview", "interview"),
     ("Category", "category"),
+    ("Title Fit", "title_fit"),  # the prefs job title the posting fits; blank = none
     ("Level", "level"),
     ("Locations", "locations"),
     ("Where", "where"),
@@ -459,6 +460,7 @@ EXPORT_COLUMNS = [
     ("Culture", "culture"),  # what the AI read of the team and culture; blank = no signal
     ("Growth", "growth"),  # career-growth signals it lists (growth.score); blank = none
     ("Mission", "mission"),  # fit with the person's causes, 1-5 (llm.rate_mission); blank = none
+    ("Balance", "balance"),  # signals for minus against work-life balance; blank = no signal
     ("Essays", "essays"),
     ("Variants", "variants"),
     ("Reason", "reason"),
@@ -468,7 +470,7 @@ EXPORT_COLUMNS = [
 DATE_FIELDS = {"deadline", "submitted", "interview", "scan_date"}
 
 
-SUMMARY_FIELDS = {"where", "pay", "effort"}  # from rank.summary, not stored
+SUMMARY_FIELDS = {"where", "pay", "effort", "title_fit"}  # from rank.summary, not stored
 
 
 def _cell(rec: dict, field: str, summary: dict):
@@ -477,7 +479,12 @@ def _cell(rec: dict, field: str, summary: dict):
     v = rec.get(field)
     if field == "essays":  # blank when the application form was never read
         return v if rec.get("form_read") else ""
-    if field in ("benefits", "growth", "mission"):  # blank when there is no signal, not a zero
+    if field in (
+        "benefits",
+        "growth",
+        "mission",
+        "balance",
+    ):  # blank when there is no signal, not a zero
         return v or ""
     if field == "culture":
         return culture.label(v)

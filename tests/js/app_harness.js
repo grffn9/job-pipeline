@@ -1,11 +1,16 @@
 // Runs ui_files/app.js (the Jobs and Runs tabs) in Node against a tiny fake DOM and a fake
 // server, then prints what the page shows as JSON. Used by tests/test_app_js.py; reads its
 // setup from stdin:
-//   {script, views: {path: view}, failing: {path: message}, actions: ["apply" | "apply-selected"]}
+//   {script, views: {path: view}, failing: {path: message}, actions: [action, ...]}
 // `views` maps each API path to what it answers; a path in `failing` answers 500 with that error.
-// "apply" presses the first row's Apply button; "apply-selected" ticks every row and presses
-// Apply to selected. Prints {banner, text, confirms, calls}: `text` is every string the page
-// shows (text and title attributes) in the order it was drawn.
+// An action is "apply" (press the first row's Apply button), "apply-selected" (tick every row
+// and press Apply to selected), {click: class, id} (press that row's button of that class),
+// {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
+// "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
+// selecting it and pressing Enter, type value, press the key). Prints {banner, text, confirms,
+// calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
+// order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
+// editor didn't open.
 "use strict";
 
 const vm = require("node:vm");
@@ -26,6 +31,7 @@ class Node {
     this.dataset = {};
     this.scrollTop = 0;
     this.classList = { add() {}, remove() {}, toggle() {} };
+    this.parent = null;
   }
   get title() {
     return this.attrs.title || "";
@@ -53,21 +59,40 @@ class Node {
     for (const fn of this.listeners[type] || []) fn({ target: this, preventDefault() {}, ...event });
   }
   append(...kids) {
-    for (const k of kids) this.children.push(k instanceof Node ? k : textNode(k));
+    for (const k of kids) {
+      const kid = k instanceof Node ? k : textNode(k);
+      kid.parent = this;
+      this.children.push(kid);
+    }
   }
   replaceChildren(...kids) {
     this.children = [];
     this.append(...kids);
   }
-  closest() {
+  closest(sel) {
+    const any = sel.split(",").map((s) => s.trim());
+    for (let n = this; n; n = n.parent) if (any.some((s) => matches(n, s))) return n;
     return null;
   }
+  querySelector(sel) {
+    return [...this.walk()].slice(1).find((n) => matches(n, sel)) || null;
+  }
+  select() {}
   focus() {}
   scrollIntoView() {}
   *walk() {
     yield this;
     for (const c of this.children) yield* c.walk();
   }
+}
+
+// One simple selector: tag, tag.class, tag[attr] or tag[attr="value"].
+function matches(n, sel) {
+  const m = /^(\w+)(?:\.([\w-]+))?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(sel);
+  if (!m || n.tag !== m[1]) return false;
+  if (m[2] && !n.className.split(" ").includes(m[2])) return false;
+  if (m[3] && !(m[3] in n.attrs)) return false;
+  return m[4] === undefined || String(n.attrs[m[3]]) === m[4];
 }
 
 function textNode(text) {
@@ -102,14 +127,16 @@ const sections = ["setup", "jobs", "runs"].map((name) => {
 
 function querySelector(sel) {
   if (sel.startsWith("meta")) return meta;
+  const within = /^#([\w-]+) (\w+\[.+\])$/.exec(sel); // e.g. #grid tr[data-id="12"]
+  if (within) return node(within[1]).querySelector(within[2]);
   const m = /^#([\w-]+)(?: (\w+))?$/.exec(sel);
-  if (!m) return null; // rows and cells by attribute: not needed here
+  if (!m) return null;
   const n = node(m[1]);
   if (!m[2]) return n;
   let child = n.children.find((c) => c.tag === m[2]);
   if (!child) {
     child = new Node(m[2]);
-    n.children.push(child);
+    n.append(child);
   }
   return child;
 }
@@ -153,8 +180,9 @@ async function main() {
   const { script, views, failing = {}, actions = [] } = JSON.parse(input);
   const calls = [];
   const confirms = [];
+  const noEditor = [];
   const fetch = async (path, opts = {}) => {
-    calls.push({ path, method: opts.method || "GET" });
+    calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
     if (path in failing) {
       return { ok: false, status: 500, statusText: "Error", json: async () => ({ error: failing[path] }) };
     }
@@ -182,6 +210,7 @@ async function main() {
   });
   for (let i = 0; i < 10; i++) await tick();
   const body = querySelector("#grid tbody");
+  const row = (id) => body.querySelector(`tr[data-id="${id}"]`);
   for (const action of actions) {
     if (action === "apply") {
       const button = [...body.walk()].find((n) => n.tag === "button" && n.className === "apply");
@@ -192,6 +221,28 @@ async function main() {
         box.fire("change");
       }
       querySelector("#apply-selected").fire("click");
+    } else if (action.click) {
+      row(action.id).querySelector(`button.${action.click}`).fire("click");
+    } else if (action.status !== undefined) {
+      const select = row(action.id).querySelector("select");
+      select.value = action.status;
+      select.fire("change");
+    } else if (action.edit) {
+      const grid = querySelector("#grid-wrap");
+      const td = row(action.id).querySelector(`td.c-${action.edit}`);
+      if (action.how === "enter") {
+        grid.fire("click", { target: td });
+        grid.fire("keydown", { target: grid, key: "Enter" });
+      } else {
+        grid.fire("dblclick", { target: td });
+      }
+      const input = td.querySelector("input");
+      if (!input) {
+        noEditor.push(`#${action.id} ${action.edit}`);
+      } else {
+        input.value = action.value ?? input.value;
+        input.fire("keydown", { key: action.press || "Enter" });
+      }
     }
     for (let i = 0; i < 5; i++) await tick();
   }
@@ -202,6 +253,7 @@ async function main() {
       text: shown(),
       confirms,
       calls,
+      noEditor,
     }),
   );
 }

@@ -3,6 +3,7 @@ import json
 import re
 import threading
 import time
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -112,6 +113,25 @@ def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
     assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
+def test_job_rows_rank_by_title_fit_and_show_the_title_each_job_fits(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "Data Analyst", "https://a/1"),
+                Job("Beta", "AI Engineer", "https://b/1"),
+                Job("Cora", "Research Engineer II", "https://c/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    prefs = Prefs(rank=("title",), titles=("Research Engineer", "AI Engineer"))
+    got = ui.job_rows(rows, prefs, tmp_path)
+    assert [r["company"] for r in got] == ["Cora", "Beta", "Acme"]
+    assert [r["title_fit"] for r in got] == ["Research Engineer", "AI Engineer", ""]
+    assert [r["title_fit_sort"] for r in got] == [1, 2, None]  # the page sorts by this
+    assert ("title_fit", "Title fit") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
 def test_job_rows_sort_where_by_how_well_the_place_suits_you(jobs):
     prefs = Prefs(commute=(("A", ("Boston, MA",)),), rank=("location", "fde"))
     rows = {r["id"]: r for r in ui.job_rows(jobs.rows, prefs, jobs.applications)}
@@ -147,7 +167,7 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    sort_only = {"pay_sort", "where_sort", "culture_sort"}
+    sort_only = {"pay_sort", "where_sort", "culture_sort", "title_fit_sort"}
     assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
@@ -562,7 +582,7 @@ def test_reading_a_job_without_a_database_is_not_found_and_creates_nothing(new_s
     assert post(new_site, "/api/apply", {"ids": [1]})[0] == 404
     assert post(new_site, "/api/open", {"id": 1})[0] == 404
     assert download(new_site, 1, "x.docx")[0] == 404
-    status, _, data = post(new_site, "/api/status", {"id": 1, "status": "applied"})
+    status, _, data = post(new_site, "/api/update", {"id": 1, "status": "applied"})
     assert status == 404 and "job-pipeline" not in data["error"]
     assert not new_site.missing.exists()
 
@@ -659,14 +679,107 @@ def test_apply_builds_only_new_jobs(site):
     assert site.launch.calls == []
 
 
+def stored(site, job_id: int) -> dict:
+    with JobDB(site.db_path) as db:
+        return db.get(job_id)
+
+
 def test_status_can_use_a_builtin_or_a_custom_label(site):
-    status, _, data = post(site, "/api/status", {"id": site.ids.ml, "status": " applied "})
-    assert status == 200 and data == {"ok": True, "id": site.ids.ml, "status": "applied"}
-    status, _, data = post(site, "/api/status", {"id": site.ids.ml, "status": "Awaiting referral"})
-    assert status == 200 and data["status"] == "Awaiting referral"
+    status, _, data = post(site, "/api/update", {"id": site.ids.fde, "status": " offer "})
+    assert status == 200 and data["id"] == site.ids.fde and data["job"]["status"] == "offer"
+    status, _, data = post(site, "/api/update", {"id": site.ids.ml, "status": "Awaiting referral"})
+    assert status == 200 and data["job"]["status"] == "Awaiting referral"
     rows = call(site, "GET", "/api/jobs")[2]["jobs"]
     assert next(row for row in rows if row["id"] == site.ids.ml)["status"] == "Awaiting referral"
-    assert post(site, "/api/status", {"id": site.ids.ml, "status": " "})[0] == 400
+    assert post(site, "/api/update", {"id": site.ids.ml, "status": " "})[0] == 400
+
+
+def test_marking_a_job_applied_records_today_as_submitted(site):
+    status, _, data = post(site, "/api/update", {"id": site.ids.ready, "status": "applied"})
+    today = date.today().isoformat()
+    assert status == 200
+    assert data["job"] == {
+        "status": "applied", "submitted": today, "network": None, "interview": None,
+        "notes": None, "can_apply": False,
+    }  # fmt: skip
+    assert stored(site, site.ids.ready)["submitted"] == today
+    # A date already recorded is kept; one given wins.
+    post(site, "/api/update", {"id": site.ids.ready, "status": "interviewing"})
+    post(site, "/api/update", {"id": site.ids.ready, "status": "applied"})
+    assert stored(site, site.ids.ready)["submitted"] == today
+    post(site, "/api/update", {"id": site.ids.fde, "status": "applied", "submitted": "11/02/2026"})
+    assert stored(site, site.ids.fde)["submitted"] == "2026-11-02"
+
+
+def test_dates_network_and_notes_are_edited_in_place(site):
+    body = {"id": site.ids.ml, "submitted": "11/20/2026", "interview": "2026-12-01",
+            "network": "Yes - Jane", "notes": "referral"}  # fmt: skip
+    status, _, data = post(site, "/api/update", body)
+    assert status == 200
+    assert data["job"]["submitted"] == "2026-11-20" and data["job"]["interview"] == "2026-12-01"
+    row = stored(site, site.ids.ml)
+    assert (row["submitted"], row["interview"], row["network"], row["notes"]) == (
+        "2026-11-20",
+        "2026-12-01",
+        "Yes - Jane",
+        "referral",
+    )
+    assert row["status"] == "new"  # only the fields sent change
+    post(site, "/api/update", {"id": site.ids.ml, "interview": ""})  # '' clears a date
+    assert stored(site, site.ids.ml)["interview"] is None
+
+
+def test_a_bad_date_shows_the_error_and_saves_nothing(site):
+    body = {"id": site.ids.ml, "notes": "changed", "interview": "next week"}
+    status, _, data = post(site, "/api/update", body)
+    assert status == 400 and "Not a date for interview" in data["error"]
+    assert stored(site, site.ids.ml)["notes"] == "met them at a fair"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"title": "Chief AI Officer"},  # a scanned field
+        {"packet": "../elsewhere"},  # only apply sets it
+        {"notes": 5},
+        {"status": None},
+        {},  # nothing to change
+    ],
+)
+def test_only_the_editable_fields_can_be_changed(site, body):
+    before = stored(site, site.ids.ml)
+    status, _, data = post(site, "/api/update", {"id": site.ids.ml} | body)
+    assert status == 400 and data["error"]
+    assert stored(site, site.ids.ml) == before
+
+
+@pytest.mark.parametrize("body", [[], "x", {"notes": "x"}, {"id": "1", "notes": "x"},
+                                  {"id": True, "notes": "x"}])  # fmt: skip
+def test_an_edit_must_name_one_job(site, body):
+    assert post(site, "/api/update", body)[0] == 400
+
+
+def test_editing_a_job_that_is_not_there_is_not_found(site):
+    assert post(site, "/api/update", {"id": 999, "notes": "x"})[0] == 404
+
+
+def test_edits_need_the_pages_token_and_origin(site):
+    body = {"id": site.ids.ml, "notes": "x"}
+    assert call(site, "POST", "/api/update", body)[0] == 403
+    assert post(site, "/api/update", body, Origin="https://evil.example")[0] == 403
+    assert stored(site, site.ids.ml)["notes"] == "met them at a fair"
+
+
+def test_the_days_first_edit_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    post(site, "/api/update", {"id": site.ids.ml, "submitted": "someday"})  # refused: no write
+    assert not folder.exists()
+    assert post(site, "/api/update", {"id": site.ids.ml, "status": "applied"})[0] == 200
+    post(site, "/api/update", {"id": site.ids.ml, "notes": "second edit"})
+    (backup,) = folder.glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
 
 
 def test_manual_job_can_be_added_from_the_page(site):
@@ -1551,6 +1664,7 @@ def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, mo
     for user in (ME, FRIEND):
         ws = app.workspace_for(user)
         assert ws.database == str(folder_of(user) / "jobs.db")
+        assert ws.backups == folder_of(user) / "runs"  # its table edits back up in its runs
         assert not (folder_of(user) / "jobs.db").exists()  # made only when a job is written
         with ws.open_db(create=True) as db:  # then empty
             assert db.list() == []
@@ -2272,10 +2386,62 @@ def test_clicking_a_cell_shows_all_of_it_in_the_formula_bar(site, browser):
     notes = [c["key"] for c in ui.COLUMNS].index("notes")
     assert page.inner_text("#cell-ref") == f"{sheet_column(notes)}{row} · #{ml} Notes"
     assert page.inner_text("#cell-value") == "met them at a fair"
-    assert page.get_attribute(f"#grid tr[data-id='{ml}'] td.c-notes", "class") == "c-notes sel"
+    cls = page.get_attribute(f"#grid tr[data-id='{ml}'] td.c-notes", "class")
+    assert cls == "c-notes editable sel"
     page.keyboard.press("ArrowLeft")  # the arrow keys move the selected cell, as in a sheet
     assert page.inner_text("#cell-ref") == f"{sheet_column(notes - 1)}{row} · #{ml} Interview"
     assert page.locator("#grid td.sel").count() == 1
+
+
+def test_a_notes_cell_is_edited_in_place_enter_saves_and_escape_cancels(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-notes"
+    page.dblclick(cell)
+    page.fill(f"{cell} input", "called Jane")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"{cell}:not(:has(input))")
+    assert page.inner_text(cell) == "called Jane"
+    assert stored(site, site.ids.ml)["notes"] == "called Jane"
+    page.click(cell)  # select it, then Enter opens the editor too
+    page.keyboard.press("Enter")
+    page.fill(f"{cell} input", "never saved")
+    page.keyboard.press("Escape")
+    page.wait_for_selector(f"{cell}:not(:has(input))")
+    assert page.inner_text(cell) == "called Jane"
+    assert stored(site, site.ids.ml)["notes"] == "called Jane"
+
+
+def test_a_date_that_cant_be_read_shows_the_error_and_saves_nothing(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-interview"
+    page.dblclick(cell)
+    page.fill(f"{cell} input", "next week")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#banner:not([hidden])")
+    assert "Not a date for interview" in page.inner_text("#banner-text")
+    assert page.inner_text(cell) == ""
+    assert stored(site, site.ids.ml)["interview"] is None
+
+
+def test_mark_applied_records_today_and_the_button_goes(site, browser):
+    page = jobs_page(site, browser)
+    row = f"#grid tr[data-id='{site.ids.ready}']"
+    assert page.locator("#grid button.mark-applied").count() == 2  # the two ready jobs
+    page.click(f"{row} button.mark-applied")
+    page.wait_for_selector(f"{row}:not(:has(button.mark-applied))")
+    today = date.today().isoformat()
+    assert page.inner_text(f"{row} td.c-submitted") == today
+    assert (stored(site, site.ids.ready)["status"], stored(site, site.ids.ready)["submitted"]) == (
+        "applied",
+        today,
+    )
+
+
+def test_picking_a_status_in_the_table_saves_it(site, browser):
+    page = jobs_page(site, browser)
+    page.select_option(f"#grid tr[data-id='{site.ids.fde}'] select", "interviewing")
+    page.wait_for_selector("#toast:not([hidden])")
+    assert stored(site, site.ids.fde)["status"] == "interviewing"
 
 
 def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browser):
@@ -2341,11 +2507,11 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     unused = view["profile_sync"]["unused"]
     assert "Benefits" not in unused and "Team and culture" not in unused  # rank keys measure them
     assert "Career growth" not in unused  # and the growth key this
-    assert "Mission and impact" not in unused
+    assert "Mission and impact" not in unused and "Work-life balance" not in unused
     prefs = load_prefs(site.ws.prefs_path)
     assert (prefs.home, prefs.rank, prefs.mission) == (
         "Boston, MA",
-        ("comp", "location", "benefits", "growth", "mission", "culture", "fde"),
+        ("comp", "location", "benefits", "growth", "balance", "mission", "culture", "title", "fde"),
         "Climate and clean energy",
     )
     person = applicant.load(site.ws.applicant_path)

@@ -19,7 +19,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -85,6 +85,10 @@ V8_COLUMNS = {"growth": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 9: how well the company and the work fit the person's causes, 1-5 as
 # the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, `scan --rescan` fills it.
 V9_COLUMNS = {"mission": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 10: how the posting leans on work-life balance, the signals for it
+# minus those against (balance.score; 0 = no signal, or as many each way). Scans set it, and
+# `scan --rescan` fills it for older rows.
+V10_COLUMNS = {"balance": "INTEGER NOT NULL DEFAULT 0"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -94,6 +98,7 @@ ADDED_COLUMNS = {  # in the order added
     **V7_COLUMNS,
     **V8_COLUMNS,
     **V9_COLUMNS,
+    **V10_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
@@ -187,9 +192,20 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["culture"] = culture.read(rec.get("culture"))
     rec["growth"] = _count(rec.get("growth"))
     rec["mission"] = _count(rec.get("mission"))
+    rec["balance"] = _signed(rec.get("balance"))
     rec.setdefault("packet", "")
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
+
+
+def _signed(value) -> int:
+    """A stored signed score; anything typed in by hand that isn't a whole number reads as 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return 0
+    try:
+        return int(value)
+    except ValueError:
+        return 0
 
 
 def _count(value) -> int:
@@ -272,6 +288,7 @@ def _merge(cur: dict, job: Job) -> dict:
         "culture": culture.read(job.culture),
         "growth": max(int(job.growth), 0),
         "mission": max(int(job.mission), 0),
+        "balance": int(job.balance),  # 0 = no signal, so a stored lean is never replaced
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
     }
@@ -592,6 +609,7 @@ class JobDB:
             culture=culture.read(job.culture),
             growth=max(int(job.growth), 0),
             mission=max(int(job.mission), 0),
+            balance=int(job.balance),
             variants=[_variant(v) for v in job.variants],
         )
 
@@ -637,6 +655,16 @@ class JobDB:
             if self.conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone() is None:
                 raise JobNotFound(f"No job with id {job_id}")
             self.set_fields(job_id, **fields)
+
+    def edit(self, job_id: int, today: str, **fields) -> None:
+        """update, as `job-pipeline update` and the ui's table edit a job: marking it applied
+        records today (YYYY-MM-DD) as submitted, unless it already has a date or fields give
+        one ("" clears it)."""
+        status = fields.get("status")
+        if isinstance(status, str) and status.strip() == "applied" and "submitted" not in fields:
+            if not self.get(job_id)["submitted"]:
+                fields["submitted"] = today
+        self.update(job_id, **fields)
 
     def mark_ready(self, job_id: int, packet: str, expect: Iterable[str] = ("new",)) -> bool:
         """Mark one job "ready" with its packet folder's name, only while its status is one of
