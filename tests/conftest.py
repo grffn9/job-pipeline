@@ -50,7 +50,18 @@ def no_real_ai(monkeypatch):
     def refuse(spec, prompt, web):
         raise llm.LLMError(f"tests never call a real AI ({spec.id})")
 
+    def refuse_decision(spec, state, questions):
+        raise llm.LLMError(f"tests never call a real AI ({spec.id})")
+
     for name in list(ai_adapters.ADAPTERS):
         monkeypatch.setitem(ai_adapters.ADAPTERS, name, refuse)
-    for var in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "JOB_PIPELINE_AI_MODELS"):
+    for name in list(ai_adapters.DECIDERS):
+        monkeypatch.setitem(ai_adapters.DECIDERS, name, refuse_decision)
+    for var in (
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "JOB_PIPELINE_AI_MODELS",
+    ):
         monkeypatch.delenv(var, raising=False)

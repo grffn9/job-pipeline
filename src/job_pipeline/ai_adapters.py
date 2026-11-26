@@ -22,6 +22,7 @@ MAX_TOKENS = 32000  # streamed, so a long company list and its thinking fit
 MAX_CONTINUATIONS = 5  # resumes of a server-side web search that paused its turn
 WEB_SEARCHES = 10  # web searches the Claude API may run for one prompt
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+DECISION_TIMEOUT = 15  # seconds a decision model gets before the top score runs instead
 
 
 class LimitError(LLMError):
@@ -102,7 +103,7 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
 # ---------------------------------------------------------------- HTTP APIs
 
 
-def _post(url: str, body: dict, headers: dict, what: str) -> dict:
+def _post(url: str, body: dict, headers: dict, what: str, timeout: float = TIMEOUT) -> dict:
     """POST JSON to an AI API and return its JSON reply. One attempt: the router's fallback to
     another model is the retry."""
     req = urllib.request.Request(
@@ -112,7 +113,7 @@ def _post(url: str, body: dict, headers: dict, what: str) -> dict:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         detail = e.read(2000).decode("utf-8", errors="replace")
@@ -184,6 +185,28 @@ def run_gemini(spec, prompt: str, web: bool) -> str:
         raise LLMError(f"{spec.model} returned nothing")
     return text
 
+
+# ---------------------------------------------------------------- decision models
+
+
+def run_decision(spec, state: dict, questions: dict) -> dict:
+    """Ask a decision model on OpenRouter's Decisions API typed questions about a task; it
+    answers each with a choice and its confidence instead of writing text."""
+    body = {**spec.extra_body, "model": spec.model, "state": state, "questions": questions}
+    reply = _post(
+        f"{spec.base_url.rstrip('/')}/decisions",
+        body,
+        {"Authorization": f"Bearer {api_key(spec.api_key_env)}"},
+        spec.label or spec.model,
+        timeout=DECISION_TIMEOUT,
+    )
+    answers = reply.get("answers") if isinstance(reply, dict) else None
+    if not isinstance(answers, dict):
+        raise LLMError(f"{spec.label or spec.model} sent no answers")
+    return answers
+
+
+DECIDERS = {"decisions": run_decision}
 
 ADAPTERS = {
     "cli": run_cli,

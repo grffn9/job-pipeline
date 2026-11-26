@@ -50,14 +50,16 @@ def make(backends, script, fallbacks=3):
 
 
 def test_the_bundled_model_list_loads_and_covers_every_task_the_prompts_use():
-    tasks, backends, fallbacks = router.load_config()
-    assert set(tasks) == {"classify", "enrich", "read_posting", "suggest_titles",
-                          "suggest_companies", "draft_commute", "scan_site"}  # fmt: skip
-    assert fallbacks == 3
-    for name, task in tasks.items():
-        able = [b for b in backends if name in b.skills and (b.web or not task.web)]
+    c = router.load_config()
+    assert set(c.tasks) == {"classify", "enrich", "read_posting", "suggest_titles",
+                            "suggest_companies", "draft_commute", "scan_site"}  # fmt: skip
+    assert c.max_fallbacks == 3 and c.deciders == ("decide-jev", "decide-microsoft")
+    for name, task in c.tasks.items():
+        able = [b for b in c.backends if name in b.skills and (b.web or not task.web)]
         assert any(b.adapter != "cli" for b in able), f"no API backend can do {name}"
-    assert {b.adapter for b in backends} == {"cli", "anthropic", "gemini", "openai"}
+        assert task.about, f"{name} has nothing for the decision model to read"
+    adapters = {b.adapter for b in c.backends}
+    assert adapters == {"cli", "anthropic", "gemini", "openai", "decisions"}
 
 
 def test_with_no_key_and_no_cli_a_task_says_what_to_set(monkeypatch):
@@ -91,10 +93,10 @@ def test_a_model_list_of_your_own_is_read_from_the_environment(tmp_path, monkeyp
         encoding="utf-8",
     )
     monkeypatch.setenv("JOB_PIPELINE_AI_MODELS", str(path))
-    tasks, backends, _ = router.load_config()
+    backends = router.load_config().backends
     assert backends[0].model == "m1" and backends[0].api_key_env == "MY_KEY"
     monkeypatch.setenv("MY_MODEL", "m2")
-    assert router.load_config()[1][0].model == "m2"
+    assert router.load_config().backends[0].model == "m2"
 
 
 @pytest.mark.parametrize(
@@ -106,6 +108,11 @@ def test_a_model_list_of_your_own_is_read_from_the_environment(tmp_path, monkeyp
         ("{id: x, adapter: openai, model: g, apiKeyEnv: K, skills: {}}", "baseUrl"),
         ("{id: x, adapter: gemini, model: g, apiKeyEnv: K, skills: {dance: 3}}", "unknown dance"),
         ("{id: x, adapter: gemini, model: g, apiKeyEnv: K, skills: {classify: high}}", "number"),
+        (
+            "{id: x, adapter: decisions, model: d, apiKeyEnv: K, baseUrl: u,"
+            " skills: {classify: 1}}",
+            "takes no skills",
+        ),
     ],
 )
 def test_a_bad_model_list_is_refused_with_the_reason(tmp_path, backend, error):
@@ -313,3 +320,118 @@ def test_claude_api_without_web_sends_no_tools_and_a_refusal_fails_over(claude):
     with pytest.raises(llm.LLMError, match=r"declined the request \(cyber\)"):
         ai_adapters.run_anthropic(spec("anthropic"), "p", web=False)
     assert "tools" not in claude.requests[0]
+
+
+def test_decision_models_must_be_deciders(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        "router: {decisionBackends: [g]}\ntasks: {classify: {}}\n"
+        "backends: [{id: g, adapter: gemini, model: g, apiKeyEnv: K, skills: {classify: 5}}]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(llm.LLMError, match="not a decider"):
+        router.load_config(path)
+
+
+# ---------------------------------------------------------------- the decision model
+
+
+JEV = BackendSpec(id="jev", adapter="decisions", label="Jev", model="typesafe/jev-1.14",
+                  api_key_env="KEY_B", base_url="https://or/api/alpha",
+                  extra_body={"provider": {"data_collection": "deny"}})  # fmt: skip
+OTHER = BackendSpec(id="other", adapter="decisions", label="Other", model="m",
+                    api_key_env="KEY_B", base_url="https://or/api/alpha")  # fmt: skip
+
+
+class Decider:
+    """A fake decision model: answers with picks in turn (an Exception raises)."""
+
+    def __init__(self, *picks):
+        self.picks, self.asked = list(picks), []
+
+    def __call__(self, spec, state, questions):
+        self.asked.append((spec.id, state, questions))
+        pick = self.picks.pop(0)
+        if isinstance(pick, Exception):
+            raise pick
+        return {"backend": {"type": "choice", "choice": pick, "confidence": 0.8}}
+
+
+def decided(backends, decider, deciders=(JEV,), script=None, kinds=None):
+    script = script or Script()
+    r = Router(TASKS, [*backends, *deciders], adapters={"fake": script},
+               deciders=tuple(d.id for d in deciders), decide={"decisions": decider},
+               account_kinds=kinds or {})  # fmt: skip
+    return r, script
+
+
+def test_the_decision_model_picks_from_the_shortlist_and_the_rest_stay_fallbacks(keys):
+    decider = Decider("cheap")
+    script = Script(cheap=llm.LLMError("down"))
+    r, _ = decided([api("best", 9), api("cheap", 7, account="sub")], decider, script=script,
+                   kinds={"sub": "subscription"})  # fmt: skip
+    assert r.run("Classify these titles: ...", task="classify") == '{"ok": true}'
+    assert [c[0] for c in script.calls] == ["cheap", "best"]  # its pick first, then the scores
+    _, state, questions = decider.asked[0]
+    excerpt = "Classify these titles: ..."
+    assert state == {"task": "classify", "about": "", "searchesTheWeb": False,
+                     "promptCharacters": 26, "promptExcerpt": excerpt}  # fmt: skip
+    options = questions["backend"]["criteria"]
+    assert list(options) == ["best", "cheap"]
+    assert "included in a subscription" in options["cheap"]
+    assert "ranks it 2 of 2" in options["cheap"]
+    assert "paid per token, $0 per million" in options["best"]
+    assert r.decisions == {"classify": 1} and r.usage().startswith("jev 1 calls")
+
+
+def test_a_pasted_posting_never_reaches_the_decision_model(keys):
+    decider = Decider("b")
+    r, _ = decided([api("a", 9), api("b", 8)], decider)
+    r.run("SECRET pasted posting", task="read_posting")
+    state = decider.asked[0][1]
+    assert "promptExcerpt" not in state and "SECRET" not in json.dumps(decider.asked[0])
+
+
+def test_a_bad_or_failed_decision_falls_back_to_the_next_decider_then_the_top_score(keys):
+    decider = Decider(llm.LLMError("timeout"), "made-up-id")
+    r, script = decided([api("a", 9), api("b", 8)], decider, deciders=(JEV, OTHER))
+    r.run("p", task="classify")
+    assert [a[0] for a in decider.asked] == ["jev", "other"]
+    assert script.calls == [("a", False)] and r.decisions == {}
+    assert r.failures == {"jev": 1, "other": 1}
+
+
+def test_no_decision_without_a_key_or_with_one_candidate(keys, monkeypatch):
+    decider = Decider("b")
+    r, script = decided([api("a", 9)], decider)
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("a", False)]
+    monkeypatch.delenv("KEY_B")
+    r, script = decided([api("a", 9), api("b", 8)], decider)
+    r.run("p", task="classify")
+    assert decider.asked == [] and script.calls == [("a", False)]
+
+
+def test_a_long_prompt_reaches_the_decision_model_as_an_excerpt():
+    text = "start " + "x" * 5000 + " end"
+    cut = router.excerpt(text)
+    assert len(cut) <= router.EXCERPT_CHARS and cut.startswith("start") and cut.endswith("end")
+
+
+def test_decisions_go_to_openrouter_with_the_extra_body(monkeypatch):
+    monkeypatch.setenv("KEY_B", "or-secret")
+    reply = {"answers": {"backend": {"type": "choice", "choice": "a", "confidence": 0.9}}}
+    sent = fake_urlopen(monkeypatch, reply)
+    answers = ai_adapters.run_decision(JEV, {"task": "classify"}, {"backend": {}})
+    assert answers["backend"]["choice"] == "a"
+    assert sent[0]["url"] == "https://or/api/alpha/decisions"
+    assert sent[0]["headers"]["Authorization"] == "Bearer or-secret"
+    assert sent[0]["body"] == {
+        "provider": {"data_collection": "deny"},
+        "model": "typesafe/jev-1.14",
+        "state": {"task": "classify"},
+        "questions": {"backend": {}},
+    }
+    fake_urlopen(monkeypatch, {"usage": {}})
+    with pytest.raises(llm.LLMError, match="sent no answers"):
+        ai_adapters.run_decision(JEV, {}, {})
