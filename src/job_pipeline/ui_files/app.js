@@ -5,7 +5,7 @@
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "essays", "similar_to"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
@@ -163,6 +163,8 @@ function display(job, key, full = false) {
       return v ? "Yes" : "No";
     case "essays":
       return job.form_read ? String(v ?? "") : "";
+    case "benefits": // kinds of benefit the posting lists; blank when it lists none
+      return v ? String(v) : "";
     case "similar_to":
       return v ? `#${v}` : "";
   }
@@ -175,6 +177,7 @@ function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
   if (key === "essays") return job.form_read ? job.essays : null;
+  if (key === "benefits") return job.benefits || null; // no signal sorts last, like blank text
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
   return text === "" ? null : text.toLowerCase();
@@ -610,10 +613,13 @@ function renderScanButton() {
   if (!button) return;
   const scan = state.scan;
   const running = scan && scan.state === "running";
-  button.disabled = running || (scan && scan.state === "unavailable");
+  const queued = scan && scan.state === "queued"; // waiting for another run on the server
+  button.disabled = running || queued || (scan && scan.state === "unavailable");
   button.textContent = running
     ? `Scanning ${plural((scan.companies || []).length, "company")}…`
-    : "Scan selected companies";
+    : queued
+      ? "Scan queued: waiting for a free slot…"
+      : "Scan selected companies";
   if (scan && scan.state === "unavailable") button.title = "Scanning is not configured for this server";
   else if (scan && scan.companies) button.title = scan.companies.join(", ");
   else button.title = "Scan the companies selected in Setup";
@@ -624,7 +630,8 @@ async function refreshScan() {
   const before = state.scan && state.scan.state;
   state.scan = next;
   renderScanButton();
-  if (before === "running" && (next.state === "done" || next.state === "failed")) {
+  const wasBusy = before === "running" || before === "queued";
+  if (wasBusy && (next.state === "done" || next.state === "failed")) {
     await loadJobs();
     toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; try it again");
   }
@@ -808,7 +815,8 @@ function renderRuns(runs) {
     ...runs.map((run) => {
       const label = { queued: "Queued", running: "Building…", done: "Done", failed: "Failed" }[run.state];
       const meta = [
-        run.started ? `started ${clock(run.started)}` : "waiting for the run before it",
+        // A queued run waits for this account's run before it, or for a free slot on the server.
+        run.started ? `started ${clock(run.started)}` : "waiting its turn",
         duration(run),
       ].filter(Boolean);
       const pre = el("pre", { class: "log", text: run.output || (run.state === "queued" ? "" : "…") });

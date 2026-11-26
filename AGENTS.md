@@ -22,12 +22,14 @@ and builds per-job application packets (tailored resume and cover letter) for th
   enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
   to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
   adapters in `ai_adapters.py`, spend and limit pauses in the shared `ai_usage.py` ledger, which
-  never holds prompt text), `prefs.py` prefs.yaml load/validate/write, `location.py` place
+  never holds prompt text and also records each ui apply and scan run by account), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
+  `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
   `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table and
-  Apply buttons that queue `job-pipeline apply` processes. The page is `ui_files/` (no build step,
+  Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
+  and scan processes at once across accounts, `ui.Slots`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs and
   Runs stay locked until the profile survey is complete (`lockTabs` in `app.js`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no

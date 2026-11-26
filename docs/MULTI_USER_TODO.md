@@ -16,4 +16,8 @@ Remaining limits:
 - Every account on the server's AI shares its one claude or copilot login and its plan limits;
   only an Anthropic API key can be an account's own (no Copilot or Gemini sign-in), and an
   account's own key gets the model list's claude-api budget, not one it sets itself.
+  `JOB_PIPELINE_MAX_RUNS` (default 1) caps the apply and scan processes running at once across
+  accounts, `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps each account's packets per day, and
+  every run's start and end is recorded under its account in the usage ledger
+  (`JOB_PIPELINE_AI_LEDGER`).
 - `apply --fill` and `--agent-fill` drive a browser on the server and are not offered from the page.

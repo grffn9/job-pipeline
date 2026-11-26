@@ -8,7 +8,7 @@ import pytest
 from job_pipeline import match, onboarding
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
-from job_pipeline.prefs import Prefs
+from job_pipeline.prefs import RANK_KEYS, Prefs
 
 ORDER = [
     "personal",
@@ -436,6 +436,16 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
     assert prefs.home == "Boston, MA"
 
 
+def test_survey_benefits_priority_ranks_by_the_benefits_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["mission", "benefits", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("benefits", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
+    assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
+
+
 ARDEN = Prefs(
     home="Arden, ME",
     commute=(("A", ("Arden, ME", "Ashford, ME")), ("C", ("Boston, MA",))),
@@ -804,9 +814,12 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == [
-        "Team and culture", "Benefits", "Career growth", "Work-life balance",
-        "Mission and impact", "Job security",
-    ]  # fmt: skip
+        "Team and culture",
+        "Career growth",
+        "Work-life balance",
+        "Mission and impact",
+        "Job security",
+    ]  # fmt: skip: benefits ranks by the benefits key
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):

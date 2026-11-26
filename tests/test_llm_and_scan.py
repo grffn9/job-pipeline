@@ -412,6 +412,25 @@ def test_details_runs_for_matches_only_and_fills_pay(monkeypatch):
     assert (broken.pay.min, broken.pay.basis) == (90_000, "text")
 
 
+def test_scan_scores_the_benefits_each_match_lists(monkeypatch):
+    def details(job, params):
+        if "Detailed" in job.title:  # the fuller description from the board's detail call
+            job.description += " We offer medical and dental insurance and a 401(k) match."
+
+    postings = [
+        posting("AI Engineer", "Boston, MA", "Generous PTO."),
+        posting("ML Engineer", "Boston, MA", "We build healthcare software."),
+        posting("Detailed AI Engineer", "Boston, MA", "Paid parental leave."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    res = scan.scan_company(ACME, None)
+    assert {j.title: j.benefits for j in res.matches} == {
+        "AI Engineer": 1,
+        "ML Engineer": 0,  # lists none: no signal
+        "Detailed AI Engineer": 3,
+    }
+
+
 def test_materials_hook_still_used_without_details(monkeypatch):
     calls = {}
     monkeypatch.setattr(
