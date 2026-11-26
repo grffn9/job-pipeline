@@ -1065,6 +1065,8 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
     assert environ["JOB_PIPELINE_APPLICATIONS"] == str(folder / "applications")
     assert environ["JOB_PIPELINE_RUNS"] == str(folder / "runs")
     assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
+    # a finished survey fills this account's own prefs and applicant profile, no other
+    assert (ws.prefs_path, ws.applicant_path) == (folder / "prefs.yaml", folder / "applicant.yaml")
 
 
 def test_ui_logs_each_accounts_runs_in_its_own_folder(served, monkeypatch):
@@ -1291,3 +1293,53 @@ def test_a_set_up_profile_opens_on_jobs_with_every_tab_open(site, browser):
     assert shown_tabs(page) == ["tab-jobs"]
     assert page.is_enabled("#tab-btn-jobs") and page.is_enabled("#tab-btn-runs")
     assert page.get_attribute("#tab-btn-jobs", "title") in (None, "")
+
+
+# --- finishing the survey fills the account's prefs and applicant profile ---
+
+
+def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
+    from job_pipeline import applicant
+    from job_pipeline.prefs import load_prefs
+
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.applicant_path = site.tmp_path / "applicant.yaml"
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    status, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    assert status == 200 and view["complete"]
+    assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
+    assert "Benefits" in view["profile_sync"]["unused"]
+    prefs = load_prefs(site.ws.prefs_path)
+    assert (prefs.home, prefs.rank) == ("Boston, MA", ("comp", "location", "fde"))
+    person = applicant.load(site.ws.applicant_path)
+    assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)
+
+
+def test_a_prefs_file_with_its_own_values_is_kept_and_the_page_is_told(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.prefs_path.write_text("home: Arden, ME\n", encoding="utf-8")
+    set_up_profile(site, last=False)
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
+    synced = view["profile_sync"]
+    assert synced["held"] == ["prefs.yaml"] and synced["written"] == []
+    assert {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
+            "conflict": True} in synced["changes"]  # fmt: skip
+    assert site.ws.prefs_path.read_text(encoding="utf-8") == "home: Arden, ME\n"
+
+
+def test_an_unfinished_survey_writes_no_prefs(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    _, _, view = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert "profile_sync" not in view
+    assert not site.ws.prefs_path.exists()
+
+
+def test_commute_tiers_drafted_after_the_survey_reach_the_prefs_file(site):
+    from job_pipeline.prefs import load_prefs
+
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    set_up_profile(site)
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})  # drafts tiers
+    assert load_prefs(site.ws.prefs_path).tier_of("Lowell, MA") == "B"
