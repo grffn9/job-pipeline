@@ -5,7 +5,9 @@ Every Cloudflare Access email (or service token) is an account with its own fold
 profiles folder, `profiles/<key>/`: its job database, prefs, setup survey, application packets,
 applicant profile, browser profile and run logs. Every account is the same: nothing in one
 account's folder is read for another, and none of them uses the server's own --db or packets.
-`job-pipeline import-account` copies those into one account once (import_files).
+`job-pipeline import-account` copies those into one account once (import_files), and the
+command line's --account works on an account that is already there (existing); each folder's
+account.json names whose it is, so `job-pipeline accounts` can list them (listing).
 
 The AI that apply, scan's classifier and the survey's drafts use runs on the server's own CLI
 login (claude or copilot), so it is spent only for the accounts AI_ALLOWED_EMAILS lists, or for
@@ -17,12 +19,14 @@ account's runs then use it and none of the server's AI logins.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -32,6 +36,7 @@ from .llm import API_KEY_VARS, OWN_KEY_VAR
 
 AI_VAR = "AI_ALLOWED_EMAILS"
 EVERYONE = "*"
+ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its email or token name}
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
 CREDENTIAL_FILE = "ai-key.enc"
 KEY_VAR = "ANTHROPIC_API_KEY"  # what an account's own key is, for its runs
@@ -75,6 +80,7 @@ class Paths:
     applicant: Path
     browser_profile: Path
     runs: Path
+    identity: str = ""  # whose folder it is; "" when not known
 
     def environ(self) -> dict[str, str]:
         """The settings a `job-pipeline` run for this account gets, so it reads and writes
@@ -96,6 +102,14 @@ class Paths:
         self.folder.mkdir(parents=True, exist_ok=True)
         if not self.prefs.exists():
             self.prefs.write_text("", encoding="utf-8")
+        self.record()
+
+    def record(self) -> None:
+        """Write account.json, naming whose folder this is, if the folder has none yet."""
+        info = self.folder / ACCOUNT_FILE
+        if self.identity and self.folder.is_dir() and not info.exists():
+            text = json.dumps({"identity": self.identity}, ensure_ascii=False) + "\n"
+            info.write_text(text, encoding="utf-8")
 
 
 def own_paths(profiles: Path, user: Mapping) -> Paths:
@@ -111,7 +125,81 @@ def own_paths(profiles: Path, user: Mapping) -> Paths:
         applicant=folder / "applicant.yaml",
         browser_profile=folder / "browser-profile",
         runs=folder / "runs",
+        identity=identity(user),
     )
+
+
+def user_for(name: str) -> dict[str, str]:
+    """The signed-in identity a typed account name stands for: an email, else a service
+    token's common name."""
+    name = name.strip()
+    return {"email": name} if "@" in name else {"common_name": name}
+
+
+def existing(profiles: Path, name: str) -> Paths:
+    """The files of the account that signs in as name (an email or service token name), which
+    must already have its folder: AccountError, with nothing made, for one that doesn't."""
+    if not name.strip():
+        raise AccountError("give the account's sign-in email")
+    paths = own_paths(profiles, user_for(name))
+    if not paths.folder.is_dir():
+        raise AccountError(
+            f"No account for {paths.identity} in {Path(profiles)}: it gets one when it first "
+            "signs in to `job-pipeline ui` (`job-pipeline accounts` lists them)"
+        )
+    paths.record()  # a folder from before account.json: name it now
+    return paths
+
+
+@dataclass(frozen=True)
+class Summary:
+    """One account folder, as `job-pipeline accounts` lists it."""
+
+    folder: Path
+    identity: str  # "" when its account.json is missing or unreadable
+    jobs: int | None  # None: no database, or one that can't be read
+    last_active: datetime | None  # the newest file in it; None: it has none
+
+
+def _recorded(folder: Path) -> str:
+    try:
+        data = json.loads((folder / ACCOUNT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    name = data.get("identity") if isinstance(data, dict) else None
+    return name.strip() if isinstance(name, str) else ""
+
+
+def _last_active(folder: Path) -> datetime | None:
+    """When a file in the folder last changed, leaving out the browser profile, which the
+    browser writes to on its own."""
+    newest = None
+    skip = folder / "browser-profile"
+    for path in folder.rglob("*"):
+        if path == skip or skip in path.parents or not path.is_file():
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        newest = mtime if newest is None else max(newest, mtime)
+    return None if newest is None else datetime.fromtimestamp(newest)
+
+
+def listing(profiles: Path) -> list[Summary]:
+    """Every account folder under profiles, the most recently active first."""
+    profiles = Path(profiles)
+    if not profiles.is_dir():
+        return []
+    rows = []
+    for folder in sorted(p for p in profiles.iterdir() if p.is_dir()):
+        db = folder / "jobs.db"
+        try:
+            jobs = _job_count(db) if db.is_file() else None
+        except (DBError, sqlite3.Error):
+            jobs = None
+        rows.append(Summary(folder, _recorded(folder), jobs, _last_active(folder)))
+    return sorted(rows, key=lambda r: r.last_active or datetime.min, reverse=True)
 
 
 @dataclass(frozen=True)
