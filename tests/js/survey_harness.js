@@ -1,0 +1,131 @@
+// Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
+// the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
+//   {script, views: {path: view}, actions: ["submit" | "upload", ...]}
+// `views` maps each API path to what it answers ("*" for any other path); "upload" picks a file
+// on the shown file question.
+"use strict";
+
+const vm = require("node:vm");
+
+class Node {
+  constructor(tag) {
+    this.tag = tag;
+    this.attrs = {};
+    this.children = [];
+    this.listeners = {};
+    this.textContent = "";
+    this.className = "";
+    this.style = {};
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.files = [];
+    this.classList = { add() {}, remove() {} };
+    this.scrollTop = 0;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = v;
+    if (k === "hidden") this.hidden = true;
+    if (k === "disabled") this.disabled = true;
+  }
+  getAttribute(k) {
+    return this.attrs[k];
+  }
+  addEventListener(type, fn) {
+    (this.listeners[type] ||= []).push(fn);
+  }
+  append(...kids) {
+    this.children.push(...kids);
+  }
+  replaceChildren(...kids) {
+    this.children = kids;
+  }
+  focus() {}
+  *walk() {
+    yield this;
+    for (const c of this.children) if (c instanceof Node) yield* c.walk();
+  }
+}
+
+const root = new Node("body");
+for (const id of ["survey-bar", "survey-count", "setup-count", "survey-stage", "survey"]) {
+  const n = new Node("div");
+  n.attrs.id = id;
+  root.append(n);
+}
+root.children[0].append(new Node("span"));
+
+function find(sel) {
+  const [id, child] = sel.replace(/^#/, "").split(" ");
+  for (const n of root.walk()) {
+    if (n.attrs.id === id) return child ? n.children.find((c) => c.tag === child) : n;
+  }
+  return null;
+}
+
+function el(tag, props = {}, ...children) {
+  const node = new Node(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) node.append(c);
+  return node;
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+async function main() {
+  let input = "";
+  for await (const chunk of process.stdin) input += chunk;
+  const { script, views, actions } = JSON.parse(input);
+  const calls = [];
+  let scans = 0;
+  const fetch = async (path, opts = {}) => {
+    calls.push({ path, method: opts.method || "GET" });
+    const view = path in views ? views[path] : views["*"];
+    return { ok: true, json: async () => view };
+  };
+  const api = async (path, body) => {
+    const resp = await fetch(path, body === undefined ? {} : { method: "POST" });
+    return resp.json();
+  };
+  const window = { jobPipeline: { scanSelected: async () => void scans++ } };
+  vm.runInNewContext(script, {
+    window,
+    document: { querySelector: find },
+    $: find,
+    el,
+    api,
+    fetch,
+    TOKEN: "t",
+    setTimeout,
+    clearTimeout,
+    console,
+  });
+  await tick();
+  for (const action of actions) {
+    if (action === "submit") {
+      const form = [...root.walk()].find((n) => n.tag === "form");
+      for (const fn of form.listeners.submit || []) fn({ preventDefault() {} });
+    } else if (action === "upload") {
+      const input = [...root.walk()].find((n) => n.tag === "input" && n.attrs.type === "file");
+      input.files = [{ name: "My CV.docx", size: 1000 }];
+      for (const fn of input.listeners.change || []) fn({});
+    }
+    for (let i = 0; i < 5; i++) await tick();
+  }
+  const error = find("#survey-error");
+  const q = find("#survey-q");
+  process.stdout.write(
+    JSON.stringify({ error: error ? error.textContent : null, question: q ? q.textContent : null, calls, scans }),
+  );
+}
+
+main().catch((e) => {
+  process.stderr.write(String(e && e.stack ? e.stack : e));
+  process.exit(1);
+});

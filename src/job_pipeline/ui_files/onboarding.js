@@ -961,11 +961,12 @@
     refreshNext();
     showStepError("");
     try {
+      // A file screen's save() answers null (its upload already saved it), so ask survey, not view.
       const view = survey.screen.save
         ? await survey.screen.save()
         : await api("/api/onboarding/answer", { step: step.id, value: survey.screen.value() });
       applyView(view);
-      if (view.complete && !survey.editing && window.jobPipeline) {
+      if (survey.complete && !survey.editing && window.jobPipeline) {
         // The company list was already saved, so the server can now run the real scan.  It
         // continues in the background while the summary stays available for review.
         window.jobPipeline.scanSelected().catch(() => {});
