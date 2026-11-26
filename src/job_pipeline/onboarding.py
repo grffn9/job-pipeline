@@ -153,7 +153,12 @@ PRIORITIES = (
 )
 # The survey priorities a prefs rank key measures (prefs.RANK_KEYS). The rest need data per job
 # before they can rank anything.
-PRIORITY_RANK = {"pay": "comp", "location": "location", "benefits": "benefits"}
+PRIORITY_RANK = {
+    "pay": "comp",
+    "location": "location",
+    "benefits": "benefits",
+    "mission": "mission",
+}
 
 
 # The kinds of company the person ranks before the AI drafts their company list.
@@ -421,6 +426,19 @@ STEPS: list[dict] = [
         "max": TEXT_LIMIT,
     },
     {
+        "id": "causes",
+        "kind": "text",
+        "label": "Causes",
+        "question": "Which causes do you want your work to serve?",
+        "help": "Optional: the missions you care about, in your own words. When you rank "
+        "Mission and impact, AI judges how well each company fits them.",
+        "placeholder": "e.g. climate and clean energy; public health; education",
+        "max": TEXT_LIMIT,
+        # Asked in turn, but the survey is complete without it: added after people had
+        # finished the survey, it never locks their Jobs and Runs tabs again.
+        "needed": False,
+    },
+    {
         "id": "priorities",
         "kind": "rank",
         "label": "Priorities",
@@ -606,8 +624,9 @@ def validate(step_id: str, value):
 
 
 def next_step(answers: Mapping[str, object]) -> str | None:
-    """The first step not answered yet (a skipped one counts as answered); None when done."""
-    return next((s["id"] for s in STEPS if s["id"] not in answers), None)
+    """The first step not answered yet (a skipped one counts as answered); None when done. A
+    step marked needed False never holds the survey open."""
+    return next((s["id"] for s in STEPS if s["id"] not in answers and s.get("needed", True)), None)
 
 
 # --- what the answers mean for the rest of the pipeline ---
@@ -954,6 +973,7 @@ class Onboarding:
                     "experience",
                     "authorization",
                     "extra",
+                    "causes",
                     "priorities",
                 )
                 if key in answers
@@ -998,8 +1018,10 @@ def prefs_for_answers(
 ) -> Prefs:
     """Overlay survey choices that the current ranker can represent on ``base``.
 
-    The survey has broader priorities than the current data model. Pay, location and benefits
-    map to the ranker's comp, location and benefits keys (PRIORITY_RANK); the established
+    The survey has broader priorities than the current data model. Pay, location, benefits and
+    mission map to the ranker's comp, location, benefits and mission keys (PRIORITY_RANK), and
+    the causes answer becomes the mission prefs the AI judges jobs against (a blank one keeps
+    base's own); the established
     preferences remain as stable fallbacks for priorities the scraper does not yet measure. A
     home in the basics that isn't base's own brings its commute tiers: those drafted around it
     (commute), else just the home.
@@ -1017,11 +1039,15 @@ def prefs_for_answers(
     wanted = frozenset(
         key for w in (picked if isinstance(picked, list) else []) if (key := workplace_key(str(w)))
     )
+    causes = answers.get("causes")
     return replace(
         _commute_around(base, place, commute),
         home=place or base.home,
         rank=rank,
         workplace=wanted or base.workplace,
+        mission=" ".join(causes.split())
+        if isinstance(causes, str) and causes.strip()
+        else base.mission,
     )
 
 

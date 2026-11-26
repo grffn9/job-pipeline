@@ -25,6 +25,7 @@ ORDER = [
     "experience",
     "authorization",
     "extra",
+    "causes",
     "priorities",
 ]
 
@@ -281,6 +282,7 @@ ANSWERS = {  # a valid answer to every step that isn't an upload
     "experience": "entry",
     "authorization": {"authorized": True, "sponsorship": False},
     "extra": "",
+    "causes": "Climate and clean energy",
     "priorities": PRIORITY_ORDER,
 }
 
@@ -353,7 +355,7 @@ def test_uploaded_resume_is_made_available_to_the_packet_builder(tmp_path):
 def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde", "effort")),
-        {"priorities": ["pay", "location", "mission"], "personal": BASICS},
+        {"priorities": ["pay", "location", "growth"], "personal": BASICS},
     )
     assert prefs.rank == ("comp", "location", "fde", "effort")
     assert prefs.home == "Boston, MA"
@@ -362,11 +364,51 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
 def test_survey_benefits_priority_ranks_by_the_benefits_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["mission", "benefits", "pay"], "personal": BASICS},
+        {"priorities": ["growth", "benefits", "pay"], "personal": BASICS},
     )
     assert prefs.rank == ("benefits", "comp", "fde")
     assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
     assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
+
+
+def test_survey_mission_priority_ranks_by_the_mission_key_with_the_causes_given():
+    answers = {
+        "priorities": ["mission", "pay", "growth"],
+        "causes": "Climate; public health",
+        "personal": BASICS,
+    }
+    prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), answers)
+    assert prefs.rank == ("mission", "comp", "fde")
+    assert prefs.mission == "Climate; public health"
+    assert onboarding.PRIORITY_RANK["mission"] == "mission"
+
+
+def test_no_causes_answer_keeps_the_causes_prefs_already_has():
+    base = Prefs(mission="education")
+    assert onboarding.prefs_for_answers(base, {"causes": ""}).mission == "education"
+    assert onboarding.prefs_for_answers(base, {}).mission == "education"
+    assert onboarding.prefs_for_answers(Prefs(), {"causes": "  oceans "}).mission == "oceans"
+
+
+def test_the_causes_question_is_optional_free_text_asked_before_the_priorities():
+    spec = onboarding.step("causes")
+    assert spec["kind"] == "text" and spec.get("needed") is False
+    assert "mission" in spec["help"].lower() or "Mission" in spec["help"]
+    assert onboarding.validate("causes", "  climate, public health ") == "climate, public health"
+    assert onboarding.validate("causes", "") == ""
+
+
+def test_a_survey_finished_before_the_causes_question_stays_complete(tmp_path):
+    store = Onboarding(tmp_path)
+    for step_id, value in ANSWERS.items():
+        if step_id != "causes":
+            store.answer(step_id, value)
+    store.save_file("resume", "My CV.docx", DOCX)
+    store.skip("cover_letter")
+    view = store.view()
+    assert "causes" not in view["answers"]
+    assert view["next"] is None and view["complete"] is True
+    assert "Mission and impact" not in view["unused_priorities"]
 
 
 ARDEN = Prefs(
@@ -740,9 +782,8 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
         "Team and culture",
         "Career growth",
         "Work-life balance",
-        "Mission and impact",
         "Job security",
-    ]  # fmt: skip: benefits ranks by the benefits key
+    ]  # fmt: skip: benefits and mission rank by their own keys
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):

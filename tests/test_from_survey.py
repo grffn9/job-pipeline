@@ -46,7 +46,13 @@ def test_a_new_prefs_file_gets_the_home_commute_and_rank_from_the_survey(files):
     assert prefs in result.written
     p = load_prefs(prefs)
     assert p.home == "Boston, MA"
-    assert p.rank == ("comp", "benefits", "location", "fde")  # in the survey order, then as today
+    assert p.rank == (
+        "comp",
+        "benefits",
+        "location",
+        "mission",
+        "fde",
+    )  # survey order, then today's
     assert p.commute == (
         ("A", ("Boston, MA", "Cambridge, MA")), ("B", ("Lowell, MA",))
     )  # fmt: skip
@@ -56,7 +62,7 @@ def test_a_new_prefs_file_gets_the_home_commute_and_rank_from_the_survey(files):
 def test_priorities_with_no_rank_key_are_listed_as_not_used_yet(files):
     result = sync(files)
     assert result.unused == [
-        "Career growth", "Work-life balance", "Mission and impact", "Job security",
+        "Career growth", "Work-life balance", "Job security",
         "Team and culture",
     ]  # fmt: skip
     store, _, _ = files
@@ -110,7 +116,7 @@ def test_existing_prefs_keep_their_other_keys_and_comments(files):
     text = prefs.read_text(encoding="utf-8")
     assert "# my prefs" in text and "# no active-clearance jobs" in text
     p = load_prefs(prefs)
-    assert p.rank == ("comp", "benefits", "location", "fde", "effort")
+    assert p.rank == ("comp", "benefits", "location", "mission", "fde", "effort")
     assert p.drop_active_clearance is True
 
 
@@ -178,7 +184,7 @@ def test_values_the_survey_wrote_are_updated_when_the_answers_change(files):
     result = sync(files)
     assert result.conflicts == [] and sorted(result.written) == sorted([prefs, person])
     p = load_prefs(prefs)
-    assert (p.home, p.rank) == ("Austin, TX", ("location", "comp", "benefits", "fde"))
+    assert (p.home, p.rank) == ("Austin, TX", ("location", "comp", "benefits", "mission", "fde"))
     assert p.commute == (("A", ("Austin, TX",)),)
     assert applicant.load(person).email == "a@b.co"
 
@@ -292,3 +298,24 @@ def test_workplace_and_relocate_the_survey_wrote_follow_new_answers(files):
     assert result.conflicts == []
     assert load_prefs(prefs).workplace == frozenset({"hybrid", "onsite"})
     assert applicant.load(person).relocate is False
+
+
+def test_the_causes_answer_becomes_the_prefs_mission(files):
+    store, prefs, _ = files
+    store.answer("causes", "Climate; public health")
+    result = sync(files)
+    assert changes(result, prefs)["mission"] == (None, "Climate; public health")
+    p = load_prefs(prefs)
+    assert p.mission == "Climate; public health" and "mission" in p.rank
+    store.answer("causes", "Education")  # a later answer the survey wrote replaces it
+    sync(files)
+    assert load_prefs(prefs).mission == "Education"
+
+
+def test_causes_the_person_wrote_into_prefs_are_a_conflict(files):
+    store, prefs, _ = files
+    prefs.write_text("mission: oceans\n", encoding="utf-8")
+    store.answer("causes", "Climate")
+    result = sync(files)
+    assert [c.key for c in result.conflicts] == ["mission"] and result.held == [prefs]
+    assert load_prefs(prefs).mission == "oceans"
