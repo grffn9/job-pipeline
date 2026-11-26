@@ -17,7 +17,9 @@ from .prefs import WORKPLACES, Prefs, workplace_key
 @dataclass(frozen=True)
 class Place:
     """One place from a location string. region is the 2-letter state for US places, a
-    province/state name elsewhere, or a world area such as "EMEA"; country is ISO2 or ""."""
+    province/state name elsewhere, or a world area such as "EMEA"; country is ISO2 or "".
+    remote/hybrid/onsite are the ways of working its text marks ("Remote - US", "Boston, MA
+    (On-site)"); none set means the text doesn't say."""
 
     raw: str
     city: str = ""
@@ -25,6 +27,7 @@ class Place:
     country: str = ""
     remote: bool = False
     hybrid: bool = False
+    onsite: bool = False
 
 
 def _key(text: str) -> str:
@@ -361,23 +364,31 @@ _REMOTE_RE = re.compile(
     r"\b(?:fully[- ])?remote(?:[- ](?:friendly|first|only|eligible|optional))?\b", re.I
 )
 _HYBRID_RE = re.compile(r"\bhybrid\b", re.I)
+_ONSITE_RE = re.compile(r"\b(?:on[- ]?site|in[- ]office)\b", re.I)
+_MARKERS = (("remote", _REMOTE_RE), ("hybrid", _HYBRID_RE), ("onsite", _ONSITE_RE))
 _DC_RE = re.compile(r"\bD\.\s?C\b\.?")
 _ONLY_RE = re.compile(r"\s+only$", re.I)  # "Remote (UK only)"
+
+
+def _strip_markers(text: str, marks: set[str]) -> str:
+    """text without its remote/hybrid/onsite markers, adding each one found to marks."""
+    for name, pattern in _MARKERS:
+        if pattern.search(text):
+            marks.add(name)
+            text = pattern.sub(" ", text)
+    return text
 
 
 def _parse_part(text: str) -> list[Place]:
     """One place (or several, for "Remote (MA, NH, ME)") from a part with no separators."""
     raw = text.strip()
-    remote = hybrid = False
+    marks: set[str] = set()
     extra: list[str] = []  # place words found inside parentheses
     states: list[str] = []  # "(MA, NH, ME)": a list of states only
 
     def paren(m: re.Match[str]) -> str:
-        nonlocal remote, hybrid, states
-        inner = m.group(1)
-        remote = remote or bool(_REMOTE_RE.search(inner))
-        hybrid = hybrid or bool(_HYBRID_RE.search(inner))
-        inner = _HYBRID_RE.sub(" ", _REMOTE_RE.sub(" ", inner))
+        nonlocal states
+        inner = _strip_markers(m.group(1), marks)
         pieces = [_ONLY_RE.sub("", p).strip() for p in inner.split(",") if p.strip()]
         if pieces and all(p in _US_STATES for p in pieces):
             states = pieces
@@ -385,17 +396,14 @@ def _parse_part(text: str) -> list[Place]:
             extra.extend(p for p in pieces if _known_whole(p) and _key(p) not in _US_CITIES)
         return " "
 
-    body = _PAREN_RE.sub(paren, _DC_RE.sub("DC", raw))
-    if _REMOTE_RE.search(body):
-        remote, body = True, _REMOTE_RE.sub(" ", body)
-    if _HYBRID_RE.search(body):
-        hybrid, body = True, _HYBRID_RE.sub(" ", body)
+    body = _strip_markers(_PAREN_RE.sub(paren, _DC_RE.sub("DC", raw)), marks)
+    flags = {name: name in marks for name, _ in _MARKERS}
     if _PLACEHOLDER_RE.match(body.strip()):  # Workday "2 Locations": nothing known
-        return [Place(raw, remote=remote, hybrid=hybrid)]
+        return [Place(raw, **flags)]
     city, region, country = _resolve(_components(body) + extra)
     if states and not city and not region and country in ("", "US"):
-        return [Place(raw, "", st, "US", remote, hybrid) for st in states]
-    return [Place(raw, city, region, country, remote, hybrid)]
+        return [Place(raw, "", st, "US", **flags) for st in states]
+    return [Place(raw, city, region, country, **flags)]
 
 
 _SEGMENT_SPLIT_RE = re.compile(r"\s*[;|/]\s*")
@@ -405,7 +413,7 @@ _ADDRESS_RE = re.compile(r"\s*~[^;|]*")  # Oracle "CITY ~ 1000 Blvd Marie-Victor
 
 def _parse_alternatives(segment: str) -> list[Place]:
     """Alternatives joined by " or "/" and". A bare city takes the state/country of the last
-    one ("Taipei or Hsinchu, Taiwan"), and a remote/hybrid marker on any applies to all."""
+    one ("Taipei or Hsinchu, Taiwan"), and a workplace marker on any applies to all."""
     groups = [_parse_part(p) for p in _OR_SPLIT_RE.split(segment) if p.strip()]
     if len(groups) < 2:
         return groups[0] if groups else []
@@ -420,11 +428,10 @@ def _parse_alternatives(segment: str) -> list[Place]:
                 p = replace(p, country=last.country)
             places.append(p)
     places += groups[-1]
-    remote = any(p.remote for p in places)
-    hybrid = any(p.hybrid for p in places)
+    flags = {name: any(getattr(p, name) for p in places) for name, _ in _MARKERS}
     # Only an alternative with no marker of its own takes the others' marker, so
     # "Boston, MA (hybrid) or remote" keeps a remote alternative.
-    return [p if p.remote or p.hybrid else replace(p, remote=remote, hybrid=hybrid) for p in places]
+    return [p if p.remote or p.hybrid or p.onsite else replace(p, **flags) for p in places]
 
 
 def parse(text: str) -> list[Place]:
@@ -565,10 +572,12 @@ class _Scale:
 
 def _workplaces(p: Place, mode: str) -> set[str]:
     """The ways of working a place is known to offer: the structured mode, else its text's
-    remote/hybrid markers (none: unknown)."""
+    remote/hybrid/onsite markers (none: unknown). Hybrid work is partly onsite, so a hybrid
+    mark outranks an onsite one."""
     if mode:
         return {mode}
-    return {w for w, on in (("remote", p.remote), ("hybrid", p.hybrid)) if on}
+    onsite = p.onsite and not p.hybrid
+    return {w for w, on in (("remote", p.remote), ("hybrid", p.hybrid), ("onsite", onsite)) if on}
 
 
 def _drop_reason(prefs: Prefs, excluded: list[tuple[str, str]]) -> str:
@@ -615,7 +624,7 @@ def judge(
     for loc in locations:
         for p in parse(loc):
             if mode:
-                p = replace(p, remote=mode == "remote", hybrid=mode == "hybrid")
+                p = replace(p, **{name: mode == name for name, _ in _MARKERS})
             if fill and not p.country:
                 p = replace(p, country=fill)
             offered = _workplaces(p, mode)
