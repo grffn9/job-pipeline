@@ -224,6 +224,10 @@ def account_archive(
 
 Launch = Callable[[list[str], Path], int]  # (job-pipeline arguments, log file) -> exit code
 LOG_TAIL = 64_000  # characters of a run's output the page shows
+# What the page is told when a file can't be read or written: the error itself, which names
+# the server's folders, goes to the server log only.
+FILE_TROUBLE = "the server couldn't read or write your files"
+RUN_FIELDS = ("id", "ids", "state", "code", "error", "started", "ended")  # a run as shown
 
 
 class Conflict(Exception):
@@ -422,8 +426,9 @@ class Runs:
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             code = self._launch(run["args"], log)
-        except Exception as e:  # noqa: BLE001 - shown on the page; the server keeps going
-            error = f"couldn't run job-pipeline: {e}"
+        except Exception:  # noqa: BLE001 - the server keeps going; the reason goes to its log
+            logging.getLogger(__name__).exception("couldn't start apply run %s", run["id"])
+            error = "couldn't run job-pipeline"
         if self.usage:
             self.usage.ended("apply", logged, code)
         with self._lock:
@@ -433,7 +438,8 @@ class Runs:
 
     @staticmethod
     def _view(run: dict) -> dict:
-        view = dict(run, log=str(run["log"]) if run["log"] else None)
+        """The run as the page sees it: never its command line or log file's path."""
+        view = {k: run[k] for k in RUN_FIELDS}
         output = ""
         if run["log"] is not None:
             try:
@@ -509,8 +515,9 @@ class ScanRun:
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             code = self._launch(args, log)
-        except Exception as e:  # noqa: BLE001
-            error = f"couldn't run scan: {e}"
+        except Exception:  # noqa: BLE001 - the reason goes to the server log
+            logging.getLogger(__name__).exception("couldn't start scan")
+            error = "couldn't run scan"
         if self.usage:
             self.usage.ended("scan", logged, code)
         with self._lock:
@@ -620,9 +627,10 @@ class Workspace:
                 self.onboarding, self.prefs_path, self.applicant_path, force=force
             )
             synced = outcome.view() | {"error": ""}
-        except (ValueError, OSError) as e:  # a file that can't be read: shown, nothing written
+        except (ValueError, OSError):  # a file that can't be read: nothing written
+            logging.getLogger(__name__).exception("couldn't update the profile from the survey")
             synced = {"written": [], "held": [], "changes": [], "notes": [],
-                      "unused": [], "error": f"couldn't update your preferences: {e}"}  # fmt: skip
+                      "unused": [], "error": "couldn't update your preferences"}  # fmt: skip
         return view | {"profile_sync": synced}
 
 
@@ -793,7 +801,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
         except accounts.CredentialError as e:
             self._json({"error": str(e)}, HTTPStatus.CONFLICT)
-        except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
+        except OSError:  # its text names the file, and so the server's folders
+            logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
+            self._json({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except (DBError, PrefsError, survey.OnboardingError) as e:
             self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _get(self, path: str) -> None:

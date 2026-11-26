@@ -212,6 +212,22 @@ class FakeLaunch:
         return self.codes.pop(0) if self.codes else 0
 
 
+def server_paths(data, root: Path) -> list[str]:
+    """Every string in an API answer that names a file under root, the server's folders. A run's
+    "output" is left out: it is the log's own text (FakeLaunch writes its arguments there)."""
+    if isinstance(data, dict):
+        return [s for k, v in data.items() if k != "output" for s in server_paths(v, root)]
+    if isinstance(data, list):
+        return [s for v in data for s in server_paths(v, root)]
+    return [data] if isinstance(data, str) and str(root) in data else []
+
+
+def logged_file(caplog) -> str:
+    """The file named by the error the server logged last (with its traceback)."""
+    errors = [r.exc_info[1] for r in caplog.records if r.exc_info]
+    return errors[-1].filename
+
+
 class FakeSuggest:
     """Stands in for the AI step that suggests companies: records what it was asked, and
     answers with companies or raises error."""
@@ -306,7 +322,17 @@ def test_runs_report_their_output_and_whether_they_failed(tmp_path):
     assert oldest["output"] == "ran apply 3\n"
     assert (newest["state"], newest["code"]) == ("failed", 1)
     assert newest["started"] <= newest["ended"]
-    assert Path(newest["log"]).parent == tmp_path / "logs"
+    assert sorted(p.suffix for p in (tmp_path / "logs").iterdir()) == [".log", ".log"]
+
+
+def test_a_runs_view_has_no_command_line_or_log_path(tmp_path):
+    runs = ui.Runs(FakeLaunch(0), tmp_path / "logs")
+    queued = runs.submit([3], ["apply", "3", "--db", str(tmp_path / "jobs.db")])
+    assert runs.wait_idle(10)
+    for view in (queued, runs.snapshot()[0]):
+        assert "args" not in view and "log" not in view
+        assert server_paths(view, tmp_path) == []
+    assert runs.snapshot()[0]["output"].startswith("ran apply 3")
 
 
 def test_a_job_already_queued_or_running_is_not_queued_again(tmp_path):
@@ -322,16 +348,32 @@ def test_a_job_already_queued_or_running_is_not_queued_again(tmp_path):
     assert len(launch.calls) == 2
 
 
-def test_a_run_that_cannot_start_fails_with_the_reason(tmp_path):
+def missing_program(tmp_path):
     def broken(args, log):
-        raise OSError("no such program")
+        raise FileNotFoundError(2, "No such file or directory", str(tmp_path / "bin" / "jp"))
 
-    runs = ui.Runs(broken, tmp_path / "logs")
+    return broken
+
+
+def test_a_run_that_cannot_start_fails_and_logs_the_reason_for_the_server(tmp_path, caplog):
+    runs = ui.Runs(missing_program(tmp_path), tmp_path / "logs")
     runs.submit([3], ["apply", "3"])
     assert runs.wait_idle(10)
     run = runs.snapshot()[0]
     assert run["state"] == "failed" and run["code"] is None
-    assert "no such program" in run["output"]
+    assert run["output"] == run["error"] == "couldn't run job-pipeline"
+    assert server_paths(run, tmp_path) == []
+    assert logged_file(caplog) == str(tmp_path / "bin" / "jp")
+
+
+def test_a_scan_that_cannot_start_fails_and_logs_the_reason_for_the_server(tmp_path, caplog):
+    scan_run = ui.ScanRun(missing_program(tmp_path), tmp_path / "logs", ["scan"])
+    scan_run.start(["Acme"])
+    assert scan_run.wait_idle(10)
+    view = scan_run.snapshot()
+    assert view["state"] == "failed" and view["error"] == "couldn't run scan"
+    assert server_paths(view, tmp_path) == []
+    assert logged_file(caplog) == str(tmp_path / "bin" / "jp")
 
 
 # --- the server's limits: agent processes at once, the usage log, the daily apply cap ---
@@ -644,6 +686,16 @@ def test_apply_queues_job_pipeline_apply_for_the_jobs_picked(site):
     assert data["runs"][0]["output"] == f"ran {' '.join(args)}\n"
 
 
+def test_the_apply_and_runs_answers_name_no_server_file(site):
+    status, _, queued = post(site, "/api/apply", {"ids": [site.ids.ml]})
+    assert status == 202 and site.ws.runs.wait_idle(10)
+    status, _, data = call(site, "GET", "/api/runs")
+    assert status == 200 and data["runs"]
+    for run in (queued["run"], *data["runs"]):
+        assert "args" not in run and "log" not in run
+    assert server_paths(queued, site.tmp_path) == server_paths(data, site.tmp_path) == []
+
+
 def test_apply_needs_the_pages_token_and_origin(site):
     body = {"ids": [site.ids.ml]}
     assert call(site, "POST", "/api/apply", body)[0] == 403  # no token
@@ -834,6 +886,26 @@ def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     status, _, view = call(site, "GET", "/api/scan")
     assert status == 200 and view["state"] == "done"
     assert view["companies"] == ["Fidelity", "Vanguard"]
+    assert "args" not in view and "log" not in view
+    assert server_paths(run, site.tmp_path) == server_paths(view, site.tmp_path) == []
+
+
+def test_the_survey_answer_names_no_server_folder(site):
+    status, _, view = call(site, "GET", "/api/onboarding")
+    assert status == 200 and "folder" not in view
+    _, _, saved = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert "folder" not in saved
+    assert server_paths(view, site.tmp_path) == server_paths(saved, site.tmp_path) == []
+
+
+def test_a_file_error_answers_a_plain_message_and_logs_the_path(site, caplog):
+    def unreadable():
+        raise PermissionError(13, "Permission denied", str(site.tmp_path / "prefs.yaml"))
+
+    site.ws.prefs = unreadable
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and body["error"] == ui.FILE_TROUBLE
+    assert logged_file(caplog) == str(site.tmp_path / "prefs.yaml")
 
 
 def test_apply_refuses_a_job_already_queued(site):
@@ -2612,6 +2684,17 @@ def test_using_the_answers_changes_only_the_signed_in_accounts_files(accounts_si
     assert status == 200 and view["profile_sync"]["written"] == ["prefs.yaml"]
     assert "Boston, MA" in paths["a@example.com"].read_text(encoding="utf-8")
     assert paths["b@example.com"].read_text(encoding="utf-8") == "home: Arden, ME\n"
+
+
+def test_a_failed_profile_sync_shows_a_plain_message_and_logs_the_error(site, caplog):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.prefs_path.mkdir()  # a folder where the prefs file goes: it can't be read
+    set_up_profile(site)
+    view = site.ws.sync_profile(site.ws.onboarding.view())
+    synced = view["profile_sync"]
+    assert synced["error"] == "couldn't update your preferences" and synced["written"] == []
+    assert server_paths(view, site.tmp_path) == []
+    assert "prefs.yaml" in caplog.text
 
 
 def test_an_unfinished_survey_writes_no_prefs(site):

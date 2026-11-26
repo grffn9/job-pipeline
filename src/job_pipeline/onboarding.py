@@ -854,7 +854,7 @@ class Onboarding:
 
     def _shown(self, data: dict) -> dict:
         drafted = _letter_skipped(data["answers"]) and self._letter(data["answers"]) is not None
-        return self._view(data) | {"folder": str(self.folder), "letter_drafted": drafted}
+        return self._view(data) | {"letter_drafted": drafted}
 
     def view(self) -> dict:
         """The survey, every answer so far, the last company suggestions, and the next step."""
