@@ -16,8 +16,19 @@ the untracked `.env` file.
    common name in `ALLOWED_SERVICE_TOKENS`. The client supplies the Access client ID and secret;
    Access returns the same JWT the app verifies.
 
-Set the team issuer to `https://your-team.cloudflareaccess.com`, put every allowed email in both the
-Access policy and `ALLOWED_EMAILS`, and start it:
+`.env.example` is set up for running on your own computer, so the server's `.env` needs these
+instead (`docker-compose.yml` sets `APP_ENV=production` and `APP_HOST` itself, so a leftover
+`APP_ENV=development` or `DEV_AUTH_EMAIL` there has no effect):
+
+```sh
+APP_HOSTNAME=jobs.example.com
+CF_ACCESS_TEAM_DOMAIN=https://your-team.cloudflareaccess.com
+CF_ACCESS_AUD=<the application's AUD tag>
+ALLOWED_EMAILS=<every invited email, comma-separated>
+TUNNEL_TOKEN=<the tunnel token>
+```
+
+Put every allowed email in both the Access policy and `ALLOWED_EMAILS`.
 
 The container has no AI CLI, so the AI steps (company suggestions, job titles, commute tiers,
 scans) use API keys. Put at least one of `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in `.env`;
@@ -26,6 +37,8 @@ those two can search the web, which company suggestions and commute tiers need. 
 the app can use, which are paused and what each account has spent against its budget with
 `docker compose exec app job-pipeline models`. Compose passes
 them to the app; nothing else in `.env` reaches it unless `docker-compose.yml` names it.
+
+Start it:
 
 ```sh
 docker compose up -d
