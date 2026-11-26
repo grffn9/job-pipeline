@@ -396,6 +396,17 @@ class Workspace:
     database: str = ""  # shown on the page
     scan_run: ScanRun | None = None
     ai: bool = True  # whether it may use the server's AI account (accounts.Policy)
+    credential: accounts.Credential | None = None  # its own AI key; None: none can be kept
+    # The AI its survey drafts use on its own key, or None for the server's.
+    own_ai: Callable[[], object | None] = lambda: None
+
+    def own_key(self) -> bool:
+        """Whether it has its own AI key saved, which its runs and drafts then use."""
+        return self.credential is not None and self.credential.saved()
+
+    def may_use_ai(self) -> bool:
+        """Whether it may use AI at all: on its own key, or on the server's AI account."""
+        return self.ai or self.own_key()
 
     def apply_command(self) -> str:
         return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
@@ -425,15 +436,16 @@ class App:
     """What the server works from; `job-pipeline ui` builds it from its flags (tests from fakes)."""
 
     workspace_for: Callable[[dict | None], Workspace]  # the signed-in account's Workspace
-    suggest: Callable[[dict], list[dict]]  # survey.suggest_basis(answers) -> companies
+    # Each AI draft also takes the account's own AI (Workspace.own_ai; None: the server's).
+    suggest: Callable[[dict, object], list[dict]]  # survey.suggest_basis(answers) -> companies
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     hostname: str | None = None
     bind_host: str = HOST
     access: cloudflare_access.Verifier | None = None
     # Job titles for fields with no built-in list: (fields) -> {field: [titles]}.
-    suggest_titles: Callable[[list[str]], dict[str, list[str]]] | None = None
+    suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
-    draft_commute: Callable[[str], dict] | None = None
+    draft_commute: Callable[[str, object], dict] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
     _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
@@ -566,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
         except survey.SurveyError as e:
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+        except accounts.CredentialError as e:
+            self._json({"error": str(e)}, HTTPStatus.CONFLICT)
         except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
             self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -578,7 +592,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(text.encode("utf-8"), kind)
             return
         if path == "/api/auth/me":
-            self._json({"user": self._user(), "authenticated": True, "ai": self._ws().ai})
+            self._json({"user": self._user(), "authenticated": True, "ai": self._ws().may_use_ai()})
         elif path == "/api/jobs":
             self._json(self._jobs())
         elif path == "/api/runs":
@@ -589,6 +603,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
+        elif path == "/api/ai-key":
+            self._json(self._ai_key())
         elif path == "/api/scan":
             scan = self._ws().scan_run
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
@@ -619,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
             "statuses": list(STATUSES),
             "apply_command": ws.apply_command(),
             "database": ws.database,
-            "ai": ws.ai,
+            "ai": ws.may_use_ai(),
         }
 
     def _post(self, path: str) -> None:
@@ -652,6 +668,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._set_status(body))
         elif path == "/api/add":
             self._json(self._add_manual(body), HTTPStatus.CREATED)
+        elif path == "/api/ai-key":
+            self._json(self._save_ai_key(body))
+        elif path == "/api/ai-key/remove":
+            self._json(self._remove_ai_key())
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
 
@@ -676,14 +696,57 @@ class Handler(BaseHTTPRequestHandler):
         return self._ws().onboarding
 
     def _need_ai(self, what: str) -> None:
-        """Refuse what would spend the server's AI account for an account not allowed to."""
-        if not self._ws().ai:
+        """Refuse what would spend the server's AI account for an account not allowed to,
+        unless it has its own key."""
+        ws = self._ws()
+        if not ws.may_use_ai():
             who = accounts.identity(self._user() or {})
+            own = ws.credential is not None and ws.credential.available()
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
                 f"{what} uses the server's AI account, which {who} isn't allowed to use: "
-                f"ask whoever runs this server to add you to {accounts.AI_VAR}",
+                f"ask whoever runs this server to add you to {accounts.AI_VAR}"
+                + (", or save your own Anthropic API key in your Profile" if own else ""),
             )
+
+    # --- the account's own AI key: saved and removed here, never sent back ---
+
+    def _ai_key(self) -> dict:
+        cred = self._ws().credential
+        if cred is None or not cred.available():
+            return {"available": False, "saved": False, "error": ""}
+        error = ""
+        if cred.saved():
+            try:
+                cred.key()
+            except accounts.CredentialError as e:
+                error = str(e)
+        return {"available": True, "saved": cred.saved(), "error": error}
+
+    def _credential(self) -> accounts.Credential:
+        cred = self._ws().credential
+        if cred is None or not cred.available():
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                "this server can't keep your own AI key: ask whoever runs it to set "
+                f"{accounts.SECRET_VAR}",
+            )
+        return cred
+
+    def _save_ai_key(self, body) -> dict:
+        cred = self._credential()
+        key = body.get("key") if isinstance(body, dict) else None
+        if not isinstance(key, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"key": your Anthropic API key}')
+        try:
+            cred.save(key)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key()
+
+    def _remove_ai_key(self) -> dict:
+        self._credential().remove()
+        return self._ai_key()
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -737,6 +800,7 @@ class Handler(BaseHTTPRequestHandler):
         if not basis["fields"] or not basis["titles"]:
             raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
         self._need_ai("Suggesting companies")
+        own_ai = self._ws().own_ai
         key = str(store.folder)
         with self.app._drafting_lock:
             running = (self.app._suggesting.get(key) or {}).get("state") == "running"
@@ -747,7 +811,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def work() -> None:
             try:
-                store.save_suggestions(basis, self.app.suggest(basis))
+                store.save_suggestions(basis, self.app.suggest(basis, own_ai()))
                 result = {"state": "done", "error": ""}
             except Exception as e:  # noqa: BLE001 - shown on the page, which offers Try again
                 result = {"state": "failed", "error": f"couldn't suggest companies: {e}"}
@@ -773,9 +837,10 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, "answer the field question first")
         drafted = store.view()["titles_suggested"]
         missing = [f for f in survey.needs_ai_titles(fields) if f not in drafted]
-        if missing and self.app.suggest_titles is not None and self._ws().ai:
+        ws = self._ws()
+        if missing and self.app.suggest_titles is not None and ws.may_use_ai():
             try:
-                new = self.app.suggest_titles(missing)
+                new = self.app.suggest_titles(missing, ws.own_ai())
             except LLMError as e:
                 # Not 502: Cloudflare swaps an origin's 502 for its own page, hiding the reason.
                 raise _Refused(
@@ -787,7 +852,8 @@ class Handler(BaseHTTPRequestHandler):
     def _draft_commute(self, store: survey.Onboarding) -> None:
         """Draft commute tiers around the basics' home in the background, unless they are
         drafted (or being drafted) for that home already. The jobs table ranks by them."""
-        draft = self.app.draft_commute if self._ws().ai else None
+        ws = self._ws()
+        draft = self.app.draft_commute if ws.may_use_ai() else None
         answers = store.answers()
         place = survey.home(answers)
         saved = store.commute() or {}
@@ -802,7 +868,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def work() -> None:
             try:
-                store.save_commute(place, tiers=draft(query))
+                store.save_commute(place, tiers=draft(query, ws.own_ai()))
             except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
                 store.save_commute(place, error=str(e) or type(e).__name__)
             finally:
