@@ -1116,7 +1116,7 @@ def cmd_models(args) -> int:
     rows = r.status()
     width = max(len(row["id"]) for row in rows)
     for row in rows:
-        state = "ready" if row["ready"] else row["why"]
+        state = row["why"] or "ready"
         budgets = f"  [{'; '.join(row['budgets'])}]" if row["budgets"] else ""
         _print(f"{'+' if row['ready'] else '-'} {row['id']:<{width}}  {state}{budgets}")
     deciders = [d.id for d in r.deciders if not d.missing()]

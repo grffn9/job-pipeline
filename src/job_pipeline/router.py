@@ -6,9 +6,9 @@ task needs it, not sandboxed for pasted text) and scores the rest on skill, pric
 A decision model (TypeSafe Jev on OpenRouter's Decisions API, by default) then picks one from
 the top of that list; if no decision model answers, the top score runs. A failure moves the
 task to the next. An account that hits a rate or usage limit is paused (until the provider's
-reset time, else an hour), and one over a budget you set is skipped, both recorded in the
-shared ai_usage ledger. `--llm auto` and the ui use it; an explicit `--llm copilot,claude`
-still runs llm.Chain.
+reset time, else an hour; a limit hit while searching pauses only its web calls), and one over
+a budget you set is skipped, both recorded in the shared ai_usage ledger. `--llm auto` and the
+ui use it; an explicit `--llm copilot,claude` still runs llm.Chain.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ AUTO = "auto"
 CONFIG = Path(__file__).with_name("ai_models.yaml")
 ENV_VAR = re.compile(r"\$\{(\w+)(?::-([^}]*))?\}")
 SHORTLIST = 8  # top-scored candidates a decision model chooses between
+WEB_PAUSE = "+web"  # ledger pause keys for a limit hit while searching the web
 EXCERPT_CHARS = 1500  # of the prompt a decision model reads
 CUT = "\n[...]\n"
 COST_TEXT = {"subscription": "included in a subscription", "free": "free"}
@@ -291,14 +292,23 @@ class Router:
 
     # --- pauses and budgets
 
-    def _pause_key(self, b: BackendSpec) -> str:
-        return f"{b.account}/{b.model}" if b.account in self.model_scoped else b.account
+    def _pause_key(self, b: BackendSpec, web: bool = False) -> str:
+        key = f"{b.account}/{b.model}" if b.account in self.model_scoped else b.account
+        return key + WEB_PAUSE if web else key
 
-    def blocked(self, b: BackendSpec) -> str:
-        """Why this backend's account is resting (paused, or over a budget you set), or ""."""
-        for key in {b.account, self._pause_key(b)}:
+    def blocked(self, b: BackendSpec, web: bool = False) -> str:
+        """Why this backend's account is resting for this kind of call (paused, or over a
+        budget you set), or "". A limit hit while searching the web pauses only web calls:
+        search can have its own quota (Gemini's free tier has none), and a plain call that
+        then hits a limit pauses the rest itself."""
+        keys = {b.account, self._pause_key(b)}
+        if web:
+            keys |= {k + WEB_PAUSE for k in keys}
+        for key in sorted(keys):
             if pause := self.ledger.paused(key):
-                return f"paused until {when(pause['until'])} ({pause.get('reason', 'a limit')})"
+                what = "web search paused" if key.endswith(WEB_PAUSE) else "paused"
+                reason = pause.get("reason", "a limit")
+                return f"{what} until {when(pause['until'])} ({reason})"
         for cap in self.limits.get(b.account, ()):
             spent = self.ledger.spent(b.account, cap.seconds)
             if spent >= cap.usd:
@@ -312,8 +322,8 @@ class Router:
             with self._lock:
                 self.spent += usd
 
-    def _rest(self, b: BackendSpec, error: LimitError) -> None:
-        self.ledger.pause(self._pause_key(b), error.retry_after, str(error))
+    def _rest(self, b: BackendSpec, error: LimitError, web: bool = False) -> None:
+        self.ledger.pause(self._pause_key(b, web), error.retry_after, str(error))
 
     def _task(self, task: str | None, web: bool) -> Task:
         if task is None:
@@ -336,7 +346,7 @@ class Router:
             and (b.sandboxed or not t.untrusted)
             and b.id not in self._missing
             and not b.missing()
-            and not self.blocked(b)
+            and not self.blocked(b, t.web)
         ]
         order = {b.id: i for i, b in enumerate(self.backends)}
         return sorted(able, key=lambda b: (-b.score(t), order[b.id]))
@@ -348,7 +358,7 @@ class Router:
             for b in self.backends
             if t.name in b.skills and (b.web or not t.web) and (b.sandboxed or not t.untrusted)
         ]
-        resting = [(b, why) for b in fits if not b.missing() and (why := self.blocked(b))]
+        resting = [(b, why) for b in fits if not b.missing() and (why := self.blocked(b, t.web))]
         if resting:
             shown = "; ".join(f"{b.label} {why}" for b, why in resting[:4])
             return LLMError(f"no AI model can do {t.name} right now: {shown}")
@@ -449,7 +459,7 @@ class Router:
         errors: list[str] = []
         failed = 0
         for b in ranked:
-            if b is not ranked[0] and (why := self.blocked(b)):  # paused since the ranking
+            if b is not ranked[0] and (why := self.blocked(b, t.web)):  # paused since ranking
                 errors.append(f"{b.label}: {why}")
                 continue
             with self._lock:
@@ -465,7 +475,7 @@ class Router:
                     if isinstance(e, MissingError):
                         self._missing.add(b.id)
                 if isinstance(e, LimitError):
-                    self._rest(b, e)
+                    self._rest(b, e, t.web)
                 errors.append(f"{b.label}: {e}")
                 if not isinstance(e, LimitError | MissingError):
                     failed += 1
@@ -488,11 +498,14 @@ class Router:
         rows = []
         for b in self.backends:
             why = b.missing() or self.blocked(b)
+            ready = not why
+            if ready and b.web and (web := self.blocked(b, web=True)):
+                why = f"ready, but {web}"  # plain calls still run
             budgets = [
                 f"${self.ledger.spent(b.account, cap.seconds):.2f} of ${cap.usd:g} per {cap.window}"
                 for cap in self.limits.get(b.account, ())
             ]
-            rows.append({"id": b.id, "label": b.label, "ready": not why, "why": why,
+            rows.append({"id": b.id, "label": b.label, "ready": ready, "why": why,
                          "budgets": budgets})  # fmt: skip
         return rows
 
