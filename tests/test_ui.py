@@ -13,7 +13,7 @@ import pytest
 from job_pipeline import accounts, ai_usage, apply, boards, cli, llm, onboarding, scan, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
-from job_pipeline.prefs import Prefs
+from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.sources import Source
 
 SECRET = "u0ROuRSRJKBDyfD0kfXzb6k3yVxkFyTA3B8D7RKyQ4M="  # a Fernet key, made for these tests
@@ -907,6 +907,76 @@ def test_a_file_error_answers_a_plain_message_and_logs_the_path(site, caplog):
     status, _, body = call(site, "GET", "/api/jobs")
     assert status == 500 and body["error"] == ui.FILE_TROUBLE
     assert logged_file(caplog) == str(site.tmp_path / "prefs.yaml")
+
+
+def test_a_broken_job_database_answers_without_its_path_and_logs_it(site, caplog):
+    site.db_path.write_bytes(b"not a database " * 100)
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and "jobs.db" in body["error"]
+    assert server_paths(body, site.tmp_path) == []
+    assert str(site.db_path) in caplog.text
+
+
+def test_unreadable_prefs_answer_without_their_path_and_log_it(site, caplog):
+    path = site.tmp_path / "prefs.yaml"
+    path.mkdir()  # a folder where the prefs file goes: it can't be read
+    site.ws.prefs = lambda: load_prefs(path)
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and body["error"].startswith("Can't read prefs.yaml")
+    assert server_paths(body, site.tmp_path) == []
+    assert str(path) in caplog.text
+
+
+def test_a_bad_prefs_value_keeps_its_wording(site):
+    path = site.tmp_path / "prefs.yaml"
+    path.write_text("rank: [nope]\n", encoding="utf-8")
+    site.ws.prefs = lambda: load_prefs(path)
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and "unknown key 'nope'" in body["error"]
+    assert server_paths(body, site.tmp_path) == []
+
+
+def test_unreadable_survey_answers_answer_without_their_path_and_log_it(site, caplog):
+    site.onboarding.mkdir(parents=True, exist_ok=True)
+    (site.onboarding / "answers.json").write_text("{not json", encoding="utf-8")
+    status, _, body = call(site, "GET", "/api/onboarding")
+    assert status == 500 and body["error"].startswith("answers.json can't be read")
+    assert server_paths(body, site.tmp_path) == []
+    assert "answers.json" in caplog.text
+
+
+def test_failed_ai_drafts_show_no_server_path_and_log_it(site, caplog):
+    claude = site.tmp_path / "bin" / "claude"
+    error = f"all LLM backends failed: claude: can't run {claude}: not found"
+    site.app.suggest_titles = FakeTitles(error=error)
+    site.app.suggest = FakeSuggest(error=error)
+    site.app.draft_commute = FakeCommute(error=error)
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Space Tech"]})
+    status, _, titles = post(site, "/api/onboarding/titles", {})
+    assert status == 503 and "couldn't suggest job titles" in titles["error"]
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Rocket Engineer"]})
+    _, _, companies = post(site, "/api/onboarding/companies", {})
+    assert companies["state"] == "failed" and "couldn't suggest companies" in companies["error"]
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    commute = call(site, "GET", "/api/onboarding/commute")[2]
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert commute["state"] == "failed" and "all LLM backends failed" in commute["error"]
+    for shown in (titles, companies, commute, view):
+        assert server_paths(shown, site.tmp_path) == []
+    assert caplog.text.count(str(claude)) >= 3  # each one, in full
+
+
+def test_a_commute_error_saved_with_a_path_is_shown_without_it(site):
+    site.app.draft_commute = FakeCommute(error="no backend can browse")
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    answers = site.onboarding / "answers.json"
+    saved = json.loads(answers.read_text(encoding="utf-8"))
+    saved["commute"]["error"] = f"can't run {site.tmp_path / 'bin' / 'claude'}"  # an older draft
+    answers.write_text(json.dumps(saved), encoding="utf-8")
+    commute = call(site, "GET", "/api/onboarding/commute")[2]
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert commute["error"] == view["commute"]["error"] == "can't run claude"
+    assert server_paths(commute, site.tmp_path) == server_paths(view, site.tmp_path) == []
 
 
 def test_apply_refuses_a_job_already_queued(site):

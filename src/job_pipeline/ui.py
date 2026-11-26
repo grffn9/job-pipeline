@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote, unquote
 
-from . import accounts, ai_usage, apply, culture, from_survey, rank, stability, xlsx_io
+from . import accounts, ai_usage, apply, culture, from_survey, rank, redact, stability, xlsx_io
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -820,7 +820,9 @@ class Handler(BaseHTTPRequestHandler):
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
             self._json({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except (DBError, PrefsError, survey.OnboardingError) as e:
-            self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            # its text may name a file: the page gets the name alone, the log the whole error
+            logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
+            self._json({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _get(self, path: str) -> None:
         if path in STATIC:
@@ -1081,7 +1083,9 @@ class Handler(BaseHTTPRequestHandler):
                 store.save_suggestions(basis, self.app.suggest(basis, own_ai()))
                 result = {"state": "done", "error": ""}
             except Exception as e:  # noqa: BLE001 - shown on the page, which offers Try again
-                result = {"state": "failed", "error": f"couldn't suggest companies: {e}"}
+                logging.getLogger(__name__).exception("couldn't suggest companies")
+                why = redact.paths(str(e))
+                result = {"state": "failed", "error": f"couldn't suggest companies: {why}"}
             with self.app._drafting_lock:
                 self.app._suggesting[key] = result
 
@@ -1109,9 +1113,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 new = self.app.suggest_titles(missing, ws.own_ai())
             except LLMError as e:
+                logging.getLogger(__name__).exception("couldn't suggest job titles")
                 # Not 502: Cloudflare swaps an origin's 502 for its own page, hiding the reason.
                 raise _Refused(
-                    HTTPStatus.SERVICE_UNAVAILABLE, f"couldn't suggest job titles: {e}"
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    f"couldn't suggest job titles: {redact.paths(str(e))}",
                 ) from None
             drafted = store.save_titles(new)["titles_suggested"]
         return {"titles": survey.titles_for(fields, drafted), "titles_suggested": drafted}
@@ -1176,7 +1182,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 view = store.save_commute(place, tiers=draft(query, ws.own_ai()))
             except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
-                store.save_commute(place, error=str(e) or type(e).__name__)
+                logging.getLogger(__name__).exception("couldn't draft commute tiers")
+                store.save_commute(place, error=redact.paths(str(e)) or type(e).__name__)
             else:
                 ws.sync_profile(view)  # a finished survey's prefs get the tiers too
             finally:
