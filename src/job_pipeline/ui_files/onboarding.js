@@ -1056,7 +1056,7 @@
     ["The work", ["fields", "titles", "experience", "workplace", "location"]],
     ["Employers", ["company_types", "companies"]],
     ["Documents", ["resume", "cover_letter"]],
-    ["Eligibility and priorities", ["authorization", "priorities", "extra"]],
+    ["Eligibility and priorities", ["authorization", "priorities", "causes", "extra"]],
   ];
   const COMPANIES_SHOWN = 12;
 
