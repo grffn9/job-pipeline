@@ -192,6 +192,7 @@ ALL_ANSWERED = {
     "experience": "entry",
     "authorization": {"authorized": True, "sponsorship": False},
     "extra": "",
+    "causes": "climate and clean energy",
     "priorities": ["pay", "location"],
 }  # fmt: skip
 
@@ -210,7 +211,10 @@ def test_the_summary_groups_every_answer_under_a_heading_in_survey_order():
         ("The work", ["Field", "Job titles", "Experience", "Workplace", "Relocation"]),
         ("Employers", ["Company types", "Companies"]),
         ("Documents", ["Resume", "Cover letter"]),
-        ("Eligibility and priorities", ["Work authorization", "Priorities", "Anything else"]),
+        (
+            "Eligibility and priorities",
+            ["Work authorization", "Priorities", "Causes", "Anything else"],
+        ),
     ]
 
 
