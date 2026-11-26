@@ -30,6 +30,7 @@
     pull: null,
     pullBox: null,
     pullTimer: null,
+    pulledJobs: null, // jobs the pull had saved when last seen: more since means reload the Jobs tab
     commute: null, // the commute tiers around the saved home: {state, home, sizes, error}
     commuteBox: null,
     commuteTimer: null,
@@ -791,13 +792,32 @@
     );
   }
 
+  // The jobs a pull has saved so far: each finished company's matches go straight into the
+  // job database.
+  function pulledJobs(pull) {
+    return (pull.companies || []).reduce((n, c) => n + (Number.isInteger(c.jobs) ? c.jobs : 0), 0);
+  }
+
+  // A newer snapshot of the pull: when it has saved more jobs since the last one, reload the
+  // Jobs tab so they show while the rest of the companies are still being checked. The first
+  // snapshot only sets the count: the Jobs tab loads what was saved before the page opened.
+  function sawPull(pull) {
+    survey.pull = pull;
+    if (pull.error) return;
+    const jobs = pulledJobs(pull);
+    const more = survey.pulledJobs !== null && jobs > survey.pulledJobs;
+    survey.pulledJobs = jobs;
+    if (more && window.jobPipeline && window.jobPipeline.loadJobs) window.jobPipeline.loadJobs().catch(() => {});
+  }
+
+  // Poll a running pull until it ends, on any screen or tab: its panel is redrawn while it is
+  // shown, and the Jobs tab picks up each company's jobs as they are saved.
   function pollPull() {
     clearTimeout(survey.pullTimer);
     if (!survey.pull || survey.pull.state !== "running") return;
     survey.pullTimer = setTimeout(async () => {
-      if (!survey.pullBox || !survey.pullBox.isConnected) return; // left the screen
       try {
-        survey.pull = await api("/api/onboarding/pull");
+        sawPull(await api("/api/onboarding/pull"));
       } catch {
         // the server may be restarting; try again next time
       }
@@ -808,7 +828,7 @@
 
   async function startPull() {
     try {
-      survey.pull = await api("/api/onboarding/pull", {});
+      sawPull(await api("/api/onboarding/pull", {}));
     } catch (e) {
       survey.pull = { state: "error", error: e.message, companies: [] };
     }
@@ -818,7 +838,7 @@
 
   async function showPull() {
     try {
-      survey.pull = await api("/api/onboarding/pull");
+      sawPull(await api("/api/onboarding/pull"));
     } catch (e) {
       survey.pull = { state: "error", error: e.message, companies: [] };
     }
@@ -1244,8 +1264,7 @@
     $("#survey-bar").setAttribute("aria-valuenow", String(pct));
     $("#survey-count").textContent = total ? `${done} of ${total} answered` : "";
     $("#setup-count").textContent = survey.complete || !total ? "" : `${done}/${total}`;
-    clearTimeout(survey.pullTimer);
-    clearTimeout(survey.commuteTimer);
+    clearTimeout(survey.commuteTimer); // a running pull's poll carries on: it feeds the Jobs tab
     survey.pullBox = null;
     survey.commuteBox = null;
     const atSummary = survey.index >= total;

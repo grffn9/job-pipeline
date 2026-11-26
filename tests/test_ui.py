@@ -96,6 +96,22 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert rows[jobs.ids.fde]["similar_to"] is None
 
 
+def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "AI Engineer", "https://a/1", culture=3),
+                Job("Beta", "AI", "https://b/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, Prefs(rank=("culture",)), tmp_path)}
+    assert (got["Acme"]["culture"], got["Acme"]["culture_sort"]) == ("good signs", 3)
+    assert (got["Beta"]["culture"], got["Beta"]["culture_sort"]) == ("", None)  # no signal
+    assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
 def test_job_rows_sort_where_by_how_well_the_place_suits_you(jobs):
     prefs = Prefs(commute=(("A", ("Boston, MA",)),), rank=("location", "fde"))
     rows = {r["id"]: r for r in ui.job_rows(jobs.rows, prefs, jobs.applications)}
@@ -131,7 +147,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    assert set(keys) == set(row) - {"can_apply", "can_open", "pay_sort", "where_sort"}
+    sort_only = {"pay_sort", "where_sort", "culture_sort"}
+    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
 
@@ -759,6 +776,26 @@ def test_only_a_file_listed_in_the_packet_downloads(site, name):
     assert download(site, site.ids.ready, name)[0] == 404
 
 
+def link_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks can't be made here")
+
+
+def test_a_link_in_a_packet_folder_is_neither_listed_nor_downloaded(site, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("someone else's", encoding="utf-8")
+    folder = site.applications / "4_Acme_AI"
+    (folder / "notes.md").write_text("review", encoding="utf-8")
+    link_or_skip(folder / "secret.txt", secret)  # say, left there by an agent run
+    status, _, data = post(site, "/api/open", {"id": site.ids.ready})
+    assert status == 200 and data["files"] == ["notes.md"]
+    assert download(site, site.ids.ready, "secret.txt")[0] == 404
+    assert export(site)[2].keys() >= {"packets/4_Acme_AI/notes.md"}
+    assert "packets/4_Acme_AI/secret.txt" not in export(site)[2]
+
+
 def test_a_job_without_a_packet_has_nothing_to_download(site):
     assert download(site, site.ids.ml, "x.docx")[0] == 409
     assert download(site, 999, "x.docx")[0] == 404
@@ -828,6 +865,66 @@ def test_a_new_account_downloads_an_empty_job_list_and_gets_no_database(new_site
     status, _, files = export(new_site)
     assert status == 200 and sheet_titles(files["jobs.xlsx"]) == []
     assert not new_site.missing.exists()
+
+
+@pytest.fixture
+def temp_dir(tmp_path, monkeypatch):
+    """An empty folder the server's temporary files go to."""
+    import tempfile
+
+    folder = tmp_path / "server-tmp"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir, monkeypatch):
+    import shutil
+
+    streamed = []
+    real = shutil.copyfileobj
+
+    def copy(src, dst, *args):
+        if type(dst).__module__ == "socketserver":  # the reply, not a zip or sheet being built
+            streamed.append(src.tell())  # sent from the start of a file, not held as bytes
+        return real(src, dst, *args)
+
+    monkeypatch.setattr(shutil, "copyfileobj", copy)
+    (site.applications / "4_Acme_AI" / "notes.md").write_text("review", encoding="utf-8")
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and streamed == [0]
+    assert int(resp.getheader("Content-Length")) == len(body) > 0
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_dir, monkeypatch):
+    import shutil
+
+    calls = []
+    real = shutil.copyfileobj
+
+    def hang_up(src, dst, *args):
+        if type(dst).__module__ != "socketserver":  # a zip or sheet being built
+            return real(src, dst, *args)
+        calls.append(src)
+        raise ConnectionResetError("the browser went away")
+
+    monkeypatch.setattr(shutil, "copyfileobj", hang_up)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    assert resp.status == 200  # the headers went before the body failed
+    conn.close()
+    deadline = time.monotonic() + 5
+    while not (calls and calls[0].closed) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls and calls[0].closed
+    assert list(temp_dir.iterdir()) == []
+    assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
 
 
 def test_the_page_offers_the_download(site):
@@ -2051,6 +2148,29 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert not new_site.missing.exists()
 
 
+def test_a_page_that_cant_start_says_why_and_throws_nothing(site, browser):
+    def no_account(user):
+        raise accounts.AccountError("this account is switched off")
+
+    site.app.workspace_for = no_account
+    page = browser.new_page()
+    thrown = []
+    page.on("pageerror", lambda e: thrown.append(str(e)))
+
+    def logged(message):  # the browser's own "Failed to load resource" lines aren't errors
+        if message.type == "error" and not message.text.startswith("Failed to load resource"):
+            thrown.append(message.text)
+
+    page.on("console", logged)
+    page.goto(f"http://127.0.0.1:{site.port}/")
+    page.wait_for_selector("#banner", state="visible", timeout=10_000)
+    assert page.inner_text("#banner-text") == (
+        "Couldn't open the app: this account is switched off"
+    )
+    page.wait_for_load_state("networkidle")  # the other start-up requests have answered
+    assert thrown == []
+
+
 # --- the Jobs tab in a browser: what the table shows and what its clicks do ---
 
 
@@ -2218,9 +2338,14 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     status, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
     assert status == 200 and view["complete"]
     assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
-    assert "Benefits" not in view["profile_sync"]["unused"]  # the benefits rank key measures it
+    unused = view["profile_sync"]["unused"]
+    assert "Benefits" not in unused and "Team and culture" not in unused  # rank keys measure them
+    assert "Career growth" not in unused  # and the growth key this
     prefs = load_prefs(site.ws.prefs_path)
-    assert (prefs.home, prefs.rank) == ("Boston, MA", ("comp", "location", "benefits", "fde"))
+    assert (prefs.home, prefs.rank) == (
+        "Boston, MA",
+        ("comp", "location", "benefits", "growth", "culture", "fde"),
+    )
     person = applicant.load(site.ws.applicant_path)
     assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)
 

@@ -520,3 +520,67 @@ def test_benefits_ranks_after_the_keys_before_it():
 def test_record_carries_the_benefits_score():
     assert record(Job("Acme", "AI Engineer", "u", benefits=2))["benefits"] == 2
     assert record(Job("Acme", "AI Engineer", "u"))["benefits"] == 0
+
+
+def test_a_better_culture_ranks_first_and_no_signal_ranks_as_ordinary():
+    rows = [
+        row("Acme", culture=1),
+        row("Beta", culture=0),
+        row("Cora", culture=3),
+        row("Dora", culture=2),
+        row("Eve"),  # a row from before culture was stored: no culture key
+    ]
+    assert order(rows, prefs("culture")) == ["Cora", "Beta", "Dora", "Eve", "Acme"]
+
+
+@pytest.mark.parametrize("odd", ["lots", None, -2, 9, True, 2.5])
+def test_odd_stored_culture_counts_as_no_signal(odd):
+    rows = [row("Acme", culture=1), row("Beta", culture=odd), row("Cora", culture=3)]
+    assert order(rows, prefs("culture")) == ["Cora", "Beta", "Acme"]
+
+
+def test_culture_ranks_after_the_keys_before_it():
+    rows = [
+        row("Acme", culture=3, category="ML Engineer"),
+        row("Beta", culture=1, category="FDE"),
+    ]
+    assert order(rows, prefs("fde", "culture")) == ["Beta", "Acme"]
+    assert order(rows, prefs("culture", "fde")) == ["Acme", "Beta"]
+
+
+def test_record_carries_the_culture_score():
+    assert record(Job("Acme", "AI Engineer", "u", culture=3))["culture"] == 3
+    assert record(Job("Acme", "AI Engineer", "u"))["culture"] == 0
+
+
+def test_more_growth_signals_rank_first():
+    rows = [row("Acme", growth=1), row("Beta", growth=4), row("Cora", growth=3)]
+    assert order(rows, prefs("growth")) == ["Beta", "Cora", "Acme"]
+
+
+def test_a_job_with_no_growth_signal_ranks_neutral_not_last():
+    rows = [row("Acme", growth=0), row("Beta", growth=2), row("Cora", growth=3)]
+    assert order(rows, prefs("growth")) == ["Cora", "Acme", "Beta"]
+    old = row("Dora")  # a row from before growth was stored: no growth key
+    assert order([old, row("Beta", growth=1)], prefs("growth")) == ["Dora", "Beta"]
+    assert order([old, row("Cora", growth=3)], prefs("growth")) == ["Cora", "Dora"]
+
+
+@pytest.mark.parametrize("odd", ["lots", None, -2, 9, True])
+def test_odd_stored_growth_counts_as_no_signal_or_the_cap(odd):
+    rows = [row("Acme", growth=odd), row("Beta", growth=4)]
+    assert order(rows, prefs("growth"))[0] == ("Acme" if odd == 9 else "Beta")
+
+
+def test_growth_ranks_after_the_keys_before_it():
+    rows = [
+        row("Acme", growth=4, benefits=1),
+        row("Beta", growth=1, benefits=3),
+    ]
+    assert order(rows, prefs("benefits", "growth")) == ["Beta", "Acme"]
+    assert order(rows, prefs("growth", "benefits")) == ["Acme", "Beta"]
+
+
+def test_record_carries_the_growth_score():
+    assert record(Job("Acme", "AI Engineer", "u", growth=2))["growth"] == 2
+    assert record(Job("Acme", "AI Engineer", "u"))["growth"] == 0
