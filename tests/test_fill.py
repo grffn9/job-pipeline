@@ -347,3 +347,48 @@ def test_the_hand_over_ends_when_the_browser_goes_away():
 
     Gone.pages = [Dead()]
     fill._wait_for_close(Gone.pages[0], Gone())  # returns instead of raising
+
+
+MOVER = Applicant("Ada", "Lovelace", "ada@example.com", relocate=True)
+STAYER = Applicant("Ada", "Lovelace", "ada@example.com", relocate=False)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Are you willing to relocate?",
+        "Would you be open to relocating for this role?",
+        "Are you open to relocation?",
+        "Are you willing to relocate to San Francisco, CA?",
+    ],
+)
+def test_a_willing_to_relocate_question_gets_the_stated_answer(label):
+    field = [Field(label, "choice", True, "question_9")]
+    assert fill.plan("greenhouse", field, MOVER, RESUME, None).steps == [
+        Step("question_9", label, "choice", "Yes")
+    ]
+    assert fill.plan("greenhouse", field, STAYER, RESUME, None).steps == [
+        Step("question_9", label, "choice", "No")
+    ]
+
+
+def test_an_unstated_relocate_answer_is_left_for_the_person():
+    label = "Are you willing to relocate?"
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "question_9")], SILENT, RESUME, None)
+    assert p.steps == []
+    assert dict(p.left)[label] == "relocation: not in your profile"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Will you require relocation assistance?",
+        "Do you need a relocation package?",
+        "Are you currently located in, or willing to relocate to, New York?",
+        "Are you willing to relocate and authorized to work in the US?",
+    ],
+)
+def test_relocation_help_location_and_two_in_one_questions_are_left(label):
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "question_9")], MOVER, RESUME, None)
+    assert p.steps == []
+    assert "yours to answer" in dict(p.left)[label]

@@ -145,6 +145,14 @@ def test_the_summary_has_no_settings_note_when_everything_was_used():
     assert shown["notes"] == []
 
 
+def test_the_summary_does_not_show_the_servers_folder():
+    view = survey_view({i: ["x"] for i in IDS if i != "resume"} | {"resume": RESUME}, at=None,
+                       complete=True) | {"folder": "/data/profiles/abc123/onboarding"}  # fmt: skip
+    shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
+    assert shown["question"] == "You're all set"
+    assert "/data/" not in shown["text"]
+
+
 # --- the commute tiers drafted around the home ---
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}

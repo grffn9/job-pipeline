@@ -15,7 +15,6 @@ const state = {
   columns: [],
   jobs: [],
   statuses: [],
-  applyCommand: "",
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
   ownKey: false, // whether this server can keep the account's own AI key
   sort: null, // {key, dir: 1 | -1}; null = rank order
@@ -328,7 +327,7 @@ function actionsFor(job) {
         type: "button",
         class: "apply",
         disabled: !job.can_apply || !state.ai,
-        title: why || `Build this job's application packet: ${applyLine([job.id])}`,
+        title: why || "Build this job's application packet",
         text: "Apply",
         onclick: () => applyTo([job]),
       }),
@@ -448,7 +447,6 @@ function renderStatus() {
     `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
     (picked.length ? ` · ${picked.length} selected` : "") +
     (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "");
-  $("#status-right").textContent = state.applyCommand ? `Apply runs: ${state.applyCommand}` : "";
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
 }
 
@@ -534,17 +532,13 @@ function moveCell(dRow, dCol) {
 
 // --- actions ---
 
-function applyLine(ids) {
-  return state.applyCommand.replace(" ID ", ` ${ids.join(" ")} `).replace(/ ID$/, ` ${ids.join(" ")}`);
-}
-
 async function applyTo(jobs) {
   const ids = jobs.map((j) => j.id);
   const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
   if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
   const ok = window.confirm(
     `Build ${ids.length === 1 ? "an application packet" : `${ids.length} application packets`} for:\n\n` +
-      `${names.join("\n")}\n\nThis runs in the background, one packet at a time:\n${applyLine(ids)}\n\n` +
+      `${names.join("\n")}\n\nThey're built in the background, one packet at a time. ` +
       "Each takes minutes and uses your agent's plan. You review and submit each one yourself.",
   );
   if (!ok) return;
@@ -632,7 +626,7 @@ async function refreshScan() {
   renderScanButton();
   if (before === "running" && (next.state === "done" || next.state === "failed")) {
     await loadJobs();
-    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; start it again or check its saved log");
+    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; try it again");
   }
 }
 
@@ -685,11 +679,8 @@ async function loadJobs() {
       columns: data.columns,
       jobs: data.jobs,
       statuses: data.statuses,
-      applyCommand: data.apply_command,
       ai: data.ai !== false,
     });
-    $("#db-path").textContent = data.database;
-    $("#db-path").title = `Job database: ${data.database}`;
     if (first) renderColumnToggles();
     $("#banner").hidden = true;
     renderGrid();
@@ -792,6 +783,19 @@ function schedulePoll() {
 
 // --- the Runs tab ---
 
+// What a run does, in plain words: "Building packets for #12, #14".
+function runWords(run) {
+  const ids = run.ids.map((id) => `#${id}`).join(", ");
+  const what = run.ids.length === 1 ? "the packet" : "packets";
+  const verb = {
+    queued: `Waiting to build ${what}`,
+    running: `Building ${what}`,
+    done: `Built ${what}`,
+    failed: `Couldn't finish ${what}`,
+  }[run.state];
+  return `${verb} for ${ids}`;
+}
+
 function renderRuns(runs) {
   const list = $("#run-list");
   if (!runs.length) {
@@ -806,7 +810,6 @@ function renderRuns(runs) {
       const meta = [
         run.started ? `started ${clock(run.started)}` : "waiting for the run before it",
         duration(run),
-        run.code !== null && run.code !== undefined ? `exit ${run.code}` : "",
       ].filter(Boolean);
       const pre = el("pre", { class: "log", text: run.output || (run.state === "queued" ? "" : "…") });
       const card = el(
@@ -817,11 +820,10 @@ function renderRuns(runs) {
           {},
           el("span", { class: `badge ${run.state}`, text: label }),
           el("strong", { text: `Run #${run.id}` }),
-          el("code", { text: `job-pipeline ${run.args.join(" ")}` }),
+          el("span", { class: "run-what", text: runWords(run) }),
           el("span", { class: "muted", text: meta.join(" · ") }),
         ),
         run.output || run.state !== "queued" ? pre : null,
-        run.log ? el("p", { class: "muted small", text: `Log: ${run.log}` }) : null,
       );
       return card;
     }),
@@ -930,7 +932,7 @@ async function start() {
     loadJobs();
     Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
   } catch (e) {
-    showToast(`Couldn't open the app: ${e.message}`);
+    showError(`Couldn't open the app: ${e.message}`);
   }
 }
 

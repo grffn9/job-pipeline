@@ -395,7 +395,7 @@ class Workspace:
     runs: Runs  # its apply queue
     onboarding: survey.Onboarding  # its setup survey's saved answers
     pull: survey.Pull  # pulls its approved companies' jobs in the background
-    database: str = ""  # shown on the page
+    database: str = ""  # its job database's path: never sent to the page
     scan_run: ScanRun | None = None
     ai: bool = True  # whether it may use the server's AI account (accounts.Policy)
     # The prefs file and applicant profile a finished survey fills in (from_survey.sync);
@@ -413,9 +413,6 @@ class Workspace:
     def may_use_ai(self) -> bool:
         """Whether it may use AI at all: on its own key, or on the server's AI account."""
         return self.ai or self.own_key()
-
-    def apply_command(self) -> str:
-        return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
 
     def sync_profile(self, view: dict, *, force: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
@@ -473,10 +470,6 @@ class App:
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
-
-
-def _shown(arg: str) -> str:
-    return f'"{arg}"' if not arg or any(c.isspace() for c in arg) else arg
 
 
 def _declared_size(header: str | None) -> int:
@@ -657,8 +650,6 @@ class Handler(BaseHTTPRequestHandler):
             "jobs": job_rows(rows, prefs, ws.applications),
             "no_database": missing,
             "statuses": list(STATUSES),
-            "apply_command": ws.apply_command(),
-            "database": ws.database,
             "ai": ws.may_use_ai(),
         }
 
