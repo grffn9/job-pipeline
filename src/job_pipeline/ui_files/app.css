@@ -647,15 +647,6 @@ main {
   white-space: nowrap;
 }
 
-.apply-cmd {
-  font-family: var(--mono);
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
 /* --- tags: a small label beside a name --- */
 
 .tag {
@@ -693,7 +684,7 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
-.run header code {
+.run header .run-what {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1243,6 +1234,27 @@ button.link:hover:not(:disabled) {
 
 .rank-move {
   padding: 1px 8px;
+}
+
+.rank-toggle {
+  padding: 1px 10px;
+  font-size: 12px;
+}
+
+/* a company type switched off: still movable, but out of the mix */
+.rank-item.off {
+  background: var(--panel);
+  border-style: dashed;
+}
+
+.rank-item.off .rank-label {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.rank-item.off .rank-num {
+  background: transparent;
+  color: var(--muted);
 }
 
 /* the job pull and the summary */

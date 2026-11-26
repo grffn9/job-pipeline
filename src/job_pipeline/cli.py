@@ -37,7 +37,7 @@ from .auth import cloudflare_access
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .db import DBError, JobDB, JobNotFound
 from .match import prefilter
-from .models import STATUSES
+from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
 from .scan import Result, scan_company
 from .sources import SEARCH_QUERIES, registry
@@ -71,8 +71,25 @@ def _dry_run_line(job, prefs: Prefs) -> str:
     return " — ".join(p for p in parts if p)
 
 
+def _survey_target(folder: str | None):
+    """The job titles and level a --survey folder's answers ask for; None without --survey or
+    before any title is answered (the scan then looks for the AI/ML roles)."""
+    if not folder:
+        return None
+    store = onboarding.Onboarding(Path(folder))
+    target = onboarding.target_for_answers(store.answers())
+    if target is None:
+        _print(f"No job titles in the setup survey at {folder} yet: scanning for AI/ML roles.")
+    return target
+
+
 def cmd_scan(args) -> int:
     prefs = _prefs(args)  # once, here on the main thread, before anything is written
+    try:
+        target = _survey_target(args.survey)
+    except onboarding.OnboardingError as e:
+        _print(f"error: {e}")
+        return 2
     companies = parse_checklist(Path(args.companies).read_text(encoding="utf-8"))
     if not companies:
         _print(f"No '- [ ] Company' items found in {args.companies}")
@@ -115,7 +132,9 @@ def cmd_scan(args) -> int:
     all_results: list[Result] = []
     try:
         with ThreadPoolExecutor(args.workers) as pool:
-            futures = {pool.submit(scan_company, c, backend, prefs): c for c in chosen}
+            futures = {
+                pool.submit(scan_company, c, backend, prefs, target=target): c for c in chosen
+            }
             for fut in as_completed(futures):
                 res = fut.result()
                 all_results.append(res)
@@ -1151,7 +1170,25 @@ def _ui_workspace(
                  "--llm", llm.DEFAULT_LLM, "--rescan", "--no-tick"]  # fmt: skip
     # The ui's --llm and --model pick the Apply agent; a scan routes each AI task itself.
     scan_args += ["--prefs", str(paths.prefs)]
+    scan_args += ["--survey", str(paths.onboarding)]  # the survey's job titles, once answered
     log_dir = paths.runs / date.today().isoformat() / "ui"
+
+    def scan_for_survey(company: Company) -> Result:
+        """One of the survey's companies scanned for its job titles and level, ranked by its
+        answers, as the ui ranks the job table."""
+        answers = store.answers()
+        prefs = onboarding.prefs_for_answers(
+            prefs_file.load_prefs(paths.prefs), answers, store.commute()
+        )
+        backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger()) if ai else None
+        target = onboarding.target_for_answers(answers)
+        return scan_company(company, backend, prefs, target=target)
+
+    def save(matches: list) -> None:
+        with JobDB(paths.db, create=True, timeout=DB_TIMEOUT) as db:
+            db.add(matches, date.today().isoformat())
+
+    pull = onboarding.Pull(onboarding.board_scanner(sources, scan_for_survey, save))
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
@@ -1159,7 +1196,7 @@ def _ui_workspace(
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
         runs=ui.Runs(launch_from_ui, log_dir),
         onboarding=store,
-        pull=onboarding.Pull(onboarding.board_finder(sources)),
+        pull=pull,
         database=str(paths.db),
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
         ai=ai,
@@ -1438,6 +1475,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true", help="print matches; don't touch the database")
     s.add_argument("--no-tick", action="store_true", help="don't tick companies in the checklist")
     s.add_argument("--prefs", help=PREFS_HELP)
+    s.add_argument(
+        "--survey",
+        metavar="FOLDER",
+        help="a ui account's setup survey folder (holding answers.json): look for its job "
+        "titles at its experience level instead of the AI/ML and forward-deployed roles",
+    )
     s.set_defaults(func=cmd_scan)
 
     pr = sub.add_parser("probe", help="test one source, e.g. probe greenhouse board=anthropic")
