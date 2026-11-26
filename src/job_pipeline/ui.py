@@ -359,6 +359,8 @@ HOST = "127.0.0.1"  # this machine only: the page starts agents on it
 DEFAULT_PORT = 8737
 TOKEN_HEADER = "X-Job-Pipeline-Token"
 MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD_LIMIT
+DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before closing (_drain)
+DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
@@ -443,6 +445,14 @@ def _shown(arg: str) -> str:
     return f'"{arg}"' if not arg or any(c.isspace() for c in arg) else arg
 
 
+def _declared_size(header: str | None) -> int:
+    """A request's Content-Length as a byte count, 0 when it is missing or not a count."""
+    try:
+        return max(0, int(header or 0))
+    except ValueError:
+        return 0
+
+
 class _Refused(Exception):
     def __init__(self, status: HTTPStatus, message: str):
         super().__init__(message)
@@ -500,6 +510,39 @@ class Handler(BaseHTTPRequestHandler):
         self._handle(self._post)
 
     def _handle(self, route: Callable[[str], None]) -> None:
+        self._unread = _declared_size(self.headers.get("Content-Length"))
+        try:
+            self._route(route)
+        finally:
+            self._drain()
+
+    def _drain(self) -> None:
+        """Read and drop what's left of the request body once the answer is sent. Closing a
+        socket with bytes still unread resets the connection, and the client can lose the
+        answer, as a refused upload did on Windows (issue #77). A body declared bigger than
+        DRAIN_LIMIT isn't waited for, and a client that stops sending only holds the thread
+        for DRAIN_TIMEOUT."""
+        left = self._unread
+        if not 0 < left <= DRAIN_LIMIT:
+            return
+        try:
+            self.connection.settimeout(DRAIN_TIMEOUT)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 64 * 1024))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            pass  # the client went away or stalled: nothing more to answer
+        self._unread = 0
+
+    def _read(self, size: int) -> bytes:
+        """The next size bytes of the request body."""
+        data = self.rfile.read(size)
+        self._unread = max(0, self._unread - len(data))
+        return data
+
+    def _route(self, route: Callable[[str], None]) -> None:
         try:
             # Every request must name this server: a site that points its own name at
             # 127.0.0.1 (DNS rebinding) then can't read the job list or the page's token.
@@ -648,7 +691,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send JSON")
         size = self._size(MAX_BODY)
         try:
-            return json.loads(self.rfile.read(size) or b"null")
+            return json.loads(self._read(size) or b"null")
         except ValueError:
             raise _Refused(HTTPStatus.BAD_REQUEST, "not valid JSON") from None
 
@@ -680,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
         if kind != "application/octet-stream":
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send the file's bytes")
         survey.step(step_id)  # an unknown step is refused before anything is read
-        data = self.rfile.read(self._size(survey.UPLOAD_LIMIT))
+        data = self._read(self._size(survey.UPLOAD_LIMIT))
         name = unquote(self.headers.get("X-File-Name") or "")
         return self._onboarding().save_file(step_id, name, data)
 
