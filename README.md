@@ -228,9 +228,9 @@ The page has three tabs:
   stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, where, pay, effort, benefits, culture,
-  growth, mission, job security, materials, essays, locations, variants, notes, …). Click a
-  header to sort (Where sorts by how well the place suits you, Pay by its annual USD minimum,
-  Culture by its score), filter by any text or by status, hide jobs your prefs filter out, and show or hide
+  growth, mission, balance, job security, materials, essays, locations, variants, notes, …).
+  Click a header to sort (Where sorts by how well the place suits you, Pay by its annual USD
+  minimum, Culture by its score), filter by any text or by status, hide jobs your prefs filter out, and show or hide
   columns. Click a cell to read all of it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈.
@@ -370,7 +370,8 @@ experience level) instead of the AI/ML roles, and the AI classifier judges each 
 them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
 page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
 titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits,
-career growth, team and culture, mission, and job security priorities determine the supported ranking keys; the
+career growth, work-life balance, team and culture, mission, and job security priorities
+determine the supported ranking keys; the
 uploaded resume (and optional cover-letter template) become the sources for packets started from
 the page, together with your other Profile answers as prompt context: a `.docx` resume is the
 layout each tailored resume keeps, and a `.pdf`, `.md` or `.txt` one is its content. Each letter
@@ -394,10 +395,9 @@ any answer after that, or commute tiers drafted later, updates them):
 
 - `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, and `rank`
   from your priorities: pay is `comp`, location and commute is `location`, benefits is
-  `benefits`, career growth is `growth`, team and culture is `culture`, mission and impact is
-  `mission`, job security is `stability`, in your order, ahead of whatever the file already
-  ranks (`fde` by default). Work-life balance stays in your answers, but no ranking uses them yet; the
-  summary lists them. `filters.workplace` gets the ways of working you picked, so jobs known to
+  `benefits`, career growth is `growth`, work-life balance is `balance`, team and culture is
+  `culture`, mission and impact is `mission`, job security is `stability`, in your order, ahead
+  of whatever the file already ranks (`fde` by default). `filters.workplace` gets the ways of working you picked, so jobs known to
   be only another kind are filtered out, and `mission` gets the causes you named (a blank answer
   leaves the file's own).
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
@@ -751,6 +751,12 @@ want; a job whose workplace isn't known is kept.
   scanning, an AI (the `mission` task of `--llm auto`) rates each match 1-5: 5 serves those
   causes directly, 3 is neutral or unrelated, 1 works against them. A job with no rating (no
   `mission` text, `--llm none`, or an AI that couldn't answer) ranks as neutral (3), not last.
+- `balance`: postings that lean toward work-life balance first: a point for each of flexible
+  hours or schedules, no on-call, a four-day (or 32-hour) week and stated core hours, less a
+  point for each of an on-call rotation, required travel (including "up to N%" or "willing to
+  travel") and "fast-paced", "long hours" or "nights and weekends" wording. A posting that says
+  nothing either way (or as much each way) scores 0 and ranks between those leaning for and
+  against, not last. Remote and hybrid work don't count here: `location` already ranks them.
 - `stability`: stable jobs first and temporary ones last. A contract, temporary, fixed-term or
   seasonal role (in its title or posting) is temporary. A permanent or tenure-track role, a
   civil service post, or an employer whose name marks it as public (a university or college, a
@@ -759,7 +765,8 @@ want; a job whose workplace isn't known is kept.
 
 Changing prefs re-orders `list` and `export` straight away, without a rescan. Filters apply
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
-stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/stability (filling in the ones a row
+stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/balance/stability (filling in
+the ones a row
 doesn't have yet; culture and mission only with the AI on, and a mission rating already stored
 isn't redone after you change `mission`).
 
@@ -791,6 +798,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
+| `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer), `-1` temporary (contract, temporary, fixed-term or seasonal), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |

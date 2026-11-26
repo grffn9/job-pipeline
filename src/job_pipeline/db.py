@@ -19,7 +19,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -85,9 +85,13 @@ V8_COLUMNS = {"growth": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 9: how well the company and the work fit the person's causes, 1-5 as
 # the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, `scan --rescan` fills it.
 V9_COLUMNS = {"mission": "INTEGER NOT NULL DEFAULT 0"}
-# Column added in version 10: whether the posting looks stable (1) or temporary (-1), 0 = no
+# Column added in version 10: how the posting leans on work-life balance, the signals for it
+# minus those against (balance.score; 0 = no signal, or as many each way). Scans set it, and
+# `scan --rescan` fills it for older rows.
+V10_COLUMNS = {"balance": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 11: whether the posting looks stable (1) or temporary (-1), 0 = no
 # signal (stability.score). Scans set it, and `scan --rescan` fills it for older rows.
-V10_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
+V11_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -98,6 +102,7 @@ ADDED_COLUMNS = {  # in the order added
     **V8_COLUMNS,
     **V9_COLUMNS,
     **V10_COLUMNS,
+    **V11_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
@@ -191,10 +196,21 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["culture"] = culture.read(rec.get("culture"))
     rec["growth"] = _count(rec.get("growth"))
     rec["mission"] = _count(rec.get("mission"))
+    rec["balance"] = _signed(rec.get("balance"))
     rec["stability"] = stability.read(rec.get("stability"))
     rec.setdefault("packet", "")
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
+
+
+def _signed(value) -> int:
+    """A stored signed score; anything typed in by hand that isn't a whole number reads as 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return 0
+    try:
+        return int(value)
+    except ValueError:
+        return 0
 
 
 def _count(value) -> int:
@@ -277,6 +293,7 @@ def _merge(cur: dict, job: Job) -> dict:
         "culture": culture.read(job.culture),
         "growth": max(int(job.growth), 0),
         "mission": max(int(job.mission), 0),
+        "balance": int(job.balance),  # 0 = no signal, so a stored lean is never replaced
         "stability": stability.read(job.stability),
         "deadline": _iso(job.deadline),
         "materials": ", ".join(job.materials),
@@ -598,6 +615,7 @@ class JobDB:
             culture=culture.read(job.culture),
             growth=max(int(job.growth), 0),
             mission=max(int(job.mission), 0),
+            balance=int(job.balance),
             stability=stability.read(job.stability),
             variants=[_variant(v) for v in job.variants],
         )

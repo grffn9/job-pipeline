@@ -432,7 +432,7 @@ def test_uploading_a_cover_letter_replaces_the_draft(tmp_path):
 def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde", "effort")),
-        {"priorities": ["pay", "location", "balance"], "personal": BASICS},
+        {"priorities": ["pay", "location"], "personal": BASICS},
     )
     assert prefs.rank == ("comp", "location", "fde", "effort")
     assert prefs.home == "Boston, MA"
@@ -441,7 +441,7 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
 def test_survey_culture_priority_ranks_by_the_culture_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["culture", "balance", "pay"], "personal": BASICS},
+        {"priorities": ["culture", "pay"], "personal": BASICS},
     )
     assert prefs.rank == ("culture", "comp", "fde")
     assert onboarding.PRIORITY_RANK["culture"] == "culture"
@@ -450,7 +450,7 @@ def test_survey_culture_priority_ranks_by_the_culture_key():
 def test_survey_benefits_priority_ranks_by_the_benefits_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["balance", "benefits", "pay"], "personal": BASICS},
+        {"priorities": ["benefits", "pay"], "personal": BASICS},
     )
     assert prefs.rank == ("benefits", "comp", "fde")
     assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
@@ -460,7 +460,7 @@ def test_survey_benefits_priority_ranks_by_the_benefits_key():
 def test_survey_growth_priority_ranks_by_the_growth_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["growth", "balance", "pay"], "personal": BASICS},
+        {"priorities": ["growth", "pay"], "personal": BASICS},
     )
     assert prefs.rank == ("growth", "comp", "fde")
     assert onboarding.PRIORITY_RANK["growth"] == "growth"
@@ -469,10 +469,11 @@ def test_survey_growth_priority_ranks_by_the_growth_key():
 def test_survey_job_security_priority_ranks_by_the_stability_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
-        {"priorities": ["stability", "balance", "pay"], "personal": BASICS},
+        {"priorities": ["stability", "pay"], "personal": BASICS},
     )
     assert prefs.rank == ("stability", "comp", "fde")
     assert onboarding.PRIORITY_RANK["stability"] == "stability"
+    assert onboarding.unused_priorities({"priorities": ["stability"]}) == []
 
 
 def test_survey_mission_priority_ranks_by_the_mission_key_with_the_causes_given():
@@ -482,7 +483,7 @@ def test_survey_mission_priority_ranks_by_the_mission_key_with_the_causes_given(
         "personal": BASICS,
     }
     prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), answers)
-    assert prefs.rank == ("mission", "comp", "fde")
+    assert prefs.rank == ("mission", "comp", "balance", "fde")
     assert prefs.mission == "Climate; public health"
     assert onboarding.PRIORITY_RANK["mission"] == "mission"
 
@@ -513,6 +514,16 @@ def test_a_survey_finished_before_the_causes_question_stays_complete(tmp_path):
     assert "causes" not in view["answers"]
     assert view["next"] is None and view["complete"] is True
     assert "Mission and impact" not in view["unused_priorities"]
+
+
+def test_survey_balance_priority_ranks_by_the_balance_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["balance", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("balance", "comp", "fde")
+    assert onboarding.PRIORITY_RANK["balance"] == "balance"
+    assert "Work-life balance" not in onboarding.unused_priorities({"priorities": ["balance"]})
 
 
 ARDEN = Prefs(
@@ -882,9 +893,8 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     assert store.view()["unused_priorities"] == []
     order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability"]
     view = store.answer("priorities", order)
-    assert view["unused_priorities"] == [
-        "Work-life balance",
-    ]  # fmt: skip: the other priorities rank by their own keys
+    assert view["unused_priorities"] == []  # every priority ranks by its own key
+    assert onboarding.unused_priorities({"priorities": ["pay", "someday"]}) == ["someday"]
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):

@@ -1,12 +1,12 @@
 """Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
-mission, stability), shared by scan and list."""
+mission, balance, stability), shared by scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import benefits, culture, dedup, growth, llm, location, stability
+from . import balance, benefits, culture, dedup, growth, llm, location, stability
 from .comp import Pay
 from .db import norm, parse_date
 from .models import CATEGORIES, Job
@@ -63,6 +63,7 @@ def record(job: Job) -> dict:
         "culture": job.culture,
         "growth": job.growth,
         "mission": job.mission,
+        "balance": job.balance,
         "stability": job.stability,
         "variants": [dict(v) for v in job.variants],
     }
@@ -99,6 +100,15 @@ def _score(rec: dict, key: str, top: int) -> int:
     if isinstance(value, bool):
         return 0
     return min(max(_int(value), 0), top)
+
+
+def _balance(rec: dict) -> int:
+    """The row's stored balance score, balance.MIN_SCORE to MAX_SCORE (0 = no signal, which ranks
+    between the jobs leaning either way); odd values read as 0 and ones past a limit as it."""
+    value = rec.get("balance")
+    if isinstance(value, bool):
+        return 0
+    return min(max(_int(value), balance.MIN_SCORE), balance.MAX_SCORE)
 
 
 def _effort(rec: dict) -> int:
@@ -185,6 +195,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-(_score(rec, "growth", growth.MAX_SCORE) or NEUTRAL_GROWTH))
         elif key == "mission":
             parts.append(-(_score(rec, "mission", llm.MISSION_MAX) or NEUTRAL_MISSION))
+        elif key == "balance":
+            parts.append(-_balance(rec))
         elif key == "stability":  # stable first, temporary last, no signal between
             parts.append(-stability.read(rec.get("stability")))
     title_key = rec.get("title_key") or norm(rec.get("title"))
