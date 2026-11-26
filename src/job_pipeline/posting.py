@@ -127,6 +127,18 @@ def _board_text(
     return text, via if text else "", found if text else None
 
 
+def _one(b: Board, form: bool) -> tuple[list[forms.Field] | None, str, str, Job | None]:
+    """The form (when asked), text, where it came from and the board's record of a posting
+    read on its own (read_one), without downloading the board. A read that fails still
+    tries the form on its own."""
+    try:
+        found, fields = b.source.read_one(b.job, b.params, form)
+    except Exception:  # noqa: BLE001 - a board that changed or failed falls back to the page
+        found, fields = None, _form(b.source, b.job, b.params) if form else None
+    text = (found.description if found else "").strip()
+    return fields, text, "board" if text else "", found if text else None
+
+
 def page_text(url: str) -> str:
     """The text of a posting's own page, "" when it can't be read."""
     try:
@@ -149,9 +161,12 @@ def read(
 ) -> Posting:
     """row's posting (a decoded DB row) read again: the form (unless form=False) and text from
     its board, through the link of a job entered by hand or else the company's sources.yaml
-    entry, then the posting's own page if the text is still short."""
+    entry, then the posting's own page if the text is still short. A board that serves one
+    posting (read_one) is asked for just that one, so listings only helps the others."""
     out = Posting()
-    if b := board(row, entry):
+    if (b := board(row, entry)) and b.source.read_one:
+        out.fields, out.text, out.via, out.listed = _one(b, form)
+    elif b:
         out.fields = _form(b.source, b.job, b.params) if form else None
         out.text, out.via, out.listed = _board_text(b.source, b.job, b.params, listings)
     url = row.get("url") or ""
