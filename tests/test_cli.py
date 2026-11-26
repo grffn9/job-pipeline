@@ -1377,6 +1377,29 @@ def test_apply_stops_cleanly_on_sigterm_before_the_agent_runs(applying, monkeypa
         assert {r["status"] for r in db.list()} == {"new"}
 
 
+def test_apply_keeps_the_agent_out_of_the_profiles_applications_and_env(applying, monkeypatch):
+    """Every build's runner denies the agent's sandbox the private roots of this project."""
+    from job_pipeline import apply, posting
+    from job_pipeline.agent import RunResult
+    from job_pipeline.posting import Posting
+
+    seen = []
+
+    def headless(self, spec, prompt, cwd, log_dir, timeout):
+        seen.append((self.private, cwd))
+        return RunResult(1, False, "", "stop here")
+
+    monkeypatch.setattr(apply, "build", applying.real_build)
+    text = "Build agents for customers in Python. " * 10
+    monkeypatch.setattr(posting, "read", lambda row, entry: Posting(text, None, "page"))
+    monkeypatch.setattr(apply.Runner, "headless", headless)
+    (applying.tmp / "resume" / "profile.md").write_text("Jane", encoding="utf-8")
+    run_apply(applying, "1")
+    (private, cwd), *_ = seen
+    assert private == apply.private_roots(cli.ROOT)
+    assert cwd == apply.applications_root(cli.ROOT) / "1_Acme_MLEngineer"
+
+
 def test_apply_builds_packets_end_to_end_with_a_fake_agent(applying, monkeypatch, capsys):
     import re
     import zipfile

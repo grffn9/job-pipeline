@@ -601,13 +601,28 @@ class Options:
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
 
 
+def private_roots(root: Path, environ: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+    """What a sandboxed agent's shell must not read besides its own packet: the profiles
+    folder (every account's files), the applications folder and the project's .env."""
+    return (
+        onboarding.profiles_folder(root, environ),
+        applications_root(root, environ),
+        root / ".env",
+    )
+
+
 class Runner:
-    """Runs the agent; the seam tests replace."""
+    """Runs the agent; the seam tests replace. A headless run's sandboxed shell can't read
+    the `private` paths (private_roots), only the packet it runs in."""
+
+    def __init__(self, private: Iterable[Path] = ()) -> None:
+        self.private = tuple(private)
 
     def headless(
         self, spec: AgentSpec, prompt: str, cwd: Path, log_dir: Path, timeout: float | None
     ) -> RunResult:
-        argv, env = agent.headless_argv(spec), agent.child_env(backend=spec.name)
+        argv = agent.headless_argv(spec, packet=cwd, private=self.private)
+        env = agent.child_env(backend=spec.name)
         return agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
 
     def interactive(self, spec: AgentSpec, line: str, cwd: Path) -> int:

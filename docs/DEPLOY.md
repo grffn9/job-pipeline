@@ -47,7 +47,8 @@ may use.
 The agent's shell runs in Claude Code's OS sandbox (`JOB_PIPELINE_AGENT_SANDBOX=on`, the
 compose default): bubblewrap, which the image includes, gives each command its own process
 list (so it can't read the server's environment), writes only to the packet and the agent's uv
-cache, and reaches only PyPI. Docker's default seccomp profile refuses the user namespaces
+cache, reads nothing under `/data/profiles` (other accounts' files) or the project's `.env`
+except the packet it is building, and reaches only PyPI. Docker's default seccomp profile refuses the user namespaces
 bubblewrap creates, so the `app` service runs under `deploy/seccomp.json` instead: Docker's
 default profile (moby `docker-v29.9.3`) with one rule added at the end, letting `clone`,
 `unshare`, `mount`, `umount2` and `pivot_root` through without `CAP_SYS_ADMIN`. Every other
