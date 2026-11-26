@@ -44,14 +44,26 @@ to Claude Code, run `claude setup-token` and put the token it prints in `.env` a
 fails with "isn't signed in". With it, Claude Code also becomes one of the models the AI steps
 may use.
 
-The agent's shell runs outside Claude Code's OS sandbox in the container by default
-(`JOB_PIPELINE_AGENT_SANDBOX=off` in `docker-compose.yml`): the sandbox is bubblewrap, which the
-image includes, and Docker's default seccomp profile refuses the user namespaces it creates.
-Turning it on means giving the `app` service a seccomp profile that allows them (for example
-`security_opt: ["seccomp=unconfined"]`, which also loosens the container's own syscall
-filter), then setting `JOB_PIPELINE_AGENT_SANDBOX=on` in `.env`. Apply checks bubblewrap before
-each run and stops with the reason if it still can't start. Either way the agent gets only an
-allowlisted environment: no API keys, GitHub tokens or cloud credentials.
+The agent's shell runs in Claude Code's OS sandbox (`JOB_PIPELINE_AGENT_SANDBOX=on`, the
+compose default): bubblewrap, which the image includes, gives each command its own process
+list (so it can't read the server's environment), writes only to the packet and the agent's uv
+cache, and reaches only PyPI. Docker's default seccomp profile refuses the user namespaces
+bubblewrap creates, so the `app` service runs under `deploy/seccomp.json` instead: Docker's
+default profile (moby `docker-v29.9.3`) with one rule added at the end, letting `clone`,
+`unshare`, `mount`, `umount2` and `pivot_root` through without `CAP_SYS_ADMIN`. Every other
+syscall rule is Docker's, and the container keeps Docker's default capabilities. The cost is
+that code in the container can create user namespaces, which reach more of the host kernel
+than Docker's default allows; `seccomp=unconfined` would also work but drops the whole filter.
+When you update Docker, take its newer default profile and add the same rule back.
+
+Apply checks bubblewrap before each run and stops with the reason if it can't start. Hosts
+whose AppArmor or kernel settings refuse unprivileged user namespaces (some Ubuntu releases set
+`kernel.apparmor_restrict_unprivileged_userns=1`) fail that check; fix the host, or set
+`JOB_PIPELINE_AGENT_SANDBOX=off` in `.env` to run the agent's shell without the sandbox.
+Under the sandbox LibreOffice can't start (it needs a unix socket and a writable `/tmp`, which
+the sandbox blocks), so the agent skips the one-page PDF check and says so in its reply. Either
+way the agent gets only an allowlisted environment: no API keys, GitHub tokens or cloud
+credentials.
 
 Compose passes these to the app; nothing else in `.env` reaches it unless
 `docker-compose.yml` names it.

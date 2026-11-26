@@ -405,6 +405,17 @@ def test_on_linux_a_sandbox_that_cant_start_stops_the_run_before_it_begins(linux
     assert "JOB_PIPELINE_AGENT_SANDBOX=off" in message
 
 
+def test_a_sandbox_that_cant_start_points_at_the_deployments_seccomp_profile(linux):
+    """bwrap's own reason ends in a full stop: the message reads as one sentence after it."""
+    _, rc, err = linux
+    rc[0], err[0] = 1, "bwrap: No permissions to create a new namespace. See <https://deb.li/x>.\n"
+    with pytest.raises(LLMError) as caught:
+        agent.headless_argv(agent.AgentSpec("claude"))
+    message = str(caught.value)
+    assert "deploy/seccomp.json" in message and "docs/DEPLOY.md" in message
+    assert ".." not in message
+
+
 @pytest.mark.parametrize("missing", ["bwrap", "socat"])
 def test_on_linux_a_missing_sandbox_tool_is_named(linux, monkeypatch, missing):
     monkeypatch.setattr(

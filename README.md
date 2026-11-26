@@ -588,9 +588,11 @@ limits back it up:
   to the packet folder and a uv cache of its own, reaching only PyPI (for `uv run --with`), and
   never reading common credential stores such as `~/.ssh` or `~/.aws`. If it can't start, the
   run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
-  says why. `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off (the container does by default; see
-  [docs/DEPLOY.md](docs/DEPLOY.md)). There is no sandbox on Windows, for `--interactive`
-  sessions (you approve what runs) or for Copilot.
+  says why. The container runs it too, under the repo's own seccomp profile
+  ([docs/DEPLOY.md](docs/DEPLOY.md)). On Linux it also blocks the unix socket LibreOffice
+  needs, so a sandboxed agent skips the one-page PDF check and says so.
+  `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
+  `--interactive` sessions (you approve what runs) or for Copilot.
 
 Review each packet before you send it. Word's PDF export can hang when run unattended; a hidden
 `WINWORD.EXE` left after a timeout is outside the agent's process tree, so end it in Task
