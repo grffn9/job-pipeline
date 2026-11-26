@@ -7,7 +7,7 @@ most to them in a job, as a ranked list. While they rank those, the approved com
 are pulled in the background.
 
 Every answer is checked here, then saved in the onboarding folder: answers.json plus the
-uploaded templates. The rest of the pipeline reads them from there once it is linked up.
+uploaded templates. from_survey.py turns them into prefs.yaml and the applicant profile.
 """
 
 from __future__ import annotations
@@ -727,7 +727,8 @@ class Onboarding:
 
     def _read(self) -> dict:
         if not self.path.exists():
-            return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {}}
+            return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {},
+                    "synced": {}}  # fmt: skip
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except ValueError as e:
@@ -739,11 +740,13 @@ class Onboarding:
         ):
             raise OnboardingError(f"{self.path} can't be read: it isn't the survey's answers")
         commute, titles = data.get("commute"), data.get("titles_suggested")
+        synced = data.get("synced")
         return {
             "answers": data["answers"],
             "suggested": data.get("suggested"),
             "commute": commute if isinstance(commute, dict) else None,
             "titles_suggested": titles if isinstance(titles, dict) else {},
+            "synced": synced if isinstance(synced, dict) else {},
         }
 
     def _write(self, data: dict) -> None:
@@ -755,6 +758,7 @@ class Onboarding:
             "suggested": data["suggested"],
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "synced": data["synced"],
         }
         text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         _write_atomic(self.path, text.encode("utf-8"))
@@ -769,6 +773,7 @@ class Onboarding:
             "basis": suggest_basis(data["answers"]),
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "unused_priorities": unused_priorities(data["answers"]),
             "next": upcoming,
             "complete": upcoming is None,
         }
@@ -871,6 +876,18 @@ class Onboarding:
             self._write(data)
             return self._shown(data)
 
+    def synced(self) -> dict:
+        """What the survey last wrote into prefs.yaml and the applicant profile:
+        {"prefs": {key: value}, "applicant": {dotted key: value}} (from_survey.sync)."""
+        with self._lock:
+            return self._read()["synced"]
+
+    def save_synced(self, record: dict) -> None:
+        with self._lock:
+            data = self._read()
+            data["synced"] = record
+            self._write(data)
+
     def selected_companies(self) -> list[str]:
         """The companies the person kept ticked, in their list's order."""
         companies = self.answers().get("companies") or []
@@ -963,6 +980,19 @@ def _commute_around(base: Prefs, place: str, drafted: Mapping | None) -> Prefs:
     return replace(base, commute=commute, hybrid_only=base.hybrid_only & names)
 
 
+# The priorities the ranker measures, by the rank key each is: the rest it doesn't yet.
+PRIORITY_RANK = {"pay": "comp", "location": "location"}
+
+
+def unused_priorities(answers: Mapping[str, object]) -> list[str]:
+    """The ranked priorities no rank key measures yet, by label, in the person's order: kept in
+    the answers, but not ranking jobs."""
+    labels = dict(PRIORITIES)
+    ranked = answers.get("priorities")
+    order = ranked if isinstance(ranked, list) else []
+    return [labels.get(p, str(p)) for p in order if p not in PRIORITY_RANK]
+
+
 def prefs_for_answers(
     base: Prefs, answers: Mapping[str, object], commute: Mapping | None = None
 ) -> Prefs:
@@ -973,10 +1003,9 @@ def prefs_for_answers(
     fallbacks for priorities the scraper does not yet measure. A home in the basics that isn't
     base's own brings its commute tiers: those drafted around it (commute), else just the home.
     """
-    priority_to_rank = {"pay": "comp", "location": "location"}
     requested = answers.get("priorities")
     ranked = (
-        [priority_to_rank[p] for p in requested if p in priority_to_rank]
+        [PRIORITY_RANK[p] for p in requested if p in PRIORITY_RANK]
         if isinstance(requested, list)
         else []
     )

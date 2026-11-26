@@ -41,7 +41,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   company pull (`Pull`, with a per-company fetch seam); `llm.suggest_companies` drafts the
   company list, `llm.suggest_titles` the titles; `ui_files/onboarding.js` draws each screen from
   the step definitions. `companies.is_job_board` keeps LinkedIn/Indeed-style links out: jobs
-  only ever come from a company's own careers site or ATS.
+  only ever come from a company's own careers site or ATS. `from_survey.py` fills prefs.yaml and
+  applicant.yaml from the answers (`prefs from-survey`, and the ui once the survey is complete),
+  keeping keys and comments and holding a file whose own values differ unless `--force`.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
   which also drafts the skipped cover letter template once), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders

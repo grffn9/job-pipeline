@@ -12,7 +12,12 @@ per match at most). A details() that reads the application form also sets Job.fo
 Job.essays (see forms.summarize); the form's materials then replace any guess from the
 description. form() reads the posting's application form and returns its fields (labels, kinds,
 help text), or None when the board shows none; `apply` uses it to see what the application
-asks. A source's details() reads the same form, so the two never disagree. link() reads a
+asks. A source's details() reads the same form, so the two never disagree. read_one(job,
+params, form) reads one posting by its id at apply time, for boards whose fetch() lists every
+posting with its text (so a scan needs no describe()) but which can also serve a single one:
+it returns the board's record of the posting (title, location, description; None when the
+board no longer has it) and, when form is True, its application form as form() would; scans
+never call it. link() reads a
 posting's own link (host, decoded path parts, query) into the params and job id fetch() would
 give it, or None when the link isn't one of this board's postings. site_link() does the same
 for a link on the company's own site, from its query and the company's sources.yaml entry.
@@ -50,6 +55,7 @@ class Source:
     link: Callable[[str, list[str], dict[str, list[str]]], tuple[dict, str] | None] | None = None
     site_link: Callable[[dict[str, list[str]], dict], tuple[dict, str] | None] | None = None
     apply_page: Callable[[dict, str], str] | None = None  # (params, job_id) -> the form's URL
+    read_one: Callable[[Job, dict, bool], tuple[Job | None, list[forms.Field] | None]] | None = None
 
 
 @dataclass(frozen=True)

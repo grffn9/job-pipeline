@@ -19,7 +19,7 @@ import pytest
 
 from job_pipeline import agent, apply, posting
 from job_pipeline.agent import AgentSpec, RunResult
-from job_pipeline.db import JobDB
+from job_pipeline.db import DBError, JobDB
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding
@@ -603,9 +603,10 @@ def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
     assert out.status == "skipped"
     assert out.message == (
         'the posting has a rule on applicants using AI: "Use of AI: Did you use AI to apply?". '
-        "--force builds it anyway; `job-pipeline update 1 --status rejected` takes it off the list."
+        "--force builds it anyway; until then `apply --top` passes over it."
     )
     assert runner.prompts == [] and env.row()["status"] == "new"
+    assert env.row()["ai_rule"] == "Use of AI: Did you use AI to apply?"  # recorded for --top
     assert not (env.folder() / "resume").exists()
 
     out, runner = env.build(force=True)
@@ -618,6 +619,31 @@ def test_an_ai_rule_on_the_form_skips_the_job_unless_forced(env):
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     review = notes.split("## Review before you submit", 1)[1].split("\n## ", 1)[0]
     assert flag in review
+
+
+def test_the_recorded_ai_rule_follows_the_posting_as_it_reads_now(env):
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
+    out, _ = env.build()
+    assert out.status == "skipped" and env.row()["ai_rule"] == BAN
+
+    out, _ = env.build(force=True)  # built anyway: the rule is still there, and still recorded
+    assert out.status == "built" and env.row()["ai_rule"] == BAN
+
+    env.posting = Posting(POSTING, RESUME_FORM, "describe")
+    (env.folder() / "job_description.md").unlink()
+    out, _ = env.build(rebuild=True)  # the rule is gone from the posting: so is the record
+    assert out.status == "built" and env.row()["ai_rule"] == ""
+
+
+def test_a_skip_still_says_why_when_the_rule_cannot_be_recorded(env, monkeypatch):
+    def locked(self, job_id, rule):
+        raise DBError("Job database jobs.db is locked by another program")
+
+    monkeypatch.setattr(JobDB, "set_ai_rule", locked)
+    env.posting = Posting(f"{POSTING} {BAN}", RESUME_FORM, "describe")
+    out, _ = env.build()
+    assert out.status == "skipped" and BAN in out.message
+    assert "couldn't record it, so `apply --top` picks it again: Job database" in out.message
 
 
 def test_an_unread_form_is_flagged_as_unchecked(env):
@@ -1254,7 +1280,8 @@ def test_answers_left_by_a_failed_run_are_not_taken_for_this_runs(env):
     out, _ = env.build(FakeRunner([Run(), Run(returncode=1)]), essays=True)
     assert out.status == "failed" and (env.folder() / ".work" / "answers.json").is_file()
     out, _ = env.build(FakeRunner([Run(), Run(save=False)]), essays=True)
-    assert (out.status, out.message) == ("failed", "the agent didn't save .work/answers.json")
+    assert out.status == "failed"
+    assert out.message.startswith("the agent didn't save .work/answers.json; ")
 
 
 def test_a_posting_with_an_ai_rule_never_gets_drafted_answers_even_with_force(env):
@@ -1284,7 +1311,7 @@ def test_without_essays_the_notes_say_how_to_have_them_drafted(env):
     assert len(runner.prompts) == 1 and out.drafted == 0
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     assert questions_section(notes).startswith(
-        "Write these yourself, or have them drafted with `job-pipeline apply 1 --rebuild --essays`."
+        "Write these yourself, or have them drafted with `job-pipeline apply 1 --essays-only`."
     )
 
 
@@ -1400,3 +1427,227 @@ def test_a_template_in_your_own_resume_folder_is_followed_too(env):
     out, runner = env.build()
     assert out.status == "built", out.message
     assert f"{TEMPLATE_NOTE}.txt`" in runner.prompts[1]
+
+
+# --- redrafting only the essays (--essays-only) ---
+
+LETTER = "1_Acme_MLEngineer_Cover_Letter.docx"
+LETTER_ESSAY_FORM = [*LETTER_FORM, ESSAY, CHANGED]
+RESUME_REPLY = '```json\n{"uncovered": ["Go experience"], "placeholders": [], "summary": "x"}\n```'
+ESSAY_REPLY = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
+
+
+def docs(env) -> dict[str, bytes]:
+    return {name: (env.folder() / name).read_bytes() for name in (RESUME, LETTER)}
+
+
+def fail_the_essays(env, failing=None):
+    """A first --essays build whose resume and letter pass but whose essay run fails."""
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    failing = Run(returncode=1, err="Error: essays broke") if failing is None else failing
+    runs = [Run(("Resume v1",), reply=RESUME_REPLY), Run(("Letter v1",)), failing]
+    out, _ = env.build(FakeRunner(runs), essays=True)
+    assert out.status == "failed" and env.row()["status"] == "new"
+    return out
+
+
+def test_a_failed_essay_run_says_how_to_retry_just_the_essays(env):
+    out = fail_the_essays(env, Run(save=False))
+    assert out.message == (
+        "the agent didn't save .work/answers.json; `job-pipeline apply 1 --essays-only` "
+        "retries just the essays"
+    )
+
+
+def test_essays_only_drafts_the_essays_for_the_documents_the_failed_run_checked(env):
+    fail_the_essays(env)
+    before = docs(env)
+    runner = FakeRunner([Run(answers=answers(WHY, STORY), reply=ESSAY_REPLY)])
+    out, _ = env.build(runner, essays_only=True)
+    assert out.status == "built", out.message
+    assert (out.files, out.drafted) == ([RESUME, LETTER], 2)
+    assert len(runner.prompts) == 1 and "Write in questions mode" in runner.prompts[0]
+    assert f"The resume being sent is `{RESUME}`" in runner.prompts[0]
+    assert docs(env) == before  # reused as they are, never moved aside
+    assert not (env.folder() / "old-1").exists()
+    assert WHY in (env.folder() / "answers.md").read_text(encoding="utf-8")
+    assert (env.row()["status"], env.row()["packet"]) == ("ready", "1_Acme_MLEngineer")
+    assert not (env.folder() / ".work").exists() and not (env.folder() / "resume").exists()
+
+
+def _remove_packet(env):
+    apply._remove(env.folder())
+    with JobDB(env.db_path) as db:
+        db.conn.execute("UPDATE jobs SET status = 'new', packet = '' WHERE id = 1")
+        db.conn.commit()
+
+
+def test_essays_only_gives_the_flags_notes_and_answers_of_a_full_essays_build(env):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    runs = [
+        Run(("Resume v1",), reply=RESUME_REPLY),
+        Run(("Letter v1",)),
+        Run(answers=answers(WHY, STORY), reply=ESSAY_REPLY),
+    ]
+    full, _ = env.build(FakeRunner(runs), essays=True)
+    assert full.status == "built", full.message
+    folder = env.folder()
+    expected = {n: (folder / n).read_text(encoding="utf-8") for n in ("notes.md", "answers.md")}
+
+    _remove_packet(env)
+    fail_the_essays(env)
+    runner = FakeRunner([Run(answers=answers(WHY, STORY), reply=ESSAY_REPLY)])
+    out, _ = env.build(runner, essays_only=True)
+    assert out.status == "built", out.message
+    assert out.flags == full.flags
+    assert "not covered by the resume: Go experience" in out.flags  # from the earlier reply
+    assert {n: (folder / n).read_text(encoding="utf-8") for n in expected} == expected
+
+
+def test_essays_only_on_a_ready_job_moves_only_the_last_answers_and_notes_aside(env):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    env.build(FakeRunner([Run(), Run(), Run(answers=answers("First draft."))]), essays=True)
+    before = docs(env)
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert out.status == "built", out.message
+    folder = env.folder()
+    assert docs(env) == before
+    assert sorted(p.name for p in (folder / "old-1").iterdir()) == ["answers.md", "notes.md"]
+    assert "First draft." in (folder / "old-1" / "answers.md").read_text(encoding="utf-8")
+    assert WHY in (folder / "answers.md").read_text(encoding="utf-8")
+    assert env.row()["status"] == "ready"
+
+
+def test_a_failed_essays_only_run_keeps_the_documents_and_puts_the_answers_back(env):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    env.build(FakeRunner([Run(), Run(), Run(answers=answers("First draft."))]), essays=True)
+    folder = env.folder()
+    kept = ("answers.md", "notes.md")
+    before = docs(env) | {n: (folder / n).read_bytes() for n in kept}
+    out, _ = env.build(FakeRunner([Run(save=False)]), essays_only=True)
+    assert out.status == "failed" and out.message.startswith("the agent didn't save")
+    assert docs(env) | {n: (folder / n).read_bytes() for n in kept} == before
+    assert not (folder / "old-1").exists() and env.row()["status"] == "ready"
+
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert out.status == "built" and docs(env) == {n: before[n] for n in (RESUME, LETTER)}
+
+
+def test_essays_only_drafts_the_essays_of_a_packet_built_without_them(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    env.build()
+    out, runner = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert out.status == "built" and out.drafted == 2 and len(runner.prompts) == 1
+
+
+def test_a_failed_rebuild_puts_the_record_back_with_the_documents_it_names(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    env.build(FakeRunner([Run(("First",))]))
+    out, _ = env.build(FakeRunner([Run(save=False)]), rebuild=True)
+    assert out.status == "failed" and (env.folder() / apply.CHECKED).is_file()
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert out.status == "built", out.message
+    assert apply.docx_text(env.folder() / RESUME) == "First"
+
+
+def _no_build(env):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+
+
+def _resume_failed(env):
+    _no_build(env)
+    env.build(FakeRunner([Run(broken=True)]), essays=True)
+
+
+def _letter_failed(env):  # the letter was saved, but its run never passed
+    _no_build(env)
+    env.build(FakeRunner([Run(), Run(returncode=1)]), essays=True)
+    assert (env.folder() / LETTER).is_file()
+
+
+def _left_from_an_older_attempt(env):  # not written by a job-pipeline run that checked it
+    _no_build(env)
+    write_docx(env.folder() / RESUME, ["Old"])
+    write_docx(env.folder() / LETTER, ["Old"])
+
+
+def _resume_broken_since(env):
+    fail_the_essays(env)
+    (env.folder() / RESUME).write_text("not a docx", encoding="utf-8")
+
+
+def _resume_deleted_since(env):
+    fail_the_essays(env)
+    (env.folder() / RESUME).unlink()
+
+
+@pytest.mark.parametrize(
+    ("setup", "file"),
+    [
+        (_no_build, RESUME),
+        (_resume_failed, RESUME),
+        (_letter_failed, LETTER),
+        (_left_from_an_older_attempt, RESUME),
+        (_resume_broken_since, RESUME),
+        (_resume_deleted_since, RESUME),
+    ],
+)
+def test_essays_only_never_reuses_a_document_no_build_checked(env, setup, file):
+    setup(env)
+    out, runner = env.build(essays_only=True)
+    assert (out.status, out.message) == (
+        "failed",
+        f"{file} isn't a readable document from a build job-pipeline checked, so it can't be "
+        "reused: `job-pipeline apply 1 --essays` builds the whole packet",
+    )
+    assert runner.prompts == [] and env.row()["status"] == "new"
+    assert not (env.folder() / "answers.md").exists()
+
+
+def test_essays_only_on_a_ready_job_without_a_record_points_to_a_rebuild(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    env.build()
+    (env.folder() / apply.CHECKED).unlink()  # a packet built before the record was kept
+    out, _ = env.build(essays_only=True)
+    assert out.status == "failed"
+    assert out.message.endswith("`job-pipeline apply 1 --rebuild --essays` builds the whole packet")
+    assert env.row()["status"] == "ready"
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_essays_only_never_drafts_under_an_ai_rule(env, force):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    env.build(essays=True)
+    env.posting = Posting(POSTING, [*AI_FORM, ESSAY], "describe")  # a rule added since
+    keep = lambda t: {k: v for k, v in t.items() if k != "job_description.md"}  # noqa: E731
+    before = keep(tree(env.folder()))
+    out, runner = env.build(essays_only=True, force=force)
+    assert (out.status, out.message) == (
+        "skipped",
+        'the posting has a rule on applicants using AI ("Use of AI: Did you use AI to apply?"), '
+        "so job-pipeline doesn't draft its essays",
+    )
+    assert runner.prompts == [] and keep(tree(env.folder())) == before
+
+
+@pytest.mark.parametrize(
+    ("form", "message"),
+    [
+        (RESUME_FORM, "the form has no required essay questions to draft"),
+        (None, "the application form wasn't read, so there are no essay questions to draft"),
+    ],
+)
+def test_essays_only_without_essay_questions_is_skipped(env, form, message):
+    env.build()
+    env.posting = Posting(POSTING, form, "describe" if form else "page")
+    out, runner = env.build(essays_only=True)
+    assert (out.status, out.message) == ("skipped", message)
+    assert runner.prompts == [] and (env.folder() / "notes.md").is_file()
+
+
+def test_an_interactive_essays_only_run_drafts_in_a_session(env):
+    fail_the_essays(env)
+    runner = FakeRunner([Run(answers=answers(WHY, STORY))])
+    out, _ = env.build(runner, essays_only=True, interactive=True)
+    assert out.status == "built" and out.drafted == 2
+    assert [c[0] for c in runner.calls] == ["interactive"]

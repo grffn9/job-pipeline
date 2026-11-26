@@ -22,6 +22,7 @@ from . import (
     applicant,
     apply,
     fill,
+    from_survey,
     llm,
     manual,
     onboarding,
@@ -335,6 +336,8 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · submitted {r['submitted']}"
     if r.get("packet"):  # the folder `job-pipeline apply` built, inside the applications folder
         line += f" · packet {r['packet']}"
+    if r.get("ai_rule"):  # apply found a rule on applicants using AI; --top passes over it
+        line += " · AI rule"
     return line
 
 
@@ -427,6 +430,64 @@ def cmd_build_commute(args) -> int:
     return 0
 
 
+def _survey_files(args) -> tuple[Path, Path, Path]:
+    """The survey folder, prefs file and applicant profile `prefs from-survey` works on: an
+    account's own (--email), else --survey with the usual prefs file and applicant profile;
+    --prefs and --applicant pick others."""
+    if args.email:
+        email = args.email.strip().lower()
+        if "@" not in email:
+            raise ValueError(f"{args.email!r} isn't an email: give the account's sign-in email")
+        paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
+        folder, prefs, person = paths.onboarding, paths.prefs, paths.applicant
+    else:
+        folder = Path(args.survey).expanduser()
+        prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
+        person = applicant.profile_path(ROOT)
+    if args.prefs:
+        prefs = Path(args.prefs).expanduser()
+    if args.applicant:
+        person = Path(args.applicant).expanduser()
+    return folder, prefs, person
+
+
+def cmd_from_survey(args) -> int:
+    """Fill the prefs file and applicant profile from the setup survey's answers, holding any
+    file whose own values differ unless --force."""
+    folder, prefs, person = _survey_files(args)
+    store = onboarding.Onboarding(folder)
+    if not store.path.exists():
+        raise FileNotFoundError(f"no survey answers in {folder}: answer the setup survey first")
+    if (upcoming := onboarding.next_step(store.answers())) is not None:
+        _print(f"The survey isn't finished (next: {onboarding.step(upcoming)['label']}): "
+               "using the answers so far")  # fmt: skip
+    result = from_survey.sync(store, prefs, person, force=args.force, dry_run=args.dry_run)
+    for path in (prefs, person):
+        mine = [c for c in result.changes if c.path == path]
+        if not mine:
+            continue
+        if path in result.written:
+            verb = "Changed"
+        elif path in result.held:
+            verb = "Not changed, its own values differ:"
+        else:
+            verb = "Would change"
+        _print(f"{verb} {path}")
+        for c in mine:
+            flag = "  (replaces your value)" if c.conflict else ""
+            _print(f"  {c.key}: {from_survey.shown(c.old)} -> {from_survey.shown(c.new)}{flag}")
+    for note in result.notes:
+        _print(note)
+    if not result.changes:
+        _print(f"{prefs.name} and {person.name} already match the survey")
+    if result.unused:
+        _print(f"Not used to rank jobs yet: {', '.join(result.unused)} (kept in the survey)")
+    if result.held:
+        _print("Re-run with --force to replace those values with the survey's")
+        return 1
+    return 0
+
+
 def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
     """apply.build's keyword arguments, the same for every job."""
     resume_dir = apply.resume_root(ROOT)
@@ -442,6 +503,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             optional_letters=args.optional_letters,
             force=args.force,
             essays=args.essays,
+            essays_only=getattr(args, "essays_only", False),
             rebuild=args.rebuild,
             agent_fill=getattr(args, "agent_fill", False),
             timeout=args.timeout * 60,
@@ -456,6 +518,15 @@ def cmd_apply(args) -> int:
         return 2
     if args.ids and (args.company or args.category or args.max_per_company):
         _print("--company, --category and --max-per-company pick jobs for --top, not ids")
+        return 2
+    if args.essays_only and args.rebuild:
+        _print(
+            "--essays-only keeps the resume and letter, --rebuild writes them again: use one "
+            "(`--rebuild --essays` builds everything)"
+        )
+        return 2
+    if args.essays_only and args.top is not None:
+        _print("--essays-only redrafts the essays of jobs you name: give ids, e.g. `apply 12`")
         return 2
     spec = agent.parse(args.llm, args.model)
     person = None
@@ -519,8 +590,18 @@ def _fill_problem(args) -> str:
 
 def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
     """The best-ranked --top new jobs, passing over jobs the prefs filter out, jobs similar to
-    a better one and jobs past --max-per-company. A pick skipped later is not replaced."""
-    ranked = rank.rank_rows(db.list(args.company, args.category, status="new"), prefs)
+    a better one, jobs past --max-per-company and (unless --force) jobs apply skipped for a
+    rule on applicants using AI. A pick skipped later is not replaced."""
+    rows = db.list(args.company, args.category, status="new")
+    if not args.force and (ruled := sum(1 for r in rows if r["ai_rule"])):
+        jobs = "job whose posting has" if ruled == 1 else "jobs whose postings have"
+        them = "it" if ruled == 1 else "them"
+        _print(
+            f"Passed over {ruled} new {jobs} a rule on applicants using AI: "
+            f"--force builds {them} anyway."
+        )
+        rows = [r for r in rows if not r["ai_rule"]]
+    ranked = rank.rank_rows(rows, prefs)
     kept = [r for r in ranked if rank.verdict(r, prefs).keep]
     similar = rank.similar_to(kept)
     kept = [r for r in kept if r["id"] not in similar]
@@ -543,7 +624,7 @@ def _plan(row: dict, args, applications: Path) -> tuple[str, str]:
     status = row["status"]
     is_fill = getattr(args, "fill", False)
     is_agent_fill = getattr(args, "agent_fill", False)
-    if status == "ready" and not args.rebuild:
+    if status == "ready" and not (args.rebuild or getattr(args, "essays_only", False)):
         packet = apply.packet_for(row)
         has_packet = row.get("packet") and (applications / packet).is_dir()
         if (args.open or is_fill or is_agent_fill) and has_packet:
@@ -866,7 +947,10 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
     optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
-        if action == "build":
+        if action == "build" and setup["opts"].essays_only:
+            packet = apply.packet_for(row)
+            _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents)")
+        elif action == "build":
             letter = _dry_letter(row["materials"], optional_letters)
             _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
         elif action == "open":
@@ -1048,6 +1132,8 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
         database=str(paths.db),
         scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
         ai=ai,
+        prefs_path=paths.prefs,
+        applicant_path=paths.applicant,
     )
 
 
@@ -1304,6 +1390,12 @@ def build_parser() -> argparse.ArgumentParser:
     _packet_flags(a)
     a.add_argument("--rebuild", action="store_true", help="build packets of ready jobs again")
     a.add_argument(
+        "--essays-only",
+        action="store_true",
+        help="draft just the essay answers again, for the resume and letter the job's last "
+        "build checked (after a failed --essays run, or for a ready packet)",
+    )
+    a.add_argument(
         "--open", action="store_true", help="open each job's apply page and packet folder"
     )
     a.add_argument(
@@ -1364,7 +1456,7 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument("--db", help=DB_HELP)
     ad.add_argument("--prefs", help=PREFS_HELP)
     ad.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
-    ad.set_defaults(func=cmd_add, rebuild=False, dry_run=False, fill=False)
+    ad.set_defaults(func=cmd_add, rebuild=False, essays_only=False, dry_run=False, fill=False)
 
     e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
     e.add_argument("file", help="the file to write: .xlsx or .csv")
@@ -1397,6 +1489,25 @@ def build_parser() -> argparse.ArgumentParser:
     bc.add_argument("--model", help="model for the first LLM in an --llm chain")
     bc.add_argument("--prefs", help=PREFS_HELP)
     bc.set_defaults(func=cmd_build_commute)
+    fs = pfs.add_parser(
+        "from-survey",
+        help="fill your prefs and applicant profile from the setup survey's answers",
+        description="Set home, commute tiers and rank in the prefs file, and name, email, links "
+        "and work authorization in the applicant profile, from the ui's setup survey. Other "
+        "keys and comments stay; a file whose own values differ is left alone unless --force.",
+    )
+    where = fs.add_mutually_exclusive_group(required=True)
+    where.add_argument("--email", help="a ui account's sign-in email: use its own files")
+    where.add_argument("--survey", help="the survey's folder (the one holding answers.json)")
+    fs.add_argument("--prefs", help="prefs file to fill (default: the account's, else the usual)")
+    fs.add_argument(
+        "--applicant",
+        help="applicant profile to fill (default: the account's, else JOB_PIPELINE_APPLICANT "
+        "or applicant.yaml)",
+    )
+    fs.add_argument("--force", action="store_true", help="replace values that differ")
+    fs.add_argument("--dry-run", action="store_true", help="show the changes, write nothing")
+    fs.set_defaults(func=cmd_from_survey)
 
     w = sub.add_parser(
         "ui",
