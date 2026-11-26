@@ -455,13 +455,16 @@ class Workspace:
         """Whether it may use AI at all: on its own key, or on the server's AI account."""
         return self.ai or self.own_key()
 
-    def sync_profile(self, view: dict) -> dict:
+    def sync_profile(self, view: dict, *, force: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
-        keeping values the person wrote themselves; view plus "profile_sync", how that went."""
+        keeping values the person wrote themselves unless force; view plus "profile_sync", how
+        that went."""
         if not view.get("complete") or self.prefs_path is None:
             return view
         try:
-            outcome = from_survey.sync(self.onboarding, self.prefs_path, self.applicant_path)
+            outcome = from_survey.sync(
+                self.onboarding, self.prefs_path, self.applicant_path, force=force
+            )
             synced = outcome.view() | {"error": ""}
         except (ValueError, OSError) as e:  # a file that can't be read: shown, nothing written
             synced = {"written": [], "held": [], "changes": [], "notes": [],
@@ -711,6 +714,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._ws().sync_profile(view))
         elif path == "/api/onboarding/skip":
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
+        elif path == "/api/onboarding/use-answers":
+            self._json(self._use_answers())
         elif path == "/api/onboarding/companies":
             self._json(self._suggest(), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/titles":
@@ -731,6 +736,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._remove_ai_key())
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
+
+    def _use_answers(self) -> dict:
+        """The summary's "Use my answers instead": replace the values the person wrote in their
+        own prefs file and applicant profile with the finished survey's answers."""
+        ws = self._ws()
+        view = ws.onboarding.view()
+        if not view.get("complete"):
+            raise _Refused(HTTPStatus.CONFLICT, "finish the survey first")
+        return ws.sync_profile(view, force=True)
 
     def _check_caller(self) -> None:
         """Only the page itself may start or open anything: it alone has the token, and a

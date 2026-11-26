@@ -99,7 +99,10 @@ async function main() {
     const resp = await fetch(path, body === undefined ? {} : { method: "POST", body });
     return resp.json();
   };
-  const window = { jobPipeline: { scanSelected: async () => void scans++ } };
+  let reloads = 0;
+  const window = {
+    jobPipeline: { scanSelected: async () => void scans++, loadJobs: async () => void reloads++ },
+  };
   vm.runInNewContext(script, {
     window,
     document: { querySelector: find },
@@ -159,6 +162,7 @@ async function main() {
       scans,
       notes,
       buttons,
+      reloads,
     }),
   );
 }
