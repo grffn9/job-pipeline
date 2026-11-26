@@ -3,7 +3,8 @@
 //   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>", ...]}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
 // path); "upload" picks a file on the shown file question, "click:<label>" clicks the button with
-// that text. The output's `text` is every bit of text the survey shows.
+// that text or aria-label. The output's `text` is every bit of text the survey shows, `posted`
+// each POST's path and body, and `buttons` each labelled button.
 "use strict";
 
 const vm = require("node:vm");
@@ -84,16 +85,18 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const { script, views, actions } = JSON.parse(input);
   const calls = [];
+  const posted = [];
   let scans = 0;
   const fetch = async (path, opts = {}) => {
     const method = opts.method || "GET";
     calls.push({ path, method });
+    if (method === "POST") posted.push({ path, body: opts.body });
     const key = `${method} ${path}`;
     const view = key in views ? views[key] : path in views ? views[path] : views["*"];
     return { ok: true, json: async () => view };
   };
   const api = async (path, body) => {
-    const resp = await fetch(path, body === undefined ? {} : { method: "POST" });
+    const resp = await fetch(path, body === undefined ? {} : { method: "POST", body });
     return resp.json();
   };
   const window = { jobPipeline: { scanSelected: async () => void scans++ } };
@@ -120,7 +123,9 @@ async function main() {
       for (const fn of input.listeners.change || []) fn({});
     } else if (action.startsWith("click:")) {
       const label = action.slice("click:".length);
-      const button = [...root.walk()].find((n) => n.tag === "button" && n.textContent === label);
+      const button = [...root.walk()].find(
+        (n) => n.tag === "button" && (n.textContent === label || n.attrs["aria-label"] === label),
+      );
       if (!button) throw new Error(`no button labelled ${label}`);
       for (const fn of button.listeners.click || []) fn({ target: button });
     }
@@ -128,6 +133,9 @@ async function main() {
   }
   const error = find("#survey-error");
   const q = find("#survey-q");
+  const buttons = [...root.walk()]
+    .filter((n) => n.tag === "button" && n.attrs["aria-label"])
+    .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
   const texts = [];
   const gather = (n) => {
     if (n.hidden) return;
@@ -147,8 +155,10 @@ async function main() {
       question: q ? q.textContent : null,
       text: texts.join(" | "),
       calls,
+      posted,
       scans,
       notes,
+      buttons,
     }),
   );
 }
