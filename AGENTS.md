@@ -30,7 +30,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key),
-  `rank.py` rank order shared by scan/list/export/ui, `scan.py` per-company pipeline, `db.py`
+  `rank.py` rank order shared by scan/list/export/ui, `redact.py` cuts server paths out of error
+  text the ui shows (the full error goes to the log), `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table and
   Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
