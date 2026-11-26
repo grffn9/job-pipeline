@@ -37,6 +37,11 @@ TEXT_LIMIT = 4000  # characters in a free-text answer
 FIELD_LIMIT = 200  # characters in a one-line field
 COMPANY_LIMIT = 200  # companies on the list, picked or not
 UPLOAD_LIMIT = 10 * 1024 * 1024  # bytes in one uploaded template
+LETTER_DRAFT = "cover_letter.docx"  # the template drafted when the person skipped the upload
+LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a packet's resume/
+# The answers copied beside the resume as setup-answers.json, for the prompts to draw on.
+CONTEXT_KEYS = ("fields", "titles", "links", "location", "workplace", "experience",
+                "authorization", "extra", "priorities")  # fmt: skip
 DOCUMENTS = (".docx", ".pdf", ".doc", ".odt", ".rtf", ".md", ".txt")
 
 FIELDS = (
@@ -740,6 +745,11 @@ def _write_atomic(path: Path, data: bytes) -> None:
         raise
 
 
+def _letter_skipped(answers: Mapping[str, object]) -> bool:
+    """Whether the person skipped the cover letter upload: "write one for me"."""
+    return "cover_letter" in answers and answers["cover_letter"] is None
+
+
 class Onboarding:
     """The survey's saved answers in one folder: answers.json, plus one file per upload step
     named after the step (resume.docx), never after what the person called it. The folder is
@@ -807,7 +817,8 @@ class Onboarding:
         }
 
     def _shown(self, data: dict) -> dict:
-        return self._view(data) | {"folder": str(self.folder)}
+        drafted = _letter_skipped(data["answers"]) and self._letter(data["answers"]) is not None
+        return self._view(data) | {"folder": str(self.folder), "letter_drafted": drafted}
 
     def view(self) -> dict:
         """The survey, every answer so far, the last company suggestions, and the next step."""
@@ -920,53 +931,71 @@ class Onboarding:
         companies = self.answers().get("companies") or []
         return [c["name"] for c in companies if isinstance(c, dict) and c.get("selected")]
 
-    def resume_dir(self) -> Path:
-        """Make the uploaded application templates available to an Apply run.
+    def has_resume(self) -> bool:
+        """Whether the survey has an uploaded resume on disk, to build packets from."""
+        with self._lock:
+            return self._resume(self._read()["answers"]) is not None
 
-        The application builder works from a directory of source files.  Keeping this small
-        working directory beside the survey avoids changing a user's existing ``resume/``
-        folder while ensuring the template they uploaded is the one the UI uses.
-        """
+    def _resume(self, answers: dict) -> Path | None:
+        saved = answers.get("resume")
+        if not isinstance(saved, dict) or not isinstance(saved.get("file"), str):
+            return None
+        path = self.folder / saved["file"]
+        return path if path.is_file() else None
+
+    def _letter(self, answers: dict) -> Path | None:
+        """The cover letter template: the person's upload, else the one drafted for them."""
+        saved = answers.get("cover_letter")
+        if isinstance(saved, dict) and isinstance(saved.get("file"), str):
+            path = self.folder / saved["file"]
+        elif _letter_skipped(answers):
+            path = self.folder / LETTER_DRAFT
+        else:
+            return None
+        return path if path.is_file() else None
+
+    def needs_letter_draft(self) -> bool:
+        """Whether the person skipped the cover letter (write one for me) and none is drafted
+        yet: the next packet that needs a letter drafts the template first."""
         with self._lock:
             answers = self._read()["answers"]
-            saved = answers.get("resume")
-            if not isinstance(saved, dict) or not isinstance(saved.get("file"), str):
+            return _letter_skipped(answers) and self._letter(answers) is None
+
+    def save_letter_draft(self, data: bytes) -> bool:
+        """Keep the cover letter template drafted for the person as cover_letter.docx, used by
+        every later packet. False (and nothing saved) when they uploaded one meanwhile."""
+        with self._lock:
+            answers = self._read()["answers"]
+            if not _letter_skipped(answers):
+                return False
+            _write_atomic(self.folder / LETTER_DRAFT, data)
+            return True
+
+    def copy_sources(self, dest: Path) -> dict[str, str | None]:
+        """Write a packet's resume sources from the survey into dest: the resume (a .docx as
+        template.docx, the layout the resume prompt keeps; any other file as resume.<ext>, its
+        content), the cover letter template as cover_letter_template.<ext> and the answers the
+        prompts can use as setup-answers.json. The names written: {"resume", "letter"}."""
+        with self._lock:
+            answers = self._read()["answers"]
+            resume = self._resume(answers)
+            if resume is None:
                 raise OnboardingError("upload a resume in Setup before building an application")
-            source = self.folder / saved["file"]
-            if not source.is_file():
-                raise OnboardingError(f"the uploaded resume is missing: {source}")
-            target = self.folder / "resume"
-            target.mkdir(parents=True, exist_ok=True)
-            for child in target.iterdir():
-                if child.is_file() or child.is_symlink():
-                    child.unlink()
-                elif child.is_dir():
-                    shutil.rmtree(child)
-            shutil.copyfile(source, target / source.name)
-            letter = answers.get("cover_letter")
-            if isinstance(letter, dict) and isinstance(letter.get("file"), str):
-                letter_source = self.folder / letter["file"]
-                if letter_source.is_file():
-                    shutil.copyfile(letter_source, target / letter_source.name)
-            context = {
-                key: answers[key]
-                for key in (
-                    "fields",
-                    "titles",
-                    "links",
-                    "location",
-                    "workplace",
-                    "experience",
-                    "authorization",
-                    "extra",
-                    "priorities",
-                )
-                if key in answers
+            letter = self._letter(answers)
+            dest.mkdir(parents=True, exist_ok=True)
+            ext = resume.suffix.lower()
+            names: dict[str, str | None] = {
+                "resume": "template.docx" if ext == ".docx" else f"resume{ext}",
+                "letter": f"{LETTER_TEMPLATE}{letter.suffix.lower()}" if letter else None,
             }
-            (target / "setup-answers.json").write_text(
+            shutil.copyfile(resume, dest / names["resume"])
+            if letter:
+                shutil.copyfile(letter, dest / names["letter"])
+            context = {key: answers[key] for key in CONTEXT_KEYS if key in answers}
+            (dest / "setup-answers.json").write_text(
                 json.dumps(context, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
             )
-            return target
+            return names
 
 
 def _commute_around(base: Prefs, place: str, drafted: Mapping | None) -> Prefs:

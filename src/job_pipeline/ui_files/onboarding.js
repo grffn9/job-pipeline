@@ -48,6 +48,7 @@
       unusedPriorities: view.unused_priorities || [],
       profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
+      letterDrafted: !!view.letter_drafted,
     });
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
   }
@@ -941,7 +942,10 @@
         return `${kept.length} selected: ${kept.slice(0, 8).join(", ")}${kept.length > 8 ? ", …" : ""}`;
       }
       case "file":
-        return v ? `${v.name} (${bytes(v.size)})` : "Skipped: we'll write one for you";
+        if (v) return `${v.name} (${bytes(v.size)})`;
+        return step.id === "cover_letter" && survey.letterDrafted
+          ? "Written for you from your resume (cover_letter.docx), used for every letter"
+          : "Skipped: we'll write one for you";
       case "fields":
         return (
           step.inputs

@@ -512,10 +512,12 @@ def cmd_from_survey(args) -> int:
 
 def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
     """apply.build's keyword arguments, the same for every job."""
+    resume_dir = apply.resume_root(ROOT)
     return {
         "prefs": prefs,
         "applications": apply.applications_root(ROOT),
-        "resume_dir": apply.resume_root(ROOT),
+        "resume_dir": resume_dir,
+        "survey": apply.survey_source(resume_dir),
         "prompts_dir": prompts.prompts_dir(ROOT),
         "opts": apply.Options(
             spec,
@@ -700,6 +702,13 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
     return lines, ""
 
 
+def _no_resume(resume_dir: Path) -> str:
+    """Why apply has nothing to build from: no resume folder, and no survey upload either."""
+    if os.environ.get(apply.SURVEY_VAR, "").strip():  # a run for a ui account
+        return f"no resume to build from: upload one in Setup (or add your files to {resume_dir})"
+    return f"resume folder not found: {resume_dir} (set JOB_PIPELINE_RESUME_DIR)"
+
+
 def _build_packets(
     db: JobDB, rows: list[dict], args, setup: dict, person: applicant.Applicant | None = None
 ) -> int:
@@ -718,13 +727,14 @@ def _build_packets(
         if problem:
             _print(f"error: {problem}")
             return 2
-        if not resume_dir.is_dir():
-            _print(f"error: resume folder not found: {resume_dir} (set JOB_PIPELINE_RESUME_DIR)")
+        if setup["survey"] is None and not resume_dir.is_dir():
+            _print(f"error: {_no_resume(resume_dir)}")
             return 2
         sources = load_sources(Path(args.sources))
         _print(f"Building {todo} {packets} {where}")
         for line in prompt_lines:
             _print(line)
+        _print(apply.sources_line(resume_dir, setup["survey"]))
     elif person is not None:
         sources = load_sources(Path(args.sources))
     # Headless, a hangup or kill at any point (a posting being read, between runs) ends the run
@@ -952,8 +962,11 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(line)
     if problem:
         _print(f"error: {problem}")
-    if todo and not setup["resume_dir"].is_dir():
-        _print(f"Resume folder not found: {setup['resume_dir']} (set JOB_PIPELINE_RESUME_DIR)")
+    if todo and setup["survey"] is None and not setup["resume_dir"].is_dir():
+        problem = _no_resume(setup["resume_dir"])
+        _print(problem[0].upper() + problem[1:])
+    elif todo:
+        _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
     optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
         if action == "build" and setup["opts"].essays_only:
@@ -1211,9 +1224,8 @@ def _ui_workspace(
     own_ledger = paths.runs / "ai-usage.jsonl"
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
+        # apply builds from the account's own resume/ if it has one, else its Setup uploads
         environ = dict(env)
-        if run_args and run_args[0] == "apply":  # the resume uploaded in Setup, no other
-            environ["JOB_PIPELINE_RESUME_DIR"] = str(store.resume_dir())
         if credential.saved():  # read at each launch: the key may be saved or removed since
             environ |= credential.environ() | {AI_LEDGER_VAR: str(own_ledger)}
             run_args = _on_own_key(run_args)
@@ -1488,8 +1500,8 @@ NOT_RECORDED = "(not recorded)"  # a folder from before account.json, not used s
 def _account_environ(args) -> dict[str, str]:
     """The settings that point this command at the --account's own files, as the ui's runs for
     it get them: its database, prefs, packets, applicant profile, browser profile and runs, the
-    server's one AI ledger, for building packets the resume it uploaded in Setup, and for a
-    scan its survey's job titles and the shared checklist left unticked. AccountError for an
+    server's one AI ledger, for building packets its own resume/ else its Setup uploads, and for
+    a scan its survey's job titles and the shared checklist left unticked. AccountError for an
     account with no folder, or with --db or --prefs given too."""
     if getattr(args, "db", None) or getattr(args, "prefs", None):
         raise accounts.AccountError(
@@ -1497,25 +1509,10 @@ def _account_environ(args) -> dict[str, str]:
         )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
-    if args.cmd in ("apply", "add"):
-        env["JOB_PIPELINE_RESUME_DIR"] = str(_account_resume(paths, args))
     if args.cmd == "scan":  # as the ui scans for it
         args.no_tick = True  # companies.md is the server's, shared by every account
         args.survey = args.survey or str(paths.onboarding)  # its survey's job titles
     return env
-
-
-def _account_resume(paths: accounts.Paths, args) -> Path:
-    """The resume folder an account's packets are built from: the one it uploaded in Setup.
-    Never the server's own resume/, which is somebody else's."""
-    store = onboarding.Onboarding(paths.onboarding)
-    if getattr(args, "dry_run", False):
-        return store.folder / "resume"  # the dry run writes nothing, not even this copy
-    try:
-        return store.resume_dir()
-    except onboarding.OnboardingError as e:
-        _print(f"warning: {paths.identity}: {e}")
-        return store.folder / "resume-not-uploaded"  # missing: building a packet stops
 
 
 @contextlib.contextmanager

@@ -38,7 +38,7 @@ def test_a_new_account_gets_every_file_in_its_own_folder(tmp_path):
 def test_two_accounts_share_no_path(tmp_path):
     a = accounts.own_paths(tmp_path, {"email": "a@example.com"})
     b = accounts.own_paths(tmp_path, {"email": "b@example.com"})
-    fields = ("folder", "db", "prefs", "applications", "onboarding", "applicant",
+    fields = ("folder", "db", "prefs", "applications", "onboarding", "resume", "applicant",
               "browser_profile", "runs")  # fmt: skip
     assert not {getattr(a, f) for f in fields} & {getattr(b, f) for f in fields}
 
@@ -53,7 +53,10 @@ def test_an_accounts_paths_reach_its_runs_through_the_environment(tmp_path):
         "JOB_PIPELINE_APPLICANT": str(paths.applicant),
         "JOB_PIPELINE_BROWSER_PROFILE": str(paths.browser_profile),
         "JOB_PIPELINE_RUNS": str(paths.runs),
+        "JOB_PIPELINE_RESUME_DIR": str(paths.resume),  # its own, never the server's resume/
+        "JOB_PIPELINE_ONBOARDING": str(paths.onboarding),  # its survey's templates
     }
+    assert paths.resume == paths.folder / "resume"
 
 
 def test_prepare_makes_the_folder_and_an_empty_prefs_file_once(tmp_path):
