@@ -160,7 +160,7 @@ choose one of the built-ins or add and reuse a custom label.
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
-`--optional-letters`, `--essays`, `--db`, `--prefs` and `--sources` (the agent is headless: `--interactive`
+`--optional-letters`, `--essays` and `--sources`, and the account's own database and prefs (the agent is headless: `--interactive`
 needs a terminal). The job turns `ready` when its packet is built. **Open** opens a built
 packet's apply page in a new tab and lists its files (resume, cover letter, notes, essay drafts)
 to download: it opens nothing on the computer running the server. Only `new` jobs can be built
@@ -182,14 +182,17 @@ its own account. Each has its own folder, `profiles/<account>/` (or under
 applicant and browser profile, and run logs, and its own apply queue and scan. Nobody sees or
 changes another account's jobs, runs or packets.
 
-The owner (`JOB_PIPELINE_OWNER`; locally the `DEV_AUTH_EMAIL`, or the only `ALLOWED_EMAILS`
-entry when there is one) works on the server's own files instead: the `--db`, prefs and
-`applications/` the command line uses, so a single-user setup keeps its jobs.
+Every account is the same, yours included: none of them uses the `--db`, prefs or
+`applications/` the command line uses. To start an account with the jobs and packets you
+already have, copy them in once with `job-pipeline import-account EMAIL` (it reads `--db` or
+`JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
+already has jobs or packets; the originals are left as they are).
 
 Apply, scan's AI classifier and the survey's AI drafts run on the server's own claude or copilot
-login, so only the accounts in `AI_ALLOWED_EMAILS` use them (unset: the owner alone; `*`:
-everyone). Anyone else can fill in their profile, add companies and jobs themselves, scan with
-the regex prefilter only, and track statuses; their Apply buttons stay off.
+login, so only the accounts in `AI_ALLOWED_EMAILS` use them (`*`: everyone signed in; unset:
+nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile, add companies
+and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
+stay off.
 
 #### Profile setup
 

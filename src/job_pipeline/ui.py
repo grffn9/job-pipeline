@@ -624,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
                 f"{what} uses the server's AI account, which {who} isn't allowed to use: "
-                f"ask the server's owner to add you to {accounts.AI_VAR}",
+                f"ask whoever runs this server to add you to {accounts.AI_VAR}",
             )
 
     def _body(self):
