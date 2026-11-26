@@ -3,8 +3,10 @@
 For each job, the posting is re-read into a packet folder, a locked-down headless LLM agent
 tailors a resume and cover letter there from the user's prompt files (and, with --essays,
 drafts the form's essay answers into answers.md), and the job is marked "ready" for the human
-to review and submit. The helpers here name packets, decide whether a
-letter is wanted, spot a posting's rules on AI use, read .docx text and parse the agent's reply.
+to review and submit. With --essays-only, just the essay answers are drafted again, for the
+documents an earlier build checked and recorded in .checked.json. The helpers here name
+packets, decide whether a letter is wanted, spot a posting's rules on AI use, read .docx text
+and parse the agent's reply.
 """
 
 from __future__ import annotations
@@ -479,6 +481,9 @@ WORK = ".work"
 NOTES = "notes.md"
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
+# The documents this packet's last build checked (with the prompt and reply that made each),
+# so --essays-only reuses those and never a document no build vouched for.
+CHECKED = ".checked.json"
 DESCRIPTION = "job_description.md"
 NESTED = "applications"  # where a prompt written for a projects folder saves (<name>/ below)
 MTIME_SLACK = 2.0  # seconds: file systems with coarse timestamps (FAT keeps 2 s)
@@ -522,6 +527,7 @@ class Options:
     optional_letters: bool = False
     force: bool = False  # build even when the posting has a rule on applicants using AI
     essays: bool = False  # draft the form's required essay answers (never under an AI rule)
+    essays_only: bool = False  # draft just those, for the documents the last build checked
     rebuild: bool = False
     agent_fill: bool = False
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
@@ -730,13 +736,14 @@ class _Job:
     runner: Runner
     today: date
     flags: list[str] = field(default_factory=list)
-    used: list[prompts.Prompt] = field(default_factory=list)  # prompt files, in run order
+    used: list[str] = field(default_factory=list)  # prompt files, in run order, for notes.md
     replies: list[tuple[str, str | None]] = field(default_factory=list)  # (kind, reply)
     moved: list[tuple[Path, Path]] = field(default_factory=list)  # (was, now in old-N)
     form_read: bool = False
     essays: list[forms.Field] = field(default_factory=list)  # the form's required essays
     rule: str | None = None  # the posting's rule on applicants using AI, built with --force
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
+    checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
 
     @property
     def id(self) -> int:
@@ -760,7 +767,7 @@ class _Job:
         except JobNotFound:
             raise _Failed("the job is no longer in the database") from None
         status = self.row.get("status")
-        if status == "new" or (status == "ready" and self.opts.rebuild):
+        if status == "new" or (status == "ready" and (self.opts.rebuild or self.opts.essays_only)):
             return ""
         return f"its status is now {status}"
 
@@ -789,17 +796,22 @@ class _Job:
         return stuck
 
     def move_aside(self) -> None:
-        """Move an earlier attempt's documents and notes, and the applications/ folder a prompt
-        may have saved some under, into the next old-N folder, so only what this run writes
-        can pass the checks (and a rebuild keeps the last packet)."""
+        """Move an earlier attempt's documents, their record and notes, and the applications/
+        folder a prompt may have saved some under, into the next old-N folder, so only what
+        this run writes can pass the checks (and a rebuild keeps the last packet). With
+        --essays-only just the notes and answers move: the documents are reused in place."""
+        whole = not self.opts.essays_only
         items = sorted(
             p
             for p in self.folder.iterdir()
             if p.is_file()
             and not p.name.startswith("~$")  # Word's lock file for an open document
-            and (p.suffix.lower() == ".docx" or p.name in (NOTES, ANSWERS))
+            and (
+                p.name in (NOTES, ANSWERS)
+                or (whole and (p.suffix.lower() == ".docx" or p.name == CHECKED))
+            )
         )
-        if (self.folder / NESTED).is_dir():  # else a quick retry could lift what it left there
+        if whole and (self.folder / NESTED).is_dir():  # else a quick retry could lift it
             items.append(self.folder / NESTED)
         if not items:
             return
@@ -814,6 +826,12 @@ class _Job:
             self.moved.append((p, old / p.name))
 
     def run(self, entry: dict | None) -> Outcome:
+        resume = f"{self.name}_Resume.docx"
+        letter = f"{self.name}_Cover_Letter.docx"
+        only = self.opts.essays_only
+        record = self._read_checked() if only else {}
+        if only:  # before the posting is read: without a checked resume there is nothing to do
+            self._reusable(record, "resume", resume)
         p = posting.read(self.row, entry)
         if p.fields is None and self.opts.agent_fill:
             b = posting.board(self.row, entry)
@@ -840,6 +858,9 @@ class _Job:
         both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip()) if t))
         rule = ai_rule(both, [(f.label, f.description) for f in p.fields or []])
         unrecorded = self._record_rule(rule or "")
+        if rule and only:  # never drafted under an AI rule, --force or not
+            why = f'the posting has a rule on applicants using AI ("{rule}"), so job-pipeline '
+            return Outcome(self.id, "skipped", self.name, why + "doesn't draft its essays")
         if rule and not self.opts.force:
             why = (
                 f'the posting has a rule on applicants using AI: "{rule}". --force builds it '
@@ -859,18 +880,35 @@ class _Job:
         if not self.form_read:
             self.flags.append("application form not read: AI rule and essay questions not checked")
         self.essays = [f for f in p.fields or [] if forms.is_essay(f)]
+        if only and not self.form_read:
+            why = "the application form wasn't read, so there are no essay questions to draft"
+            return Outcome(self.id, "skipped", self.name, why)
+        if only and not self.essays:
+            why = "the form has no required essay questions to draft"
+            return Outcome(self.id, "skipped", self.name, why)
         materials = forms.summarize(p.fields).materials if p.fields else self.row["materials"]
         want = wants_letter(materials, self.opts.optional_letters)
-        self._copy_resume()
-        resume = f"{self.name}_Resume.docx"
-        self._make("resume", self.prefs.resume_prompt, resume)
         docs = [("resume", resume)]
-        if want:
-            letter = f"{self.name}_Cover_Letter.docx"
-            self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
-            docs.append(("letter", letter))
-        if self.opts.essays and self.essays and not rule:  # never drafted under an AI rule
-            self._draft_answers(resume)
+        if only:
+            # an optional letter the last build wrote is reused even without --optional-letters
+            kept = "letter" in record and (self.folder / letter).is_file()
+            want = want or (kept and letter_need(materials) != "none")
+            docs += [("letter", letter)] if want else []
+            for kind, file in docs:
+                self._reuse(record, kind, file)
+            self._copy_resume()
+        else:
+            self._copy_resume()
+            self._make("resume", self.prefs.resume_prompt, resume)
+            if want:
+                self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
+                docs.append(("letter", letter))
+        if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
+            try:
+                self._draft_answers(resume)
+            except _Failed as e:
+                again = f"`job-pipeline apply {self.id} --essays-only` retries just the essays"
+                raise _Failed(f"{e}; {again}") from None
         texts = [(kind, file, self._final_text(file)) for kind, file in docs]
         if self.drafts is not None:
             texts.append(("questions", ANSWERS, "\n\n".join(self.drafts)))
@@ -976,7 +1014,8 @@ class _Job:
 
     def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> None:
         """Run the agent for one document, then check it saved a readable .docx this run, so a
-        bad resume stops the build before the letter run."""
+        bad resume stops the build before the letter run. A document that passes goes in
+        CHECKED, with its prompt and the agent's reply, for a later --essays-only run."""
         start = self._run(kind, prompt_name, output, resume)
         self._lift()
         path = self.folder / output
@@ -986,6 +1025,58 @@ class _Job:
             docx_text(path)
         except ValueError:
             raise _Failed(f"{output} isn't a readable Word file") from None
+        reply = self.replies[-1][1]
+        self.checked.append({"kind": kind, "file": output, "prompt": self.used[-1], "reply": reply})
+        record = json.dumps({"documents": self.checked}, indent=2)
+        (self.folder / CHECKED).write_text(record + "\n", encoding="utf-8")
+
+    def _read_checked(self) -> dict[str, dict]:
+        """CHECKED's entries by kind ({} when there is none, or it doesn't read). Only a plain
+        file name in this folder counts, so a damaged record can't point anywhere else."""
+        try:
+            found = json.loads((self.folder / CHECKED).read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+            return {}
+        items = found.get("documents") if isinstance(found, dict) else None
+        entries: dict[str, dict] = {}
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            file, reply = item.get("file"), item.get("reply")
+            if (
+                item.get("kind") in ("resume", "letter")
+                and isinstance(file, str)
+                and file == Path(file).name not in ("", ".", "..")
+                and isinstance(item.get("prompt"), str)
+                and (reply is None or isinstance(reply, str))
+            ):
+                entries.setdefault(item["kind"], item)
+        return entries
+
+    def _reusable(self, record: dict[str, dict], kind: str, file: str) -> dict:
+        """The CHECKED entry for a document --essays-only may reuse: one the last build checked,
+        still in the packet folder and still a readable .docx. Else the build stops."""
+        entry = record.get(kind)
+        path = self.folder / file
+        try:
+            if entry is None or entry["file"] != file or not path.is_file():
+                raise ValueError(file)
+            docx_text(path)
+        except ValueError:
+            rebuild = " --rebuild" if self.rebuilding else ""
+            raise _Failed(
+                f"{file} isn't a readable document from a build job-pipeline checked, so it "
+                f"can't be reused: `job-pipeline apply {self.id}{rebuild} --essays` builds the "
+                "whole packet"
+            ) from None
+        return entry
+
+    def _reuse(self, record: dict[str, dict], kind: str, file: str) -> None:
+        """Take a document the last build checked as this run's, with its prompt and the
+        agent's reply, so notes.md and the review flags read as a full build's."""
+        entry = self._reusable(record, kind, file)
+        self.used.append(entry["prompt"])
+        self.replies.append((kind, entry["reply"]))
 
     def _draft_answers(self, resume: str) -> None:
         """Run the letter prompt in questions mode on the form's essays, then write answers.md
@@ -1031,7 +1122,7 @@ class _Job:
         a headless run that times out or fails stops the build. The agent gets "\\n" line
         endings on every OS, in either mode, whatever the prompt file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
-        self.used.append(found)
+        self.used.append(f"{found.name} ({'bundled: ' if found.bundled else ''}{found.path})")
         note = run_note(
             kind,
             output=output,
@@ -1143,8 +1234,7 @@ class _Job:
         row, spec = self.row, self.opts.agent
         agent_name = f"{spec.name} ({spec.model})" if spec.model else spec.name
         mode = "interactive" if self.opts.interactive else "headless"
-        used = [f"{u.name} ({'bundled: ' if u.bundled else ''}{u.path})" for u in self.used]
-        used = list(dict.fromkeys(used))  # the letter prompt also drafts the essays
+        used = list(dict.fromkeys(self.used))  # the letter prompt also drafts the essays
         lines = [
             f"# {row['title']} at {row['company']}",
             "",
@@ -1181,7 +1271,7 @@ class _Job:
             else:
                 lead = (
                     "Write these yourself, or have them drafted with "
-                    f"`job-pipeline apply {self.id} --rebuild --essays`."
+                    f"`job-pipeline apply {self.id} --essays-only`."
                 )
             lines += [lead, ""]
             for f in self.essays:

@@ -12,6 +12,7 @@ from job_pipeline.prefs import (
     load_prefs,
     parse_prefs,
     resolve_prefs_path,
+    write_keys,
 )
 
 
@@ -624,3 +625,36 @@ def test_dump_commute_leaves_the_apply_block_alone(tmp_path):
     p = load_prefs(path)
     assert (p.resume_prompt, p.letter_prompt) == ("my-resume", "short-letter")
     assert p.tier_names == ("A", "B", "C")
+
+
+# --- write_keys: set some top-level keys of a YAML file, keeping the rest ---
+
+
+def test_write_keys_replaces_and_adds_keys_keeping_comments(tmp_path):
+    path = write(tmp_path, YAML)
+    write_keys(path, {"rank": ["comp", "fde"], "home": "Ashford, ME"}, parse_prefs)
+    p = load_prefs(path)
+    assert (p.home, p.rank) == ("Ashford, ME", ("comp", "fde"))
+    assert p.commute == parse_prefs(FULL).commute  # untouched
+    text = path.read_text(encoding="utf-8")
+    assert "# my prefs" in text and "# ordered tiers, best first" in text
+
+
+def test_write_keys_makes_a_missing_file(tmp_path):
+    path = tmp_path / "sub" / "prefs.yaml"
+    write_keys(path, {"home": "Arden, ME"}, parse_prefs)
+    assert load_prefs(path).home == "Arden, ME"
+
+
+def test_write_keys_writes_nothing_when_the_check_refuses(tmp_path):
+    path = write(tmp_path, YAML)
+    with pytest.raises(PrefsError, match="rank"):
+        write_keys(path, {"rank": ["nope"]}, parse_prefs)
+    assert path.read_text(encoding="utf-8") == YAML
+    assert files_in(tmp_path) == ["prefs.yaml"]
+
+
+def test_write_keys_can_add_new_keys_after_the_last(tmp_path):
+    path = write(tmp_path, "# top\nhome: Arden, ME\n")
+    write_keys(path, {"rank": ["comp"]}, parse_prefs, at_end=True)
+    assert path.read_text(encoding="utf-8") == "# top\nhome: Arden, ME\nrank:\n  - comp\n"
