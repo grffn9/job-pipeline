@@ -183,7 +183,10 @@ COMPANY_TYPES = (
     ("small", "Small businesses (under 500)"),
     ("public", "Government, nonprofits and universities"),
 )
-SUGGEST_TOTAL = 100  # companies the AI is asked to draft
+SUGGEST_TOTAL = 100  # the most companies the AI is asked to draft, and the default
+# How many companies the person asks the AI to draft, chosen on the Companies screen and saved
+# with the answers under this key (an answer, not a screen of its own).
+COUNT_KEY = "company_count"
 ZIP_RE = re.compile(r"\d{5}(?:-\d{4})?")
 
 
@@ -309,13 +312,14 @@ STEPS: list[dict] = [
         "kind": "companies",
         "label": "Companies",
         "question": "Which companies should we pull jobs from?",
-        "help": f"An AI drafted about {SUGGEST_TOTAL} from your fields, job titles, the kinds of "
-        "company you ranked and where you live. Slide to choose how many of the top ones to "
-        "search, untick any you don't want, tick them again if you change your mind, or add "
-        "your own. Jobs are always read from each company's own careers site, never a job "
-        "board like LinkedIn or Indeed.",
+        "help": f"An AI suggests up to {SUGGEST_TOTAL}, as many as you choose, from your "
+        "fields, job titles, the kinds of company you ranked and where you live. Slide to "
+        "choose how many of the top ones to search, untick any you don't want, tick them again "
+        "if you change your mind, or add your own. Jobs are always read from each company's "
+        "own careers site, never a job board like LinkedIn or Indeed.",
         "min": 1,
         "search_max": SUGGEST_TOTAL,  # the slider ticks at most this many suggestions
+        "suggest_max": SUGGEST_TOTAL,  # the most companies the person can ask the AI for
     },
     {
         "id": "resume",
@@ -677,9 +681,26 @@ def company_mix(order: list[str], total: int = SUGGEST_TOTAL) -> list[tuple[str,
     return list(zip(order, counts, strict=True))
 
 
+def _is_count(value) -> bool:
+    return type(value) is int and 1 <= value <= SUGGEST_TOTAL
+
+
+def check_count(value) -> int:
+    """How many companies to ask the AI for: a whole number from 1 to SUGGEST_TOTAL."""
+    if not _is_count(value):
+        raise SurveyError(f"Companies to suggest: a whole number from 1 to {SUGGEST_TOTAL}")
+    return value
+
+
+def suggest_count(answers: Mapping[str, object]) -> int:
+    """How many companies the person asked the AI to draft; SUGGEST_TOTAL until they choose."""
+    value = answers.get(COUNT_KEY)
+    return value if _is_count(value) else SUGGEST_TOTAL
+
+
 def suggest_basis(answers: Mapping[str, object]) -> dict:
-    """Every answer the company list is drafted from; a list drafted from another basis is
-    stale."""
+    """Every answer the company list is drafted from, and how many companies it asks for; a
+    list drafted from another basis is stale."""
 
     def listed(key: str) -> list:
         value = answers.get(key)
@@ -690,6 +711,7 @@ def suggest_basis(answers: Mapping[str, object]) -> dict:
         "titles": listed("titles"),
         "company_types": listed("company_types"),
         "home": home(answers),
+        "count": suggest_count(answers),
     }
 
 
@@ -785,6 +807,15 @@ def _letter_skipped(answers: Mapping[str, object]) -> bool:
     return "cover_letter" in answers and answers["cover_letter"] is None
 
 
+def _counted(suggested: dict | None) -> dict | None:
+    """A saved company suggestion whose basis says how many companies it asked for: one
+    drafted before the person could choose asked for SUGGEST_TOTAL."""
+    basis = suggested.get("basis") if suggested else None
+    if isinstance(basis, dict):
+        basis.setdefault("count", SUGGEST_TOTAL)
+    return suggested
+
+
 class Onboarding:
     """The survey's saved answers in one folder: answers.json, plus one file per upload step
     named after the step (resume.docx), never after what the person called it. The folder is
@@ -816,7 +847,7 @@ class Onboarding:
         synced = data.get("synced")
         return {
             "answers": data["answers"],
-            "suggested": data.get("suggested"),
+            "suggested": _counted(data.get("suggested")),
             "commute": commute if isinstance(commute, dict) else None,
             "titles_suggested": titles if isinstance(titles, dict) else {},
             "synced": synced if isinstance(synced, dict) else {},
@@ -919,12 +950,22 @@ class Onboarding:
             if f"{step_id}{ext}" != keep:
                 (self.folder / f"{step_id}{ext}").unlink(missing_ok=True)
 
+    def save_count(self, value) -> dict:
+        """Check and save how many companies to ask the AI for; the view after it. A list
+        drafted for another number is then stale. SurveyError leaves everything as it was."""
+        count = check_count(value)
+        with self._lock:
+            data = self._read()
+            data["answers"][COUNT_KEY] = count
+            self._write(data)
+            return self._shown(data)
+
     def save_suggestions(self, basis: dict, companies: list[dict]) -> dict:
         """Keep the AI's last company suggestions and the fields and titles they came from, so
         a reload shows them without asking again."""
         with self._lock:
             data = self._read()
-            data["suggested"] = {"basis": basis, "companies": companies}
+            data["suggested"] = _counted({"basis": dict(basis), "companies": companies})
             self._write(data)
             return self._shown(data)
 
