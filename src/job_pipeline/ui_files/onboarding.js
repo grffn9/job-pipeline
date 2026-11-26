@@ -750,7 +750,7 @@
       ),
       el("p", {
         class: "muted small",
-        text: "This first version finds each company's job board; reading its jobs comes when the pull is linked to scanning.",
+        text: "Each company's jobs that match your job titles and level go straight into your Jobs tab. A company we have no job board for yet is skipped.",
       }),
     );
   }
