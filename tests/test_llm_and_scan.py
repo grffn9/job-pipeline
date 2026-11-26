@@ -431,6 +431,31 @@ def test_scan_scores_the_benefits_each_match_lists(monkeypatch):
     }
 
 
+def test_scan_reads_each_matchs_culture_through_the_ai_and_ranks_by_it(monkeypatch):
+    postings = [
+        posting("AI Engineer", "Boston, MA", "Ship fast, wear many hats."),
+        posting("ML Engineer", "Boston, MA", "Pair with a mentor from day one."),
+        posting("Applied AI Engineer", "Boston, MA", "Build agents."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    verdicts = [{"id": i, "match": True, "level": "entry", "category": "Similar"} for i in range(3)]
+    enrich = [{"id": 0, "culture": 1}, {"id": 1, "culture": 3}, {"id": 2, "culture": 0}]
+    backend = FakeBackend(verdicts, enrich=enrich)
+    res = scan.scan_company(ACME, backend, prefs=parse_prefs({"rank": ["culture"]}))
+    assert [(j.title, j.culture) for j in res.matches] == [
+        ("ML Engineer", 3),
+        ("Applied AI Engineer", 0),  # says nothing: ranks with the ordinary ones
+        ("AI Engineer", 1),
+    ]
+
+
+def test_scan_without_the_ai_records_no_culture_signal(monkeypatch):
+    postings = [posting("AI Engineer", "Boston, MA", "Pair with a mentor from day one.")]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    (j,) = scan.scan_company(ACME, None).matches
+    assert j.culture == 0
+
+
 def test_materials_hook_still_used_without_details(monkeypatch):
     calls = {}
     monkeypatch.setattr(

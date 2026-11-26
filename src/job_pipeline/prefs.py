@@ -64,7 +64,7 @@ class PrefsError(ValueError):
     """A prefs file that can't be read or doesn't make sense."""
 
 
-RANK_KEYS = ("location", "fde", "comp", "effort", "benefits")
+RANK_KEYS = ("location", "fde", "comp", "effort", "benefits", "culture")
 _TOP_KEYS = (
     "home",
     "commute",

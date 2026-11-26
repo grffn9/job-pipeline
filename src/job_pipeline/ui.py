@@ -34,7 +34,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import accounts, ai_usage, apply, from_survey, rank, xlsx_io
+from . import accounts, ai_usage, apply, culture, from_survey, rank, xlsx_io
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -59,6 +59,7 @@ COLUMNS = [
         ("pay", "Pay"),
         ("effort", "Effort"),
         ("benefits", "Benefits"),
+        ("culture", "Culture"),
         ("workplace", "Workplace"),
         ("clearance", "Clearance"),
         ("deadline", "Deadline"),
@@ -91,7 +92,8 @@ _INTERNAL = ("title_key", "company_key")  # duplicate-check keys, not properties
 def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     """rows (as JobDB.list gives them) in the prefs' rank order, as `list` shows them, each
     with every stored property plus: its rank, where (place and tier, and where_sort), pay as
-    text (and pay_sort, its annual USD minimum), effort, the better job it is similar_to, why
+    text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
+    score, None for no signal), the better job it is similar_to, why
     the prefs filter it out ("" when they keep it), and whether it can be applied or opened."""
     ranked = rank.rank_rows(rows, prefs)
     similar = rank.similar_to(ranked)
@@ -109,6 +111,8 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "pay": pay_text(pay),
             "pay_sort": pay.annual_min if usd and math.isfinite(pay.annual_min) else None,
             "effort": summary["effort"],
+            "culture": culture.label(row.get("culture")),
+            "culture_sort": culture.read(row.get("culture")) or None,
             "similar_to": similar.get(row["id"]),
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",
