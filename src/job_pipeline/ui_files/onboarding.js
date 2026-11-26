@@ -278,7 +278,17 @@
       draw();
       refreshNext();
       try {
-        const { suggested } = await api("/api/onboarding/companies", {});
+        // The AI can take minutes, so the server works in the background and the page asks
+        // how it is going until it is done.
+        let job = await api("/api/onboarding/companies", {});
+        while (job.state === "running") {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          if (!box.isConnected) return; // left this step: coming back picks the run up again
+          job = await api("/api/onboarding/companies");
+        }
+        if (job.state === "failed") throw new Error(job.error || "the AI suggested no companies");
+        const suggested = job.suggested;
+        if (!suggested) throw new Error("the AI suggested no companies");
         survey.suggested = suggested;
         const before = new Map(list.map((c) => [c.name.toLowerCase(), c]));
         const fresh = suggested.companies.map((c) => {
