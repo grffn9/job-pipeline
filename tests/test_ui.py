@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import apply, cli, llm, onboarding, ui
+from job_pipeline import accounts, apply, cli, llm, onboarding, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB
 from job_pipeline.prefs import Prefs
 
@@ -278,26 +278,27 @@ def test_launch_runs_job_pipeline_as_its_own_process_into_the_log(tmp_path):
 
 @pytest.fixture
 def site(jobs, tmp_path):
-    """The server on a free port over the jobs database, with a fake launcher and opener."""
+    """The server on a free port over the jobs database, with a fake launcher."""
     launch = FakeLaunch()
-    opened: list[tuple[str, Path]] = []
     db_path = tmp_path / "jobs.db"
     suggest = FakeSuggest()
     fetch = FakeFetch()
     titles = FakeTitles()
     commute = FakeCommute()
-    app = ui.App(
+    ws = ui.Workspace(
         open_db=lambda: JobDB(db_path, create=False),
         prefs=Prefs,
         applications=jobs.applications,
         apply_args=["--db", str(db_path), "--llm", "claude"],
         runs=ui.Runs(launch, tmp_path / "logs"),
         onboarding=onboarding.Onboarding(tmp_path / "onboarding"),
-        suggest=suggest,
         pull=onboarding.Pull(fetch),
-        opener=lambda url, folder: opened.append((url, folder)),
         database=str(db_path),
         scan_run=ui.ScanRun(launch, tmp_path / "logs", ["scan", "--rescan", "--no-tick"]),
+    )
+    app = ui.App(
+        workspace_for=lambda user: ws,
+        suggest=suggest,
         suggest_titles=titles,
         draft_commute=commute,
         background=lambda work: work(),  # drafting runs before the answer returns
@@ -305,9 +306,9 @@ def site(jobs, tmp_path):
     server = ui.serve(app, port=0)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     yield SimpleNamespace(
-        app=app, port=server.server_address[1], launch=launch, opened=opened, ids=jobs.ids,
+        app=app, ws=ws, port=server.server_address[1], launch=launch, ids=jobs.ids,
         applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
-        onboarding=tmp_path / "onboarding", titles=titles, commute=commute,
+        onboarding=tmp_path / "onboarding", titles=titles, commute=commute, tmp_path=tmp_path,
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -373,7 +374,7 @@ def test_jobs_api_reports_a_database_problem(site):
     def broken():
         raise DBError("No job database at x.db")
 
-    site.app.open_db = broken
+    site.ws.open_db = broken
     status, _, data = call(site, "GET", "/api/jobs")
     assert status == 500 and data == {"error": "No job database at x.db"}
 
@@ -397,7 +398,7 @@ def test_page_opens_on_the_profile_with_the_other_tabs_locked_and_no_commands_ta
 def test_apply_queues_job_pipeline_apply_for_the_jobs_picked(site):
     status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml, site.ids.fde]})
     assert status == 202 and data["run"]["ids"] == [site.ids.ml, site.ids.fde]
-    assert site.app.runs.wait_idle(10)
+    assert site.ws.runs.wait_idle(10)
     args = ["apply", str(site.ids.ml), str(site.ids.fde), "--db", str(site.db_path), "--llm",
             "claude"]  # fmt: skip
     assert site.launch.calls == [args]
@@ -412,7 +413,7 @@ def test_apply_needs_the_pages_token_and_origin(site):
     assert post(site, "/api/apply", body, **{"X-Job-Pipeline-Token": "guess"})[0] == 403
     assert post(site, "/api/apply", body, Origin="https://evil.example")[0] == 403
     assert post(site, "/api/apply", body, Origin=f"http://127.0.0.1:{site.port}")[0] == 202
-    assert site.app.runs.wait_idle(10)
+    assert site.ws.runs.wait_idle(10)
     assert len(site.launch.calls) == 1
 
 
@@ -424,7 +425,7 @@ def test_the_public_hostname_takes_the_https_origin(site):
     assert post(site, "/api/apply", body, Origin="http://jobs.example.com", **host)[0] == 403
     assert post(site, "/api/apply", body, Origin="https://evil.example", **host)[0] == 403
     assert post(site, "/api/apply", body, Origin="https://jobs.example.com", **host)[0] == 202
-    assert site.app.runs.wait_idle(10)
+    assert site.ws.runs.wait_idle(10)
 
 
 @pytest.mark.parametrize(
@@ -496,7 +497,7 @@ def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
     status, _, run = post(site, "/api/scan", {})
     assert status == 202 and run["state"] == "running"
-    assert site.app.scan_run.wait_idle(10)
+    assert site.ws.scan_run.wait_idle(10)
     assert site.launch.calls == [
         ["scan", "--rescan", "--no-tick", "--only", "Fidelity", "Vanguard"]
     ]
@@ -511,29 +512,230 @@ def test_apply_refuses_a_job_already_queued(site):
     status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml]})
     assert status == 409 and "already queued or building" in data["error"]
     site.launch.release.set()
-    assert site.app.runs.wait_idle(10)
+    assert site.ws.runs.wait_idle(10)
 
 
-def test_open_opens_a_jobs_apply_page_and_packet_folder(site):
+def test_open_hands_the_browser_the_apply_link_and_the_packets_files(site):
+    folder = site.applications / "4_Acme_AI"
+    (folder / "4_Acme_AI_Resume.docx").write_bytes(b"PK resume")
+    (folder / "notes.md").write_text("review", encoding="utf-8")
+    (folder / ".lock").write_text("", encoding="utf-8")  # the builder's own files stay out
+    (folder / ".work").mkdir()
+    (folder / "resume").mkdir()
     status, _, data = post(site, "/api/open", {"id": site.ids.ready})
-    assert status == 200 and data == {"ok": True}
-    assert site.opened == [("https://example.com/AI-Engineer", site.applications / "4_Acme_AI")]
+    assert status == 200
+    assert data == {"ok": True, "url": "https://example.com/AI-Engineer",
+                    "files": ["4_Acme_AI_Resume.docx", "notes.md"]}  # fmt: skip
     status, _, data = post(site, "/api/open", {"id": site.ids.ml})
     assert status == 409 and data["error"] == f"#{site.ids.ml} has no packet folder"
     assert post(site, "/api/open", {"id": 999})[0] == 404
     assert call(site, "POST", "/api/open", {"id": site.ids.ready})[0] == 403  # no token
 
 
-def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site, monkeypatch):
-    # The check is apply.open_packet's, the same one `apply --open` goes through.
-    calls = []
-    monkeypatch.setattr(apply.webbrowser, "open", lambda url: calls.append(("browser", url)))
-    monkeypatch.setattr(apply, "_reveal", lambda path: calls.append(("folder", path)))
-    site.app.opener = apply.open_packet
+def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site):
     with JobDB(site.db_path) as db, db.write():
         db.set_fields(site.ids.ready, url="C:\\Windows\\System32\\calc.exe")
+    status, _, data = post(site, "/api/open", {"id": site.ids.ready})
+    assert status == 200 and data["url"] == ""
+
+
+def test_open_starts_nothing_on_the_server(site, monkeypatch):
+    # The person is in their own browser, maybe on another computer: nothing opens here.
+    calls = []
+    monkeypatch.setattr(apply.webbrowser, "open", lambda url: calls.append(url))
+    monkeypatch.setattr(apply, "_reveal", lambda path: calls.append(path))
     assert post(site, "/api/open", {"id": site.ids.ready})[0] == 200
-    assert calls == [("folder", site.applications / "4_Acme_AI")]  # the folder only
+    assert calls == []
+
+
+def download(site, job_id, name, **headers):
+    return call(site, "GET", f"/api/packet/{job_id}/{name}", headers=headers)
+
+
+def test_a_packets_file_downloads_as_an_attachment(site):
+    folder = site.applications / "4_Acme_AI"
+    (folder / "4_Acme_AI Resume.docx").write_bytes(b"PK resume")
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", f"/api/packet/{site.ids.ready}/4_Acme_AI%20Resume.docx",
+                 headers={"Host": f"127.0.0.1:{site.port}"})  # fmt: skip
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and body == b"PK resume"
+    assert resp.getheader("Content-Disposition") == (
+        "attachment; filename*=UTF-8''4_Acme_AI%20Resume.docx"
+    )
+    assert resp.getheader("X-Content-Type-Options") == "nosniff"
+
+
+@pytest.mark.parametrize(
+    "name", [".lock", "..%2Fjobs.db", "%2E%2E", "resume", "missing.docx", "a%2Fb", "a%5Cb", ""]
+)
+def test_only_a_file_listed_in_the_packet_downloads(site, name):
+    folder = site.applications / "4_Acme_AI"
+    (folder / ".lock").write_text("", encoding="utf-8")
+    (folder / "resume").mkdir()
+    assert download(site, site.ids.ready, name)[0] == 404
+
+
+def test_a_job_without_a_packet_has_nothing_to_download(site):
+    assert download(site, site.ids.ml, "x.docx")[0] == 409
+    assert download(site, 999, "x.docx")[0] == 404
+    assert download(site, "abc", "x.docx")[0] == 404
+
+
+# --- accounts: each signed-in person's own jobs, survey, runs and packets ---
+
+
+class FakeAccess:
+    """Stands in for Cloudflare Access: the assertion header is the signed-in email."""
+
+    config = SimpleNamespace(bypass=False)
+
+    def verify(self, token):
+        if not token:
+            raise ui.cloudflare_access.AccessError("no token")
+        return {"email": token}
+
+
+@pytest.fixture
+def accounts_site(tmp_path):
+    """The server with two accounts, each with its own database, survey and runs."""
+    launch = FakeLaunch()
+    spaces = {}
+    for email, ai in (("a@example.com", True), ("b@example.com", False)):
+        root = tmp_path / email.split("@")[0]
+        db_path = root / "jobs.db"
+        with JobDB(db_path) as db:
+            insert(db, title=f"Job for {email}")
+        spaces[email] = ui.Workspace(
+            open_db=lambda p=db_path: JobDB(p, create=False),
+            prefs=Prefs,
+            applications=root / "applications",
+            apply_args=["--db", str(db_path)],
+            runs=ui.Runs(launch, root / "logs"),
+            onboarding=onboarding.Onboarding(root / "onboarding"),
+            pull=onboarding.Pull(FakeFetch()),
+            database=str(db_path),
+            scan_run=ui.ScanRun(launch, root / "logs", ["scan", "--db", str(db_path)]),
+            ai=ai,
+        )
+    titles, commute, suggest = FakeTitles(), FakeCommute(), FakeSuggest()
+    app = ui.App(
+        workspace_for=lambda user: spaces[user["email"]],
+        suggest=suggest,
+        suggest_titles=titles,
+        draft_commute=commute,
+        access=FakeAccess(),
+        background=lambda work: work(),
+    )
+    server = ui.serve(app, port=0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    yield SimpleNamespace(
+        app=app, port=server.server_address[1], spaces=spaces, launch=launch, titles=titles,
+        commute=commute, suggest=suggest,
+    )  # fmt: skip
+    server.shutdown()
+    server.server_close()
+
+
+def as_user(site, email, method, path, body=None, **headers):
+    sent = {ui.cloudflare_access.HEADER: email} | headers
+    if method == "POST":
+        sent["X-Job-Pipeline-Token"] = site.app.token
+    return call(site, method, path, body, sent)
+
+
+def test_each_account_sees_only_its_own_jobs(accounts_site):
+    a = as_user(accounts_site, "a@example.com", "GET", "/api/jobs")[2]
+    b = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]
+    assert [j["title"] for j in a["jobs"]] == ["Job for a@example.com"]
+    assert [j["title"] for j in b["jobs"]] == ["Job for b@example.com"]
+    assert a["database"] != b["database"]
+
+
+def test_an_accounts_changes_stay_in_its_own_database(accounts_site):
+    body = {"company": "Acme", "title": "Added by B"}
+    assert as_user(accounts_site, "b@example.com", "POST", "/api/add", body)[0] == 201
+    a = as_user(accounts_site, "a@example.com", "GET", "/api/jobs")[2]
+    assert "Added by B" not in [j["title"] for j in a["jobs"]]
+
+
+def test_each_account_has_its_own_survey(accounts_site):
+    value = ["Finance & Banking"]
+    as_user(accounts_site, "a@example.com", "POST", "/api/onboarding/answer",
+            {"step": "fields", "value": value})  # fmt: skip
+    a = as_user(accounts_site, "a@example.com", "GET", "/api/onboarding")[2]
+    b = as_user(accounts_site, "b@example.com", "GET", "/api/onboarding")[2]
+    assert a["answers"]["fields"] == value and b["answers"] == {}
+
+
+def test_each_account_sees_only_its_own_runs(accounts_site):
+    a_job = as_user(accounts_site, "a@example.com", "GET", "/api/jobs")[2]["jobs"][0]["id"]
+    status, _, _ = as_user(accounts_site, "a@example.com", "POST", "/api/apply", {"ids": [a_job]})
+    assert status == 202
+    assert accounts_site.spaces["a@example.com"].runs.wait_idle(10)
+    a_runs = as_user(accounts_site, "a@example.com", "GET", "/api/runs")[2]["runs"]
+    b_runs = as_user(accounts_site, "b@example.com", "GET", "/api/runs")[2]["runs"]
+    assert len(a_runs) == 1 and b_runs == []
+
+
+def test_each_account_scans_into_its_own_database(accounts_site):
+    companies = {"companies": ["Fidelity"]}
+    assert as_user(accounts_site, "b@example.com", "POST", "/api/scan", companies)[0] == 202
+    space = accounts_site.spaces["b@example.com"]
+    assert space.scan_run.wait_idle(10)
+    assert accounts_site.launch.calls == [["scan", "--db", space.database, "--only", "Fidelity"]]
+    a_scan = as_user(accounts_site, "a@example.com", "GET", "/api/scan")[2]
+    assert a_scan["state"] == "idle"
+
+
+def test_the_page_says_whether_the_account_may_use_ai(accounts_site):
+    a = as_user(accounts_site, "a@example.com", "GET", "/api/auth/me")[2]
+    b = as_user(accounts_site, "b@example.com", "GET", "/api/auth/me")[2]
+    assert a["ai"] is True and b["ai"] is False
+    assert as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["ai"] is False
+
+
+def test_an_account_without_ai_cannot_start_an_apply_run(accounts_site):
+    b_job = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["jobs"][0]["id"]
+    status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/apply",
+                              {"ids": [b_job]})  # fmt: skip
+    assert status == 403 and "AI_ALLOWED_EMAILS" in data["error"]
+    assert accounts_site.launch.calls == []
+
+
+def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/onboarding/answer",
+            {"step": "fields", "value": ["Space Tech"]})  # fmt: skip
+    as_user(accounts_site, b, "POST", "/api/onboarding/answer",
+            {"step": "titles", "value": ["Engineer"]})  # fmt: skip
+    status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/companies", {})
+    assert status == 403 and "AI_ALLOWED_EMAILS" in data["error"]
+    status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/titles", {})
+    assert status == 200 and data["titles_suggested"] == {}
+    as_user(accounts_site, b, "POST", "/api/onboarding/answer",
+            {"step": "personal", "value": BASICS})  # fmt: skip
+    assert (accounts_site.suggest.calls, accounts_site.titles.calls,
+            accounts_site.commute.calls) == ([], [], [])  # fmt: skip
+
+
+def test_a_request_with_no_signed_in_account_is_refused(accounts_site):
+    status, _, _ = call(accounts_site, "GET", "/api/jobs")
+    assert status == 403
+
+
+def test_an_account_cannot_download_another_accounts_packet(accounts_site):
+    a = accounts_site.spaces["a@example.com"]
+    with a.open_db() as db, db.write():
+        job_id = db.list()[0]["id"]
+        db.set_fields(job_id, packet="1_Acme")
+    (a.applications / "1_Acme").mkdir(parents=True)
+    (a.applications / "1_Acme" / "x.docx").write_bytes(b"secret")
+    assert as_user(accounts_site, "a@example.com", "GET", f"/api/packet/{job_id}/x.docx")[0] == 200
+    # B's database has its own job with this id, and no packet: nothing of A's is served.
+    assert as_user(accounts_site, "b@example.com", "GET", f"/api/packet/{job_id}/x.docx")[0] == 409
 
 
 @pytest.mark.parametrize("name", ["app.js", "onboarding.js"])
@@ -722,7 +924,7 @@ def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
     post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
     status, _, data = post(site, "/api/onboarding/pull", {})
     assert status == 202 and [c["name"] for c in data["companies"]] == ["Fidelity", "Globex"]
-    assert site.app.pull.wait_idle(10)
+    assert site.ws.pull.wait_idle(10)
     status, _, data = call(site, "GET", "/api/onboarding/pull")
     assert status == 200 and data["state"] == "done"
     assert [c["message"] for c in data["companies"]] == ["2 jobs", "2 jobs"]
@@ -785,6 +987,10 @@ def test_ui_refuses_a_missing_database_without_creating_it(tmp_path, served, cap
     assert served.servers == []
 
 
+OWNER = {"email": "test@example.com"}  # conftest's DEV_AUTH_EMAIL: the development owner
+FRIEND = {"email": "friend@example.com"}
+
+
 def test_ui_serves_the_database_and_opens_the_page(tmp_path, served, capsys):
     db_path = tmp_path / "jobs.db"
     JobDB(db_path).close()
@@ -792,15 +998,125 @@ def test_ui_serves_the_database_and_opens_the_page(tmp_path, served, capsys):
     (server,) = served.servers
     assert server.port == 9000
     assert served.browser == ["http://127.0.0.1:9000/"]
-    assert server.app.database == str(db_path.resolve())
-    assert server.app.apply_args == [
+    ws = server.app.workspace_for(OWNER)  # the owner works on the server's own files
+    assert ws.database == str(db_path.resolve())
+    assert ws.apply_args == [
         "--db", str(db_path.resolve()), "--sources", str(Path("sources.yaml").resolve()),
         "--llm", "claude", "--timeout", "30",
     ]  # fmt: skip
-    assert server.app.onboarding.folder == cli.ROOT / "onboarding"
-    assert server.app.pull.snapshot()["state"] == "idle"
+    key = accounts.key(OWNER)
+    assert ws.onboarding.folder == cli.ROOT / "profiles" / key / "onboarding"
+    assert ws.applications == cli.ROOT / "applications"
+    assert ws.pull.snapshot()["state"] == "idle"
+    assert ws.ai is True
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
+    assert "owner: test@example.com" in out
+
+
+def test_ui_gives_another_account_its_own_files(tmp_path, served, monkeypatch):
+    db_path = tmp_path / "jobs.db"
+    with JobDB(db_path) as db:
+        insert(db, title="The owner's job")
+    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    app = served.servers[0].app
+    ws = app.workspace_for(FRIEND)
+    folder = cli.ROOT / "profiles" / accounts.key(FRIEND)
+    assert ws.database == str(folder / "jobs.db")
+    with ws.open_db() as db:  # made the first time: the owner's jobs aren't in it
+        assert db.list() == []
+    assert ws.applications == folder / "applications"
+    assert ws.onboarding.folder == folder / "onboarding"
+    assert ws.apply_args[:2] == ["--db", str(folder / "jobs.db")]
+    assert ws.apply_args[-2:] == ["--prefs", str(folder / "prefs.yaml")]
+    assert (folder / "prefs.yaml").is_file()
+    assert app.workspace_for({"email": "Friend@Example.com"}) is ws  # one account, one queue
+    assert app.workspace_for(OWNER) is not ws
+
+
+def test_ui_runs_each_accounts_commands_on_its_own_files(tmp_path, served, monkeypatch):
+    db_path = tmp_path / "jobs.db"
+    JobDB(db_path).close()
+    launched = []
+
+    def fake_launch(args, log, cwd=None, environ=None):
+        launched.append((args, environ))
+        return 0
+
+    monkeypatch.setattr(ui, "launch", fake_launch)
+    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(FRIEND)
+    ws.scan_run.start(["Fidelity"])
+    assert ws.scan_run.wait_idle(10)
+    (args, environ) = launched[0]
+    folder = cli.ROOT / "profiles" / accounts.key(FRIEND)
+    assert args[:3] == ["scan", "--db", str(folder / "jobs.db")]
+    assert args[args.index("--llm") + 1] == "none"  # no AI for an account not allowed it
+    assert args[args.index("--prefs") + 1] == str(folder / "prefs.yaml")
+    assert environ["JOB_PIPELINE_APPLICANT"] == str(folder / "applicant.yaml")
+    assert environ["JOB_PIPELINE_BROWSER_PROFILE"] == str(folder / "browser-profile")
+    assert environ["JOB_PIPELINE_APPLICATIONS"] == str(folder / "applications")
+    assert environ["JOB_PIPELINE_RUNS"] == str(folder / "runs")
+    assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
+
+
+def test_ui_logs_each_accounts_runs_in_its_own_folder(tmp_path, served, monkeypatch):
+    db_path = tmp_path / "jobs.db"
+    JobDB(db_path).close()
+    logs = []
+    monkeypatch.setattr(ui, "launch", lambda args, log, **kw: logs.append(log) or 0)
+    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(FRIEND)
+    ws.scan_run.start(["Fidelity"])
+    assert ws.scan_run.wait_idle(10)
+    folder = cli.ROOT / "profiles" / accounts.key(FRIEND)
+    assert folder / "runs" in logs[0].parents
+
+
+def test_ui_lets_listed_accounts_use_the_servers_ai(tmp_path, served, monkeypatch):
+    db_path = tmp_path / "jobs.db"
+    JobDB(db_path).close()
+    monkeypatch.setenv("AI_ALLOWED_EMAILS", "friend@example.com")
+    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    app = served.servers[0].app
+    assert app.workspace_for(FRIEND).ai is True
+    assert app.workspace_for(OWNER).ai is False  # the list says exactly who
+
+
+def test_an_accounts_apply_run_needs_its_uploaded_resume(tmp_path, served, monkeypatch):
+    db_path = tmp_path / "jobs.db"
+    JobDB(db_path).close()
+    launched = []
+    monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(kw) or 0)
+    monkeypatch.setenv("AI_ALLOWED_EMAILS", "*")
+    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    app = served.servers[0].app
+    friend = app.workspace_for(FRIEND)
+    friend.runs.submit([1], ["apply", "1", *friend.apply_args])
+    assert friend.runs.wait_idle(10)
+    run = friend.runs.snapshot()[0]
+    assert run["state"] == "failed" and "upload a resume in Setup" in run["output"]
+    assert launched == []  # never built from someone else's resume
+    owner = app.workspace_for(OWNER)  # the owner falls back to the server's resume folder
+    owner.runs.submit([1], ["apply", "1", *owner.apply_args])
+    assert owner.runs.wait_idle(10)
+    assert "JOB_PIPELINE_RESUME_DIR" not in launched[0]["environ"]
+
+
+def test_ui_with_several_invited_and_no_owner_gives_everyone_their_own_files(
+    tmp_path, served, monkeypatch, capsys
+):
+    db_path = tmp_path / "jobs.db"
+    JobDB(db_path).close()
+    monkeypatch.delenv("DEV_AUTH_EMAIL")
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", "https://team.cloudflareaccess.com")
+    monkeypatch.setenv("CF_ACCESS_AUD", "aud")
+    monkeypatch.setenv("ALLOWED_EMAILS", "a@example.com,b@example.com")
+    assert cli.main(["ui", "--db", str(db_path), "--no-browser"]) == 0
+    app = served.servers[0].app
+    assert app.workspace_for({"email": "a@example.com"}).database != str(db_path.resolve())
+    assert "JOB_PIPELINE_OWNER" in capsys.readouterr().out  # says how to keep the shared data
 
 
 def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commute(
@@ -842,25 +1158,25 @@ def test_ui_passes_its_packet_flags_to_every_apply_run(tmp_path, served):
             "--prefs", str(prefs)]  # fmt: skip
     assert cli.main(argv) == 0
     assert served.browser == []
-    assert served.servers[0].app.apply_args[4:] == [
+    assert served.servers[0].app.workspace_for(OWNER).apply_args[4:] == [
         "--llm", "copilot", "--model", "gpt-5", "--timeout", "12.5", "--optional-letters",
         "--essays", "--prefs", str(prefs.resolve()),
     ]  # fmt: skip
 
 
-def test_ui_keeps_survey_answers_where_the_environment_says(tmp_path, served, monkeypatch):
+def test_ui_pulls_each_accounts_companies_from_the_sources_file(tmp_path, served):
     db_path = tmp_path / "jobs.db"
     JobDB(db_path).close()
-    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(tmp_path / "setup"))
     sources = tmp_path / "sources.yaml"
     sources.write_text("Fidelity:\n  source: workday\n", encoding="utf-8")
     argv = ["ui", "--db", str(db_path), "--no-browser", "--sources", str(sources)]
     assert cli.main(argv) == 0
     app = served.servers[0].app
-    assert app.onboarding.folder == tmp_path / "setup"
-    app.pull.start(["Fidelity", "Globex"])  # the pull finds each company's board in sources
-    assert app.pull.wait_idle(10)
-    states = [c["state"] for c in app.pull.snapshot()["companies"]]
+    pull = app.workspace_for(FRIEND).pull
+    assert pull is not app.workspace_for(OWNER).pull
+    pull.start(["Fidelity", "Globex"])  # the pull finds each company's board in sources
+    assert pull.wait_idle(10)
+    states = [c["state"] for c in pull.snapshot()["companies"]]
     assert states == ["done", "skipped"]
 
 

@@ -16,6 +16,7 @@ from datetime import date
 from pathlib import Path
 
 from . import (
+    accounts,
     agent,
     agent_fill,
     applicant,
@@ -980,9 +981,9 @@ def cmd_add(args) -> int:
         return _build_packets(db, [row], args, setup)
 
 
-def _ui_apply_args(args, db_path: Path) -> list[str]:
+def _ui_apply_args(args, db_path: Path, prefs: Path | None = None) -> list[str]:
     """The flags each apply run the page starts gets after its ids: this database and these
-    settings, with paths made absolute."""
+    settings, with paths made absolute. prefs: the account's prefs file, when it has one."""
     out = ["--db", str(db_path), "--sources", str(Path(args.sources).resolve()), "--llm", args.llm]
     if args.model:
         out += ["--model", args.model]
@@ -991,13 +992,93 @@ def _ui_apply_args(args, db_path: Path) -> list[str]:
         out.append("--optional-letters")
     if args.essays:
         out.append("--essays")
-    if args.prefs:
-        out += ["--prefs", str(Path(args.prefs).resolve())]
+    if prefs is not None:
+        out += ["--prefs", str(prefs)]
     return out
 
 
+def _owner_paths(args, profiles: Path, user: dict) -> accounts.Paths:
+    """The owner's files: the ones the server was started with, which the command line uses
+    too. Their survey stays in their profiles folder, where the page has always kept it."""
+    own = accounts.own_paths(profiles, user)
+    return accounts.Paths(
+        folder=own.folder,
+        db=_db_path(args).resolve(),
+        prefs=Path(args.prefs).resolve() if args.prefs else None,
+        applications=apply.applications_root(ROOT),
+        onboarding=own.onboarding,
+        applicant=applicant.profile_path(ROOT),
+        browser_profile=fill.profile_dir(ROOT),
+        runs=_runs_root(),
+        shared=True,
+    )
+
+
+def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Workspace:
+    """One account's Workspace: its database, prefs, survey, packets and runs, every run
+    pointed at its own files. Without ai its scans classify with the regex prefilter alone."""
+    paths.prepare()
+    store = onboarding.Onboarding(paths.onboarding)
+    env = paths.environ()
+
+    def launch_from_ui(run_args: list[str], log: Path) -> int:
+        environ = dict(env)
+        if run_args and run_args[0] == "apply":
+            try:  # the resume uploaded in Setup
+                environ["JOB_PIPELINE_RESUME_DIR"] = str(store.resume_dir())
+            except onboarding.OnboardingError:
+                if not paths.shared:  # never someone else's resume folder
+                    raise
+        return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+
+    if paths.shared:
+        open_db = lambda: _open_db(args, create=False)  # noqa: E731
+        prefs = lambda: _prefs(args)  # noqa: E731
+    else:
+        open_db = lambda: JobDB(paths.db, create=True, timeout=DB_TIMEOUT)  # noqa: E731
+        prefs = lambda: prefs_file.load_prefs(paths.prefs)  # noqa: E731
+    scan_args = ["scan", "--db", str(paths.db), "--companies", str(Path(args.companies).resolve()),
+                 "--sources", str(Path(args.sources).resolve()),
+                 "--llm", args.llm if ai else "none", "--rescan", "--no-tick"]  # fmt: skip
+    if ai and args.model:
+        scan_args += ["--model", args.model]
+    if paths.prefs is not None:
+        scan_args += ["--prefs", str(paths.prefs)]
+    log_dir = paths.runs / date.today().isoformat() / "ui"
+    return ui.Workspace(
+        open_db=open_db,
+        prefs=prefs,
+        applications=paths.applications,
+        apply_args=_ui_apply_args(args, paths.db, paths.prefs),
+        runs=ui.Runs(launch_from_ui, log_dir),
+        onboarding=store,
+        pull=onboarding.Pull(onboarding.board_finder(sources)),
+        database=str(paths.db),
+        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
+        ai=ai,
+    )
+
+
+def _accounts_lines(policy: accounts.Policy) -> list[str]:
+    """What the server says at start about whose files are whose, and who uses its AI."""
+    if policy.owner:
+        lines = [f"owner: {policy.owner} (the server's own job database and packets)"]
+    else:
+        lines = [
+            "no owner: every account starts with its own empty files (set "
+            f"{accounts.OWNER_VAR} to give one email the server's own job database)"
+        ]
+    if policy.ai_users is None:
+        lines.append("AI: every signed-in account may use the server's AI account")
+    else:
+        who = ", ".join(sorted(policy.ai_users)) or "nobody"
+        lines.append(f"AI: {who} (others: set {accounts.AI_VAR})")
+    return lines
+
+
 def cmd_ui(args) -> int:
-    """Serve a local page with every command, the job table and an Apply button per job."""
+    """Serve the page with every command, the job table and an Apply button per job, each
+    signed-in account on its own files."""
     try:
         access_settings = cloudflare_access.settings()
     except RuntimeError as e:
@@ -1010,34 +1091,21 @@ def cmd_ui(args) -> int:
     # The production volume begins empty; local invocations still reject a mistyped --db.
     with _open_db(args, create=os.environ.get("APP_ENV") == "production"):
         pass
-    db_path = _db_path(args).resolve()
-    log_dir = _runs_root() / date.today().isoformat() / "ui"
     sources = Path(args.sources)
-    survey_store = onboarding.Onboarding(onboarding.folder(ROOT))
+    sources_map = load_sources(sources) if sources.exists() else {}
+    profiles = onboarding.profiles_folder(ROOT)
+    policy = accounts.policy(
+        allowed_emails=access_settings.emails,
+        development_email=access_settings.development_email,
+    )
 
-    def launch_from_ui(run_args: list[str], log: Path) -> int:
-        environ = {}
-        if run_args and run_args[0] == "apply":
-            environ["JOB_PIPELINE_RESUME_DIR"] = str(survey_store.resume_dir())
-        return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+    def build(user: dict) -> ui.Workspace:
+        if policy.is_owner(user):
+            paths = _owner_paths(args, profiles, user)
+        else:
+            paths = accounts.own_paths(profiles, user)
+        return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map)
 
-    scan_args = [
-        "scan",
-        "--db",
-        str(db_path),
-        "--companies",
-        str(Path(args.companies).resolve()),
-        "--sources",
-        str(sources.resolve()),
-        "--llm",
-        args.llm,
-        "--rescan",
-        "--no-tick",
-    ]
-    if args.model:
-        scan_args += ["--model", args.model]
-    if args.prefs:
-        scan_args += ["--prefs", str(Path(args.prefs).resolve())]
     # The survey's answers are the person's own, not scraped text. Drafting companies and
     # commute tiers may browse; job titles need no web.
     chain = llm.Chain.parse(llm.DEFAULT_CHAIN)
@@ -1054,24 +1122,10 @@ def cmd_ui(args) -> int:
         )
 
     app = ui.App(
-        open_db=lambda: _open_db(args, create=False),
-        prefs=lambda: onboarding.prefs_for_answers(
-            _prefs(args), survey_store.answers(), survey_store.commute()
-        ),
-        applications=apply.applications_root(ROOT),
-        apply_args=_ui_apply_args(args, db_path),
-        runs=ui.Runs(launch_from_ui, log_dir),
-        onboarding=survey_store,
+        workspace_for=ui.Workspaces(build),
         suggest=suggest,
         suggest_titles=lambda fields: llm.suggest_titles(fields, chain),
         draft_commute=lambda home: llm.draft_commute(home, chain),
-        # For now a pull finds each company's board in sources.yaml; reading it comes later.
-        pull=onboarding.Pull(
-            onboarding.board_finder(load_sources(sources) if sources.exists() else {})
-        ),
-        database=str(db_path),
-        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
-        profiles=onboarding.profiles_folder(ROOT),
         hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
         bind_host=os.environ.get("APP_HOST", ui.HOST),
         access=cloudflare_access.Verifier(access_settings),
@@ -1083,6 +1137,8 @@ def cmd_ui(args) -> int:
         return 2
     with server:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
+        for line in _accounts_lines(policy):
+            _print(line)
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:

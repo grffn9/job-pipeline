@@ -1,14 +1,18 @@
-"""job-pipeline ui: a local web page with the job table, spreadsheet-style, an Apply button per
-job that runs `job-pipeline apply <id>` in the background, and the setup survey (onboarding.py)
-that asks a new user what they are looking for."""
+"""job-pipeline ui: a web page with the job table, spreadsheet-style, an Apply button per job
+that runs `job-pipeline apply <id>` in the background, and the setup survey (onboarding.py) that
+asks a new user what they are looking for.
+
+Each signed-in account works in its own Workspace (accounts.py says where its files are): its
+jobs, survey, apply and scan runs and packets. A request only ever reaches the Workspace of the
+identity Cloudflare Access verified for it."""
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import logging
 import math
+import mimetypes
 import os
 import queue
 import secrets
@@ -23,9 +27,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
-from . import apply, rank
+from . import accounts, apply, rank
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -146,6 +150,15 @@ def packet_folder(row: dict, applications: Path) -> Path | None:
         return None
     folder = Path(applications) / name
     return folder if folder.is_dir() else None
+
+
+def packet_files(folder: Path) -> list[str]:
+    """The files of a packet folder the person downloads, by name: its resume, cover letter,
+    notes, essay drafts and posting. Folders and dot files (the builder's lock and work
+    files) stay out."""
+    return sorted(
+        p.name for p in Path(folder).iterdir() if p.is_file() and not p.name.startswith(".")
+    )
 
 
 # --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
@@ -347,6 +360,7 @@ DEFAULT_PORT = 8737
 TOKEN_HEADER = "X-Job-Pipeline-Token"
 MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD_LIMIT
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
+PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -364,22 +378,50 @@ def _in_thread(work: Callable[[], None]) -> None:
 
 
 @dataclass
+class Workspace:
+    """One account's data and runs: everything a request of theirs reads, writes or starts."""
+
+    open_db: Callable[[], JobDB]  # the account's job database, opened for each request
+    prefs: Callable[[], Prefs]  # read for each request, so a prefs change shows on refresh
+    applications: Path  # where its packets are built
+    apply_args: list[str]  # the flags every apply run gets after its ids
+    runs: Runs  # its apply queue
+    onboarding: survey.Onboarding  # its setup survey's saved answers
+    pull: survey.Pull  # pulls its approved companies' jobs in the background
+    database: str = ""  # shown on the page
+    scan_run: ScanRun | None = None
+    ai: bool = True  # whether it may use the server's AI account (accounts.Policy)
+
+    def apply_command(self) -> str:
+        return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
+
+
+class Workspaces:
+    """Each account's Workspace, built by build the first time it signs in and kept while the
+    server runs, so its queued runs and survey drafts carry on between requests."""
+
+    def __init__(self, build: Callable[[dict], Workspace]):
+        self._build = build
+        self._lock = threading.Lock()
+        self._spaces: dict[str, Workspace] = {}
+
+    def __call__(self, user: dict | None) -> Workspace:
+        if user is None:
+            raise accounts.AccountError("nobody is signed in")
+        key = accounts.key(user)
+        with self._lock:
+            if key not in self._spaces:
+                self._spaces[key] = self._build(user)
+            return self._spaces[key]
+
+
+@dataclass
 class App:
     """What the server works from; `job-pipeline ui` builds it from its flags (tests from fakes)."""
 
-    open_db: Callable[[], JobDB]  # the job database, never created: opened for each request
-    prefs: Callable[[], Prefs]  # read for each request, so a prefs change shows on refresh
-    applications: Path
-    apply_args: list[str]  # the flags every apply run gets after its ids
-    runs: Runs
-    onboarding: survey.Onboarding  # the setup survey's saved answers
+    workspace_for: Callable[[dict | None], Workspace]  # the signed-in account's Workspace
     suggest: Callable[[dict], list[dict]]  # survey.suggest_basis(answers) -> companies
-    pull: survey.Pull  # pulls the approved companies' jobs in the background
-    opener: Callable[[str, Path], object] = apply.open_packet
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
-    database: str = ""  # shown on the page
-    scan_run: ScanRun | None = None
-    profiles: Path | None = None
     hostname: str | None = None
     bind_host: str = HOST
     access: cloudflare_access.Verifier | None = None
@@ -390,16 +432,6 @@ class App:
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
     _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
-
-    def apply_command(self) -> str:
-        return " ".join(["job-pipeline", "apply", "ID", *(_shown(a) for a in self.apply_args)])
-
-    def onboarding_for(self, user: dict | None) -> survey.Onboarding:
-        """The signed-in user's profile survey; legacy callers retain the supplied store."""
-        if user is None or self.profiles is None:
-            return self.onboarding
-        key = hashlib.sha256(str(user.get("email") or user.get("common_name")).encode()).hexdigest()
-        return survey.Onboarding(self.profiles / key / "onboarding")
 
 
 def _shown(arg: str) -> str:
@@ -480,6 +512,8 @@ class Handler(BaseHTTPRequestHandler):
             route(self.path.split("?", 1)[0])
         except _Refused as e:
             self._json({"error": str(e)}, e.status)
+        except accounts.AccountError as e:
+            self._json({"error": str(e)}, HTTPStatus.FORBIDDEN)
         except survey.SurveyError as e:
             self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
         except (DBError, PrefsError, survey.OnboardingError, OSError) as e:
@@ -494,32 +528,40 @@ class Handler(BaseHTTPRequestHandler):
             self._send(text.encode("utf-8"), kind)
             return
         if path == "/api/auth/me":
-            self._json({"user": self._user(), "authenticated": True})
+            self._json({"user": self._user(), "authenticated": True, "ai": self._ws().ai})
         elif path == "/api/jobs":
             self._json(self._jobs())
         elif path == "/api/runs":
-            self._json({"runs": self.app.runs.snapshot()})
+            self._json({"runs": self._ws().runs.snapshot()})
         elif path == "/api/onboarding":
             self._json(self._onboarding().view())
         elif path == "/api/onboarding/pull":
-            self._json(self.app.pull.snapshot())
+            self._json(self._ws().pull.snapshot())
         elif path == "/api/scan":
-            scan = self.app.scan_run
+            scan = self._ws().scan_run
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
+        elif path.startswith(PACKET_PATH):
+            self._download(path.removeprefix(PACKET_PATH))
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such page: {path}")
 
-    def _jobs(self) -> dict:
+    def _prefs(self) -> Prefs:
+        """The account's prefs with its survey answers on top: what its jobs are ranked by."""
         store = self._onboarding()
-        prefs = survey.prefs_for_answers(self.app.prefs(), store.answers(), store.commute())
-        with self.app.open_db() as db:
+        return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
+
+    def _jobs(self) -> dict:
+        ws = self._ws()
+        prefs = self._prefs()
+        with ws.open_db() as db:
             rows = db.list()
         return {
             "columns": COLUMNS,
-            "jobs": job_rows(rows, prefs, self.app.applications),
+            "jobs": job_rows(rows, prefs, ws.applications),
             "statuses": list(STATUSES),
-            "apply_command": self.app.apply_command(),
-            "database": self.app.database,
+            "apply_command": ws.apply_command(),
+            "database": ws.database,
+            "ai": ws.ai,
         }
 
     def _post(self, path: str) -> None:
@@ -531,8 +573,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/apply":
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/open":
-            self._open(body)
-            self._json({"ok": True})
+            self._json(self._open(body))
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
@@ -569,8 +610,22 @@ class Handler(BaseHTTPRequestHandler):
     def _user(self) -> dict | None:
         return getattr(self, "user", None)
 
+    def _ws(self) -> Workspace:
+        """The signed-in account's Workspace: the only data this request can reach."""
+        return self.app.workspace_for(self._user())
+
     def _onboarding(self) -> survey.Onboarding:
-        return self.app.onboarding_for(self._user())
+        return self._ws().onboarding
+
+    def _need_ai(self, what: str) -> None:
+        """Refuse what would spend the server's AI account for an account not allowed to."""
+        if not self._ws().ai:
+            who = accounts.identity(self._user() or {})
+            raise _Refused(
+                HTTPStatus.FORBIDDEN,
+                f"{what} uses the server's AI account, which {who} isn't allowed to use: "
+                f"ask the server's owner to add you to {accounts.AI_VAR}",
+            )
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -620,6 +675,7 @@ class Handler(BaseHTTPRequestHandler):
         basis = survey.suggest_basis(self._onboarding().answers())
         if not basis["fields"] or not basis["titles"]:
             raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
+        self._need_ai("Suggesting companies")
         try:
             companies = self.app.suggest(basis)
         except LLMError as e:
@@ -636,7 +692,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, "answer the field question first")
         drafted = store.view()["titles_suggested"]
         missing = [f for f in survey.needs_ai_titles(fields) if f not in drafted]
-        if missing and self.app.suggest_titles is not None:
+        if missing and self.app.suggest_titles is not None and self._ws().ai:
             try:
                 new = self.app.suggest_titles(missing)
             except LLMError as e:
@@ -649,7 +705,7 @@ class Handler(BaseHTTPRequestHandler):
     def _draft_commute(self, store: survey.Onboarding) -> None:
         """Draft commute tiers around the basics' home in the background, unless they are
         drafted (or being drafted) for that home already. The jobs table ranks by them."""
-        draft = self.app.draft_commute
+        draft = self.app.draft_commute if self._ws().ai else None
         answers = store.answers()
         place = survey.home(answers)
         saved = store.commute() or {}
@@ -678,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
         names = self._onboarding().selected_companies()
         if not names:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to pull jobs from first")
-        return self.app.pull.start(names)
+        return self._ws().pull.start(names)
 
     # --- apply and open ---
 
@@ -688,7 +744,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')
         ids = list(dict.fromkeys(ids))
-        with self.app.open_db() as db:
+        ws = self._ws()
+        self._need_ai("Building an application packet")
+        with ws.open_db() as db:
             for job_id in ids:
                 status = self._row(db, job_id)["status"]
                 if status != "new":
@@ -696,23 +754,49 @@ class Handler(BaseHTTPRequestHandler):
                         HTTPStatus.CONFLICT,
                         f"#{job_id} is {status}, not new: only new jobs are built here",
                     )
-        args = ["apply", *map(str, ids), *self.app.apply_args]
+        args = ["apply", *map(str, ids), *ws.apply_args]
         try:
-            return self.app.runs.submit(ids, args)
+            return ws.runs.submit(ids, args)
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
-    def _open(self, body) -> None:
-        """Open a job's apply page and packet folder on this computer, as `apply --open` does."""
+    def _open(self, body) -> dict:
+        """What the person's own browser opens for a job: its apply page (a web link only) and
+        its packet's files, which download from PACKET_PATH. Nothing opens on the server: the
+        person may be on another computer."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
-        with self.app.open_db() as db:
+        row, folder = self._packet(job_id)
+        url = str(row.get("url") or "").strip()
+        return {
+            "ok": True,
+            "url": url if apply.is_web_link(url) else "",
+            "files": packet_files(folder),
+        }
+
+    def _packet(self, job_id: int) -> tuple[dict, Path]:
+        """The account's job and its packet folder; refused when it has none."""
+        ws = self._ws()
+        with ws.open_db() as db:
             row = self._row(db, job_id)
-        folder = packet_folder(row, self.app.applications)
+        folder = packet_folder(row, ws.applications)
         if folder is None:
             raise _Refused(HTTPStatus.CONFLICT, f"#{job_id} has no packet folder")
-        self.app.opener(str(row.get("url") or ""), folder)  # it opens web links only
+        return row, folder
+
+    def _download(self, rest: str) -> None:
+        """GET PACKET_PATH<job id>/<file name>: one of packet_files, as an attachment."""
+        job_id, _, name = rest.partition("/")
+        if not job_id.isdigit() or not _is_id(int(job_id)):
+            raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
+        _, folder = self._packet(int(job_id))
+        name = unquote(name)
+        if name not in packet_files(folder):  # a listed name is a plain file in the folder
+            raise _Refused(HTTPStatus.NOT_FOUND, "no such file in the packet")
+        data = (folder / name).read_bytes()
+        kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        self._send(data, kind, disposition=f"attachment; filename*=UTF-8''{quote(name)}")
 
     @staticmethod
     def _row(db: JobDB, job_id: int) -> dict:
@@ -723,7 +807,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _scan(self, body) -> dict:
         """Start a background scan for the given companies (empty = all)."""
-        if self.app.scan_run is None:
+        scan_run = self._ws().scan_run
+        if scan_run is None:
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "scan not available from the UI")
         companies = body.get("companies") if isinstance(body, dict) else None
         if companies is None:
@@ -733,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
         companies = list(dict.fromkeys(str(c).strip() for c in companies if str(c).strip()))
         if not companies:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to scan in Setup first")
-        return self.app.scan_run.start(companies)
+        return scan_run.start(companies)
 
     def _set_status(self, body) -> dict:
         """Update a job's status to any string the user picks (custom statuses supported)."""
@@ -746,7 +831,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(status, str) or not status.strip():
             raise _Refused(HTTPStatus.BAD_REQUEST, "status must be a non-empty string")
         try:
-            with self.app.open_db() as db:
+            with self._ws().open_db() as db:
                 db.update(job_id, status=status.strip())
         except (DBError, JobNotFound) as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
@@ -763,24 +848,28 @@ class Handler(BaseHTTPRequestHandler):
         if not title or not company:
             raise _Refused(HTTPStatus.BAD_REQUEST, "title and company are required")
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
+        ws = self._ws()
         try:
-            with self.app.open_db() as db:
+            with ws.open_db() as db:
                 job_id, added = db.add_manual(job, date.today().isoformat())
                 if notes:
                     db.update(job_id, notes=notes)
                 row = db.get(job_id)
         except DBError as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
-        prefs = self.app.prefs()
-        rows = job_rows([row], prefs, self.app.applications)
+        rows = job_rows([row], self._prefs(), ws.applications)
         return {"job": rows[0] if rows else row, "added": added}
 
     def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
         self._send(json.dumps(data).encode("utf-8"), "application/json", status)
 
-    def _send(self, body: bytes, kind: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+    def _send(
+        self, body: bytes, kind: str, status: HTTPStatus = HTTPStatus.OK, disposition: str = ""
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", kind)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)

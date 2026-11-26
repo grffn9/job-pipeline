@@ -16,6 +16,7 @@ const state = {
   jobs: [],
   statuses: [],
   applyCommand: "",
+  ai: true, // whether this account may use the server's AI account (Apply builds with it)
   sort: null, // {key, dir: 1 | -1}; null = rank order
   query: "",
   statusFilter: new Set(),
@@ -192,7 +193,7 @@ function compare(a, b) {
 }
 
 function canSelect(job) {
-  return job.can_apply && !state.active.has(job.id);
+  return state.ai && job.can_apply && !state.active.has(job.id);
 }
 
 // --- the Jobs tab ---
@@ -320,12 +321,12 @@ function actionsFor(job) {
   if (run) {
     out.push(el("span", { class: `badge ${run}`, text: run === "running" ? "Building…" : "Queued" }));
   } else {
-    const why = job.can_apply ? "" : applyBlocked(job);
+    const why = job.can_apply && state.ai ? "" : applyBlocked(job);
     out.push(
       el("button", {
         type: "button",
         class: "apply",
-        disabled: !job.can_apply,
+        disabled: !job.can_apply || !state.ai,
         title: why || `Build this job's application packet: ${applyLine([job.id])}`,
         text: "Apply",
         onclick: () => applyTo([job]),
@@ -337,7 +338,7 @@ function actionsFor(job) {
       el("button", {
         type: "button",
         class: "open",
-        title: "Open its apply page and packet folder",
+        title: "Open its apply page and download its packet's files",
         text: "Open",
         onclick: () => openPacket(job),
       }),
@@ -347,6 +348,7 @@ function actionsFor(job) {
 }
 
 function applyBlocked(job) {
+  if (!state.ai) return "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
   if (job.status === "ready") return "Its packet is built: Open it, review it and submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
@@ -552,12 +554,42 @@ async function applyTo(jobs) {
 }
 
 async function openPacket(job) {
+  // Opened here, in the click itself, so the browser doesn't block the new tab. The server
+  // opens nothing: the person may be on another computer.
+  if (WEB_LINK.test(job.url || "")) window.open(job.url, "_blank", "noopener,noreferrer");
   try {
-    await api("/api/open", { id: job.id });
-    toast(`Opened #${job.id}'s packet folder${WEB_LINK.test(job.url || "") ? " and apply page" : ""}`);
+    const { url, files } = await api("/api/open", { id: job.id });
+    showPacket(job, url, files);
   } catch (e) {
     showError(`Couldn't open #${job.id}: ${e.message}`);
   }
+}
+
+function showPacket(job, url, files) {
+  const dialog = $("#packet-dialog");
+  $("#packet-title").textContent = `#${job.id} ${job.company} — ${job.title}`;
+  const link = $("#packet-link");
+  link.hidden = !url;
+  if (url) link.setAttribute("href", url);
+  const list = $("#packet-files");
+  list.replaceChildren(
+    ...files.map((name) =>
+      el(
+        "li",
+        {},
+        el("a", { href: `/api/packet/${job.id}/${encodeURIComponent(name)}`, download: name, text: name }),
+      ),
+    ),
+  );
+  $("#packet-empty").hidden = files.length > 0;
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+}
+
+function closePacket() {
+  const dialog = $("#packet-dialog");
+  if (typeof dialog.close === "function") dialog.close();
+  else dialog.removeAttribute("open");
 }
 
 async function scanSelected() {
@@ -648,6 +680,7 @@ async function loadJobs() {
       jobs: data.jobs,
       statuses: data.statuses,
       applyCommand: data.apply_command,
+      ai: data.ai !== false,
     });
     $("#db-path").textContent = data.database;
     $("#db-path").title = `Job database: ${data.database}`;
@@ -786,6 +819,7 @@ function wire() {
   $("#scan-selected").addEventListener("click", () => scanSelected().catch(() => {}));
   $("#add-job").addEventListener("click", addJobDialog);
   $("#add-job-cancel").addEventListener("click", closeAddJobDialog);
+  $("#packet-close").addEventListener("click", closePacket);
   $("#add-job-form").addEventListener("submit", addJob);
   $("#apply-selected").addEventListener("click", () => {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));

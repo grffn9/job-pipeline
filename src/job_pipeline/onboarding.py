@@ -672,14 +672,6 @@ _MAGIC = {
 }
 
 
-def folder(root: Path, environ: Mapping[str, str] | None = None) -> Path:
-    """JOB_PIPELINE_ONBOARDING (relative to the project unless absolute), else onboarding/ in the
-    project."""
-    env = os.environ if environ is None else environ
-    value = (env.get("JOB_PIPELINE_ONBOARDING") or "").strip()
-    return root / Path(value).expanduser() if value else root / "onboarding"
-
-
 def profiles_folder(root: Path, environ: Mapping[str, str] | None = None) -> Path:
     """Where each account's survey is kept: JOB_PIPELINE_PROFILES (relative to the project unless
     absolute), else profiles/ in the project."""

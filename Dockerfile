@@ -9,6 +9,6 @@ COPY src ./src
 RUN uv sync --frozen --no-dev
 RUN useradd --create-home --uid 10001 appuser && mkdir /data && chown appuser:appuser /data
 USER appuser
-ENV PATH="/app/.venv/bin:$PATH" JOB_PIPELINE_DB=/data/jobs.db JOB_PIPELINE_ONBOARDING=/data/onboarding JOB_PIPELINE_APPLICATIONS=/data/applications \
+ENV PATH="/app/.venv/bin:$PATH" JOB_PIPELINE_DB=/data/jobs.db JOB_PIPELINE_APPLICATIONS=/data/applications \
     JOB_PIPELINE_PROFILES=/data/profiles JOB_PIPELINE_RUNS=/data/runs
 CMD ["job-pipeline", "ui", "--db", "/data/jobs.db", "--no-browser"]

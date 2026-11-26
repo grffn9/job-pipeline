@@ -162,9 +162,11 @@ run. It asks first, then runs `job-pipeline apply <ids>` in the background exact
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
 `--optional-letters`, `--essays`, `--db`, `--prefs` and `--sources` (the agent is headless: `--interactive`
 needs a terminal). The job turns `ready` when its packet is built. **Open** opens a built
-packet's folder and apply page, like `apply --open`. Only `new` jobs can be built from the page;
-rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is also saved in
-`runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
+packet's apply page in a new tab and lists its files (resume, cover letter, notes, essay drafts)
+to download: it opens nothing on the computer running the server. Only `new` jobs can be built
+from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output
+is also saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is
+building.
 
 The page only answers requests to `127.0.0.1` or `localhost` on its own port, and only the page
 itself can start a build: it carries a secret token made each time `ui` starts, and requests
@@ -172,12 +174,27 @@ from other sites are refused. Job titles and notes come from scraped postings an
 shown as text. The page reads the database and prefs again each time it loads, so Refresh
 shows changes made in a terminal meanwhile. It never creates a database.
 
+#### Accounts
+
+Hosted behind Cloudflare Access ([the deployment guide](docs/DEPLOY.md)), every allowed email is
+its own account. Each has its own folder, `profiles/<account>/` (or under
+`JOB_PIPELINE_PROFILES`), with its job database, prefs, survey answers and uploads, packets,
+applicant and browser profile, and run logs, and its own apply queue and scan. Nobody sees or
+changes another account's jobs, runs or packets.
+
+The owner (`JOB_PIPELINE_OWNER`; locally the `DEV_AUTH_EMAIL`, or the only `ALLOWED_EMAILS`
+entry when there is one) works on the server's own files instead: the `--db`, prefs and
+`applications/` the command line uses, so a single-user setup keeps its jobs.
+
+Apply, scan's AI classifier and the survey's AI drafts run on the server's own claude or copilot
+login, so only the accounts in `AI_ALLOWED_EMAILS` use them (unset: the owner alone; `*`:
+everyone). Anyone else can fill in their profile, add companies and jobs themselves, scan with
+the regex prefilter only, and track statuses; their Apply buttons stay off.
+
 #### Profile setup
 
-The UI first asks you to create a local account or sign in. Passwords are stored only as salted
-hashes in gitignored `accounts.json`, and each account's answers and uploads live in its own
-gitignored profile folder. A new account opens Profile setup; once it is complete, use the
-**Profile** tab to edit these details rather than returning to a separate Setup tab.
+A new account opens Profile setup; once it is complete, use the **Profile** tab to edit these
+details rather than returning to a separate Setup tab.
 
 Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
 the one before, and a finished profile shows a summary where any answer can be edited. The
@@ -584,10 +601,8 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
   [Filling the form](#filling-the-form-apply---fill)), or `JOB_PIPELINE_APPLICANT`.
 - `browser-profile/` — the browser profile `apply --fill` uses (gitignored), or
   `JOB_PIPELINE_BROWSER_PROFILE`.
-- `onboarding/` — the setup survey's answers and uploaded templates (gitignored, see
-  [The setup survey](#the-setup-survey)), or `JOB_PIPELINE_ONBOARDING`.
-- `profiles/` — each account's setup survey from `job-pipeline ui` (gitignored), or
-  `JOB_PIPELINE_PROFILES`.
+- `profiles/` — each `job-pipeline ui` account's folder (gitignored, see [Accounts](#accounts)),
+  or `JOB_PIPELINE_PROFILES`.
 - `runs/` — run logs and pre-scan database backups, or `JOB_PIPELINE_RUNS`.
 
 ## Develop

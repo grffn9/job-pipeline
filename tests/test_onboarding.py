@@ -476,14 +476,6 @@ def test_answers_from_two_threads_both_land(tmp_path):
     assert set(Onboarding(tmp_path).view()["answers"]) == {"fields", "titles"}
 
 
-def test_folder_comes_from_the_environment_or_the_project(tmp_path):
-    assert onboarding.folder(tmp_path, {}) == tmp_path / "onboarding"
-    env = {"JOB_PIPELINE_ONBOARDING": "setup"}
-    assert onboarding.folder(tmp_path, env) == tmp_path / "setup"
-    elsewhere = tmp_path / "abs"
-    assert onboarding.folder(tmp_path, {"JOB_PIPELINE_ONBOARDING": str(elsewhere)}) == elsewhere
-
-
 def test_profiles_folder_comes_from_the_environment_or_the_project(tmp_path):
     assert onboarding.profiles_folder(tmp_path, {}) == tmp_path / "profiles"
     env = {"JOB_PIPELINE_PROFILES": "accounts"}
