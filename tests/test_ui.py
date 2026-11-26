@@ -2218,9 +2218,15 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     status, _, view = post(site, "/api/onboarding/answer", {"step": "priorities", "value": order})
     assert status == 200 and view["complete"]
     assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
-    assert "Benefits" not in view["profile_sync"]["unused"]  # the benefits rank key measures it
+    unused = view["profile_sync"]["unused"]
+    assert "Benefits" not in unused and "Mission and impact" not in unused  # rank keys measure them
     prefs = load_prefs(site.ws.prefs_path)
-    assert (prefs.home, prefs.rank) == ("Boston, MA", ("comp", "location", "benefits", "fde"))
+    rank = ("comp", "location", "benefits", "mission", "fde")
+    assert (prefs.home, prefs.rank, prefs.mission) == (
+        "Boston, MA",
+        rank,
+        "Climate and clean energy",
+    )
     person = applicant.load(site.ws.applicant_path)
     assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)
 
