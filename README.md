@@ -745,3 +745,12 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
+
+The browser tests (the `job-pipeline ui` page in `tests/test_ui.py`, and `apply --fill` in
+`tests/test_fill_browser.py`) run in the same `uv run pytest`. They drive headless Chrome, else
+Edge, else Playwright's own Chromium, and are skipped when none of them starts. Playwright comes
+with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
+
+```bash
+uv run playwright install chromium
+```

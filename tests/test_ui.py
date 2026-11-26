@@ -1438,6 +1438,149 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert not new_site.missing.exists()
 
 
+# --- the Jobs tab in a browser: what the table shows and what its clicks do ---
+
+
+def jobs_page(site, browser):
+    """The page on a set-up profile, open on Jobs with the table drawn."""
+    set_up_profile(site)
+    page = open_page(browser, site)
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert shown_tabs(page) == ["tab-jobs"]
+    return page
+
+
+def row_ids(page) -> list[int]:
+    return [int(i) for i in page.eval_on_selector_all(
+        "#grid tbody tr[data-id]", "rows => rows.map(r => r.dataset.id)")]  # fmt: skip
+
+
+def column(page, key: str) -> list[str]:
+    return page.eval_on_selector_all(
+        f"#grid tbody td.c-{key}", "cells => cells.map(c => c.textContent)"
+    )
+
+
+def ranked_ids(site) -> list[int]:
+    return [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+def test_the_table_shows_every_job_in_rank_order(site, browser):
+    page = jobs_page(site, browser)
+    assert row_ids(page) == ranked_ids(site)
+    assert column(page, "rank") == [str(n) for n in range(1, len(ranked_ids(site)) + 1)]
+    assert page.inner_text("#status-left") == "6 of 6 jobs shown"
+
+
+def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):
+    page = jobs_page(site, browser)
+    ids = site.ids
+    by_title = [ids.uk, ids.ready, ids.gone, ids.fde, ids.fde2, ids.ml]  # A to Z
+    header = "#grid th:has(button.sort:text-is('{}'))"
+    page.click("#grid button.sort:text-is('Position')")
+    assert row_ids(page) == by_title
+    assert page.get_attribute(header.format("Position ▲"), "aria-sort") == "ascending"
+    page.click("#grid button.sort:text-is('Position ▲')")
+    assert row_ids(page) == by_title[::-1]
+    assert page.get_attribute(header.format("Position ▼"), "aria-sort") == "descending"
+    page.click("#grid button.sort:text-is('Position ▼')")
+    assert row_ids(page) == ranked_ids(site)
+    assert page.get_attribute(header.format("Position"), "aria-sort") == "none"
+
+
+def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
+    page = jobs_page(site, browser)
+    chips = "#status-chips button"
+    assert page.eval_on_selector_all(chips, "bs => bs.map(b => b.textContent)") == [
+        "All 6", "new 3", "ready 2", "applied 1"]  # fmt: skip
+    page.click(f"{chips}:text-is('ready 2')")
+    assert row_ids(page) == [i for i in ranked_ids(site) if i in (site.ids.ready, site.ids.gone)]
+    assert page.get_attribute(f"{chips}:text-is('ready 2')", "aria-pressed") == "true"
+    page.click(f"{chips}:text-is('applied 1')")  # a second status adds to the first
+    assert sorted(row_ids(page)) == sorted([site.ids.ready, site.ids.gone, site.ids.uk])
+    assert page.inner_text("#status-left") == "3 of 6 jobs shown"
+    page.click(f"{chips}:text-is('All 6')")
+    assert row_ids(page) == ranked_ids(site)
+    assert page.get_attribute(f"{chips}:text-is('ready 2')", "aria-pressed") == "false"
+
+
+def test_hiding_a_column_drops_it_from_the_table_and_is_remembered(site, browser):
+    page = jobs_page(site, browser)
+    assert len(column(page, "company")) == 6
+    page.click("#columns-menu summary")
+    page.uncheck("#column-toggles label:has-text('Company') input")
+    assert column(page, "company") == []
+    assert page.locator("#grid button.sort:text-is('Company')").count() == 0
+    assert page.inner_text("#status-left") == "6 of 6 jobs shown · 1 column hidden"
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert column(page, "company") == [] and len(column(page, "title")) == 6
+    page.click("#columns-menu summary")
+    page.click("#columns-all")
+    assert len(column(page, "company")) == 6
+
+
+def test_clicking_a_cell_shows_all_of_it_in_the_formula_bar(site, browser):
+    page = jobs_page(site, browser)
+    assert page.inner_text("#cell-ref") == "—"
+    ml = site.ids.ml
+    row = ranked_ids(site).index(ml) + 1
+    page.click(f"#grid tr[data-id='{ml}'] td.c-notes")
+    notes = [c["key"] for c in ui.COLUMNS].index("notes")
+    assert page.inner_text("#cell-ref") == f"{chr(65 + notes)}{row} · #{ml} Notes"
+    assert page.inner_text("#cell-value") == "met them at a fair"
+    assert page.get_attribute(f"#grid tr[data-id='{ml}'] td.c-notes", "class") == "c-notes sel"
+    page.keyboard.press("ArrowLeft")  # the arrow keys move the selected cell, as in a sheet
+    assert page.inner_text("#cell-ref") == f"{chr(64 + notes)}{row} · #{ml} Interview"
+    assert page.locator("#grid td.sel").count() == 1
+
+
+def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browser):
+    page = jobs_page(site, browser)
+    ids = site.ids
+    page.check(f"#grid input[data-id='{ids.ml}']")
+    page.check(f"#grid input[data-id='{ids.fde}']")
+    assert page.inner_text("#apply-selected") == "Apply to 2 jobs"
+    assert page.is_disabled(f"#grid input[data-id='{ids.ready}']")  # only new jobs are built
+    page.once("dialog", lambda d: d.dismiss())  # Cancel on the confirm: nothing starts
+    page.click("#apply-selected")
+    assert site.launch.calls == [] and site.ws.runs.snapshot() == []
+    site.launch.release.clear()  # hold the run so the page can show it building
+    page.once("dialog", lambda d: d.accept())
+    page.click("#apply-selected")
+    page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge")
+    in_rank = [str(i) for i in ranked_ids(site) if i in (ids.ml, ids.fde)]
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    wait_for(lambda: site.launch.calls)  # the run starts in its own thread
+    assert site.launch.calls == [["apply", *in_rank, *tail]]
+    assert page.is_disabled("#apply-selected")  # the picked jobs are building
+    site.launch.release.set()
+    page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge", state="detached", timeout=10000)
+    page.click("#tab-btn-runs")
+    assert "Done" in page.inner_text("#run-list .run")
+    page.click("#tab-btn-jobs")
+    page.once("dialog", lambda d: d.accept())
+    page.click(f"#grid tr[data-id='{ids.fde2}'] button.apply")  # one row's own Apply
+    wait_for(lambda: len(site.launch.calls) == 2)
+    assert site.launch.calls[-1] == ["apply", str(ids.fde2), *tail]
+
+
+def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
+    title = '<img src=x onerror="window.injected = 1"><b>Bold</b> Engineer'
+    with JobDB(site.db_path) as db:
+        hostile = insert(db, title=title, url="javascript:window.injected = 2", notes=title)
+    page = jobs_page(site, browser)
+    row = f"#grid tr[data-id='{hostile}']"
+    assert page.inner_text(f"{row} td.c-title") == title
+    assert page.inner_text(f"{row} td.c-notes") == title
+    assert page.locator("#grid img, #grid b").count() == 0
+    assert page.locator(f"{row} a").count() == 0  # not a web link: never a link
+    page.click(f"{row} td.c-notes")
+    assert page.inner_text("#cell-value") == title
+    assert page.locator(".formula-bar img").count() == 0
+    assert page.evaluate("() => window.injected") is None
+
+
 # --- finishing the survey fills the account's prefs and applicant profile ---
 
 
