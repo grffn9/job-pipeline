@@ -1,12 +1,12 @@
-"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits), shared by scan and
-list."""
+"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, mission), shared by
+scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import benefits, dedup, location
+from . import benefits, dedup, llm, location
 from .comp import Pay
 from .db import norm, parse_date
 from .models import CATEGORIES, Job
@@ -27,6 +27,9 @@ MAX_ESSAY_EFFORT = 4
 # Where a job with no benefits signal (score 0: the posting lists none) ranks: midway between the
 # scores a posting can earn (1 to benefits.MAX_SCORE), so silence neither helps nor sinks it.
 NEUTRAL_BENEFITS = (1 + benefits.MAX_SCORE) / 2
+# Where a job with no mission signal (0: no causes, no AI, or it couldn't say) ranks: midway
+# between the scores the AI gives (1 to llm.MISSION_MAX), the score of a neutral fit.
+NEUTRAL_MISSION = (1 + llm.MISSION_MAX) / 2
 # Stored lists are ", "-joined; hand-entered workbook cells may use ";" or one item per line.
 _MATERIAL_SPLIT_RE = re.compile(r"[,;\n]")
 
@@ -55,6 +58,7 @@ def record(job: Job) -> dict:
         "pay": job.pay.to_dict() if job.pay else None,
         "clearance": job.clearance,
         "benefits": job.benefits,
+        "mission": job.mission,
         "variants": [dict(v) for v in job.variants],
     }
 
@@ -90,6 +94,15 @@ def _benefits(rec: dict) -> int:
     if isinstance(value, bool):
         return 0
     return min(max(_int(value), 0), benefits.MAX_SCORE)
+
+
+def _mission(rec: dict) -> int:
+    """The row's stored mission score, 0 (no signal) to llm.MISSION_MAX; odd values read as 0
+    and scores past the top as the top."""
+    value = rec.get("mission")
+    if isinstance(value, bool):
+        return 0
+    return min(max(_int(value), 0), llm.MISSION_MAX)
 
 
 def _effort(rec: dict) -> int:
@@ -170,6 +183,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(_effort(rec))
         elif key == "benefits":
             parts.append(-(_benefits(rec) or NEUTRAL_BENEFITS))
+        elif key == "mission":
+            parts.append(-(_mission(rec) or NEUTRAL_MISSION))
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 
