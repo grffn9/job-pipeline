@@ -1206,6 +1206,15 @@ button.link:hover:not(:disabled) {
 
 /* the job pull and the summary */
 
+.commute {
+  margin-top: 14px;
+}
+
+.commute .survey-note,
+.commute .survey-warn {
+  margin: 0;
+}
+
 .pull {
   margin-top: 8px;
   padding: 14px 16px;

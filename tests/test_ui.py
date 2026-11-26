@@ -760,6 +760,10 @@ def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
             {"step": "personal", "value": BASICS})  # fmt: skip
     assert (accounts_site.suggest.calls, accounts_site.titles.calls,
             accounts_site.commute.calls) == ([], [], [])  # fmt: skip
+    status, _, data = as_user(accounts_site, b, "GET", "/api/onboarding/commute")
+    assert status == 200 and data["state"] == "unavailable" and "AI_ALLOWED_EMAILS" in data["error"]
+    status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/commute", {})
+    assert status == 403 and accounts_site.commute.calls == []
 
 
 def test_a_request_with_no_signed_in_account_is_refused(accounts_site):
@@ -925,6 +929,57 @@ def test_a_failed_commute_draft_is_kept_and_the_home_still_ranks_first(site):
                                "error": "no backend can browse"}  # fmt: skip
     rows = {r["id"]: r for r in call(site, "GET", "/api/jobs")[2]["jobs"]}
     assert rows[site.ids.ml]["where"] == "Boston, MA (A)"
+
+
+def test_the_commute_status_follows_the_draft_for_the_current_home(site):
+    held = []
+    site.app.background = held.append  # the draft waits until the test runs it
+    assert call(site, "GET", "/api/onboarding/commute")[2] == {
+        "state": "none", "home": "", "sizes": {}, "error": ""}  # fmt: skip
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    status, _, data = call(site, "GET", "/api/onboarding/commute")
+    assert status == 200 and (data["state"], data["home"]) == ("drafting", "Boston, MA")
+    held.pop()()
+    ready = call(site, "GET", "/api/onboarding/commute")[2]
+    assert ready == {"state": "ready", "home": "Boston, MA", "sizes": {"A": 2, "B": 1, "C": 0},
+                     "error": ""}  # fmt: skip
+
+
+def test_try_again_redrafts_a_failed_commute_without_changing_any_answer(site):
+    site.app.draft_commute = FakeCommute(error="no backend can browse")
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    failed = call(site, "GET", "/api/onboarding/commute")[2]
+    assert (failed["state"], failed["error"]) == ("failed", "no backend can browse")
+    answers = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))["answers"]
+    site.app.draft_commute = site.commute
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 202 and data["state"] == "ready" and data["sizes"]["A"] == 2
+    assert site.commute.calls == ["Boston, MA 02108"]
+    saved = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))
+    assert saved["answers"] == answers
+    assert saved["commute"]["tiers"]["B"] == ["Lowell, MA"] and saved["commute"]["error"] == ""
+
+
+def test_try_again_redrafts_tiers_already_drafted(site):
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert post(site, "/api/onboarding/commute", {})[0] == 202
+    assert site.commute.calls == ["Boston, MA 02108", "Boston, MA 02108"]
+
+
+def test_a_commute_draft_already_running_is_not_started_again(site):
+    held = []
+    site.app.background = held.append
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 202 and data["state"] == "drafting" and len(held) == 1
+
+
+def test_redrafting_the_commute_needs_a_home_and_the_pages_token(site):
+    status, _, data = post(site, "/api/onboarding/commute", {})
+    assert status == 409 and "basics" in data["error"]
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert call(site, "POST", "/api/onboarding/commute", {})[0] == 403
+    assert site.commute.calls == ["Boston, MA 02108"]
 
 
 def test_companies_wait_for_the_field_and_title_answers(site):
