@@ -569,8 +569,24 @@ How the agent runs (`--llm claude` by default, or `copilot`, experimental):
   follow-up rounds with you, then saves the final drafts for `answers.md`.
 
 The posting is text from the web, and `uv run` and PowerShell can run any code, so the shell
-limit narrows accidents rather than stopping a posting written to steer the agent: review each
-packet before you send it. Word's PDF export can hang when run unattended; a hidden
+limit narrows accidents rather than stopping a posting written to steer the agent. Two more
+limits back it up:
+
+- **Environment**: the agent gets an allowlist of variables (the OS basics such as `PATH`,
+  `HOME`/`USERPROFILE`, `TEMP` and `APPDATA`, proxy and certificate settings, and its own CLI's
+  sign-in), never the rest of yours: no AI API keys, `GH_TOKEN`, `AWS_*` or job-pipeline's own
+  settings. Copilot gets only the one GitHub token it signs in with. Claude on Bedrock or
+  Vertex can't sign in this way, since cloud credentials stay out.
+- **OS sandbox (macOS and Linux, headless claude)**: every shell command runs in Claude Code's
+  sandbox (Seatbelt on macOS; bubblewrap and socat on Linux, which you install), writing only
+  to the packet folder and a uv cache of its own, reaching only PyPI (for `uv run --with`), and
+  never reading common credential stores such as `~/.ssh` or `~/.aws`. If it can't start, the
+  run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
+  says why. `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off (the container does by default; see
+  [docs/DEPLOY.md](docs/DEPLOY.md)). There is no sandbox on Windows, for `--interactive`
+  sessions (you approve what runs) or for Copilot.
+
+Review each packet before you send it. Word's PDF export can hang when run unattended; a hidden
 `WINWORD.EXE` left after a timeout is outside the agent's process tree, so end it in Task
 Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
 
