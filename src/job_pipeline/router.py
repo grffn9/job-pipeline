@@ -18,7 +18,8 @@ import os
 import re
 import shutil
 import threading
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -27,6 +28,7 @@ from . import ai_adapters
 from .ai_adapters import LimitError, MissingError
 from .ai_usage import WINDOWS, Ledger, Limit, when
 from .llm import Chain, LLMError, _find_gemini, extract_json
+from .llm import own_keys as llm_own_keys
 
 AUTO = "auto"
 CONFIG = Path(__file__).with_name("ai_models.yaml")
@@ -68,9 +70,12 @@ class BackendSpec:
     bias: float = 0.0
     skills: dict[str, float] = field(default_factory=dict)
     extra_body: dict = field(default_factory=dict)
+    key: str = field(default="", repr=False, compare=False)  # an account's own, not the env's
 
     def missing(self) -> str:
         """Why this backend can't run here, or "" when it can."""
+        if self.key:
+            return ""
         if self.adapter == "cli":
             if self.cli == "gemini":
                 return "" if _find_gemini() else "no agy or gemini CLI installed"
@@ -275,15 +280,33 @@ class Router:
         self._lock = threading.Lock()
 
     @classmethod
-    def load(cls, path: Path | None = None, ledger: Path | None = None) -> Router:
+    def load(
+        cls,
+        path: Path | None = None,
+        ledger: Path | None = None,
+        own: Mapping[str, str] | None = None,
+    ) -> Router:
         """The router for ai_models.yaml (or path), sharing pauses and spend through the
-        ledger file; without one they last as long as this router."""
+        ledger file; without one they last as long as this router.
+
+        own: a ui account's own keys ({env var: key}; by default from the environment when the
+        run is flagged as on them, llm.own_keys). Then only the API backends those keys open
+        run, on those keys: no CLI (signed in to the server owner's plans) and no other key."""
         c = load_config(path)
+        backends, deciders = c.backends, c.deciders
+        own = llm_own_keys() if own is None else own
+        if own is not None:
+            backends = [
+                replace(b, key=own[b.api_key_env])
+                for b in backends
+                if b.adapter != "cli" and (own.get(b.api_key_env) or "").strip()
+            ]
+            deciders = tuple(d for d in deciders if any(b.id == d for b in backends))
         return cls(
             c.tasks,
-            c.backends,
+            backends,
             c.max_fallbacks,
-            deciders=c.deciders,
+            deciders=deciders,
             account_kinds=c.account_kinds,
             limits=c.limits,
             model_scoped=c.model_scoped,
