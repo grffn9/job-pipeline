@@ -22,7 +22,7 @@ class FakeBackend:
     def __init__(self, reply=None, error=None):
         self.reply, self.error, self.prompts, self.web = reply, error, [], []
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         self.prompts.append(prompt)
         self.web.append(web)
         if self.error:
@@ -34,7 +34,7 @@ class Stub:
     def __init__(self, name, reply="{}", web=True):
         self.name, self.reply, self.supports_web, self.calls = name, reply, web, 0
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         self.calls += 1
         return self.reply
 
@@ -306,7 +306,7 @@ def test_draft_commute_with_no_browsing_backend_raises_a_clear_error():
 
 def test_web_call_after_the_only_browsing_cli_went_missing_says_why():
     class Missing(Stub):
-        def run(self, prompt, web=False):
+        def run(self, prompt, web=False, task=None):
             self.calls += 1
             raise llm.LLMError("'copilot' CLI not found on PATH")
 
@@ -767,7 +767,7 @@ class PostingLLM:
         self.reply = reply if isinstance(reply, str) else json.dumps(reply)
         self.prompts = []
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         assert web is False  # a posting is read from the text given, never browsed
         self.prompts.append(prompt)
         return self.reply

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, llm
+from job_pipeline import cli, llm, router
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
 from job_pipeline.models import Company, Job
@@ -477,11 +477,12 @@ TIERS = '{"A": ["Arden, ME", "Ashford, ME"], "B": ["Portsmouth, NH"], "C": []}'
 def fake_llm(monkeypatch, reply):
     calls = []
 
-    def chain_run(self, prompt, web=False):
+    def chain_run(self, prompt, web=False, task=None):
         calls.append(web)
         return reply
 
     monkeypatch.setattr(llm.Chain, "run", chain_run)
+    monkeypatch.setattr(router.Router, "run", chain_run)
     return calls
 
 

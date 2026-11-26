@@ -15,6 +15,10 @@ services:
       JOB_PIPELINE_APPLICATIONS: /data/applications
       JOB_PIPELINE_PROFILES: /data/profiles
       JOB_PIPELINE_RUNS: /data/runs
+      # The AI models the app may use (see ai_models.yaml); the container has no AI CLI.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     expose:
       - "${APP_PORT:-8737}"
     volumes:

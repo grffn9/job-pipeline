@@ -453,7 +453,7 @@ class Drafts:
     def __init__(self, *replies):
         self.replies = list(replies)
 
-    def run(self, prompt, web=False):
+    def run(self, prompt, web=False, task=None):
         reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         return json.dumps(reply)
 

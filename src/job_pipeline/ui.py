@@ -431,6 +431,8 @@ class App:
     draft_commute: Callable[[str], dict] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
     _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
+    # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
+    _suggesting: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
 
@@ -535,6 +537,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"runs": self._ws().runs.snapshot()})
         elif path == "/api/onboarding":
             self._json(self._onboarding().view())
+        elif path == "/api/onboarding/companies":
+            self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
         elif path == "/api/scan":
@@ -583,7 +587,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/onboarding/skip":
             self._json(self._onboarding().skip(self._step(body)))
         elif path == "/api/onboarding/companies":
-            self._json(self._suggest())
+            self._json(self._suggest(), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/titles":
             self._json(self._titles())
         elif path == "/api/onboarding/pull":
@@ -670,18 +674,41 @@ class Handler(BaseHTTPRequestHandler):
         return self._onboarding().save_file(step_id, name, data)
 
     def _suggest(self) -> dict:
-        """Ask the AI for companies from the saved fields, job titles, ranked company types
-        and home, and keep them."""
-        basis = survey.suggest_basis(self._onboarding().answers())
+        """Start asking the AI for companies from the saved fields, job titles, ranked company
+        types and home, in the background: it can take minutes, longer than a proxy waits for
+        one reply (Cloudflare gives up after 100 seconds), so the page polls _suggestion. A
+        suggestion already running for this profile carries on instead of starting again."""
+        store = self._onboarding()
+        basis = survey.suggest_basis(store.answers())
         if not basis["fields"] or not basis["titles"]:
             raise _Refused(HTTPStatus.CONFLICT, "answer the field and job title questions first")
         self._need_ai("Suggesting companies")
-        try:
-            companies = self.app.suggest(basis)
-        except LLMError as e:
-            raise _Refused(HTTPStatus.BAD_GATEWAY, f"couldn't suggest companies: {e}") from None
-        view = self._onboarding().save_suggestions(basis, companies)
-        return {"suggested": view["suggested"]}
+        key = str(store.folder)
+        with self.app._drafting_lock:
+            running = (self.app._suggesting.get(key) or {}).get("state") == "running"
+            if not running:
+                self.app._suggesting[key] = {"state": "running", "error": ""}
+        if running:
+            return self._suggestion(store)
+
+        def work() -> None:
+            try:
+                store.save_suggestions(basis, self.app.suggest(basis))
+                result = {"state": "done", "error": ""}
+            except Exception as e:  # noqa: BLE001 - shown on the page, which offers Try again
+                result = {"state": "failed", "error": f"couldn't suggest companies: {e}"}
+            with self.app._drafting_lock:
+                self.app._suggesting[key] = result
+
+        self.app.background(work)
+        return self._suggestion(store)
+
+    def _suggestion(self, store: survey.Onboarding) -> dict:
+        """Where this profile's company suggestion stands, with the last companies kept."""
+        with self.app._drafting_lock:
+            job = dict(self.app._suggesting.get(str(store.folder)) or {"state": "idle"})
+        return {"state": job["state"], "error": job.get("error", ""),
+                "suggested": store.view()["suggested"]}  # fmt: skip
 
     def _titles(self) -> dict:
         """Job titles for each saved field: the built-in list, or titles an AI drafts (once) for
@@ -696,8 +723,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 new = self.app.suggest_titles(missing)
             except LLMError as e:
+                # Not 502: Cloudflare swaps an origin's 502 for its own page, hiding the reason.
                 raise _Refused(
-                    HTTPStatus.BAD_GATEWAY, f"couldn't suggest job titles: {e}"
+                    HTTPStatus.SERVICE_UNAVAILABLE, f"couldn't suggest job titles: {e}"
                 ) from None
             drafted = store.save_titles(new)["titles_suggested"]
         return {"titles": survey.titles_for(fields, drafted), "titles_suggested": drafted}
