@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -918,35 +919,99 @@ def test_suggest_companies_fences_the_answers_and_may_browse_for_who_is_hiring()
     assert "LinkedIn" in prompt and "own careers site" in prompt
 
 
-def test_suggest_companies_aims_for_a_hundred_split_by_the_ranked_company_types():
-    backend = FakeBackend([{"name": "Fidelity"}])
-    llm.suggest_companies(
-        ["Finance"], ["Analyst"], backend,
-        company_types=[("startup", "Startups", 60), ("large", "Large enterprises", 40)],
-        home="Boston, MA 02108",
-    )  # fmt: skip
-    (prompt,) = backend.prompts
-    assert "100" in prompt
-    fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
-    inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
-    assert "Boston, MA 02108" in inside
-    assert inside.index("startup") < inside.index("large")
-    assert "60" in inside and "40" in inside
+class TypeBackend:
+    """Answers each company-type batch with its own reply, picked by the type's label in the
+    fenced answers; a reply that is an exception is raised, and text is answered as it is.
+    With together=n, n calls must start before any answers (a barrier), so the batches have
+    to run at once."""
+
+    def __init__(self, replies, together=0):
+        self.replies, self.prompts, self.web = replies, [], []
+        self._lock = threading.Lock()
+        self._together = threading.Barrier(together) if together else None
+
+    def run(self, prompt, web=False, task=None):
+        fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+        inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
+        with self._lock:
+            self.prompts.append(prompt)
+            self.web.append(web)
+        if self._together:
+            self._together.wait(timeout=5)
+        (label,) = [label for label in self.replies if f"Kind of company: {label}" in inside]
+        reply = self.replies[label]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply if isinstance(reply, str) else json.dumps(reply)
 
 
-def test_suggest_companies_keeps_known_types_and_only_company_careers_sites():
-    reply = [
-        {"name": "Acme", "type": "startup", "careers": "https://acme.com/careers"},
-        {"name": "Globex", "type": "moon base", "careers": "https://www.linkedin.com/company/x"},
-        {"name": "Initech", "type": "large", "careers": "javascript:alert(1)"},
+TYPES = [("startup", "Startups", 2), ("large", "Large enterprises", 3)]
+
+
+def test_suggest_companies_drafts_each_company_type_in_its_own_call_at_once():
+    replies = {"Startups": [{"name": "Acme"}], "Large enterprises": [{"name": "Globex"}]}
+    backend = TypeBackend(replies, together=2)
+    llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=TYPES,
+                          home="Boston, MA 02108")  # fmt: skip
+    assert len(backend.prompts) == 2 and backend.web == [True, True]
+    for prompt in backend.prompts:
+        fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+        inside = prompt.split(f"<{fence}>\n")[1].split(f"</{fence}>")[0]
+        assert "Finance" in inside and "Analyst" in inside and "Boston, MA 02108" in inside
+        assert ("Startups" in inside) != ("Large enterprises" in inside)  # one type per call
+        assert "LinkedIn" in prompt and "own careers site" in prompt
+    startup = next(p for p in backend.prompts if "Kind of company: Startups" in p)
+    large = next(p for p in backend.prompts if "Kind of company: Large" in p)
+    assert "up to 2 " in startup and "up to 3 " in large
+
+
+def test_suggest_companies_merges_the_batches_in_rank_order_each_name_once():
+    replies = {
+        "Large enterprises": [{"name": "Globex", "careers": "https://globex.com/jobs"},
+                              {"name": "acme"},  # already drafted as a startup
+                              {"name": "Initech", "careers": "https://www.linkedin.com/x"}],
+        "Startups": [{"name": "Acme", "why": "early-stage", "type": "large"},
+                     {"name": "Hooli"}, {"name": "Pied Piper"}],  # one more than its count
+    }  # fmt: skip
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], TypeBackend(replies),
+                                      company_types=TYPES)  # fmt: skip
+    assert companies == [
+        {"name": "Acme", "why": "early-stage", "type": "startup", "careers": ""},
+        {"name": "Hooli", "why": "", "type": "startup", "careers": ""},
+        {"name": "Globex", "why": "", "type": "large", "careers": "https://globex.com/jobs"},
+        {"name": "Initech", "why": "", "type": "large", "careers": ""},
     ]
-    companies = llm.suggest_companies(
-        ["Finance"], ["Analyst"], FakeBackend(reply),
-        company_types=[("startup", "Startups", 50), ("large", "Large", 50)],
-    )  # fmt: skip
-    assert [(c["type"], c["careers"]) for c in companies] == [
-        ("startup", "https://acme.com/careers"), ("", ""), ("large", "")
-    ]  # fmt: skip
+
+
+def test_suggest_companies_keeps_the_total_to_the_limit():
+    replies = {"Startups": [{"name": f"S{n}"} for n in range(2)],
+               "Large enterprises": [{"name": f"L{n}"} for n in range(3)]}  # fmt: skip
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], TypeBackend(replies), limit=4,
+                                      company_types=TYPES)  # fmt: skip
+    assert [c["name"] for c in companies] == ["S0", "S1", "L0", "L1"]
+
+
+@pytest.mark.parametrize("failure", [llm.LLMError("timed out after 600s"), '[{"name": "Gl'])
+def test_suggest_companies_keeps_the_other_types_when_one_batch_fails(failure):
+    backend = TypeBackend({"Startups": failure, "Large enterprises": [{"name": "Globex"}]})
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=TYPES)
+    assert [(c["name"], c["type"]) for c in companies] == [("Globex", "large")]
+
+
+def test_suggest_companies_is_an_error_only_when_every_batch_fails():
+    replies = {"Startups": llm.LLMError("timed out"), "Large enterprises": [{"name": ""}]}
+    with pytest.raises(llm.LLMError, match="no companies.*startup: .*timed out"):
+        llm.suggest_companies(["Finance"], ["Analyst"], TypeBackend(replies), company_types=TYPES)
+
+
+def test_suggest_companies_keeps_only_company_careers_sites():
+    reply = [
+        {"name": "Acme", "careers": "https://acme.com/careers"},
+        {"name": "Globex", "careers": "https://www.linkedin.com/company/x"},
+        {"name": "Initech", "careers": "javascript:alert(1)"},
+    ]
+    companies = llm.suggest_companies(["Finance"], ["Analyst"], FakeBackend(reply))
+    assert [c["careers"] for c in companies] == ["https://acme.com/careers", "", ""]
 
 
 # --- suggest_titles: job titles for fields the survey has no list for ---

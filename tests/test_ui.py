@@ -976,6 +976,19 @@ def test_an_upload_the_survey_cant_take_is_refused(site):
     assert not site.onboarding.exists()
 
 
+def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(site):
+    # Closing a connection with request bytes still unread resets it, and the client can
+    # lose the answer (issue #77): a body bigger than the socket buffers shows it at once.
+    big = DOCX + b"\x00" * 2_000_000
+    for _ in range(5):
+        assert upload(site, "resume", big, **{"Content-Type": "application/json"})[0] == 415
+        assert upload(site, "nope", big)[0] == 400
+        assert upload(site, "fields", big)[0] == 400
+        status, _, data = post(site, "/api/apply", {"ids": [1], "pad": "x" * 2_000_000})
+        assert status == 413 and "too big" in data["error"]
+    assert not site.onboarding.exists()
+
+
 def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
     assert call(site, "GET", "/api/onboarding/pull")[2] == {"state": "idle", "companies": []}
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": False},
@@ -1183,6 +1196,7 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     assert app.suggest(basis) == [{"name": "Acme"}]
     fields, titles, kw = asked["companies"]
     assert (fields, titles, kw["home"]) == (["Finance"], ["Analyst"], "Boston, MA")
+    assert kw["limit"] == onboarding.SUGGEST_TOTAL
     labels = dict(onboarding.COMPANY_TYPES)
     assert kw["company_types"] == [("startup", labels["startup"], 67),
                                    ("large", labels["large"], 33)]  # fmt: skip
