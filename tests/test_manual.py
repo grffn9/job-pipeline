@@ -135,6 +135,12 @@ def test_a_draft_scores_the_benefits_the_posting_lists():
     assert manual.draft("", "Build agents.", None)[0].benefits == 0
 
 
+def test_a_draft_keeps_the_culture_the_ai_read_and_none_without_it():
+    text = "Pair with a mentor from day one."
+    assert manual.draft("", text, FakeLLM({"company": "Acme", "culture": 3}))[0].culture == 3
+    assert manual.draft("", text, None)[0].culture == 0
+
+
 def test_a_draft_scores_how_the_posting_leans_on_balance():
     assert manual.draft("", "Flexible hours, core hours 10-3.", None)[0].balance == 2
     assert manual.draft("", "Fast-paced, with an on-call rotation.", None)[0].balance == -2

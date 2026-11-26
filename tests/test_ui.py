@@ -96,6 +96,22 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert rows[jobs.ids.fde]["similar_to"] is None
 
 
+def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "AI Engineer", "https://a/1", culture=3),
+                Job("Beta", "AI", "https://b/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, Prefs(rank=("culture",)), tmp_path)}
+    assert (got["Acme"]["culture"], got["Acme"]["culture_sort"]) == ("good signs", 3)
+    assert (got["Beta"]["culture"], got["Beta"]["culture_sort"]) == ("", None)  # no signal
+    assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
 def test_job_rows_sort_where_by_how_well_the_place_suits_you(jobs):
     prefs = Prefs(commute=(("A", ("Boston, MA",)),), rank=("location", "fde"))
     rows = {r["id"]: r for r in ui.job_rows(jobs.rows, prefs, jobs.applications)}
@@ -131,7 +147,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    assert set(keys) == set(row) - {"can_apply", "can_open", "pay_sort", "where_sort"}
+    sort_only = {"pay_sort", "where_sort", "culture_sort"}
+    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
 
@@ -2051,6 +2068,29 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert not new_site.missing.exists()
 
 
+def test_a_page_that_cant_start_says_why_and_throws_nothing(site, browser):
+    def no_account(user):
+        raise accounts.AccountError("this account is switched off")
+
+    site.app.workspace_for = no_account
+    page = browser.new_page()
+    thrown = []
+    page.on("pageerror", lambda e: thrown.append(str(e)))
+
+    def logged(message):  # the browser's own "Failed to load resource" lines aren't errors
+        if message.type == "error" and not message.text.startswith("Failed to load resource"):
+            thrown.append(message.text)
+
+    page.on("console", logged)
+    page.goto(f"http://127.0.0.1:{site.port}/")
+    page.wait_for_selector("#banner", state="visible", timeout=10_000)
+    assert page.inner_text("#banner-text") == (
+        "Couldn't open the app: this account is switched off"
+    )
+    page.wait_for_load_state("networkidle")  # the other start-up requests have answered
+    assert thrown == []
+
+
 # --- the Jobs tab in a browser: what the table shows and what its clicks do ---
 
 
@@ -2219,10 +2259,13 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     assert status == 200 and view["complete"]
     assert view["profile_sync"]["written"] == ["prefs.yaml", "applicant.yaml"]
     unused = view["profile_sync"]["unused"]
-    assert "Benefits" not in unused and "Work-life balance" not in unused  # rank keys measure them
+    measured = {"Benefits", "Team and culture", "Work-life balance"}
+    assert not measured & set(unused)  # rank keys measure them
     prefs = load_prefs(site.ws.prefs_path)
-    assert prefs.home == "Boston, MA"
-    assert prefs.rank == ("comp", "location", "benefits", "balance", "fde")
+    assert (prefs.home, prefs.rank) == (
+        "Boston, MA",
+        ("comp", "location", "benefits", "balance", "culture", "fde"),
+    )
     person = applicant.load(site.ws.applicant_path)
     assert (person.email, person.authorized, person.sponsorship) == ("ada@example.com", True, False)
 

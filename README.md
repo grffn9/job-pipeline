@@ -227,9 +227,9 @@ The page has three tabs:
   Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
   stay locked, since there is nothing to show in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
-  stored property as a column (status, category, where, pay, effort, benefits, balance,
-  materials, essays, locations, variants, notes, …). Click a header to sort (Where sorts by how well the place
-  suits you, Pay by its annual USD minimum), filter by any text or by status, hide jobs your
+  stored property as a column (status, category, where, pay, effort, benefits, culture,
+  balance, materials, essays, locations, variants, notes, …). Click a header to sort (Where
+  sorts by how well the place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by status, hide jobs your
   prefs filter out, and show or hide columns. Click a cell to read all of it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈.
@@ -365,8 +365,8 @@ or why it was skipped or failed. The scan looks for your job titles (in any word
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
 them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
 page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
-titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits and
-work-life balance priorities determine the supported ranking keys; the uploaded resume (and optional cover-letter
+titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits,
+team and culture, and work-life balance priorities determine the supported ranking keys; the uploaded resume (and optional cover-letter
 template) become the sources for packets started from the page, together with your other Profile
 answers as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a
 `.pdf`, `.md` or `.txt` one is its content. Each letter follows your cover letter template. If
@@ -390,9 +390,9 @@ any answer after that, or commute tiers drafted later, updates them):
 
 - `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, and `rank`
   from your priorities: pay is `comp`, location and commute is `location`, benefits is
-  `benefits`, work-life balance is `balance`, in your order, ahead of whatever the file
-  already ranks (`fde` by default). Career growth, mission, job security, and team and culture
-  stay in your answers, but no ranking uses them yet; the summary lists them. `filters.workplace` gets the
+  `benefits`, team and culture is `culture`, work-life balance is `balance`, in your order,
+  ahead of whatever the file already ranks (`fde` by default). Career growth, mission and job
+  security stay in your answers, but no ranking uses them yet; the summary lists them. `filters.workplace` gets the
   ways of working you picked, so jobs known to be only another kind are filtered out.
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
   links you gave, the work-authorization questions you answered yes or no, and `relocate` when
@@ -727,6 +727,13 @@ want; a job whose workplace isn't known is kept.
   403(b), pension), health coverage (medical, dental, vision) and paid time off (PTO, paid
   holidays, parental leave), one point each. A posting that lists none usually just doesn't
   say, so it ranks in the middle (between 1 and 2 points), not last.
+- `culture`: postings that show a better team and culture first. Postings rarely say anything
+  concrete about it, so the AI reads each description while it enriches a scan (or reads a
+  posting for `add`): good signs (mentorship or an onboarding plan, how the team works
+  together, a sustainable pace, inclusion backed by specifics), ordinary or mixed, or warning
+  signs ("work hard, play hard", "like a family", always on call, long hours). A posting that
+  says nothing, or one scanned with the AI off (`--llm none`), has no culture signal and ranks
+  with the ordinary ones, not last.
 - `balance`: postings that lean toward work-life balance first: a point for each of flexible
   hours or schedules, no on-call, a four-day (or 32-hour) week and stated core hours, less a
   point for each of an on-call rotation, required travel (including "up to N%" or "willing to
@@ -736,7 +743,8 @@ want; a job whose workplace isn't known is kept.
 
 Changing prefs re-orders `list` and `export` straight away, without a rescan. Filters apply
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
-stored jobs' pay/workplace/clearance/benefits/balance (filling in the ones a row doesn't have yet).
+stored jobs' pay/workplace/clearance/benefits/culture/balance (filling in the ones a row doesn't
+have yet; culture only with the AI on).
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
@@ -763,6 +771,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `pay` | the base pay range that counts for ranking: min, max, currency, interval, equity |
 | `clearance` | `active` (needed at start), `obtainable`, `none` or `unclear` |
 | `benefits` | how many kinds of benefit the posting lists, 0-3: retirement plan, health coverage, paid time off (0 = none listed) |
+| `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |

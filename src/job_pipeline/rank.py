@@ -1,12 +1,12 @@
-"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, balance), shared by
-scan and list."""
+"""Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, balance),
+shared by scan and list."""
 
 from __future__ import annotations
 
 import math
 import re
 
-from . import balance, benefits, dedup, location
+from . import balance, benefits, culture, dedup, location
 from .comp import Pay
 from .db import norm, parse_date
 from .models import CATEGORIES, Job
@@ -55,6 +55,7 @@ def record(job: Job) -> dict:
         "pay": job.pay.to_dict() if job.pay else None,
         "clearance": job.clearance,
         "benefits": job.benefits,
+        "culture": job.culture,
         "balance": job.balance,
         "variants": [dict(v) for v in job.variants],
     }
@@ -180,6 +181,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(_effort(rec))
         elif key == "benefits":
             parts.append(-(_benefits(rec) or NEUTRAL_BENEFITS))
+        elif key == "culture":  # no signal (0) ranks with the ordinary postings
+            parts.append(-(culture.read(rec.get("culture")) or culture.NEUTRAL))
         elif key == "balance":
             parts.append(-_balance(rec))
     title_key = rec.get("title_key") or norm(rec.get("title"))

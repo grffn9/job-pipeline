@@ -334,7 +334,15 @@ VALUES ('ML Engineer', 'Acme', 'https://acme/1', 'ml engineer', 'acme', 'Company
         'cafe notes');
 """
 V2_ONLY = {"workplace", "countries", "pay", "clearance", "variants"}
-NEW_COLUMNS = V2_ONLY | {"form_read", "essays", "packet", "ai_rule", "benefits", "balance"}
+NEW_COLUMNS = V2_ONLY | {
+    "form_read",
+    "essays",
+    "packet",
+    "ai_rule",
+    "benefits",
+    "culture",
+    "balance",
+}
 
 
 def v1_db(path, extra=""):
@@ -376,7 +384,8 @@ def test_v1_database_reads_without_changing_the_file(tmp_path):
             assert db.find(make("ML Engineer", company="Acme"))["id"] == row["id"]
     assert (row["title"], row["locations"], row["status"]) == ("ML Engineer", ["NYC"], "applied")
     assert (row["workplace"], row["countries"], row["pay"]) == ("", [], None)
-    assert (row["clearance"], row["variants"], row["benefits"], row["balance"]) == ("", [], 0, 0)
+    assert (row["clearance"], row["variants"], row["benefits"]) == ("", [], 0)
+    assert (row["culture"], row["balance"]) == (0, 0)
     assert path.read_bytes() == before
     assert version(path) == [(1,)]
 
@@ -930,7 +939,7 @@ def test_first_write_upgrades_a_v3_database_and_keeps_a_v3_copy(tmp_path):
         db.update(row["id"], notes="later")
         (row,) = db.list()
     assert version(path) == [(SCHEMA_VERSION,)]
-    assert {"packet", "ai_rule", "benefits", "balance"} <= columns(path)
+    assert {"packet", "ai_rule", "benefits", "culture", "balance"} <= columns(path)
     assert (row["packet"], row["notes"], row["status"]) == ("", "later", "applied")
     (copy,) = day.glob("jobs-*-v3.db")
     assert version(copy) == [(3,)]
@@ -1155,6 +1164,57 @@ def test_hand_typed_benefits_read_as_a_count(tmp_path, typed, read):
         assert db.list()[0]["benefits"] == read
 
 
+# --- culture: what the posting shows of its team and culture, read by the AI (culture.read) ---
+
+
+def test_culture_round_trips_and_defaults_to_no_signal(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", culture=3), make("AI Engineer")], "2026-11-14")
+        rows = {r["title"]: r["culture"] for r in db.list()}
+    assert rows == {"ML Engineer": 3, "AI Engineer": 0}
+
+
+def test_a_v6_database_gains_the_culture_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 6: before culture was stored
+    conn.execute("ALTER TABLE jobs DROP COLUMN culture")
+    conn.execute("UPDATE schema_version SET version = 6")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["culture"] == 0  # read before the upgrade: no signal
+        db.add([make("ML Engineer", culture=2)], "2026-11-15")
+        assert db.list()[0]["culture"] == 2  # a rescan fills the old row
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "culture" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v6.db"))
+
+
+def test_rescan_fills_a_rows_missing_culture_but_never_replaces_it(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        assert db.add([make("ML Engineer", culture=1)], "2026-11-15").updated == [row["id"]]
+        assert db.list()[0]["culture"] == 1
+        assert db.add([make("ML Engineer", culture=3)], "2026-11-16").updated == []
+        assert db.list()[0]["culture"] == 1
+
+
+@pytest.mark.parametrize("typed, read", [("good", 0), ("3", 3), (-1, 0), (7, 0), (2, 2)])
+def test_hand_typed_culture_reads_as_a_score_on_the_scale(tmp_path, typed, read):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE jobs SET culture = ?", (typed,))
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["culture"] == read
+
+
 # --- balance: how a posting leans on work-life balance (balance.score) ---
 
 
@@ -1166,13 +1226,13 @@ def test_balance_round_trips_signed_and_defaults_to_no_signal(tmp_path):
     assert rows == {"ML Engineer": 2, "AI Engineer": -1, "FDE": 0}
 
 
-def test_a_v6_database_gains_the_balance_column_at_its_first_write(tmp_path):
+def test_a_v7_database_gains_the_balance_column_at_its_first_write(tmp_path):
     path = tmp_path / "jobs.db"
     with JobDB(path) as db:
         db.add([make("ML Engineer")], "2026-11-14")
-    conn = sqlite3.connect(path)  # back to version 6: before balance was stored
+    conn = sqlite3.connect(path)  # back to version 7: before balance was stored
     conn.execute("ALTER TABLE jobs DROP COLUMN balance")
-    conn.execute("UPDATE schema_version SET version = 6")
+    conn.execute("UPDATE schema_version SET version = 7")
     conn.commit()
     conn.close()
     with JobDB(path) as db:
@@ -1181,7 +1241,7 @@ def test_a_v6_database_gains_the_balance_column_at_its_first_write(tmp_path):
         assert db.list()[0]["balance"] == -2  # a rescan fills the old row
     assert version(path) == [(SCHEMA_VERSION,)]
     assert "balance" in columns(path)
-    assert list(tmp_path.glob("jobs-*-v6.db"))
+    assert list(tmp_path.glob("jobs-*-v7.db"))
 
 
 def test_rescan_fills_a_rows_missing_balance_but_never_replaces_it(tmp_path):
