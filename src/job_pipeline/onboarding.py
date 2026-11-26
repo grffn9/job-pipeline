@@ -155,6 +155,7 @@ PRIORITIES = (
     ("mission", "Mission and impact"),
     ("stability", "Job security"),
     ("culture", "Team and culture"),
+    ("titles", "Job title fit"),
 )
 # The survey priorities a prefs rank key measures (prefs.RANK_KEYS). The rest need data per job
 # before they can rank anything.
@@ -166,7 +167,11 @@ PRIORITY_RANK = {
     "balance": "balance",
     "culture": "culture",
     "mission": "mission",
+    "titles": "title",
 }
+# Priorities asked since the survey first shipped: a priorities answer saved before one was
+# asked ranks it after the ones it ordered, where the survey now shows it.
+NEWER_PRIORITIES = ("titles",)
 
 
 # The kinds of company the person ranks before the AI drafts their company list.
@@ -279,11 +284,14 @@ STEPS: list[dict] = [
         "label": "Job titles",
         "question": "Which job titles are you looking for?",
         "help": "Suggestions follow the fields you picked; an AI drafts them for a field you "
-        "added yourself. Add any title you like.",
+        "added yourself. Add any title you like, then put the ones you picked in order, the one "
+        "you want most first: with job title fit among your priorities, jobs with the titles at "
+        "the top rank first.",
         "options": _general_titles(),
         "suggestions": TITLE_SUGGESTIONS,
         "custom": True,
         "min": 1,
+        "ordered": True,  # the picks are saved in the person's order, most wanted first
     },
     {
         "id": "company_types",
@@ -706,16 +714,24 @@ def titles_for(fields: list[str], drafted: Mapping[str, list[str]]) -> dict[str,
 TITLES_PER_FIELD = 10  # AI-drafted titles kept for one field
 
 
+def titles_answered(answers: Mapping[str, object]) -> tuple[str, ...]:
+    """The survey's job titles in the person's order, most wanted first, each once (any case)."""
+    raw = answers.get("titles")
+    out: dict[str, str] = {}
+    for t in raw if isinstance(raw, list) else []:
+        if isinstance(t, str) and (title := " ".join(t.split())):
+            out.setdefault(title.lower(), title)
+    return tuple(out.values())
+
+
 def target_for_answers(answers: Mapping[str, object]) -> Target | None:
     """The roles a scan looks for: the survey's job titles and experience level, or None
     before any title is answered (the scan then keeps its AI/ML roles)."""
-    raw = answers.get("titles")
-    titles = [t.strip() for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
-    titles = list(dict.fromkeys(t for t in titles if t))
+    titles = titles_answered(answers)
     if not titles:
         return None
     level = answers.get("experience")
-    return Target(tuple(titles), level if level in LEVELS else "")
+    return Target(titles, level if level in LEVELS else "")
 
 
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
@@ -1050,15 +1066,20 @@ def prefs_for_answers(
     """Overlay survey choices that the current ranker can represent on ``base``.
 
     The survey has broader priorities than the current data model. Pay, location, benefits,
-    career growth, work-life balance, team and culture, and mission map to the ranker's comp,
-    location, benefits, growth, balance, culture and mission keys (PRIORITY_RANK), and the
-    causes answer becomes the mission prefs the AI judges jobs against (a blank one keeps base's
-    own); the established preferences remain as stable fallbacks for priorities the scraper does
-    not yet measure. A home in the basics that isn't base's own brings its commute tiers: those
+    career growth, work-life balance, team and culture, mission, and job title fit map to the
+    ranker's comp, location, benefits, growth, balance, culture, mission and title keys
+    (PRIORITY_RANK), and the causes answer becomes the mission prefs the AI judges jobs against
+    (a blank one keeps base's own); the established preferences remain as stable fallbacks for
+    priorities the scraper does not yet measure. A priorities answer saved before a priority was
+    asked ranks it after the ones it ordered, as the survey shows it. The job titles, in the
+    person's order, are what the title key ranks by. A home in the basics that isn't base's own
+    brings its commute tiers: those
     drafted around it (commute), else just the home.
     The ways of working picked (workplace) become the workplace filter.
     """
     requested = answers.get("priorities")
+    if isinstance(requested, list) and requested:
+        requested = [*requested, *(p for p in NEWER_PRIORITIES if p not in requested)]
     ranked = (
         [PRIORITY_RANK[p] for p in requested if p in PRIORITY_RANK]
         if isinstance(requested, list)
@@ -1075,6 +1096,7 @@ def prefs_for_answers(
         _commute_around(base, place, commute),
         home=place or base.home,
         rank=rank,
+        titles=titles_answered(answers) or base.titles,
         workplace=wanted or base.workplace,
         mission=" ".join(causes.split())
         if isinstance(causes, str) and causes.strip()

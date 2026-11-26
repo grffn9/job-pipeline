@@ -448,6 +448,7 @@ EXPORT_COLUMNS = [
     ("Network?", "network"),
     ("Date of Interview", "interview"),
     ("Category", "category"),
+    ("Title Fit", "title_fit"),  # the prefs job title the posting fits; blank = none
     ("Level", "level"),
     ("Locations", "locations"),
     ("Where", "where"),
@@ -469,7 +470,7 @@ EXPORT_COLUMNS = [
 DATE_FIELDS = {"deadline", "submitted", "interview", "scan_date"}
 
 
-SUMMARY_FIELDS = {"where", "pay", "effort"}  # from rank.summary, not stored
+SUMMARY_FIELDS = {"where", "pay", "effort", "title_fit"}  # from rank.summary, not stored
 
 
 def _cell(rec: dict, field: str, summary: dict):

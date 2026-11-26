@@ -586,7 +586,7 @@ def survey_in(folder):
     store.answer("personal", SURVEY_BASICS)
     store.answer("links", {"github": "https://github.com/ada"})
     store.answer("priorities", ["pay", "location", "benefits", "growth", "balance", "mission",
-                                "stability", "culture"])  # fmt: skip
+                                "stability", "culture", "titles"])  # fmt: skip
     return store
 
 
@@ -600,7 +600,8 @@ def test_from_survey_writes_prefs_and_the_applicant_profile(tmp_path, capsys):
     survey_in(tmp_path / "onboarding")
     assert from_survey(tmp_path) == 0
     assert load_prefs(tmp_path / "prefs.yaml").rank == (
-        "comp", "location", "benefits", "growth", "balance", "mission", "culture", "fde",
+        "comp", "location", "benefits", "growth", "balance", "mission", "culture", "title",
+        "fde",
     )  # fmt: skip
     assert "github: https://github.com/ada" in (tmp_path / "applicant.yaml").read_text("utf-8")
     out = capsys.readouterr().out

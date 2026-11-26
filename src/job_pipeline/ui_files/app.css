@@ -1058,6 +1058,19 @@ button.link:hover:not(:disabled) {
   margin-top: 10px;
 }
 
+.pick-order {
+  margin-top: 18px;
+}
+
+.pick-order .order-hint {
+  margin: 0 0 8px;
+  color: var(--muted);
+}
+
+.pick-order .rank-list {
+  margin-bottom: 0;
+}
+
 .company-list {
   list-style: none;
   margin: 0;

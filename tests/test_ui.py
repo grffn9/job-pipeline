@@ -113,6 +113,25 @@ def test_job_rows_show_culture_as_text_and_sort_it_by_score(tmp_path):
     assert ("culture", "Culture") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
+def test_job_rows_rank_by_title_fit_and_show_the_title_each_job_fits(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                Job("Acme", "Data Analyst", "https://a/1"),
+                Job("Beta", "AI Engineer", "https://b/1"),
+                Job("Cora", "Research Engineer II", "https://c/1"),
+            ],
+            "2026-11-14",
+        )
+        rows = db.list()
+    prefs = Prefs(rank=("title",), titles=("Research Engineer", "AI Engineer"))
+    got = ui.job_rows(rows, prefs, tmp_path)
+    assert [r["company"] for r in got] == ["Cora", "Beta", "Acme"]
+    assert [r["title_fit"] for r in got] == ["Research Engineer", "AI Engineer", ""]
+    assert [r["title_fit_sort"] for r in got] == [1, 2, None]  # the page sorts by this
+    assert ("title_fit", "Title fit") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
 def test_job_rows_sort_where_by_how_well_the_place_suits_you(jobs):
     prefs = Prefs(commute=(("A", ("Boston, MA",)),), rank=("location", "fde"))
     rows = {r["id"]: r for r in ui.job_rows(jobs.rows, prefs, jobs.applications)}
@@ -148,7 +167,7 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    sort_only = {"pay_sort", "where_sort", "culture_sort"}
+    sort_only = {"pay_sort", "where_sort", "culture_sort", "title_fit_sort"}
     assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
@@ -2492,7 +2511,7 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
     prefs = load_prefs(site.ws.prefs_path)
     assert (prefs.home, prefs.rank, prefs.mission) == (
         "Boston, MA",
-        ("comp", "location", "benefits", "growth", "balance", "mission", "culture", "fde"),
+        ("comp", "location", "benefits", "growth", "balance", "mission", "culture", "title", "fde"),
         "Climate and clean energy",
     )
     person = applicant.load(site.ws.applicant_path)

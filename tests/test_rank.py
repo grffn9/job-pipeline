@@ -315,7 +315,9 @@ def test_summary_where(fields, where):
 
 def test_summary_pay_and_effort():
     rec = row("Acme", pay=usd(149_600, 200_000), materials="Resume, Cover Letter", source="amazon")
-    assert summary(rec, Prefs()) == {"where": "unknown", "pay": "$150K", "effort": 3}
+    assert summary(rec, Prefs()) == {
+        "where": "unknown", "pay": "$150K", "effort": 3, "title_fit": "",
+    }  # fmt: skip
     hourly = row("Acme", pay=Pay(50, 60, interval="hour").to_dict())
     assert summary(hourly, Prefs())["pay"] == "$104K"
     assert summary(row("Acme"), Prefs())["pay"] == ""
@@ -323,6 +325,7 @@ def test_summary_pay_and_effort():
         "where": "unknown",
         "pay": "",
         "effort": 0,
+        "title_fit": "",
     }
 
 
@@ -552,6 +555,59 @@ def test_culture_ranks_after_the_keys_before_it():
 def test_record_carries_the_culture_score():
     assert record(Job("Acme", "AI Engineer", "u", culture=3))["culture"] == 3
     assert record(Job("Acme", "AI Engineer", "u"))["culture"] == 0
+
+
+# --- title: how well the job title fits the survey's job titles, in the person's order ---
+
+TITLES = ("Machine Learning Engineer", "AI Engineer", "Research Scientist")
+
+
+def test_jobs_matching_a_higher_priority_title_rank_first_and_unmatched_last():
+    rows = [
+        row("Acme", "Senior Research Scientist", category=""),
+        row("Beta", "Data Analyst", category=""),
+        row("Cora", "AI Engineer, Agents", category=""),
+        row("Dora", "Engineer, Machine Learning", category=""),  # any word order
+    ]
+    assert order(rows, prefs("title", titles=TITLES)) == ["Dora", "Cora", "Acme", "Beta"]
+
+
+def test_the_title_the_ai_classified_the_job_as_counts_as_its_fit():
+    # The classifier names the survey title a posting fits, even when the words differ.
+    rows = [
+        row("Acme", "Member of Technical Staff", category="Research Scientist"),
+        row("Beta", "Applied ML Developer", category="machine learning engineer"),
+        row("Cora", "Platform Engineer", category="Similar"),
+    ]
+    assert order(rows, prefs("title", titles=TITLES)) == ["Beta", "Acme", "Cora"]
+
+
+def test_the_best_of_the_classified_title_and_the_posting_title_counts():
+    rows = [
+        row("Acme", "AI Engineer", category="Research Scientist"),
+        row("Beta", "Research Scientist", category="Research Scientist"),
+    ]
+    assert order(rows, prefs("title", titles=TITLES)) == ["Acme", "Beta"]
+
+
+def test_without_titles_the_title_key_leaves_the_order_to_the_next_key():
+    rows = [row("Beta", "Data Analyst", pay=usd(90_000)), row("Acme", pay=usd(150_000))]
+    assert order(rows, prefs("title", "comp")) == ["Acme", "Beta"]
+
+
+def test_title_fit_then_the_next_key_breaks_ties():
+    rows = [
+        row("Acme", "AI Engineer", pay=usd(120_000)),
+        row("Beta", "ML Engineer", pay=usd(200_000), category=""),
+        row("Cora", "AI Engineer", pay=usd(180_000)),
+    ]
+    assert order(rows, prefs("title", "comp", titles=("AI Engineer",))) == ["Cora", "Acme", "Beta"]
+
+
+def test_summary_names_the_title_a_job_fits():
+    p = prefs("title", titles=TITLES)
+    assert summary(row("Acme", "Staff AI Engineer", category=""), p)["title_fit"] == "AI Engineer"
+    assert summary(row("Beta", "Data Analyst", category=""), p)["title_fit"] == ""
 
 
 def test_more_growth_signals_rank_first():
