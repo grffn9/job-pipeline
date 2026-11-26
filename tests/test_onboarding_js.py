@@ -83,7 +83,7 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
         },
         ["upload", "submit"],
     )
-    assert shown["error"] == ""
+    assert shown["question"] == "Your profile"  # set up: on to the profile page, no error
     assert shown["scans"] == 1
 
 
@@ -124,7 +124,7 @@ def test_the_summary_says_what_your_own_settings_kept_and_what_doesnt_rank_jobs_
         },  # fmt: skip
         ["submit"],
     )
-    assert shown["question"] == "You're all set"  # the summary
+    assert shown["question"] == "Your profile"  # the profile page
     assert any("home (Arden, ME → Boston, MA)" in n for n in shown["notes"])
     assert any("Benefits, Career growth" in n for n in shown["notes"])
 
@@ -158,7 +158,8 @@ def test_kept_values_can_be_replaced_with_the_answers_from_the_summary():
     assert "Use my answers instead" not in shown["notes"]  # nothing held any more
     assert not any("were kept" in n for n in shown["notes"])
     assert any("Updated prefs.yaml" in n for n in shown["notes"])
-    assert shown["reloads"] == 1  # the jobs table is ranked again by the new values
+    assert offered["reloads"] == 1  # finishing reads the jobs view again
+    assert shown["reloads"] == 2  # and the jobs table is ranked again by the new values
 
 
 def test_the_summary_has_no_settings_note_when_everything_was_used():
@@ -173,7 +174,7 @@ def test_the_summary_does_not_show_the_servers_folder():
     view = survey_view({i: ["x"] for i in IDS if i != "resume"} | {"resume": RESUME}, at=None,
                        complete=True) | {"folder": "/data/profiles/abc123/onboarding"}  # fmt: skip
     shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
-    assert shown["question"] == "You're all set"
+    assert shown["question"] == "Your profile"
     assert "/data/" not in shown["text"]
 
 
@@ -294,11 +295,86 @@ def test_an_unanswered_question_says_so_and_offers_to_answer_it():
     assert {"label": "Answer Job titles", "disabled": False} in shown["buttons"]
 
 
-def test_edit_on_the_summary_opens_that_question_and_returns_to_the_summary():
-    view = survey_view(ALL_ANSWERED, at=None, complete=True)
-    shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, ["click:Edit Job titles"])
-    assert shown["question"] == question("titles")
-    assert "Back to summary" in shown["text"]
+# --- a finished profile is a page of answers edited in place, not the questions again ---
+
+DONE = {"*": survey_view(ALL_ANSWERED, at=None, complete=True), "/api/onboarding/pull": IDLE_PULL}
+
+
+def test_a_finished_profile_is_a_page_to_edit_not_the_questions_or_their_progress():
+    shown = run_survey(DONE, [])
+    assert shown["question"] == "Your profile"
+    assert "Question " not in shown["text"]  # no "Question n of 16" walk
+    labels = {b["label"] for b in shown["buttons"]}
+    assert "Edit Job titles" in labels and "Back" not in shown["text"].split(" | ")
+    assert shown["progress_hidden"] is True  # no "16 of 16 answered" bar
+
+
+def test_edit_on_the_profile_opens_that_answer_in_place_on_the_same_page():
+    shown = run_survey(DONE, ["click:Edit Job titles"])
+    assert shown["question"] == "Your profile"  # still the profile page
+    assert question("titles") in shown["text"]  # the answer's editor, in its row
+    assert "Ada Lovelace" in shown["summary"]["About you"]  # the other answers stay
+    labels = {b["label"] for b in shown["buttons"]}
+    assert {"Save Job titles", "Cancel editing Job titles"} <= labels
+    assert "Back to summary" not in shown["text"] and "Question " not in shown["text"]
+
+
+def test_saving_an_edit_saves_that_answer_and_closes_its_editor():
+    shown = run_survey(DONE, ["click:Edit Job titles", "submit"])
+    posted = [json.loads(p["body"]) if isinstance(p["body"], str) else p["body"]
+              for p in shown["posted"] if p["path"] == "/api/onboarding/answer"]  # fmt: skip
+    assert [p["step"] for p in posted] == ["titles"]
+    assert question("titles") not in shown["text"]  # the editor closed
+    assert shown["question"] == "Your profile"
+    assert shown["scans"] == 0  # an edit is not finishing the profile
+
+
+def test_cancel_closes_the_editor_without_saving():
+    shown = run_survey(DONE, ["click:Edit Job titles", "click:Cancel editing Job titles"])
+    assert not [p for p in shown["posted"] if p["path"] == "/api/onboarding/answer"]
+    assert question("titles") not in shown["text"]
+    assert shown["question"] == "Your profile"
+
+
+def test_a_skippable_answer_can_be_skipped_from_its_editor():
+    shown = run_survey(DONE, ["click:Edit Cover letter", "click:Skip: write one for me"])
+    assert [p["path"] for p in shown["posted"]] == ["/api/onboarding/skip"]
+    assert question("cover_letter") not in shown["text"]
+
+
+def test_an_unneeded_question_left_unanswered_is_answered_in_place():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k != "causes"}
+    view = survey_view(answers, at=None, complete=True)
+    shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, ["click:Answer Causes"])
+    assert question("causes") in shown["text"] and shown["question"] == "Your profile"
+
+
+def test_the_setup_walks_the_questions_with_their_progress_until_it_is_done():
+    answers = {i: ["x"] for i in IDS[:2]}
+    shown = run_survey({"*": survey_view(answers, at=IDS[2])}, [])
+    assert shown["question"] == question(IDS[2])
+    assert f"Question 3 of {len(IDS)}" in shown["text"]
+    assert shown["progress_hidden"] is False
+
+
+def test_the_last_question_with_one_still_needed_goes_back_to_it_not_to_a_summary():
+    # e.g. a question added after the person had started: the setup asks it before it ends.
+    answers = {i: ["x"] for i in IDS if i not in ("fields", "priorities")}
+    after = survey_view(answers | {"priorities": ["pay"]}, at="fields")
+    shown = run_survey(
+        {"/api/onboarding": survey_view(answers, at="priorities"), "/api/onboarding/answer": after},
+        ["submit"],
+    )
+    assert shown["question"] == question("fields")
+
+
+def test_the_setup_screens_never_mention_the_jobs_tab():
+    answers = {i: ["x"] for i in IDS if i != "priorities"}
+    pulling = pull_view(("Anthropic", "running", None))
+    views = {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": pulling}
+    shown = run_survey(views, [], fake_timers=True)
+    assert "Pulling jobs" in shown["text"]
+    assert "Jobs tab" not in shown["text"] and "Go to Jobs" not in shown["text"]
 
 
 # --- the job pull feeding the Jobs tab as each company finishes ---
@@ -352,9 +428,11 @@ def test_jobs_the_pull_already_found_before_the_page_opened_are_not_reloaded_aga
 
 
 def test_the_pull_keeps_filling_the_jobs_table_after_its_panel_leaves_the_screen():
-    edit = f"Edit {onboarding.STEPS[0]['label']}"
-    shown = pulling(PULLING[:2], [f"click:{edit}", "wait"])
-    assert shown["question"] == question(IDS[0])  # no pull panel on this screen
+    # Started on the priorities question while setting up; Back leaves its panel behind.
+    view = survey_view({i: ["x"] for i in IDS if i != "priorities"}, at="priorities")
+    views = {"*": view, "/api/onboarding/pull": {"sequence": PULLING[:2]}}
+    shown = run_survey(views, ["click:Back", "wait"], fake_timers=True)
+    assert shown["question"] == question(IDS[-2])  # no pull panel on this screen
     assert shown["reloads"] == 1
 
 

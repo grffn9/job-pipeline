@@ -665,12 +665,12 @@ def tab_button(page: str, tab: str) -> str:
     return found.group(0) if found else ""
 
 
-def test_page_opens_on_the_profile_with_the_other_tabs_locked_and_no_commands_tab(site):
+def test_page_opens_on_the_profile_with_the_other_tabs_hidden_and_no_commands_tab(site):
     # A user-facing app: no command reference, and nothing to look at until the profile is set
-    # up, so the page starts on Profile with Jobs and Runs locked until the survey unlocks them.
+    # up, so the page starts on Profile with Jobs and Runs hidden until the survey shows them.
     page = call(site, "GET", "/")[2]
     assert 'aria-selected="true"' in tab_button(page, "setup")
-    assert "disabled" in tab_button(page, "jobs") and "disabled" in tab_button(page, "runs")
+    assert "hidden" in tab_button(page, "jobs") and "hidden" in tab_button(page, "runs")
     assert tab_button(page, "commands") == "" and 'id="tab-commands"' not in page
     assert call(site, "GET", "/api/commands")[0] == 404
 
@@ -1066,10 +1066,23 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
 
 
-def test_a_new_account_downloads_an_empty_job_list_and_gets_no_database(new_site):
+def test_a_new_account_has_nothing_to_download_and_gets_no_database(new_site):
+    assert export(new_site)[0] == 404
+    assert call(new_site, "GET", "/api/jobs")[2]["has_data"] is False
+    assert not new_site.missing.exists()
+
+
+def test_a_saved_answer_is_data_to_download_even_before_there_are_jobs(new_site):
+    onboarding.Onboarding(new_site.onboarding).answer("fields", ["Machine Learning"])
     status, _, files = export(new_site)
     assert status == 200 and sheet_titles(files["jobs.xlsx"]) == []
+    assert "survey/answers.json" in files
+    assert call(new_site, "GET", "/api/jobs")[2]["has_data"] is True
     assert not new_site.missing.exists()
+
+
+def test_an_account_with_jobs_has_data_to_download(site):
+    assert call(site, "GET", "/api/jobs")[2]["has_data"] is True
 
 
 @pytest.fixture
@@ -1132,8 +1145,10 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
     assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
 
 
-def test_the_page_offers_the_download(site):
-    assert 'href="/api/export"' in call(site, "GET", "/")[2]
+def test_the_page_offers_the_download_hidden_until_there_is_data(site):
+    page = call(site, "GET", "/")[2]
+    link = re.search(r'<a[^>]*href="/api/export"[^>]*>', page)
+    assert link and "hidden" in link.group(0)  # app.js shows it once there is data
 
 
 # --- accounts: each signed-in person's own jobs, survey, runs and packets ---
@@ -2412,11 +2427,12 @@ def shown_tabs(page) -> list[str]:
     )  # noqa: E501
 
 
-def test_other_tabs_stay_locked_until_the_profile_is_set_up(site, browser):
+def test_only_the_profile_shows_until_it_is_set_up(site, browser):
     page = open_page(browser, site)
     assert shown_tabs(page) == ["tab-setup"]
-    assert page.is_disabled("#tab-btn-jobs") and page.is_disabled("#tab-btn-runs")
-    assert page.get_attribute("#tab-btn-jobs", "title") == "Finish your profile first"
+    assert page.is_hidden("#tab-btn-jobs") and page.is_hidden("#tab-btn-runs")
+    assert page.is_hidden("#download-data")
+    assert page.is_visible("#signed-in-email") and page.is_visible("text=Sign out")
     page.evaluate("() => window.showTab('jobs')")
     assert shown_tabs(page) == ["tab-setup"]
 
@@ -2424,11 +2440,13 @@ def test_other_tabs_stay_locked_until_the_profile_is_set_up(site, browser):
 def test_finishing_the_profile_unlocks_the_other_tabs(site, browser):
     set_up_profile(site, last=False)
     page = open_page(browser, site)
-    assert page.is_disabled("#tab-btn-jobs")
+    assert page.is_hidden("#tab-btn-jobs")
     page.click("#survey-next")  # the last question: Finish
-    page.wait_for_selector("text=You're all set")
-    assert page.is_enabled("#tab-btn-jobs") and page.is_enabled("#tab-btn-runs")
-    assert shown_tabs(page) == ["tab-setup"]  # the summary stays up to review
+    page.wait_for_selector("text=Your profile")
+    assert page.is_visible("#tab-btn-jobs") and page.is_visible("#tab-btn-runs")
+    page.wait_for_selector("#download-data", state="visible")  # its answers are data
+    assert shown_tabs(page) == ["tab-setup"]  # the profile page stays up to review
+    assert page.is_hidden("#survey-back") and page.is_hidden("#survey-progress")
     page.click("text=Go to Jobs")
     assert shown_tabs(page) == ["tab-jobs"]
     page.click("#tab-btn-runs")
@@ -2440,8 +2458,7 @@ def test_a_set_up_profile_opens_on_jobs_with_every_tab_open(site, browser):
     page = open_page(browser, site)
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
     assert shown_tabs(page) == ["tab-jobs"]
-    assert page.is_enabled("#tab-btn-jobs") and page.is_enabled("#tab-btn-runs")
-    assert page.get_attribute("#tab-btn-jobs", "title") in (None, "")
+    assert page.is_visible("#tab-btn-jobs") and page.is_visible("#tab-btn-runs")
 
 
 def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_jobs(

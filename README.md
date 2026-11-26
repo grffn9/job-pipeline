@@ -225,8 +225,8 @@ browser opens your public hostname and times out, `APP_HOSTNAME` is set.
 The page has three tabs:
 
 - **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
-  Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
-  stay locked, since there is nothing to show in them yet.
+  Until every question is answered or skipped it is the only tab: Jobs, Runs and Download my
+  data don't show at all, since there is nothing in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, title fit, where, pay, effort, benefits,
   culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
@@ -282,7 +282,8 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
-**Download my data**, at the top of the page, gives the signed-in account a zip of its own data:
+**Download my data**, at the top of the page once the profile is set up and the account has
+anything to download, gives the signed-in account a zip of its own data:
 `jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers and uploads) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
@@ -332,8 +333,9 @@ An account with no profile yet opens on the **Profile** tab, which walks through
 below. Once it is complete, the same tab shows your answers to edit.
 
 Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
-the one before, and a finished profile shows a summary where any answer can be edited. The
-questions, in order:
+the one before. A finished profile is a page of your answers instead: Edit opens one answer in
+place with Save and Cancel, and the questions are never walked through again. The questions, in
+order:
 
 1. **About you**: full name, contact email, and where you live: city, state (a US state name
    becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the

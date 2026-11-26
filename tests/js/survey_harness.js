@@ -77,7 +77,7 @@ class Node {
 
 let connected = false;
 const root = new Node("body");
-for (const id of ["survey-bar", "survey-count", "setup-count", "survey-stage", "survey"]) {
+for (const id of ["survey-bar", "survey-count", "setup-count", "survey-stage", "survey", "survey-progress"]) {
   const n = new Node("div");
   n.attrs.id = id;
   root.append(n);
@@ -284,6 +284,7 @@ async function main() {
       numbers,
       reloads,
       progress,
+      progress_hidden: Boolean(find("#survey-progress").hidden),
     }),
   );
 }
