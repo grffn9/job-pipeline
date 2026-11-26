@@ -55,7 +55,6 @@ def survey_view(answers: dict, at: str, complete: bool = False) -> dict:
         "answers": answers,
         "suggested": None,
         "complete": complete,
-        "folder": "",
         "next": at,
     }
 
