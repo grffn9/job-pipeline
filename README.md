@@ -803,9 +803,11 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
 | `submitted`, `network`, `interview`, `notes` | yours to fill in (`--status applied` sets `submitted` to today when it's empty) |
 
-An older database is upgraded the first time a command writes to it (v1 lacks the
-workplace/pay/clearance/variants fields, v2 the form fields, v3 the packet), and a `-v1`, `-v2`
-or `-v3` copy is kept in `runs/<date>/backup/` first. Rescanning a job whose form wasn't read before fills
+A database from an older job-pipeline is upgraded the first time a command writes to it: it
+gains the columns added since, blank or 0 until a scan or `apply` fills them (`scan --rescan`
+fills the scores of older rows). The old file is copied first to `runs/<date>/backup/` as
+`jobs-<hash>-v<N>.db`: the database's name, a short hash of its path, and the version it had.
+Rescanning a job whose form wasn't read before fills
 `form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added.
 
 ### Moving from the Excel log
