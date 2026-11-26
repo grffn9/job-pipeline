@@ -11,7 +11,8 @@
 // calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
 // order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
-// (window.showPullProgress), and "load" reloads the jobs.
+// (window.showPullProgress), and "load" reloads the jobs. The page is unlocked once it has
+// started, as onboarding.js does for a set-up profile, unless setup has `locked: true`.
 "use strict";
 
 const vm = require("node:vm");
@@ -179,7 +180,7 @@ function shown() {
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, failing = {}, actions = [] } = JSON.parse(input);
+  const { script, views, failing = {}, actions = [], locked = false } = JSON.parse(input);
   const calls = [];
   const confirms = [];
   const noEditor = [];
@@ -213,6 +214,10 @@ async function main() {
     console,
   });
   for (let i = 0; i < 10; i++) await tick();
+  if (!locked) {
+    window.lockTabs(false); // a set-up profile: onboarding.js opens Jobs and Runs
+    for (let i = 0; i < 10; i++) await tick();
+  }
   const body = querySelector("#grid tbody");
   const row = (id) => body.querySelector(`tr[data-id="${id}"]`);
   for (const action of actions) {
