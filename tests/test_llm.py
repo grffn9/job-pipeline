@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import llm
+from job_pipeline import culture, llm
 from job_pipeline.comp import Pay
 from job_pipeline.models import Job
 
@@ -126,6 +126,36 @@ def test_enrich_failure_leaves_clearance_unclear():
     assert j.clearance == "unclear"
 
 
+def test_enrich_asks_for_the_culture_score_of_every_job():
+    backend = FakeBackend([])
+    llm.enrich([job(), job(form_read=True)], backend)
+    assert culture.ASK in backend.prompts[0] and '"culture": 0' in backend.prompts[0]
+
+
+def test_enrich_sets_each_jobs_culture_score_from_the_answer():
+    good, plain, silent, odd = job(), job(), job(), job()
+    reply = [
+        {"id": 0, "culture": 3},
+        {"id": 1, "culture": "2"},
+        {"id": 2, "culture": 0},
+        {"id": 3, "culture": "great"},
+    ]
+    llm.enrich([good, plain, silent, odd], FakeBackend(reply), batch=4)
+    assert [j.culture for j in (good, plain, silent, odd)] == [3, 2, 0, 0]
+
+
+def test_enrich_keeps_a_culture_score_the_answer_leaves_out():
+    j = job(culture=1)
+    llm.enrich([j], FakeBackend([{"id": 0, "deadline": ""}]))
+    assert j.culture == 1
+
+
+def test_enrich_failure_records_no_culture_signal():
+    j = job()
+    llm.enrich([j], FakeBackend(error="copilot exited 1"))
+    assert j.culture == 0
+
+
 # ---------------------------------------------------------------- scan_site
 
 
@@ -163,6 +193,16 @@ def test_scan_site_prompt_asks_for_workplace_pay_and_clearance_while_browsing():
     for key in ('"workplace"', '"pay"', '"clearance"', '"interval"', '"currency"'):
         assert key in prompt
     assert backend.web == [True]
+
+
+def test_scan_site_asks_for_and_sets_each_postings_culture_score():
+    jobs, backend = scan(
+        site_item(url="https://careers.acme.com/1", culture=3),
+        site_item(url="https://careers.acme.com/2", culture="nice"),
+        site_item(url="https://careers.acme.com/3"),
+    )
+    assert culture.ASK in backend.prompts[0] and '"culture": 0' in backend.prompts[0]
+    assert [j.culture for j in jobs] == [3, 0, 0]
 
 
 def test_scan_site_sets_workplace_only_from_known_values():
@@ -809,9 +849,11 @@ def test_read_posting_returns_the_fields_it_finds():
             "materials": ["Resume", "Cover Letter"],
             "clearance": "obtainable",
             "pay": {"min": 120000, "max": 150000, "currency": "USD", "interval": "year"},
+            "culture": 3,
         }
     )
     job = llm.read_posting("We are hiring.", backend)
+    assert job.culture == 3 and culture.ASK in backend.prompts[0]
     assert (job.company, job.title, job.location) == (
         "Acme", "Data Platform Engineer", "Boston, MA",
     )  # fmt: skip
@@ -835,13 +877,14 @@ def test_read_posting_drops_values_of_the_wrong_shape():
             "materials": ["Resume", "Bank Statement", 3],
             "clearance": "maybe",
             "pay": {"min": -5, "max": "lots"},
+            "culture": "excellent",
         }
     )
     job = llm.read_posting("We are hiring.", backend)
     assert job.company == "Acme]0;owned Corp"  # one printable line: no terminal escapes
     assert (job.title, job.location, job.category) == ("", "", "")
     assert (job.workplace, job.deadline, job.clearance, job.pay) == ("", "", "", None)
-    assert job.materials == ["Resume"]
+    assert (job.materials, job.culture) == (["Resume"], 0)
 
 
 def test_read_posting_says_when_the_text_is_not_a_posting():
