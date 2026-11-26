@@ -50,21 +50,47 @@ How `scan` decides, per company:
 
 ## Install
 
-Needs [uv](https://docs.astral.sh/uv/) and, for LLM mode, one logged-in CLI:
-`claude` (Claude Code), `copilot` (GitHub Copilot CLI) or `gemini` (Gemini CLI). `apply` needs
-`claude` (or, experimentally, `copilot`), and a way to export .docx to PDF for its one-page
-check: Microsoft Word on Windows and macOS, LibreOffice (`soffice`) elsewhere.
+The same steps work on Windows, macOS and Linux.
+
+1. **Python tooling:** install [uv](https://docs.astral.sh/uv/) (it fetches Python 3.12+ itself).
+2. **The code:** clone the repo into your code folder (not a OneDrive or Google Drive folder) and
+   install it:
+
+   ```bash
+   git clone https://github.com/grffn9/job-pipeline.git
+   cd job-pipeline
+   uv sync
+   uv sync --extra fill   # optional: Playwright, for `apply --fill`
+   ```
+
+3. **Settings:** copy `.env.example` to `.env` (`cp .env.example .env`; in PowerShell,
+   `Copy-Item .env.example .env`) and put your own email in `DEV_AUTH_EMAIL`. Its defaults are
+   for running on your own computer; the rest of the file (where the database, prefs, prompts,
+   resume sources and packets live) is optional. `.env` is gitignored: never commit it.
+4. **AI:** install and sign in once to at least one of these command-line tools. There are no API
+   keys: job-pipeline runs the tool, which uses its own login and plan.
+   - [Claude Code](https://github.com/anthropics/claude-code) (`claude`): needed for `apply`
+     and `apply --agent-fill`, last in the scan chain.
+   - [GitHub Copilot CLI](https://github.com/github/copilot-cli) (`copilot`; VS Code's
+     Copilot also puts one on the PATH): first in the scan chain, and an experimental `apply`
+     agent.
+   - Gemini, through Antigravity's `agy` or the
+     [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`): second in the scan
+     chain.
+
+   Run each one once in a terminal to sign in. Scans try them in the order
+   `copilot,gemini,claude` and skip any that is missing or fails; with none, use `--llm none`
+   (regex only).
+5. **PDF export,** for `apply`'s one-page check: Microsoft Word on Windows and macOS, LibreOffice
+   (`soffice`) elsewhere.
+6. **Check it:** `uv run job-pipeline scan --dry-run --only Anthropic` prints matches without
+   saving anything, and `uv run job-pipeline ui` opens the page at `http://127.0.0.1:8737/`
+   ([more](#browsing-in-a-web-page-job-pipeline-ui)).
 
 Postings are untrusted text, so scans run every LLM with no tools. Gemini runs through `agy` with
 a no-tools agent, or else the Gemini CLI with a deny-all policy and an empty tool allowlist from a
 throwaway folder (checked against Gemini CLI 0.70.0). A CLI too old for those options fails, and
 the next LLM in the chain takes over.
-
-```bash
-uv sync
-cp .env.example .env   # optional: where the database, prefs, prompts, resume sources and packets live
-uv sync --extra fill   # optional: Playwright, for `apply --fill`
-```
 
 ## Use
 
@@ -137,8 +163,22 @@ what was filtered out.
 
 ### Browsing in a web page (job-pipeline ui)
 
-`job-pipeline ui` serves a page on this computer (`http://127.0.0.1:8737/`, `--port` to change it,
-`--no-browser` to not open it) with three tabs:
+`job-pipeline ui` serves a page on this computer (`http://127.0.0.1:8737/`, `--port` or
+`APP_PORT` to change it, `--no-browser` to not open it). Every visitor signs in; on your own
+computer the development sign-in does it for you. It needs two lines in `.env`, which
+`.env.example` already has:
+
+```
+APP_ENV=development
+DEV_AUTH_EMAIL=you@example.com
+```
+
+That email is the account you use (see [Accounts](#accounts)). Leave `APP_HOSTNAME` and the
+other Cloudflare settings unset: they are only for [hosting it](docs/DEPLOY.md). If `ui` stops
+with "missing required Cloudflare Access configuration", one of the two lines is missing; if the
+browser opens your public hostname and times out, `APP_HOSTNAME` is set.
+
+The page has three tabs:
 
 - **Profile**: the setup survey, one question per screen (see [below](#the-setup-survey)).
   Until every question is answered or skipped it is the only tab that opens: Jobs and Runs
@@ -168,7 +208,8 @@ from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. E
 is also saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is
 building.
 
-The page only answers requests to `127.0.0.1` or `localhost` on its own port, and only the page
+Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
+only to `APP_HOSTNAME`), and only the page
 itself can start a build: it carries a secret token made each time `ui` starts, and requests
 from other sites are refused. Job titles and notes come from scraped postings and are always
 shown as text. The page reads the database and prefs again each time it loads, so Refresh
