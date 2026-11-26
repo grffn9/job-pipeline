@@ -842,7 +842,8 @@ def suggest_companies(
     first, as [{"name", "why", "type", "careers"}], each name once and at most limit.
     company_types is the person's ranked (value, label, how many) mix: each type is drafted
     in its own call, all at once, so no one long answer times out or comes back cut short;
-    the batches are merged in rank order, a name a higher-ranked type already has is
+    the batches are mixed by each type's share, so any top of the list keeps the ranked mix
+    (the survey's slider ticks the top n), a name a higher-ranked type already has is
     dropped, and a type whose call fails is left out (an error only when every call fails).
     home leans the list toward employers near them. The model may browse (job boards
     included) to see who is hiring, but a careers link is kept only when it is the company's
@@ -860,19 +861,21 @@ def suggest_companies(
             pool.submit(_companies_batch, fields, titles, backend, n, (value, label), home)
             for value, label, n in batches
         ]
-    out: dict[str, dict] = {}
+    out: dict[str, tuple[float, int, dict]] = {}
     errors = []
-    for (value, _, _), future in zip(batches, futures, strict=True):
+    for rank, ((value, _, n), future) in enumerate(zip(batches, futures, strict=True)):
         try:
             companies = future.result()
         except LLMError as e:
             errors.append(f"{value}: {e}")
             continue
-        for company in companies:
-            out.setdefault(company["name"].lower(), company)
+        for i, company in enumerate(companies):
+            # the i-th of a type's n companies sits at its share's midpoint, (i + 0.5) / n
+            out.setdefault(company["name"].lower(), ((i + 0.5) / n, rank, company))
     if not out:
         raise LLMError("the AI suggested no companies: " + " | ".join(errors))
-    return list(out.values())[:limit]
+    mixed = sorted(out.values(), key=lambda spot: spot[:2])
+    return [company for _, _, company in mixed][:limit]
 
 
 def _companies_batch(
