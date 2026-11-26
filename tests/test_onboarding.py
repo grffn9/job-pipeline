@@ -485,6 +485,15 @@ def test_the_titles_step_asks_for_the_picks_in_priority_order():
     ]  # fmt: skip
 
 
+def test_survey_growth_priority_ranks_by_the_growth_key():
+    prefs = onboarding.prefs_for_answers(
+        Prefs(rank=("fde",)),
+        {"priorities": ["growth", "mission", "pay"], "personal": BASICS},
+    )
+    assert prefs.rank == ("growth", "comp", "title", "fde")
+    assert onboarding.PRIORITY_RANK["growth"] == "growth"
+
+
 ARDEN = Prefs(
     home="Arden, ME",
     commute=(("A", ("Arden, ME", "Ashford, ME")), ("C", ("Boston, MA",))),
@@ -854,11 +863,10 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
              "titles"]  # fmt: skip
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == [
-        "Career growth",
         "Work-life balance",
         "Mission and impact",
         "Job security",
-    ]  # fmt: skip: benefits and culture rank by their own keys
+    ]  # fmt: skip: benefits, growth and culture rank by their own keys
 
 
 def test_what_the_survey_last_wrote_is_kept_beside_the_answers(tmp_path):

@@ -19,9 +19,15 @@ HARNESS = Path(__file__).parent / "js" / "survey_harness.js"
 SCRIPT = Path(ui.__file__).parent / "ui_files" / "onboarding.js"
 
 
-def run_survey(views: dict, actions: list[str]) -> dict:
-    """Show the survey with each API path answering views[path] (views["*"] otherwise)."""
-    setup = {"script": SCRIPT.read_text(encoding="utf-8"), "views": views, "actions": actions}
+def run_survey(views: dict, actions: list[str], fake_timers: bool = False) -> dict:
+    """Show the survey with each API path answering views[path] (views["*"] otherwise). With
+    fake_timers each "wait" action runs one round of the page's pending timers."""
+    setup = {
+        "script": SCRIPT.read_text(encoding="utf-8"),
+        "views": views,
+        "actions": actions,
+        "fake_timers": fake_timers,
+    }
     done = subprocess.run(
         [NODE, str(HARNESS)],
         input=json.dumps(setup),
@@ -166,6 +172,183 @@ def test_the_summary_does_not_show_the_servers_folder():
     shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
     assert shown["question"] == "You're all set"
     assert "/data/" not in shown["text"]
+
+
+# --- how the summary lays out each answer ---
+
+ALL_ANSWERED = {
+    "personal": {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston",
+                 "state": "MA", "zip": ""},
+    "education": {"college": "Analytical College", "degree": "B.S."},
+    "fields": ["Software Engineering", "AI / Machine Learning", "Research"],
+    "titles": ["Machine Learning Engineer", "AI Engineer"],
+    "company_types": ["startup", "large"],
+    "companies": [{"name": f"Co {n}", "selected": n <= 15} for n in range(1, 21)],
+    "resume": RESUME,
+    "cover_letter": None,
+    "links": {},
+    "location": {"relocate": True},
+    "workplace": ["Remote", "Hybrid"],
+    "experience": "entry",
+    "authorization": {"authorized": True, "sponsorship": False},
+    "extra": "",
+    "priorities": ["pay", "location"],
+}  # fmt: skip
+
+
+def summary_of(answers: dict, steps: list | None = None) -> dict:
+    view = survey_view(answers, at=None, complete=len(answers) == len(IDS))
+    if steps is not None:
+        view["steps"] = steps
+    return run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
+
+
+def test_the_summary_groups_every_answer_under_a_heading_in_survey_order():
+    shown = summary_of(ALL_ANSWERED)
+    assert [(s["title"], s["rows"]) for s in shown["sections"]] == [
+        ("You", ["About you", "Education", "Links"]),
+        ("The work", ["Field", "Job titles", "Experience", "Workplace", "Relocation"]),
+        ("Employers", ["Company types", "Companies"]),
+        ("Documents", ["Resume", "Cover letter"]),
+        ("Eligibility and priorities", ["Work authorization", "Priorities", "Anything else"]),
+    ]
+
+
+def test_a_question_no_heading_names_still_shows_under_more():
+    steps = json.loads(json.dumps(onboarding.STEPS)) + [
+        {"id": "pets", "kind": "text", "label": "Pets", "question": "Pets?"}
+    ]
+    shown = summary_of(ALL_ANSWERED | {"pets": "A cat"}, steps)
+    assert shown["sections"][-1]["title"] == "More"
+    assert shown["sections"][-1]["rows"] == ["Pets"]
+    assert shown["summary"]["Pets"] == "A cat"
+
+
+def test_each_heading_says_how_many_of_its_questions_are_answered():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k not in ("links", "education")}
+    status = {s["title"]: s["status"] for s in summary_of(answers)["sections"]}
+    assert status["You"] == "1 of 3 answered"
+    assert status["Employers"] == "All answered"
+
+
+def test_picked_options_show_as_one_tag_each():
+    tags = summary_of(ALL_ANSWERED)["summaryTags"]
+    assert tags["Job titles"] == ["Machine Learning Engineer", "AI Engineer"]
+    assert tags["Workplace"] == ["Remote", "Hybrid"]
+    assert tags["Experience"] == ["Entry level (0-2 years)"]
+
+
+def test_ranked_answers_list_in_order_and_set_apart_what_was_left_out():
+    parts = summary_of(ALL_ANSWERED)["summaryParts"]
+    left = ["Mid-size companies (500 to 10,000)", "Scale-ups (fast-growing, late-stage)",
+            "Small businesses (under 500)", "Government, nonprofits and universities"]  # fmt: skip
+    assert parts["Company types"] == [
+        "1", "Startups (early-stage)", "2", "Large enterprises (10,000+ employees)",
+        "Not interested", *left,
+    ]  # fmt: skip
+    assert parts["Priorities"] == ["1", "Pay", "2", "Location and commute"]  # no "Not interested"
+
+
+def test_field_answers_pair_each_label_with_its_value_and_leave_out_blank_ones():
+    parts = summary_of(ALL_ANSWERED)["summaryParts"]
+    assert parts["About you"] == [
+        "Full name", "Ada Lovelace", "Contact email", "ada@example.com",
+        "City", "Boston", "State", "MA",
+    ]  # fmt: skip
+    assert parts["Work authorization"] == [
+        "Legally authorized to work in the job's country?", "Yes",
+        "Will you need visa sponsorship, now or later?", "No",
+    ]  # fmt: skip
+    assert parts["Links"] == ["Left blank"]
+    assert parts["Anything else"] == ["Nothing added"]
+
+
+def test_companies_show_how_many_were_picked_and_name_the_first_dozen():
+    shown = summary_of(ALL_ANSWERED)
+    assert shown["summaryParts"]["Companies"][0] == "15 selected"
+    assert shown["summaryTags"]["Companies"] == [f"Co {n}" for n in range(1, 13)] + ["+3 more"]
+
+
+def test_the_summary_opens_with_an_overview_of_the_search():
+    shown = summary_of(ALL_ANSWERED)
+    assert shown["overview"] == ["15 companies", "2 job titles", "3 fields", "Pay top priority"]
+
+
+def test_the_overview_leaves_out_what_isnt_answered_yet():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k not in ("companies", "priorities")}
+    assert summary_of(answers)["overview"] == ["2 job titles", "3 fields"]
+    assert summary_of({})["overview"] == []
+
+
+def test_an_unanswered_question_says_so_and_offers_to_answer_it():
+    answers = {k: v for k, v in ALL_ANSWERED.items() if k != "titles"}
+    shown = summary_of(answers)
+    assert shown["summary"]["Job titles"] == "Not answered yet"
+    assert {"label": "Answer Job titles", "disabled": False} in shown["buttons"]
+
+
+def test_edit_on_the_summary_opens_that_question_and_returns_to_the_summary():
+    view = survey_view(ALL_ANSWERED, at=None, complete=True)
+    shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, ["click:Edit Job titles"])
+    assert shown["question"] == question("titles")
+    assert "Back to summary" in shown["text"]
+
+
+# --- the job pull feeding the Jobs tab as each company finishes ---
+
+
+def pull_view(*companies: tuple[str, str, int | None], running: bool = True) -> dict:
+    return {
+        "state": "running" if running else "done",
+        "companies": [
+            {"name": n, "state": state, "jobs": jobs, "source": None, "message": ""}
+            for n, state, jobs in companies
+        ],
+    }
+
+
+PULLING = [
+    pull_view(("Anthropic", "running", None), ("OpenAI", "queued", None)),
+    pull_view(("Anthropic", "done", 2), ("OpenAI", "running", None)),
+    pull_view(("Anthropic", "done", 2), ("OpenAI", "running", None)),
+    pull_view(("Anthropic", "done", 2), ("OpenAI", "done", 3), running=False),
+]
+
+
+def pulling(sequence: list[dict], actions: list[str]) -> dict:
+    view = survey_view({i: ["x"] for i in IDS}, at=None, complete=True)
+    views = {"*": view, "/api/onboarding/pull": {"sequence": sequence}}
+    return run_survey(views, actions, fake_timers=True)
+
+
+@pytest.mark.parametrize("polls, reloads", [(0, 0), (1, 1), (2, 1), (3, 2)])
+def test_the_jobs_table_reloads_each_time_a_company_in_the_pull_adds_jobs(polls, reloads):
+    # The summary shows the first snapshot; each poll after it that finds more jobs reloads.
+    shown = pulling(PULLING, ["wait"] * polls)
+    assert shown["reloads"] == reloads
+
+
+def test_a_company_that_adds_no_jobs_leaves_the_jobs_table_alone():
+    sequence = [
+        pull_view(("Suno", "running", None)),
+        pull_view(("Suno", "done", 0), running=False),
+    ]
+    shown = pulling(sequence, ["wait", "wait"])
+    assert shown["reloads"] == 0
+
+
+def test_jobs_the_pull_already_found_before_the_page_opened_are_not_reloaded_again():
+    # The Jobs tab loads them itself when the page opens.
+    sequence = [pull_view(("Anthropic", "done", 4), ("OpenAI", "running", None))]
+    shown = pulling(sequence, ["wait", "wait"])
+    assert shown["reloads"] == 0
+
+
+def test_the_pull_keeps_filling_the_jobs_table_after_its_panel_leaves_the_screen():
+    edit = f"Edit {onboarding.STEPS[0]['label']}"
+    shown = pulling(PULLING[:2], [f"click:{edit}", "wait"])
+    assert shown["question"] == question(IDS[0])  # no pull panel on this screen
+    assert shown["reloads"] == 1
 
 
 # --- the commute tiers drafted around the home ---

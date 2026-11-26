@@ -1,10 +1,14 @@
 // Runs ui_files/onboarding.js in Node against a tiny fake DOM and a fake server, then prints what
 // the survey shows as JSON. Used by tests/test_onboarding_js.py; reads its setup from stdin:
-//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>", ...]}
+//   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>" | "wait", ...],
+//    fake_timers?: bool}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
-// path); "upload" picks a file on the shown file question, "click:<label>" clicks the button with
-// that text or aria-label. The output's `text` is every bit of text the survey shows, `posted`
-// each POST's path and body, and `buttons` each labelled button.
+// path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again.
+// "upload" picks a file on the shown file question, "click:<label>" clicks the button with
+// that text or aria-label. With fake_timers, a timer with a delay waits for a "wait" action,
+// which runs every timer pending then (one poll round); without, timers are real. The output's
+// `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
+// each labelled button, and `summary`, `sections` and `overview` what the summary shows.
 "use strict";
 
 const vm = require("node:vm");
@@ -83,7 +87,18 @@ const tick = () => new Promise((r) => setImmediate(r));
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, actions } = JSON.parse(input);
+  const { script, views, actions, fake_timers: fakeTimers } = JSON.parse(input);
+  const pending = new Map();
+  let timerId = 0;
+  const later = fakeTimers
+    ? (fn, ms) => {
+        if (!ms) return setTimeout(fn, 0);
+        pending.set(++timerId, fn);
+        return timerId;
+      }
+    : setTimeout;
+  const cancel = fakeTimers ? (id) => (pending.delete(id) ? undefined : clearTimeout(id)) : clearTimeout;
+  const served = {};
   const calls = [];
   const posted = [];
   let scans = 0;
@@ -92,7 +107,12 @@ async function main() {
     calls.push({ path, method });
     if (method === "POST") posted.push({ path, body: opts.body });
     const key = `${method} ${path}`;
-    const view = key in views ? views[key] : path in views ? views[path] : views["*"];
+    const found = key in views ? key : path in views ? path : "*";
+    let view = views[found];
+    if (view && Array.isArray(view.sequence)) {
+      const n = (served[found] = (served[found] || 0) + 1);
+      view = view.sequence[Math.min(n, view.sequence.length) - 1];
+    }
     return { ok: true, json: async () => view };
   };
   const api = async (path, body) => {
@@ -111,13 +131,17 @@ async function main() {
     api,
     fetch,
     TOKEN: "t",
-    setTimeout,
-    clearTimeout,
+    setTimeout: later,
+    clearTimeout: cancel,
     console,
   });
   await tick();
   for (const action of actions) {
-    if (action === "submit") {
+    if (action === "wait") {
+      const due = [...pending.values()];
+      pending.clear();
+      for (const fn of due) fn();
+    } else if (action === "submit") {
       const form = [...root.walk()].find((n) => n.tag === "form");
       for (const fn of form.listeners.submit || []) fn({ preventDefault() {} });
     } else if (action === "upload") {
@@ -136,13 +160,38 @@ async function main() {
   }
   const error = find("#survey-error");
   const q = find("#survey-q");
-  // The summary's rows, label to answer, when the summary is shown.
+  // Every bit of text a node and the nodes in it show, in order.
+  const parts = (n) =>
+    n.hidden
+      ? []
+      : [
+          ...(n.textContent ? [n.textContent] : []),
+          ...n.children.flatMap((c) => (c instanceof Node ? parts(c) : typeof c === "string" ? [c] : [])),
+        ];
+  const hasClass = (n, name) => n.className.split(/\s+/).includes(name);
+  // The summary's rows, label to answer (its text joined by spaces, and each bit apart in
+  // summaryParts, its tags in summaryTags), when the summary is shown.
   const summary = {};
+  const summaryParts = {};
+  const summaryTags = {};
   for (const row of root.walk()) {
     const dt = row.children.find((c) => c instanceof Node && c.tag === "dt");
     const dd = row.children.find((c) => c instanceof Node && c.tag === "dd");
-    if (dt && dd) summary[dt.textContent] = dd.textContent;
+    if (!dt || !dd) continue;
+    summaryParts[dt.textContent] = parts(dd);
+    summary[dt.textContent] = parts(dd).join(" ");
+    summaryTags[dt.textContent] = [...dd.walk()].filter((n) => hasClass(n, "tag")).map((n) => parts(n).join(" "));
   }
+  // The summary's sections: each heading, what it says of its answers, and its rows' labels.
+  const sections = [...root.walk()]
+    .filter((n) => hasClass(n, "summary-section"))
+    .map((s) => ({
+      title: [...s.walk()].find((n) => n.tag === "h2").textContent,
+      status: [...s.walk()].filter((n) => hasClass(n, "summary-status")).map((n) => n.textContent)[0] || "",
+      rows: [...s.walk()].filter((n) => n.tag === "dt").map((n) => n.textContent),
+    }));
+  // The overview at the summary's top, one entry per figure.
+  const overview = [...root.walk()].filter((n) => hasClass(n, "summary-stat")).map((n) => parts(n).join(" "));
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
@@ -169,6 +218,10 @@ async function main() {
       scans,
       notes,
       summary,
+      summaryParts,
+      summaryTags,
+      sections,
+      overview,
       buttons,
       reloads,
     }),
