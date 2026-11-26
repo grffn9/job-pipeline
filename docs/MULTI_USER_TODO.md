@@ -12,5 +12,8 @@ Remaining limits:
 - The command line (`job-pipeline list`, `apply`, `scan` and the rest) works on its own --db and
   packets, not on any account's; accounts are reached through the page.
 - Every AI user shares the server's one claude or copilot login and its plan limits; there is no
-  per-account credential or usage cap.
+  per-account credential. `JOB_PIPELINE_MAX_RUNS` (default 1) caps the apply and scan processes
+  running at once across accounts, `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps each
+  account's packets per day, and every run's start and end is recorded under its account in the
+  usage ledger (`JOB_PIPELINE_AI_LEDGER`).
 - `apply --fill` and `--agent-fill` drive a browser on the server and are not offered from the page.

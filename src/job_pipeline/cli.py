@@ -11,7 +11,7 @@ import sys
 import webbrowser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 
@@ -19,6 +19,7 @@ from . import (
     accounts,
     agent,
     agent_fill,
+    ai_usage,
     applicant,
     apply,
     fill,
@@ -1007,9 +1008,59 @@ def _ui_apply_args(args, db_path: Path, prefs: Path) -> list[str]:
     return out + ["--prefs", str(prefs)]
 
 
-def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Workspace:
+MAX_RUNS_VAR = "JOB_PIPELINE_MAX_RUNS"
+DAILY_APPLY_VAR = "JOB_PIPELINE_DAILY_APPLY_LIMIT"
+
+
+def _env_count(name: str) -> int | None:
+    """A whole number of at least 1 from the environment; None when unset or empty."""
+    value = (os.environ.get(name) or "").strip()
+    if not value:
+        return None
+    if not value.isdigit() or int(value) < 1:
+        raise ValueError(f"{name} must be a whole number of at least 1, not {value!r}")
+    return int(value)
+
+
+@dataclass
+class _UILimits:
+    """What every account's runs share: the agent processes at once, the usage ledger and
+    each account's daily cap on packets."""
+
+    slots: ui.Slots
+    ledger: ai_usage.Ledger
+    daily_jobs: int | None = None
+
+
+def _ui_limits() -> _UILimits:
+    return _UILimits(
+        slots=ui.Slots(_env_count(MAX_RUNS_VAR) or 1),
+        ledger=ai_usage.Ledger(_ai_ledger()),
+        daily_jobs=_env_count(DAILY_APPLY_VAR),
+    )
+
+
+def _limits_line(limits: _UILimits) -> str:
+    """What the server says at start about how many agent runs go at once."""
+    line = f"Apply and scan runs: at most {limits.slots.limit} at once across accounts"
+    if limits.daily_jobs:
+        line += f"; at most {limits.daily_jobs} packets per account per day"
+    return line + f" (set {MAX_RUNS_VAR}, {DAILY_APPLY_VAR})"
+
+
+def _ui_workspace(
+    args,
+    paths: accounts.Paths,
+    ai: bool,
+    sources: dict,
+    limits: _UILimits | None = None,
+    account: str = "",
+) -> ui.Workspace:
     """One account's Workspace: its database, prefs, survey, packets and runs, every run
-    pointed at its own files. Without ai its scans classify with the regex prefilter alone."""
+    pointed at its own files. Without ai its scans classify with the regex prefilter alone.
+    Its runs wait for the server's slots in limits and are recorded under account."""
+    limits = limits or _ui_limits()
+    usage = ui.Usage(limits.ledger, account, limits.daily_jobs)
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
@@ -1031,11 +1082,11 @@ def _ui_workspace(args, paths: accounts.Paths, ai: bool, sources: dict) -> ui.Wo
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
         applications=paths.applications,
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
-        runs=ui.Runs(launch_from_ui, log_dir),
+        runs=ui.Runs(launch_from_ui, log_dir, slots=limits.slots, usage=usage),
         onboarding=store,
         pull=onboarding.Pull(onboarding.board_finder(sources)),
         database=str(paths.db),
-        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args),
+        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args, slots=limits.slots, usage=usage),
         ai=ai,
     )
 
@@ -1063,10 +1114,16 @@ def cmd_ui(args) -> int:
     sources_map = load_sources(sources) if sources.exists() else {}
     profiles = onboarding.profiles_folder(ROOT)
     policy = accounts.policy(development_email=access_settings.development_email)
+    try:
+        limits = _ui_limits()
+    except ValueError as e:
+        _print(f"error: {e}")
+        return 2
 
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
-        return _ui_workspace(args, paths, policy.may_use_ai(user), sources_map)
+        ai = policy.may_use_ai(user)
+        return _ui_workspace(args, paths, ai, sources_map, limits, accounts.identity(user))
 
     # The survey's answers are the person's own, not scraped text. Drafting companies and
     # commute tiers may browse; job titles need no web. Each goes to the best model here.
@@ -1101,6 +1158,7 @@ def cmd_ui(args) -> int:
     with server:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
         _print(_ai_line(policy))
+        _print(_limits_line(limits))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:

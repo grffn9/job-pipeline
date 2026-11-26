@@ -1,9 +1,12 @@
-"""What the AI models have cost and which are paused, shared by every job-pipeline run.
+"""What the AI models have cost and which are paused, shared by every job-pipeline run, and
+which ui account ran what.
 
-One JSON line per event in the ledger file: a call's spend (account, backend, USD) or a pause
-(an account or one model, until when, and why). Never a prompt or a reply. The ui and the
-scans it starts append to the same file, so a limit one of them hits pauses the account for
-all of them, and a budget counts every run's spend. Without a file it lives in memory.
+One JSON line per event in the ledger file: a call's spend (account, backend, USD), a pause
+(an account or one model, until when, and why), or the start or end of an apply or scan run
+the ui started (its signed-in account, jobs and exit code). Never a prompt or a reply. The ui
+and the scans it starts append to the same file, so a limit one of them hits pauses the
+account for all of them, and a budget counts every run's spend. Without a file it lives in
+memory.
 """
 
 from __future__ import annotations
@@ -86,6 +89,18 @@ class Ledger:
             return latest
         return None
 
+    def runs_started(self, account: str, what: str, since: float) -> list[dict]:
+        """The start entries of account's runs of what ("apply" or "scan") since an epoch."""
+        return [
+            e
+            for e in self.entries()
+            if e.get("kind") == "run"
+            and e.get("event") == "start"
+            and e.get("account") == account
+            and e.get("what") == what
+            and float(e.get("t") or 0) >= since
+        ]
+
     # --- writing
 
     def _append(self, entry: dict) -> None:
@@ -131,6 +146,14 @@ class Ledger:
         self._append({"t": self.clock(), "kind": "pause", "key": key, "until": until,
                       "reason": reason[:200]})  # fmt: skip
         return until
+
+    def run(self, account: str, what: str, event: str, **fields) -> dict:
+        """Record a run's start or end ("start" | "end") for account, with fields such as its
+        jobs or exit code. Returns the entry, whose "t" is when."""
+        entry = {"t": self.clock(), "kind": "run", "account": account, "what": what,
+                 "event": event} | fields  # fmt: skip
+        self._append(entry)
+        return entry
 
 
 def when(epoch: float) -> str:

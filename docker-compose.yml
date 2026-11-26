@@ -11,6 +11,9 @@ services:
       ALLOWED_EMAILS: ${ALLOWED_EMAILS}
       ALLOWED_SERVICE_TOKENS: ${ALLOWED_SERVICE_TOKENS:-}
       AI_ALLOWED_EMAILS: ${AI_ALLOWED_EMAILS:-*}
+      # Apply and scan processes at once across accounts, and each account's packets per day.
+      JOB_PIPELINE_MAX_RUNS: ${JOB_PIPELINE_MAX_RUNS:-1}
+      JOB_PIPELINE_DAILY_APPLY_LIMIT: ${JOB_PIPELINE_DAILY_APPLY_LIMIT:-}
       JOB_PIPELINE_DB: /data/jobs.db
       JOB_PIPELINE_APPLICATIONS: /data/applications
       JOB_PIPELINE_PROFILES: /data/profiles

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, apply, cli, llm, onboarding, ui
+from job_pipeline import accounts, ai_usage, apply, cli, llm, onboarding, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.prefs import Prefs
 
@@ -265,6 +265,135 @@ def test_a_run_that_cannot_start_fails_with_the_reason(tmp_path):
     run = runs.snapshot()[0]
     assert run["state"] == "failed" and run["code"] is None
     assert "no such program" in run["output"]
+
+
+# --- the server's limits: agent processes at once, the usage log, the daily apply cap ---
+
+
+def test_a_second_accounts_run_waits_queued_for_a_free_slot(tmp_path):
+    launch = FakeLaunch(hold=True)
+    slots = ui.Slots(1)
+    a = ui.Runs(launch, tmp_path / "a", slots=slots)
+    b = ui.Runs(launch, tmp_path / "b", slots=slots)
+    a.submit([3], ["apply", "3"])
+    wait_for(lambda: a.snapshot()[0]["state"] == "running")
+    b.submit([3], ["apply", "3"])  # another account's job 3
+    time.sleep(0.1)
+    assert b.snapshot()[0]["state"] == "queued"
+    assert launch.calls == [["apply", "3"]]  # only one process at a time across accounts
+    launch.release.set()
+    assert a.wait_idle(10) and b.wait_idle(10)
+    assert len(launch.calls) == 2
+
+
+def test_the_limit_lets_that_many_runs_go_at_once(tmp_path):
+    launch = FakeLaunch(hold=True)
+    slots = ui.Slots(2)
+    spaces = [ui.Runs(launch, tmp_path / str(n), slots=slots) for n in range(3)]
+    for runs in spaces:
+        runs.submit([1], ["apply", "1"])
+    wait_for(lambda: len(launch.calls) == 2)
+    time.sleep(0.1)
+    assert sorted(r.snapshot()[0]["state"] for r in spaces) == ["queued", "running", "running"]
+    launch.release.set()
+    assert all(r.wait_idle(10) for r in spaces)
+    assert len(launch.calls) == 3
+
+
+def test_a_scan_waits_queued_behind_another_accounts_apply_run(tmp_path):
+    launch = FakeLaunch(hold=True)
+    slots = ui.Slots(1)
+    runs = ui.Runs(launch, tmp_path / "a", slots=slots)
+    scan = ui.ScanRun(launch, tmp_path / "b", ["scan"], slots=slots)
+    runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0]["state"] == "running")
+    assert scan.start(["Fidelity"])["state"] == "queued"
+    assert scan.start(["Vanguard"])["companies"] == ["Fidelity"]  # the queued scan carries on
+    launch.release.set()
+    assert runs.wait_idle(10) and scan.wait_idle(10)
+    assert scan.snapshot()["state"] == "done"
+    assert launch.calls == [["apply", "3"], ["scan", "--only", "Fidelity"]]
+
+
+def test_slots_must_allow_at_least_one_run():
+    with pytest.raises(ValueError):
+        ui.Slots(0)
+
+
+def clock_at(text: str):
+    """A ledger clock fixed at a local time, "2026-11-26 09:00"."""
+    return lambda: time.mktime(time.strptime(text, "%Y-%m-%d %H:%M"))
+
+
+def test_each_apply_and_scan_run_is_logged_with_its_account_and_exit_code(tmp_path):
+    ledger = ai_usage.Ledger(tmp_path / "usage.jsonl")
+    launch = FakeLaunch(0, 3)
+    runs = ui.Runs(launch, tmp_path / "logs", usage=ui.Usage(ledger, "a@example.com"))
+    scan = ui.ScanRun(launch, tmp_path / "logs", ["scan"], usage=ui.Usage(ledger, "b@example.com"))
+    runs.submit([3, 4], ["apply", "3", "4"])
+    assert runs.wait_idle(10)
+    scan.start(["Fidelity"])
+    assert scan.wait_idle(10)
+    lines = [json.loads(x) for x in (tmp_path / "usage.jsonl").read_text("utf-8").splitlines()]
+    assert [(e["kind"], e["what"], e["event"], e["account"]) for e in lines] == [
+        ("run", "apply", "start", "a@example.com"),
+        ("run", "apply", "end", "a@example.com"),
+        ("run", "scan", "start", "b@example.com"),
+        ("run", "scan", "end", "b@example.com"),
+    ]
+    start, end = lines[0], lines[1]
+    assert start["jobs"] == [3, 4] and "code" not in start
+    assert end["code"] == 0 and end["started"] == start["t"] <= end["t"]
+    assert lines[3]["code"] == 3 and lines[2]["companies"] == ["Fidelity"]
+
+
+def test_a_run_that_cannot_start_is_logged_with_no_exit_code(tmp_path):
+    def broken(args, log):
+        raise OSError("no such program")
+
+    ledger = ai_usage.Ledger()
+    runs = ui.Runs(broken, tmp_path / "logs", usage=ui.Usage(ledger, "a@example.com"))
+    runs.submit([3], ["apply", "3"])
+    assert runs.wait_idle(10)
+    end = ledger.entries()[-1]
+    assert end["event"] == "end" and end["code"] is None
+
+
+def test_the_daily_cap_counts_the_packets_an_account_started_and_queued_today(tmp_path):
+    ledger = ai_usage.Ledger(None, clock_at("2026-11-26 09:00"))
+    launch = FakeLaunch(hold=True)
+    usage = ui.Usage(ledger, "a@example.com", daily_jobs=3)
+    runs = ui.Runs(launch, tmp_path / "logs", usage=usage)
+    runs.submit([1], ["apply", "1"])
+    runs.submit([2], ["apply", "2"])  # queued behind the first: it counts too
+    with pytest.raises(ui.OverLimit, match="1 more application packet can be built today"):
+        runs.submit([3, 4], ["apply", "3", "4"])
+    runs.submit([3], ["apply", "3"])
+    with pytest.raises(ui.OverLimit, match="used today's 3 application packets"):
+        runs.submit([4], ["apply", "4"])
+    launch.release.set()
+    assert runs.wait_idle(10)
+    assert launch.calls == [["apply", "1"], ["apply", "2"], ["apply", "3"]]
+
+
+def test_the_daily_cap_is_per_account_and_starts_again_the_next_day(tmp_path):
+    now = {"t": clock_at("2026-11-26 23:00")()}
+    ledger = ai_usage.Ledger(tmp_path / "usage.jsonl", lambda: now["t"])
+    a = ui.Runs(FakeLaunch(), tmp_path / "a", usage=ui.Usage(ledger, "a@example.com", 1))
+    b = ui.Runs(FakeLaunch(), tmp_path / "b", usage=ui.Usage(ledger, "b@example.com", 1))
+    a.submit([1], ["apply", "1"])
+    assert a.wait_idle(10)
+    with pytest.raises(ui.OverLimit):
+        a.submit([2], ["apply", "2"])
+    b.submit([1], ["apply", "1"])  # another account's cap is its own
+    assert b.wait_idle(10)
+    # A restarted server reads today's runs from the log.
+    again = ui.Runs(FakeLaunch(), tmp_path / "a2", usage=ui.Usage(ledger, "a@example.com", 1))
+    with pytest.raises(ui.OverLimit):
+        again.submit([2], ["apply", "2"])
+    now["t"] = clock_at("2026-11-27 00:30")()
+    again.submit([2], ["apply", "2"])
+    assert again.wait_idle(10)
 
 
 def test_launch_runs_job_pipeline_as_its_own_process_into_the_log(tmp_path):
@@ -537,7 +666,7 @@ def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
     post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
     status, _, run = post(site, "/api/scan", {})
-    assert status == 202 and run["state"] == "running"
+    assert status == 202 and run["state"] in ("queued", "running")  # queued until it starts
     assert site.ws.scan_run.wait_idle(10)
     assert site.launch.calls == [
         ["scan", "--rescan", "--no-tick", "--only", "Fidelity", "Vanguard"]
@@ -760,6 +889,21 @@ def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
             {"step": "personal", "value": BASICS})  # fmt: skip
     assert (accounts_site.suggest.calls, accounts_site.titles.calls,
             accounts_site.commute.calls) == ([], [], [])  # fmt: skip
+
+
+def test_apply_past_the_daily_cap_is_refused_with_why(accounts_site):
+    space = accounts_site.spaces["a@example.com"]
+    usage = ui.Usage(ai_usage.Ledger(), "a@example.com", daily_jobs=1)
+    space.runs = ui.Runs(accounts_site.launch, space.applications.parent / "logs", usage=usage)
+    a_job = as_user(accounts_site, "a@example.com", "GET", "/api/jobs")[2]["jobs"][0]["id"]
+    first = as_user(accounts_site, "a@example.com", "POST", "/api/apply", {"ids": [a_job]})
+    assert first[0] == 202
+    assert space.runs.wait_idle(10)  # the fake build leaves the job new, so it can be asked again
+    status, _, data = as_user(accounts_site, "a@example.com", "POST", "/api/apply",
+                              {"ids": [a_job]})  # fmt: skip
+    assert status == 429
+    assert "today's 1 application packet" in data["error"] and "tomorrow" in data["error"]
+    assert len(accounts_site.launch.calls) == 1
 
 
 def test_a_request_with_no_signed_in_account_is_refused(accounts_site):
@@ -1096,6 +1240,40 @@ def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, mo
     assert (folder_of(FRIEND) / "prefs.yaml").is_file()
     assert app.workspace_for({"email": "Friend@Example.com"}) is app.workspace_for(FRIEND)
     assert app.workspace_for(ME) is not app.workspace_for(FRIEND)
+
+
+def test_ui_shares_one_run_limit_and_usage_log_across_accounts(served, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_PIPELINE_MAX_RUNS", "2")
+    monkeypatch.setenv("JOB_PIPELINE_DAILY_APPLY_LIMIT", "5")
+    monkeypatch.setattr(ui, "launch", lambda args, log, **kw: 0)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    assert me.runs.slots is friend.runs.slots is me.scan_run.slots
+    assert me.runs.slots.limit == 2
+    assert me.runs.usage.account == "test@example.com"
+    assert friend.runs.usage.account == "friend@example.com"
+    assert me.runs.usage.daily_jobs == 5 and me.runs.usage.ledger is friend.runs.usage.ledger
+    assert me.runs.usage.ledger.path == cli._ai_ledger()
+    friend.scan_run.start(["Fidelity"])
+    assert friend.scan_run.wait_idle(10)
+    (start, end) = [e for e in me.runs.usage.ledger.entries() if e["kind"] == "run"]
+    assert (start["account"], end["what"], end["code"]) == ("friend@example.com", "scan", 0)
+    assert "at most 2 at once" in capsys.readouterr().out
+
+
+def test_ui_runs_one_agent_process_at_a_time_and_no_daily_cap_by_default(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(ME)
+    assert ws.runs.slots.limit == 1 and ws.runs.usage.daily_jobs is None
+
+
+@pytest.mark.parametrize("var", ["JOB_PIPELINE_MAX_RUNS", "JOB_PIPELINE_DAILY_APPLY_LIMIT"])
+@pytest.mark.parametrize("value", ["0", "-1", "two"])
+def test_ui_refuses_a_bad_run_limit(served, monkeypatch, capsys, var, value):
+    monkeypatch.setenv(var, value)
+    assert cli.main(["ui", "--no-browser"]) == 2
+    assert var in capsys.readouterr().out and served.servers == []
 
 
 def test_ui_starts_for_a_new_account_without_creating_its_database(served):

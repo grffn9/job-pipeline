@@ -64,7 +64,10 @@ To change membership, update both the Access policy and `ALLOWED_EMAILS`, then r
 classifier and the survey's drafts: comma-separated emails, or `*` for everyone signed in, which
 is the compose file's default. Everyone's AI use then counts against that one login's plan. To
 limit it, set a list in `.env`; anyone not on it scans with the regex prefilter only and can't
-start Apply.
+start Apply. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
+once across every account; the rest wait, queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
+account's application packets per day (unset: no cap). Every run's start, end, account and exit
+code are appended to `/data/runs/ai-usage.jsonl`.
 
 If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
 copy them into your account once, before it has jobs of its own:

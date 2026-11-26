@@ -278,6 +278,13 @@ nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile,
 and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
 stay off.
 
+Because every account's runs share that login and the machine, the server runs at most
+`JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
+own account's queue and show as queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
+application packets each account may start building per day; past it the page says how many
+are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
+(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
+
 #### Profile setup
 
 There is no account to create and no password to set: the page has no sign-in of its own. Hosted,
