@@ -7,6 +7,7 @@ exclusions are applied here because titles state them reliably.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from .models import Job
 
@@ -39,25 +40,121 @@ SENIOR_RE = re.compile(_SENIOR, re.I)
 INTERN_RE = re.compile(_INTERN, re.I)
 
 
-def excluded_level(title: str) -> str | None:
-    """Return why a title is out of scope for an early-career search, or None if it's in."""
-    if INTERN_RE.search(title):
+def excluded_level(title: str, level: str = "", within: str = "") -> str | None:
+    """Return why a title is out of scope for a search at this level (a LEVELS value; "" is
+    today's early-career search), or None if it's in. Words of within, the survey title the
+    posting matched, never count as a level ("Product Manager" is no manager's job)."""
+    t = title
+    for word in re.findall(r"[A-Za-z0-9]+", within):
+        t = re.sub(rf"\b{re.escape(word)}s?\b", " ", t, flags=re.I)
+    if INTERN_RE.search(t) and level != "internship":
         return "internship"
-    if SENIOR_RE.search(title):
+    if SENIOR_RE.search(t) and level not in ("senior", "lead"):
         return "senior"
     return None
 
 
-def prefilter(job: Job, ai_native: bool = False) -> bool:
-    """Broad title screen. AI-native companies get every engineering-type title through."""
-    t = job.title
-    if excluded_level(t):
-        return False
+def _ai_title(t: str, ai_native: bool) -> bool:
+    """Today's AI/ML/FDE title screen. AI-native companies get every engineering title."""
     if FDE_RE.search(t) or AI_RE.search(t):
         return True
     if AUTO_RE.search(t) and ENG_RE.search(t):
         return True
     return ai_native and bool(ENG_RE.search(t))
+
+
+# --- what the setup survey asks for: its job titles and experience level ---
+
+LEVELS = ("internship", "entry", "mid", "senior", "lead")  # the survey's experience answers
+# The classifier's levels each survey level accepts ("": no survey, today's search).
+ACCEPTED_LEVELS = {
+    "": ("entry", "mid"),
+    "internship": ("intern",),
+    "entry": ("entry", "mid"),
+    "mid": ("mid",),
+    "senior": ("senior",),
+    "lead": ("lead", "senior"),
+}
+LEVEL_TEXT = {
+    "internship": "an internship or co-op",
+    "entry": "an entry-level role (new grad, 0-2 years)",
+    "mid": "a mid-level role (2-5 years)",
+    "senior": "a senior role (5+ years)",
+    "lead": "a lead, manager or director role",
+}
+QUERY_LIMIT = 25  # keyword searches a large board gets per company
+_STOP_WORDS = {"a", "an", "and", "of", "the", "for", "in", "to", "with", "at", "on", "or"}
+
+
+def _words(text: str) -> set[str]:
+    """A title's words, lower case and singular, without filler ("and", "of")."""
+    out = set()
+    for w in re.findall(r"[a-z0-9]+", text.lower()):
+        if w in _STOP_WORDS:
+            continue
+        out.add(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+@dataclass(frozen=True)
+class Target:
+    """The roles a person's setup survey asks for: job titles in their order, and a LEVELS
+    value ("" when unanswered: today's entry and mid level)."""
+
+    titles: tuple[str, ...]
+    level: str = ""
+
+    @property
+    def ai(self) -> bool:
+        """Whether any title is an AI/ML/FDE role, which keeps today's broader AI screen."""
+        return any(_ai_title(t, False) for t in self.titles)
+
+    @property
+    def accepted_levels(self) -> tuple[str, ...]:
+        return ACCEPTED_LEVELS.get(self.level, ACCEPTED_LEVELS[""])
+
+    def title_match(self, title: str) -> str | None:
+        """The first survey title whose every word is in this posting title, in any order."""
+        have = _words(title)
+        for t in self.titles:
+            want = _words(t)
+            if want and want <= have:
+                return t
+        return None
+
+    def screen(self, title: str, ai_native: bool = False) -> bool:
+        """The title prefilter for this target (see prefilter)."""
+        hit = self.title_match(title)
+        if hit:
+            return not excluded_level(title, self.level, hit)
+        return self.ai and _ai_title(title, ai_native) and not excluded_level(title, self.level)
+
+    def rule_match(self, title: str) -> tuple[str, str] | None:
+        """(category, level) from the title alone, when no LLM classifies: the survey title it
+        matches (or today's AI category for an AI target), None when it isn't one or isn't at
+        an internship level the survey asks for."""
+        intern = bool(INTERN_RE.search(title))
+        if (self.level == "internship") != intern:
+            return None
+        category = self.title_match(title) or (rule_category(title) if self.ai else None)
+        return (category, "intern" if intern else "unknown") if category else None
+
+    def queries(self, broad: list[str]) -> list[str]:
+        """Keyword searches for a board too large to list: the titles, plus the broad AI
+        searches (broad) for an AI target, each once, at most QUERY_LIMIT."""
+        out: dict[str, str] = {}
+        for q in [*self.titles, *(broad if self.ai else [])]:
+            out.setdefault(q.strip().lower(), q.strip())
+        return [q for k, q in out.items() if k][:QUERY_LIMIT]
+
+
+def prefilter(job: Job, ai_native: bool = False, target: Target | None = None) -> bool:
+    """Broad title screen. Without a target: AI/ML/FDE titles at entry or mid level, and every
+    engineering-type title at AI-native companies. With one: the survey's titles at its level
+    (and the AI screen too when the survey asks for AI roles)."""
+    if target is not None:
+        return target.screen(job.title, ai_native)
+    return not excluded_level(job.title) and _ai_title(job.title, ai_native)
 
 
 def rule_category(title: str) -> str | None:

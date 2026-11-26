@@ -1,6 +1,7 @@
 import pytest
 
 from job_pipeline.match import (
+    Target,
     clearance_snippets,
     clearance_status,
     prefilter,
@@ -446,3 +447,73 @@ def test_clearance_add_on_versus_alternative(text, status):
 )
 def test_clearance_held_requirement_spans_sentences(text, status):
     assert clearance_status(text) == status
+
+
+# --- the setup survey's job titles and level (match.Target) ---
+
+FINANCE = Target(("Financial Analyst", "FP&A Analyst"), "entry")
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Financial Analyst",
+        "Financial Analyst II, Corporate FP&A",
+        "Analyst, Financial Planning",  # any order
+        "Financial Analysts - Rotational Program",  # plural
+        "FP&A Analyst (Remote)",
+    ],
+)
+def test_survey_titles_replace_the_ai_ml_screen(title):
+    assert prefilter(job(title), target=FINANCE)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Machine Learning Engineer",  # the AI/ML regex no longer decides
+        "Data Analyst",
+        "Senior Financial Analyst",  # above the survey's level
+        "Financial Analyst Intern",
+    ],
+)
+def test_survey_titles_drop_other_roles_and_levels(title):
+    assert not prefilter(job(title), target=FINANCE)
+
+
+def test_a_senior_word_inside_the_survey_title_is_not_a_level():
+    pm = Target(("Product Manager",), "entry")
+    assert prefilter(job("Product Manager, Payments"), target=pm)
+    assert not prefilter(job("Senior Product Manager"), target=pm)
+
+
+def test_the_survey_level_decides_which_titles_are_out_of_scope():
+    titles = ("Software Engineer",)
+    intern, senior = job("Software Engineer Intern"), job("Senior Software Engineer")
+    assert prefilter(intern, target=Target(titles, "internship"))
+    assert not prefilter(senior, target=Target(titles, "internship"))
+    assert prefilter(senior, target=Target(titles, "senior"))
+    assert not prefilter(intern, target=Target(titles, "senior"))
+    assert prefilter(job("Lead Software Engineer"), target=Target(titles, "lead"))
+
+
+def test_ai_survey_titles_keep_the_broad_ai_screen():
+    ai = Target(("Machine Learning Engineer",), "entry")
+    assert ai.ai and not FINANCE.ai
+    assert prefilter(job("Applied AI Engineer"), target=ai)  # not a word match, but AI/ML
+    assert not prefilter(job("Senior Applied AI Engineer"), target=ai)
+
+
+def test_rule_mode_names_the_survey_title_a_posting_matches():
+    assert FINANCE.rule_match("Analyst, Financial Planning") == ("Financial Analyst", "unknown")
+    assert FINANCE.rule_match("Data Analyst") is None
+    interns = Target(("Software Engineer",), "internship")
+    assert interns.rule_match("Software Engineer Intern") == ("Software Engineer", "intern")
+    assert interns.rule_match("Software Engineer") is None  # not an internship
+
+
+def test_survey_titles_are_the_searches_for_large_boards():
+    broad = ["machine learning engineer", "LLM"]
+    assert FINANCE.queries(broad) == ["Financial Analyst", "FP&A Analyst"]
+    ai = Target(("Machine Learning Engineer",), "entry")
+    assert ai.queries(broad) == ["Machine Learning Engineer", "LLM"]  # each search once

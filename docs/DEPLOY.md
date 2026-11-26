@@ -69,6 +69,13 @@ once across every account; the rest wait, queued. `JOB_PIPELINE_DAILY_APPLY_LIMI
 account's application packets per day (unset: no cap). Every run's start, end, account and exit
 code are appended to `/data/runs/ai-usage.jsonl`.
 
+To let those people bring their own AI instead, put a secret in `.env` as
+`JOB_PIPELINE_SECRET_KEY` (print one with `docker compose run --rm app job-pipeline secret-key`)
+and restart `app`. Each account can then save its own Anthropic API key in its Profile tab; its
+Apply, scans and drafts use that key alone, billed to the person, never your login or keys. The
+keys are stored encrypted with the secret under `/data/profiles/`; keep the secret out of
+backups of the volume, and know that changing it makes every account save its key again.
+
 If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
 copy them into your account once, before it has jobs of its own:
 
