@@ -1353,7 +1353,7 @@ def test_essays_only_drafts_the_essays_for_the_documents_the_failed_run_checked(
 
 
 def _remove_packet(env):
-    apply._remove(env.folder())
+    apply.remove_tree(env.folder())
     with JobDB(env.db_path) as db:
         db.conn.execute("UPDATE jobs SET status = 'new', packet = '' WHERE id = 1")
         db.conn.commit()
