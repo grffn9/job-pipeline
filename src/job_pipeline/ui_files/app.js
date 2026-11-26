@@ -255,10 +255,31 @@ function renderGrid() {
         : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
-  $("#grid tbody").replaceChildren(...body);
+  const open = editing;
+  const caret = open && [open.input.selectionStart, open.input.selectionEnd];
+  redrawing = true; // removing the open editor blurs it: that isn't the person leaving it
+  try {
+    $("#grid tbody").replaceChildren(...body);
+  } finally {
+    redrawing = false;
+  }
+  if (open) keepEditor(open, caret);
   renderChips();
   renderStatus();
   showCell();
+}
+
+// A redraw (a finished scan, run or pull reloads the table at any time) puts the open cell
+// editor back in its cell as it was: what has been typed, the caret and the focus.
+function keepEditor(open, [start, end]) {
+  const td = cellElement(open);
+  if (!td) {
+    open.close(); // its job or column is gone: there is nothing left to save it to
+    return;
+  }
+  td.replaceChildren(open.input);
+  open.input.focus();
+  open.input.setSelectionRange(start, end);
 }
 
 function selectAllBox() {
@@ -445,6 +466,11 @@ async function saveEdit(job, fields, done) {
   renderGrid();
 }
 
+// The cell editor open now ({id, key, input, close}), which renderGrid keeps open, and
+// whether renderGrid is replacing the rows (so the editor's blur isn't the person leaving it).
+let editing = null;
+let redrawing = false;
+
 function editCell(cell, td = cellElement(cell)) {
   const job = cell && state.jobs.find((j) => j.id === cell.id);
   const col = cell && state.columns.find((c) => c.key === cell.key);
@@ -459,12 +485,18 @@ function editCell(cell, td = cellElement(cell)) {
   });
   input.value = before;
   let finished = false;
+  const close = () => {
+    finished = true;
+    if (editing && editing.input === input) editing = null;
+  };
   const finish = async (save) => {
     if (finished) return;
-    finished = true;
+    close();
     const value = input.value.trim();
+    // A reload while it was open replaced the job's object: save to the one shown now.
+    const current = state.jobs.find((j) => j.id === job.id) || job;
     if (save && value !== before) {
-      await saveEdit(job, { [col.key]: value }, `Saved #${job.id}'s ${col.label.toLowerCase()}`);
+      await saveEdit(current, { [col.key]: value }, `Saved #${job.id}'s ${col.label.toLowerCase()}`);
     } else {
       renderGrid();
     }
@@ -476,7 +508,10 @@ function editCell(cell, td = cellElement(cell)) {
       finish(e.key === "Enter");
     }
   });
-  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("blur", () => {
+    if (!redrawing) finish(true);
+  });
+  editing = { id: job.id, key: col.key, input, close };
   td.replaceChildren(input);
   input.focus();
   input.select();
