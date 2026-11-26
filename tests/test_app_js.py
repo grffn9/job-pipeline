@@ -142,6 +142,53 @@ def test_an_empty_jobs_table_points_at_the_page_buttons():
     assert "Add job" in empty[0]
 
 
+# --- the setup survey's company pull, still adding jobs ---
+
+
+def pull(done: int, total: int, jobs: int) -> str:
+    return "pull:" + json.dumps({"done": done, "total": total, "jobs": jobs})
+
+
+def test_a_running_pull_shows_its_progress_on_the_jobs_tab():
+    shown = run_page(views([job(12)]), actions=[pull(12, 100, 18)])
+    assert "Checking your companies: 12 of 100, 18 jobs so far" in shown["text"]
+
+
+def test_the_pull_progress_counts_one_job_in_the_singular():
+    shown = run_page(views([job(12)]), actions=[pull(1, 3, 1)])
+    assert "Checking your companies: 1 of 3, 1 job so far" in shown["text"]
+
+
+def test_the_pull_progress_line_goes_away_when_the_pull_ends():
+    shown = run_page(views([job(12)]), actions=[pull(1, 2, 2), "pull:null"])
+    assert not [s for s in shown["text"] if s.startswith("Checking your companies")]
+
+
+def test_an_empty_jobs_table_during_a_pull_says_jobs_will_appear():
+    shown = run_page(views([]), actions=[pull(3, 100, 0)])
+    empty = [s for s in shown["text"] if s.startswith("No jobs yet")]
+    assert len(empty) == 1
+    assert "as your companies are checked" in empty[0]
+    assert "Scan selected companies" not in empty[0]
+
+
+def test_an_empty_jobs_table_points_at_the_buttons_again_once_the_pull_ends():
+    shown = run_page(views([]), actions=[pull(3, 100, 0), "pull:null"])
+    empty = [s for s in shown["text"] if s.startswith("No jobs yet")]
+    assert len(empty) == 1
+    assert "Scan selected companies" in empty[0]
+
+
+def test_the_pull_progress_stays_when_the_jobs_reload():
+    shown = run_page(views([job(12)]), actions=[pull(5, 10, 4), "load"])
+    assert "Checking your companies: 5 of 10, 4 jobs so far" in shown["text"]
+
+
+def test_index_html_has_a_place_for_the_pull_progress():
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="pull-progress"' in page
+
+
 @pytest.mark.parametrize(
     "state, ids, words",
     [

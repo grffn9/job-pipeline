@@ -30,6 +30,7 @@ const state = {
   active: new Map(), // job id -> "queued" | "running"
   runsSeen: "",
   scan: null,
+  pull: null, // the setup survey's running company pull: {done, total, jobs}, from onboarding.js
   cell: null, // {id, key}: the selected cell
   visible: [], // jobs shown, in order
   shown: [], // columns shown, in order
@@ -248,7 +249,9 @@ function renderGrid() {
   if (!body.length) {
     const text = state.jobs.length
       ? "No jobs match these filters."
-      : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
+      : state.pull
+        ? "No jobs yet: they'll show up here as your companies are checked."
+        : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
   $("#grid tbody").replaceChildren(...body);
@@ -931,8 +934,25 @@ function lockTabs(locked) {
   if (locked) showTab("setup");
 }
 
+// The setup survey's company pull, still adding jobs: onboarding.js hands over each snapshot
+// as {done, total, jobs} (companies checked, companies in all, jobs saved so far), or null
+// once there is no pull running. The Jobs tab says how far it has got, and an empty table
+// says jobs are on their way rather than pointing at Scan.
+function showPullProgress(progress) {
+  state.pull = progress || null;
+  const line = $("#pull-progress");
+  if (line) {
+    line.hidden = !state.pull;
+    line.textContent = state.pull
+      ? `Checking your companies: ${state.pull.done} of ${state.pull.total}, ${plural(state.pull.jobs, "job")} so far`
+      : "";
+  }
+  if (state.columns.length && !state.jobs.length) renderGrid(); // the empty table's text; not before jobs load
+}
+
 window.showTab = showTab;
 window.lockTabs = lockTabs;
+window.showPullProgress = showPullProgress;
 
 function wire() {
   for (const button of document.querySelectorAll("[role=tab]")) {

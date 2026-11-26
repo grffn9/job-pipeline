@@ -8,7 +8,8 @@
 // that text or aria-label. With fake_timers, a timer with a delay waits for a "wait" action,
 // which runs every timer pending then (one poll round); without, timers are real. The output's
 // `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
-// each labelled button, and `summary`, `sections` and `overview` what the summary shows.
+// each labelled button, `summary`, `sections` and `overview` what the summary shows, and
+// `progress` each pull progress the survey handed the Jobs tab (window.showPullProgress).
 "use strict";
 
 const vm = require("node:vm");
@@ -120,8 +121,10 @@ async function main() {
     return resp.json();
   };
   let reloads = 0;
+  const progress = [];
   const window = {
     jobPipeline: { scanSelected: async () => void scans++, loadJobs: async () => void reloads++ },
+    showPullProgress: (p) => void progress.push(p),
   };
   vm.runInNewContext(script, {
     window,
@@ -224,6 +227,7 @@ async function main() {
       overview,
       buttons,
       reloads,
+      progress,
     }),
   );
 }
