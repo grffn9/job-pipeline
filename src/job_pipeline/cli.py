@@ -86,6 +86,15 @@ def _survey_target(folder: str | None):
     return target
 
 
+def _survey_companies(folder: str, sources: dict[str, dict]) -> list[Company]:
+    """The companies a --survey folder's answers kept ticked, each under its sources.yaml name
+    when it has one, as the survey's pull saves them."""
+    on_file = {name.lower(): name for name in sources}
+    picked = onboarding.Onboarding(Path(folder)).selected_companies()
+    names = {on_file.get(n.lower(), n): None for n in picked}  # in order, once each
+    return [Company(name) for name in names]
+
+
 def cmd_scan(args) -> int:
     prefs = _prefs(args)  # once, here on the main thread, before anything is written
     try:
@@ -93,11 +102,28 @@ def cmd_scan(args) -> int:
     except onboarding.OnboardingError as e:
         _print(f"error: {e}")
         return 2
-    companies = parse_checklist(Path(args.companies).read_text(encoding="utf-8"))
-    if not companies:
-        _print(f"No '- [ ] Company' items found in {args.companies}")
-        return 2
-    missing = attach_sources(companies, load_sources(Path(args.sources)))
+    if args.survey_companies:
+        if not args.survey:
+            _print("error: --survey-companies needs --survey (the survey's folder)")
+            return 2
+        sources = load_sources(Path(args.sources))
+        companies = _survey_companies(args.survey, sources)
+        if not companies:
+            _print(
+                f"No companies picked in the setup survey at {args.survey} yet: "
+                "pick them in Setup first."
+            )
+            return 2
+        args.no_tick = True  # they came from the survey, not the checklist
+        unlisted = "Not among the setup survey's companies"
+    else:
+        companies = parse_checklist(Path(args.companies).read_text(encoding="utf-8"))
+        if not companies:
+            _print(f"No '- [ ] Company' items found in {args.companies}")
+            return 2
+        sources = load_sources(Path(args.sources))
+        unlisted = "Not in the checklist"
+    missing = attach_sources(companies, sources)
 
     chosen = companies
     if args.only:
@@ -105,7 +131,7 @@ def cmd_scan(args) -> int:
         chosen = [c for c in companies if c.name.lower() in wanted]
         unknown = wanted - {c.name.lower() for c in chosen}
         if unknown:
-            _print(f"Not in the checklist: {', '.join(sorted(unknown))}")
+            _print(f"{unlisted}: {', '.join(sorted(unknown))}")
             return 2
     elif not args.rescan:
         chosen = [c for c in chosen if not c.checked]
@@ -119,7 +145,10 @@ def cmd_scan(args) -> int:
     if off:
         _print(f"source: none in sources.yaml (skipped): {', '.join(off)}")
     if not chosen:
-        _print("Nothing to scan (all ticked? use --rescan or --only).")
+        if args.survey_companies:
+            _print("Nothing to scan: none of the survey's companies has a job board on file yet.")
+        else:
+            _print("Nothing to scan (all ticked? use --rescan or --only).")
         return 0
 
     backend = None if args.llm == "none" else router.backend_for(args.llm, args.model, _ai_ledger())
@@ -318,6 +347,51 @@ def _db_path(args) -> Path:
         return Path(args.db)
     env = os.environ.get("JOB_PIPELINE_DB")
     return ROOT / env if env else ROOT / "jobs.db"  # an absolute env path wins over ROOT
+
+
+SOURCES_VAR = "JOB_PIPELINE_SOURCES"
+COMPANIES_VAR = "JOB_PIPELINE_COMPANIES"
+DATA_FILES = {SOURCES_VAR: "sources.yaml", COMPANIES_VAR: "companies.md"}
+
+
+def _env_file(var: str) -> Path | None:
+    """The file var names, relative to the project unless absolute; None when it is unset."""
+    value = (os.environ.get(var) or "").strip()
+    return ROOT / Path(value).expanduser() if value else None
+
+
+def _data_default(var: str) -> str:
+    """The default for --sources or --companies: var from the environment or .env, else the
+    file's own name in the current folder."""
+    path = _env_file(var)
+    return str(path) if path else DATA_FILES[var]
+
+
+def _seed_data_files() -> None:
+    """Copy the project's sources.yaml and companies.md to where JOB_PIPELINE_SOURCES and
+    JOB_PIPELINE_COMPANIES point (the hosted app's data volume) when no copy is there yet. An
+    existing copy, with the boards Setup found since, is never overwritten."""
+    for var, name in DATA_FILES.items():
+        target, seed = _env_file(var), ROOT / name
+        if target is None or target.exists() or not seed.is_file():
+            continue
+        try:
+            data = seed.read_bytes()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            f = target.open("xb")  # x: another process's copy wins, never replaced
+        except FileExistsError:
+            continue
+        except OSError as e:
+            _print(f"warning: can't copy {seed} to {target} ({var}): {e}")
+            continue
+        try:
+            with f:
+                f.write(data)
+        except OSError as e:  # a half-written copy would never be replaced: take it away
+            target.unlink(missing_ok=True)
+            _print(f"warning: can't copy {seed} to {target} ({var}): {e}")
+            continue
+        _print(f"Copied {seed} to {target} ({var})")
 
 
 def _runs_root() -> Path:
@@ -1236,12 +1310,12 @@ def _ui_workspace(
             return None
         return router.Router.load(ledger=own_ledger, own={accounts.KEY_VAR: credential.key()})
 
-    scan_args = ["scan", "--db", str(paths.db), "--companies", str(Path(args.companies).resolve()),
-                 "--sources", str(Path(args.sources).resolve()),
-                 "--llm", llm.DEFAULT_LLM, "--rescan", "--no-tick"]  # fmt: skip
+    scan_args = ["scan", "--db", str(paths.db), "--sources", str(Path(args.sources).resolve()),
+                 "--llm", llm.DEFAULT_LLM, "--no-tick"]  # fmt: skip
     # The ui's --llm and --model pick the Apply agent; a scan routes each AI task itself.
     scan_args += ["--prefs", str(paths.prefs)]
-    scan_args += ["--survey", str(paths.onboarding)]  # the survey's job titles, once answered
+    # the survey's job titles, once answered, at the companies it kept, never the server's list
+    scan_args += ["--survey", str(paths.onboarding), "--survey-companies"]
     log_dir = paths.runs / date.today().isoformat() / "ui"
 
     def scan_for_survey(company: Company) -> Result:
@@ -1348,12 +1422,13 @@ def cmd_ui(args) -> int:
     types = dict(onboarding.COMPANY_TYPES)
 
     def suggest(basis: dict, own_ai=None) -> list[dict]:
-        mix = onboarding.company_mix(basis["company_types"])
+        count = basis.get("count", onboarding.SUGGEST_TOTAL)  # only as many as they asked for
+        mix = onboarding.company_mix(basis["company_types"], count)
         return llm.suggest_companies(
             basis["fields"],
             basis["titles"],
             own_ai or chain,
-            limit=onboarding.SUGGEST_TOTAL,
+            limit=count,
             company_types=[(value, types.get(value, value), n) for value, n in mix],
             home=basis["home"],
         )
@@ -1540,8 +1615,10 @@ def _account_flag(p: argparse.ArgumentParser) -> None:
 
 DB_HELP = "job database (default: JOB_PIPELINE_DB from .env, else jobs.db)"
 PREFS_HELP = "prefs file (default: JOB_PIPELINE_PREFS from .env, else prefs.yaml if present)"
-COMPANIES_HELP = "the company checklist (default companies.md)"
-SOURCES_HELP = "company sources (default sources.yaml)"
+COMPANIES_HELP = (
+    "the company checklist (default: JOB_PIPELINE_COMPANIES from .env, else companies.md)"
+)
+SOURCES_HELP = "company sources (default: JOB_PIPELINE_SOURCES from .env, else sources.yaml)"
 
 
 def _positive(text: str) -> int:
@@ -1614,8 +1691,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("scan", help="scan companies and add matches to the job database")
-    s.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
-    s.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    s.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
+    s.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     s.add_argument("--db", help=DB_HELP)
     s.add_argument("--only", nargs="+", metavar="NAME", help="scan just these companies")
     s.add_argument("--category", help="scan companies whose heading contains this text")
@@ -1642,6 +1719,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FOLDER",
         help="a ui account's setup survey folder (holding answers.json): look for its job "
         "titles at its experience level instead of the AI/ML and forward-deployed roles",
+    )
+    s.add_argument(
+        "--survey-companies",
+        action="store_true",
+        help="scan the companies the --survey kept ticked in Setup instead of the --companies "
+        "checklist (which is left unticked)",
     )
     s.set_defaults(func=cmd_scan)
 
@@ -1728,7 +1811,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     a.add_argument("--db", help=DB_HELP)
     a.add_argument("--prefs", help=PREFS_HELP)
-    a.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    a.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     _account_flag(a)
     a.set_defaults(func=cmd_apply)
 
@@ -1766,7 +1849,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ad.add_argument("--db", help=DB_HELP)
     ad.add_argument("--prefs", help=PREFS_HELP)
-    ad.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    ad.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     _account_flag(ad)
     ad.set_defaults(func=cmd_add, rebuild=False, essays_only=False, dry_run=False, fill=False)
 
@@ -1857,8 +1940,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="draft answers to the form's required essay questions into answers.md",
     )
-    w.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
-    w.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    w.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
+    w.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     w.set_defaults(func=cmd_ui)
 
     ia = sub.add_parser(
@@ -1907,8 +1990,8 @@ def build_parser() -> argparse.ArgumentParser:
     mo.set_defaults(func=cmd_models)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
-    c.add_argument("--companies", default="companies.md", help=COMPANIES_HELP)
-    c.add_argument("--sources", default="sources.yaml", help=SOURCES_HELP)
+    c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
+    c.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     c.set_defaults(func=cmd_check)
     return p
 
@@ -1918,6 +2001,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     load_env(ROOT / ".env")
     args = build_parser().parse_args(argv)
+    _seed_data_files()  # before any command reads them
     env: dict[str, str] = {}
     if getattr(args, "account", None):
         try:

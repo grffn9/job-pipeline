@@ -216,6 +216,71 @@ def test_find_root_walks_up_to_the_project(tmp_path):
     assert cli.find_root(elsewhere) == elsewhere
 
 
+def test_sources_and_companies_come_from_env_relative_to_the_project(project, monkeypatch):
+    data = project / "data"
+    data.mkdir()
+    (data / "companies.md").write_text("## AI\n- [ ] Zeta\n", encoding="utf-8")
+    (data / "sources.yaml").write_text(
+        "Zeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(data / "companies.md"))  # absolute
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", "data/sources.yaml")  # relative to the project
+    sub = project / "sub"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    assert cli.main(["scan", "--llm", "none", "--db", str(project / "jobs.db")]) == 0
+    with JobDB(project / "jobs.db") as db:
+        assert [r["title"] for r in db.list()] == ["Forward Deployed Engineer"]
+    assert "- [x] Zeta" in (data / "companies.md").read_text(encoding="utf-8")
+    assert "- [ ] Acme" in (project / "companies.md").read_text(encoding="utf-8")
+
+
+def test_a_missing_env_copy_is_seeded_from_the_project_files(project, monkeypatch):
+    volume = project / "volume"
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    for name in ("sources.yaml", "companies.md"):
+        assert (volume / name).read_bytes() == (project / name).read_bytes()
+
+
+def test_an_existing_env_copy_is_never_overwritten(project, monkeypatch):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = "Acme:\n  source: greenhouse\n  board: acme\n# Found in Setup\nZeta:\n  source: none\n"
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
+    assert (volume / "companies.md").exists()
+
+
+def test_nothing_is_seeded_without_a_project_copy(project, monkeypatch, capsys):
+    (project / "sources.yaml").unlink()
+    volume = project / "volume"
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    assert cli.main(["check"]) == 2
+    assert not (volume / "sources.yaml").exists()
+    assert "sources.yaml" in capsys.readouterr().out
+
+
+def test_without_env_nothing_is_seeded(project, monkeypatch):
+    monkeypatch.chdir(project)
+    assert cli.main(["check"]) == 0
+    assert sorted(p.name for p in project.iterdir()) == ["companies.md", "sources.yaml"]
+
+
+def test_docker_keeps_sources_and_companies_on_the_data_volume():
+    repo = Path(__file__).resolve().parent.parent
+    compose = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+    dockerfile = (repo / "Dockerfile").read_text(encoding="utf-8")
+    for text in (compose, dockerfile):
+        assert "JOB_PIPELINE_SOURCES" in text and "/data/sources.yaml" in text
+        assert "JOB_PIPELINE_COMPANIES" in text and "/data/companies.md" in text
+    assert "COPY sources.yaml companies.md ./" in dockerfile  # the seed copies
+
+
 def test_default_and_relative_env_db_live_in_the_project_root(project, monkeypatch):
     sub = project / "sub"
     sub.mkdir()
@@ -288,6 +353,77 @@ def test_scan_refuses_survey_answers_it_cannot_read(project, scanner, capsys):
     assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 2
     assert "can't be read" in capsys.readouterr().out
     assert scanner.targets == []
+
+
+def survey_picks(project, *companies):
+    """A setup survey that kept these (name, selected) companies; returns its folder."""
+    survey = project / "profile" / "onboarding"
+    picks = [{"name": name, "selected": selected} for name, selected in companies]
+    onboarding.Onboarding(survey).answer("companies", picks)
+    return survey
+
+
+def test_scan_survey_companies_scans_the_surveys_picks_not_the_checklist(project, capsys):
+    survey = survey_picks(project, ("zeta", True), ("Acme", False), ("Globex", True))
+    db_path = project / "pat.db"
+    args = ("scan", "--db", str(db_path), "--survey", str(survey), "--survey-companies")
+    assert run(project, *args) == 0
+    with JobDB(db_path) as db:  # Zeta under its sources.yaml name; Acme wasn't kept
+        assert [(r["company"], r["title"]) for r in db.list()] == [
+            ("Zeta", "Forward Deployed Engineer")
+        ]
+    out = capsys.readouterr().out
+    assert "No sources.yaml entry (skipped): Globex" in out
+    assert "Scanning 1 companies" in out
+    checklist = (project / "companies.md").read_text(encoding="utf-8")
+    assert "- [ ] Acme\n- [ ] Zeta" in checklist  # the shared checklist is never ticked
+
+
+def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, monkeypatch):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    fake = cli.scan_company
+
+    def acme_down(company, backend, prefs=None, target=None):
+        if company.name == "Acme":
+            return Result(company, error="board is down")
+        return fake(company, backend, prefs, target)
+
+    monkeypatch.setattr(cli, "scan_company", acme_down)
+    db_path = project / "pat.db"
+    args = ("scan", "--db", str(db_path), "--survey", str(survey), "--survey-companies")
+    assert run(project, *args) == 1  # an error, but Zeta is still saved
+    with JobDB(db_path) as db:
+        assert [r["company"] for r in db.list()] == ["Zeta"]
+
+
+def test_scan_survey_companies_only_narrows_the_surveys_picks(project, scanner, capsys):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    args = ("scan", "--dry-run", "--survey", str(survey), "--survey-companies")
+    assert run(project, *args, "--only", "Zeta") == 0
+    assert len(scanner.prefs) == 1
+    assert run(project, *args, "--only", "Vanguard") == 2
+    assert "Not among the setup survey's companies: vanguard" in capsys.readouterr().out
+
+
+def test_scan_survey_companies_before_any_are_picked_says_so(project, scanner, capsys):
+    survey = project / "not-answered"
+    assert run(project, "scan", "--survey", str(survey), "--survey-companies") == 2
+    assert "No companies picked in the setup survey" in capsys.readouterr().out
+    assert scanner.prefs == [] and not (project / "jobs.db").exists()
+
+
+def test_scan_survey_companies_needs_a_survey(project, scanner, capsys):
+    assert run(project, "scan", "--survey-companies") == 2
+    assert "--survey-companies needs --survey" in capsys.readouterr().out
+    assert scanner.prefs == []
+
+
+def test_scan_for_an_account_can_scan_its_survey_companies(project, capsys):
+    pat = make_account(project, "pat@example.com", [])
+    onboarding.Onboarding(pat.onboarding).answer("companies", [{"name": "Acme", "selected": True}])
+    assert run(project, "scan", "--account", "pat@example.com", "--survey-companies") == 0
+    with JobDB(pat.db) as db:
+        assert [r["company"] for r in db.list()] == ["Acme"]
 
 
 # --- prefs: scan output, ranked list/export, build-commute ---

@@ -68,6 +68,23 @@ The named `app-data` volume holds every account's files. Each allowed email is i
 with its own job database, prefs, survey, packets and run logs in `/data/profiles/<account>/`;
 every account is the same, yours included.
 
+The company sources and checklist every account's scans share live on the volume too, at
+`/data/sources.yaml` and `/data/companies.md` (`JOB_PIPELINE_SOURCES`, `JOB_PIPELINE_COMPANIES`).
+On first start each is copied from the repo's own file in the image; after that the volume's
+copy is kept as it is, so the job boards the Setup survey finds (each marked `# Found in Setup`)
+survive rebuilds. A rebuild never merges new repo entries into it. To bring the found boards back
+into the repo, copy the files out and commit what you want to keep:
+
+```sh
+docker compose cp app:/data/sources.yaml sources.yaml
+docker compose cp app:/data/companies.md companies.md
+git diff
+```
+
+To take the repo's newer files instead, copy them in the other way (`docker compose cp
+sources.yaml app:/data/sources.yaml`), or delete the volume's copy and restart `app` to seed it
+again.
+
 To change membership, update both the Access policy and `ALLOWED_EMAILS`, then restart `app`.
 
 Taking someone out of `ALLOWED_EMAILS` only stops them signing in: their jobs, resume, survey

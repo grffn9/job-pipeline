@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import json
 import re
@@ -212,6 +213,22 @@ class FakeLaunch:
         return self.codes.pop(0) if self.codes else 0
 
 
+def server_paths(data, root: Path) -> list[str]:
+    """Every string in an API answer that names a file under root, the server's folders. A run's
+    "output" is left out: it is the log's own text (FakeLaunch writes its arguments there)."""
+    if isinstance(data, dict):
+        return [s for k, v in data.items() if k != "output" for s in server_paths(v, root)]
+    if isinstance(data, list):
+        return [s for v in data for s in server_paths(v, root)]
+    return [data] if isinstance(data, str) and str(root) in data else []
+
+
+def logged_file(caplog) -> str:
+    """The file named by the error the server logged last (with its traceback)."""
+    errors = [r.exc_info[1] for r in caplog.records if r.exc_info]
+    return errors[-1].filename
+
+
 class FakeSuggest:
     """Stands in for the AI step that suggests companies: records what it was asked, and
     answers with companies or raises error."""
@@ -306,7 +323,17 @@ def test_runs_report_their_output_and_whether_they_failed(tmp_path):
     assert oldest["output"] == "ran apply 3\n"
     assert (newest["state"], newest["code"]) == ("failed", 1)
     assert newest["started"] <= newest["ended"]
-    assert Path(newest["log"]).parent == tmp_path / "logs"
+    assert sorted(p.suffix for p in (tmp_path / "logs").iterdir()) == [".log", ".log"]
+
+
+def test_a_runs_view_has_no_command_line_or_log_path(tmp_path):
+    runs = ui.Runs(FakeLaunch(0), tmp_path / "logs")
+    queued = runs.submit([3], ["apply", "3", "--db", str(tmp_path / "jobs.db")])
+    assert runs.wait_idle(10)
+    for view in (queued, runs.snapshot()[0]):
+        assert "args" not in view and "log" not in view
+        assert server_paths(view, tmp_path) == []
+    assert runs.snapshot()[0]["output"].startswith("ran apply 3")
 
 
 def test_a_job_already_queued_or_running_is_not_queued_again(tmp_path):
@@ -322,16 +349,32 @@ def test_a_job_already_queued_or_running_is_not_queued_again(tmp_path):
     assert len(launch.calls) == 2
 
 
-def test_a_run_that_cannot_start_fails_with_the_reason(tmp_path):
+def missing_program(tmp_path):
     def broken(args, log):
-        raise OSError("no such program")
+        raise FileNotFoundError(2, "No such file or directory", str(tmp_path / "bin" / "jp"))
 
-    runs = ui.Runs(broken, tmp_path / "logs")
+    return broken
+
+
+def test_a_run_that_cannot_start_fails_and_logs_the_reason_for_the_server(tmp_path, caplog):
+    runs = ui.Runs(missing_program(tmp_path), tmp_path / "logs")
     runs.submit([3], ["apply", "3"])
     assert runs.wait_idle(10)
     run = runs.snapshot()[0]
     assert run["state"] == "failed" and run["code"] is None
-    assert "no such program" in run["output"]
+    assert run["output"] == run["error"] == "couldn't run job-pipeline"
+    assert server_paths(run, tmp_path) == []
+    assert logged_file(caplog) == str(tmp_path / "bin" / "jp")
+
+
+def test_a_scan_that_cannot_start_fails_and_logs_the_reason_for_the_server(tmp_path, caplog):
+    scan_run = ui.ScanRun(missing_program(tmp_path), tmp_path / "logs", ["scan"])
+    scan_run.start(["Acme"])
+    assert scan_run.wait_idle(10)
+    view = scan_run.snapshot()
+    assert view["state"] == "failed" and view["error"] == "couldn't run scan"
+    assert server_paths(view, tmp_path) == []
+    assert logged_file(caplog) == str(tmp_path / "bin" / "jp")
 
 
 # --- the server's limits: agent processes at once, the usage log, the daily apply cap ---
@@ -644,6 +687,16 @@ def test_apply_queues_job_pipeline_apply_for_the_jobs_picked(site):
     assert data["runs"][0]["output"] == f"ran {' '.join(args)}\n"
 
 
+def test_the_apply_and_runs_answers_name_no_server_file(site):
+    status, _, queued = post(site, "/api/apply", {"ids": [site.ids.ml]})
+    assert status == 202 and site.ws.runs.wait_idle(10)
+    status, _, data = call(site, "GET", "/api/runs")
+    assert status == 200 and data["runs"]
+    for run in (queued["run"], *data["runs"]):
+        assert "args" not in run and "log" not in run
+    assert server_paths(queued, site.tmp_path) == server_paths(data, site.tmp_path) == []
+
+
 def test_apply_needs_the_pages_token_and_origin(site):
     body = {"ids": [site.ids.ml]}
     assert call(site, "POST", "/api/apply", body)[0] == 403  # no token
@@ -834,6 +887,26 @@ def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     status, _, view = call(site, "GET", "/api/scan")
     assert status == 200 and view["state"] == "done"
     assert view["companies"] == ["Fidelity", "Vanguard"]
+    assert "args" not in view and "log" not in view
+    assert server_paths(run, site.tmp_path) == server_paths(view, site.tmp_path) == []
+
+
+def test_the_survey_answer_names_no_server_folder(site):
+    status, _, view = call(site, "GET", "/api/onboarding")
+    assert status == 200 and "folder" not in view
+    _, _, saved = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert "folder" not in saved
+    assert server_paths(view, site.tmp_path) == server_paths(saved, site.tmp_path) == []
+
+
+def test_a_file_error_answers_a_plain_message_and_logs_the_path(site, caplog):
+    def unreadable():
+        raise PermissionError(13, "Permission denied", str(site.tmp_path / "prefs.yaml"))
+
+    site.ws.prefs = unreadable
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and body["error"] == ui.FILE_TROUBLE
+    assert logged_file(caplog) == str(site.tmp_path / "prefs.yaml")
 
 
 def test_apply_refuses_a_job_already_queued(site):
@@ -1387,6 +1460,7 @@ def test_survey_changes_need_the_pages_token(site):
         ("/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]}),
         ("/api/onboarding/skip", {"step": "cover_letter"}),
         ("/api/onboarding/companies", {}),
+        ("/api/onboarding/company-count", {"count": 20}),
         ("/api/onboarding/pull", {}),
     ]:
         assert call(site, "POST", path, body)[0] == 403
@@ -1408,13 +1482,49 @@ def test_companies_are_suggested_from_the_saved_fields_titles_types_and_home(sit
     status, _, data = post(site, "/api/onboarding/companies", {})
     assert status == 202 and data["state"] == "done"  # the fixture runs background work in place
     basis = {"fields": ["Finance & Banking"], "titles": ["Financial Analyst"],
-             "company_types": types, "home": "Boston, MA"}  # fmt: skip
+             "company_types": types, "home": "Boston, MA", "count": 100}  # fmt: skip
     assert site.suggest.calls == [basis]
     assert data["suggested"] == {"basis": basis, "companies": site.suggest.companies}
     assert call(site, "GET", "/api/onboarding/companies")[2] == data
     view = call(site, "GET", "/api/onboarding")[2]
     assert view["suggested"] == data["suggested"]  # kept
     assert view["basis"] == basis  # so the page can tell when the list goes stale
+
+
+def test_the_ai_is_asked_for_the_number_of_companies_chosen(site):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    status, _, data = post(site, "/api/onboarding/companies", {"count": 20})
+    assert status == 202 and data["state"] == "done"
+    assert [basis["count"] for basis in site.suggest.calls] == [20]
+    assert data["suggested"]["basis"]["count"] == 20
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["answers"]["company_count"] == 20 and view["basis"]["count"] == 20
+    post(site, "/api/onboarding/companies", {})  # Suggest again without a number: the saved one
+    assert [basis["count"] for basis in site.suggest.calls] == [20, 20]
+
+
+def test_choosing_the_number_of_companies_saves_it_and_stales_the_list(site):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    post(site, "/api/onboarding/companies", {})
+    status, _, view = post(site, "/api/onboarding/company-count", {"count": 35})
+    assert status == 200 and view["answers"]["company_count"] == 35
+    assert view["suggested"]["basis"]["count"] == 100 and view["basis"]["count"] == 35
+    assert len(site.suggest.calls) == 1  # saving the number asks the AI nothing
+
+
+@pytest.mark.parametrize("body", [{"count": 0}, {"count": 101}, {"count": "20"}, {}, [20]])
+def test_a_number_of_companies_outside_1_to_100_is_refused(site, body):
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    status, _, data = post(site, "/api/onboarding/company-count", body)
+    assert status == 400 and "1 to 100" in data["error"]
+    if isinstance(body, dict) and body:
+        status, _, data = post(site, "/api/onboarding/companies", body)
+        assert status == 400 and "1 to 100" in data["error"]
+    assert site.suggest.calls == []
+    assert "company_count" not in call(site, "GET", "/api/onboarding")[2]["answers"]
 
 
 def test_custom_fields_get_ai_drafted_titles_once_and_known_fields_need_no_ai(site):
@@ -1907,6 +2017,11 @@ def test_ui_drafts_companies_from_the_ranked_types_and_home_and_titles_and_commu
     labels = dict(onboarding.COMPANY_TYPES)
     assert kw["company_types"] == [("startup", labels["startup"], 67),
                                    ("large", labels["large"], 33)]  # fmt: skip
+    app.suggest(basis | {"count": 20})
+    _, _, kw = asked["companies"]
+    assert kw["limit"] == 20  # only as many as the person chose, split the same way
+    assert kw["company_types"] == [("startup", labels["startup"], 13),
+                                   ("large", labels["large"], 7)]  # fmt: skip
     app.suggest_titles(["Space Tech"])
     app.draft_commute("Boston, MA 02108")
     assert (asked["titles"], asked["commute"]) == (["Space Tech"], "Boston, MA 02108")
@@ -1971,6 +2086,69 @@ def test_ui_pull_scans_the_surveys_companies_for_its_titles_and_saves_them(finan
         saved = {(r["company"], r["title"], r["category"]) for r in db.list()}
     assert saved == {("Fidelity", "Financial Analyst", "Financial Analyst"),
                      ("Fidelity", "Budget Analyst", "Budget Analyst")}  # fmt: skip
+
+
+REAL_SERVE = ui.serve  # served swaps ui.serve for a fake; this test serves the page for real
+
+
+def in_process(args, log, cwd=None, environ=None):
+    """ui.launch run in this process, so the fake job board stands: its output to log."""
+    with (
+        log.open("w", encoding="utf-8") as out,
+        contextlib.redirect_stdout(out),
+        cli._environ(environ or {}),
+    ):
+        return cli.main(args)
+
+
+def test_ui_scan_scans_the_surveys_companies_for_its_titles_and_saves_them(
+    finance_board, served, monkeypatch
+):
+    launched = []
+    monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(args)
+                        or in_process(args, log, **kw))  # fmt: skip
+    monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: None)  # the title rules
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    app = served.servers[0].app
+    picks = [{"name": n, "selected": n != "Vanguard"}
+             for n in ("Fidelity", "Broken", "Globex", "Vanguard")]  # fmt: skip
+    survey_of(ME, titles=["Financial Analyst", "Budget Analyst"], experience="entry",
+              companies=picks)  # fmt: skip
+    server = REAL_SERVE(app, port=0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    site = SimpleNamespace(app=app, port=server.server_address[1])
+    try:
+        status, _, run = post(site, "/api/scan", {})  # the page's Scan button
+        assert status == 202 and run["companies"] == ["Fidelity", "Broken", "Globex"]
+        assert app.workspace_for(ME).scan_run.wait_idle(30)
+        view = call(site, "GET", "/api/scan")[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+    (args,) = launched
+    assert "--survey-companies" in args and "--companies" not in args  # not the server's list
+    assert "No sources.yaml entry (skipped): Globex" in view["output"]
+    assert "✗ Broken: RuntimeError: board is down" in view["output"]  # the rest still scanned
+    assert view["state"] == "failed"  # Broken's error is the run's
+    with JobDB(folder_of(ME) / "jobs.db") as db:
+        saved = {(r["company"], r["title"]) for r in db.list()}
+    assert saved == {("Fidelity", "Financial Analyst"), ("Fidelity", "Budget Analyst")}
+
+
+def test_ui_scan_before_any_companies_are_picked_says_so(served, monkeypatch):
+    launched = []
+    monkeypatch.setattr(ui, "launch", lambda args, log, **kw: launched.append(args) or 0)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    server = REAL_SERVE(served.servers[0].app, port=0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    site = SimpleNamespace(app=served.servers[0].app, port=server.server_address[1])
+    try:
+        status, _, body = post(site, "/api/scan", {})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == 409 and "pick the companies to scan in Setup first" in body["error"]
+    assert launched == []
 
 
 def test_ui_pull_classifies_with_the_surveys_level(finance_board, served, monkeypatch):
@@ -2612,6 +2790,17 @@ def test_using_the_answers_changes_only_the_signed_in_accounts_files(accounts_si
     assert status == 200 and view["profile_sync"]["written"] == ["prefs.yaml"]
     assert "Boston, MA" in paths["a@example.com"].read_text(encoding="utf-8")
     assert paths["b@example.com"].read_text(encoding="utf-8") == "home: Arden, ME\n"
+
+
+def test_a_failed_profile_sync_shows_a_plain_message_and_logs_the_error(site, caplog):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.prefs_path.mkdir()  # a folder where the prefs file goes: it can't be read
+    set_up_profile(site)
+    view = site.ws.sync_profile(site.ws.onboarding.view())
+    synced = view["profile_sync"]
+    assert synced["error"] == "couldn't update your preferences" and synced["written"] == []
+    assert server_paths(view, site.tmp_path) == []
+    assert "prefs.yaml" in caplog.text
 
 
 def test_an_unfinished_survey_writes_no_prefs(site):

@@ -19,6 +19,9 @@ services:
       JOB_PIPELINE_APPLICATIONS: /data/applications
       JOB_PIPELINE_PROFILES: /data/profiles
       JOB_PIPELINE_RUNS: /data/runs
+      # Seeded from the image's copies on first start; Setup adds the job boards it finds here.
+      JOB_PIPELINE_SOURCES: /data/sources.yaml
+      JOB_PIPELINE_COMPANIES: /data/companies.md
       # The AI models the app may use (see ai_models.yaml).
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}

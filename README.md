@@ -294,7 +294,8 @@ To look at or fix an account's jobs from a terminal, give a command `--account E
 work on that account's database, prefs, packets, applicant and browser profile and run logs
 instead of the command line's own, and `apply` builds from its own `resume/`, else its Setup uploads. It
 can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
-(as the page's Scan does) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
+(as the page's Scan does; add `--survey-companies` to scan its Setup companies, as the page does,
+instead of the checklist) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
 `job-pipeline accounts` lists every account folder with its email (once it has signed in since
 this was added), job count and last activity.
 
@@ -349,14 +350,16 @@ questions, in order:
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
    nonprofit employers into your order, and switch off any you're not interested in (at least
    one stays on).
-6. **Companies**: an AI drafts about 100 employers that hire those titles in those fields,
-   split across the company types you left on by your ranking (with all six on, the first gets
-   about 29, the last 5; a type you switched off gets none),
+6. **Companies**: choose how many employers to ask for (1 to 100, 100 unless you change it;
+   fewer is quicker and costs less), then an AI drafts that many that hire those titles in
+   those fields, split across the company types you left on by your ranking (with all six on
+   and 100 asked for, the first gets about 29, the last 5; a type you switched off gets none),
    leaning toward employers near your home (through the same [AI models](#ai-models) as
    `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
    Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
    board link is never kept, and `scan` drops any posting on one. Untick any, tick them again,
-   add your own, or ask again after changing an answer it was drafted from. If no AI answers,
+   add your own, or ask again after changing an answer it was drafted from or the number to
+   ask for (the number is saved with your answers). If no AI answers,
    you can still add companies yourself.
 7. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
 8. **Cover letter**: upload a template, or skip it to have one written for you.
@@ -378,9 +381,12 @@ While you rank your priorities, the companies you kept are scanned in the backgr
 matching postings are added to the job table; each company's row shows how many jobs it added,
 or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
 experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
-them; AI/ML titles also keep the broader AI/ML title screen. The account's own `scan` from the
-page does the same (`job-pipeline scan --survey profiles/<account>/onboarding`); with no job
-titles answered, a scan looks for the AI/ML roles as before. Your pay, location, benefits,
+them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
+the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`
+(`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
+no board yet is listed as skipped in the run's log, one that fails doesn't stop the rest, and
+before you pick companies in Setup the page asks you to. With no job titles answered, a scan
+looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
 determine the supported ranking keys; the uploaded resume (and optional cover-letter template)
@@ -741,10 +747,11 @@ Quote each place in a `[ ]` list, or put one per line: YAML splits `[Burlington,
 comma.
 
 `filters.workplace` lists the ways of working you want: any of `remote`, `hybrid` and `onsite`
-(`on-site` and `in office` work too). A job is known to be onsite only when its board says so;
-it is remote or hybrid when its board says so or its location does ("Remote - US", "Hybrid -
-Boston, MA"). A job is dropped only when every one of its places is known and none is one you
-want; a job whose workplace isn't known is kept.
+(`on-site` and `in office` work too). A job's workplace is known when its board says so or its
+location does ("Remote - US", "Hybrid - Boston, MA", "Boston, MA (On-site)"); the board's field
+wins, and a place marked both hybrid and onsite counts as hybrid. A job is dropped only when
+every one of its places is known and none is one you want; a job whose workplace isn't known is
+kept.
 
 `rank` orders jobs by each key in turn, then by company, title and id:
 
@@ -877,10 +884,11 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 
 ## Files
 
-- `companies.md` — the checklist of companies, grouped by heading.
+- `companies.md` — the checklist of companies, grouped by heading (or `JOB_PIPELINE_COMPANIES`).
 - `sources.yaml` — how to fetch each company: `source` plus its parameters, `ai_native`, and
   for `source: llm` a `careers_url` and `hint`. Add a company by adding it to both; confirm the
-  mapping with `job-pipeline probe`.
+  mapping with `job-pipeline probe`. Or `JOB_PIPELINE_SOURCES`; a relative path for either is
+  relative to the project, and a missing copy there starts as a copy of the project's own file.
 - `prefs.yaml` — your home, commute tiers, filters, rank order and apply prompts (optional, see
   [Preferences](#preferences-prefsyaml)).
 - `resume/` — your resume sources for `apply` (a `template.docx` layout and Markdown files with

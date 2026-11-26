@@ -21,8 +21,13 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev
+# The seeds for the data volume's own copies, which the ui adds the job boards Setup finds to:
+# copied to /data on first start, never over a copy that is already there.
+COPY sources.yaml companies.md ./
 RUN useradd --create-home --uid 10001 appuser && mkdir /data && chown appuser:appuser /data
 USER appuser
 ENV PATH="/app/.venv/bin:$PATH" JOB_PIPELINE_DB=/data/jobs.db JOB_PIPELINE_APPLICATIONS=/data/applications \
-    JOB_PIPELINE_PROFILES=/data/profiles JOB_PIPELINE_RUNS=/data/runs DISABLE_AUTOUPDATER=1
+    JOB_PIPELINE_PROFILES=/data/profiles JOB_PIPELINE_RUNS=/data/runs \
+    JOB_PIPELINE_SOURCES=/data/sources.yaml JOB_PIPELINE_COMPANIES=/data/companies.md \
+    DISABLE_AUTOUPDATER=1
 CMD ["job-pipeline", "ui", "--no-browser"]
