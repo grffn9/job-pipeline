@@ -791,3 +791,25 @@ def test_run_interactive_shares_the_console_and_rides_out_ctrl_c(tmp_path, fake_
     (proc,) = fake_popen.started
     for owned in ("stdin", "stdout", "stderr", "start_new_session", "creationflags", "timeout"):
         assert owned not in proc.kwargs
+
+
+def test_on_an_accounts_own_key_the_agent_signs_in_with_it_alone():
+    env = agent.child_env(
+        {
+            "PATH": "/bin",
+            "JOB_PIPELINE_OWN_AI_KEY": "1",
+            "JOB_PIPELINE_SECRET_KEY": "the server's secret",
+            "ANTHROPIC_API_KEY": "sk-ant-own",
+            "OPENAI_API_KEY": "",
+            "CLAUDE_CODE_OAUTH_TOKEN": "the server's sign-in",
+            "ANTHROPIC_AUTH_TOKEN": "",
+        }
+    )
+    assert env == {"PATH": "/bin", "ANTHROPIC_API_KEY": "sk-ant-own"}
+
+
+def test_on_an_accounts_own_key_only_the_claude_agent_runs():
+    agent.check_own_key(agent.AgentSpec("claude"), {"JOB_PIPELINE_OWN_AI_KEY": "1"})
+    agent.check_own_key(agent.AgentSpec("copilot"), {})
+    with pytest.raises(agent.LLMError, match="claude"):
+        agent.check_own_key(agent.AgentSpec("copilot"), {"JOB_PIPELINE_OWN_AI_KEY": "1"})
