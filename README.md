@@ -427,14 +427,15 @@ before you pick companies in Setup the page asks you to. With no job titles answ
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
-determine the supported ranking keys. Until the resume and cover letter prompts are rewritten to
-write from your experiences, the uploaded resume (and optional cover-letter template) still
-become the sources for packets started from the page, together with your other Profile answers
+determine the supported ranking keys. Until the resume prompt is rewritten to write from your
+experiences, the uploaded resume (and optional cover-letter template) still become the sources for packets started from the page, together with your other Profile answers
 as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md`
-or `.txt` one is its content. Each letter follows your cover letter template. If you skipped it,
-one is drafted from your resume, fields and titles the first time a packet needs a letter, saved
-as `cover_letter.docx` beside your other uploads and shown on the summary, and used from then on
-(upload your own to replace it). An account's own `resume/` folder
+or `.txt` one is its content. Each cover letter is written from your experiences, picking the two
+or three that best fit the job (from your resume when no experiences are saved), and takes only
+its style from your cover letter upload: its layout, tone and length, never what it says. If you
+skipped the upload, a style template is drafted from your resume, fields and titles the first
+time a packet needs a letter, saved as `cover_letter.docx` beside your other uploads and shown on
+the summary, and used from then on (upload your own to replace it). An account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
 
@@ -597,7 +598,10 @@ posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (defaul
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with an
 uploaded resume, its uploads are used instead (see the setup survey above). The run says which
 source it used, and so does each packet's `notes.md`. A `cover_letter_template.<ext>` among the
-sources is the template every cover letter follows.
+sources is the template every cover letter follows. A packet built from the setup survey writes
+its letter with the `profile-cover-letter` prompt instead, from the experiences in its
+`setup-answers.json`, and reads the template as a style guide only; a letter prompt you name in
+`apply.letter_prompt` still wins, and essay answers (`--essays`) keep `cover-letter`.
 
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 

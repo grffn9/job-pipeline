@@ -81,7 +81,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
   which also drafts the skipped cover letter template once), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
-  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
+  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`; a survey
+  packet's letter uses `profile-cover-letter` via `apply.letter_prompt`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
 - Form fill (`apply --fill`): `applicant.py` loads the gitignored applicant profile, `fill.py`
