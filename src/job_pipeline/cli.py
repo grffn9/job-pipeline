@@ -30,6 +30,7 @@ from . import (
     manual,
     onboarding,
     posting,
+    progress,
     prompts,
     rank,
     router,
@@ -583,8 +584,10 @@ def cmd_from_survey(args) -> int:
 
 
 def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
-    """apply.build's keyword arguments, the same for every job."""
+    """apply.build's keyword arguments, the same for every job (and apply.revise's). With
+    --progress (a run the ui started), the build reports to that folder and asks there."""
     resume_dir = apply.resume_root(ROOT)
+    folder = getattr(args, "progress", None)
     return {
         "prefs": prefs,
         "applications": apply.applications_root(ROOT),
@@ -594,16 +597,49 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "runner": apply.Runner(apply.private_roots(ROOT)),
         "opts": apply.Options(
             spec,
-            interactive=args.interactive,
-            optional_letters=args.optional_letters,
-            force=args.force,
-            essays=args.essays,
+            interactive=getattr(args, "interactive", False),
+            optional_letters=getattr(args, "optional_letters", False),
+            force=getattr(args, "force", False),
+            essays=getattr(args, "essays", False),
             essays_only=getattr(args, "essays_only", False),
-            rebuild=args.rebuild,
+            rebuild=getattr(args, "rebuild", False),
             agent_fill=getattr(args, "agent_fill", False),
             timeout=args.timeout * 60,
+            progress=progress.FileProgress(Path(folder)) if folder else None,
         ),
     }
+
+
+def cmd_revise(args) -> int:
+    """Change one piece of a built packet (resume, cover letter or essay answers) as asked:
+    what the page's review starts."""
+    spec = agent.parse(args.llm, args.model)
+    setup = _apply_setup(args, _prefs(args), spec)
+    if setup["survey"] is None and not setup["resume_dir"].is_dir():
+        _print(f"error: {_no_resume(setup['resume_dir'])}")
+        return 2
+    with _open_db(args, create=False) as db:
+        try:
+            row = db.get(args.id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        try:
+            with agent.hangup_interrupts():
+                out = apply.revise(db, row, args.piece, args.request, **setup)
+        except KeyboardInterrupt:
+            _print("Stopped.")
+            return 130
+    reporter = setup["opts"].progress
+    if reporter is not None:
+        reporter.finished(row["id"], out.status, out.message)
+    if out.status != "revised":
+        _print(f"  ✗ {_label(row)}: {out.message}")
+        return 1
+    _print(f"Revised the {apply.REVISABLE[args.piece]} of {_label(row)}")
+    for flag in out.flags:
+        _print(f"  - {flag}")
+    return 0
 
 
 def cmd_apply(args) -> int:
@@ -832,12 +868,14 @@ def _run_plan(
     person: applicant.Applicant | None = None,
 ) -> int:
     applications = setup["applications"]
+    reporter = setup["opts"].progress or progress.Progress()
     counts: Counter[str] = Counter()
     filled = 0  # the fill's exit code
     for row, action, why in plan:
         entry = posting.lookup(sources, row["company"])
         if action == "skip":
             counts["skipped"] += 1
+            reporter.finished(row["id"], "skipped", why)
             _print(f"  - {_label(row)}: {why}")
             continue
         if action == "open":
@@ -855,6 +893,7 @@ def _run_plan(
             continue
         out = apply.build(db, row, entry, **setup)
         counts[out.status] += 1
+        reporter.finished(row["id"], out.status, out.message)
         _print(_outcome_line(row, out))
         if out.status == "built" and args.open:
             _open_packet(row, applications / out.packet)
@@ -1201,6 +1240,13 @@ def _ui_apply_args(args, db_path: Path, prefs: Path) -> list[str]:
     return out + ["--prefs", str(prefs)]
 
 
+def _ui_revise_args(args, db_path: Path, prefs: Path) -> list[str]:
+    """The flags each revision the page's review starts gets after its id, piece and request:
+    the apply flags that don't shape a build (no --essays or --optional-letters)."""
+    drop = ("--essays", "--optional-letters")
+    return [a for a in _ui_apply_args(args, db_path, prefs) if a not in drop]
+
+
 MAX_RUNS_VAR = "JOB_PIPELINE_MAX_RUNS"
 DAILY_APPLY_VAR = "JOB_PIPELINE_DAILY_APPLY_LIMIT"
 
@@ -1254,7 +1300,7 @@ def _with_flag(argv: list[str], flag: str, value: str) -> list[str]:
 def _on_own_key(run_args: list[str]) -> list[str]:
     """A ui run's arguments on the account's own key: its apply agent is claude, which signs in
     with that key (copilot would sign in as the server)."""
-    if not run_args or run_args[0] != "apply" or "--llm" not in run_args:
+    if not run_args or run_args[0] not in ("apply", "revise") or "--llm" not in run_args:
         return run_args
     spec = run_args[run_args.index("--llm") + 1]
     if agent.parse(spec).name == "claude":
@@ -1276,7 +1322,8 @@ def _ui_workspace(
     account: str = "",
 ) -> ui.Workspace:
     """One account's Workspace: its database, prefs, survey, packets and runs, every run
-    pointed at its own files. With its own AI key saved its runs and drafts use that key and
+    pointed at its own files. With its own AI key saved its runs, drafts, pulls and rescans
+    use that key and
     none of the server's AI, and keep their spend and pauses in its own ledger; else with ai
     they use the server's, and without either its scans classify with the regex prefilter
     alone and its pull has no AI agent find a board sources.yaml lacks (find_board does,
@@ -1309,7 +1356,8 @@ def _ui_workspace(
         return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
 
     def own_ai() -> router.Router | None:
-        """The AI the account's survey drafts use on its own key, or None for the server's."""
+        """The AI the account's survey drafts, pulls and rescans use on its own key, or None
+        for the server's."""
         if not credential.saved():
             return None
         return router.Router.load(ledger=own_ledger, own={accounts.KEY_VAR: credential.key()})
@@ -1324,12 +1372,16 @@ def _ui_workspace(
 
     def scan_for_survey(company: Company) -> Result:
         """One of the survey's companies scanned for its job titles and level, ranked by its
-        answers, as the ui ranks the job table."""
+        answers, as the ui ranks the job table. It classifies as the account's scan runs do:
+        on its own key (spending in its own ledger), else the server's AI, else the regex
+        prefilter alone."""
         answers = store.answers()
         prefs = onboarding.prefs_for_answers(
             prefs_file.load_prefs(paths.prefs), answers, store.commute()
         )
-        backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger()) if ai else None
+        backend = own_ai()
+        if backend is None and ai:
+            backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger())
         target = onboarding.target_for_answers(answers)
         return scan_company(company, backend, prefs, target=target)
 
@@ -1362,6 +1414,7 @@ def _ui_workspace(
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
         applications=paths.applications,
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
+        revise_args=_ui_revise_args(args, paths.db, paths.prefs),
         runs=ui.Runs(launch_from_ui, log_dir, slots=limits.slots, usage=usage),
         onboarding=store,
         pull=pull,
@@ -1685,6 +1738,12 @@ def _packet_flags(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _progress_flag(p: argparse.ArgumentParser) -> None:
+    """--progress DIR: where a run the ui started reports what it is doing and asks the
+    person its agent's questions (progress.py). Not for the terminal, so not in --help."""
+    p.add_argument("--progress", metavar="DIR", help=argparse.SUPPRESS)
+
+
 def _filters(p: argparse.ArgumentParser) -> None:
     p.add_argument("--company", help="company name contains this text")
     p.add_argument("--category", help="category contains this text, e.g. FDE")
@@ -1821,8 +1880,31 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--db", help=DB_HELP)
     a.add_argument("--prefs", help=PREFS_HELP)
     a.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
+    _progress_flag(a)
     _account_flag(a)
     a.set_defaults(func=cmd_apply)
+
+    rv = sub.add_parser(
+        "revise",
+        help="change one piece of a built packet (resume, letter or answers) as you ask",
+        description="Have the agent change a built packet's resume, cover letter or essay "
+        "answers as you ask, keeping the rest, and check it as a build does.",
+    )
+    rv.add_argument("id", type=int, metavar="ID", help="a job id with a built packet")
+    rv.add_argument("piece", choices=sorted(apply.REVISABLE), help="what to change")
+    rv.add_argument("--request", required=True, help="what to change, in your words")
+    rv.add_argument("--llm", default="claude", help="the agent: claude (default) or copilot")
+    rv.add_argument("--model", help="model for the agent")
+    rv.add_argument(
+        "--timeout", type=_minutes, default=30.0, metavar="MIN",
+        help="minutes the agent run may take (default 30)",
+    )  # fmt: skip
+    rv.add_argument("--db", help=DB_HELP)
+    rv.add_argument("--prefs", help=PREFS_HELP)
+    rv.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
+    _progress_flag(rv)
+    _account_flag(rv)
+    rv.set_defaults(func=cmd_revise)
 
     ad = sub.add_parser(
         "add",

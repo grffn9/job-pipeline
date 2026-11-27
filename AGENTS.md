@@ -42,10 +42,14 @@ and builds per-job application packets (tailored resume and cover letter) for th
   and scan processes at once across accounts, `ui.Slots`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference; Profile, Data
   (Download my data) and Sign out live in the profile picture's menu at the top right
-  (`wireMenu` in `app.js`); and Jobs, Companies, Runs and Data stay hidden until the profile
+  (`wireMenu` in `app.js`); and Jobs, Companies and Data stay hidden until the profile
   survey is complete (`lockTabs` in `app.js`, which loads them only once unlocked), and the
   server answers their routes 409 until then (`ui.SET_UP_GETS`/`SET_UP_POSTS`); a complete
-  profile is edited in place on the Profile page, never walked again.
+  profile is edited in place on the Profile page, never walked again. There is no Runs tab:
+  each run reports its step, each job's result and its agent's questions to a `--progress`
+  folder of its own (`progress.py`), the job's row shows them, its Answer questions dialog
+  answers them (`ui.Runs.answer`), and a built packet's Review dialog shows its pieces
+  (`ui.review_pieces`), queues `job-pipeline revise` runs and downloads them as one zip.
 - Companies tab: the list is the survey's companies answer, edited through
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
   notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
@@ -83,7 +87,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (with the experiences in setup-answers.json and only the files they list copied beside it),
   which also drafts the skipped cover letter template once; `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets, and
-  `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
+  person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
+  built packet as asked), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).

@@ -1504,6 +1504,26 @@ def test_set_order_numbers_the_listed_jobs_and_unplaces_the_rest(tmp_path):
         assert positions(db) == {a: 0, b: 0, c: 0}
 
 
+def test_set_order_keeps_the_places_of_the_jobs_it_is_told_to_keep(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        a, b, c = three_jobs(db)
+        db.add([make("Data Engineer")], "2026-11-14")
+        (d,) = {r["id"] for r in db.list()} - {a, b, c}
+        db.set_order([a, b, c])
+        db.set_order([d, c, a], keep=[b])  # b's company is hidden: the page left it out
+        assert positions(db) == {d: 1, b: 2, c: 3, a: 4}  # b still second
+        db.set_order([], keep=[b])  # nothing listed: back to rank order, kept jobs too
+        assert set(positions(db).values()) == {0}
+
+
+def test_set_order_keeps_an_unplaced_job_unplaced_and_lets_the_order_win(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        a, b, c = three_jobs(db)
+        db.set_order([a, b])
+        db.set_order([b, a], keep=[c, a])  # c has no place to keep; a is in the order
+        assert positions(db) == {b: 1, a: 2, c: 0}
+
+
 def test_set_order_with_a_job_that_is_not_there_changes_nothing(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         a, b, c = three_jobs(db)

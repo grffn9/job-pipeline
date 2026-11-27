@@ -39,6 +39,10 @@
 // "companies-load" reloads the list; `companies` in the output is the rows' keys, in order.
 // A view may be a list: one answer per request, the last again once they run out. setup
 // `confirm` is what window.confirm answers (false unless given).
+// Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
+// types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
+// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it. `opened` lists
+// the dialogs open at the end, `links` every shown link's href.
 "use strict";
 
 const vm = require("node:vm");
@@ -159,10 +163,10 @@ const accountButton = node("account-button");
 const accountMenu = node("account-menu");
 account.append(accountButton, accountMenu);
 const VIEW_BUTTONS = {
-  setup: "menu-profile", jobs: "tab-btn-jobs", companies: "tab-btn-companies", runs: "tab-btn-runs",
+  setup: "menu-profile", jobs: "tab-btn-jobs", companies: "tab-btn-companies",
   data: "menu-data",
 };
-const TAB_VIEWS = new Set(["jobs", "companies", "runs"]);
+const TAB_VIEWS = new Set(["jobs", "companies"]);
 const tabs = Object.entries(VIEW_BUTTONS).map(([name, id]) => {
   const b = node(id);
   b.tag = "button";
@@ -324,6 +328,20 @@ async function main() {
       for (const fn of pageListeners.click || []) fn({ target: item, preventDefault() {} });
     } else if (action.menuKey) {
       accountMenu.fire("keydown", { key: action.menuKey, target: accountMenu });
+    } else if (action === "poll") {
+      await window.jobPipeline.refreshRuns();
+    } else if (action === "skip-questions") {
+      node("questions-skip").fire("click");
+    } else if (action.answers) {
+      const boxes = [...node("questions-list").walk()].filter((n) => n.tag === "textarea");
+      boxes.forEach((box, i) => (box.value = action.answers[i] ?? ""));
+      node("questions-form").fire("submit");
+    } else if (action.tab) {
+      const tab = [...node("review-tabs").walk()].find((n) => n.tag === "button" && n.dataset.piece === action.tab);
+      tab.fire("click");
+    } else if (action.revise !== undefined) {
+      node("review-request").value = action.revise;
+      node("review-form").fire("submit");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
     } else if (action.dragRow) {
@@ -475,6 +493,8 @@ async function main() {
           .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
       ),
       cellRef: node("cell-ref").textContent,
+      opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
+      links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),

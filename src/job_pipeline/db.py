@@ -723,21 +723,30 @@ class JobDB:
         with self.write():
             self.set_fields(job_id, ai_rule=" ".join(str(rule or "").split()))
 
-    def set_order(self, ids: list[int]) -> None:
+    def set_order(self, ids: list[int], keep: Iterable[int] = ()) -> None:
         """Put the jobs in the order the person dragged them into: ids get positions 1, 2, …
-        and every other job none (0), so [] goes back to rank order. One write: a job listed
-        twice (DBError) or not there (JobNotFound) changes nothing."""
+        and every other job none (0), so [] goes back to rank order. Each placed job in keep
+        (one the page didn't show, say) keeps its place, and ids fill the other places in
+        order, then follow; an id listed wins over keep. [] still unplaces every job. One
+        write: a job listed twice (DBError) or not there (JobNotFound) changes nothing."""
         ids = list(ids)
         if len(set(ids)) != len(ids):
             raise DBError("A job is listed more than once in the order")
+        keep = set(keep) - set(ids) if ids else set()
         with self.write():
             have = {r[0] for r in self.conn.execute("SELECT id FROM jobs")}
             missing = [i for i in ids if i not in have]
             if missing:
                 raise JobNotFound(f"No job with id {missing[0]}")
+            placed = self.conn.execute(
+                "SELECT id FROM jobs WHERE position > 0 ORDER BY position, id"
+            ).fetchall()
+            rest = iter(ids)
+            order = [i if i in keep else next(rest, None) for (i,) in placed]
+            order = [i for i in order if i is not None] + list(rest)
             self.conn.execute("UPDATE jobs SET position = 0 WHERE position != 0")
             self.conn.executemany(
-                "UPDATE jobs SET position = ? WHERE id = ?", [(n, i) for n, i in enumerate(ids, 1)]
+                "UPDATE jobs SET position = ? WHERE id = ?", list(enumerate(order, 1))
             )
 
     def get(self, job_id: int) -> dict:
