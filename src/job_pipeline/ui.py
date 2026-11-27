@@ -42,6 +42,7 @@ from . import (
     culture,
     edits,
     from_survey,
+    pages,
     progress,
     rank,
     redact,
@@ -56,6 +57,7 @@ from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
+from .previews import Previews
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
@@ -213,10 +215,11 @@ PIECE_LABELS = {"resume": "Resume", "letter": "Cover letter", "answers": "Essay 
 UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 
-def review_pieces(folder: Path) -> list[dict]:
+def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text, undo}, text being what it
-    says and undo whether a revision kept the version it replaced, to put back."""
+    answers), each one the folder has: {piece, label, file, text, undo, pdf}, text being what
+    it says, undo whether a revision kept the version it replaced, to put back, and pdf the
+    name its PDF downloads as, for a .docx when pdf is set ("" otherwise)."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -231,8 +234,17 @@ def review_pieces(folder: Path) -> list[dict]:
         except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
             text = UNREADABLE
         undo = apply.earlier_version(folder, piece) is not None
-        found.append({"piece": piece, "label": label, "file": file, "text": text, "undo": undo})
+        pdf_name = pdf_file(file) if pdf and file.endswith(".docx") else ""
+        found.append(
+            {"piece": piece, "label": label, "file": file, "text": text, "undo": undo,
+             "pdf": pdf_name}
+        )  # fmt: skip
     return found
+
+
+def pdf_file(docx: str) -> str:
+    """The name a packet .docx's PDF downloads as."""
+    return f"{Path(docx).stem}.pdf"
 
 
 def review_checks(folder: Path) -> list[str]:
@@ -271,15 +283,16 @@ def has_account_data(rows: list[dict], survey_folder: Path, applications: Path) 
 def account_archive(
     rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path, out: BinaryIO
 ) -> None:
-    """Write to out a zip of one account's data: jobs.xlsx (its jobs, best first, as `export`
-    writes them), survey/ (its answers.json and uploads) and packets/<folder>/ (each packet's
-    files). out is a file, so an account with many packets isn't held in memory."""
+    """Write to out a zip of one account's data: jobs.xlsx (its jobs in the order it dragged
+    them into, else best first, as `export` writes them), survey/ (its answers.json and uploads)
+    and packets/<folder>/ (each packet's files). out is a file, so an account with many packets
+    isn't held in memory."""
     with (
         tempfile.TemporaryDirectory() as tmp,
         zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf,
     ):
         sheet = Path(tmp) / "jobs.xlsx"
-        xlsx_io.export(rank.rank_rows(rows, prefs), sheet, prefs)
+        xlsx_io.export(rank.in_your_order(rank.rank_rows(rows, prefs)), sheet, prefs)
         zf.write(sheet, "jobs.xlsx")
         for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")
@@ -823,8 +836,19 @@ class CompanyScans:
 
 
 # How a company stands, by the word company_rows gives: busy first, then how its last scan went.
-COMPANY_STATES = ("unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned")
+COMPANY_STATES = (
+    "unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned", "unlisted",
+)  # fmt: skip
 _SCAN_STATUS = {"done": "scanned", "skipped": "no_board", "failed": "failed"}
+
+
+def _job_counts(jobs: list[dict]) -> dict:
+    dates = [str(r["scan_date"]) for r in jobs if r.get("scan_date")]
+    return {
+        "jobs": len(jobs),
+        "new_jobs": sum(r.get("status") == "new" for r in jobs),
+        "last_found": max(dates) if dates else None,
+    }
 
 
 def company_rows(
@@ -835,7 +859,9 @@ def company_rows(
     stored jobs (jobs, new_jobs, last_found: the latest day one was found) and how it stands:
     status, one of COMPANY_STATES, with the last scan's message, source and scanned_at. book is
     CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
-    scanning ("queued" | "running"), each keyed by db.norm of the name."""
+    scanning ("queued" | "running"), each keyed by db.norm of the name. Companies that have
+    stored jobs but aren't on the list follow the listed ones, by name, with listed False and
+    status "unlisted": their jobs show on Jobs, and the page offers to add them."""
     found: dict[str, list[dict]] = {}
     for row in rows:
         found.setdefault(norm(row.get("company")), []).append(row)
@@ -845,7 +871,6 @@ def company_rows(
         entry = book.get(key) or {}
         scan = entry.get("scan") if isinstance(entry.get("scan"), dict) else {}
         jobs = found.get(key, [])
-        dates = [str(r["scan_date"]) for r in jobs if r.get("scan_date")]
         if not c.get("selected"):
             status = "unchecked"
         elif key in busy:
@@ -857,20 +882,43 @@ def company_rows(
         out.append(
             {
                 "name": str(c.get("name") or ""),
+                "listed": True,
                 "selected": bool(c.get("selected")),
                 "custom": bool(c.get("custom")),
                 "type": str(c.get("type") or ""),
                 "why": str(c.get("why") or ""),
                 "careers": str(c.get("careers") or ""),
                 "notes": str(entry.get("notes") or ""),
-                "jobs": len(jobs),
-                "new_jobs": sum(r.get("status") == "new" for r in jobs),
-                "last_found": max(dates) if dates else None,
                 "status": status,
                 "message": str(scan.get("message") or ""),
                 "source": scan.get("source") or None,
                 "scanned_at": scan.get("at"),
             }
+            | _job_counts(jobs)
+        )
+    listed_keys = {norm(c.get("name")) for c in companies}
+    unlisted_names: dict[str, str] = {}
+    for row in rows:
+        key = norm(row.get("company"))
+        if key and key not in listed_keys:
+            unlisted_names.setdefault(key, " ".join(str(row["company"]).split()))
+    for key, name in sorted(unlisted_names.items(), key=lambda kv: kv[1].casefold()):
+        out.append(
+            {
+                "name": name,
+                "listed": False,
+                "selected": False,
+                "custom": False,
+                "type": "",
+                "why": "",
+                "careers": "",
+                "notes": str((book.get(key) or {}).get("notes") or ""),
+                "status": "unlisted",
+                "message": "",
+                "source": None,
+                "scanned_at": None,
+            }
+            | _job_counts(found[key])
         )
     return out
 
@@ -889,6 +937,11 @@ NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
 REVIEW_ZIP = "packet.zip"
+REVIEW_PDF_ZIP = "packet-with-pdfs.zip"  # its pieces and each .docx's PDF
+# + job id + "/" + RENDER + piece: render that .docx's PDF (cached); + "/" + piece + ".pdf": it
+RENDER = "pdf/"
+NO_PDF = "This server can't make PDFs, so the review shows each document's text"
+PDF_FAILED = "Couldn't make the PDF"
 MAX_REQUEST = 2000  # characters of what the person asks a revision to change
 EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archive)
 SEND_CHUNK = 64 * 1024  # bytes of a file written to the browser at a time (_send_file)
@@ -921,6 +974,8 @@ CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
+# A review's PDF, which the page shows in a frame of its own: only this site may frame it.
+PDF_CSP = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 
 
 def _in_thread(work: Callable[[], None]) -> None:
@@ -960,6 +1015,8 @@ class Workspace:
     book: CompanyBook | None = None
     # Rescans of one company at a time from the Companies tab; None: this server can't.
     company_scans: CompanyScans | None = None
+    # The review's PDF of each packet .docx, cached outside its packets; None: no PDFs.
+    previews: Previews | None = None
 
     def __post_init__(self) -> None:
         if self.book is None:
@@ -1635,6 +1692,18 @@ class Handler(BaseHTTPRequestHandler):
                 return c
         raise _Refused(HTTPStatus.NOT_FOUND, f"{name} isn't one of your companies")
 
+    def _known(self, name: str) -> tuple[str, bool]:
+        """A company's name as the list has it (listed=True), else as its stored jobs do
+        (listed=False); refused when it is neither."""
+        try:
+            return str(self._listed(name)["name"]), True
+        except _Refused:
+            rows, _ = self._stored()
+            for row in rows:
+                if norm(row.get("company")) == norm(name):
+                    return " ".join(str(row["company"]).split()), False
+            raise
+
     def _change_companies(self, name: str, change: Callable[[dict], dict | None]) -> None:
         """Change (or, when change gives None, drop) one listed company's survey entry."""
         self._listed(name)
@@ -1692,28 +1761,30 @@ class Handler(BaseHTTPRequestHandler):
         notes = body.get("notes")
         if not isinstance(notes, str):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "notes": text}')
-        listed = self._listed(name)
-        self._ws().book.save_notes(str(listed["name"]), notes)
+        known, _ = self._known(name)
+        self._ws().book.save_notes(known, notes)
         return self._companies()
 
     def _remove_company(self, body) -> dict:
         """Take a company off the list for good: its notes and scan record go, and so do its
         jobs that are still untouched (JobDB.remove_company); those you moved on stay. The
-        list is changed first, so a removal the survey refuses deletes nothing."""
+        list is changed first, so a removal the survey refuses deletes nothing. A company
+        that is only in your stored jobs has no list entry to drop."""
         name = self._name(body)
-        listed = str(self._listed(name)["name"])
-        self._change_companies(name, lambda c: None)
+        known, listed = self._known(name)
+        if listed:
+            self._change_companies(name, lambda c: None)
         ws = self._ws()
-        ws.book.forget(listed)
+        ws.book.forget(known)
         deleted = kept = 0
         try:
             with ws.open_db() as db:
                 if ws.backups is not None:
                     db.backup_dir = ws.backups / date.today().isoformat() / "backup"
-                deleted, kept = db.remove_company(listed)
+                deleted, kept = db.remove_company(known)
         except NoDatabase:
             pass  # no jobs to delete
-        return self._companies() | {"removed": listed, "deleted_jobs": deleted, "kept_jobs": kept}
+        return self._companies() | {"removed": known, "deleted_jobs": deleted, "kept_jobs": kept}
 
     def _rescan(self, body) -> dict:
         """Queue a rescan of each ticked company named: {"names": [companies]}."""
@@ -1781,22 +1852,50 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
     def _review(self, rest: str) -> None:
-        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text, the
-        checks notes.md lists, its files); REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one
-        zip, to submit."""
+        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text and
+        PDF name, whether this server makes PDFs, the checks notes.md lists, its files);
+        REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one zip, to submit (REVIEW_PDF_ZIP: with
+        each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF;
+        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download."""
         job_id, _, what = rest.partition("/")
-        if not job_id.isdigit() or not _is_id(int(job_id)) or what not in ("", REVIEW_ZIP):
+        piece_pdf = what.removeprefix(RENDER) if what.startswith(RENDER) else ""
+        piece_pdf = piece_pdf or (what.removesuffix(".pdf") if what.endswith(".pdf") else "")
+        known = what in ("", REVIEW_ZIP, REVIEW_PDF_ZIP) or piece_pdf in PIECE_LABELS
+        if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
         row, folder = self._packet(int(job_id))
-        pieces = review_pieces(folder)
-        if what == REVIEW_ZIP:
+        previews = self._ws().previews
+        can_pdf = previews is not None and previews.available()
+        pieces = review_pieces(folder, pdf=can_pdf)
+        if what in (REVIEW_ZIP, REVIEW_PDF_ZIP):
+            if what == REVIEW_PDF_ZIP and not can_pdf:
+                raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
+            pdfs = [p for p in pieces if p["pdf"]] if what == REVIEW_PDF_ZIP else []
             with tempfile.TemporaryFile() as archive:
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
                     for piece in pieces:
                         zf.write(folder / piece["file"], piece["file"])
+                    for piece in pdfs:
+                        zf.write(self._pdf(folder, piece), piece["pdf"])
                 self._send_file(
                     archive, "application/zip",
                     disposition=f'attachment; filename="{quote(folder.name)}.zip"',
+                )  # fmt: skip
+            return
+        if piece_pdf:
+            piece = next((p for p in pieces if p["piece"] == piece_pdf), None)
+            if piece is None or not piece["file"].endswith(".docx"):
+                raise _Refused(HTTPStatus.NOT_FOUND, "this packet has no such document")
+            if not piece["pdf"]:
+                raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
+            pdf = self._pdf(folder, piece)
+            if what.startswith(RENDER):
+                self._json({"pdf": piece["pdf"]})
+                return
+            with pdf.open("rb") as body:
+                self._send_file(
+                    body, "application/pdf",
+                    disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
         url = str(row.get("url") or "").strip()
@@ -1808,10 +1907,28 @@ class Handler(BaseHTTPRequestHandler):
                 "status": row.get("status") or "",
                 "url": url if apply.is_web_link(url) else "",
                 "checks": review_checks(folder),
+                "pdf": can_pdf,
                 "pieces": pieces,
                 "files": packet_files(folder),
             }
         )
+
+    def _pdf(self, folder: Path, piece: dict) -> Path:
+        """The cached PDF of one of folder's review pieces, rendered first if this version of
+        it has none yet. Refused (503) when no exporter renders it; the page then keeps the
+        text preview and says why, its reason cut of server paths (the log has it whole)."""
+        previews = self._ws().previews
+        if previews is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
+        try:
+            return previews.pdf(folder / piece["file"])
+        except pages.Unavailable:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF) from None
+        except pages.ExportError as e:
+            logging.getLogger(__name__).warning("%s: %s", piece["file"], e)
+            raise _Refused(
+                HTTPStatus.SERVICE_UNAVAILABLE, f"{PDF_FAILED}: {redact.paths(str(e))}"
+            ) from None
 
     def _revise(self, body) -> dict:
         """POST /api/review/revise {"id", "piece": resume|letter|answers, "request"}: queue a
@@ -2044,19 +2161,21 @@ class Handler(BaseHTTPRequestHandler):
         self._start(status, kind, len(body), disposition)
         self.wfile.write(body)
 
-    def _send_file(self, body: BinaryIO, kind: str, disposition: str = "") -> None:
+    def _send_file(self, body: BinaryIO, kind: str, disposition: str = "", csp: str = CSP) -> None:
         """Send the whole of an open file, a chunk at a time, from its start. A browser that
         hangs up partway (or a failed read) only ends this connection: the headers have gone,
         so no error answer can follow them."""
         size = body.seek(0, os.SEEK_END)
         body.seek(0)
-        self._start(HTTPStatus.OK, kind, size, disposition)
+        self._start(HTTPStatus.OK, kind, size, disposition, csp)
         try:
             shutil.copyfileobj(body, self.wfile, SEND_CHUNK)
         except OSError:  # ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ...
             self.close_connection = True
 
-    def _start(self, status: HTTPStatus, kind: str, length: int, disposition: str) -> None:
+    def _start(
+        self, status: HTTPStatus, kind: str, length: int, disposition: str, csp: str = CSP
+    ) -> None:
         """The status line and headers of an answer of length bytes."""
         self.send_response(status)
         self.send_header("Content-Type", kind)
@@ -2064,7 +2183,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", disposition)
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         cookie = getattr(self, "_set_cookie", None)

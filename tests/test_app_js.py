@@ -364,6 +364,68 @@ def test_the_review_says_while_the_ai_revises_a_piece():
     assert "Revising your resume…" in shown["text"]
 
 
+# --- the review's PDFs, where the server can make them ---
+
+
+def pdf_views():
+    out = review_views()
+    pieces = [p | {"pdf": p["file"].replace(".docx", ".pdf")} for p in REVIEW["pieces"]]
+    out["/api/review/12"] = REVIEW | {"pdf": True, "pieces": pieces}
+    out["/api/review/12/pdf/resume"] = {"pdf": "12_Acme_Resume.pdf"}
+    out["/api/review/12/pdf/letter"] = {"pdf": "12_Acme_Cover_Letter.pdf"}
+    return out
+
+
+def test_the_review_shows_each_document_as_its_rendered_pdf():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    assert "/api/review/12/pdf/resume" in [c["path"] for c in shown["calls"]]
+    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert "Jane Doe" not in shown["text"]  # the pages, not the text
+    assert "/api/review/12/resume.pdf" in shown["links"]  # Download 12_Acme_Resume.pdf
+    assert "Download 12_Acme_Resume.pdf" in shown["text"]
+    assert "/api/packet/12/12_Acme_Resume.docx" in shown["links"]  # the .docx still downloads
+
+
+def test_the_review_renders_each_documents_pdf_when_it_is_shown():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["frames"] == ["/api/review/12/letter.pdf"]
+    renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
+
+
+def test_download_for_submission_includes_the_pdfs_unless_unticked():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    assert "/api/review/12/packet-with-pdfs.zip" in shown["links"]
+    assert "/api/review/12/packet.zip" not in shown["links"]
+    shown = run_page(
+        pdf_views(), actions=[{"click": "review", "id": 12}, {"uncheck": "review-with-pdfs"}]
+    )
+    assert "/api/review/12/packet.zip" in shown["links"]
+    assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+
+
+def test_a_server_without_pdfs_shows_the_text_and_says_why():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["frames"] == []
+    assert "Jane Doe" in shown["text"]
+    assert any("isn't available on this server" in s for s in shown["text"])
+    assert not [c for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert not [link for link in shown["links"] if link.endswith(".pdf")]
+
+
+def test_a_pdf_that_fails_to_render_falls_back_to_the_text():
+    shown = run_page(
+        pdf_views(),
+        failing={"/api/review/12/pdf/resume": "Couldn't make the PDF: Word crashed"},
+        actions=[{"click": "review", "id": 12}],
+    )
+    assert shown["frames"] == []
+    assert "Jane Doe" in shown["text"]
+    assert any("Couldn't make the PDF: Word crashed" in s for s in shown["text"])
+    assert "/api/review/12/resume.pdf" not in shown["links"]
+    assert shown["banner"] == ""  # said in the review, not over the page
+
+
 def undo_views(runs=None, failing=False):
     """The review of #12, whose resume a revision changed (an earlier version to put back)."""
     out = review_views(runs=runs)
@@ -631,6 +693,113 @@ def test_cancel_leaves_the_materials_as_they_were():
     assert "Resume" in shown["text"]
 
 
+def test_clicking_outside_the_open_checklist_closes_it_and_saves():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[
+            {"multi": "materials", "id": 12, "press": "none", "pick": {"Portfolio": "required"}},
+            "outside-click",
+        ],
+    )
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+    assert "Resume, Portfolio" in shown["text"]
+
+
+def test_clicking_outside_an_unchanged_checklist_closes_it_without_saving():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")]),
+        actions=[{"multi": "materials", "id": 12, "press": "none"}, "outside-click"],
+    )
+    assert shown["multiOpen"] is False
+    assert updates(shown) == []
+
+
+def test_tabbing_out_of_the_checklist_closes_it_and_saves_without_stealing_focus():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[{"multi": "materials", "id": 12, "press": "blur-to-search",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+    assert shown["focused"] == "search"
+
+
+def test_blurring_outside_with_no_target_closes_the_checklist_and_saves():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[{"multi": "materials", "id": 12, "press": "blur-outside",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+
+
+def test_tabbing_or_clicking_inside_the_checklist_keeps_it_open():
+    for press in ("blur-inside", "click-inside"):
+        shown = run_page(
+            edit_views([job(12, materials="Resume")]),
+            actions=[{"multi": "materials", "id": 12, "press": press,
+                      "pick": {"Portfolio": "required"}}],
+        )  # fmt: skip
+        assert shown["multiOpen"] is True, press
+        assert updates(shown) == [], press
+
+
+def test_clicking_cancel_when_button_does_not_take_focus_still_cancels():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")]),
+        actions=[{"multi": "materials", "id": 12, "press": "safari-cancel",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == []
+
+
+def test_double_clicking_another_cell_saves_an_open_checklist():
+    views_ = edit_views(
+        [job(12, materials="Resume"), job(14, notes="")], saved(materials="Resume, Portfolio")
+    )
+    views_["/api/update"] = [
+        {"ok": True, "id": 12, "job": saved(materials="Resume, Portfolio")},
+        {"ok": True, "id": 14, "job": saved(notes="call Jane")},
+    ]
+    shown = run_page(
+        views_,
+        actions=[
+            {"multi": "materials", "id": 12, "press": "none", "pick": {"Portfolio": "required"}},
+            {"edit": "notes", "id": 14, "value": "call Jane"},
+        ],
+    )
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [
+        {"id": 12, "materials": ["Resume", "Portfolio"]},
+        {"id": 14, "notes": "call Jane"},
+    ]
+
+
+@pytest.mark.parametrize("press", ["Enter", "Enter-optional"])
+def test_enter_on_a_focused_checkbox_saves_the_checklist(press):
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[{"multi": "materials", "id": 12, "press": press,
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+
+
+def test_enter_on_the_cancel_button_does_not_save_the_checklist():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")]),
+        actions=[{"multi": "materials", "id": 12, "press": "Enter-cancel",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == []
+
+
 # --- what shows before the profile is set up ---
 
 
@@ -860,7 +1029,8 @@ def test_a_moved_column_keeps_its_cells():
 
 def firm(name: str, status: str = "scanned", **extra) -> dict:
     return {
-        "name": name, "selected": status != "unchecked", "custom": False, "type": "startup",
+        "name": name, "listed": status != "unlisted",
+        "selected": status not in ("unchecked", "unlisted"), "custom": False, "type": "startup",
         "why": f"{name} builds robots", "careers": "", "notes": "", "jobs": 3, "new_jobs": 2,
         "last_found": "2026-11-20", "status": status, "message": "", "source": None,
         "scanned_at": None,
@@ -982,6 +1152,31 @@ def test_adding_a_company_lists_it_and_says_it_is_being_scanned():
     ]
     assert shown["companies"] == ["acme", "globex"]
     assert any("Added Globex: scanning it for jobs now" in s for s in shown["text"])
+
+
+def test_an_unlisted_company_shows_not_on_your_list_and_can_be_added_or_removed():
+    unlisted = firm("Beta", "unlisted", type="", why="")
+    shown = run_page(
+        company_views([unlisted]),
+        actions=[{"company": "Beta", "do": "remove"}],
+    )
+    assert "Not on your list" in shown["text"]
+    assert "Add to list" in shown["text"]
+    assert "Delete its untouched jobs and notes" in shown["text"]
+    assert "Tick to scan it and show its jobs" not in shown["text"]
+    assert "1 company · 0 checked" in shown["text"]
+    assert shown["confirms"] and "Remove Beta?" in shown["confirms"][0]
+    assert "from your companies" not in shown["confirms"][0]
+
+    after_add = {"companies": [firm("Beta", "queued", custom=True)], "added": True,
+                 "queued": ["Beta"]}  # fmt: skip
+    added = run_page(
+        company_views([unlisted], add=after_add),
+        actions=[{"company": "Beta", "do": "add-to-list"}],
+    )
+    assert company_calls(added, "add") == [{"name": "Beta"}]
+    assert any("Added Beta: scanning it for jobs now" in s for s in added["text"])
+    assert "1 company · 1 checked" in added["text"]
 
 
 def test_a_finished_rescan_reloads_the_jobs():

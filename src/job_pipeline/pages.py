@@ -1,4 +1,5 @@
-"""Render a packet's .docx to PDF and count its pages, for apply's one-page check.
+"""Render a packet's .docx to PDF and count its pages, for apply's one-page check and the
+ui review's PDF previews (previews.py keeps those).
 
 job-pipeline does this itself, after the agent's run, rather than leaving it to the agent: the
 agent's shell then needs no PowerShell or LibreOffice (both run anything), and LibreOffice
@@ -159,10 +160,15 @@ def _end_word(pidfile: Path) -> None:
         pass
 
 
+def _word_shell() -> str | None:
+    """The PowerShell Word's export runs in: on Windows only."""
+    return (shutil.which("powershell") or shutil.which("pwsh")) if WINDOWS else None
+
+
 def word(docx: Path, out: Path) -> Path:
     """Export with Microsoft Word on Windows. A Word that hangs past EXPORT_WAIT is ended by
     PID: it isn't in PowerShell's process tree, so ending PowerShell can't end it."""
-    shell = (shutil.which("powershell") or shutil.which("pwsh")) if WINDOWS else None
+    shell = _word_shell()
     if not shell:
         raise Unavailable("Word export runs only on Windows")
     pdf = out / f"{docx.stem}.pdf"
@@ -183,6 +189,18 @@ def word(docx: Path, out: Path) -> Path:
 
 # Tried in order; tests replace it (see tests/conftest.py) so none ever runs.
 EXPORTERS: dict[str, Exporter] = {"LibreOffice": libreoffice, "Word": word}
+# How each real exporter says, without rendering anything, whether it could run here. Word
+# may still turn out not to be installed: its export then fails with an ExportError.
+INSTALLED: dict[Exporter, Callable[[], bool]] = {
+    libreoffice: lambda: _soffice() is not None,
+    word: lambda: _word_shell() is not None,
+}
+
+
+def available(exporters: Mapping[str, Exporter] | None = None) -> bool:
+    """Whether any exporter could render here (an exporter with no check, a stand-in, can)."""
+    exporters = EXPORTERS if exporters is None else exporters
+    return any(INSTALLED.get(export, lambda: True)() for export in exporters.values())
 
 
 def pdf_pages(pdf: Path) -> int:
@@ -195,6 +213,15 @@ def pdf_pages(pdf: Path) -> int:
 def count(docx: Path, exporters: Mapping[str, Exporter] | None = None) -> Rendered:
     """docx's page count, from the first exporter that renders a copy of it. Unavailable when
     none is installed; ExportError, with each one's reason, when every installed one fails."""
+    return render(docx, None, exporters)
+
+
+def render(
+    docx: Path, keep: Path | None, exporters: Mapping[str, Exporter] | None = None
+) -> Rendered:
+    """Render a copy of docx with the first exporter that can, as count does, and copy its
+    PDF to keep (when given) before its temp folder goes. Nothing is written to keep when
+    no exporter renders it."""
     exporters = EXPORTERS if exporters is None else exporters
     failed = []
     for name, export in exporters.items():
@@ -207,7 +234,11 @@ def count(docx: Path, exporters: Mapping[str, Exporter] | None = None) -> Render
             out = work / "out"
             out.mkdir()
             try:
-                return Rendered(pdf_pages(export(copy, out)), name)
+                pdf = export(copy, out)
+                rendered = Rendered(pdf_pages(pdf), name)
+                if keep is not None:
+                    shutil.copyfile(pdf, keep)
+                return rendered
             except Unavailable:
                 continue
             except ExportError as e:

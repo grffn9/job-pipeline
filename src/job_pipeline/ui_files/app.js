@@ -732,7 +732,7 @@ function editCell(cell, td = cellElement(cell)) {
   if (!job || !col || !td || !col.edit) return;
   if (editing && editing.id === job.id && editing.key === col.key) return;
   if (editing && editing.multi) {
-    editing.finish(false); // a checklist has no blur to close it: leave it unsaved
+    editing.finish(true);
     td = cellElement(cell);
   }
   const editor = { choice: choiceEditor, multi: materialsEditor }[col.edit.kind] || textEditor;
@@ -740,12 +740,14 @@ function editCell(cell, td = cellElement(cell)) {
 }
 
 // Puts node in td as its cell's editor. finish(save) closes it, saving value() unless that is
-// undefined (nothing changed), and moves the arrow keys back to the table.
-function openEditor(job, col, td, node, value) {
+// undefined (nothing changed), and moves the arrow keys back to the table unless focus already
+// moved elsewhere.
+function openEditor(job, col, td, node, value, onClose) {
   let finished = false;
   const close = () => {
     finished = true;
     if (editing && editing.node === node) editing = null;
+    if (onClose) onClose();
   };
   const finish = async (save) => {
     if (finished) return;
@@ -758,7 +760,14 @@ function openEditor(job, col, td, node, value) {
     } else {
       renderGrid();
     }
-    $("#grid-wrap").focus(); // the arrow keys move from this cell again
+    if (
+      !editing &&
+      (!document.activeElement ||
+        document.activeElement === document.body ||
+        node.contains(document.activeElement))
+    ) {
+      $("#grid-wrap").focus(); // the arrow keys move from this cell again
+    }
   };
   editing = { id: job.id, key: col.key, node, close, finish };
   td.replaceChildren(node);
@@ -871,20 +880,51 @@ function materialsEditor(job, col, td) {
     rows.map((r) => r.line),
     el("div", { class: "multi-actions" }, save, cancel),
   );
-  const finish = openEditor(job, col, td, node, () => {
-    const now = value();
-    return JSON.stringify(now) === before ? undefined : now;
-  });
+  let pointerInside = false;
+  const onMousedown = () => {
+    pointerInside = true;
+  };
+  const onMouseup = () => {
+    pointerInside = false;
+  };
+  const onOutsideClick = (e) => {
+    if (!node.contains(e.target)) finish(true);
+  };
+  const finish = openEditor(
+    job,
+    col,
+    td,
+    node,
+    () => {
+      const now = value();
+      return JSON.stringify(now) === before ? undefined : now;
+    },
+    () => {
+      document.removeEventListener("click", onOutsideClick);
+      document.removeEventListener("mouseup", onMouseup);
+    },
+  );
   editing.multi = true;
   td.classList.add("multi-open"); // the cell grows to show the list
   save.addEventListener("click", () => finish(true));
   cancel.addEventListener("click", () => finish(false));
+  node.addEventListener("mousedown", onMousedown);
   node.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       finish(false);
+    } else if (e.key === "Enter" && e.target.getAttribute("type") === "checkbox") {
+      e.preventDefault();
+      finish(true);
     }
   });
+  // Moving focus within the checklist (Tab between boxes/buttons, or a click inside) keeps it
+  // open; tabbing out or clicking elsewhere closes and saves, as text cells do on blur.
+  node.addEventListener("focusout", (e) => {
+    if (!redrawing && !pointerInside && !node.contains(e.relatedTarget)) finish(true);
+  });
+  document.addEventListener("mouseup", onMouseup);
+  document.addEventListener("click", onOutsideClick);
   if (rows.length) rows[0].box.focus();
 }
 
@@ -1145,7 +1185,10 @@ async function sendAnswers(skip) {
 async function openReview(job) {
   try {
     const data = await api(`/api/review/${job.id}`);
-    state.review = { id: job.id, data, piece: data.pieces.length ? data.pieces[0].piece : null };
+    // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed});
+    // withPdfs: whether Download for submission includes them
+    const piece = data.pieces.length ? data.pieces[0].piece : null;
+    state.review = { id: job.id, data, piece, pdfs: {}, withPdfs: true };
     $("#review-request").value = "";
     $("#review-error").hidden = true;
     renderReview();
@@ -1162,6 +1205,7 @@ async function reloadReview() {
     const data = await api(`/api/review/${r.id}`);
     if (state.review !== r) return; // closed or another opened meanwhile
     r.data = data;
+    r.pdfs = {}; // a revision may have changed a document: its PDF is made again
     if (!data.pieces.some((p) => p.piece === r.piece)) r.piece = data.pieces.length ? data.pieces[0].piece : null;
     renderReview();
   } catch (e) {
@@ -1197,11 +1241,19 @@ function renderReview() {
     ),
   );
   const piece = data.pieces.find((p) => p.piece === r.piece);
-  $("#review-preview").replaceChildren(
-    ...(piece
-      ? piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))
-      : [el("p", { class: "muted", text: "This packet has no documents to review yet." })]),
+  const pdf = reviewPdf(r, piece);
+  const preview = $("#review-preview");
+  preview.className = pdf && pdf.state === "ready" ? "review-preview pdf" : "review-preview";
+  preview.replaceChildren(
+    ...(!piece
+      ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
+      : pdf && pdf.state === "ready"
+        ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece), title: `${piece.label} (PDF)` })]
+        : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
   );
+  const note = $("#review-pdf-note");
+  note.textContent = pdfNote(data, piece, pdf);
+  note.hidden = !note.textContent;
   const file = $("#review-file");
   file.hidden = !piece;
   if (piece) {
@@ -1209,12 +1261,61 @@ function renderReview() {
     file.setAttribute("download", piece.file);
     file.textContent = `Download ${piece.file}`;
   }
+  const pdfLink = $("#review-pdf");
+  pdfLink.hidden = !pdf || pdf.state === "failed";
+  if (!pdfLink.hidden) {
+    pdfLink.setAttribute("href", pdfPath(data.id, piece));
+    pdfLink.setAttribute("download", piece.pdf);
+    pdfLink.textContent = `Download ${piece.pdf}`;
+  }
+  const withPdfs = $("#review-with-pdfs");
+  withPdfs.checked = r.withPdfs;
+  $("#review-with-pdfs-label").hidden = !data.pdf;
+  const zip = data.pdf && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
+  $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
   $("#review-undo").hidden = !(piece && piece.undo);
-  $("#review-zip").setAttribute("href", `/api/review/${data.id}/packet.zip`);
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
   renderReviewBusy();
+}
+
+// A document's PDF, where the server makes them: the server renders it (outside the agent,
+// once per version of the file) the first time it is shown, and the review shows the pages
+// once it's ready, its text until then or if it can't be made. null for a piece with no PDF.
+function reviewPdf(r, piece) {
+  if (!r.data.pdf || !piece || !piece.pdf) return null;
+  if (!r.pdfs[piece.piece]) {
+    r.pdfs[piece.piece] = { state: "rendering" };
+    renderPdf(r, piece.piece);
+  }
+  return r.pdfs[piece.piece];
+}
+
+async function renderPdf(r, piece) {
+  const pdfs = r.pdfs;
+  let done;
+  try {
+    await api(`/api/review/${r.id}/pdf/${piece}`);
+    done = { state: "ready" };
+  } catch (e) {
+    done = { state: "failed", message: e.message };
+  }
+  if (r.pdfs !== pdfs) return; // reloaded meanwhile: the new version renders on its own
+  pdfs[piece] = done;
+  if (state.review === r && r.piece === piece) renderReview();
+}
+
+function pdfPath(id, piece) {
+  return `/api/review/${id}/${piece.piece}.pdf`;
+}
+
+function pdfNote(data, piece, pdf) {
+  if (!piece || !piece.file.endsWith(".docx")) return "";
+  if (!data.pdf) return "A PDF preview isn't available on this server, so this is the document's text.";
+  if (pdf.state === "rendering") return "Making the PDF… this is the document's text until it's ready.";
+  if (pdf.state === "failed") return `${pdf.message}. This is the document's text.`;
+  return "";
 }
 
 // While a run is working on the packet open for review (a revision, say), the review says
@@ -1362,6 +1463,7 @@ async function addJob(event) {
     });
     closeAddJobDialog();
     await loadJobs();
+    loadCompanies();
     toast(job.added ? `Added #${job.job.id}` : `#${job.job.id} was already in your jobs`);
   } catch (e) {
     error.textContent = `Couldn't add this job: ${e.message}`;
@@ -1551,6 +1653,7 @@ const COMPANY_STATUS = {
   no_board: ["No job board", "skipped"],
   failed: ["Scan failed", "failed"],
   not_scanned: ["Not scanned yet", "idle"],
+  unlisted: ["Not on your list", "idle"],
 };
 const COMPANY_BUSY = new Set(["queued", "scanning"]);
 
@@ -1568,6 +1671,7 @@ function companyDetail(c) {
   const what =
     c.message ||
     (c.status === "unchecked" ? "skipped in scans; its jobs are hidden from Jobs" : "") ||
+    (c.status === "unlisted" ? "found in your jobs; add it to scan it" : "") ||
     (c.status === "scanned" && !c.scanned_at && c.last_found ? `jobs found ${c.last_found}` : "");
   return [what, when].filter(Boolean).join(" · ");
 }
@@ -1616,6 +1720,22 @@ function companyRow(c) {
   });
   notes.value = c.notes || "";
   const buttons = [];
+  if (c.listed === false) {
+    buttons.push(
+      el("button", {
+        type: "button",
+        class: "add-to-list",
+        title: "Add it to your companies, checked, and scan it",
+        text: "Add to list",
+        onclick: () =>
+          companyChange("/api/companies/add", { name: c.name }, (d) =>
+            d.added
+              ? `Added ${c.name}` + (d.queued && d.queued.length ? ": scanning it for jobs now" : "")
+              : `${c.name} was already listed: it is checked now`,
+          ),
+      }),
+    );
+  }
   if (c.selected && state.canRescan) {
     buttons.push(
       el("button", {
@@ -1632,28 +1752,30 @@ function companyRow(c) {
     el("button", {
       type: "button",
       class: "remove",
-      title: "Take it off your companies for good",
+      title: c.listed === false ? "Delete its untouched jobs and notes" : "Take it off your companies for good",
       text: "Remove",
       onclick: () => removeCompany(c),
     }),
   );
   return el(
     "tr",
-    { "data-company": companyKey(c.name), class: c.selected ? undefined : "dim" },
+    { "data-company": companyKey(c.name), class: c.selected || c.listed === false ? undefined : "dim" },
     el(
       "td",
       { class: "center" },
-      el("input", {
-        type: "checkbox",
-        checked: c.selected,
-        "aria-label": `Scan ${c.name} and show its jobs`,
-        title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
-        onchange: (e) => {
-          const on = e.target.checked;
-          const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
-          companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
-        },
-      }),
+      c.listed === false
+        ? null
+        : el("input", {
+            type: "checkbox",
+            checked: c.selected,
+            "aria-label": `Scan ${c.name} and show its jobs`,
+            title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
+            onchange: (e) => {
+              const on = e.target.checked;
+              const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
+              companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
+            },
+          }),
     ),
     el("td", { class: "c-title" }, name, c.custom ? el("span", { class: "muted small", text: " (added by you)" }) : null),
     el(
@@ -1695,7 +1817,7 @@ function rescanCompany(c) {
 function removeCompany(c) {
   const jobs = c.new_jobs ? ` Its ${plural(c.new_jobs, "new job")} will be deleted;` : "";
   const ok = window.confirm(
-    `Remove ${c.name} from your companies?${jobs} jobs you've built, applied to or moved on stay. ` +
+    `Remove ${c.name}${c.listed === false ? "" : " from your companies"}?${jobs} jobs you've built, applied to or moved on stay. ` +
       "This can't be undone, but you can add the company again.",
   );
   if (!ok) return;
@@ -1754,6 +1876,7 @@ function showTab(name) {
   for (const section of document.querySelectorAll(".tab")) {
     section.hidden = section.id !== `tab-${name}`;
   }
+  if (name === "companies" && state.opened) loadCompanies();
 }
 
 // Hide every view but Profile (back to it), or show them all. onboarding.js calls this with
@@ -1907,6 +2030,11 @@ function wire() {
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
+  $("#review-with-pdfs").addEventListener("change", (e) => {
+    if (!state.review) return;
+    state.review.withPdfs = e.target.checked;
+    renderReview();
+  });
   $("#review-dialog").addEventListener("close", () => (state.review = null));
   $("#add-job-form").addEventListener("submit", addJob);
   $("#ai-key-form").addEventListener("submit", saveAiKey);

@@ -11,7 +11,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, ai_usage, apply, boards, cli, edits, llm, onboarding, scan, ui
+from job_pipeline import (
+    accounts,
+    ai_usage,
+    apply,
+    boards,
+    cli,
+    edits,
+    llm,
+    onboarding,
+    pages,
+    previews,
+    scan,
+    ui,
+)
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs, load_prefs
@@ -721,8 +734,9 @@ def test_company_rows_count_each_companys_jobs_and_keep_the_lists_order():
         [job_row("acme  ai"), job_row("Acme AI", "applied", "2026-11-20"), job_row("Other")],
         {},
     )
-    assert [r["name"] for r in rows] == ["Zeta", "Acme AI"]
+    assert [r["name"] for r in rows] == ["Zeta", "Acme AI", "Other"]
     acme = by_name(rows)["Acme AI"]
+    assert acme["listed"] is True and by_name(rows)["Other"]["listed"] is False
     assert (acme["jobs"], acme["new_jobs"], acme["last_found"]) == (2, 1, "2026-11-20")
     assert by_name(rows)["Zeta"]["jobs"] == 0 and by_name(rows)["Zeta"]["last_found"] is None
 
@@ -769,6 +783,22 @@ def test_company_rows_carry_the_notes_and_what_the_survey_has():
     assert acme["notes"] == "met them" and acme["why"] == "robots"
     assert (acme["type"], acme["custom"]) == ("startup", True)
     assert acme["careers"] == "https://acme.ai/jobs"
+
+
+def test_company_rows_list_stored_jobs_companies_that_are_not_on_the_list():
+    rows = ui.company_rows(
+        [company("Listed")],
+        {"zed": {"notes": "cold", "scan": None}},
+        [job_row("Zed"), job_row("zed", "applied", "2026-11-20"), job_row("Alpha"), job_row("")],
+        {},
+    )
+    assert [(r["name"], r["listed"]) for r in rows] == [
+        ("Listed", True), ("Alpha", False), ("Zed", False),
+    ]  # fmt: skip
+    zed = by_name(rows)["Zed"]
+    assert (zed["status"], zed["selected"]) == ("unlisted", False)
+    assert (zed["jobs"], zed["new_jobs"]) == (2, 1)
+    assert zed["notes"] == "cold" and zed["last_found"] == "2026-11-20"
 
 
 def clock_at(text: str):
@@ -1137,12 +1167,44 @@ def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
     post(site, "/api/companies/notes", {"name": "Acme", "notes": "x"})
     status, _, data = post(site, "/api/companies/remove", {"name": "acme"})
     assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
-    assert list(by_name(data["companies"])) == ["Zeta"]
+    assert [(c["name"], c["listed"]) for c in data["companies"]] == [
+        ("Zeta", True),
+        ("Acme", False),
+    ]
     with JobDB(site.db_path) as db:
         acme = [r for r in db.list() if r["company"] == "Acme"]
     assert len(acme) == 3 and all(r["status"] != "new" for r in acme)
     list_companies(site, company("Zeta"), company("Acme"))  # listed again: no old notes
     assert companies_of(site)["Acme"]["notes"] == ""
+
+
+def test_a_company_only_in_stored_jobs_can_take_notes_be_added_or_be_removed(site):
+    with JobDB(site.db_path) as db:
+        insert(db, title="Solo Role", company="Solo")
+    list_companies(site, company("Zeta"))
+    got = companies_of(site)
+    assert (got["Acme"]["listed"], got["Acme"]["status"], got["Acme"]["jobs"]) == (
+        False, "unlisted", 4,
+    )  # fmt: skip
+    assert (got["Solo"]["listed"], got["Solo"]["jobs"]) == (False, 1)
+    status, _, data = post(site, "/api/companies/notes", {"name": "acme", "notes": "ask Sam"})
+    assert status == 200 and by_name(data["companies"])["Acme"]["notes"] == "ask Sam"
+    assert post(site, "/api/companies/select", {"name": "Acme", "selected": False})[0] == 404
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 404
+    status, _, data = post(site, "/api/companies/add", {"name": "Acme"})
+    assert status == 201 and data["added"]
+    acme = by_name(data["companies"])["Acme"]
+    assert (acme["listed"], acme["selected"], acme["notes"]) == (True, True, "ask Sam")
+    list_companies(site, company("Zeta"))  # Acme is unlisted again, and Zeta is the only listed one
+    status, _, data = post(site, "/api/companies/remove", {"name": "Acme"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
+    assert by_name(data["companies"])["Acme"]["notes"] == ""
+    assert by_name(data["companies"])["Acme"]["listed"] is False
+    status, _, data = post(site, "/api/companies/remove", {"name": "Solo"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 0)
+    assert "Solo" not in by_name(data["companies"])
+    assert post(site, "/api/companies/notes", {"name": "Nowhere", "notes": "x"})[0] == 404
+    assert post(site, "/api/companies/remove", {"name": "Nowhere"})[0] == 404
 
 
 def test_removing_the_last_checked_company_is_refused_and_keeps_its_jobs(site):
@@ -1241,6 +1303,9 @@ JOB_ROUTES = [
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
     ("GET", "/api/review/4", None),
     ("GET", "/api/review/4/packet.zip", None),
+    ("GET", "/api/review/4/packet-with-pdfs.zip", None),
+    ("GET", "/api/review/4/pdf/resume", None),
+    ("GET", "/api/review/4/resume.pdf", None),
     ("POST", "/api/review/revise", {"id": 4, "piece": "resume", "request": "Shorter"}),
     ("POST", "/api/review/undo", {"id": 4, "piece": "resume"}),
     ("GET", "/api/companies", None),
@@ -1932,12 +1997,13 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     ]
     assert data["pieces"] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
-         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False},
+         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "pdf": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
-         "text": "Dear Acme,\nI want to [why].", "undo": False},
+         "text": "Dear Acme,\nI want to [why].", "undo": False, "pdf": ""},
         {"piece": "answers", "label": "Essay answers", "file": "answers.md",
-         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False},
+         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False, "pdf": ""},
     ]  # fmt: skip
+    assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
 
@@ -1971,6 +2037,128 @@ def test_the_reviewed_pieces_download_together_as_one_zip(site):
         assert sorted(z.namelist()) == [
             "4_Acme_AI_Cover_Letter.docx", "4_Acme_AI_Resume.docx", "answers.md"
         ]  # fmt: skip
+
+
+# --- the review's PDFs: each .docx rendered outside the agent, cached per version ---
+
+
+def raw_get(site, path: str):
+    """GET path: (status, headers, the body's bytes)."""
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", path, headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+
+
+def with_pdfs(site, exporters=None) -> list:
+    """Give site's account previews rendered by a fake exporter; the list records each render."""
+    from test_pages import write_pdf
+
+    renders = []
+
+    def export(src, out):
+        renders.append(src.read_bytes())
+        return write_pdf(out / "rendered.pdf", 1)
+
+    site.ws.previews = previews.Previews(
+        site.tmp_path / "previews", {"Fake": export} if exporters is None else exporters
+    )
+    return renders
+
+
+def test_the_review_names_each_documents_pdf_where_the_server_can_make_one(site):
+    packet(site)
+    with_pdfs(site)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert data["pdf"] is True
+    assert [p["pdf"] for p in data["pieces"]] == [
+        "4_Acme_AI_Resume.pdf",
+        "4_Acme_AI_Cover_Letter.pdf",
+        "",  # the essay answers are text, not a document
+    ]
+
+
+def test_a_document_renders_to_pdf_once_per_version(site):
+    folder = packet(site)
+    renders = with_pdfs(site)
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
+    assert status == 200 and data == {"pdf": "4_Acme_AI_Resume.pdf"}
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")[0] == 200
+    status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/resume.pdf")
+    assert status == 200 and body.startswith(b"%PDF")
+    assert len(renders) == 1  # reopening and downloading reuse the first render
+    assert sorted(p.name for p in folder.iterdir() if p.suffix == ".pdf") == []
+    from test_apply_build import write_docx
+
+    write_docx(folder / "4_Acme_AI_Resume.docx", ["Jane Doe", "Shorter now."])  # a revision
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")[0] == 200
+    assert len(renders) == 2
+
+
+def test_a_documents_pdf_shows_inline_on_the_review_and_downloads_by_name(site):
+    packet(site)
+    with_pdfs(site)
+    status, headers, _ = raw_get(site, f"/api/review/{site.ids.ready}/letter.pdf")
+    assert status == 200 and headers["content-type"] == "application/pdf"
+    assert headers["content-disposition"] == 'inline; filename="4_Acme_AI_Cover_Letter.pdf"'
+    csp = headers["content-security-policy"]
+    assert "frame-ancestors 'self'" in csp and "frame-ancestors 'none'" not in csp
+    assert headers["x-content-type-options"] == "nosniff"
+    # every other answer still refuses to be framed
+    assert "frame-ancestors 'none'" in call(site, "GET", "/")[1]["content-security-policy"]
+
+
+@pytest.mark.parametrize("rest", ["pdf/answers", "answers.pdf", "pdf/letter", "letter.pdf",
+                                  "pdf/nope", "nope.pdf", "pdf/", "resume.docx"])  # fmt: skip
+def test_only_a_packets_documents_have_a_pdf(site, rest):
+    packet(site, letter=False)
+    with_pdfs(site)
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/{rest}")[0] == 404
+
+
+def test_a_server_without_an_exporter_says_pdfs_are_not_available(site):
+    packet(site)
+    for exporters in (None, {}):
+        if exporters is None:
+            site.ws.previews = None
+        else:
+            with_pdfs(site, exporters)
+        status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
+        assert status == 503 and data == {"error": ui.NO_PDF}
+        assert raw_get(site, f"/api/review/{site.ids.ready}/resume.pdf")[0] == 503
+        assert raw_get(site, f"/api/review/{site.ids.ready}/packet-with-pdfs.zip")[0] == 503
+
+
+def test_a_pdf_that_fails_to_render_says_why_without_server_paths(site):
+    packet(site)
+
+    def broken(src, out):
+        raise pages.ExportError(f"LibreOffice exited with code 1: can't load {src}")
+
+    with_pdfs(site, {"Broken": broken})
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
+    assert status == 503 and data["error"].startswith(ui.PDF_FAILED)
+    assert "exited with code 1" in data["error"]
+    assert server_paths(data, site.tmp_path) == [] and "job-pipeline-p" not in data["error"]
+
+
+def test_the_pieces_download_for_submission_with_their_pdfs(site):
+    import io
+    import zipfile
+
+    packet(site)
+    with_pdfs(site)
+    status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/packet-with-pdfs.zip")
+    assert status == 200 and headers["content-type"] == "application/zip"
+    assert headers["content-disposition"] == 'attachment; filename="4_Acme_AI.zip"'
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        assert sorted(z.namelist()) == [
+            "4_Acme_AI_Cover_Letter.docx", "4_Acme_AI_Cover_Letter.pdf",
+            "4_Acme_AI_Resume.docx", "4_Acme_AI_Resume.pdf", "answers.md",
+        ]  # fmt: skip
+        assert z.read("4_Acme_AI_Resume.pdf").startswith(b"%PDF")
 
 
 def test_the_review_asks_the_ai_to_revise_one_piece(site):
@@ -2151,6 +2339,17 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
     assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
+
+
+def test_the_download_lists_jobs_in_the_order_you_dragged_them(site, tmp_path):
+    by_rank = sheet_titles(export(site)[2]["jobs.xlsx"])
+    with JobDB(tmp_path / "jobs.db") as db:
+        titles = {r["id"]: r["title"] for r in db.list()}
+        # Place two jobs; the remaining four stay unplaced and keep rank order ahead of them.
+        db.set_order([site.ids.uk, site.ids.fde])
+    placed_titles = [titles[site.ids.uk], titles[site.ids.fde]]
+    expected = [t for t in by_rank if t not in placed_titles] + placed_titles
+    assert sheet_titles(export(site)[2]["jobs.xlsx"]) == expected
 
 
 def test_the_data_export_takes_only_a_packets_current_files(site):
@@ -2941,6 +3140,15 @@ def test_ui_gives_each_account_its_company_notes_and_rescans(served):
     assert me.company_scans is not None and me.company_scans is not friend.company_scans
     assert me.company_scans.slots is me.runs.slots  # rescans share the server's run slots
     assert me.company_scans.usage.account == me.runs.usage.account
+
+
+def test_ui_caches_each_accounts_review_pdfs_in_its_own_runs_folder(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    assert me.previews.folder == folder_of(ME) / "runs" / "previews"  # never in a packet
+    assert friend.previews.folder == folder_of(FRIEND) / "runs" / "previews"
+    assert me.previews.exporters is None  # the installed exporters, read at each render
 
 
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
@@ -3890,6 +4098,74 @@ def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):
     page.click("#grid button.sort:text-is('Position ▼')")
     assert row_ids(page) == ranked_ids(site)
     assert page.get_attribute(header.format("Position"), "aria-sort") == "none"
+
+
+def header_keys(page) -> list[str]:
+    return page.eval_on_selector_all(
+        "#grid thead th[data-key]", "ths => ths.map(t => t.dataset.key)"
+    )
+
+
+def menu_keys(page) -> list[str]:
+    return page.eval_on_selector_all(
+        "#column-toggles .column-row", "rows => rows.map(r => r.dataset.key)"
+    )
+
+
+def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
+    page = jobs_page(site, browser)
+    server = menu_keys(page)
+    shown = header_keys(page)
+    a, b = shown[1], shown[3]
+    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    swapped = [b if k == a else a if k == b else k for k in shown]
+    page.wait_for_function(
+        "keys => [...document.querySelectorAll('#grid thead th[data-key]')]"
+        ".map(t => t.dataset.key).join() === keys.join()",
+        arg=swapped,
+    )
+    assert header_keys(page) == swapped
+    assert menu_keys(page) == [b if k == a else a if k == b else k for k in server]
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert header_keys(page) == swapped
+    page.click("#columns-menu summary")
+    page.click("#columns-reset")
+    assert header_keys(page) == shown
+    assert menu_keys(page) == server
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert header_keys(page) == shown
+
+
+def test_a_columns_menu_arrow_swaps_with_its_neighbour_and_keeps_focus(site, browser):
+    page = jobs_page(site, browser)
+    before = menu_keys(page)
+    page.click("#columns-menu summary")
+    page.click(f"#column-toggles .column-row[data-key='{before[1]}'] button[data-dir='right']")
+    after = [before[0], before[2], before[1], *before[3:]]
+    assert menu_keys(page) == after
+    assert [k for k in header_keys(page) if k in before[:3]] == after[:3]
+    focused = page.evaluate(
+        "() => { const e = document.activeElement;"
+        " return [e.dataset.dir, e.closest('.column-row').dataset.key]; }"
+    )
+    assert focused == ["right", before[1]]
+
+
+def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
+    page = jobs_page(site, browser)
+    shown = header_keys(page)
+    a, b = "id", "status"
+    at_b = shown.index(b)
+    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    page.wait_for_function(
+        "([i, k]) => document.querySelectorAll('#grid thead th[data-key]')[i].dataset.key === k",
+        arg=[at_b, a],
+    )
+    page.click(f"#grid th[data-key='{a}'] button.sort")
+    assert page.get_attribute(f"#grid th[data-key='{a}']", "aria-sort") == "ascending"
+    assert row_ids(page) == sorted(ranked_ids(site))
 
 
 def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
