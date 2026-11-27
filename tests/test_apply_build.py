@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from job_pipeline import agent, apply, posting
+from job_pipeline import progress as progress_module
 from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.db import DBError, JobDB
 from job_pipeline.forms import Field
@@ -2226,6 +2227,23 @@ def test_questions_the_agent_saves_are_asked_and_the_resume_written_with_the_ans
     assert "1. Did you lead the team?\n   Answer: Yes, four people" in runner.prompts[1]
     assert "questions.json" not in runner.prompts[1]
     assert not any("without your answers" in f for f in out.flags)
+
+
+class LostServerProgress(FakeProgress):
+    """A FileProgress whose server stopped while it waited for its slot back."""
+
+    def ask(self, job_id, kind, questions):
+        super().ask(job_id, kind, questions)
+        raise progress_module.ServerGone("the server stopped")
+
+
+def test_a_run_that_lost_its_server_while_asking_ends_the_job_as_failed(env):
+    first = Run(save=False, during=asks(env.folder(), "Did you lead the team?"))
+    seen = LostServerProgress()
+    out, runner = env.build(FakeRunner([first, Run()]), progress=seen)
+    assert out.status == "failed"
+    assert "ui server stopped" in out.message
+    assert len(runner.prompts) == 1  # the agent didn't run again with nobody watching
 
 
 def listing(*questions: str) -> str:

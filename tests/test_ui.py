@@ -642,6 +642,71 @@ def test_an_answered_run_takes_a_slot_behind_runs_already_waiting_for_one(tmp_pa
     assert order == ["c", "a goes on"]
 
 
+def slot_file(folder):
+    return json.loads((folder / "slot.json").read_text(encoding="utf-8"))
+
+
+def test_a_lent_slot_beats_until_the_run_ends(tmp_path):
+    lent = ui._Lent(None, tmp_path, poll=0.01, beat=0.01)
+    seen = slot_file(tmp_path)["beat"]
+    wait_for(lambda: slot_file(tmp_path)["beat"] >= seen + 3)
+    lent.end()
+    stopped = slot_file(tmp_path)["beat"]
+    time.sleep(0.1)
+    assert slot_file(tmp_path)["beat"] == stopped
+
+
+def test_a_run_queued_for_a_busy_slot_keeps_beating_and_its_grant_survives_the_beats(tmp_path):
+    from job_pipeline import progress
+
+    slots = ui.Slots(1)
+    slots.acquire()  # the run's own
+    lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.01)
+    progress._write(tmp_path / progress.STATUS, {"state": "waiting", "ask": 1})
+    wait_for(lambda: not lent.held)
+    slots.acquire()  # another run takes the slot the waiting run gave back
+    progress._write(tmp_path / progress.STATUS, {"state": "slot", "ask": 1})
+    time.sleep(0.1)  # queued behind the other run: acquire is blocking
+    first = slot_file(tmp_path)
+    assert first["grant"] == 0
+    wait_for(lambda: slot_file(tmp_path)["beat"] >= first["beat"] + 3)
+    slots.release()  # the other run ended
+    wait_for(lambda: slot_file(tmp_path)["grant"] == 1)
+    after = slot_file(tmp_path)["beat"]
+    wait_for(lambda: slot_file(tmp_path)["beat"] > after)
+    assert slot_file(tmp_path)["grant"] == 1
+    lent.end()
+
+
+def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_stops(tmp_path):
+    from job_pipeline import progress
+
+    slots = ui.Slots(1)
+    slots.acquire()  # the run's own
+    lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.02)
+    files = progress.FileProgress(tmp_path, poll=0.01, beat_wait=0.5)
+    got = {}
+
+    def ask():
+        try:
+            got["answers"] = files.ask(3, "resume", ["Did you lead it?"])
+        except progress.ServerGone:
+            got["gone"] = True
+
+    worker = threading.Thread(target=ask)
+    worker.start()
+    wait_for(lambda: progress.read(tmp_path).get("state") == "waiting")
+    wait_for(lambda: not lent.held)
+    slots.acquire()  # another run takes the slot, so no grant comes
+    progress.answer(tmp_path, 1, ["Yes"])
+    wait_for(lambda: progress.read(tmp_path).get("state") == "slot")
+    time.sleep(1.0)  # twice the beat wait, with the server alive
+    assert worker.is_alive() and not got
+    lent.end()  # the server stops
+    worker.join(10)
+    assert got == {"gone": True}
+
+
 def test_a_slot_wait_given_up_lets_the_next_in_line_go():
     slots = ui.Slots(1)
     slots.acquire()
@@ -1763,6 +1828,22 @@ def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     assert view["companies"] == ["Fidelity", "Vanguard"]
     assert "args" not in view and "log" not in view
     assert server_paths(run, site.tmp_path) == server_paths(view, site.tmp_path) == []
+
+
+def test_scan_refuses_companies_not_kept_in_setup_and_queues_nothing(site):
+    companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": False}]
+    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    status, _, body = post(site, "/api/scan", {"companies": ["Fidelity", "Vanguard", "Nope"]})
+    assert status == 409 and "Vanguard, Nope" in body["error"] and "Fidelity" not in body["error"]
+    assert site.launch.calls == [] and call(site, "GET", "/api/scan")[2]["state"] == "idle"
+
+
+def test_scan_accepts_a_subset_of_the_setup_picks_case_insensitively(site):
+    companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
+    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    status, _, run = post(site, "/api/scan", {"companies": ["vanguard"]})
+    assert status == 202 and run["companies"] == ["Vanguard"]
+    assert site.ws.scan_run.wait_idle(10)
 
 
 def test_the_survey_answer_names_no_server_folder(site):
@@ -4907,6 +4988,80 @@ def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
     assert page.inner_text("#cell-value") == title
     assert page.locator(".formula-bar img").count() == 0
     assert page.evaluate("() => window.injected") is None
+
+
+# --- the Companies tab in a browser: its wiring to Jobs and the server, and its layout ---
+
+
+def companies_page(site, browser):
+    """The page on a set-up profile whose companies are Acme and Zeta, open on Companies."""
+    set_up_profile(site)  # first: it answers the companies question too
+    list_companies(site)
+    page = open_page(browser, site)
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.click("#tab-btn-companies")
+    page.wait_for_selector("#company-list tr[data-company='acme']")
+    assert shown_tabs(page) == ["tab-companies"]
+    return page
+
+
+def shown_job_ids(page) -> list[int]:
+    page.click("#tab-btn-jobs")
+    return row_ids(page)
+
+
+def test_unticking_a_company_hides_its_jobs_from_jobs_and_ticking_it_brings_them_back(
+    site, browser
+):
+    page = companies_page(site, browser)
+    zeta = [site.ids.fde, site.ids.fde2]
+    box = "#company-list tr[data-company='zeta'] input[type=checkbox]"
+    assert page.is_checked(box)
+    page.uncheck(box)
+    page.wait_for_selector("#company-list tr[data-company='zeta'].dim")
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"#grid tr[data-id='{zeta[0]}']", state="detached")
+    assert not set(zeta) & set(row_ids(page))
+    assert set(row_ids(page)) == set(ranked_ids(site)) and len(ranked_ids(site)) == 4
+    page.click("#tab-btn-companies")
+    page.check(box)
+    page.wait_for_selector("#company-list tr[data-company='zeta']:not(.dim)")
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"#grid tr[data-id='{zeta[0]}']")
+    assert set(zeta) <= set(row_ids(page)) and len(row_ids(page)) == 6
+
+
+def test_a_note_typed_on_a_company_is_still_there_after_a_reload(site, browser):
+    page = companies_page(site, browser)
+    note = "Met their recruiter at the fair; ask about the FDE team."
+    box = "#company-list textarea[aria-label='Notes on Acme']"
+    with page.expect_response(lambda r: r.url.endswith("/api/companies/notes")):
+        page.fill(box, note)
+        page.press(box, "Tab")  # leaving the box saves it
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.click("#tab-btn-companies")
+    page.wait_for_selector(box)
+    assert page.input_value(box) == note
+    assert page.input_value("#company-list textarea[aria-label='Notes on Zeta']") == ""
+
+
+def test_the_companies_header_does_not_cover_the_first_row(site, browser):
+    page = companies_page(site, browser)
+    # Waited for, not read once: the list can still be laying out (or redrawing on a poll) on
+    # a busy machine. A header that covers the row for good still fails at the timeout.
+    page.wait_for_function(
+        """() => {
+            const head = document.querySelector('#company-grid thead tr.heads');
+            const cell = document.querySelector('#company-list tr td.c-title');
+            if (!head || !cell) return false;
+            const box = cell.getBoundingClientRect();
+            if (head.getBoundingClientRect().bottom > box.top + 1) return false;
+            const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+            return !!top && !top.closest('thead');
+        }""",
+        timeout=10_000,
+    )
 
 
 # --- finishing the survey fills the account's prefs and applicant profile ---

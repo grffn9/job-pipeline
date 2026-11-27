@@ -767,6 +767,55 @@ def test_a_showing_toast_stays_above_a_dialog_opened_after_it():
     assert shown["top"] == ["review-dialog", "toast"]
 
 
+def other_build_fails_views() -> dict:
+    """The review of #12 can open, and the poll finds #13's build failed."""
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    before = run(1, [13], "running", job=13, step="Tailoring your resume")
+    failed = {"13": {"state": "failed", "message": "the agent isn't signed in"}}
+    after = run(1, [13], "failed", code=1, results=failed)
+    out = poll_views([ready, job(13)], before, after, [ready, job(13)])
+    out["/api/review/12"] = REVIEW
+    return out
+
+
+OTHER_BUILD_FAILED = "Couldn't build #13's packet: the agent isn't signed in"
+
+
+def test_an_error_raised_while_the_review_is_open_shows_inside_it():
+    shown = run_page(other_build_fails_views(), actions=[{"click": "review", "id": 12}, "poll"])
+    assert "review-dialog" in shown["opened"]
+    assert shown["banner"] == OTHER_BUILD_FAILED
+    assert shown["bannerIn"] == "review-dialog"  # the page behind a modal dialog is inert
+
+
+def test_an_error_raised_with_no_dialog_open_stays_on_the_page():
+    shown = run_page(other_build_fails_views(), actions=["poll"])
+    assert shown["banner"] == OTHER_BUILD_FAILED and shown["bannerIn"] == "banner-slot"
+
+
+def test_the_error_can_be_dismissed_inside_the_open_review():
+    shown = run_page(
+        other_build_fails_views(),
+        actions=[{"click": "review", "id": 12}, "poll", {"press": "banner-close"}],
+    )
+    assert "review-dialog" in shown["opened"] and shown["banner"] == ""
+
+
+def test_an_error_shown_in_the_review_goes_back_to_the_page_when_it_closes():
+    shown = run_page(
+        other_build_fails_views(),
+        actions=[{"click": "review", "id": 12}, "poll", {"press": "review-done"}],
+    )
+    assert "review-dialog" not in shown["opened"]
+    assert shown["banner"] == OTHER_BUILD_FAILED and shown["bannerIn"] == "banner-slot"
+
+
+def test_the_error_banner_has_a_home_on_the_page_to_return_to():
+    page = INDEX.read_text(encoding="utf-8")
+    slot = page[page.index('<div id="banner-slot">') : page.index("<main>")]
+    assert 'id="banner"' in slot and 'id="banner-close"' in slot
+
+
 def test_index_html_shows_the_toast_in_the_top_layer():
     page = INDEX.read_text(encoding="utf-8")
     assert '<div class="toast" id="toast" role="status" popover="manual" hidden>' in page

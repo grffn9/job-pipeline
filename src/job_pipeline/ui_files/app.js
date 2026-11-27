@@ -161,9 +161,19 @@ function statusOptions() {
   return [...new Set([...state.statuses, ...saved, ...inJobs])];
 }
 
+// A modal dialog keeps the rest of the page inert, so an error raised while one is open is drawn
+// inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
+const DIALOGS = ["#add-job-dialog", "#questions-dialog", "#review-dialog"];
+
 function showError(message) {
   $("#banner-text").textContent = message;
   $("#banner").hidden = false;
+  const open = DIALOGS.map((id) => $(id)).find((dialog) => dialog.hasAttribute("open"));
+  if (open) open.prepend($("#banner"));
+}
+
+function returnBanner() {
+  $("#banner-slot").append($("#banner"));
 }
 
 // The toast is a popover, so it shows in the top layer over any open dialog. Showing it again
@@ -2130,8 +2140,10 @@ function companyDetail(c) {
 }
 
 function renderCompanies() {
-  // A redraw while you type a note would lose it: wait until you leave the box.
-  const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest("#company-list");
+  // A redraw while you type a note would lose it: wait until you leave the box. A ticked
+  // checkbox keeps focus but holds nothing to lose, so its row redraws at once.
+  const focus = document.activeElement;
+  const typing = focus && focus.closest && focus.tagName === "TEXTAREA" && focus.closest("#company-list");
   if (typing) {
     state.companiesStale = true;
     return;
@@ -2441,6 +2453,7 @@ function wire() {
   }
   wireMenu();
   $("#banner-close").addEventListener("click", () => ($("#banner").hidden = true));
+  for (const id of DIALOGS) $(id).addEventListener("close", returnBanner);
   let searchTimer;
   $("#search").addEventListener("input", (e) => {
     clearTimeout(searchTimer);
