@@ -553,6 +553,77 @@ def test_a_scan_waits_queued_behind_another_accounts_apply_run(tmp_path):
     assert launch.calls == [["apply", "3"], ["scan", "--only", "Fidelity"]]
 
 
+def test_a_run_waiting_for_answers_frees_its_slot_for_another_accounts_run(tmp_path):
+    seen = []
+    slots = ui.Slots(1)
+    a = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "a", slots=slots, poll=0.01)
+    building = FakeLaunch(hold=True)
+    b = ui.Runs(building, tmp_path / "b", slots=slots, poll=0.01)
+    run = a.submit([3], ["apply", "3"])
+    wait_for(lambda: a.snapshot()[0]["state"] == "waiting")
+    b.submit([3], ["apply", "3"])  # another account's build starts while a waits for answers
+    wait_for(lambda: building.calls == [["apply", "3"]])
+    assert b.snapshot()[0]["state"] == "running"
+    a.answer(run["id"], 1, ["Yes", "About 2,000"])
+    wait_for(lambda: a.snapshot()[0]["step"] == "Waiting for a free slot")
+    view = a.snapshot()[0]
+    assert (view["state"], view["questions"]) == ("running", [])
+    time.sleep(0.1)
+    assert seen == []  # its agent doesn't run again until b's build gives the slot back
+    building.release.set()
+    assert a.wait_idle(10) and b.wait_idle(10)
+    assert seen == [["Yes", "About 2,000"]]
+    assert a.snapshot()[0]["state"] == "done"
+
+
+def test_an_answered_run_takes_a_slot_behind_runs_already_waiting_for_one(tmp_path):
+    order = []
+    slots = ui.Slots(1)
+
+    def asks_then_goes_on(folder):
+        from job_pipeline import progress
+
+        files = progress.FileProgress(folder, poll=0.01)
+        files.ask(3, "resume", ["Did you lead it?"])
+        order.append("a goes on")
+
+    a = ui.Runs(FakeLaunch(during=asks_then_goes_on), tmp_path / "a", slots=slots, poll=0.01)
+    building = FakeLaunch(hold=True)
+    b = ui.Runs(building, tmp_path / "b", slots=slots, poll=0.01)
+    c = ui.Runs(FakeLaunch(during=lambda _: order.append("c")), tmp_path / "c", slots=slots)
+    run = a.submit([3], ["apply", "3"])
+    wait_for(lambda: a.snapshot()[0]["state"] == "waiting")
+    b.submit([3], ["apply", "3"])
+    wait_for(lambda: building.calls)
+    c.submit([3], ["apply", "3"])  # queued for the slot b holds
+    time.sleep(0.1)
+    a.answer(run["id"], 1, ["Yes"])
+    wait_for(lambda: a.snapshot()[0]["step"] == "Waiting for a free slot")
+    time.sleep(0.1)
+    building.release.set()
+    assert a.wait_idle(10) and b.wait_idle(10) and c.wait_idle(10)
+    assert order == ["c", "a goes on"]
+
+
+def test_a_slot_wait_given_up_lets_the_next_in_line_go():
+    slots = ui.Slots(1)
+    slots.acquire()
+    give_up = threading.Event()
+    got = []
+    first = threading.Thread(target=lambda: got.append(slots.acquire(give_up)))
+    first.start()
+    time.sleep(0.05)
+    second = threading.Thread(target=lambda: got.append(slots.acquire()))
+    second.start()
+    give_up.set()  # its process ended while it waited
+    first.join(5)
+    assert got == [False]
+    slots.release()
+    second.join(5)
+    assert got == [False, True]
+    slots.release()
+
+
 def test_slots_must_allow_at_least_one_run():
     with pytest.raises(ValueError):
         ui.Slots(0)

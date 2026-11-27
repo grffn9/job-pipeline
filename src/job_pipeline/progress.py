@@ -7,6 +7,14 @@ state "waiting", and waits for the page to save the person's answers in ANSWERS 
 runs the agent again with them. The plain Progress reports nothing and never asks, as a run
 from the terminal doesn't.
 
+While it waits for answers the run gives the server's slot (ui.Slots) back, so one person who
+walks away doesn't hold up every other account's runs: the server writes SLOT in DIR before the
+run starts (lend), sees the "waiting" state and frees the slot. Once the round is answered,
+skipped or timed out, the run says it wants a slot again (state "slot", step SLOT_STEP, the
+round in "ask") and goes on only when the server grants that round in SLOT, as it takes its
+turn behind the runs already waiting for one. A run with no SLOT file in DIR has nobody
+lending its slot and goes straight on.
+
 The agent never sees DIR: it runs in the job's packet folder.
 """
 
@@ -22,10 +30,13 @@ from pathlib import Path
 
 STATUS = "status.json"
 ANSWERS = "answers.json"
+SLOT = "slot.json"  # the server's grant of a slot back to the run after each question round
+SLOT_STEP = "Waiting for a free slot"
 ANSWER_WAIT = 30 * 60.0  # seconds a run waits for answers before it goes on without them
 MAX_QUESTIONS = 12  # the prompts ask at most 4 per document; essays ask a few per question
 MAX_QUESTION = 600  # characters of one question shown
 MAX_ANSWER = 4000  # characters of one answer kept
+SLOT_WAIT = 4 * 60 * 60.0  # seconds a run waits for its grant: a server that stopped never sends it
 RETRIES = 40  # tries to replace a file another process is reading (Windows refuses meanwhile)
 RETRY_WAIT = 0.05  # seconds between them
 
@@ -90,6 +101,17 @@ def answer(folder: Path, ask: int, answers: list[str] | None) -> None:
     _write(Path(folder) / ANSWERS, data)
 
 
+def lend(folder: Path) -> None:
+    """The server's word, before the run starts, that it frees the run's slot while the run
+    waits for answers and grants one back (grant) before the run goes on."""
+    _write(Path(folder) / SLOT, {"grant": 0})
+
+
+def grant(folder: Path, ask: int) -> None:
+    """The run may go on after question round ask: the server holds a slot for it again."""
+    _write(Path(folder) / SLOT, {"grant": ask})
+
+
 class FileProgress(Progress):
     """Progress written to folder for the page, and questions answered through it."""
 
@@ -101,12 +123,14 @@ class FileProgress(Progress):
         *,
         wait: float = ANSWER_WAIT,
         poll: float = 1.0,
+        slot_wait: float = SLOT_WAIT,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ):
         self.folder = Path(folder)
         self.wait = wait
         self.poll = poll
+        self.slot_wait = slot_wait
         self.clock = clock
         self.sleep = sleep
         self.status: dict = {"job": None, "step": "", "state": "running", "ask": 0,
@@ -150,5 +174,20 @@ class FileProgress(Progress):
                     got += [""] * (len(asked) - len(got))
                 break
             self.sleep(self.poll)
+        self._take_slot(job_id, round_)
         self._save(job=job_id, step=before, state="running", kind="", questions=[])
         return got
+
+    def _take_slot(self, job_id: int, round_: int) -> None:
+        """Wait for the server to grant a slot after question round round_, when it lent this
+        run's slot out (lend); at most slot_wait, then go on without it."""
+        if not (self.folder / SLOT).exists():
+            return
+        self._save(job=job_id, step=SLOT_STEP, state="slot", kind="", questions=[])
+        deadline = self.clock() + self.slot_wait
+        while self.clock() < deadline:
+            granted = _load(self.folder / SLOT).get("grant")
+            if isinstance(granted, int) and not isinstance(granted, bool) and granted >= round_:
+                return
+            self.sleep(self.poll)
+        logging.getLogger(__name__).warning("no slot was granted after questions; going on")
