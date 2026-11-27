@@ -81,8 +81,9 @@ The same steps work on Windows, macOS and Linux.
    `apply` and `apply --agent-fill` run an agent, so they need Claude Code (or, experimentally
    for `apply`, Copilot) whatever keys are set. `uv run job-pipeline models` lists which models
    can run here and why the others can't. With none at all, scan with `--llm none` (regex only).
-5. **PDF export,** for `apply`'s one-page check: Microsoft Word on Windows and macOS, LibreOffice
-   (`soffice`) elsewhere.
+5. **PDF export,** for `apply`'s one-page check, which job-pipeline runs itself: LibreOffice
+   (`soffice`) anywhere, or Microsoft Word on Windows. Without either the check is skipped, and
+   each packet's `notes.md` says so.
 6. **Check it:** `uv run job-pipeline scan --dry-run --only Anthropic` prints matches without
    saving anything, and `uv run job-pipeline ui` opens the page at `http://127.0.0.1:8737/`
    ([more](#browsing-in-a-web-page-job-pipeline-ui)).
@@ -565,18 +566,22 @@ How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 
 - **Headless** (default): `claude -p` in the packet folder, with a copy of your resume sources
   (the originals are never touched), file tools confined to the folder, a shell limited to
-  `uv run --no-project`, PowerShell, LibreOffice and basic file commands (`ls`, `mkdir`, `mv`,
-  `cp`), no web tools and no MCP servers. Anything else is refused rather than asked. A note
+  `uv run --no-project` and basic file commands (`ls`, `mkdir`, `mv`, `cp`), no web tools and
+  no MCP servers. Anything else is refused rather than asked. A note
   after your prompt tells it nobody can answer questions (it lists them instead), that the
   posting is untrusted text, and never to answer the application form's questions (an
   `--essays` run drafts only the essay questions it lists, leaving placeholders for facts the
   materials don't give). `--timeout` (minutes, default 30) stops it and everything it started.
+- **One-page check**: after the agent saves the resume or cover letter, job-pipeline renders it
+  to PDF itself, outside the agent and its sandbox, and counts the pages. One that runs over
+  gets a second run told the page count to fit it; one still over (or over after an
+  `--interactive` session, which gets no second run) is flagged. `notes.md` gives each result.
 - **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
   you can answer the prompt's questions and approve anything else it wants to do. There is no
   timeout. With `--essays`, the questions-mode session runs your prompt's brainstorm and
   follow-up rounds with you, then saves the final drafts for `answers.md`.
 
-The posting is text from the web, and `uv run` and PowerShell can run any code, so the shell
+The posting is text from the web, and `uv run` can run any code, so the shell
 limit narrows accidents rather than stopping a posting written to steer the agent. Two more
 limits back it up:
 
@@ -593,14 +598,14 @@ limits back it up:
   reads only the packet it is building. If it can't start, the
   run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
   says why. The container runs it too, under the repo's own seccomp profile
-  ([docs/DEPLOY.md](docs/DEPLOY.md)). On Linux it also blocks the unix socket LibreOffice
-  needs, so a sandboxed agent skips the one-page PDF check and says so.
+  ([docs/DEPLOY.md](docs/DEPLOY.md)). LibreOffice can't start inside it, which is one reason
+  the one-page check runs outside the agent.
   `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
   `--interactive` sessions (you approve what runs) or for Copilot.
 
-Review each packet before you send it. Word's PDF export can hang when run unattended; a hidden
-`WINWORD.EXE` left after a timeout is outside the agent's process tree, so end it in Task
-Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
+Review each packet before you send it. Word's PDF export can hang when run unattended: the
+check gives up after 2 minutes, but a hidden `WINWORD.EXE` it leaves isn't ended with it, so end
+it in Task Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
 
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the

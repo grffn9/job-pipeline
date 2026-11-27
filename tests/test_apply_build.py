@@ -239,7 +239,7 @@ def test_the_runner_gets_the_rendered_prompt_then_the_run_note(env):
     )
     out, runner = env.build(prompts_dir=prompts_dir)
     assert out.status == "built"
-    note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx", folder=env.folder())
+    note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx")
     assert runner.prompts == [f"Tailor the resume for 1_Acme_MLEngineer.\n\n{note}"]
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
     assert str(prompts_dir / "tailor-resume.md") in notes and "bundled" not in notes
@@ -262,7 +262,7 @@ CRLF_RENDERED = "Tailor the resume\n\nfor 1_Acme_MLEngineer.\nThanks."
 def test_a_headless_agent_gets_lf_line_endings_from_a_crlf_prompt_file(env):
     out, runner = env.build(prompts_dir=crlf_prompts(env))
     assert out.status == "built", out.message
-    note = apply.run_note("resume", output=RESUME, folder=env.folder())
+    note = apply.run_note("resume", output=RESUME)
     assert runner.prompts == [f"{CRLF_RENDERED}\n\n{note}"]
 
 
@@ -272,7 +272,7 @@ def test_an_interactive_agent_reads_lf_line_endings_from_a_crlf_prompt_file(env)
     run = Run(during=lambda: held.append((env.folder() / ".work" / "prompt.md").read_bytes()))
     out, _ = env.build(FakeRunner([run]), prompts_dir=crlf_prompts(env), interactive=True)
     assert out.status == "built", out.message
-    note = apply.run_note("resume", output=RESUME, interactive=True, folder=env.folder())
+    note = apply.run_note("resume", output=RESUME, interactive=True)
     assert held == [f"{CRLF_RENDERED}\n\n{note}".encode()]
 
 
@@ -932,9 +932,7 @@ def test_an_interactive_build_opens_a_session_on_the_prompt_file(env):
     assert [c[0] for c in runner.calls] == ["interactive", "interactive"]
     line = "Read .work/prompt.md in this folder and follow it."
     assert runner.lines == [line, line]
-    resume_note = apply.run_note(
-        "resume", output="1_Acme_MLEngineer_Resume.docx", interactive=True, folder=env.folder()
-    )
+    resume_note = apply.run_note("resume", output="1_Acme_MLEngineer_Resume.docx", interactive=True)
     assert runner.prompts[0].endswith("\n\n" + resume_note)  # what .work/prompt.md held
     assert "The resume being sent is `1_Acme_MLEngineer_Resume.docx`" in runner.prompts[1]
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
@@ -1199,7 +1197,6 @@ def test_essays_are_drafted_with_the_letter_prompt_in_questions_mode(env):
         output=".work/answers.json",
         resume=RESUME,
         questions=[ESSAY, CHANGED],
-        folder=env.folder(),
     )
     assert runner.prompts[1] == f"{letter}\n\n{note}"
     assert runner.logs[1] == env.folder() / ".work" / "questions"
@@ -1328,8 +1325,7 @@ def test_an_interactive_build_drafts_the_answers_in_a_session(env):
     assert out.status == "built" and out.drafted == 2
     assert [c[0] for c in runner.calls] == ["interactive", "interactive"]
     note = apply.run_note("questions", output=".work/answers.json", resume=RESUME,
-                          interactive=True, questions=[ESSAY, CHANGED],
-                          folder=env.folder())  # fmt: skip
+                          interactive=True, questions=[ESSAY, CHANGED])  # fmt: skip
     assert runner.prompts[1].endswith("\n\n" + note)  # the prompt's own rounds, at the terminal
     assert WHY in (env.folder() / "answers.md").read_text(encoding="utf-8")
 
@@ -1729,3 +1725,187 @@ def test_the_runner_sandboxes_the_agent_to_read_only_its_packet(monkeypatch, tmp
     files = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]
     assert str(profiles.resolve()) in files["denyRead"]
     assert files["allowRead"] == [str(packet.resolve())]
+
+
+# ---------------------------------------------------------------- one-page check
+
+
+@pytest.fixture
+def rendered(monkeypatch):
+    """pages.EXPORTERS faked: each render takes the next page count (1 when none are left)
+    and records the text of the copy it was given."""
+    from pypdf import PdfWriter
+
+    from job_pipeline import pages
+
+    counts, seen = [], []
+
+    def export(src, out):
+        seen.append(apply.docx_text(src))
+        writer = PdfWriter()
+        for _ in range(counts.pop(0) if counts else 1):
+            writer.add_blank_page(612, 792)
+        pdf = out / "rendered.pdf"
+        with pdf.open("wb") as f:
+            writer.write(f)
+        return pdf
+
+    monkeypatch.setattr(pages, "EXPORTERS", {"Fake": export})
+    return counts, seen
+
+
+def notes_of(env) -> str:
+    return (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
+def test_a_one_page_resume_passes_the_check_in_one_run(env, rendered):
+    counts, seen = rendered
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1 and seen == ["Jane Doe\nBuilt agents at Acme."]
+    assert not any("page" in f for f in out.flags)
+    assert "- One-page check: resume 1 page (Fake)" in notes_of(env)
+
+
+def test_a_resume_over_one_page_gets_a_second_run_to_fit_it(env, rendered):
+    counts, seen = rendered
+    counts += [2, 1]
+    fitted = Run(paragraphs=("Jane Doe", "Shorter."), reply="Trimmed two bullets.")
+    out, runner = env.build(FakeRunner([Run(), fitted]))
+    assert out.status == "built", out.message
+    assert [c[0] for c in runner.calls] == ["headless", "headless"]
+    assert seen == ["Jane Doe\nBuilt agents at Acme.", "Jane Doe\nShorter."]  # rendered again
+    fit_note = apply.run_note("resume", output=RESUME, pages=2)
+    assert runner.prompts[1].endswith("\n\n" + fit_note)
+    assert f"`{RESUME}` is already saved" in fit_note and "runs to 2 pages" in fit_note
+    assert runner.logs[1] == env.folder() / ".work" / "resume-fit"
+    assert not any("page" in f for f in out.flags)
+    notes = notes_of(env)
+    assert "- One-page check: resume 1 page after a second run to fit it (Fake)" in notes
+    assert "### Resume (fitting it to one page)\n\nTrimmed two bullets." in notes
+    assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nShorter."
+
+
+def test_a_resume_still_over_after_the_fitting_run_is_flagged(env, rendered):
+    counts, _ = rendered
+    counts += [3, 2]
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 2  # one fitting run, no more
+    assert f"{RESUME} runs to 2 pages even after a run to fit it: trim it to one page" in " ".join(
+        out.flags
+    )
+    assert "- One-page check: resume 2 pages after a second run to fit it (Fake)" in notes_of(env)
+
+
+def test_a_fitting_run_that_breaks_the_resume_fails_the_build(env, rendered):
+    rendered[0].append(2)
+    out, _ = env.build(FakeRunner([Run(), Run(broken=True)]))
+    assert out.status == "failed" and f"{RESUME} isn't a readable Word file" in out.message
+
+
+def test_a_fitting_run_that_leaves_the_resume_as_it_was_is_checked_again(env, rendered):
+    counts, seen = rendered
+    counts += [2, 2]
+    out, runner = env.build(FakeRunner([Run(), Run(save=False)]))
+    assert out.status == "built", out.message
+    assert len(seen) == 2 and any("runs to 2 pages" in f for f in out.flags)
+
+
+def test_with_no_pdf_exporter_the_check_is_skipped_and_noted(env):
+    out, runner = env.build()  # conftest leaves no exporter
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1 and not any("page" in f for f in out.flags)
+    assert "- One-page check: resume skipped (no PDF exporter found: install LibreOffice" in (
+        notes_of(env)
+    )
+
+
+def test_an_export_that_fails_skips_the_check_and_says_why(env, monkeypatch):
+    from job_pipeline import pages
+
+    def crash(src, out):
+        raise pages.ExportError("crashed")
+
+    monkeypatch.setattr(pages, "EXPORTERS", {"Fake": crash})
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1
+    assert "- One-page check: resume skipped (Fake: crashed)" in notes_of(env)
+
+
+def test_the_cover_letter_is_checked_and_fitted_too(env, rendered):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    counts, _ = rendered
+    counts += [1, 2, 1]  # resume, letter, fitted letter
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    letter = "1_Acme_MLEngineer_Cover_Letter.docx"
+    assert len(runner.calls) == 3
+    assert runner.prompts[2].endswith("\n\n" + apply.run_note(
+        "letter", output=letter, resume=RESUME, pages=2
+    ))  # fmt: skip
+    assert runner.logs[2] == env.folder() / ".work" / "letter-fit"
+    assert (
+        "- One-page check: resume 1 page (Fake); cover letter 1 page after a second run to fit "
+        "it (Fake)"
+    ) in notes_of(env)
+
+
+def test_an_interactive_build_flags_a_long_resume_without_another_session(env, rendered):
+    rendered[0].append(2)
+    out, runner = env.build(interactive=True)
+    assert out.status == "built", out.message
+    assert [c[0] for c in runner.calls] == ["interactive"]
+    assert f"{RESUME} runs to 2 pages: trim it to one page" in " ".join(out.flags)
+
+
+def test_the_run_note_leaves_pdf_export_to_job_pipeline(env):
+    note = apply.run_note("resume", output=RESUME)
+    for word in ("PowerShell", "powershell", "pwsh", "soffice", "LibreOffice"):
+        assert word not in note
+    assert "job-pipeline renders the saved file to PDF and counts its pages" in note
+
+
+def test_the_bundled_prompts_no_longer_ask_for_powershell_or_libreoffice():
+    from job_pipeline import prompts
+
+    for name in ("tailor-resume", "cover-letter"):
+        text = prompts.find(name, None).path.read_text(encoding="utf-8")
+        for word in ("PowerShell", "soffice", "Word.Application", "SaveAs2"):
+            assert word not in text, (name, word)
+
+
+def test_essays_only_keeps_the_one_page_check_of_the_build_it_reuses(env, rendered):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    counts, _ = rendered
+
+    def build(essay_run):
+        counts[:] = [2, 2, 1]  # the resume stays over after its fitting run; the letter fits
+        documents = [Run(reply="Resume v1."), Run(reply="Fitted."), Run()]  # resume, fit, letter
+        return env.build(FakeRunner([*documents, essay_run]), essays=True)[0]
+
+    full = build(Run(answers=answers(WHY, STORY)))
+    assert full.status == "built", full.message
+    expected = notes_of(env)
+    assert "### Resume (fitting it to one page)\n\nFitted." in expected
+
+    _remove_packet(env)
+    assert build(Run(returncode=1, err="Error: essays broke")).status == "failed"
+    out, runner = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert out.status == "built", out.message
+    assert len(runner.prompts) == 1 and not counts  # nothing rendered again
+    assert out.flags == full.flags and any("runs to 2 pages" in f for f in out.flags)
+    assert notes_of(env) == expected
+
+
+def test_the_page_check_runs_outside_a_sandboxed_agent(env, rendered, monkeypatch):
+    """LibreOffice can't start in Claude Code's Linux sandbox, so the check never runs in the
+    agent's shell: job-pipeline renders the file itself, sandbox on or off."""
+    monkeypatch.setenv(agent.SANDBOX_VAR, "on")
+    counts, seen = rendered
+    counts += [2, 1]
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert len(seen) == 2 and len(runner.calls) == 2
+    assert "- One-page check: resume 1 page after a second run to fit it (Fake)" in notes_of(env)

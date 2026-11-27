@@ -1,6 +1,6 @@
 import pytest
 
-from job_pipeline import ai_adapters, cli, llm
+from job_pipeline import ai_adapters, cli, llm, pages
 
 
 @pytest.fixture(autouse=True)
@@ -71,3 +71,10 @@ def no_real_ai(monkeypatch):
         "JOB_PIPELINE_AI_LEDGER",
     ):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_real_exporters(monkeypatch):
+    """Keep every test from starting LibreOffice or Word: with no exporter the one-page check
+    is skipped, as on a machine without one. A test that wants the check fakes pages.EXPORTERS."""
+    monkeypatch.setattr(pages, "EXPORTERS", {})

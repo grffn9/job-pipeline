@@ -41,7 +41,7 @@ Calibri 11 pt, 1" margins, single spacing, left-aligned, and no tables, images o
 
 ## Building and saving
 
-Build it with Python and `python-docx`, run as `uv run --no-project --with python-docx python <script>`, keeping scripts and scratch files in `.work/` in the current folder. If you can export it to PDF (LibreOffice `soffice --headless --convert-to pdf`, Microsoft Word or `docx2pdf`), check that it is one page, and if it runs over, tighten the text rather than shrinking the font or margins.
+Build it with Python and `python-docx`, run as `uv run --no-project --with python-docx python <script>`, keeping scripts and scratch files in `.work/` in the current folder. job-pipeline renders it to PDF and counts its pages after you finish, and if it runs over one page it runs you again with the page count: then tighten the text rather than shrinking the font or margins.
 
 Save it next to the resume as `<name>_Cover_Letter.docx`, where the resume is `<name>_Resume.docx`; the run note gives the exact name. Leave no other new files behind.
 

@@ -346,16 +346,6 @@ def test_run_note_for_a_headless_resume_run_locks_the_agent_into_the_packet():
     assert "letter mode" not in note and "at the terminal" not in note
 
 
-def test_run_note_gives_libreoffice_a_profile_inside_the_folder(tmp_path):
-    """A sandboxed shell can't write LibreOffice's profile in the home folder, and the agent
-    shouldn't touch the person's own one anyway."""
-    folder = tmp_path / "Acme ML Engineer"
-    note = apply.run_note("resume", output="Jane_Doe_Resume.docx", folder=folder)
-    profile = (folder / ".work" / "libreoffice").as_uri()
-    assert f'soffice "-env:UserInstallation={profile}" --headless --convert-to pdf' in note
-    assert "UserInstallation" not in apply.run_note("resume", output="Jane_Doe_Resume.docx")
-
-
 def test_run_note_for_a_letter_names_letter_mode_and_the_resume_being_sent():
     note = apply.run_note("letter", output="Cover_Letter.docx", resume="Jane_Doe_Resume.docx")
     assert "letter mode" in note and "no application questions" in note

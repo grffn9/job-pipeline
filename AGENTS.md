@@ -66,7 +66,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   applicant.yaml from the answers (`prefs from-survey`, and the ui once the survey is complete),
   keeping keys and comments and holding a file whose own values differ unless `--force`.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
-  helpers; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
+  helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
+  and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
   which also drafts the skipped cover letter template once), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers

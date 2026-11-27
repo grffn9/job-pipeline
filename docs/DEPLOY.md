@@ -62,8 +62,9 @@ whose AppArmor or kernel settings refuse unprivileged user namespaces (some Ubun
 `kernel.apparmor_restrict_unprivileged_userns=1`) fail that check; fix the host, or set
 `JOB_PIPELINE_AGENT_SANDBOX=off` in `.env` to run the agent's shell without the sandbox.
 Under the sandbox LibreOffice can't start (it needs a unix socket and a writable `/tmp`, which
-the sandbox blocks), so the agent skips the one-page PDF check and says so in its reply. Either
-way the agent gets only an allowlisted environment: no API keys, GitHub tokens or cloud
+the sandbox blocks), so job-pipeline runs the one-page PDF check itself, outside the sandbox,
+after each document is saved; the agent's shell has no LibreOffice. Either way the agent gets
+only an allowlisted environment: no API keys, GitHub tokens or cloud
 credentials.
 
 Compose passes these to the app; nothing else in `.env` reaches it unless

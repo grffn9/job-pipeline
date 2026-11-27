@@ -43,7 +43,7 @@ Use Python with `python-docx`, run as `uv run --no-project --with python-docx py
 
 ## Fitting to one page
 
-If you can export the .docx to PDF, check the rendered page rather than estimating. Try LibreOffice (`soffice --headless --convert-to pdf`), Microsoft Word (on Windows, PowerShell COM `Word.Application`, then `SaveAs2` with format 17) or `docx2pdf`, and count the pages, for example with `uv run --no-project --with pypdf python <script>`. If it runs over, fix it in this order, checking again after each change: tighten the wording of wrapped lines, narrow the margins (not below 0.5"), cut the weakest bullet (keeping at least 2 per entry), drop the least relevant experience. If no exporter works, skip the check and say so in your reply.
+The rendered page decides, not an estimate. job-pipeline renders the saved .docx to PDF and counts its pages after you finish, and if it runs over it runs you again with the page count. To fit it, fix it in this order, stopping once it fits: tighten the wording of wrapped lines, narrow the margins (not below 0.5"), cut the weakest bullet (keeping at least 2 per entry), drop the least relevant experience.
 
 ## Saving
 
@@ -51,7 +51,7 @@ Save the resume in the current folder as `{{name}}_Resume.docx`, using the defau
 
 ## Reply
 
-- **File:** the path, and whether the one-page check passed or was skipped.
+- **File:** the path, and on a run to fit it to one page, what you cut or changed.
 - **Experiences used:** each with the title you used and one line on why it earns a spot for this role; then the ones left out, with a few words on why.
 - **Keywords:** the posting's key terms the resume now covers.
 - **Not covered:** the requirements the sources don't support, so a cover letter can address them.

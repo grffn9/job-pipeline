@@ -21,17 +21,14 @@ WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
 AGENT_BACKENDS = ("claude", "copilot")
 # Shell command prefixes the agent may run without asking: its document scripts (only as the
-# run note spells them, `uv run --no-project --with <pkg> python <script>`), Word export through
-# PowerShell, LibreOffice, and moving files around. Nothing whose job is fetching (curl, wget,
-# git, pip), no uvx and no bare python. This narrows accidents, not a determined attacker: uv run
-# installs packages and runs any script, and PowerShell runs anything. What backs it up is the
-# allowlisted environment (child_env) and, on macOS and Linux, the OS sandbox (sandbox_settings).
+# run note spells them, `uv run --no-project --with <pkg> python <script>`) and moving files
+# around. No PowerShell or LibreOffice: job-pipeline renders the PDF for the one-page check
+# itself (pages.py). Nothing whose job is fetching (curl, wget, git, pip), no uvx and no bare
+# python. This narrows accidents, not a determined attacker: uv run installs packages and runs
+# any script. What backs it up is the allowlisted environment (child_env) and, on macOS and
+# Linux, the OS sandbox (sandbox_settings).
 SHELL_ALLOW = (
     "uv run --no-project",
-    "powershell",
-    "pwsh",
-    "soffice",
-    "libreoffice",
     "ls",
     "mkdir",
     "mv",
@@ -141,7 +138,7 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
 SERVER_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
 
 # The only variables an agent gets (names compared upper-case, as Windows does): what the OS,
-# Node, uv, LibreOffice and a visible browser need to run, the proxy and CA settings that let
+# Node, uv and a visible browser need to run, the proxy and CA settings that let
 # the CLI reach its API, and below, the CLI's own sign-in. Everything else stays out, such as
 # GH_TOKEN, AWS_* or a DATABASE_URL, which a posting written to steer the agent could ask for.
 ENV_ALLOW = frozenset(

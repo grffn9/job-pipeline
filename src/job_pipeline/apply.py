@@ -31,7 +31,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from . import agent, agent_fill, forms, onboarding, posting, prompts
+from . import agent, agent_fill, forms, onboarding, pages, posting, prompts
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
 from .llm import SIGNED_OUT, LLMError
@@ -302,15 +302,14 @@ def run_note(
     interactive: bool = False,
     questions: Sequence[forms.Field] = (),
     letter_template: str | None = None,
-    folder: Path | None = None,
+    pages: int | None = None,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
     "questions" kind runs the letter prompt in questions mode on the form's essay questions,
     and "template" drafts the applicant's reusable cover letter template with it. A letter
-    run follows letter_template, the applicant's template in the packet, when given. Given the
-    packet `folder`, it gives LibreOffice a profile inside it: a sandboxed shell can't write
-    the one in the home folder (agent.sandbox_settings), nor should an agent change it."""
+    run follows letter_template, the applicant's template in the packet, when given. `pages`
+    makes it a fitting run: the document is saved already and renders to that many pages."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
@@ -344,6 +343,13 @@ def run_note(
             "the prompt, such as applications/<name>/. job_description.md is already saved; "
             "leave it."
         )
+        if pages is not None:
+            points.append(
+                f"`{output}` is already saved, and job-pipeline rendered it to PDF: it runs to "
+                f"{pages} pages. Edit it to fit on one page, following the prompt's rules for "
+                "fitting to one page, and save it under the same name. Leave the rest of it as "
+                "it is."
+            )
         if kind == "letter":
             points.append(f"Write in letter mode: there are no application questions.{sent}")
             if letter_template:
@@ -367,15 +373,15 @@ def run_note(
     points += [
         "Run Python as `uv run --no-project --with <package> python <script>`. Keep scripts and "
         "scratch files in .work/, and don't use git.",
-        "If a step can't be done (no PDF exporter, or Word doesn't finish within about 2 "
-        "minutes), skip it and say so rather than stopping.",
+        "Don't export to PDF or count pages yourself"
+        + (
+            ": once you finish, job-pipeline renders the saved file to PDF and counts its pages, "
+            "and runs you again to fit it if it runs over one page."
+            if kind in ONE_PAGE_KINDS
+            else "."
+        ),
+        "If a step can't be done, skip it and say so rather than stopping.",
     ]
-    if folder is not None:
-        profile = (folder / WORK / "libreoffice").as_uri()
-        points.append(
-            f'Run LibreOffice with its own profile: `soffice "-env:UserInstallation={profile}" '
-            "--headless --convert-to pdf <file>`."
-        )
     if interactive and kind == "questions":
         points.append(
             "The applicant is at the terminal: ask them when the prompt says to. No JSON reply "
@@ -645,6 +651,7 @@ class _Failed(Exception):
     """A step that stops this job's build; the message says why, for the person."""
 
 
+ONE_PAGE_KINDS = ("resume", "letter")  # the documents held to one page (pages.py)
 _KINDS = {
     "resume": "resume",
     "letter": "cover letter",
@@ -841,6 +848,7 @@ class _Job:
     rule: str | None = None  # the posting's rule on applicants using AI, built with --force
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
     checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
+    page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
 
     @property
     def id(self) -> int:
@@ -1149,20 +1157,71 @@ class _Job:
     def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> None:
         """Run the agent for one document, then check it saved a readable .docx this run, so a
         bad resume stops the build before the letter run. A document that passes goes in
-        CHECKED, with its prompt and the agent's reply, for a later --essays-only run."""
+        CHECKED, with its prompt, the agent's replies and its one-page check, for a later
+        --essays-only run."""
+        replied = len(self.replies)
         start = self._run(kind, prompt_name, output, resume)
+        self._saved(output, start)
+        check, flag = self._fit(kind, prompt_name, output, resume)
+        replies = [reply for _, reply in self.replies[replied:]]  # a fitting run's is second
+        entry = {"kind": kind, "file": output, "prompt": self.used[-1], "reply": replies[0]}
+        if len(replies) > 1:
+            entry["fit_reply"] = replies[1]
+        entry["page_check"] = check
+        if flag:
+            entry["page_flag"] = flag
+        self._checked_page(check, flag)
+        self.checked.append(entry)
+        record = json.dumps({"documents": self.checked}, indent=2)
+        (self.folder / CHECKED).write_text(record + "\n", encoding="utf-8")
+
+    def _saved(self, output: str, start: float | None) -> None:
+        """Stop the build unless output is a readable .docx, saved since start (when given)."""
         self._lift()
         path = self.folder / output
-        if not path.is_file() or path.stat().st_mtime < start - MTIME_SLACK:
+        if not path.is_file() or (start is not None and path.stat().st_mtime < start - MTIME_SLACK):
             raise _Failed(f"the agent didn't save {output}")
         try:
             docx_text(path)
         except ValueError:
             raise _Failed(f"{output} isn't a readable Word file") from None
-        reply = self.replies[-1][1]
-        self.checked.append({"kind": kind, "file": output, "prompt": self.used[-1], "reply": reply})
-        record = json.dumps({"documents": self.checked}, indent=2)
-        (self.folder / CHECKED).write_text(record + "\n", encoding="utf-8")
+
+    def _pages(self, output: str) -> pages.Rendered | str:
+        """output's page count, rendered here rather than by the agent, or why it couldn't be."""
+        try:
+            return pages.count(self.folder / output)
+        except (pages.Unavailable, pages.ExportError) as e:
+            return str(e)
+        except OSError as e:
+            return f"couldn't copy it to render: {e}"
+
+    def _checked_page(self, check: str, flag: str | None) -> None:
+        self.page_checks.append(check)
+        if flag:
+            self.flags.append(flag)
+
+    def _fit(
+        self, kind: str, prompt_name: str, output: str, resume: str | None
+    ) -> tuple[str, str | None]:
+        """The one-page check: render the saved document and, when it runs over, run the agent
+        once more to fit it (a headless build) or flag it (an interactive one). The result for
+        notes.md, and the flag when it still runs over. A machine with no PDF exporter skips
+        the check and says so."""
+        found = self._pages(output)
+        fitted = False
+        if isinstance(found, pages.Rendered) and found.pages > 1 and not self.opts.interactive:
+            self._run(kind, prompt_name, output, resume, fit_pages=found.pages)
+            self._saved(output, None)  # one the run left as it was is checked as it is
+            found, fitted = self._pages(output), True
+        again = " after a second run to fit it" if fitted else ""
+        if isinstance(found, str):
+            return f"{_KINDS[kind]} skipped{again} ({found})", None
+        count = f"{found.pages} page{'s' if found.pages > 1 else ''}"
+        check = f"{_KINDS[kind]} {count}{again} ({found.by})"
+        if found.pages == 1:
+            return check, None
+        even = " even after a run to fit it" if fitted else ""
+        return check, f"{output} runs to {count}{even}: trim it to one page before you send it"
 
     def _read_checked(self) -> dict[str, dict]:
         """CHECKED's entries by kind ({} when there is none, or it doesn't read). Only a plain
@@ -1183,6 +1242,10 @@ class _Job:
                 and file == Path(file).name not in ("", ".", "..")
                 and isinstance(item.get("prompt"), str)
                 and (reply is None or isinstance(reply, str))
+                and all(
+                    isinstance(item.get(k), str | None)
+                    for k in ("fit_reply", "page_check", "page_flag")
+                )
             ):
                 entries.setdefault(item["kind"], item)
         return entries
@@ -1207,10 +1270,15 @@ class _Job:
 
     def _reuse(self, record: dict[str, dict], kind: str, file: str) -> None:
         """Take a document the last build checked as this run's, with its prompt and the
-        agent's reply, so notes.md and the review flags read as a full build's."""
+        agent's replies and its one-page check, so notes.md and the review flags read as a
+        full build's."""
         entry = self._reusable(record, kind, file)
         self.used.append(entry["prompt"])
         self.replies.append((kind, entry["reply"]))
+        if "fit_reply" in entry:
+            self.replies.append((kind, entry["fit_reply"]))
+        if entry.get("page_check"):
+            self._checked_page(entry["page_check"], entry.get("page_flag"))
 
     def _draft_answers(self, resume: str) -> None:
         """Run the letter prompt in questions mode on the form's essays, then write answers.md
@@ -1251,10 +1319,18 @@ class _Job:
             lines += [f"{fence}text", draft, fence, "", f"Length: {length}", ""]
         return "\n".join(lines).rstrip() + "\n"
 
-    def _run(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> float:
-        """Run the agent once: the rendered prompt, then the run note for kind. When it began;
-        a headless run that times out or fails stops the build. The agent gets "\\n" line
-        endings on every OS, in either mode, whatever the prompt file was saved with."""
+    def _run(
+        self,
+        kind: str,
+        prompt_name: str,
+        output: str,
+        resume: str | None = None,
+        fit_pages: int | None = None,
+    ) -> float:
+        """Run the agent once: the rendered prompt, then the run note for kind (a fitting run
+        given the pages the document renders to). When it began; a headless run that times out
+        or fails stops the build. The agent gets "\\n" line endings on every OS, in either mode,
+        whatever the prompt file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
         self.used.append(f"{found.name} ({'bundled: ' if found.bundled else ''}{found.path})")
         note = run_note(
@@ -1264,7 +1340,7 @@ class _Job:
             interactive=self.opts.interactive,
             questions=self.essays if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
-            folder=self.folder,
+            pages=fit_pages,
         )
         text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
         work = self.folder / WORK
@@ -1275,7 +1351,8 @@ class _Job:
             self.runner.interactive(self.opts.agent, INTERACTIVE_LINE, self.folder)  # any exit
             self.replies.append((kind, None))
         else:  # a folder per run, so the letter run keeps the resume run's logs
-            log_dir, timeout = work / kind, self.opts.timeout
+            log_dir = work / (kind if fit_pages is None else f"{kind}-fit")
+            timeout = self.opts.timeout
             res = self.runner.headless(self.opts.agent, text, self.folder, log_dir, timeout)
             logs = f"(logs in {log_dir})"
             if res.timed_out:
@@ -1384,6 +1461,7 @@ class _Job:
             f"- Cover letter: {_letter_status(materials, want)}",
             f"- Prompts: {'; '.join(used)}",
             f"- {sources_line(self.resume_dir, self.survey)}",
+            *([f"- One-page check: {'; '.join(self.page_checks)}"] if self.page_checks else []),
             "",
             "## Review before you submit",
             "",
@@ -1420,9 +1498,14 @@ class _Job:
         if self.opts.interactive:
             lines.append("(interactive session)")
         else:
+            seen = set()
             for kind, reply in self.replies:
                 said = (reply or "").strip() or "(no reply)"
-                lines += [f"### {_KINDS[kind].capitalize()}", "", said, ""]
+                heading = _KINDS[kind].capitalize()
+                if kind in seen:  # the run that fitted it to one page
+                    heading += " (fitting it to one page)"
+                seen.add(kind)
+                lines += [f"### {heading}", "", said, ""]
         (self.folder / NOTES).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
     def _mark_ready(self) -> None:
