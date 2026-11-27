@@ -3948,13 +3948,16 @@ def test_a_columns_menu_arrow_swaps_with_its_neighbour_and_keeps_focus(site, bro
 def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
-    a, b = shown[1], shown[2]
+    a, b = "id", "status"
+    at_b = shown.index(b)
     page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
     page.wait_for_function(
-        f"() => document.querySelectorAll('#grid thead th[data-key]')[1].dataset.key === '{b}'"
+        "([i, k]) => document.querySelectorAll('#grid thead th[data-key]')[i].dataset.key === k",
+        arg=[at_b, a],
     )
     page.click(f"#grid th[data-key='{a}'] button.sort")
     assert page.get_attribute(f"#grid th[data-key='{a}']", "aria-sort") == "ascending"
+    assert row_ids(page) == sorted(ranked_ids(site))
 
 
 def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
