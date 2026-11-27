@@ -1442,6 +1442,35 @@ def test_a_survey_built_resume_is_written_from_the_profile_experiences(env):
     assert checked["documents"][0]["prompt"].startswith("profile-resume (bundled")
 
 
+BULLETS_SECTION = "## The resume-bullets prompt"
+
+
+def test_a_survey_built_resume_writes_its_bullets_with_the_resume_bullets_prompt(env):
+    # the agent can't reach the prompt library, so the build adds the prompt it uses
+    out, runner = env.build(survey=survey(env))
+    assert out.status == "built", out.message
+    first = runner.prompts[0]
+    body, rest = first.split(f"\n\n{BULLETS_SECTION}\n\n", 1)
+    assert body == bundled_prompt("profile-resume")
+    bullets, note = rest.split("\n</resume-bullets_prompt>\n\n", 1)
+    assert "<job_description>\njob_description.md" in bullets
+    assert note.startswith("## job-pipeline")  # the run note still comes last
+    notes = notes_of(env)
+    assert "profile-resume (bundled" in notes and "+ resume-bullets (bundled" in notes
+    checked = json.loads((env.folder() / ".checked.json").read_text(encoding="utf-8"))
+    assert "+ resume-bullets (bundled" in checked["documents"][0]["prompt"]
+
+
+def test_your_own_resume_bullets_prompt_wins_over_the_bundled_one(env):
+    prompts_dir = env.tmp / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "resume-bullets.md").write_text("My bullets for {{job_description}}", "utf-8")
+    out, runner = env.build(survey=survey(env), prompts_dir=prompts_dir)
+    assert out.status == "built", out.message
+    assert "<resume-bullets_prompt>\nMy bullets for job_description.md" in runner.prompts[0]
+    assert f"+ resume-bullets ({prompts_dir / 'resume-bullets.md'})" in notes_of(env)
+
+
 def test_your_own_resume_folder_keeps_the_tailor_resume_prompt(env):
     out, runner = env.build()
     assert out.status == "built", out.message

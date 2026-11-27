@@ -1230,6 +1230,7 @@ def test_apply_builds_from_the_setup_survey_when_there_is_no_resume_folder(
     assert apply.sources_line(applying.tmp / "nope", store) + "\n" in out
     assert "Resume sources: your Setup resume, My CV.docx (as the layout)" in out
     assert "Resume prompt: profile-resume — bundled (" in out  # written from the experiences
+    assert "  uses resume-bullets — bundled (" in out  # for the bullets
     assert applying.built[0].survey.folder == store.folder
 
     assert run_apply(applying, "2", "--dry-run") == 0
@@ -1400,6 +1401,28 @@ def test_apply_checks_the_prompts_before_reading_any_posting(
         assert {r["status"] for r in db.list()} == {"new"}
     if dry_run:  # the plan is still shown, so the run says what it would have done
         assert "  #1 Acme — ML Engineer -> 1_Acme_MLEngineer (cover letter: none)" in out
+
+
+def test_apply_checks_the_prompts_a_prompt_uses_before_reading_any_posting(
+    applying, monkeypatch, capsys
+):
+    from job_pipeline import posting
+
+    def no(*a, **kw):
+        raise AssertionError("no posting may be read once a prompt is known to be unusable")
+
+    monkeypatch.setattr(posting, "read", no)
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
+    store = setup_survey(applying.tmp / "survey")
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
+    folder = applying.tmp / "prompts"
+    folder.mkdir()
+    (folder / "resume-bullets.md").write_text("---\nname: [unclosed\n---\nBody", "utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_PROMPTS_DIR", str(folder))
+    assert run_apply(applying, "1") == 2
+    out = capsys.readouterr().out
+    assert "error: Prompt 'resume-bullets' in" in out and "can't be loaded" in out
+    assert applying.built == [] and "Building" not in out
 
 
 @pytest.mark.parametrize("extra", [[], ["--interactive"], ["--dry-run"]])

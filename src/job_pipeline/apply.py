@@ -709,6 +709,11 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
 PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
 
 
+def _prompt_label(prompt: prompts.Prompt) -> str:
+    """A prompt as notes.md lists it: its name and the file it came from."""
+    return f"{prompt.name} ({'bundled: ' if prompt.bundled else ''}{prompt.path})"
+
+
 def resume_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
     """The resume prompt a build runs: for a packet built from the setup survey, the one that
     writes from the profile's experiences and keeps the upload for style only, unless
@@ -1656,7 +1661,10 @@ class _Job:
         The agent gets "\\n" line endings on every OS, in either mode, whatever the prompt
         file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
-        self.used.append(f"{found.name} ({'bundled: ' if found.bundled else ''}{found.path})")
+        # with the prompts it uses (resume-bullets, for profile-resume) after it, since the
+        # agent is locked down and can't fetch them from the prompt library itself
+        composed, drawn_on = prompts.compose(found, {"name": self.name}, self.prompts_dir)
+        self.used.append(" + ".join(_prompt_label(p) for p in (found, *drawn_on)))
         note = run_note(
             kind,
             output=output,
@@ -1671,7 +1679,7 @@ class _Job:
             answered=answered,
             request=request,
         )
-        text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
+        text = _LINE_END_RE.sub("\n", composed + "\n\n" + note)
         work = self.folder / WORK
         start = time.time()
         if self.opts.interactive:

@@ -466,7 +466,8 @@ priorities
 determine the supported ranking keys. Packets started from the page are built from your
 Profile, with your other answers as prompt context. Each resume is written from your experiences
 (the bundled `profile-resume` prompt): the ones that fit the posting are picked and rewritten,
-with their links and attached files as evidence. The uploaded resume is used only for style
+with their links and attached files as evidence, and each one's bullets are written with the
+`resume-bullets` prompt, aimed at the posting. The uploaded resume is used only for style
 (layout, fonts, section order, tone and length): a `.docx` is the layout each resume keeps, and
 another format is styled after in a standard layout. A survey finished before experiences were
 asked has none, so its resumes are tailored from the uploaded resume's content instead. With the
@@ -637,7 +638,10 @@ way a prompt-library MCP server finds them (Markdown files, by frontmatter `name
 spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
-and the run says which file it used. Both prompts and the agent's CLI are checked before any
+and the run says which file it used. A prompt can name others it draws on in its frontmatter
+(`uses:`, each with the arguments to fill it in with, as `profile-resume` uses `resume-bullets`):
+the agent can't reach a prompt library, so each is found the same way and added after the
+prompt, and the prompt it is added to wins where the two differ. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
 experiences or an uploaded resume, its uploads and answers are used instead (see the setup
