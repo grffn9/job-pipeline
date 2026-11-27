@@ -7,9 +7,12 @@
 // and press Apply to selected), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
-// selecting it and pressing Enter, type value, press the key). Prints {banner, text, confirms,
-// calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
-// order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
+// selecting it and pressing Enter, type value, press the key), {choose: column key, id, value,
+// press: "Escape"?} (open that cell's dropdown, pick value, or press Escape), or {multi: column
+// key, id, pick: {name: "required" | "optional" | "none"}, press: "save" | "cancel"} (open
+// that cell's checklist, set each named document, press Save or Cancel). Prints {banner, text,
+// confirms, calls, noEditor, picked}: `picked` is what each checklist had ticked when it
+// opened, `text` every string the page shows (text and title attributes) in the order drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
 // (window.showPullProgress), and "load" reloads the jobs. "menu" presses the profile picture,
 // {menu: tab} presses that account menu item, {menuKey} presses a key in the open menu, and
@@ -237,6 +240,7 @@ async function main() {
   const calls = [];
   const confirms = [];
   const noEditor = [];
+  const picked = [];
   const fetch = async (path, opts = {}) => {
     calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
     if (path in failing) {
@@ -320,6 +324,55 @@ async function main() {
       grid.fire("dragover", { target, dataTransfer: transfer, ...at });
       grid.fire("drop", { target, dataTransfer: transfer, ...at });
       grid.fire("dragend", { target: handle, dataTransfer: transfer });
+    } else if (action.choose || action.multi) {
+      const key = action.choose || action.multi;
+      const td = row(action.id).querySelector(`td.c-${key}`);
+      querySelector("#grid-wrap").fire("dblclick", { target: td });
+      const select = td.querySelector("select");
+      const list = td.querySelector("div.multi-edit");
+      if (action.choose && select) {
+        if (action.press === "Escape") {
+          select.fire("keydown", { key: "Escape" });
+        } else {
+          select.value = action.value;
+          select.fire("change");
+        }
+      } else if (action.multi && list) {
+        const boxes = [...list.walk()].filter((n) => n.tag === "input");
+        const box = (kind, name) => boxes.find((n) => n.attrs[`data-${kind}`] === name);
+        picked.push(
+          boxes
+            .filter((n) => n.attrs["data-material"] !== undefined && n.checked)
+            .map((n) => n.attrs["data-material"] + (box("optional", n.attrs["data-material"]).checked ? " (optional)" : "")),
+        );
+        for (const [name, how] of Object.entries(action.pick || {})) {
+          const material = box("material", name);
+          material.checked = how !== "none";
+          material.fire("change");
+          const optional = box("optional", name);
+          optional.checked = how === "optional";
+          optional.fire("change");
+        }
+        list.querySelector(`button.${action.press || "save"}`).fire("click");
+      } else {
+        noEditor.push(`#${action.id} ${key}`);
+      }
+    } else if (action.edit) {
+      const grid = querySelector("#grid-wrap");
+      const td = row(action.id).querySelector(`td.c-${action.edit}`);
+      if (action.how === "enter") {
+        grid.fire("click", { target: td });
+        grid.fire("keydown", { target: grid, key: "Enter" });
+      } else {
+        grid.fire("dblclick", { target: td });
+      }
+      const input = td.querySelector("input");
+      if (!input) {
+        noEditor.push(`#${action.id} ${action.edit}`);
+      } else {
+        input.value = action.value ?? input.value;
+        input.fire("keydown", { key: action.press || "Enter" });
+      }
     } else if (action.key) {
       const grid = querySelector("#grid-wrap");
       grid.fire("click", { target: row(action.id).querySelector("td[data-col]") });
@@ -354,22 +407,6 @@ async function main() {
       const select = row(action.id).querySelector("select");
       select.value = action.status;
       select.fire("change");
-    } else if (action.edit) {
-      const grid = querySelector("#grid-wrap");
-      const td = row(action.id).querySelector(`td.c-${action.edit}`);
-      if (action.how === "enter") {
-        grid.fire("click", { target: td });
-        grid.fire("keydown", { target: grid, key: "Enter" });
-      } else {
-        grid.fire("dblclick", { target: td });
-      }
-      const input = td.querySelector("input");
-      if (!input) {
-        noEditor.push(`#${action.id} ${action.edit}`);
-      } else {
-        input.value = action.value ?? input.value;
-        input.fire("keydown", { key: action.press || "Enter" });
-      }
     }
     for (let i = 0; i < 5; i++) await tick();
   }
@@ -386,6 +423,7 @@ async function main() {
       confirms,
       calls,
       noEditor,
+      picked,
       rows: body.children.filter((n) => n.dataset.id !== undefined).map((n) => Number(n.dataset.id)),
       tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
       views: sections.filter((x) => !x.hidden).map((x) => x.id),

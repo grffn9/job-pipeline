@@ -14,12 +14,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from . import culture, stability
+from . import culture, edits, stability
 from .comp import Pay
 from .dedup import group_key
-from .models import CATEGORIES, STATUSES, Job
+from .models import CATEGORIES, Job
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -95,6 +95,9 @@ V11_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 12: where the person dragged the job in the ui's table, 1 first (0 = not
 # placed: it shows in rank order, ahead of the placed ones). Only set_order sets it.
 V12_COLUMNS = {"position": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 13: the scanned fields the person corrected by hand (JSON list of
+# column names, in the order first corrected). A scan never changes them again (see _merge).
+V13_COLUMNS = {"edited": "TEXT NOT NULL DEFAULT '[]'"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -107,8 +110,9 @@ ADDED_COLUMNS = {  # in the order added
     **V10_COLUMNS,
     **V11_COLUMNS,
     **V12_COLUMNS,
+    **V13_COLUMNS,
 }
-JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
+JSON_COLUMNS = {"locations", "countries", "variants", "pay", "edited"}  # stored as JSON text
 
 
 COLUMNS = {
@@ -116,7 +120,9 @@ COLUMNS = {
     "locations", "reason", "source", "job_id", "scan_date", "status", "submitted", "network",
     "interview", "notes", *ADDED_COLUMNS,
 }  # fmt: skip
-EDITABLE = {"status", "submitted", "network", "interview", "notes"}
+KEYS = {"title_key", "company_key"}  # duplicate-check keys, kept in step with title and company
+# What update() changes: what you track and the scanned fields you may correct (edits.FIELDS).
+EDITABLE = frozenset(edits.FIELDS)
 
 
 class DBError(RuntimeError):
@@ -186,7 +192,7 @@ def _decode(row: sqlite3.Row) -> dict:
     location or country as a list of one, so lists and merges never trip over it.
     """
     rec = dict(row)
-    for k, item in (("locations", str), ("countries", str), ("variants", dict)):
+    for k, item in (("locations", str), ("countries", str), ("variants", dict), ("edited", str)):
         v = _load(rec.get(k))
         if isinstance(v, item) and item is str:
             v = [v]
@@ -315,7 +321,8 @@ def _merge(cur: dict, job: Job) -> dict:
         changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
         if cur.get("learned_via") == SOURCE_LABEL and cur.get("job_id"):
             changes["materials"] = ", ".join(job.materials or ["Resume"])
-    return changes
+    # A field the person corrected stays as they left it, even blank: they know better.
+    return {k: v for k, v in changes.items() if k not in set(cur.get("edited") or ())}
 
 
 class JobDB:
@@ -515,7 +522,7 @@ class JobDB:
 
     def set_fields(self, job_id: int, **fields) -> None:
         """Set columns on one row (no validation of values; callers check them)."""
-        unknown = set(fields) - COLUMNS
+        unknown = set(fields) - COLUMNS - KEYS
         if unknown:
             raise DBError(f"Unknown column(s): {', '.join(sorted(unknown))}")
         if not fields:
@@ -641,31 +648,32 @@ class JobDB:
         return cur.lastrowid
 
     def update(self, job_id: int, **fields) -> None:
-        """Set any of status, submitted, network, interview, notes on one job.
+        """Set any EDITABLE fields on one job, each typed as the person typed it (edits.read):
+        what they track (status, submitted, network, interview, notes) or a scanned field they
+        correct, which is then recorded in edited so a scan never changes it again.
 
         Dates accept the same forms as deadlines and are stored as YYYY-MM-DD; "" clears one.
+        Every value is checked first: one that can't be stored saves nothing.
         """
         unknown = set(fields) - EDITABLE
         if unknown:
             raise DBError(f"Can't edit {', '.join(sorted(unknown))}")
-        if "status" in fields:
-            s = fields["status"]
-            if not isinstance(s, str) or not s.strip():
-                raise DBError(
-                    f"Status must be a non-empty string; built-ins: {', '.join(STATUSES)}"
-                )
-            fields["status"] = s.strip()
-        for k in ("submitted", "interview"):
-            if fields.get(k):
-                iso = _iso(fields[k])
-                if iso is None:
-                    raise DBError(f"Not a date for {k}: {fields[k]!r} (try YYYY-MM-DD)")
-                fields[k] = iso
-            elif k in fields:
-                fields[k] = None
+        try:
+            fields = {k: edits.read(k, v) for k, v in fields.items()}
+        except edits.EditError as e:
+            raise DBError(str(e)) from None
+        corrected = [k for k in fields if k not in edits.TRACKING]
+        if "title" in fields:
+            fields["title_key"] = norm(fields["title"])
+        if "company" in fields:
+            fields["company_key"] = norm(fields["company"])
         with self.write():
-            if self.conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone() is None:
+            row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
                 raise JobNotFound(f"No job with id {job_id}")
+            before = _decode(row)["edited"]
+            if new := [k for k in corrected if k not in before]:
+                fields["edited"] = [*before, *new]
             self.set_fields(job_id, **fields)
 
     def edit(self, job_id: int, today: str, **fields) -> None:

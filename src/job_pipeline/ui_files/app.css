@@ -786,7 +786,7 @@ main {
   font-size: 12px;
 }
 
-/* Cells you track yourself: double-click or Enter edits them in place. */
+/* Cells you track or correct: double-click or Enter edits them in place. */
 .grid td.editable {
   cursor: text;
 }
@@ -801,6 +801,52 @@ main {
   background: var(--bg);
   border: 1px solid var(--accent);
   border-radius: 4px;
+}
+
+.grid td .cell-select {
+  min-width: 120px;
+  margin: -2px 0;
+  padding: 1px 4px;
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+}
+
+/* Materials: a checklist of documents, each with an "optional" tick; the cell grows to fit. */
+.grid td.multi-open {
+  overflow: visible;
+  white-space: normal;
+  height: auto;
+  vertical-align: top;
+}
+
+.grid td .multi-edit {
+  display: grid;
+  gap: 2px;
+  min-width: 220px;
+  padding: 4px 6px;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+}
+
+.grid td .multi-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.grid td .multi-optional {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.grid td .multi-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 .grid td.empty {

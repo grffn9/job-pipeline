@@ -252,7 +252,17 @@ Use **Add job** for a posting you found yourself. The table is where you track p
 `job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
 reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
 it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date that can't be
-read is refused with nothing saved. Marking a job `applied` fills in today as its submitted date
+read is refused with nothing saved.
+
+When a scan got a job wrong or didn't pull something, correct it the same way: the position,
+company, link, pay (typed as you'd write it, such as `$120,000–$150,000/year`), category, level,
+workplace, clearance, deadline, locations, countries, essays and the benefits, culture, growth,
+mission, balance and job-security scores. Fields with set answers open a dropdown, and Materials
+opens a checklist of documents, each with an "optional" tick. What the table works out from them
+(rank, where, effort, title fit, similar to, filtered out) follows the change, and a later scan
+never undoes a correction, even one you cleared. What identifies the job and what job-pipeline
+records itself stay read-only: its ID, board job ID, source, found date, variants, classifier
+reason, form read, packet and AI rule. Marking a job `applied` fills in today as its submitted date
 when it has none, and a `ready` job has a **Mark applied** button next to **Open** for when you
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.

@@ -35,7 +35,18 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote, unquote
 
-from . import accounts, ai_usage, apply, culture, from_survey, rank, redact, stability, xlsx_io
+from . import (
+    accounts,
+    ai_usage,
+    apply,
+    culture,
+    edits,
+    from_survey,
+    rank,
+    redact,
+    stability,
+    xlsx_io,
+)
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -46,9 +57,10 @@ from .prefs import Prefs, PrefsError
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
-# The spreadsheet's columns, in order: a row's key and its header.
+# The spreadsheet's columns, in order: a row's key, its header and, for a field the person may
+# correct or track, how its cell is edited (edits.spec; status has its own picker).
 COLUMNS = [
-    {"key": key, "label": label}
+    {"key": key, "label": label} | ({"edit": spec} if (spec := edits.spec(key)) else {})
     for key, label in (
         ("rank", "Rank"),
         ("id", "ID"),
@@ -92,7 +104,8 @@ COLUMNS = [
         ("variants", "Variants"),
     )
 ]
-_INTERNAL = ("title_key", "company_key")  # duplicate-check keys, not properties
+# Duplicate-check keys and which fields were corrected by hand: bookkeeping, not properties.
+_INTERNAL = ("title_key", "company_key", "edited")
 
 
 def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
@@ -1330,10 +1343,13 @@ class Handler(BaseHTTPRequestHandler):
         return scan_run.start(companies)
 
     def _edit(self, body) -> dict:
-        """Change a job's EDITABLE fields, as `job-pipeline update` does: {"id": job id, field:
-        text, ...}. Marking it applied records today as submitted (JobDB.edit); dates are
-        checked first, so a bad one saves nothing. The day's first edit backs up the database
-        (Workspace.backups). Returns the job's editable fields as stored, and can_apply."""
+        """Change a job's EDITABLE fields: {"id": job id, field: text (or a list for materials
+        and places), ...}: what the person tracks, as `job-pipeline update` does, or a scanned
+        field they correct (edits.read). Marking it applied records today as submitted
+        (JobDB.edit); every value is checked first, so a bad one saves nothing. The day's
+        first edit backs up the database (Workspace.backups). Returns the job as the table
+        shows it, and the whole table ranked again (jobs): a correction can move any row and
+        changes what is worked out from it, such as effort."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, field: value, ...}')
@@ -1345,7 +1361,10 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.BAD_REQUEST, f"can't edit {', '.join(unknown)}: only {_EDITS}"
             )
-        if not all(isinstance(v, str) for v in fields.values()):
+        lists = {k for k, f in edits.FIELDS.items() if f.kind in ("multi", "list", "countries")}
+        if not all(
+            isinstance(v, str) or (k in lists and isinstance(v, list)) for k, v in fields.items()
+        ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
         ws = self._ws()
         with ws.open_db() as db:
@@ -1357,9 +1376,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
             except DBError as e:  # a bad date or an empty status: nothing saved
                 raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
-            row = db.get(job_id)
-        job = {k: row[k] for k in sorted(EDITABLE)} | {"can_apply": row["status"] == "new"}
-        return {"ok": True, "id": job_id, "job": job}
+            rows = db.list()
+        table = job_rows(rows, self._prefs(), ws.applications)
+        job = next(r for r in table if r["id"] == job_id)
+        return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
