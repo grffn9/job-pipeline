@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, ai_usage, apply, boards, cli, llm, onboarding, scan, ui
+from job_pipeline import accounts, ai_usage, apply, boards, cli, edits, llm, onboarding, scan, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs, load_prefs
@@ -83,8 +83,9 @@ def test_job_rows_are_in_rank_order_with_every_stored_property(jobs):
     assert [r["id"] for r in rows] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml, ids.uk]
     assert [r["rank"] for r in rows] == [1, 2, 3, 4, 5, 6]
     for r in rows:
-        assert set(COLUMNS) | {"id"} <= set(r)  # every stored field
-        assert "title_key" not in r and "company_key" not in r  # internal keys stay out
+        assert set(COLUMNS) - {"edited"} | {"id"} <= set(r)  # every stored field
+        for internal in ("title_key", "company_key", "edited"):  # bookkeeping stays out
+            assert internal not in r
 
 
 def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
@@ -839,10 +840,12 @@ def test_marking_a_job_applied_records_today_as_submitted(site):
     status, _, data = post(site, "/api/update", {"id": site.ids.ready, "status": "applied"})
     today = date.today().isoformat()
     assert status == 200
-    assert data["job"] == {
+    tracked = {k: data["job"][k] for k in ("status", "submitted", "network", "interview", "notes")}
+    assert tracked == {
         "status": "applied", "submitted": today, "network": None, "interview": None,
-        "notes": None, "can_apply": False,
+        "notes": None,
     }  # fmt: skip
+    assert data["job"]["can_apply"] is False
     assert stored(site, site.ids.ready)["submitted"] == today
     # A date already recorded is kept; one given wins.
     post(site, "/api/update", {"id": site.ids.ready, "status": "interviewing"})
@@ -880,7 +883,11 @@ def test_a_bad_date_shows_the_error_and_saves_nothing(site):
 @pytest.mark.parametrize(
     "body",
     [
-        {"title": "Chief AI Officer"},  # a scanned field
+        {"job_id": "123"},  # the board's own id for it
+        {"source": "lever"},  # which board apply reads it from
+        {"effort": "1"},  # worked out from its materials
+        {"title": " "},  # a job needs a title
+        {"materials": "Resume", "pay": "competitive"},  # one bad value saves nothing
         {"packet": "../elsewhere"},  # only apply sets it
         {"notes": 5},
         {"status": None},
@@ -892,6 +899,45 @@ def test_only_the_editable_fields_can_be_changed(site, body):
     status, _, data = post(site, "/api/update", {"id": site.ids.ml} | body)
     assert status == 400 and data["error"]
     assert stored(site, site.ids.ml) == before
+
+
+def test_columns_say_how_each_correctable_field_is_edited():
+    spec = {c["key"]: c.get("edit") for c in ui.COLUMNS}
+    assert spec["title"] == {"kind": "text"}
+    assert spec["deadline"]["kind"] == "date"
+    assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
+    assert spec["culture"]["kind"] == "choice"
+    for key in ("rank", "id", "effort", "where", "title_fit", "job_id", "source", "scan_date",
+                "status", "similar_to", "filtered", "packet", "form_read"):  # fmt: skip
+        assert spec[key] is None, key  # status has its own picker
+
+
+def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
+    ml = site.ids.ml
+    before = next(r for r in call(site, "GET", "/api/jobs")[2]["jobs"] if r["id"] == ml)
+    assert before["effort"] == 2  # its cover letter
+    body = {"id": ml, "title": "Senior ML Engineer", "materials": ["Resume", "Writing Sample",
+            "Transcript"], "pay": "", "locations": "Austin, TX"}  # fmt: skip
+    status, _, data = post(site, "/api/update", body)
+    assert status == 200 and data["id"] == ml
+    job = data["job"]
+    assert job["title"] == "Senior ML Engineer"
+    assert job["materials"] == "Resume, Writing Sample, Transcript"
+    assert job["effort"] == 3  # worked out again from the new materials
+    assert job["pay"] == "" and job["locations"] == ["Austin, TX"]
+    assert "edited" not in job and "title_key" not in job
+    # The whole table, ranked again, so every row's rank follows the change.
+    assert {r["id"] for r in data["jobs"]} == set(vars(site.ids).values())
+    assert next(r for r in data["jobs"] if r["id"] == ml) == job
+    row = stored(site, ml)
+    assert row["pay"] is None and row["edited"] == ["title", "materials", "pay", "locations"]
+
+
+def test_a_correction_that_cant_be_read_says_why(site):
+    status, _, data = post(site, "/api/update", {"id": site.ids.ml, "mission": "9"})
+    assert status == 400 and "from 0 to 5" in data["error"]
+    status, _, data = post(site, "/api/update", {"id": site.ids.ml, "notes": ["x"]})
+    assert status == 400 and data["error"]
 
 
 @pytest.mark.parametrize("body", [[], "x", {"notes": "x"}, {"id": "1", "notes": "x"},
