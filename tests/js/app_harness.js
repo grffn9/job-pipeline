@@ -41,8 +41,9 @@
 // `confirm` is what window.confirm answers (false unless given).
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
-// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it. `opened` lists
-// the dialogs open at the end, `links` every shown link's href.
+// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, {uncheck:
+// element id} unticks that checkbox. `opened` lists the dialogs open at the end, `links` every
+// shown link's href and `frames` every shown frame's src.
 "use strict";
 
 const vm = require("node:vm");
@@ -412,6 +413,9 @@ async function main() {
         (n) => n.tag === "button" && n.attrs.title.startsWith(`Sort by ${action.sort} `),
       );
       button.fire("click");
+    } else if (action.uncheck) {
+      node(action.uncheck).checked = false;
+      node(action.uncheck).fire("change");
     } else if (action.check) {
       node(action.check).checked = true;
       node(action.check).fire("change");
@@ -495,6 +499,7 @@ async function main() {
       cellRef: node("cell-ref").textContent,
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
+      frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),

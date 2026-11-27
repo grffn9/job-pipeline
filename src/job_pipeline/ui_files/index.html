@@ -218,6 +218,8 @@
         <article class="review-preview" id="review-preview" aria-label="Preview" tabindex="0"></article>
         <aside class="review-side">
           <a id="review-file" class="review-file" hidden>Download</a>
+          <a id="review-pdf" class="review-file" hidden>Download PDF</a>
+          <p class="review-note muted" id="review-pdf-note" role="status" hidden></p>
           <p class="review-busy" id="review-busy" role="status" hidden></p>
           <form id="review-form" class="review-form">
             <label for="review-request" id="review-request-label">Ask the AI to change it</label>
@@ -231,6 +233,9 @@
       <footer class="dialog-actions review-actions">
         <button type="button" id="review-done">Close</button>
         <button type="button" id="review-applied">Mark applied</button>
+        <label class="review-with-pdfs" id="review-with-pdfs-label" hidden>
+          <input type="checkbox" id="review-with-pdfs" checked> Include PDFs
+        </label>
         <a class="button primary" id="review-zip" download>Download for submission</a>
       </footer>
     </div>
