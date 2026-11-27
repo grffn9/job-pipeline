@@ -37,7 +37,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from . import agent, agent_fill, forms, onboarding, pages, posting, prompts
+from . import agent, agent_fill, applicant, forms, onboarding, pages, posting, prompts
 from . import progress as progress_
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
@@ -63,6 +63,37 @@ def packet_name(job_id: int, company: str, title: str, limit: int = 60) -> str:
     role = next((r for r in map(_camel, _QUALIFIER_RE.split(title)) if r), "Job")
     name = f"{job_id}_{_camel(company) or 'Company'}_{role}"
     return name[: max(limit, len(str(job_id)))].rstrip("_")
+
+
+_NAME_PART_RE = re.compile(r"[^A-Za-z0-9-]")
+
+
+def file_stem(person: str) -> str:
+    """The applicant's name as the start of a document's file name ("Jane Doe" -> "Jane_Doe"),
+    safe on every OS: accents folded to ASCII, each word kept to letters, digits and hyphens,
+    joined by "_". "" when the name has none."""
+    ascii_text = unicodedata.normalize("NFKD", person).encode("ascii", "ignore").decode()
+    return "_".join(w for w in (_NAME_PART_RE.sub("", w) for w in ascii_text.split()) if w)
+
+
+def applicant_name(root: Path, environ: Mapping[str, str] | None = None) -> str:
+    """The applicant's first and last name, to name their packet's documents after: from the
+    applicant profile (applicant.profile_path), else the setup survey's basics
+    (JOB_PIPELINE_ONBOARDING); "" when neither gives one."""
+    env = os.environ if environ is None else environ
+    try:
+        return applicant.load(applicant.profile_path(root, env)).full_name.strip()
+    except (applicant.ApplicantError, OSError, ValueError):
+        pass
+    folder = (env.get(SURVEY_VAR) or "").strip()
+    if not folder:
+        return ""
+    try:
+        basics = onboarding.Onboarding(Path(folder).expanduser()).answers().get("personal")
+    except (onboarding.OnboardingError, OSError, ValueError):
+        return ""
+    name = basics.get("name") if isinstance(basics, dict) else None
+    return " ".join(str(name or "").split())
 
 
 # Stored lists are ", "-joined; hand-entered workbook cells may use ";" or one item per line.
@@ -923,6 +954,7 @@ def build(
     runner: Runner | None = None,
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
+    person: str = "",
 ) -> Outcome:
     """Build one job's packet in applications/<packet> and mark the job ready.
 
@@ -934,6 +966,8 @@ def build(
 
     survey (see survey_source) gives the resume sources from the setup survey's uploads
     instead of resume_dir, and drafts the cover letter template once when it was skipped.
+    person (applicant_name) names the documents: "Jane_Doe_Resume.docx"; blank, they are
+    named after the packet folder as before.
     """
     job = _Job(
         db=db,
@@ -947,6 +981,7 @@ def build(
         runner=runner or Runner(),
         today=today or date.today(),
         survey=survey,
+        person=person,
     )
     out = Outcome(job.id, "failed", job.name)
     try:
@@ -986,13 +1021,25 @@ def build(
 REVISABLE = {"resume": "resume", "letter": "cover letter", "answers": "essay answers"}
 
 
-def piece_file(packet: str, piece: str) -> str:
-    """The file in a packet folder named packet that holds piece (REVISABLE)."""
-    return {
-        "resume": f"{packet}_Resume.docx",
-        "letter": f"{packet}_Cover_Letter.docx",
-        "answers": ANSWERS,
-    }[piece]
+_PIECE_SUFFIX = {"resume": "_Resume.docx", "letter": "_Cover_Letter.docx"}
+
+
+def piece_file(folder: Path, piece: str, person: str = "") -> str:
+    """The file in a packet folder that holds piece (REVISABLE). A resume or letter the folder
+    already has keeps its name, so packets built before the applicant's name was known (named
+    "<packet>_Resume.docx") still read; a new one is "<First>_<Last>_Resume.docx" after person
+    (file_stem), else after the folder."""
+    if piece == "answers":
+        return ANSWERS
+    suffix = _PIECE_SUFFIX[piece]
+    found = sorted(
+        p.name
+        for p in folder.glob(f"*{suffix}")
+        if not p.name.startswith("~$") and p.is_file()  # never Word's lock file
+    )
+    if found:
+        return found[0]
+    return f"{file_stem(person) or folder.name}{suffix}"
 
 
 def _packet_folder(row: dict, applications: Path) -> Path | None:
@@ -1032,7 +1079,7 @@ def _versions(folder: Path) -> list[tuple[int, Path]]:
 def earlier_version(folder: Path, piece: str) -> Path | None:
     """The version of piece (REVISABLE) that its last revision in this packet folder replaced,
     which undo puts back; None when there is none."""
-    file = piece_file(folder.name, piece)
+    file = piece_file(folder, piece)
     found = [(n, p) for n, p in _versions(folder) if p.name == f"{n}-{file}"]
     return max(found)[1] if found else None
 
@@ -1069,7 +1116,7 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         out.message = f"#{row['id']} has no packet to undo a change in"
         return out
     out.packet = folder.name
-    label, file = REVISABLE[piece], piece_file(folder.name, piece)
+    label, file = REVISABLE[piece], piece_file(folder, piece)
     lock = folder / LOCK
     if why := _claim(lock):
         out.message = why
@@ -1113,6 +1160,7 @@ def revise(
     runner: Runner | None = None,
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
+    person: str = "",
 ) -> Outcome:
     """Change one piece of a job's built packet (its resume, cover letter or essay answers) as
     the applicant asks in request, from the page's review. The packet keeps its status; its
@@ -1131,7 +1179,7 @@ def revise(
         out.message = f"#{row['id']} has no packet to revise: build it first"
         return out
     name = out.packet = folder.name
-    file = piece_file(name, piece)
+    file = piece_file(folder, piece, person)
     if not (folder / file).is_file():
         out.message = f"the packet has no {REVISABLE[piece]} to revise"
         return out
@@ -1147,6 +1195,7 @@ def revise(
         runner=runner or Runner(),
         today=today or date.today(),
         survey=survey,
+        person=person,
     )
     lock = folder / LOCK
     if why := _claim(lock):
@@ -1177,6 +1226,7 @@ class _Job:
     runner: Runner
     today: date
     survey: onboarding.Onboarding | None = None  # its uploads are the sources, not resume_dir
+    person: str = ""  # the applicant's name, which new documents are named after (piece_file)
     letter_template: str | None = None  # the applicant's letter template in the packet
     standard_layout: bool = False  # the survey's resume upload was skipped: none to copy
     flags: list[str] = field(default_factory=list)
@@ -1278,8 +1328,8 @@ class _Job:
             self.moved.append((p, old / p.name))
 
     def run(self, entry: dict | None) -> Outcome:
-        resume = f"{self.name}_Resume.docx"
-        letter = f"{self.name}_Cover_Letter.docx"
+        resume = piece_file(self.folder, "resume", self.person)
+        letter = piece_file(self.folder, "letter", self.person)
         only = self.opts.essays_only
         record = self._read_checked() if only else {}
         if only:  # before the posting is read: without a checked resume there is nothing to do
@@ -1769,7 +1819,7 @@ class _Job:
             prompt = resume_prompt(self.prefs, self.survey)
         else:  # the letter, or the essay answers drafted with its prompt in questions mode
             prompt = letter_prompt(self.prefs, self.survey)
-        resume = f"{self.name}_Resume.docx"
+        resume = piece_file(self.folder, "resume", self.person)
         sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
         try:
             self._copy_resume()
