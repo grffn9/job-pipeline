@@ -1,0 +1,197 @@
+"""pages: render a .docx to PDF outside the agent and count its pages.
+
+No test runs LibreOffice or Word: the exporters are fakes, and the two real ones are checked
+through the command they would run, with subprocess.run replaced.
+"""
+
+import base64
+import subprocess
+from pathlib import Path
+
+import pytest
+from pypdf import PdfWriter
+
+from job_pipeline import pages
+
+
+def write_pdf(path: Path, count: int) -> Path:
+    writer = PdfWriter()
+    for _ in range(count):
+        writer.add_blank_page(612, 792)
+    with path.open("wb") as f:
+        writer.write(f)
+    return path
+
+
+def docx(tmp_path: Path) -> Path:
+    path = tmp_path / "packet" / "1_Acme_Resume.docx"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"PK fake docx")
+    return path
+
+
+def fake(count: int, seen: list | None = None):
+    def export(src: Path, out: Path) -> Path:
+        if seen is not None:
+            seen.append((src, src.read_bytes(), out))
+        return write_pdf(out / "rendered.pdf", count)
+
+    return export
+
+
+def unavailable(src: Path, out: Path) -> Path:
+    raise pages.Unavailable("not installed")
+
+
+def failing(why: str):
+    def export(src: Path, out: Path) -> Path:
+        raise pages.ExportError(why)
+
+    return export
+
+
+def test_pdf_pages_counts_the_pages_of_a_pdf(tmp_path):
+    assert pages.pdf_pages(write_pdf(tmp_path / "a.pdf", 1)) == 1
+    assert pages.pdf_pages(write_pdf(tmp_path / "b.pdf", 3)) == 3
+
+
+def test_an_unreadable_pdf_is_an_export_error(tmp_path):
+    bad = tmp_path / "bad.pdf"
+    bad.write_bytes(b"not a pdf")
+    with pytest.raises(pages.ExportError, match="isn't a readable PDF"):
+        pages.pdf_pages(bad)
+
+
+def test_count_renders_a_copy_outside_the_packet_and_counts_its_pages(tmp_path):
+    src, seen = docx(tmp_path), []
+    rendered = pages.count(src, {"Fake": fake(2, seen)})
+    assert (rendered.pages, rendered.by) == (2, "Fake")
+    ((copy, data, out),) = seen
+    assert data == b"PK fake docx" and copy.suffix == ".docx"
+    assert src.parent not in (copy.parent, out, *copy.parents)  # never in the packet folder
+    assert not copy.exists() and not out.exists()  # its temp folder is gone
+    assert sorted(p.name for p in src.parent.iterdir()) == ["1_Acme_Resume.docx"]
+
+
+def test_count_moves_past_an_exporter_that_is_not_installed(tmp_path):
+    rendered = pages.count(docx(tmp_path), {"Missing": unavailable, "Next": fake(1)})
+    assert (rendered.pages, rendered.by) == (1, "Next")
+
+
+def test_count_moves_past_an_exporter_that_fails(tmp_path):
+    rendered = pages.count(docx(tmp_path), {"Broken": failing("crashed"), "Next": fake(1)})
+    assert (rendered.pages, rendered.by) == (1, "Next")
+
+
+def test_count_with_no_exporter_installed_says_what_to_install(tmp_path):
+    with pytest.raises(pages.Unavailable, match="LibreOffice"):
+        pages.count(docx(tmp_path), {"Missing": unavailable})
+    with pytest.raises(pages.Unavailable):
+        pages.count(docx(tmp_path), {})
+
+
+def test_count_when_every_exporter_fails_says_why_each_did(tmp_path):
+    with pytest.raises(pages.ExportError) as e:
+        pages.count(docx(tmp_path), {"A": failing("timed out"), "B": failing("crashed")})
+    assert "A: timed out" in str(e.value) and "B: crashed" in str(e.value)
+
+
+def test_an_exporter_that_writes_no_readable_pdf_fails(tmp_path):
+    def junk(src, out):
+        (out / "x.pdf").write_bytes(b"junk")
+        return out / "x.pdf"
+
+    with pytest.raises(pages.ExportError, match="isn't a readable PDF"):
+        pages.count(docx(tmp_path), {"Junk": junk})
+
+
+def test_the_real_exporters_are_libreoffice_then_word(monkeypatch):
+    monkeypatch.undo()  # conftest's no_real_exporters
+    assert pages.EXPORTERS == {"LibreOffice": pages.libreoffice, "Word": pages.word}
+
+
+@pytest.fixture
+def ran(monkeypatch):
+    """subprocess.run in pages, faked: records each call and writes the PDF it would."""
+    calls = []
+
+    def run(argv, **kw):
+        calls.append((argv, kw))
+        if (kw.get("env") or {}).get("JOB_PIPELINE_PDF"):
+            write_pdf(Path(kw["env"]["JOB_PIPELINE_PDF"]), 1)
+        elif "--outdir" in argv:
+            out, src = Path(argv[argv.index("--outdir") + 1]), Path(argv[-1])
+            write_pdf(out / f"{src.stem}.pdf", 1)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(pages.subprocess, "run", run)
+    return calls
+
+
+def test_libreoffice_runs_headless_with_pinned_arguments_and_its_own_profile(
+    tmp_path, monkeypatch, ran
+):
+    monkeypatch.setattr(pages, "_soffice", lambda: "/usr/bin/soffice")
+    src = tmp_path / "doc.docx"
+    src.write_bytes(b"PK")
+    out = tmp_path / "out"
+    out.mkdir()
+    pdf = pages.libreoffice(src, out)
+    assert pdf == out / "doc.pdf" and pdf.is_file()
+    ((argv, kw),) = ran
+    profile = (out / "profile").as_uri()
+    assert argv == [
+        "/usr/bin/soffice", f"-env:UserInstallation={profile}", "--headless", "--norestore",
+        "--convert-to", "pdf", "--outdir", str(out), str(src),
+    ]  # fmt: skip
+    assert kw["timeout"] == pages.EXPORT_WAIT
+
+
+def test_libreoffice_not_installed_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_soffice", lambda: None)
+    with pytest.raises(pages.Unavailable):
+        pages.libreoffice(tmp_path / "doc.docx", tmp_path)
+
+
+def test_libreoffice_that_times_out_or_fails_is_an_export_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "_soffice", lambda: "soffice")
+
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(pages.subprocess, "run", slow)
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.libreoffice(tmp_path / "doc.docx", tmp_path)
+
+    def broken(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, "", "Error: source file could not be loaded")
+
+    monkeypatch.setattr(pages.subprocess, "run", broken)
+    with pytest.raises(pages.ExportError, match="could not be loaded"):
+        pages.libreoffice(tmp_path / "doc.docx", tmp_path)
+
+
+def test_word_is_unavailable_off_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(pages, "WINDOWS", False)
+    with pytest.raises(pages.Unavailable):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+
+
+def test_word_exports_through_a_fixed_script_with_the_paths_in_the_environment(
+    tmp_path, monkeypatch, ran
+):
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+    src = tmp_path / "doc.docx"
+    src.write_bytes(b"PK")
+    pdf = pages.word(src, tmp_path)
+    assert pdf.is_file()
+    ((argv, kw),) = ran
+    assert argv[:-1] == ["C:/Windows/powershell.exe", "-NoProfile", "-NonInteractive",
+                         "-ExecutionPolicy", "Bypass", "-EncodedCommand"]  # fmt: skip
+    script = base64.b64decode(argv[-1]).decode("utf-16-le")
+    assert script == pages.WORD_SCRIPT  # the same script every time: no path in it
+    assert "SaveAs2" in script and "AutomationSecurity = 3" in script
+    assert kw["env"]["JOB_PIPELINE_DOCX"] == str(src)
+    assert kw["env"]["JOB_PIPELINE_PDF"] == str(pdf)
+    assert kw["timeout"] == pages.EXPORT_WAIT

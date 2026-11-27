@@ -1,0 +1,175 @@
+"""Render a packet's .docx to PDF and count its pages, for apply's one-page check.
+
+job-pipeline does this itself, after the agent's run, rather than leaving it to the agent: the
+agent's shell then needs no PowerShell or LibreOffice (both run anything), and LibreOffice
+can't start inside Claude Code's Linux sandbox anyway. Each exporter gets a copy of the file in
+a temp folder of its own, never the packet folder, with every argument pinned here.
+
+The file is the agent's work, so it is treated as untrusted: Word opens it read-only with
+macros forced off, and LibreOffice runs headless on a throwaway profile (its default macro
+security runs no unsigned macros). A .docx can't hold macros in the first place.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+
+WINDOWS = os.name == "nt"
+EXPORT_WAIT = 120  # seconds: Word's export can hang when run unattended
+COPY = "document.docx"
+
+Exporter = Callable[[Path, Path], Path]  # (the .docx copy, a folder to write in) -> its PDF
+
+
+class Unavailable(Exception):
+    """No exporter is installed here: the check is skipped, not failed."""
+
+
+class ExportError(Exception):
+    """An exporter is installed but couldn't render the file."""
+
+
+@dataclass(frozen=True)
+class Rendered:
+    pages: int
+    by: str  # the exporter that rendered it
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _run(argv: list[str], what: str, env: Mapping[str, str] | None = None) -> None:
+    try:
+        done = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace", timeout=EXPORT_WAIT, env=env
+        )
+    except subprocess.TimeoutExpired:
+        raise ExportError(f"{what} didn't finish within {EXPORT_WAIT} s") from None
+    except OSError as e:
+        raise ExportError(f"{what} couldn't start: {e}") from None
+    if done.returncode != 0:
+        why = _last_line(done.stderr) or _last_line(done.stdout)
+        raise ExportError(f"{what} exited with code {done.returncode}{why and ': ' + why}")
+
+
+def _soffice() -> str | None:
+    """LibreOffice's soffice: on PATH, else where its installer puts it on Windows and macOS."""
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    places = [Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")]
+    for var in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        if base := os.environ.get(var):
+            places.append(Path(base) / "LibreOffice" / "program" / "soffice.exe")
+    return next((str(p) for p in places if p.is_file()), None)
+
+
+def libreoffice(docx: Path, out: Path) -> Path:
+    """Export with LibreOffice, on a profile of its own in `out` (the person's own profile
+    is never touched, and a second run never waits on its lock)."""
+    exe = _soffice()
+    if not exe:
+        raise Unavailable("LibreOffice isn't installed")
+    profile = (out / "profile").as_uri()
+    _run([exe, f"-env:UserInstallation={profile}", "--headless", "--norestore",
+          "--convert-to", "pdf", "--outdir", str(out), str(docx)], "LibreOffice")  # fmt: skip
+    pdf = out / f"{docx.stem}.pdf"
+    if not pdf.is_file():
+        raise ExportError("LibreOffice wrote no PDF")
+    return pdf
+
+
+# Word through COM: hidden, no dialogs, macros forced off (msoAutomationSecurityForceDisable),
+# the file opened read-only and saved as PDF (wdFormatPDF = 17), then Word quit without saving
+# (the [ref] arguments are how PowerShell passes Close's and Quit's by-reference options). An
+# error comes back as one plain line. The paths come from the environment, so the script never
+# changes and no file name is ever parsed as PowerShell.
+WORD_SCRIPT = """\
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+    $word = New-Object -ComObject Word.Application
+    try {
+        $word.Visible = $false
+        $word.DisplayAlerts = 0
+        $word.AutomationSecurity = 3
+        $doc = $word.Documents.Open($env:JOB_PIPELINE_DOCX, $false, $true, $false)
+        try {
+            $doc.SaveAs2($env:JOB_PIPELINE_PDF, 17)
+        } finally {
+            $doc.Close([ref]0)
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($doc)
+        }
+    } finally {
+        $word.Quit([ref]0)
+        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($word)
+    }
+} catch {
+    [Console]::Out.WriteLine($_.Exception.Message)
+    exit 1
+}
+"""
+
+
+def word(docx: Path, out: Path) -> Path:
+    """Export with Microsoft Word on Windows. A Word that hangs past EXPORT_WAIT is left
+    running hidden: it isn't in PowerShell's process tree, so ending PowerShell can't end it."""
+    shell = (shutil.which("powershell") or shutil.which("pwsh")) if WINDOWS else None
+    if not shell:
+        raise Unavailable("Word export runs only on Windows")
+    pdf = out / f"{docx.stem}.pdf"
+    env = {**os.environ, "JOB_PIPELINE_DOCX": str(docx), "JOB_PIPELINE_PDF": str(pdf)}
+    script = base64.b64encode(WORD_SCRIPT.encode("utf-16-le")).decode("ascii")
+    _run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+          "-EncodedCommand", script], "Word", env)  # fmt: skip
+    if not pdf.is_file():
+        raise ExportError("Word wrote no PDF (is it installed?)")
+    return pdf
+
+
+# Tried in order; tests replace it (see tests/conftest.py) so none ever runs.
+EXPORTERS: dict[str, Exporter] = {"LibreOffice": libreoffice, "Word": word}
+
+
+def pdf_pages(pdf: Path) -> int:
+    try:
+        return len(PdfReader(pdf).pages)
+    except (PyPdfError, OSError, ValueError, KeyError, TypeError) as e:
+        raise ExportError(f"{pdf.name} isn't a readable PDF ({e})") from None
+
+
+def count(docx: Path, exporters: Mapping[str, Exporter] | None = None) -> Rendered:
+    """docx's page count, from the first exporter that renders a copy of it. Unavailable when
+    none is installed; ExportError, with each one's reason, when every installed one fails."""
+    exporters = EXPORTERS if exporters is None else exporters
+    failed = []
+    for name, export in exporters.items():
+        with tempfile.TemporaryDirectory(
+            prefix="job-pipeline-pdf-", ignore_cleanup_errors=True
+        ) as tmp:
+            work = Path(tmp)
+            copy = work / COPY
+            shutil.copyfile(docx, copy)
+            out = work / "out"
+            out.mkdir()
+            try:
+                return Rendered(pdf_pages(export(copy, out)), name)
+            except Unavailable:
+                continue
+            except ExportError as e:
+                failed.append(f"{name}: {e}")
+    if failed:
+        raise ExportError("; ".join(failed))
+    raise Unavailable("no PDF exporter found: install LibreOffice (or, on Windows, Word)")
