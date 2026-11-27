@@ -1,13 +1,15 @@
 """The setup survey `job-pipeline ui` asks, one question per screen: the person's basics
 (where they live included), their fields and job titles (titles suggested from the fields: built
 in, or drafted by an AI for a field they added), the kinds of company they want as a ranked list,
-the companies an AI suggests from all of that (each kept or dropped), their resume and cover
-letter templates, their links and a few details application forms ask for, and what matters
-most to them in a job, as a ranked list. While they rank those, the approved companies' jobs
-are pulled in the background.
+the companies an AI suggests from all of that (each kept or dropped), their experiences (each a
+title, a description, and links and files that show it), a resume and cover letter whose style
+to copy, their links and a few details application forms ask for, and what matters most to
+them in a job, as a ranked list. While they rank those, the approved companies' jobs are pulled
+in the background.
 
 Every answer is checked here, then saved in the onboarding folder: answers.json plus the
-uploaded templates. from_survey.py turns them into prefs.yaml and the applicant profile.
+uploaded style guides and the files attached to experiences. from_survey.py turns them into
+prefs.yaml and the applicant profile.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -34,7 +37,7 @@ from .prefs import Prefs, _place_key, workplace_key
 
 # --- the survey ---
 
-KINDS = ("multi", "single", "companies", "file", "fields", "text", "rank")
+KINDS = ("multi", "single", "companies", "file", "fields", "text", "rank", "experiences")
 NAME_LIMIT = 100  # characters in a picked or typed option, a company name or a title
 TEXT_LIMIT = 4000  # characters in a free-text answer
 FIELD_LIMIT = 200  # characters in a one-line field
@@ -46,6 +49,14 @@ LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a pack
 CONTEXT_KEYS = ("fields", "titles", "links", "location", "workplace", "experience",
                 "authorization", "extra", "causes", "priorities")  # fmt: skip
 DOCUMENTS = (".docx", ".pdf", ".doc", ".odt", ".rtf", ".md", ".txt")
+# Experiences: each a title, a description, and links and files that show it.
+EXPERIENCE_LIMIT = 25  # experiences in one answer
+LINKS_PER_EXPERIENCE = 10
+FILES_PER_EXPERIENCE = 10
+ATTACHMENT_LIMIT = 50  # files attached across an account's experiences, kept on disk at once
+ATTACHMENTS = (*DOCUMENTS, ".pptx", ".png", ".jpg", ".jpeg")  # what an experience can attach
+ATTACHMENT_PREFIX = "attachment-"  # + a random hex name + its extension, in the folder
+_ATTACHED = re.compile(rf"{ATTACHMENT_PREFIX}[0-9a-f]{{32}}(\.[a-z]+)")
 
 FIELDS = (
     "Software Engineering",
@@ -329,11 +340,34 @@ STEPS: list[dict] = [
         "suggest_max": SUGGEST_TOTAL,  # the most companies the person can ask the AI for
     },
     {
+        "id": "experiences",
+        "kind": "experiences",
+        "label": "Experiences",
+        "question": "Tell us about your experiences",
+        "help": "Jobs, internships, projects, research, clubs, volunteering: anything you'd put "
+        "on a resume. Give each a title, describe what you did and what came of it, and link "
+        "or attach anything that shows it, such as a repo, a paper or a poster. Your resumes "
+        "and cover letters are written from these. Start with one and add as many as you like.",
+        "title_placeholder": "e.g. Machine learning intern, Acme Robotics",
+        "description_placeholder": "What you did, the tools you used, and what came of it",
+        "accept": list(ATTACHMENTS),
+        "max_bytes": UPLOAD_LIMIT,
+        "max": TEXT_LIMIT,
+        "min": 1,
+        "limit": EXPERIENCE_LIMIT,
+        "links_limit": LINKS_PER_EXPERIENCE,
+        "files_limit": FILES_PER_EXPERIENCE,
+        # Asked in turn, but the survey is complete without it: added after people had
+        # finished the survey, it never locks their Jobs and Runs tabs again.
+        "needed": False,
+    },
+    {
         "id": "resume",
         "kind": "file",
-        "label": "Resume",
-        "question": "Upload your resume",
-        "help": "Your template: each application gets a copy tailored to the job.",
+        "label": "Resume style",
+        "question": "Upload a resume whose style we should copy",
+        "help": "A style guide only: its layout, fonts, section order and tone. What each "
+        "tailored resume says comes from your experiences.",
         "accept": list(DOCUMENTS),
         "max_bytes": UPLOAD_LIMIT,
         "optional": False,
@@ -341,13 +375,15 @@ STEPS: list[dict] = [
     {
         "id": "cover_letter",
         "kind": "file",
-        "label": "Cover letter",
-        "question": "Upload a cover letter template",
-        "help": "Optional. Skip it and we'll write one for you.",
+        "label": "Cover letter style",
+        "question": "Upload a cover letter whose style we should copy",
+        "help": "Optional, and a style guide only: its layout, tone and length. What each "
+        "letter says comes from your experiences and the job. Skip it and we'll use a "
+        "standard style.",
         "accept": list(DOCUMENTS),
         "max_bytes": UPLOAD_LIMIT,
         "optional": True,
-        "skip_label": "Skip: write one for me",
+        "skip_label": "Skip: use a standard style",
     },
     {
         "id": "links",
@@ -632,6 +668,64 @@ def _rank(spec: dict, value) -> list[str]:
     return list(value)
 
 
+def _attached(item, where: str) -> dict:
+    """One file an experience lists: the name it was attached under (save_attachment's
+    attachment-<hex>.<ext>, never a path) and what the person called it."""
+    if not isinstance(item, dict):
+        raise SurveyError(f"{where}: attach each file before saving")
+    stored = item.get("file")
+    named = isinstance(stored, str) and _ATTACHED.fullmatch(stored)
+    if not named or named.group(1) not in ATTACHMENTS:
+        raise SurveyError(f"{where}: attach each file before saving")
+    shown = _line(item.get("name") or stored, "A file's name", FIELD_LIMIT) or stored
+    return {"name": shown, "file": stored, "size": item.get("size")}
+
+
+def _experiences(spec: dict, value) -> list[dict]:
+    if not isinstance(value, list):
+        raise SurveyError(f"{spec['label']}: send a list of experiences")
+    if len(value) < spec["min"]:
+        raise SurveyError(f"{spec['label']}: add at least {spec['min']}")
+    if len(value) > EXPERIENCE_LIMIT:
+        raise SurveyError(f"{spec['label']}: at most {EXPERIENCE_LIMIT}")
+    out = []
+    for n, item in enumerate(value, 1):
+        where = f"Experience {n}"
+        if not isinstance(item, dict):
+            raise SurveyError(f"{where}: give it a title and a description")
+        if unknown := [k for k in item if k not in ("title", "description", "links", "files")]:
+            raise SurveyError(f"{where}: unknown field {', '.join(map(str, unknown))}")
+        title = _line(item.get("title") or "", f"{where}'s title", FIELD_LIMIT)
+        if not title:
+            raise SurveyError(f"{where}: give it a title")
+        about = item.get("description") or ""
+        if not isinstance(about, str):
+            raise SurveyError(f"{where}'s description must be text")
+        about = about.strip()
+        if not about:
+            raise SurveyError(f"{where}: give it a description")
+        if len(about) > TEXT_LIMIT:
+            raise SurveyError(
+                f"{where}'s description is too long (at most {TEXT_LIMIT} characters)"
+            )
+        links, files = item.get("links") or [], item.get("files") or []
+        if not isinstance(links, list) or not isinstance(files, list):
+            raise SurveyError(f"{where}: send its links and files as lists")
+        kept: dict[str, str] = {}
+        for link in links:
+            text = _web_link(_line(link, f"{where}'s link", FIELD_LIMIT), f"{where}'s link")
+            if text:
+                kept.setdefault(text.lower(), text)
+        if len(kept) > LINKS_PER_EXPERIENCE:
+            raise SurveyError(f"{where}: at most {LINKS_PER_EXPERIENCE} links")
+        if len(files) > FILES_PER_EXPERIENCE:
+            raise SurveyError(f"{where}: at most {FILES_PER_EXPERIENCE} files")
+        attached = {f["file"]: f for f in (_attached(f, where) for f in files)}
+        out.append({"title": title, "description": about, "links": list(kept.values()),
+                    "files": list(attached.values())})  # fmt: skip
+    return out
+
+
 _CHECKS: dict[str, Callable[[dict, object], object]] = {
     "multi": _multi,
     "single": _single,
@@ -639,6 +733,7 @@ _CHECKS: dict[str, Callable[[dict, object], object]] = {
     "fields": _fields,
     "text": _text,
     "rank": _rank,
+    "experiences": _experiences,
 }
 
 
@@ -654,8 +749,10 @@ def validate(step_id: str, value):
 
 def next_step(answers: Mapping[str, object]) -> str | None:
     """The first step not answered yet (a skipped one counts as answered); None when done. A
-    step marked needed False never holds the survey open."""
-    return next((s["id"] for s in STEPS if s["id"] not in answers and s.get("needed", True)), None)
+    step marked needed False never holds the survey open, but is asked in turn until it's done."""
+    if all(s["id"] in answers for s in STEPS if s.get("needed", True)):
+        return None
+    return next(s["id"] for s in STEPS if s["id"] not in answers)
 
 
 # --- what the answers mean for the rest of the pipeline ---
@@ -776,6 +873,10 @@ _MAGIC = {
     ".pdf": b"%PDF",
     ".doc": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
     ".rtf": b"{\rtf",
+    ".pptx": b"PK\x03\x04",
+    ".png": b"\x89PNG\r\n\x1a\n",
+    ".jpg": b"\xff\xd8\xff",
+    ".jpeg": b"\xff\xd8\xff",
 }
 
 
@@ -807,6 +908,27 @@ def _write_atomic(path: Path, data: bytes) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _checked_upload(name: str, data: bytes, accept, refused: str) -> tuple[str, str]:
+    """An upload's name as shown back (its last part only, tidied) and its extension;
+    SurveyError for a kind accept doesn't list ("'x' <refused> one of ..."), an empty or too
+    big file, or one that isn't what its extension says."""
+    shown = _line(PurePosixPath(str(name).replace("\\", "/")).name, "The file name", FIELD_LIMIT)
+    ext = PurePosixPath(shown).suffix.lower()
+    if ext not in accept:
+        raise SurveyError(f"'{shown or 'That file'}' {refused} one of {', '.join(accept)}")
+    if not data:
+        raise SurveyError(f"'{shown}' is empty")
+    if len(data) > UPLOAD_LIMIT:
+        raise SurveyError(f"'{shown}' is too big (at most {UPLOAD_LIMIT // 1024 // 1024} MB)")
+    if not _is_document(ext, data):
+        raise SurveyError(f"'{shown}' isn't a {ext} file")
+    return shown, ext
+
+
+def _attachment_names(experiences: list[dict]) -> set[str]:
+    return {f["file"] for item in experiences for f in item["files"]}
 
 
 def _letter_skipped(answers: Mapping[str, object]) -> bool:
@@ -910,9 +1032,51 @@ class Onboarding:
         checked = validate(step_id, value)
         with self._lock:
             data = self._read()
+            if step_id == "experiences":
+                checked = self._on_disk(checked)
             data["answers"][step_id] = checked
             self._write(data)
+            if step_id == "experiences":
+                self._drop_attachments(keep=_attachment_names(checked))
             return self._shown(data)
+
+    def _on_disk(self, experiences: list[dict]) -> list[dict]:
+        """experiences with each file's size read from the file attached; SurveyError for a
+        file that isn't attached (never uploaded, or deleted since)."""
+        for item in experiences:
+            for f in item["files"]:
+                path = self.folder / f["file"]
+                if not path.is_file():
+                    raise SurveyError(f"'{f['name']}' isn't attached any more: upload it again")
+                f["size"] = path.stat().st_size
+        return experiences
+
+    def _attachments(self) -> list[Path]:
+        if not self.folder.is_dir():
+            return []
+        return [p for p in self.folder.iterdir() if _ATTACHED.fullmatch(p.name) and p.is_file()]
+
+    def _drop_attachments(self, keep: set[str]) -> None:
+        """Delete the attached files the saved experiences no longer list."""
+        for path in self._attachments():
+            if path.name not in keep:
+                path.unlink(missing_ok=True)
+
+    def save_attachment(self, name: str, data: bytes) -> dict:
+        """Keep a file for an experience as attachment-<random hex><ext>: {"name" (what the
+        person called it), "file", "size"}. It joins the answers once the experiences listing it
+        are saved, and is deleted when a save of them no longer lists it."""
+        shown, ext = _checked_upload(name, data, ATTACHMENTS, "can't be attached: attach")
+        with self._lock:
+            if len(self._attachments()) >= ATTACHMENT_LIMIT:
+                raise SurveyError(
+                    f"you can attach at most {ATTACHMENT_LIMIT} files: remove some and save "
+                    "your experiences first"
+                )
+            self.folder.mkdir(parents=True, exist_ok=True)
+            stored = f"{ATTACHMENT_PREFIX}{secrets.token_hex(16)}{ext}"
+            _write_atomic(self.folder / stored, data)
+        return {"name": shown, "file": stored, "size": len(data)}
 
     def save_file(self, step_id: str, name: str, data: bytes) -> dict:
         """Save an upload step's file as <step><ext> and record it; the view after it. The name
@@ -920,19 +1084,7 @@ class Onboarding:
         spec = step(step_id)
         if spec["kind"] != "file":
             raise SurveyError(f"{spec['label']} doesn't take a file")
-        shown = _line(
-            PurePosixPath(str(name).replace("\\", "/")).name, "The file name", FIELD_LIMIT
-        )
-        ext = PurePosixPath(shown).suffix.lower()
-        if ext not in spec["accept"]:
-            kinds = ", ".join(spec["accept"])
-            raise SurveyError(f"'{shown or 'That file'}' isn't a document: upload one of {kinds}")
-        if not data:
-            raise SurveyError(f"'{shown}' is empty")
-        if len(data) > UPLOAD_LIMIT:
-            raise SurveyError(f"'{shown}' is too big (at most {UPLOAD_LIMIT // 1024 // 1024} MB)")
-        if not _is_document(ext, data):
-            raise SurveyError(f"'{shown}' isn't a {ext} file")
+        shown, ext = _checked_upload(name, data, spec["accept"], "isn't a document: upload")
         stored = f"{step_id}{ext}"
         with self._lock:
             answers = self._read()

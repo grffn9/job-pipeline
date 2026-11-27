@@ -52,7 +52,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   folder's `account.json`. Every ui request works only on `Handler._ws()`, the signed-in account's
   `ui.Workspace` (built in `cli._ui_workspace`); never reach another account's files.
 - Setup survey (the ui's Profile tab): `onboarding.py` defines the questions as data (`STEPS`),
-  checks and saves each answer to `onboarding/answers.json` plus uploads (and the AI drafts:
+  checks and saves each answer to `onboarding/answers.json` plus uploads and the files
+  attached to experiences (`save_attachment`, deleted once a save drops them) (and the AI drafts:
   commute tiers around the basics' home, job titles for custom fields), turns answers into prefs
   (`prefs_for_answers`), the scan's job titles and level (`target_for_answers`, a
   `match.Target`) and the company-type mix (`company_mix`), and runs the background

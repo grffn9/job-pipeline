@@ -366,19 +366,28 @@ order:
    add your own, or ask again after changing an answer it was drafted from or the number to
    ask for (the number is saved with your answers). If no AI answers,
    you can still add companies yourself.
-7. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
-8. **Cover letter**: upload a template, or skip it to have one written for you.
-9. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
-10. **Relocation**: whether you'd move for the right job.
-11. **Workplace**: remote, hybrid and/or on-site.
-12. **Experience**: internship, entry, mid, senior, or lead.
-13. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
+7. **Experiences**: jobs, internships, projects, research and anything else you'd put on a
+   resume, one card each: a title, what you did, and optional links (web links only) and files
+   that show it (documents, .pptx, .png or .jpg, up to 10 MB each, at most 10 links and 10 files
+   per experience). It starts with one card; **Add another experience** adds more (up to 25).
+   A file is uploaded when you pick it and kept beside your other uploads; one you remove is
+   deleted when you save. Your tailored resumes and cover letters are to be written from these.
+   Asked in turn, but a survey finished before it was added stays finished.
+8. **Resume style**: upload a resume whose style to copy (.docx, .pdf, .doc, .odt, .rtf, .md or
+   .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and tone.
+9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
+   use a standard style.
+10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
+11. **Relocation**: whether you'd move for the right job.
+12. **Workplace**: remote, hybrid and/or on-site.
+13. **Experience**: internship, entry, mid, senior, or lead.
+14. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
     answer on each form (the same answers `applicant.yaml` takes).
-14. **Anything else**: free text, such as a clearance, languages or companies to avoid.
-15. **Causes**: optional free text naming the causes you want your work to serve, such as
+15. **Anything else**: free text, such as a clearance, languages or companies to avoid.
+16. **Causes**: optional free text naming the causes you want your work to serve, such as
     climate, public health or education. The survey counts as finished without it (it was added
     later, so a survey finished before it stays finished), and you can answer it any time.
-16. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
+17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, team and culture, and job title fit into your order. A priorities answer
     saved before job title fit was asked keeps its order, with job title fit last.
 
@@ -394,7 +403,8 @@ before you pick companies in Setup the page asks you to. With no job titles answ
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
-determine the supported ranking keys; the uploaded resume (and optional cover-letter template)
+determine the supported ranking keys. Until the resume and cover letter prompts are rewritten to
+write from your experiences, the uploaded resume (and optional cover-letter template) still
 become the sources for packets started from the page, together with your other Profile answers
 as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md`
 or `.txt` one is its content. Each letter follows your cover letter template. If you skipped it,

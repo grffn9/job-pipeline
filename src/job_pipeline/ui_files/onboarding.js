@@ -57,8 +57,9 @@
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
   }
 
-  async function uploadFile(stepId, file) {
-    const resp = await fetch(`/api/onboarding/files/${encodeURIComponent(stepId)}`, {
+  // Send a file's bytes to path (an upload step's, or an experience's attachments); its answer.
+  async function uploadFile(path, file) {
+    const resp = await fetch(path, {
       method: "POST",
       headers: {
         "Content-Type": "application/octet-stream",
@@ -88,6 +89,13 @@
   // node's children become kids, leaving out the null ones (replaceChildren would print "null").
   const fill = (node, ...kids) => node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined));
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const hostOf = (url) => {
+    try {
+      return new URL(url).host;
+    } catch {
+      return "";
+    }
+  };
   const answered = (step) => Object.prototype.hasOwnProperty.call(survey.answers, step.id);
 
   function refreshNext() {
@@ -386,13 +394,6 @@
       return Object.keys(now).some((k) => JSON.stringify(was[k]) !== JSON.stringify(now[k]));
     };
     const picked = () => list.filter((c) => c.selected).length;
-    const host = (url) => {
-      try {
-        return new URL(url).host;
-      } catch {
-        return "";
-      }
-    };
 
     const suggest = () => follow(api("/api/onboarding/companies", { count: asked }));
 
@@ -535,7 +536,7 @@
             c.custom ? el("span", { class: "tag", text: "added by you" }) : null,
             c.type && typeLabels[c.type] ? el("span", { class: "tag", text: typeLabels[c.type] }) : null,
             c.why ? el("span", { class: "why", text: c.why }) : null,
-            c.careers && host(c.careers) ? el("span", { class: "why", text: `Careers site: ${host(c.careers)}` }) : null,
+            c.careers && hostOf(c.careers) ? el("span", { class: "why", text: `Careers site: ${hostOf(c.careers)}` }) : null,
           ),
         );
       });
@@ -658,7 +659,7 @@
       draw();
       refreshNext();
       try {
-        applyView(await uploadFile(step.id, file));
+        applyView(await uploadFile(`/api/onboarding/files/${encodeURIComponent(step.id)}`, file));
       } catch (e) {
         showStepError(`Couldn't upload ${file.name}: ${e.message}`);
       }
@@ -705,7 +706,7 @@
             )
           : null,
         now === null
-          ? el("p", { class: "survey-note", text: "Skipped: we'll write one for you. Upload a file here to use yours instead." })
+          ? el("p", { class: "survey-note", text: "Skipped: we'll use a standard style. Upload a letter here to copy its style instead." })
           : null,
         zone,
         input,
@@ -714,6 +715,231 @@
 
     draw();
     return { body: box, valid: () => !uploading && Boolean(survey.answers[step.id]), save: async () => null };
+  }
+
+  // The person's experiences: one card each (a title, what they did, and links and files that
+  // show it), starting with one, with more added below. A file is uploaded when it is picked
+  // (attachments) and joins the answer when the experiences are saved.
+  function experiencesScreen(step, answer) {
+    const blank = () => ({ title: "", description: "", links: [], files: [] });
+    const copy = (x) => ({
+      title: typeof x.title === "string" ? x.title : "",
+      description: typeof x.description === "string" ? x.description : "",
+      links: Array.isArray(x.links) ? x.links.filter((l) => typeof l === "string") : [],
+      files: Array.isArray(x.files) ? x.files.filter((f) => f && typeof f === "object").map((f) => ({ ...f })) : [],
+    });
+    const items = Array.isArray(answer) ? answer.filter((x) => x && typeof x === "object").map(copy) : [];
+    if (!items.length) items.push(blank());
+    const max = step.max || 4000;
+    const limit = step.limit || 25;
+    const linksLimit = step.links_limit || 10;
+    const filesLimit = step.files_limit || 10;
+    let uploading = 0;
+    const box = el("div", { class: "experiences" });
+
+    function redraw(focus) {
+      draw();
+      refreshNext();
+      const target = focus && $(focus);
+      if (target) target.focus();
+    }
+
+    async function attach(item, file) {
+      uploading++;
+      showStepError("");
+      redraw();
+      try {
+        item.files.push(await uploadFile("/api/onboarding/attachments", file));
+      } catch (e) {
+        showStepError(`Couldn't attach ${file.name}: ${e.message}`);
+      }
+      uploading--;
+      if (box.isConnected !== false) redraw();
+    }
+
+    function card(item, i) {
+      const n = i + 1;
+      const id = (part) => `exp-${i}-${part}`;
+      const counter = el("span", { class: "muted small", text: `${item.description.length} / ${max}` });
+      const about = el("textarea", {
+        id: id("description"),
+        rows: 5,
+        maxlength: max,
+        placeholder: step.description_placeholder || "",
+        oninput: (e) => {
+          item.description = e.target.value;
+          counter.textContent = `${item.description.length} / ${max}`;
+          refreshNext();
+        },
+      });
+      about.value = item.description;
+      const problem = el("span", { class: "field-error", hidden: true, text: "Start the link with https://" });
+      const link = el("input", {
+        type: "url",
+        id: id("link"),
+        maxlength: 200,
+        placeholder: "https://github.com/you/project",
+        "aria-label": `A link for experience ${n}`,
+        disabled: item.links.length >= linksLimit,
+        oninput: () => {
+          problem.hidden = true;
+        },
+        onkeydown: (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault(); // Enter adds the link; Next moves on
+            addLink();
+          }
+        },
+      });
+      function addLink() {
+        const text = link.value.trim();
+        if (!text) return;
+        if (!WEB_URL.test(text)) {
+          problem.hidden = false;
+          return;
+        }
+        if (!item.links.some((l) => same(l, text))) item.links.push(text);
+        redraw(`#${id("link")}`);
+      }
+      const file = el("input", {
+        type: "file",
+        id: id("file"),
+        class: "visually-hidden",
+        accept: step.accept.join(","),
+        disabled: item.files.length >= filesLimit,
+        onchange: () => file.files[0] && attach(item, file.files[0]),
+      });
+      const remove = (what, list, x) =>
+        el("button", {
+          type: "button",
+          class: "link",
+          text: "Remove",
+          "aria-label": `Remove ${what}`,
+          onclick: () => {
+            list.splice(list.indexOf(x), 1);
+            redraw();
+          },
+        });
+      return el(
+        "section",
+        { class: "experience", "aria-labelledby": id("head") },
+        el(
+          "div",
+          { class: "experience-head" },
+          el("h2", { id: id("head"), text: `Experience ${n}` }),
+          el("span", { class: "spacer" }),
+          items.length > 1 ? remove(`experience ${n}`, items, item) : null,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("title"), text: "Title" }),
+          el("input", {
+            type: "text",
+            id: id("title"),
+            maxlength: 200,
+            required: true,
+            placeholder: step.title_placeholder || "",
+            value: item.title,
+            oninput: (e) => {
+              item.title = e.target.value;
+              refreshNext();
+            },
+          }),
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("description"), text: "What you did" }),
+          el("div", { class: "textbox" }, about, counter),
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("link"), text: "Links (optional)" }),
+          item.links.length
+            ? el(
+                "ul",
+                { class: "experience-list" },
+                item.links.map((l) => el("li", {}, el("span", { class: "experience-item", text: l }), remove(`link ${l}`, item.links, l))),
+              )
+            : null,
+          el(
+            "div",
+            { class: "add-row" },
+            link,
+            el("button", {
+              type: "button",
+              text: "Add link",
+              "aria-label": `Add link to experience ${n}`,
+              disabled: item.links.length >= linksLimit,
+              onclick: addLink,
+            }),
+          ),
+          problem,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("span", { class: "field-label", text: "Files (optional)" }),
+          item.files.length
+            ? el(
+                "ul",
+                { class: "experience-list" },
+                item.files.map((f) =>
+                  el(
+                    "li",
+                    {},
+                    el("span", { class: "experience-item", text: f.name }),
+                    el("span", { class: "muted small", text: bytes(f.size || 0) }),
+                    remove(`file ${f.name}`, item.files, f),
+                  ),
+                ),
+              )
+            : null,
+          item.files.length < filesLimit
+            ? el(
+                "label",
+                { class: "attach", for: id("file") },
+                el("strong", { text: uploading ? "Uploading…" : "Attach a file" }),
+                el("span", {
+                  class: "muted small hint",
+                  text: ` ${step.accept.join(", ")} · up to ${bytes(step.max_bytes || 0)}`,
+                }),
+              )
+            : null,
+          file,
+        ),
+      );
+    }
+
+    function draw() {
+      fill(
+        box,
+        ...items.map(card),
+        el("button", {
+          type: "button",
+          class: "add-experience",
+          text: "Add another experience",
+          disabled: items.length >= limit,
+          onclick: () => {
+            items.push(blank());
+            redraw(`#exp-${items.length - 1}-title`);
+          },
+        }),
+      );
+    }
+
+    draw();
+    return {
+      body: box,
+      value: () =>
+        items.map((x) => ({ title: x.title.trim(), description: x.description.trim(), links: x.links, files: x.files })),
+      valid: () =>
+        !uploading &&
+        items.length >= (step.min || 1) &&
+        items.every((x) => x.title.trim() && x.description.trim() && x.description.length <= max),
+    };
   }
 
   function fieldsScreen(step, answer) {
@@ -890,6 +1116,7 @@
     fields: fieldsScreen,
     text: textScreen,
     rank: rankScreen,
+    experiences: experiencesScreen,
   };
 
   // --- the job pull, shown while ranking priorities and on the summary ---
@@ -1131,7 +1358,7 @@
     ["You", ["personal", "education", "links"]],
     ["The work", ["fields", "titles", "experience", "workplace", "location"]],
     ["Employers", ["company_types", "companies"]],
-    ["Documents", ["resume", "cover_letter"]],
+    ["Experiences and style guides", ["experiences", "resume", "cover_letter"]],
     ["Eligibility and priorities", ["authorization", "priorities", "causes", "extra"]],
   ];
   const COMPANIES_SHOWN = 12;
@@ -1178,9 +1405,30 @@
         }
         return quiet(
           step.id === "cover_letter" && survey.letterDrafted
-            ? "Written for you from your resume (cover_letter.docx), used for every letter"
-            : "Skipped: we'll write one for you",
+            ? "Skipped: a standard style was drafted for you (cover_letter.docx) and used for every letter"
+            : "Skipped: we'll use a standard style",
         );
+      case "experiences": {
+        const list = (Array.isArray(v) ? v : []).filter((x) => x && typeof x === "object" && x.title);
+        if (!list.length) return quiet("None added");
+        return el(
+          "div",
+          { class: "summary-experiences" },
+          list.map((x) => {
+            const shown = [
+              ...(x.links || []).map((l) => hostOf(l) || l),
+              ...(x.files || []).map((f) => f.name),
+            ];
+            return el(
+              "div",
+              { class: "summary-experience" },
+              el("strong", { text: x.title }),
+              x.description ? el("p", { class: "summary-text", text: x.description }) : null,
+              shown.length ? tags(shown) : null,
+            );
+          }),
+        );
+      }
       case "fields": {
         const pairs = step.inputs
           .map((f) => {

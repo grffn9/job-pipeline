@@ -1286,6 +1286,87 @@ button.link:hover:not(:disabled) {
   justify-self: end;
 }
 
+/* experiences */
+
+.experiences {
+  display: grid;
+  gap: 16px;
+}
+
+.experience {
+  display: grid;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.experience-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.experience-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.experience .field {
+  max-width: none;
+}
+
+.experience .add-row {
+  margin-top: 0;
+}
+
+.experience-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.experience-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.experience-item {
+  overflow-wrap: anywhere;
+}
+
+.attach {
+  display: block;
+  padding: 12px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.attach:hover,
+.experience .field:focus-within .attach {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.add-experience {
+  justify-self: start;
+}
+
+.summary-experiences {
+  display: grid;
+  gap: 10px;
+}
+
+.summary-experience {
+  display: grid;
+  gap: 4px;
+}
+
 /* priorities */
 
 .rank-list {

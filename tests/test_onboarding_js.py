@@ -90,16 +90,20 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
 @pytest.mark.parametrize(
     ("drafted", "shown"),
     [
-        (False, "Skipped: we'll write one for you"),
-        (True, "Written for you from your resume (cover_letter.docx), used for every letter"),
+        (False, "Skipped: we'll use a standard style"),
+        (
+            True,
+            "Skipped: a standard style was drafted for you (cover_letter.docx) and used "
+            "for every letter",
+        ),
     ],
 )
 def test_the_summary_says_when_the_skipped_cover_letter_was_written(drafted, shown):
     view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
     view["letter_drafted"] = drafted
     summary = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])["summary"]
-    assert summary["Cover letter"] == shown
-    assert summary["Resume"].startswith("General_ML_Resume.docx")
+    assert summary["Cover letter style"] == shown
+    assert summary["Resume style"].startswith("General_ML_Resume.docx")
 
 
 IDLE_PULL = {"state": "idle", "companies": []}
@@ -202,6 +206,9 @@ ALL_ANSWERED = {
     "titles": ["Machine Learning Engineer", "AI Engineer"],
     "company_types": ["startup", "large"],
     "companies": [{"name": f"Co {n}", "selected": n <= 15} for n in range(1, 21)],
+    "experiences": [{"title": "ML intern, Acme Robotics", "description": "Built a grasp model.",
+                     "links": ["https://github.com/ada/grasp"],
+                     "files": [{"name": "Poster.pdf", "file": "attachment-1.pdf", "size": 2048}]}],
     "resume": RESUME,
     "cover_letter": None,
     "links": {},
@@ -228,7 +235,7 @@ def test_the_summary_groups_every_answer_under_a_heading_in_survey_order():
         ("You", ["About you", "Education", "Links"]),
         ("The work", ["Field", "Job titles", "Experience", "Workplace", "Relocation"]),
         ("Employers", ["Company types", "Companies"]),
-        ("Documents", ["Resume", "Cover letter"]),
+        ("Experiences and style guides", ["Experiences", "Resume style", "Cover letter style"]),
         (
             "Eligibility and priorities",
             ["Work authorization", "Priorities", "Causes", "Anything else"],
@@ -351,7 +358,7 @@ def test_cancel_closes_the_editor_without_saving():
 
 
 def test_a_skippable_answer_can_be_skipped_from_its_editor():
-    shown = run_survey(DONE, ["click:Edit Cover letter", "click:Skip: write one for me"])
+    shown = run_survey(DONE, ["click:Edit Cover letter style", "click:Skip: use a standard style"])
     assert [p["path"] for p in shown["posted"]] == ["/api/onboarding/skip"]
     assert question("cover_letter") not in shown["text"]
 
@@ -792,3 +799,91 @@ def test_an_older_priorities_answer_adds_job_title_fit_then_company_size_last():
         ["submit"],
     )
     assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles", "size"]}
+
+
+# --- experiences: a title, a description, and links and files that show it ---
+
+BEFORE_EXPERIENCES = {i: ["x"] for i in IDS[: IDS.index("experiences")]}
+ATTACHED = {"name": "My CV.docx", "file": "attachment-" + "a" * 32 + ".docx", "size": 1000}
+
+
+def experiences(actions: list[str], answer=None) -> dict:
+    answers = BEFORE_EXPERIENCES | ({"experiences": answer} if answer is not None else {})
+    view = survey_view(answers, at="experiences")
+    return run_survey({"*": view, "/api/onboarding/attachments": ATTACHED}, actions)
+
+
+def labels(shown: dict) -> set[str]:
+    return {b["label"] for b in shown["buttons"]}
+
+
+def test_experiences_start_with_one_and_more_can_be_added():
+    shown = experiences([])
+    assert shown["question"] == question("experiences")
+    assert "Experience 1" in shown["text"] and "Experience 2" not in shown["text"]
+    assert "Remove experience 1" not in labels(shown)  # the only one stays
+    shown = experiences(["click:Add another experience"])
+    assert "Experience 2" in shown["text"]
+    assert {"Remove experience 1", "Remove experience 2"} <= labels(shown)
+
+
+def test_an_experience_is_saved_with_its_title_description_and_links():
+    shown = experiences([
+        "set:exp-0-title=ML intern",
+        "set:exp-0-description=Built a grasp classifier.",
+        "set:exp-0-link=https://github.com/ada/grasp",
+        "click:Add link to experience 1",
+        "submit",
+    ])  # fmt: skip
+    assert sent_answer(shown) == {"step": "experiences", "value": [
+        {"title": "ML intern", "description": "Built a grasp classifier.",
+         "links": ["https://github.com/ada/grasp"], "files": []}]}  # fmt: skip
+
+
+def test_an_experience_needs_a_title_and_a_description_before_next():
+    shown = experiences(["set:exp-0-title=ML intern", "submit"])
+    assert not [p for p in shown["posted"] if p["path"] == "/api/onboarding/answer"]
+
+
+def test_a_link_that_isnt_a_web_link_is_not_added():
+    shown = experiences(["set:exp-0-link=github.com/ada", "click:Add link to experience 1"])
+    assert "Start the link with https://" in shown["text"]
+    assert "Remove link github.com/ada" not in labels(shown)
+
+
+def test_a_file_attached_to_an_experience_is_uploaded_and_saved_with_it():
+    shown = experiences([
+        "upload",
+        "set:exp-0-title=ML intern",
+        "set:exp-0-description=Built it.",
+        "submit",
+    ])  # fmt: skip
+    assert "/api/onboarding/attachments" in [p["path"] for p in shown["posted"]]
+    assert sent_answer(shown)["value"][0]["files"] == [ATTACHED]
+
+
+def test_a_saved_experience_is_shown_again_and_its_parts_can_be_removed():
+    saved = [{"title": "ML intern", "description": "Built it.",
+              "links": ["https://github.com/ada/grasp"], "files": [ATTACHED]},
+             {"title": "Robotics club", "description": "Led it.",
+              "links": [], "files": []}]  # fmt: skip
+    shown = experiences(
+        ["click:Remove link https://github.com/ada/grasp", "click:Remove file My CV.docx",
+         "click:Remove experience 2", "submit"],
+        saved,
+    )  # fmt: skip
+    assert sent_answer(shown)["value"] == [
+        {"title": "ML intern", "description": "Built it.", "links": [], "files": []}
+    ]
+
+
+def test_the_summary_shows_each_experience_with_its_links_and_files():
+    shown = summary_of(ALL_ANSWERED)["summary"]["Experiences"]
+    assert "ML intern, Acme Robotics" in shown and "Built a grasp model." in shown
+    assert "github.com" in shown and "Poster.pdf" in shown
+
+
+def test_the_style_guide_uploads_say_so():
+    view = survey_view(BEFORE_EXPERIENCES | {"experiences": []}, at="resume")
+    shown = run_survey({"*": view}, [])
+    assert "style guide" in shown["text"].lower()
