@@ -574,6 +574,7 @@ MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD
 DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before closing (_drain)
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
+ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archive)
@@ -895,6 +896,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(UPLOAD_PATH):
             self._json(self._ws().sync_profile(self._upload(path.removeprefix(UPLOAD_PATH))))
             return
+        if path == ATTACH_PATH:
+            self._json(self._onboarding().save_attachment(*self._file_body()))
+            return
         if path in SET_UP_POSTS:
             self._need_profile()
         body = self._body()
@@ -1063,13 +1067,16 @@ class Handler(BaseHTTPRequestHandler):
     def _upload(self, step_id: str) -> dict:
         """Save the request's bytes as an upload step's file: the raw file, not a form, with its
         name percent-encoded in X-File-Name."""
+        survey.step(step_id)  # an unknown step is refused before anything is read
+        return self._onboarding().save_file(step_id, *self._file_body())
+
+    def _file_body(self) -> tuple[str, bytes]:
+        """An uploaded file's name (from X-File-Name) and bytes (the raw request body)."""
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if kind != "application/octet-stream":
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send the file's bytes")
-        survey.step(step_id)  # an unknown step is refused before anything is read
         data = self._read(self._size(survey.UPLOAD_LIMIT))
-        name = unquote(self.headers.get("X-File-Name") or "")
-        return self._onboarding().save_file(step_id, name, data)
+        return unquote(self.headers.get("X-File-Name") or ""), data
 
     def _suggest(self, body) -> dict:
         """Start asking the AI for companies from the saved fields, job titles, ranked company

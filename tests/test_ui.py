@@ -1923,6 +1923,37 @@ def test_an_upload_the_survey_cant_take_is_refused(unfinished):
     assert not unfinished.onboarding.exists()
 
 
+def attach(site, data, name="Grasp poster.pdf", **headers):
+    sent = {
+        "X-Job-Pipeline-Token": site.app.token,
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": name.replace(" ", "%20"),
+    } | headers
+    return call(site, "POST", "/api/onboarding/attachments", raw=data, headers=sent)
+
+
+PDF = b"%PDF-1.7\n" + b"\x00" * 60
+
+
+def test_a_file_is_attached_to_an_experience_then_saved_with_it(unfinished):
+    status, _, attached = attach(unfinished, PDF)
+    assert status == 200 and attached["name"] == "Grasp poster.pdf" and attached["size"] == 69
+    assert (unfinished.onboarding / attached["file"]).read_bytes() == PDF
+    experience = {"title": "ML intern", "description": "Built a grasp classifier.",
+                  "links": ["https://github.com/ada/grasp"], "files": [attached]}  # fmt: skip
+    status, _, view = post(unfinished, "/api/onboarding/answer",
+                           {"step": "experiences", "value": [experience]})  # fmt: skip
+    assert status == 200 and view["answers"]["experiences"] == [experience]
+
+
+def test_an_attachment_needs_the_page_token_and_a_file_it_can_take(unfinished):
+    assert attach(unfinished, PDF, **{"X-Job-Pipeline-Token": "wrong"})[0] == 403
+    assert attach(unfinished, PDF, **{"Content-Type": "application/json"})[0] == 415
+    status, _, data = attach(unfinished, PDF, name="tool.exe")
+    assert status == 400 and "can't be attached" in data["error"]
+    assert not unfinished.onboarding.exists()
+
+
 def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(unfinished):
     # Closing a connection with request bytes still unread resets it, and the client can
     # lose the answer (issue #77): a body bigger than the socket buffers shows it at once.
