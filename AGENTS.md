@@ -87,7 +87,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (with the experiences in setup-answers.json and only the files they list copied beside it),
   which also drafts the skipped cover letter template once; `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets, and
-  `apply.letter_prompt` the bundled `profile-cover-letter`; a build the ui started may ask the
+  `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
   person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
   built packet as asked), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`

@@ -625,7 +625,9 @@ survey above). The run says which source it used, and so does each packet's `not
 `cover_letter_template.<ext>` among the sources is the template every cover letter follows. A packet built from the setup survey writes
 its letter with the `profile-cover-letter` prompt instead, from the experiences in its
 `setup-answers.json`, and reads the template as a style guide only; a letter prompt you name in
-`apply.letter_prompt` still wins, and essay answers (`--essays`) keep `cover-letter`.
+`apply.letter_prompt` still wins. That packet's essay answers (`--essays`) come from the same
+prompt's questions mode, drawing a different experience for each question where it can, or from the
+resume when no experiences are saved.
 
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 

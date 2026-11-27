@@ -236,4 +236,14 @@ def test_the_profile_letter_prompt_writes_from_experiences_with_the_upload_as_st
     assert "standard style" in letter  # with no upload
     assert "No experiences saved" in letter  # falls back to writing from the resume
     assert "_Cover_Letter.docx" in letter
-    assert "## Questions mode" not in letter  # essays stay with the cover-letter prompt
+
+
+def test_the_profile_letter_prompt_drafts_essays_from_a_different_experience_each():
+    letter = render(prompts.bundled_prompts()["profile-cover-letter"], {"name": "X"})
+    assert "## Questions mode" in letter
+    questions = letter.split("## Questions mode", 1)[1]
+    assert '"experiences"' in questions and "attached files" in questions
+    assert "a different experience for each question" in questions
+    assert "word or character limit" in questions and "placeholder" in questions
+    # with no experiences saved, the stories come from the resume, as the letter's do
+    assert "No experiences saved" in questions and "resume being sent" in questions
