@@ -2144,6 +2144,110 @@ def test_a_pdf_that_fails_to_render_says_why_without_server_paths(site):
     assert server_paths(data, site.tmp_path) == [] and "job-pipeline-p" not in data["error"]
 
 
+def test_a_finished_build_renders_its_packets_pdfs_in_the_background(site):
+    packet(site)
+    renders = with_pdfs(site)
+    site.ws.runs.submit([site.ids.ready], ["apply", str(site.ids.ready)])
+    wait_for(lambda: len(renders) == 2)  # the resume and the cover letter, not the answers
+    assert site.ws.runs.wait_idle(10)
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")[0] == 200
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/letter")[0] == 200
+    assert len(renders) == 2  # the review's first open finds both ready
+
+
+def test_a_finished_revision_renders_the_changed_documents_pdf(site):
+    from test_apply_build import write_docx
+
+    folder = packet(site)
+    renders = with_pdfs(site)
+    site.ws.runs.submit([site.ids.ready], ["apply", str(site.ids.ready)])
+    wait_for(lambda: len(renders) == 2)
+    assert site.ws.runs.wait_idle(10)
+    write_docx(folder / "4_Acme_AI_Resume.docx", ["Jane Doe", "Shorter now."])
+    site.ws.runs.submit([site.ids.ready], ["revise", str(site.ids.ready)], what="revise")
+    wait_for(lambda: len(renders) == 3)  # only the changed resume renders again
+
+
+def test_a_failed_run_renders_nothing(site):
+    packet(site)
+    renders = with_pdfs(site)
+    site.launch.codes[:] = [1]
+    site.ws.runs.submit([site.ids.ready], ["apply", str(site.ids.ready)])
+    assert site.ws.runs.wait_idle(10)
+    time.sleep(0.2)
+    assert renders == []
+
+
+def test_a_pre_render_that_fails_only_leaves_the_review_to_render_on_open(site):
+    packet(site)
+    tried = []
+
+    def broken(src, out):
+        tried.append(src)
+        raise pages.ExportError("Word crashed")
+
+    with_pdfs(site, {"Broken": broken})
+    site.ws.runs.submit([site.ids.ready], ["apply", str(site.ids.ready)])
+    wait_for(lambda: len(tried) == 2)  # each document tried, the first failure not stopping it
+    assert site.ws.runs.wait_idle(10)
+    assert site.ws.runs.snapshot()[0]["state"] == "done"
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
+    assert status == 503 and data["error"].startswith(ui.PDF_FAILED)  # as before
+    assert len(tried) == 3  # nothing was cached: opening renders it again
+
+
+def test_a_job_whose_packet_folder_is_gone_pre_renders_nothing(site):
+    renders = with_pdfs(site)
+    site.ws.runs.submit([site.ids.gone], ["apply", str(site.ids.gone)])
+    assert site.ws.runs.wait_idle(10)
+    time.sleep(0.2)
+    assert renders == []
+    assert site.ws.runs.snapshot()[0]["state"] == "done"
+
+
+def test_a_server_without_an_exporter_pre_renders_nothing(site):
+    packet(site)
+    renders = with_pdfs(site, {})
+    site.ws.runs.submit([site.ids.ready], ["apply", str(site.ids.ready)])
+    assert site.ws.runs.wait_idle(10)
+    time.sleep(0.2)
+    assert renders == []
+
+
+def test_pre_rendering_neither_holds_a_slot_nor_delays_the_run(tmp_path):
+    slots = ui.Slots(1)
+    runs = ui.Runs(FakeLaunch(), tmp_path / "logs", slots=slots)
+    started, release = threading.Event(), threading.Event()
+
+    def slow(ids):
+        started.set()
+        release.wait(10)
+
+    runs.after_build = slow
+    runs.submit([3], ["apply", "3"])
+    assert started.wait(10)
+    assert runs.wait_idle(5)  # the run is done while its pre-render is still going
+    assert runs.snapshot()[0]["state"] == "done"
+    assert slots.acquire(threading.Event()) is True  # and its slot is free
+    slots.release()
+    release.set()
+
+
+def test_a_pre_render_that_raises_leaves_the_run_done(tmp_path, caplog):
+    runs = ui.Runs(FakeLaunch(), tmp_path / "logs")
+    ran = threading.Event()
+
+    def boom(ids):
+        ran.set()
+        raise RuntimeError("exporter gone")
+
+    runs.after_build = boom
+    runs.submit([3], ["apply", "3"])
+    assert ran.wait(10) and runs.wait_idle(10)
+    assert runs.snapshot()[0]["state"] == "done"
+    wait_for(lambda: any("pre-render" in r.getMessage() for r in caplog.records))
+
+
 def test_the_pieces_download_for_submission_with_their_pdfs(site):
     import io
     import zipfile

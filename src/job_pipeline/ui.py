@@ -513,6 +513,9 @@ class Runs:
         self.slots = slots
         self.usage = usage
         self.poll = poll  # seconds between looks at a running run's progress, for its slot
+        # Called in a thread of its own with a run's job ids once it ends well, after its slot
+        # is back and its result is shown: it never holds up a run. Workspace sets it.
+        self.after_build: Callable[[list[int]], None] | None = None
         self._lock = threading.Condition()
         self._runs: list[dict] = []
         self._queue: queue.Queue[dict] = queue.Queue()
@@ -621,6 +624,15 @@ class Runs:
             state = "done" if code == 0 else "failed"
             run |= {"state": state, "code": code, "error": error, "ended": time.time()}
             self._lock.notify_all()
+        if state == "done" and self.after_build is not None:
+            _in_thread(lambda: self._after(self.after_build, list(run["ids"])))
+
+    @staticmethod
+    def _after(hook: Callable[[list[int]], None], ids: list[int]) -> None:
+        try:
+            hook(ids)
+        except Exception:  # noqa: BLE001 - nothing waits on it: the reason goes to the log
+            logging.getLogger(__name__).exception("couldn't pre-render the packets' PDFs")
 
     @staticmethod
     def _status(run: dict) -> dict:
@@ -1021,6 +1033,31 @@ class Workspace:
     def __post_init__(self) -> None:
         if self.book is None:
             self.book = CompanyBook(self.onboarding.folder)
+        self.runs.after_build = self.prerender
+
+    def prerender(self, ids: list[int]) -> None:
+        """Render the PDF of each .docx in these jobs' packets now, so the review's first open
+        shows the pages straight away. A document that can't be rendered is only logged: the
+        review then renders it on open, as it would have."""
+        previews = self.previews
+        if previews is None or not previews.available():
+            return
+        for job_id in ids:
+            try:
+                with self.open_db() as db:
+                    row = db.get(job_id)
+            except (JobNotFound, NoDatabase):
+                continue
+            folder = packet_folder(row, self.applications)
+            if folder is None:
+                continue
+            for piece in review_pieces(folder, pdf=True):
+                if not piece["pdf"]:
+                    continue
+                try:
+                    previews.pdf(folder / piece["file"])
+                except (pages.Unavailable, pages.ExportError, OSError) as e:
+                    logging.getLogger(__name__).warning("%s: %s", piece["file"], e)
 
     def own_key(self) -> bool:
         """Whether it has its own AI key saved, which its runs and drafts then use."""

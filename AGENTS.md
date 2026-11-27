@@ -52,8 +52,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   answers them (`ui.Runs.answer`), and a built packet's Review dialog shows its pieces
   (`ui.review_pieces`), each .docx as its PDF pages where the server has an exporter
   (`previews.py` renders them with `pages.render`, outside the agent and cached per file
-  version in the account's runs folder; the text is the fallback), queues `job-pipeline revise`
-  runs and downloads them as one zip, with or without the PDFs.
+  version in the account's runs folder; the text is the fallback; `Workspace.prerender` renders a
+  finished apply or revise run's documents in a thread of its own, holding no run slot), queues
+  `job-pipeline revise` runs and downloads them as one zip, with the PDFs only once every one is
+  ready.
 - Companies tab: the list is the survey's companies answer, edited through
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
   notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the

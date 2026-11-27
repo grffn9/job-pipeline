@@ -27,6 +27,7 @@ LOG = "/data/profiles/abc123/logs/20261126-101500-run1.log"
 def run_page(
     views: dict,
     failing: dict | None = None,
+    pending: list[str] | None = None,
     actions: list[str] | None = None,
     *,
     locked: bool = False,
@@ -40,6 +41,7 @@ def run_page(
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "failing": failing or {},
+        "pending": pending or [],
         "actions": actions or [],
         "locked": locked,
         "confirm": confirm,
@@ -413,11 +415,14 @@ def test_the_review_shows_each_document_as_its_rendered_pdf():
     assert "/api/packet/12/12_Acme_Resume.docx" in shown["links"]  # the .docx still downloads
 
 
-def test_the_review_renders_each_documents_pdf_when_it_is_shown():
+def test_the_review_renders_every_documents_pdf_as_it_opens():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert shown["frames"] == ["/api/review/12/letter.pdf"]
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
-    assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
+    assert len(renders) == 2  # picking the tab asks for nothing more
 
 
 def test_download_for_submission_includes_the_pdfs_unless_unticked():
@@ -429,6 +434,40 @@ def test_download_for_submission_includes_the_pdfs_unless_unticked():
     )
     assert "/api/review/12/packet.zip" in shown["links"]
     assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+
+
+def test_download_for_submission_offers_the_pdfs_only_once_every_one_is_ready():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["withPdfs"] == {"shown": True, "checked": True, "disabled": False}
+    shown = run_page(
+        pdf_views(),
+        pending=["/api/review/12/pdf/letter"],  # the resume is ready, the letter still renders
+        actions=[{"click": "review", "id": 12}],
+    )
+    assert shown["withPdfs"]["disabled"] is True
+    assert "/api/review/12/packet.zip" in shown["links"]
+    assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+    assert any("Making the PDFs" in s for s in shown["text"])
+
+
+def test_a_pdf_that_failed_unticks_include_pdfs_and_the_review_says_why():
+    shown = run_page(
+        pdf_views(),
+        failing={"/api/review/12/pdf/letter": "Couldn't make the PDF: Word crashed"},
+        actions=[{"click": "review", "id": 12}],  # the resume, which rendered, is showing
+    )
+    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["withPdfs"] == {"shown": True, "checked": False, "disabled": True}
+    assert "/api/review/12/packet.zip" in shown["links"]
+    assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+    assert any("Cover letter" in s and "Couldn't make the PDF: Word crashed" in s
+               for s in shown["text"])  # fmt: skip
+    assert shown["banner"] == ""
+
+
+def test_a_server_without_pdfs_hides_include_pdfs():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["withPdfs"]["shown"] is False
 
 
 def test_a_server_without_pdfs_shows_the_text_and_says_why():
