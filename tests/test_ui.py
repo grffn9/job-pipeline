@@ -431,6 +431,148 @@ def test_slots_must_allow_at_least_one_run():
         ui.Slots(0)
 
 
+# --- rescans of one company at a time, from the Companies tab ---
+
+
+class HeldFetch:
+    """Stands in for pulling one company's jobs, each pull waiting until the test releases it;
+    answers from results by company (an exception is raised)."""
+
+    def __init__(self, results: dict | None = None, hold: bool = True):
+        self.results = results or {}
+        self.calls: list[str] = []
+        self.release = threading.Event()
+        if not hold:
+            self.release.set()
+
+    def __call__(self, company):
+        self.calls.append(company)
+        self.release.wait(10)
+        result = self.results.get(company, {"state": "done", "jobs": 2, "message": "2 jobs"})
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def test_company_rescans_go_one_at_a_time_and_report_each_outcome():
+    fetch = HeldFetch({"Zeta": RuntimeError("board is down")})
+    done = []
+    scans = ui.CompanyScans(fetch, on_done=lambda name, outcome: done.append((name, outcome)))
+    assert scans.submit(["Acme", "Zeta"]) == ["Acme", "Zeta"]
+    wait_for(lambda: scans.states() == {"acme": "running", "zeta": "queued"})
+    fetch.release.set()
+    assert scans.wait_idle(10)
+    assert scans.states() == {}
+    assert fetch.calls == ["Acme", "Zeta"]
+    assert [(n, o["state"], o["message"]) for n, o in done] == [
+        ("Acme", "done", "2 jobs"), ("Zeta", "failed", "board is down"),
+    ]  # fmt: skip
+
+
+def test_a_company_already_waiting_or_scanning_is_not_queued_again():
+    fetch = HeldFetch()
+    scans = ui.CompanyScans(fetch)
+    scans.submit(["Acme"])
+    wait_for(lambda: scans.states() == {"acme": "running"})
+    assert scans.submit(["acme", "Zeta", "Zeta"]) == ["Zeta"]
+    fetch.release.set()
+    assert scans.wait_idle(10)
+    assert fetch.calls == ["Acme", "Zeta"]
+
+
+def test_a_company_rescan_waits_for_a_slot_and_is_logged_as_a_scan_run(tmp_path):
+    ledger = ai_usage.Ledger(tmp_path / "usage.jsonl")
+    launch = FakeLaunch(hold=True)
+    slots = ui.Slots(1)
+    runs = ui.Runs(launch, tmp_path / "a", slots=slots)
+    fetch = HeldFetch(hold=False)
+    scans = ui.CompanyScans(fetch, slots=slots, usage=ui.Usage(ledger, "b@example.com"))
+    runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0]["state"] == "running")
+    scans.submit(["Acme"])
+    time.sleep(0.1)
+    assert fetch.calls == [] and scans.states() == {"acme": "queued"}  # no free slot yet
+    launch.release.set()
+    assert runs.wait_idle(10) and scans.wait_idle(10)
+    assert fetch.calls == ["Acme"]
+    lines = [json.loads(x) for x in (tmp_path / "usage.jsonl").read_text("utf-8").splitlines()]
+    scan = [(e["what"], e["event"], e.get("companies")) for e in lines if e["account"] != ""]
+    assert scan == [("scan", "start", ["Acme"]), ("scan", "end", None)]
+
+
+# --- the Companies tab's list: each company, its jobs and how its scans went ---
+
+
+def company(name: str, selected: bool = True, **extra) -> dict:
+    return {"name": name, "why": "", "selected": selected, "custom": False, "type": "",
+            "careers": ""} | extra  # fmt: skip
+
+
+def job_row(company: str, status: str = "new", scan_date: str = "2026-11-14") -> dict:
+    return {"company": company, "status": status, "scan_date": scan_date}
+
+
+def by_name(rows: list[dict]) -> dict:
+    return {r["name"]: r for r in rows}
+
+
+def test_company_rows_count_each_companys_jobs_and_keep_the_lists_order():
+    rows = ui.company_rows(
+        [company("Zeta"), company("Acme AI")],
+        {},
+        [job_row("acme  ai"), job_row("Acme AI", "applied", "2026-11-20"), job_row("Other")],
+        {},
+    )
+    assert [r["name"] for r in rows] == ["Zeta", "Acme AI"]
+    acme = by_name(rows)["Acme AI"]
+    assert (acme["jobs"], acme["new_jobs"], acme["last_found"]) == (2, 1, "2026-11-20")
+    assert by_name(rows)["Zeta"]["jobs"] == 0 and by_name(rows)["Zeta"]["last_found"] is None
+
+
+def test_company_rows_say_how_each_company_stands():
+    book = {
+        "done": {"notes": "", "scan": {"state": "done", "jobs": 3, "message": "3 jobs",
+                                        "source": "lever", "at": 1_790_000_000.0}},
+        "board": {"notes": "", "scan": {"state": "skipped", "message": "no job board on file yet",
+                                         "jobs": None, "source": None, "at": 1.0}},
+        "broke": {"notes": "", "scan": {"state": "failed", "message": "board is down",
+                                         "jobs": None, "source": None, "at": 1.0}},
+        "off": {"notes": "", "scan": {"state": "done", "jobs": 3, "message": "", "at": 1.0}},
+        "busy": {"notes": "", "scan": {"state": "done", "jobs": 3, "message": "", "at": 1.0}},
+    }  # fmt: skip
+    names = ["done", "board", "broke", "off", "busy", "waits", "earlier", "never"]
+    rows = by_name(
+        ui.company_rows(
+            [company(n, selected=n != "off") for n in names],
+            book,
+            [job_row("earlier")],
+            {"busy": "running", "waits": "queued"},
+        )
+    )
+    assert {n: rows[n]["status"] for n in names} == {
+        "done": "scanned", "board": "no_board", "broke": "failed", "off": "unchecked",
+        "busy": "scanning", "waits": "queued", "earlier": "scanned", "never": "not_scanned",
+    }  # fmt: skip
+    assert (rows["done"]["message"], rows["done"]["scanned_at"]) == ("3 jobs", 1_790_000_000.0)
+    assert rows["done"]["source"] == "lever"
+    assert rows["broke"]["message"] == "board is down"
+    assert rows["earlier"]["scanned_at"] is None and rows["never"]["message"] == ""
+
+
+def test_company_rows_carry_the_notes_and_what_the_survey_has():
+    rows = ui.company_rows(
+        [company("Acme", why="robots", type="startup", careers="https://acme.ai/jobs",
+                 custom=True)],
+        {"acme": {"notes": "met them", "scan": None}},
+        [],
+        {},
+    )  # fmt: skip
+    (acme,) = rows
+    assert acme["notes"] == "met them" and acme["why"] == "robots"
+    assert (acme["type"], acme["custom"]) == ("startup", True)
+    assert acme["careers"] == "https://acme.ai/jobs"
+
+
 def clock_at(text: str):
     """A ledger clock fixed at a local time, "2026-11-26 09:00"."""
     return lambda: time.mktime(time.strptime(text, "%Y-%m-%d %H:%M"))
@@ -536,6 +678,8 @@ def site(jobs, tmp_path):
         database=str(db_path),
         scan_run=ui.ScanRun(launch, tmp_path / "logs", ["scan", "--rescan", "--no-tick"]),
     )
+    rescan = HeldFetch(hold=False)
+    ws.company_scans = ui.CompanyScans(rescan, on_done=ws.book.record_scan)
     app = ui.App(
         workspace_for=lambda user: ws,
         suggest=suggest,
@@ -550,6 +694,7 @@ def site(jobs, tmp_path):
         app=app, ws=ws, port=server.server_address[1], launch=launch, ids=jobs.ids,
         applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
         onboarding=tmp_path / "onboarding", titles=titles, commute=commute, tmp_path=tmp_path,
+        rescan=rescan,
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -677,6 +822,212 @@ def test_adding_a_job_without_a_database_creates_it(new_site):
     ]
 
 
+# --- the Companies tab ---
+
+
+def list_companies(site, *companies: dict) -> None:
+    """The survey's company list, as the person left it (site's jobs are at Acme and Zeta)."""
+    onboarding.Onboarding(site.onboarding).answer(
+        "companies", list(companies) or [company("Acme"), company("Zeta")]
+    )
+
+
+def companies_of(site) -> dict:
+    status, _, data = call(site, "GET", "/api/companies")
+    assert status == 200, data
+    return by_name(data["companies"])
+
+
+def shown_companies(site) -> list[str]:
+    return [j["company"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+def test_the_companies_api_lists_the_surveys_companies_with_their_jobs(site):
+    list_companies(site)
+    got = companies_of(site)
+    assert list(got) == ["Acme", "Zeta"]
+    assert (got["Acme"]["jobs"], got["Acme"]["new_jobs"]) == (4, 1)
+    assert got["Zeta"]["status"] == "scanned"  # it has jobs from an earlier scan
+    assert server_paths(call(site, "GET", "/api/companies")[2], site.tmp_path) == []
+
+
+def test_unchecking_a_company_takes_its_jobs_off_the_jobs_page_until_checked_again(site):
+    list_companies(site)
+    status, _, data = post(site, "/api/companies/select", {"name": "zeta", "selected": False})
+    assert status == 200 and by_name(data["companies"])["Zeta"]["status"] == "unchecked"
+    assert "Zeta" not in shown_companies(site)
+    assert call(site, "GET", "/api/jobs")[2]["hidden"] == 2
+    assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme"]
+    with JobDB(site.db_path) as db:
+        assert {r["company"] for r in db.list()} == {"Acme", "Zeta"}  # nothing deleted
+    post(site, "/api/companies/select", {"name": "Zeta", "selected": True})
+    assert "Zeta" in shown_companies(site)
+    assert call(site, "GET", "/api/jobs")[2]["hidden"] == 0
+
+
+def test_the_last_checked_company_cant_be_unchecked(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/select", {"name": "Acme", "selected": False})
+    assert status == 400 and "select at least 1" in data["error"]
+    assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme"]
+
+
+def test_a_company_added_is_checked_listed_and_scanned(site):
+    list_companies(site)
+    body = {"name": "  Globex  Corp ", "careers": "https://globex.example/careers"}
+    status, _, data = post(site, "/api/companies/add", body)
+    assert status == 201 and data["added"] is True and data["queued"] == ["Globex Corp"]
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Globex Corp"]
+    got = companies_of(site)["Globex Corp"]
+    assert got["selected"] and got["custom"] and got["careers"] == "https://globex.example/careers"
+    assert (got["status"], got["message"]) == ("scanned", "2 jobs")
+    assert "Globex Corp" in onboarding.Onboarding(site.onboarding).selected_companies()
+
+
+def test_adding_a_company_already_listed_ticks_it_again(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/add", {"name": "zeta"})
+    assert status == 201 and data["added"] is False
+    assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme", "Zeta"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"name": ""}, {"name": 12}, {"name": "X", "careers": "https://www.indeed.com/cmp/x"},
+     {"name": "X", "careers": "not a link"}],
+)  # fmt: skip
+def test_adding_a_company_refuses_a_bad_request(site, body):
+    list_companies(site)
+    assert post(site, "/api/companies/add", body)[0] == 400
+    assert list(companies_of(site)) == ["Acme", "Zeta"]
+
+
+def test_notes_on_a_company_are_saved_and_shown(site):
+    list_companies(site)
+    status, _, data = post(site, "/api/companies/notes", {"name": "acme", "notes": "met at a fair"})
+    assert status == 200 and by_name(data["companies"])["Acme"]["notes"] == "met at a fair"
+    assert companies_of(site)["Acme"]["notes"] == "met at a fair"
+
+
+def test_a_company_not_on_the_list_is_not_found(site):
+    list_companies(site)
+    for path, body in [
+        ("/api/companies/notes", {"name": "Nope", "notes": "x"}),
+        ("/api/companies/select", {"name": "Nope", "selected": False}),
+        ("/api/companies/remove", {"name": "Nope"}),
+        ("/api/companies/rescan", {"names": ["Nope"]}),
+    ]:
+        assert post(site, path, body)[0] == 404, path
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [("/api/companies/notes", {"name": "Acme"}), ("/api/companies/notes", {"name": "Acme",
+                                                                           "notes": 3}),
+     ("/api/companies/select", {"name": "Acme", "selected": "no"}),
+     ("/api/companies/remove", {"name": ["Acme"]}), ("/api/companies/rescan", {"names": "Acme"}),
+     ("/api/companies/rescan", {"names": []})],
+)  # fmt: skip
+def test_the_company_routes_refuse_a_bad_request(site, path, body):
+    list_companies(site)
+    assert post(site, path, body)[0] == 400
+
+
+def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
+    list_companies(site)
+    post(site, "/api/companies/notes", {"name": "Acme", "notes": "x"})
+    status, _, data = post(site, "/api/companies/remove", {"name": "acme"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
+    assert list(by_name(data["companies"])) == ["Zeta"]
+    with JobDB(site.db_path) as db:
+        acme = [r for r in db.list() if r["company"] == "Acme"]
+    assert len(acme) == 3 and all(r["status"] != "new" for r in acme)
+    list_companies(site, company("Zeta"), company("Acme"))  # listed again: no old notes
+    assert companies_of(site)["Acme"]["notes"] == ""
+
+
+def test_removing_the_last_checked_company_is_refused_and_keeps_its_jobs(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/remove", {"name": "Acme"})
+    assert status == 400 and "select at least 1" in data["error"]
+    with JobDB(site.db_path) as db:
+        assert len([r for r in db.list() if r["company"] == "Acme"]) == 4
+
+
+def test_removing_a_company_backs_up_the_database_first(site):
+    site.ws.backups = site.tmp_path / "backups"
+    list_companies(site)
+    post(site, "/api/companies/remove", {"name": "Zeta"})
+    (copy,) = (site.ws.backups / date.today().isoformat() / "backup").iterdir()
+    with JobDB(copy) as db:
+        assert "Zeta" in {r["company"] for r in db.list()}
+
+
+def test_rescanning_a_company_queues_it_and_keeps_how_it_went(site):
+    list_companies(site)
+    site.rescan.results["Zeta"] = {"state": "skipped", "message": "no job board on file yet"}
+    status, _, data = post(site, "/api/companies/rescan", {"names": ["acme", "Zeta"]})
+    assert status == 202 and data["queued"] == ["Acme", "Zeta"]  # by their listed names
+    assert site.ws.company_scans.wait_idle(10)
+    got = companies_of(site)
+    assert (got["Acme"]["status"], got["Zeta"]["status"]) == ("scanned", "no_board")
+    assert got["Zeta"]["message"] == "no job board on file yet" and got["Acme"]["scanned_at"]
+
+
+def test_a_company_rescanning_shows_as_scanning(site):
+    list_companies(site)
+    site.rescan.release.clear()
+    post(site, "/api/companies/rescan", {"names": ["Acme", "Zeta"]})
+    wait_for(lambda: companies_of(site)["Acme"]["status"] == "scanning")
+    assert companies_of(site)["Zeta"]["status"] == "queued"
+    site.rescan.release.set()
+    assert site.ws.company_scans.wait_idle(10)
+
+
+def test_an_unchecked_company_isnt_rescanned(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/rescan", {"names": ["Zeta"]})
+    assert status == 409 and "Check Zeta" in data["error"]
+    assert site.rescan.calls == []
+
+
+def test_rescanning_needs_a_server_that_can(site):
+    list_companies(site)
+    site.ws.company_scans = None
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 503
+    status, _, data = post(site, "/api/companies/add", {"name": "Globex"})
+    assert status == 201 and data["queued"] == []  # listed, scanned with the others later
+    assert call(site, "GET", "/api/companies")[2]["can_rescan"] is False
+
+
+def test_the_companies_tab_shows_the_setup_pull_and_the_scan_as_they_run(site):
+    list_companies(site)
+    site.launch.release.clear()
+    site.ws.scan_run.start(["Zeta"])
+    pull_fetch = HeldFetch()
+    site.ws.pull = onboarding.Pull(pull_fetch)
+    site.ws.pull.start(["Acme"])
+    wait_for(lambda: pull_fetch.calls == ["Acme"])
+    got = companies_of(site)
+    assert (got["Acme"]["status"], got["Zeta"]["status"]) == ("scanning", "scanning")
+    pull_fetch.release.set()
+    site.launch.release.set()
+    assert site.ws.pull.wait_idle(10) and site.ws.scan_run.wait_idle(10)
+
+
+def test_the_company_routes_need_the_pages_token(site):
+    list_companies(site)
+    status, _, _ = call(site, "POST", "/api/companies/remove", {"name": "Acme"})
+    assert status == 403
+    assert "Acme" in companies_of(site)
+
+
+def test_the_companies_tab_button_starts_hidden_like_jobs(site):
+    page = call(site, "GET", "/")[2]
+    assert "hidden" in tab_button(page, "companies") and 'id="tab-companies"' in page
+
+
 # --- jobs and runs stay closed until the profile is set up ---
 
 # Every route that reads or changes the account's jobs or runs, with a request it would take.
@@ -688,6 +1039,12 @@ JOB_ROUTES = [
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
+    ("GET", "/api/companies", None),
+    ("POST", "/api/companies/add", {"name": "Globex"}),
+    ("POST", "/api/companies/select", {"name": "Fidelity", "selected": False}),
+    ("POST", "/api/companies/notes", {"name": "Fidelity", "notes": "x"}),
+    ("POST", "/api/companies/remove", {"name": "Fidelity"}),
+    ("POST", "/api/companies/rescan", {"names": ["Fidelity"]}),
 ]
 
 
@@ -1953,6 +2310,17 @@ def test_ui_serves_each_account_and_opens_the_page(served, capsys):
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
     assert "AI: test@example.com" in out
+
+
+def test_ui_gives_each_account_its_company_notes_and_rescans(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    assert me.book.folder == folder_of(ME) / "onboarding"  # kept with its survey, so exported
+    assert friend.book.folder == folder_of(FRIEND) / "onboarding"
+    assert me.company_scans is not None and me.company_scans is not friend.company_scans
+    assert me.company_scans.slots is me.runs.slots  # rescans share the server's run slots
+    assert me.company_scans.usage.account == me.runs.usage.account
 
 
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
