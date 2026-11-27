@@ -7,18 +7,25 @@
 // and press Apply to selected), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
-// selecting it and pressing Enter, type value, press the key), {drag: id, onto: id, half: "top"
-// | "bottom", shift} (drag that row by its number onto the top or bottom half of another row,
-// holding Shift as it drops), {key, alt, id} (select that row's first cell and press the key,
-// with Alt), {sort: column label} (click that column's header), {check: element id} (tick that
-// checkbox) or {press: element id} (click that toolbar button). Prints {banner, text, confirms,
-// calls, noEditor, rows, orderReset}: `text` is every string the page shows (text and title attributes) in
-// the order it was drawn, `calls` each request {path, method, body}, `noEditor` the cells whose
-// editor didn't open, and `rows` the job ids of the table's rows, top to bottom, `orderReset` whether
-// Back to rank order shows. With `confirm:
-// true` in the setup every window.confirm is answered OK, else Cancel. "pull:<json>" hands the page a pull's progress as onboarding.js does
+// selecting it and pressing Enter, type value, press the key). Prints {banner, text, confirms,
+// calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
+// order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
+// editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
 // (window.showPullProgress), and "load" reloads the jobs. The page is unlocked once it has
 // started, as onboarding.js does for a set-up profile, unless setup has `locked: true`.
+// Rows: {dragRow: id, onto: id, half: "top" | "bottom", shift} drags that row by its number onto
+// the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
+// row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
+// sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
+// toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
+// also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
+// order shows).
+// Columns: {drag: key, drop: key} drags one column's header onto another's, {move: key, dir:
+// "left" | "right"} presses that column's move button in the Columns menu, "columns-reset"
+// presses the menu's Reset, and {select: key, id} clicks a cell. setup `storage` seeds
+// localStorage. The output also has `heads` (the table's column labels, in order), `toggles`
+// (the Columns menu's, in order), `moveOff` (the menu's disabled move buttons, "key dir"),
+// `cellRef` (the formula bar's cell reference) and `storage` (localStorage at the end).
 "use strict";
 
 const vm = require("node:vm");
@@ -189,7 +196,9 @@ function shown() {
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, failing = {}, actions = [], locked = false, confirm = false } = JSON.parse(input);
+  const {
+    script, views, failing = {}, actions = [], locked = false, storage = {}, confirm = false,
+  } = JSON.parse(input);
   const calls = [];
   const confirms = [];
   const noEditor = [];
@@ -204,7 +213,7 @@ async function main() {
   node("download-data").hidden = true;
   node("order-reset").hidden = true;
   for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
-  const store = new Map();
+  const store = new Map(Object.entries(storage));
   const window = {
     confirm: (text) => {
       confirms.push(text);
@@ -217,7 +226,11 @@ async function main() {
     window,
     document: document_(),
     fetch,
-    localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+    localStorage: {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
     setTimeout: () => 0, // polls and toasts never come back: the page is read once it settles
     clearTimeout() {},
     setImmediate,
@@ -230,6 +243,9 @@ async function main() {
   }
   const body = querySelector("#grid tbody");
   const row = (id) => body.querySelector(`tr[data-id="${id}"]`);
+  const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
+  const toggleRow = (key) => node("column-toggles").children.find((c) => c.dataset.key === key);
+  const transfer = () => ({ effectAllowed: "", dropEffect: "", setData() {}, getData: () => "" });
   for (const action of actions) {
     if (action === "apply") {
       const button = [...body.walk()].find((n) => n.tag === "button" && n.className === "apply");
@@ -246,9 +262,9 @@ async function main() {
       window.lockTabs(action === "lock");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
-    } else if (action.drag) {
+    } else if (action.dragRow) {
       const grid = querySelector("#grid-wrap");
-      const handle = row(action.drag).querySelector("td.rownum");
+      const handle = row(action.dragRow).querySelector("td.rownum");
       const target = row(action.onto).querySelector("td[data-col]");
       const transfer = { setData() {}, setDragImage() {}, effectAllowed: "", dropEffect: "" };
       const at = { clientY: action.half === "bottom" ? 115 : 105, shiftKey: !!action.shift };
@@ -261,15 +277,29 @@ async function main() {
       grid.fire("click", { target: row(action.id).querySelector("td[data-col]") });
       grid.fire("keydown", { target: grid, key: action.key, altKey: !!action.alt });
     } else if (action.sort) {
-      const head = [...querySelector("#grid thead").walk()].find(
+      const button = [...querySelector("#grid thead").walk()].find(
         (n) => n.tag === "button" && n.attrs.title.startsWith(`Sort by ${action.sort} `),
       );
-      head.fire("click");
+      button.fire("click");
     } else if (action.check) {
       node(action.check).checked = true;
       node(action.check).fire("change");
     } else if (action.press) {
       node(action.press).fire("click");
+    } else if (action === "columns-reset") {
+      node("columns-reset").fire("click");
+    } else if (action.drag) {
+      const from = head(action.drag);
+      const to = head(action.drop);
+      const dataTransfer = transfer();
+      from.fire("dragstart", { dataTransfer });
+      to.fire("dragover", { dataTransfer });
+      to.fire("drop", { dataTransfer });
+      from.fire("dragend", { dataTransfer });
+    } else if (action.move) {
+      toggleRow(action.move).querySelector(`button[data-dir="${action.dir}"]`).fire("click");
+    } else if (action.select) {
+      querySelector("#grid-wrap").fire("click", { target: row(action.id).querySelector(`td.c-${action.select}`) });
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -296,6 +326,11 @@ async function main() {
     for (let i = 0; i < 5; i++) await tick();
   }
   const banner = querySelector("#banner");
+  const heads = [...querySelector("#grid thead").walk()].filter((n) => n.tag === "th" && n.dataset.key);
+  const label = (n) =>
+    [...n.walk()].find((k) => k.tag === "button" && k.className === "sort")?.textContent ?? "";
+  const toggles = node("column-toggles").children;
+  const toggleText = (r) => [...r.walk()].filter((k) => k.tag === "#text").map((k) => k.textContent.trim());
   process.stdout.write(
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
@@ -307,6 +342,15 @@ async function main() {
       tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
       download: !querySelector("#download-data").hidden,
       orderReset: !node("order-reset").hidden,
+      heads: heads.map(label),
+      toggles: toggles.map((r) => toggleText(r).filter(Boolean).join(" ")),
+      moveOff: toggles.flatMap((r) =>
+        [...r.walk()]
+          .filter((k) => k.tag === "button" && k.disabled)
+          .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
+      ),
+      cellRef: node("cell-ref").textContent,
+      storage: Object.fromEntries(store),
     }),
   );
 }

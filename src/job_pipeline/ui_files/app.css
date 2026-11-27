@@ -366,6 +366,23 @@ main {
   padding: 3px 4px;
 }
 
+/* a column in the Columns menu: its show box, then arrows that swap it with its neighbour */
+.column-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.column-row .toggle {
+  flex: 1;
+  min-width: 0;
+}
+
+.column-move {
+  padding: 0 6px;
+  font-size: 12px;
+}
+
 .menu-actions {
   display: flex;
   gap: 6px;
@@ -483,6 +500,25 @@ main {
   font-weight: 600;
   color: inherit;
   white-space: nowrap;
+}
+
+/* drag a header onto another to swap the two columns */
+.grid tr.heads th[draggable] {
+  cursor: grab;
+}
+
+.grid th .col-grip {
+  color: var(--muted);
+  margin-right: 4px;
+  user-select: none;
+}
+
+.grid tr.heads th.dragging {
+  opacity: 0.5;
+}
+
+.grid tr.heads th.over {
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .grid th[aria-sort="ascending"],
