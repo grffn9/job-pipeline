@@ -7,9 +7,9 @@ const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
 const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
-// What you track yourself, edited in place (status has its own picker); the server checks dates.
-const EDITABLE = new Set(["submitted", "network", "interview", "notes"]);
-const DATES = new Set(["submitted", "interview"]);
+// A column the person edits in place has an edit spec from the server ({kind: text | date |
+// int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
+// wrong or didn't pull. Status has its own picker; the server checks every value it is sent.
 const EDIT_HINT = "Double-click or press Enter to edit";
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
@@ -168,8 +168,8 @@ function display(job, key, full = false) {
       return (v || []).map((x) => variantText(x, full)).join("; ");
     case "form_read":
       return v ? "Yes" : "No";
-    case "essays":
-      return job.form_read ? String(v ?? "") : "";
+    case "essays": // counted from the form, or typed in by hand
+      return job.form_read || v ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
     case "growth": // kinds of career-growth signal it lists; blank when it lists none
     case "mission": // fit with the person's causes, 1-5; blank when there is no signal
@@ -187,7 +187,7 @@ function display(job, key, full = false) {
 function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
-  if (key === "essays") return job.form_read ? job.essays : null;
+  if (key === "essays") return job.form_read || job.essays ? job.essays : null;
   if (["benefits", "growth", "mission"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
@@ -258,7 +258,7 @@ function renderGrid() {
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
   const open = editing;
-  const caret = open && [open.input.selectionStart, open.input.selectionEnd];
+  const caret = open && open.input ? [open.input.selectionStart, open.input.selectionEnd] : [0, 0];
   redrawing = true; // removing the open editor blurs it: that isn't the person leaving it
   try {
     $("#grid tbody").replaceChildren(...body);
@@ -279,9 +279,12 @@ function keepEditor(open, [start, end]) {
     open.close(); // its job or column is gone: there is nothing left to save it to
     return;
   }
-  td.replaceChildren(open.input);
-  open.input.focus();
-  open.input.setSelectionRange(start, end);
+  td.replaceChildren(open.node);
+  if (open.multi) td.classList.add("multi-open");
+  if (open.input) {
+    open.input.focus();
+    open.input.setSelectionRange(start, end);
+  }
 }
 
 function selectAllBox() {
@@ -412,7 +415,7 @@ function cellFor(job, col, ci) {
   const text = display(job, col.key);
   const classes = [`c-${col.key}`];
   if (NUMERIC.has(col.key)) classes.push("num");
-  if (EDITABLE.has(col.key)) classes.push("editable");
+  if (col.edit) classes.push("editable");
   if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
   const td = el("td", { class: classes.join(" "), "data-col": ci });
   const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
@@ -424,7 +427,7 @@ function cellFor(job, col, ci) {
     td.textContent = text;
   }
   if (text) td.title = display(job, col.key, true);
-  else if (EDITABLE.has(col.key)) td.title = EDIT_HINT;
+  else if (col.edit) td.title = EDIT_HINT;
   return td;
 }
 
@@ -453,14 +456,16 @@ function statusPicker(job) {
   return select;
 }
 
-// --- editing what you track: status, dates, network and notes ---
+// --- editing a job: what you track, and corrections to what a scan found ---
 
 async function saveEdit(job, fields, done) {
-  // The server checks each value (a bad date saves nothing) and answers with what it stored;
-  // marking a job applied fills in its submitted date.
+  // The server checks each value (a bad date saves nothing) and answers with the job as stored
+  // and the whole table ranked again, since a correction changes what is worked out from it
+  // (effort, where, rank); marking a job applied fills in its submitted date.
   try {
-    const { job: stored } = await api("/api/update", { id: job.id, ...fields });
-    Object.assign(job, stored);
+    const data = await api("/api/update", { id: job.id, ...fields });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    else Object.assign(job, data.job);
     toast(done);
   } catch (e) {
     showError(`Couldn't update #${job.id}: ${e.message}`);
@@ -468,42 +473,70 @@ async function saveEdit(job, fields, done) {
   renderGrid();
 }
 
-// The cell editor open now ({id, key, input, close}), which renderGrid keeps open, and
-// whether renderGrid is replacing the rows (so the editor's blur isn't the person leaving it).
+// The cell editor open now ({id, key, node, input?, multi?, close}), which renderGrid keeps
+// open, and whether renderGrid is replacing the rows (so the editor's blur isn't the person
+// leaving it).
 let editing = null;
 let redrawing = false;
 
+function columnOf(key) {
+  return state.columns.find((c) => c.key === key);
+}
+
 function editCell(cell, td = cellElement(cell)) {
   const job = cell && state.jobs.find((j) => j.id === cell.id);
-  const col = cell && state.columns.find((c) => c.key === cell.key);
-  if (!job || !col || !td || !EDITABLE.has(col.key) || td.querySelector("input")) return;
-  const before = display(job, col.key);
-  const input = el("input", {
-    type: "text",
-    class: "cell-edit",
-    "aria-label": `${col.label} for #${job.id}`,
-    placeholder: DATES.has(col.key) ? "YYYY-MM-DD" : undefined,
-    title: "Enter saves, Escape cancels",
-  });
-  input.value = before;
+  const col = cell && columnOf(cell.key);
+  if (!job || !col || !td || !col.edit) return;
+  if (editing && editing.id === job.id && editing.key === col.key) return;
+  if (editing && editing.multi) {
+    editing.finish(false); // a checklist has no blur to close it: leave it unsaved
+    td = cellElement(cell);
+  }
+  const editor = { choice: choiceEditor, multi: materialsEditor }[col.edit.kind] || textEditor;
+  editor(job, col, td);
+}
+
+// Puts node in td as its cell's editor. finish(save) closes it, saving value() unless that is
+// undefined (nothing changed), and moves the arrow keys back to the table.
+function openEditor(job, col, td, node, value) {
   let finished = false;
   const close = () => {
     finished = true;
-    if (editing && editing.input === input) editing = null;
+    if (editing && editing.node === node) editing = null;
   };
   const finish = async (save) => {
     if (finished) return;
     close();
-    const value = input.value.trim();
+    const v = save ? value() : undefined;
     // A reload while it was open replaced the job's object: save to the one shown now.
     const current = state.jobs.find((j) => j.id === job.id) || job;
-    if (save && value !== before) {
-      await saveEdit(current, { [col.key]: value }, `Saved #${job.id}'s ${col.label.toLowerCase()}`);
+    if (v !== undefined) {
+      await saveEdit(current, { [col.key]: v }, `Saved #${job.id}'s ${col.label.toLowerCase()}`);
     } else {
       renderGrid();
     }
     $("#grid-wrap").focus(); // the arrow keys move from this cell again
   };
+  editing = { id: job.id, key: col.key, node, close, finish };
+  td.replaceChildren(node);
+  return finish;
+}
+
+function textEditor(job, col, td) {
+  const before = display(job, col.key);
+  const input = el("input", {
+    type: "text",
+    class: "cell-edit",
+    "aria-label": `${col.label} for #${job.id}`,
+    placeholder: col.edit.placeholder,
+    title: "Enter saves, Escape cancels",
+  });
+  input.value = before;
+  const finish = openEditor(job, col, td, input, () => {
+    const value = input.value.trim();
+    return value === before ? undefined : value;
+  });
+  editing.input = input; // renderGrid puts back what was typed, and the caret
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === "Escape") {
       e.preventDefault();
@@ -513,10 +546,103 @@ function editCell(cell, td = cellElement(cell)) {
   input.addEventListener("blur", () => {
     if (!redrawing) finish(true);
   });
-  editing = { id: job.id, key: col.key, input, close };
-  td.replaceChildren(input);
   input.focus();
   input.select();
+}
+
+// A dropdown of the field's options ("" first, shown as —); picking one saves it. A value the
+// job has that isn't an option (an old import's category) stays on the list, so it isn't lost.
+function choiceEditor(job, col, td) {
+  const before = display(job, col.key);
+  const options = col.edit.options.includes(before) ? col.edit.options : [...col.edit.options, before];
+  const select = el("select", {
+    class: "cell-select",
+    "aria-label": `${col.label} for #${job.id}`,
+    title: "Pick one; Escape cancels",
+  });
+  for (const option of options) select.append(el("option", { value: option, text: option || "—" }));
+  select.value = before;
+  const finish = openEditor(job, col, td, select, () => (select.value === before ? undefined : select.value));
+  select.addEventListener("change", () => finish(true));
+  select.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" || e.key === "Enter") {
+      e.preventDefault();
+      finish(e.key === "Enter");
+    }
+  });
+  select.addEventListener("blur", () => {
+    if (!redrawing) finish(false);
+  });
+  select.focus();
+}
+
+const OPTIONAL = /\s*\(optional\)$/i;
+
+// The job's materials as [name, optional] pairs, from "Resume, Cover Letter (optional)".
+function materialsOf(job) {
+  return String(job.materials || "")
+    .split(/[,;\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => [item.replace(OPTIONAL, ""), OPTIONAL.test(item)]);
+}
+
+// A checklist of documents, each with an "optional" tick: the known ones, plus any other the
+// job asks for (a document its application form named). Save sends the ticked ones.
+function materialsEditor(job, col, td) {
+  const have = new Map(materialsOf(job).map(([name, optional]) => [name.toLowerCase(), [name, optional]]));
+  const known = new Set(col.edit.options.map((name) => name.toLowerCase()));
+  const choices = [
+    ...col.edit.options.map((name) => [name, have.get(name.toLowerCase())]),
+    ...[...have.values()].filter(([name]) => !known.has(name.toLowerCase())).map((pair) => [pair[0], pair]),
+  ];
+  const rows = choices.map(([name, picked]) => {
+    const box = el("input", { type: "checkbox", "data-material": name, checked: Boolean(picked) });
+    const optional = el("input", {
+      type: "checkbox",
+      "data-optional": name,
+      checked: Boolean(picked && picked[1]),
+      disabled: !picked,
+      "aria-label": `${name} is optional`,
+    });
+    box.addEventListener("change", () => {
+      optional.disabled = !box.checked;
+      if (!box.checked) optional.checked = false;
+    });
+    const line = el(
+      "div",
+      { class: "multi-row" },
+      el("label", {}, box, ` ${name}`),
+      el("label", { class: "multi-optional" }, optional, " optional"),
+    );
+    return { name, box, optional, line };
+  });
+  const value = () =>
+    rows.filter((r) => r.box.checked).map((r) => (r.optional.checked ? `${r.name} (optional)` : r.name));
+  const before = JSON.stringify(value());
+  const save = el("button", { type: "button", class: "save", text: "Save" });
+  const cancel = el("button", { type: "button", class: "cancel", text: "Cancel" });
+  const node = el(
+    "div",
+    { class: "multi-edit", role: "group", "aria-label": `${col.label} for #${job.id}` },
+    rows.map((r) => r.line),
+    el("div", { class: "multi-actions" }, save, cancel),
+  );
+  const finish = openEditor(job, col, td, node, () => {
+    const now = value();
+    return JSON.stringify(now) === before ? undefined : now;
+  });
+  editing.multi = true;
+  td.classList.add("multi-open"); // the cell grows to show the list
+  save.addEventListener("click", () => finish(true));
+  cancel.addEventListener("click", () => finish(false));
+  node.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      finish(false);
+    }
+  });
+  if (rows.length) rows[0].box.focus();
 }
 
 function renderChips() {
@@ -1062,24 +1188,24 @@ function wire() {
   });
   const grid = $("#grid-wrap");
   grid.addEventListener("click", (e) => {
-    if (e.target.closest("button, input")) return;
+    if (e.target.closest("button, input, select, label")) return;
     const cell = cellAt(e.target); // a link still opens; its cell is selected too
     if (cell) selectCell(cell);
   });
   grid.addEventListener("dblclick", (e) => {
-    if (e.target.closest("button, input, select, a")) return;
+    if (e.target.closest("button, input, select, label, a")) return;
     const cell = cellAt(e.target);
     if (!cell) return;
     selectCell(cell);
     editCell(cell, e.target.closest("td[data-col]"));
   });
   grid.addEventListener("keydown", (e) => {
-    if (e.target.closest("input, button")) return;
+    if (e.target.closest("input, button, select")) return;
     const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
     if (moves[e.key]) {
       e.preventDefault();
       moveCell(...moves[e.key]);
-    } else if (e.key === "Enter" && state.cell && EDITABLE.has(state.cell.key)) {
+    } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);
     }

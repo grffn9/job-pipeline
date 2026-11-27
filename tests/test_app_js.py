@@ -212,14 +212,11 @@ def test_run_cards_say_what_the_run_does_in_plain_words(state, ids, words):
     assert words in shown["text"]
 
 
-# --- editing status, dates and notes in the table ---
+# --- editing what you track, and correcting what a scan got wrong, in the table ---
 
-TRACKING = [
-    {"key": "company", "label": "Company"},
-    {"key": "status", "label": "Status"},
-    {"key": "submitted", "label": "Submitted"},
-    {"key": "notes", "label": "Notes"},
-]
+EDIT_KEYS = ("company", "status", "submitted", "notes", "title", "workplace", "materials",
+             "effort", "job_id")  # fmt: skip
+TRACKING = [c for c in ui.COLUMNS if c["key"] in EDIT_KEYS]  # as the server sends them
 
 
 def edit_views(jobs: list[dict], saved: dict | None = None) -> dict:
@@ -294,12 +291,76 @@ def test_a_refused_date_shows_the_error_and_keeps_the_old_value():
     assert "2026-11-02" in shown["text"]
 
 
-def test_only_the_tracking_columns_open_an_editor():
-    shown = run_page(
-        edit_views([job(12)]), actions=[{"edit": "company", "id": 12, "value": "Evil Corp"}]
-    )
-    assert shown["noEditor"] == ["#12 company"]
+@pytest.mark.parametrize("key", ["job_id", "effort"])
+def test_what_identifies_a_job_or_is_worked_out_opens_no_editor(key):
+    shown = run_page(edit_views([job(12, job_id="77", effort=2)]),
+                     actions=[{"edit": key, "id": 12, "value": "5"}])  # fmt: skip
+    assert shown["noEditor"] == [f"#12 {key}"]
     assert updates(shown) == []
+
+
+def test_a_title_a_scan_got_wrong_is_corrected_and_the_table_reranked():
+    wrong = job(12, title="ML Enginer", materials="Resume", effort=0)
+    fixed = wrong | {"title": "ML Engineer", "materials": "Resume, Cover Letter", "effort": 2}
+    view = edit_views([wrong, job(14)])
+    view["/api/update"] = {"ok": True, "id": 12, "job": fixed, "jobs": [fixed, job(14)]}
+    shown = run_page(view, actions=[{"edit": "title", "id": 12, "value": "ML Engineer"}])
+    assert updates(shown) == [{"id": 12, "title": "ML Engineer"}]
+    assert "ML Engineer" in shown["text"] and "ML Enginer" not in shown["text"]
+    assert "2" in shown["text"]  # the effort the server worked out again
+    assert "Saved #12's position" in shown["text"]
+
+
+def test_a_choice_is_picked_from_a_dropdown():
+    shown = run_page(
+        edit_views([job(12, workplace="")], saved(workplace="hybrid")),
+        actions=[{"choose": "workplace", "id": 12, "value": "hybrid"}],
+    )
+    assert shown["noEditor"] == []
+    assert updates(shown) == [{"id": 12, "workplace": "hybrid"}]
+
+
+def test_escape_leaves_a_dropdown_without_saving():
+    shown = run_page(
+        edit_views([job(12, workplace="remote")]),
+        actions=[{"choose": "workplace", "id": 12, "value": "onsite", "press": "Escape"}],
+    )
+    assert updates(shown) == []
+    assert "remote" in shown["text"]
+
+
+def test_materials_are_a_multi_select_with_an_optional_flag():
+    shown = run_page(
+        edit_views([job(12, materials="Resume, Transcript (optional)")],
+                   saved(materials="Resume, Cover Letter (optional)")),
+        actions=[{"multi": "materials", "id": 12, "press": "save",
+                  "pick": {"Transcript": "none", "Cover Letter": "optional"}}],
+    )  # fmt: skip
+    assert shown["noEditor"] == []
+    # It opened with what the job asks for ticked, each optional one marked so.
+    assert shown["picked"] == [["Resume", "Transcript (optional)"]]
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Cover Letter (optional)"]}]
+    assert "Resume, Cover Letter (optional)" in shown["text"]
+
+
+def test_a_document_a_form_named_stays_on_the_list():
+    shown = run_page(
+        edit_views([job(12, materials="Resume, Design Exercise")]),
+        actions=[{"multi": "materials", "id": 12, "press": "save",
+                  "pick": {"Resume": "required"}}],
+    )  # fmt: skip
+    assert shown["picked"] == [["Resume", "Design Exercise"]]
+    assert updates(shown) == []  # nothing changed: nothing to save
+
+
+def test_cancel_leaves_the_materials_as_they_were():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")]),
+        actions=[{"multi": "materials", "id": 12, "press": "cancel",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert updates(shown) == []
+    assert "Resume" in shown["text"]
 
 
 # --- what shows before the profile is set up ---
