@@ -1765,6 +1765,22 @@ def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     assert server_paths(run, site.tmp_path) == server_paths(view, site.tmp_path) == []
 
 
+def test_scan_refuses_companies_not_kept_in_setup_and_queues_nothing(site):
+    companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": False}]
+    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    status, _, body = post(site, "/api/scan", {"companies": ["Fidelity", "Vanguard", "Nope"]})
+    assert status == 409 and "Vanguard, Nope" in body["error"] and "Fidelity" not in body["error"]
+    assert site.launch.calls == [] and call(site, "GET", "/api/scan")[2]["state"] == "idle"
+
+
+def test_scan_accepts_a_subset_of_the_setup_picks_case_insensitively(site):
+    companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
+    post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
+    status, _, run = post(site, "/api/scan", {"companies": ["vanguard"]})
+    assert status == 202 and run["companies"] == ["Vanguard"]
+    assert site.ws.scan_run.wait_idle(10)
+
+
 def test_the_survey_answer_names_no_server_folder(site):
     status, _, view = call(site, "GET", "/api/onboarding")
     assert status == 200 and "folder" not in view

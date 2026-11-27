@@ -2180,14 +2180,22 @@ class Handler(BaseHTTPRequestHandler):
         if scan_run is None:
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "scan not available from the UI")
         companies = body.get("companies") if isinstance(body, dict) else None
+        kept = self._onboarding().selected_companies()
         if companies is None:
-            companies = self._onboarding().selected_companies()
+            companies = kept
         if not isinstance(companies, list):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"companies": [names]}')
         companies = list(dict.fromkeys(str(c).strip() for c in companies if str(c).strip()))
         if not companies:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to scan in Setup first")
-        return scan_run.start(companies)
+        by_lower = {k.casefold(): k for k in kept}
+        unknown = [c for c in companies if c.casefold() not in by_lower]
+        if unknown:
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                f"not among the companies kept in Setup: {', '.join(unknown)}",
+            )
+        return scan_run.start(list(dict.fromkeys(by_lower[c.casefold()] for c in companies)))
 
     def _edit(self, body) -> dict:
         """Change a job's EDITABLE fields: {"id": job id, field: text (or a list for materials
