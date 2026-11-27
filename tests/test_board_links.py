@@ -12,7 +12,7 @@ from test_apply_build import FakeRunner, write_docx
 
 from job_pipeline import agent, apply, cli, http, llm, manual, posting
 from job_pipeline.agent import AgentSpec
-from job_pipeline.db import MANUAL_LABEL, SOURCE_LABEL, JobDB
+from job_pipeline.db import ENTERED_MANUAL, ENTERED_SCAN, JobDB
 from job_pipeline.http import FetchError
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
@@ -288,7 +288,7 @@ def test_an_added_board_job_reaches_apply_with_its_form_read(adding, link):
     row = only_row(adding)
     found = parse_link(link)
     assert (row["source"], row["job_id"]) == (found.source, found.job_id)
-    assert row["learned_via"] == MANUAL_LABEL
+    assert (row["entered"], row["learned_via"]) == (ENTERED_MANUAL, "")
 
     out = build(adding, row)
 
@@ -301,7 +301,7 @@ def test_an_added_board_job_reaches_apply_with_its_form_read(adding, link):
 
 def test_ashby_gets_the_org_name_decoded_for_its_form(web):
     web.replies = BOARDS[ASHBY]
-    fields = posting.read({"url": ASHBY, "learned_via": MANUAL_LABEL}, None).fields
+    fields = posting.read({"url": ASHBY, "entered": ENTERED_MANUAL}, None).fields
     assert [f.label for f in fields] == ["Resume", ESSAY]
     assert web.bodies[0]["variables"]["organizationHostedJobsPageName"] == "Acme AI"
 
@@ -336,7 +336,7 @@ def test_a_pasted_posting_stays_while_the_board_form_is_read(adding):
 
 def test_the_link_beats_a_sources_entry_for_another_board(web):
     web.replies = BOARDS[GREENHOUSE]
-    row = {"url": GREENHOUSE, "learned_via": MANUAL_LABEL, "source": "greenhouse"}
+    row = {"url": GREENHOUSE, "entered": ENTERED_MANUAL, "source": "greenhouse"}
     read = posting.read(row, {"source": "greenhouse", "board": "someone-else"})
     assert read.fields
     assert not any("someone-else" in url for url in web.asked)
@@ -344,7 +344,7 @@ def test_the_link_beats_a_sources_entry_for_another_board(web):
 
 def test_a_job_added_before_links_were_recognized_gets_its_form(web):
     web.replies = BOARDS[WORKABLE]
-    row = {"url": WORKABLE, "learned_via": MANUAL_LABEL, "source": "manual", "job_id": ""}
+    row = {"url": WORKABLE, "entered": ENTERED_MANUAL, "source": "manual", "job_id": ""}
     assert posting.read(row, None).fields
 
 
@@ -352,7 +352,7 @@ def test_a_scanned_job_still_uses_its_sources_entry(web):
     web.replies = BOARDS[GREENHOUSE]
     row = {
         "url": "https://boards.greenhouse.io/other/jobs/123",
-        "learned_via": SOURCE_LABEL,
+        "entered": ENTERED_SCAN,
         "source": "greenhouse",
         "job_id": "gh:acme:123",
     }
@@ -365,7 +365,7 @@ def test_an_unknown_link_stays_a_manual_job_read_from_its_page(adding):
     adding.web.replies = {link: f"<p>{POSTING}</p>"}
     assert add(adding, link) == 0
     row = only_row(adding)
-    assert (row["source"], row["job_id"], row["learned_via"]) == ("manual", "", MANUAL_LABEL)
+    assert (row["source"], row["job_id"], row["entered"]) == ("manual", "", ENTERED_MANUAL)
 
     out = build(adding, row)
 
@@ -431,7 +431,7 @@ def test_a_company_site_job_reaches_apply_with_its_form_read(adding, monkeypatch
 
     assert code == 0
     row = only_row(adding)
-    assert (row["status"], row["learned_via"]) == ("ready", MANUAL_LABEL)
+    assert (row["status"], row["entered"]) == ("ready", ENTERED_MANUAL)
     notes = (adding.apps / row["packet"] / apply.NOTES).read_text(encoding="utf-8")
     assert ESSAY in notes
     assert "application form not read" not in notes
@@ -515,7 +515,7 @@ def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch):
 )  # fmt: skip
 def test_apply_reads_one_posting_and_its_form_without_the_whole_board(web, link, asked):
     web.replies = BOARDS[link]
-    got = posting.read({"url": link, "learned_via": MANUAL_LABEL}, None)
+    got = posting.read({"url": link, "entered": ENTERED_MANUAL}, None)
     assert (got.text, got.via, got.fields[-1].label) == (POSTING, "board", ESSAY)
     assert sorted(web.asked) == sorted(asked)  # one request for Greenhouse's text and form
 
@@ -590,7 +590,7 @@ def test_add_manual_keeps_the_manual_source_without_a_board(tmp_path):
             "2026-11-22",
         )
         assert db.get(plain)["source"] == "manual"
-        assert (db.get(board)["source"], db.get(board)["learned_via"]) == (
+        assert (db.get(board)["source"], db.get(board)["entered"]) == (
             "greenhouse",
-            MANUAL_LABEL,
+            ENTERED_MANUAL,
         )

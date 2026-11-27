@@ -40,8 +40,10 @@ from . import (
     ai_usage,
     apply,
     culture,
+    docx_page,
     edits,
     from_survey,
+    location,
     pages,
     progress,
     rank,
@@ -56,15 +58,41 @@ from .company_book import CompanyBook
 from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase, norm
 from .llm import LLMError
 from .models import STATUSES, Job
-from .prefs import Prefs, PrefsError
+from .prefs import Prefs, PrefsError, workplace_key
 from .previews import Previews
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
-# The spreadsheet's columns, in order: a row's key, its header and, for a field the person may
-# correct or track, how its cell is edited (edits.spec; status has its own picker).
+# What a column's "?" explains, for the scores that aren't plain from their name.
+HELP = {
+    "culture": (
+        "What the AI read about the team and its culture in the posting. Good signs: a real "
+        "onboarding plan or mentorship, how the team works together, a sustainable pace, "
+        "inclusion backed by specifics. Warning signs: “work hard, play hard”, "
+        "“like a family”, always on call, long hours or constant pressure. Ordinary: "
+        "mixed, or nothing that stands out. Blank: the posting says nothing about its team."
+    ),
+    "growth": (
+        "How many kinds of career-growth support the posting lists, 0 to 4, one point each: "
+        "mentorship for you, a learning or conference budget (or tuition help), a new-grad, "
+        "rotational or apprenticeship program, and a career ladder or promotion path. "
+        "Blank: it lists none, which usually means it doesn't say."
+    ),
+    "balance": (
+        "How the posting leans on work-life balance: +1 for each sign for it (flexible hours, "
+        "no on-call, a four-day week, stated core hours) and −1 for each sign against it "
+        "(an on-call rotation, required travel, “fast-paced”, long hours or weekend "
+        "work). Blank: the posting says nothing either way, or as much each way. Remote or "
+        "hybrid work counts under Location, not here."
+    ),
+}
+# The spreadsheet's columns, in order: a row's key, its header, for a field the person may
+# correct or track how its cell is edited (edits.spec; status has its own picker), and for a
+# score that needs it what its "?" explains (HELP).
 COLUMNS = [
-    {"key": key, "label": label} | ({"edit": spec} if (spec := edits.spec(key)) else {})
+    {"key": key, "label": label}
+    | ({"edit": spec} if (spec := edits.spec(key)) else {})
+    | ({"help": HELP[key]} if key in HELP else {})
     for key, label in (
         ("rank", "Rank"),
         ("id", "ID"),
@@ -73,7 +101,7 @@ COLUMNS = [
         ("title", "Position"),
         ("title_fit", "Title fit"),
         ("company", "Company"),
-        ("where", "Where"),
+        ("where", "Location"),
         ("pay", "Pay"),
         ("effort", "Effort"),
         ("benefits", "Benefits"),
@@ -82,18 +110,12 @@ COLUMNS = [
         ("mission", "Mission"),
         ("balance", "Balance"),
         ("stability", "Job security"),
-        ("workplace", "Workplace"),
         ("clearance", "Clearance"),
         ("deadline", "Deadline"),
         ("materials", "Materials"),
-        ("essays", "Essays"),
         ("form_read", "Form read"),
         ("level", "Level"),
-        ("locations", "Locations"),
-        ("countries", "Countries"),
         ("url", "Link"),
-        ("similar_to", "Similar to"),
-        ("filtered", "Filtered out"),
         ("packet", "Packet"),
         ("ai_rule", "AI rule"),
         ("submitted", "Submitted"),
@@ -104,24 +126,27 @@ COLUMNS = [
         ("source", "Source"),
         ("job_id", "Board job ID"),
         ("scan_date", "Found"),
-        ("reason", "Classifier reason"),
-        ("variants", "Variants"),
     )
 ]
-# Duplicate-check keys and which fields were corrected by hand: bookkeeping, not properties.
-_INTERNAL = ("title_key", "company_key", "edited")
+# Stored properties the page doesn't show: the duplicate-check keys, which fields were corrected
+# by hand, how the row got here, whether it was removed (a shown row never is), the classifier's
+# old reasons, and the places and ways of working that the Location column sums up.
+_INTERNAL = (
+    "title_key", "company_key", "edited", "entered", "removed", "reason", "variants",
+    "locations", "countries", "workplace",
+)  # fmt: skip
 
 
 def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     """rows (as JobDB.list gives them) in the prefs' rank order, as `list` shows them, each
-    with every stored property plus: its rank, where (place and tier, and where_sort), pay as
+    with every stored property plus: its rank, where (the best place with its tier and how the
+    job is worked, and how many other places it lists; where_all names them; where_sort), pay as
     text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
     score, None for no signal), stability as text (and stability_sort, -1 stable or 1 temporary,
     None for no signal), the prefs job title it fits (title_fit, "" for none, and
-    title_fit_sort, 1 for the most wanted, None for none), the better job it is similar_to, why
-    the prefs filter it out ("" when they keep it), and whether it can be applied or opened."""
+    title_fit_sort, 1 for the most wanted, None for none), why the prefs filter it out (""
+    when they keep it), and whether it can be applied or opened."""
     ranked = rank.rank_rows(rows, prefs)
-    similar = rank.similar_to(ranked)
     out = []
     for n, row in enumerate(ranked, start=1):
         summary = rank.summary(row, prefs)
@@ -129,9 +154,11 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
         rec = {k: v for k, v in row.items() if k not in _INTERNAL}
         pay = _pay(row.get("pay"))
         usd = pay is not None and str(pay.currency).upper() == "USD"
+        where, where_all = _where(row, summary["where"], verdict)
         rec |= {
             "rank": n,
-            "where": summary["where"],
+            "where": where,
+            "where_all": where_all,
             "where_sort": verdict.sort,  # lower suits you better, as the location rank key
             "pay": pay_text(pay),
             "pay_sort": pay.annual_min if usd and math.isfinite(pay.annual_min) else None,
@@ -144,13 +171,31 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "title_fit_sort": prefs.titles.index(summary["title_fit"]) + 1
             if summary["title_fit"]
             else None,
-            "similar_to": similar.get(row["id"]),
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",
             "can_open": packet_folder(row, applications) is not None,
         }
         out.append(rec)
     return out
+
+
+WORKPLACE_LABELS = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site"}
+
+
+def _where(row: dict, place: str, verdict: location.Verdict) -> tuple[str, str]:
+    """The Location column, short and in full: the place that suits you best (its commute tier
+    in brackets) and how that posting is worked, or why your prefs rule the job out, then how
+    many other places the job lists, or in full which they are."""
+    places = rank.places(row)
+    worked = dict(places).get(verdict.best, str(row.get("workplace") or ""))
+    parts = [place]
+    mode = workplace_key(worked)
+    if verdict.keep and mode and mode != workplace_key(place):  # a drop reason says it
+        parts.append(WORKPLACE_LABELS[mode])
+    others = [p for p, _ in places if p != verdict.best]
+    short = " · ".join(parts + ([f"+{len(others)} more"] if others else []))
+    full = " · ".join(parts + (["also " + "; ".join(others)] if others else []))
+    return short, full
 
 
 def _pay(data) -> Pay | None:
@@ -217,13 +262,15 @@ UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text, undo, pdf}, text being what
-    it says, undo whether a revision kept the version it replaced, to put back, and pdf the
-    name its PDF downloads as, for a .docx when pdf is set ("" otherwise)."""
+    answers), each one the folder has: {piece, label, file, text, page, undo, pdf}, text being
+    what it says, page a .docx's page layout for the review to draw (docx_page.read; None for
+    the essay answers or a document it can't read), undo whether a revision kept the version
+    it replaced, to put back, and pdf the name its PDF downloads as, for a .docx when pdf is
+    set ("" otherwise)."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
-        file = apply.piece_file(folder.name, piece)
+        file = apply.piece_file(folder, piece)
         if file not in names:
             continue
         try:
@@ -233,13 +280,31 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
                 text = apply.docx_text(folder / file)
         except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
             text = UNREADABLE
+        page = None
+        if file.endswith(".docx") and text != UNREADABLE:
+            try:
+                page = docx_page.read(folder / file)
+            except ValueError:
+                pass  # the text is the preview
         undo = apply.earlier_version(folder, piece) is not None
         pdf_name = pdf_file(file) if pdf and file.endswith(".docx") else ""
         found.append(
-            {"piece": piece, "label": label, "file": file, "text": text, "undo": undo,
-             "pdf": pdf_name}
+            {"piece": piece, "label": label, "file": file, "text": text, "page": page,
+             "undo": undo, "pdf": pdf_name}
         )  # fmt: skip
     return found
+
+
+def addable_pieces(pieces: list[dict], ai_rule: str | None = None) -> list[dict]:
+    """The pieces a packet lacks that the review offers to add, should the application form
+    ask for them too ({piece, label}, in order), from review_pieces: never the essay answers
+    for a posting with a rule on applicants using AI, as a build never drafts them."""
+    have = {p["piece"] for p in pieces}
+    return [
+        {"piece": piece, "label": label}
+        for piece, label in PIECE_LABELS.items()
+        if piece not in have and not (piece == "answers" and ai_rule)
+    ]
 
 
 def pdf_file(docx: str) -> str:
@@ -984,10 +1049,14 @@ COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-# a run's answers, and the review's revisions and undos
-RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise", "/api/review/undo"})
+# a run's answers, and the review's revisions, undos and added pieces
+RUN_POSTS = frozenset(
+    {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add"}
+)
 SET_UP_POSTS = (
-    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
+    frozenset(
+        {"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add", "/api/jobs/remove"}
+    )
     | COMPANY_POSTS
     | RUN_POSTS
 )
@@ -1354,6 +1423,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/review/undo":
             self._json(self._undo(body))
+        elif path == "/api/review/add":
+            self._json({"run": self._add_piece(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
@@ -1379,6 +1450,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._scan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/update":
             self._json(self._edit(body))
+        elif path == "/api/jobs/remove":
+            self._json(self._remove_job(body))
         elif path == "/api/order":
             self._json(self._order(body))
         elif path == "/api/add":
@@ -1937,6 +2010,7 @@ class Handler(BaseHTTPRequestHandler):
                 "checks": review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
+                "addable": addable_pieces(pieces, row.get("ai_rule")),
                 "files": packet_files(folder),
             }
         )
@@ -1977,7 +2051,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._need_ai("Revising your documents")
         _, folder = self._packet(job_id)
-        if not (folder / apply.piece_file(folder.name, piece)).is_file():
+        if not (folder / apply.piece_file(folder, piece)).is_file():
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet has no {apply.REVISABLE[piece]} to revise"
             )
@@ -1985,6 +2059,54 @@ class Handler(BaseHTTPRequestHandler):
         flags = ws.apply_args if ws.revise_args is None else ws.revise_args
         # --request=: a request that starts with "-" is still the request, not a flag.
         args = ["revise", str(job_id), piece, f"--request={request}", *flags]
+        try:
+            return ws.runs.submit([job_id], args, what="revise")
+        except Conflict as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _add_piece(self, body) -> dict:
+        """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
+        that writes a piece the job's packet lacks, because the person found the application
+        form asks for it too. details: what the form asks for it (optional), or for the essay
+        answers the questions themselves (needed)."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        details = body.get("details", "") if isinstance(body, dict) else None
+        details = details.strip() if isinstance(details, str) else None
+        if (
+            not _is_id(job_id)
+            or piece not in apply.REVISABLE
+            or details is None
+            or (piece == "answers" and not apply.essay_fields(details))
+        ):
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers", "details": what '
+                "the form asks for it (for the essay answers, the questions)}",
+            )
+        if len(details) > MAX_REQUEST:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                f"say what the form asks in at most {MAX_REQUEST} characters",
+            )
+        self._need_ai("Adding to your documents")
+        row, folder = self._packet(job_id)
+        label = apply.REVISABLE[piece]
+        if (folder / apply.piece_file(folder.name, piece)).exists():
+            raise _Refused(
+                HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
+            )
+        if piece == "answers" and row.get("ai_rule"):
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                "the posting has a rule on applicants using AI, so job-pipeline doesn't draft "
+                "its essays",
+            )
+        ws = self._ws()
+        flags = ws.apply_args if ws.revise_args is None else ws.revise_args
+        # --request=: details that start with "-" are still the details, not a flag
+        asks = [f"--request={details}"] if details else []
+        args = ["revise", str(job_id), piece, "--add", *asks, *flags]
         try:
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:
@@ -2134,6 +2256,27 @@ class Handler(BaseHTTPRequestHandler):
         job = next(r for r in table if r["id"] == job_id)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
+    def _remove_job(self, body) -> dict:
+        """Remove one job the person doesn't want: {"id": job id}. It leaves the table, and a
+        scan that finds it again leaves it out (JobDB.remove); a job they applied to may go too.
+        The day's first change backs up the database, as an edit does. Returns the table
+        ranked again (jobs)."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        ws = self._ws()
+        with ws.open_db() as db:
+            if ws.backups is not None:
+                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            try:
+                db.remove(job_id, date.today().isoformat())
+            except JobNotFound as e:
+                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+            rows = db.list()
+        off = self._unticked()
+        shown = [r for r in rows if norm(r.get("company")) not in off]
+        return {"ok": True, "id": job_id, "jobs": job_rows(shown, self._prefs(), ws.applications)}
+
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
         first to last; jobs left out show first, in rank order, and [] goes back to rank order
@@ -2158,20 +2301,22 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True}
 
     def _add_manual(self, body) -> dict:
-        """Add a job manually from the UI: title + company required, url and notes optional."""
+        """Add a job manually from the UI: title + company required, url, how you learned of
+        it (learned_via) and notes optional."""
         if not isinstance(body, dict):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
         title = str(body.get("title") or "").strip()
         company = str(body.get("company") or "").strip()
         url = str(body.get("url") or "").strip()
         notes = str(body.get("notes") or "").strip()
+        learned_via = str(body.get("learned_via") or "").strip()
         if not title or not company:
             raise _Refused(HTTPStatus.BAD_REQUEST, "title and company are required")
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
             with ws.open_db(create=True) as db:
-                job_id, added = db.add_manual(job, date.today().isoformat())
+                job_id, added = db.add_manual(job, date.today().isoformat(), learned_via)
                 if notes:
                     db.update(job_id, notes=notes)
                 row = db.get(job_id)

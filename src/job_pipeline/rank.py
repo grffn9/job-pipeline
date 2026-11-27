@@ -153,6 +153,16 @@ def _postings(rec: dict) -> list[tuple[list[str], str, tuple[str, ...]]]:
     return out
 
 
+def places(rec: dict) -> list[tuple[str, str]]:
+    """(place, workplace) for every place the row's own posting and its folded-in ones list,
+    each place once (the first posting that lists it wins), in that order."""
+    out: dict[str, str] = {}
+    for locs, workplace, _ in _postings(rec):
+        for loc in locs:
+            out.setdefault(loc, workplace)
+    return list(out.items())
+
+
 def verdict(rec: dict, prefs: Prefs) -> location.Verdict:
     """The best location verdict across the row's own posting and its folded-in variants;
     when none keeps the row, the row's own verdict (with its drop reason)."""
