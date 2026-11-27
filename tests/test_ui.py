@@ -3739,6 +3739,71 @@ def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):
     assert page.get_attribute(header.format("Position"), "aria-sort") == "none"
 
 
+def header_keys(page) -> list[str]:
+    return page.eval_on_selector_all(
+        "#grid thead th[data-key]", "ths => ths.map(t => t.dataset.key)"
+    )
+
+
+def menu_keys(page) -> list[str]:
+    return page.eval_on_selector_all(
+        "#column-toggles .column-row", "rows => rows.map(r => r.dataset.key)"
+    )
+
+
+def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
+    page = jobs_page(site, browser)
+    server = menu_keys(page)
+    shown = header_keys(page)
+    a, b = shown[1], shown[3]
+    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    swapped = [b if k == a else a if k == b else k for k in shown]
+    page.wait_for_function(
+        "keys => [...document.querySelectorAll('#grid thead th[data-key]')]"
+        ".map(t => t.dataset.key).join() === keys.join()",
+        arg=swapped,
+    )
+    assert header_keys(page) == swapped
+    assert menu_keys(page) == [b if k == a else a if k == b else k for k in server]
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert header_keys(page) == swapped
+    page.click("#columns-menu summary")
+    page.click("#columns-reset")
+    assert header_keys(page) == shown
+    assert menu_keys(page) == server
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert header_keys(page) == shown
+
+
+def test_a_columns_menu_arrow_swaps_with_its_neighbour_and_keeps_focus(site, browser):
+    page = jobs_page(site, browser)
+    before = menu_keys(page)
+    page.click("#columns-menu summary")
+    page.click(f"#column-toggles .column-row[data-key='{before[1]}'] button[data-dir='right']")
+    after = [before[0], before[2], before[1], *before[3:]]
+    assert menu_keys(page) == after
+    assert [k for k in header_keys(page) if k in before[:3]] == after[:3]
+    focused = page.evaluate(
+        "() => { const e = document.activeElement;"
+        " return [e.dataset.dir, e.closest('.column-row').dataset.key]; }"
+    )
+    assert focused == ["right", before[1]]
+
+
+def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
+    page = jobs_page(site, browser)
+    shown = header_keys(page)
+    a, b = shown[1], shown[2]
+    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    page.wait_for_function(
+        f"() => document.querySelectorAll('#grid thead th[data-key]')[1].dataset.key === '{b}'"
+    )
+    page.click(f"#grid th[data-key='{a}'] button.sort")
+    assert page.get_attribute(f"#grid th[data-key='{a}']", "aria-sort") == "ascending"
+
+
 def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
     page = jobs_page(site, browser)
     chips = "#status-chips button"
