@@ -1374,6 +1374,28 @@ def test_an_empty_order_goes_back_to_rank_order(site):
     assert set(shown_positions(site).values()) == {0}
 
 
+def test_an_order_saved_while_a_company_is_unticked_keeps_its_jobs_places(site):
+    ids = site.ids
+    list_companies(site)
+    order = [ids.uk, ids.fde, ids.ml, ids.fde2, ids.ready, ids.gone]
+    assert post(site, "/api/order", {"ids": order})[0] == 200
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    acme = [ids.gone, ids.ready, ids.ml, ids.uk]  # every job the page shows, reordered
+    assert post(site, "/api/order", {"ids": acme})[0] == 200
+    list_companies(site)  # Zeta ticked again: its jobs are back where they were
+    shown = shown_positions(site)
+    assert sorted(shown, key=shown.get) == [ids.gone, ids.fde, ids.ready, ids.fde2, ids.ml, ids.uk]
+
+
+def test_back_to_rank_order_forgets_the_hidden_jobs_places_too(site):
+    list_companies(site)
+    post(site, "/api/order", {"ids": [site.ids.fde, site.ids.ml]})
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    assert post(site, "/api/order", {"ids": []})[0] == 200
+    list_companies(site)
+    assert set(shown_positions(site).values()) == {0}
+
+
 @pytest.mark.parametrize(
     "body",
     [
