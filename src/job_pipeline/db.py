@@ -19,9 +19,15 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, Job
 
-SCHEMA_VERSION = 13
-SOURCE_LABEL = "Company careers site"
-MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
+SCHEMA_VERSION = 14
+# learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
+# by hand starts blank, for you to fill in.
+SOURCE_LABEL = "AI job search"
+OLD_SOURCE_LABEL = "Company careers site"  # what scans wrote before version 14
+OLD_MANUAL_LABEL = "Manual entry"  # what `job-pipeline add` wrote before version 14
+# entered: how the row got here, which decides how it is read again (learned_via is yours now).
+ENTERED_SCAN = "scan"  # a scan found it: its source and job_id name its board
+ENTERED_MANUAL = "manual"  # added by hand: its link names its board, if any
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
 
 SCHEMA = """
@@ -98,6 +104,9 @@ V12_COLUMNS = {"position": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 13: the scanned fields the person corrected by hand (JSON list of
 # column names, in the order first corrected). A scan never changes them again (see _merge).
 V13_COLUMNS = {"edited": "TEXT NOT NULL DEFAULT '[]'"}
+# Column added in version 14: how the row got here (ENTERED_SCAN, ENTERED_MANUAL, or "" for an
+# Excel import), which learned_via said until it became a field you edit.
+V14_COLUMNS = {"entered": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -111,6 +120,7 @@ ADDED_COLUMNS = {  # in the order added
     **V11_COLUMNS,
     **V12_COLUMNS,
     **V13_COLUMNS,
+    **V14_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay", "edited"}  # stored as JSON text
 
@@ -210,6 +220,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["stability"] = stability.read(rec.get("stability"))
     rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
+    rec["entered"] = rec.get("entered") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
 
@@ -317,9 +328,9 @@ def _merge(cur: dict, job: Job) -> dict:
         # The form is what the board actually asks for: it replaces materials this scanner
         # guessed from the description, never ones typed in. Only the row's own posting
         # counts: find() also matches other postings by title, and their forms may differ.
-        # Only scanned rows have a job_id: Excel log rows may say "Company careers site".
+        # Excel log rows (entered "") keep theirs, and so do rows added by hand.
         changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
-        if cur.get("learned_via") == SOURCE_LABEL and cur.get("job_id"):
+        if cur.get("entered") == ENTERED_SCAN:
             changes["materials"] = ", ".join(job.materials or ["Resume"])
     # A field the person corrected stays as they left it, even blank: they know better.
     return {k: v for k, v in changes.items() if k not in set(cur.get("edited") or ())}
@@ -490,7 +501,8 @@ class JobDB:
         """Bring the file up to SCHEMA_VERSION. Runs inside write(), under the write lock.
 
         An older file is first copied to <stem>-<tag>-v<N><suffix> (in backup_dir, else next to
-        the database), then gains the new columns. No existing value is rewritten.
+        the database), then gains the new columns. No existing value is rewritten, except the
+        learned_via labels version 14 moves to the entered column (_mark_entered).
         """
         version = self._version()
         if version > SCHEMA_VERSION:
@@ -508,9 +520,26 @@ class JobDB:
                 f"Couldn't save a copy of {self.path.name} in {folder} before upgrading it: {e}"
             ) from e
         self._add_columns()
+        if version < 14:
+            self._mark_entered()
         cur = self.conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
         if cur.rowcount == 0:
             self.conn.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
+
+    def _mark_entered(self) -> None:
+        """Fill in the version-14 entered column from the learned_via labels job-pipeline used
+        to write, and blank those labels: learned_via is now how you learned of the job. A scan
+        found it (a row with a board job id; Excel rows may say "Company careers site" too), so
+        it reads as the AI job search; one added by hand is yours to fill in."""
+        self.conn.execute(
+            "UPDATE jobs SET entered = ?, learned_via = ? "
+            "WHERE entered = '' AND learned_via = ? AND job_id != ''",
+            (ENTERED_SCAN, SOURCE_LABEL, OLD_SOURCE_LABEL),
+        )
+        self.conn.execute(
+            "UPDATE jobs SET entered = ?, learned_via = '' WHERE entered = '' AND learned_via = ?",
+            (ENTERED_MANUAL, OLD_MANUAL_LABEL),
+        )
 
     def _error(self, e: sqlite3.Error) -> DBError:
         if "locked" in str(e) or "busy" in str(e):
@@ -589,25 +618,30 @@ class JobDB:
                         if cur["id"] not in result.updated:
                             result.updated.append(cur["id"])
                     continue
-                self._insert_job(job, scan_date, SOURCE_LABEL, job.source)
+                self._insert_job(job, scan_date, SOURCE_LABEL, job.source, ENTERED_SCAN)
                 result.added += 1
         return result
 
-    def add_manual(self, job: Job, entered: str) -> tuple[int, bool]:
+    def add_manual(self, job: Job, entered: str, learned_via: str = "") -> tuple[int, bool]:
         """Save a job entered by hand unless it is already there (see find_exact), in one
-        transaction. Returns its id and whether it was added; an existing row is not changed."""
+        transaction, with how you learned of it. Returns its id and whether it was added; an
+        existing row is not changed."""
         with self.write():
             cur = self.find_exact(job.url, job.company, job.title)
             if cur is not None:
                 return cur["id"], False
-            return self._insert_job(job, entered, MANUAL_LABEL, job.source or MANUAL_SOURCE), True
+            source = job.source or MANUAL_SOURCE
+            return self._insert_job(job, entered, learned_via.strip(), source, ENTERED_MANUAL), True
 
-    def _insert_job(self, job: Job, scan_date: str, learned_via: str, source: str) -> int:
+    def _insert_job(
+        self, job: Job, scan_date: str, learned_via: str, source: str, entered: str
+    ) -> int:
         return self.insert(
             title=job.title,
             company=job.company,
             url=job.url,
             learned_via=learned_via,
+            entered=entered,
             deadline=_iso(job.deadline),
             materials=", ".join(job.materials or ["Resume"]),
             form_read=int(job.form_read),
