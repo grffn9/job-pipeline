@@ -299,7 +299,7 @@ def test_a_cover_letter_is_written_when_the_form_requires_one(env):
     assert out.files == ["1_Acme_MLEngineer_Resume.docx", letter]
     assert (env.folder() / letter).is_file()
     assert len(runner.prompts) == 2
-    assert runner.prompts[1].startswith("You are an experienced technical recruiter")
+    assert runner.prompts[1].startswith("You are an experienced recruiter and career coach")
     assert "The resume being sent is `1_Acme_MLEngineer_Resume.docx`" in runner.prompts[1]
     assert f"Save the result as exactly `{letter}`" in runner.prompts[1]
     notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
