@@ -1207,22 +1207,27 @@ function renderRuns(runs) {
 
 // --- wiring ---
 
+// The page's views: Jobs and Runs are tabs, Profile ("setup") and Data are items in the account
+// menu. Every button that opens one has data-tab; the shown one is marked selected (a tab) or
+// current (a menu item).
 function showTab(name) {
   if (state.locked && name !== "setup") return; // nothing to look at before the profile is set up
-  for (const button of document.querySelectorAll("[role=tab]")) {
-    button.setAttribute("aria-selected", String(button.dataset.tab === name));
+  for (const button of document.querySelectorAll("[data-tab]")) {
+    const on = button.dataset.tab === name;
+    if (button.getAttribute("role") === "tab") button.setAttribute("aria-selected", String(on));
+    else button.setAttribute("aria-current", on ? "page" : "false");
   }
   for (const section of document.querySelectorAll(".tab")) {
     section.hidden = section.id !== `tab-${name}`;
   }
 }
 
-// Hide every tab but Profile (back to it), or show them all. onboarding.js calls this with
-// whether the profile is set up; the page starts locked, so Jobs and Runs never show before it
-// is: not even their tab buttons.
+// Hide every view but Profile (back to it), or show them all. onboarding.js calls this with
+// whether the profile is set up; the page starts locked, so Jobs, Runs and Data never show
+// before it is: not even their buttons.
 function lockTabs(locked) {
   state.locked = locked;
-  for (const button of document.querySelectorAll("[role=tab]")) {
+  for (const button of document.querySelectorAll("[data-tab]")) {
     button.hidden = locked && button.dataset.tab !== "setup";
   }
   showDownload();
@@ -1239,10 +1244,64 @@ function openJobs() {
   Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
 }
 
-// Download my data shows once the profile is set up and the account has something to put in
-// the zip (the server says which in the jobs view's has_data).
+// The Data page's Download my data shows once the profile is set up and the account has
+// something to put in the zip (the server says which in the jobs view's has_data); until then
+// the page says there is nothing to download.
 function showDownload() {
-  $("#download-data").hidden = state.locked || !state.hasData;
+  const ready = !state.locked && state.hasData;
+  $("#download-data").hidden = !ready;
+  $("#no-data").hidden = ready;
+}
+
+// --- the account menu: the profile picture at the top right opens Profile, Data and Sign out ---
+
+function menuItems() {
+  return [...document.querySelectorAll("#account-menu [role=menuitem]")].filter((item) => !item.hidden);
+}
+
+function openMenu() {
+  $("#account-menu").hidden = false;
+  $("#account-button").setAttribute("aria-expanded", "true");
+  const first = menuItems()[0];
+  if (first) first.focus();
+}
+
+// Close the menu; back: put the keyboard back on the profile picture.
+function closeMenu(back = false) {
+  if ($("#account-menu").hidden) return;
+  $("#account-menu").hidden = true;
+  $("#account-button").setAttribute("aria-expanded", "false");
+  if (back) $("#account-button").focus();
+}
+
+function wireMenu() {
+  const button = $("#account-button");
+  const menu = $("#account-menu");
+  button.addEventListener("click", () => (menu.hidden ? openMenu() : closeMenu()));
+  for (const item of document.querySelectorAll("[data-tab]")) {
+    if (item.getAttribute("role") !== "menuitem") continue;
+    item.addEventListener("click", () => {
+      showTab(item.dataset.tab);
+      closeMenu();
+    });
+  }
+  menu.addEventListener("keydown", (e) => {
+    const items = menuItems();
+    const at = items.indexOf(document.activeElement);
+    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeMenu(true);
+    } else if (e.key === "Tab") {
+      closeMenu();
+    } else if (e.key in moves && items.length) {
+      e.preventDefault();
+      items[(moves[e.key] + items.length) % items.length].focus();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!$("#account").contains(e.target)) closeMenu();
+  });
 }
 
 // The setup survey's company pull, still adding jobs: onboarding.js hands over each snapshot
@@ -1269,6 +1328,7 @@ function wire() {
   for (const button of document.querySelectorAll("[role=tab]")) {
     button.addEventListener("click", () => showTab(button.dataset.tab));
   }
+  wireMenu();
   $("#banner-close").addEventListener("click", () => ($("#banner").hidden = true));
   let searchTimer;
   $("#search").addEventListener("input", (e) => {

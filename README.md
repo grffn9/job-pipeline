@@ -290,8 +290,8 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
-**Download my data**, at the top of the page once the profile is set up and the account has
-anything to download, gives the signed-in account a zip of its own data:
+**Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
+the profile is set up), gives the signed-in account a zip of its own data:
 `jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers and uploads) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an

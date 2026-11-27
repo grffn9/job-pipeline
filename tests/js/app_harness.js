@@ -11,8 +11,13 @@
 // calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
 // order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
-// (window.showPullProgress), and "load" reloads the jobs. The page is unlocked once it has
-// started, as onboarding.js does for a set-up profile, unless setup has `locked: true`.
+// (window.showPullProgress), and "load" reloads the jobs. "menu" presses the profile picture,
+// {menu: tab} presses that account menu item, {menuKey} presses a key in the open menu, and
+// "outside-click" clicks somewhere else on the page. The page is
+// unlocked once it has started, as onboarding.js does for a set-up profile, unless setup has
+// `locked: true`. Also prints `tabs` (which view buttons show: the Jobs and Runs tabs and the
+// account menu's Profile and Data), `views` (the shown sections), `menu` ({open, expanded,
+// email, focused}) and the Data page's `download` and `noData`.
 // Rows: {dragRow: id, onto: id, half: "top" | "bottom", shift} drags that row by its number onto
 // the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
@@ -84,6 +89,13 @@ class Node {
     this.children = [];
     this.append(...kids);
   }
+  contains(other) {
+    for (let n = other; n; n = n.parent) if (n === this) return true;
+    return false;
+  }
+  focus() {
+    focused = this;
+  }
   closest(sel) {
     const any = sel.split(",").map((s) => s.trim());
     for (let n = this; n; n = n.parent) if (any.some((s) => matches(n, s))) return n;
@@ -93,7 +105,6 @@ class Node {
     return [...this.walk()].slice(1).find((n) => matches(n, sel)) || null;
   }
   select() {}
-  focus() {}
   getBoundingClientRect() {
     return { top: 100, bottom: 120, height: 20, left: 0, right: 100, width: 100 }; // every row
   }
@@ -130,18 +141,34 @@ function node(id) {
   }
   return byId.get(id);
 }
+let focused = null;
 const meta = new Node("meta");
 meta.attrs.content = "t";
-const tabs = ["setup", "jobs", "runs"].map((name) => {
-  const b = new Node("button");
+// The view buttons as in index.html: the Jobs and Runs tabs, and the account menu's Profile
+// and Data items (inside #account-menu, which sits inside #account with the picture).
+const account = node("account");
+const accountButton = node("account-button");
+const accountMenu = node("account-menu");
+account.append(accountButton, accountMenu);
+const VIEW_BUTTONS = { setup: "menu-profile", jobs: "tab-btn-jobs", runs: "tab-btn-runs", data: "menu-data" };
+const tabs = Object.entries(VIEW_BUTTONS).map(([name, id]) => {
+  const b = node(id);
+  b.tag = "button";
   b.dataset.tab = name;
+  b.attrs.role = name === "jobs" || name === "runs" ? "tab" : "menuitem";
+  if (b.attrs.role === "menuitem") accountMenu.append(b);
   return b;
 });
-const sections = ["setup", "jobs", "runs"].map((name) => {
+const signOut = node("menu-sign-out");
+signOut.tag = "a";
+signOut.attrs.role = "menuitem";
+accountMenu.append(signOut);
+const sections = ["setup", "jobs", "runs", "data"].map((name) => {
   const s = new Node("section");
   s.id = `tab-${name}`;
   return s;
 });
+const pageListeners = {};
 
 function querySelector(sel) {
   if (sel.startsWith("meta")) return meta;
@@ -160,7 +187,9 @@ function querySelector(sel) {
 }
 
 function querySelectorAll(sel) {
-  if (sel === "[role=tab]") return tabs;
+  if (sel === "[role=tab]") return tabs.filter((b) => b.attrs.role === "tab");
+  if (sel === "[data-tab]") return tabs;
+  if (sel === "#account-menu [role=menuitem]") return [...accountMenu.children];
   if (sel === ".tab") return sections;
   if (sel === "#grid tbody input[type=checkbox]") {
     return [...querySelector("#grid tbody").walk()].filter((n) => n.tag === "input" && n.attrs.type === "checkbox");
@@ -173,6 +202,12 @@ function document_() {
     querySelector,
     querySelectorAll,
     createElement: (tag) => new Node(tag),
+    addEventListener(type, fn) {
+      (pageListeners[type] ||= []).push(fn);
+    },
+    get activeElement() {
+      return focused;
+    },
   };
 }
 
@@ -211,8 +246,11 @@ async function main() {
   };
   node("banner").hidden = true; // as in index.html
   node("download-data").hidden = true;
+  node("no-data").hidden = true;
+  accountMenu.hidden = true;
   node("order-reset").hidden = true;
   for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
+  for (const s of sections) s.hidden = s.id !== "tab-setup";
   const store = new Map(Object.entries(storage));
   const window = {
     confirm: (text) => {
@@ -260,6 +298,16 @@ async function main() {
       window.showPullProgress(JSON.parse(action.slice("pull:".length)));
     } else if (action === "lock" || action === "unlock") {
       window.lockTabs(action === "lock");
+    } else if (action === "menu") {
+      accountButton.fire("click");
+    } else if (action === "outside-click") {
+      for (const fn of pageListeners.click || []) fn({ target: node("grid-wrap"), preventDefault() {} });
+    } else if (action.menu) {
+      const item = tabs.find((b) => b.dataset.tab === action.menu);
+      item.fire("click");
+      for (const fn of pageListeners.click || []) fn({ target: item, preventDefault() {} });
+    } else if (action.menuKey) {
+      accountMenu.fire("keydown", { key: action.menuKey, target: accountMenu });
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
     } else if (action.dragRow) {
@@ -340,7 +388,15 @@ async function main() {
       noEditor,
       rows: body.children.filter((n) => n.dataset.id !== undefined).map((n) => Number(n.dataset.id)),
       tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
+      views: sections.filter((x) => !x.hidden).map((x) => x.id),
+      menu: {
+        open: !accountMenu.hidden,
+        expanded: accountButton.attrs["aria-expanded"] === "true",
+        email: node("signed-in-email").textContent,
+        focused: focused ? focused.attrs.id || "" : "",
+      },
       download: !querySelector("#download-data").hidden,
+      noData: !querySelector("#no-data").hidden,
       orderReset: !node("order-reset").hidden,
       heads: heads.map(label),
       toggles: toggles.map((r) => toggleText(r).filter(Boolean).join(" ")),

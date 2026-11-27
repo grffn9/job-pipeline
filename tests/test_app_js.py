@@ -310,22 +310,88 @@ def test_only_the_tracking_columns_open_an_editor():
 # --- what shows before the profile is set up ---
 
 
-def test_only_the_profile_tab_shows_until_the_profile_is_set_up():
+def test_only_the_profile_shows_until_the_profile_is_set_up():
     shown = run_page(views([job(1)]), actions=["lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False, "data": False}
     assert shown["download"] is False
 
 
-def test_jobs_runs_and_the_download_show_once_the_profile_is_set_up():
+def test_jobs_runs_and_data_show_once_the_profile_is_set_up():
     shown = run_page(views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)},
                      actions=["unlock"])  # fmt: skip
-    assert shown["tabs"] == {"setup": True, "jobs": True, "runs": True}
-    assert shown["download"] is True
+    assert shown["tabs"] == {"setup": True, "jobs": True, "runs": True, "data": True}
+    assert shown["download"] is True and shown["noData"] is False
 
 
-def test_the_download_stays_hidden_while_there_is_no_data_to_download():
+def test_the_data_page_says_there_is_nothing_to_download_while_there_is_no_data():
     shown = run_page(views([]) | {"/api/jobs": jobs_view([], has_data=False)}, actions=["unlock"])
-    assert shown["tabs"]["jobs"] is True and shown["download"] is False
+    assert shown["tabs"]["data"] is True
+    assert shown["download"] is False and shown["noData"] is True
+
+
+# --- the account menu: the profile picture at the top right ---
+
+
+def test_the_account_menu_starts_closed_and_opens_from_the_profile_picture():
+    assert run_page(views([]))["menu"]["open"] is False
+    shown = run_page(views([]), actions=["menu"])
+    assert shown["menu"]["open"] is True and shown["menu"]["expanded"] is True
+    assert shown["menu"]["focused"] == "menu-profile"  # the first item, for the keyboard
+
+
+def test_the_account_menu_names_the_signed_in_account():
+    shown = run_page(views([]), actions=["menu"])
+    assert shown["menu"]["email"] == "a@example.com"
+
+
+def test_pressing_the_profile_picture_again_closes_the_menu():
+    shown = run_page(views([]), actions=["menu", "menu"])
+    assert shown["menu"]["open"] is False and shown["menu"]["expanded"] is False
+
+
+def test_profile_in_the_menu_opens_the_profile_page_and_closes_the_menu():
+    shown = run_page(views([job(1)]), actions=["menu", {"menu": "setup"}])
+    assert shown["views"] == ["tab-setup"]
+    assert shown["menu"]["open"] is False
+
+
+def test_data_in_the_menu_opens_the_data_page():
+    view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
+    shown = run_page(view, actions=["menu", {"menu": "data"}])
+    assert shown["views"] == ["tab-data"]
+    assert shown["menu"]["open"] is False and shown["download"] is True
+
+
+def test_the_data_page_cannot_open_before_the_profile_is_set_up():
+    shown = run_page(views([job(1)]), actions=["menu", {"menu": "data"}], locked=True)
+    assert shown["views"] == ["tab-setup"]
+
+
+def test_locking_again_leaves_the_data_page_for_the_profile():
+    shown = run_page(views([job(1)]), actions=["menu", {"menu": "data"}, "lock"])
+    assert shown["views"] == ["tab-setup"] and shown["tabs"]["data"] is False
+
+
+def test_escape_closes_the_menu_and_returns_to_the_profile_picture():
+    shown = run_page(views([]), actions=["menu", {"menuKey": "Escape"}])
+    assert shown["menu"]["open"] is False and shown["menu"]["focused"] == "account-button"
+
+
+def test_clicking_elsewhere_closes_the_menu():
+    shown = run_page(views([]), actions=["menu", "outside-click"])
+    assert shown["menu"]["open"] is False
+
+
+def test_index_html_puts_profile_data_and_sign_out_in_the_account_menu():
+    page = INDEX.read_text(encoding="utf-8")
+    header = page[page.index('<header class="top">') : page.index("</header>")]
+    menu = header[header.index('id="account-menu"') :]
+    assert 'id="account-button"' in header and 'aria-haspopup="menu"' in header
+    for item in ('id="menu-profile"', 'id="menu-data"', 'href="/cdn-cgi/access/logout"'):
+        assert item in menu, item
+    assert 'data-tab="setup"' not in header[: header.index('id="account-menu"')]  # no Profile tab
+    assert "Download my data" not in header  # the download is on the Data page
+    assert 'id="tab-data"' in page and 'id="download-data"' in page
 
 
 def requested(shown: dict, path: str) -> int:
@@ -365,7 +431,7 @@ def test_unlocking_again_does_not_load_everything_again():
 def test_locking_again_hides_jobs_runs_and_the_download():
     view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
     shown = run_page(view, actions=["unlock", "lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False, "data": False}
     assert shown["download"] is False
 
 

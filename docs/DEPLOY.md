@@ -103,7 +103,7 @@ To change membership, update both the Access policy and `ALLOWED_EMAILS`, then r
 
 Taking someone out of `ALLOWED_EMAILS` only stops them signing in: their jobs, resume, survey
 answers and packets stay in their account folder. Each person can take a copy first with
-**Download my data** at the top of the page (a zip of their jobs as a spreadsheet, survey
+**Download my data** on the Data page, in the profile picture's menu at the top right (a zip of their jobs as a spreadsheet, survey
 answers, uploads and packets). Once they are out of `ALLOWED_EMAILS` and `app` has restarted,
 delete their folder:
 
