@@ -1305,6 +1305,22 @@ dialog::backdrop {
   justify-self: start;
 }
 
+.review-add {
+  display: grid;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.review-add h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.review-add select {
+  justify-self: start;
+}
+
 .review-actions {
   align-items: center;
 }

@@ -613,6 +613,106 @@ def test_a_revision_ending_with_the_review_closed_tells_the_page():
     assert shown["banner"] == "Couldn't change #12's packet: the agent isn't signed in"
 
 
+# --- Found another application requirement?: adding a piece the packet lacks ---
+
+RESUME_ONLY = {
+    **REVIEW,
+    "pieces": REVIEW["pieces"][:1],
+    "addable": [
+        {"piece": "letter", "label": "Cover letter"},
+        {"piece": "answers", "label": "Essay answers"},
+    ],
+}
+
+
+def add_views(runs=None, review=None):
+    out = review_views(runs=runs)
+    out["/api/review/12"] = review if review is not None else RESUME_ONLY
+    out["/api/review/add"] = {"run": run(2, [12], "queued", what="revise")}
+    return out
+
+
+def test_the_review_offers_to_add_what_the_packet_lacks():
+    assert ">Found another application requirement?</h3>" in INDEX.read_text(encoding="utf-8")
+    shown = run_page(add_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is True
+    assert shown["reviewAdd"]["options"] == ["letter", "answers"]
+    assert shown["reviewAdd"]["label"] == "What the form says about the cover letter (optional)"
+    full = {**REVIEW, "addable": []}
+    shown = run_page(add_views(review=full), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is False
+
+
+def test_an_older_server_without_addable_pieces_shows_no_add_section():
+    shown = run_page(add_views(review=REVIEW), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is False
+
+
+def test_adding_a_cover_letter_asks_the_ai_to_write_it():
+    shown = run_page(
+        add_views(),
+        actions=[{"click": "review", "id": 12}, {"add": "letter", "details": "  To Dana Lee "}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "letter", "details": "To Dana Lee"}]
+    assert (
+        "The AI is writing your cover letter: the review shows it once it's done" in shown["text"]
+    )
+    assert shown["banner"] == ""
+
+
+def test_the_details_box_asks_for_the_essay_questions():
+    shown = run_page(
+        add_views(), actions=[{"click": "review", "id": 12}, {"add": "answers", "details": " "}]
+    )
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert "Paste the essay questions from the application form first" in shown["text"]
+
+
+def test_an_add_the_server_refuses_says_why():
+    shown = run_page(
+        add_views(),
+        failing={"/api/review/add": "the packet already has a cover letter"},
+        actions=[{"click": "review", "id": 12}, {"add": "letter"}],
+    )
+    assert "Couldn't ask for that: the packet already has a cover letter" in shown["text"]
+
+
+def added_views(result: dict, state: str = "done") -> dict:
+    """The review of a resume-only packet: an add queued, then running, then ended."""
+    before = run(2, [12], "running", what="revise", job=12, step="Writing your cover letter")
+    after = run(2, [12], state, what="revise", results={"12": result})
+    with_letter = {**REVIEW, "addable": [{"piece": "answers", "label": "Essay answers"}]}
+    out = add_views(
+        review=[RESUME_ONLY, with_letter if result["state"] == "added" else RESUME_ONLY]
+    )
+    out["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    return out
+
+
+def test_an_added_piece_shows_in_the_review_once_written():
+    page = added_views({"state": "added", "message": ""})
+    shown = run_page(page, actions=[{"click": "review", "id": 12}, {"add": "letter"}, "poll"])
+    assert "Added your cover letter: the preview shows it" in shown["text"]
+    assert "Dear Acme," in shown["text"] and "Jane Doe" not in shown["text"]  # its tab is shown
+    assert shown["reviewAdd"]["options"] == ["answers"]
+    assert shown["banner"] == ""
+
+
+def test_an_add_that_failed_says_why_inside_the_review():
+    page = added_views({"state": "failed", "message": "the agent isn't signed in"}, "failed")
+    shown = run_page(page, actions=[{"click": "review", "id": 12}, {"add": "letter"}, "poll"])
+    assert "Couldn't add your cover letter: the agent isn't signed in" in shown["text"]
+    assert shown["banner"] == ""
+
+
+def test_the_add_waits_while_a_run_works_on_the_packet():
+    busy = run(2, [12], "running", what="revise", job=12, step="Revising your resume")
+    shown = run_page(add_views(runs=[busy]), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["disabled"] is True
+
+
 def test_a_toast_raised_over_an_open_dialog_shows_above_it():
     shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"revise": "Warmer"}])
     assert shown["top"] == ["review-dialog", "toast"]

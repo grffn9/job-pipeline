@@ -295,6 +295,18 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     return found
 
 
+def addable_pieces(pieces: list[dict], ai_rule: str | None = None) -> list[dict]:
+    """The pieces a packet lacks that the review offers to add, should the application form
+    ask for them too ({piece, label}, in order), from review_pieces: never the essay answers
+    for a posting with a rule on applicants using AI, as a build never drafts them."""
+    have = {p["piece"] for p in pieces}
+    return [
+        {"piece": piece, "label": label}
+        for piece, label in PIECE_LABELS.items()
+        if piece not in have and not (piece == "answers" and ai_rule)
+    ]
+
+
 def pdf_file(docx: str) -> str:
     """The name a packet .docx's PDF downloads as."""
     return f"{Path(docx).stem}.pdf"
@@ -1009,8 +1021,10 @@ COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-# a run's answers, and the review's revisions and undos
-RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise", "/api/review/undo"})
+# a run's answers, and the review's revisions, undos and added pieces
+RUN_POSTS = frozenset(
+    {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add"}
+)
 SET_UP_POSTS = (
     frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
     | COMPANY_POSTS
@@ -1379,6 +1393,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/review/undo":
             self._json(self._undo(body))
+        elif path == "/api/review/add":
+            self._json({"run": self._add_piece(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
@@ -1962,6 +1978,7 @@ class Handler(BaseHTTPRequestHandler):
                 "checks": review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
+                "addable": addable_pieces(pieces, row.get("ai_rule")),
                 "files": packet_files(folder),
             }
         )
@@ -2010,6 +2027,54 @@ class Handler(BaseHTTPRequestHandler):
         flags = ws.apply_args if ws.revise_args is None else ws.revise_args
         # --request=: a request that starts with "-" is still the request, not a flag.
         args = ["revise", str(job_id), piece, f"--request={request}", *flags]
+        try:
+            return ws.runs.submit([job_id], args, what="revise")
+        except Conflict as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _add_piece(self, body) -> dict:
+        """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
+        that writes a piece the job's packet lacks, because the person found the application
+        form asks for it too. details: what the form asks for it (optional), or for the essay
+        answers the questions themselves (needed)."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        details = body.get("details", "") if isinstance(body, dict) else None
+        details = details.strip() if isinstance(details, str) else None
+        if (
+            not _is_id(job_id)
+            or piece not in apply.REVISABLE
+            or details is None
+            or (piece == "answers" and not apply.essay_fields(details))
+        ):
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers", "details": what '
+                "the form asks for it (for the essay answers, the questions)}",
+            )
+        if len(details) > MAX_REQUEST:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                f"say what the form asks in at most {MAX_REQUEST} characters",
+            )
+        self._need_ai("Adding to your documents")
+        row, folder = self._packet(job_id)
+        label = apply.REVISABLE[piece]
+        if (folder / apply.piece_file(folder.name, piece)).exists():
+            raise _Refused(
+                HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
+            )
+        if piece == "answers" and row.get("ai_rule"):
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                "the posting has a rule on applicants using AI, so job-pipeline doesn't draft "
+                "its essays",
+            )
+        ws = self._ws()
+        flags = ws.apply_args if ws.revise_args is None else ws.revise_args
+        # --request=: details that start with "-" are still the details, not a flag
+        asks = [f"--request={details}"] if details else []
+        args = ["revise", str(job_id), piece, "--add", *asks, *flags]
         try:
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:

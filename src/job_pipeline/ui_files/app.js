@@ -1385,7 +1385,71 @@ function renderReview() {
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
+  renderReviewAdd();
   renderReviewBusy();
+}
+
+// Found another application requirement?: the pieces the packet lacks, for the person to have
+// the AI write when the application form asks for one the build didn't know about.
+const ADD_DETAILS = {
+  answers: {
+    label: "Paste the form's essay questions",
+    placeholder:
+      "One question per line. To keep a question's help text (such as its word limit), put it on the line under the question and leave a blank line between questions.",
+  },
+};
+
+function renderReviewAdd() {
+  const r = state.review;
+  const addable = (r && r.data.addable) || [];
+  $("#review-add").hidden = !addable.length;
+  if (!addable.length) return;
+  if (!addable.some((p) => p.piece === r.addPiece)) r.addPiece = addable[0].piece;
+  const select = $("#review-add-piece");
+  select.replaceChildren(...addable.map((p) => el("option", { value: p.piece, text: p.label })));
+  select.value = r.addPiece;
+  renderAddDetails();
+}
+
+function renderAddDetails() {
+  const r = state.review;
+  const piece = r && (r.data.addable || []).find((p) => p.piece === r.addPiece);
+  if (!piece) return;
+  const what = piece.label.toLowerCase();
+  const words = ADD_DETAILS[piece.piece] || {
+    label: `What the form says about the ${what} (optional)`,
+    placeholder: "e.g. Address it to the hiring manager, in 300 words at most",
+  };
+  $("#review-add-details-label").textContent = words.label;
+  $("#review-add-details").setAttribute("placeholder", words.placeholder);
+}
+
+async function addPiece(event) {
+  event.preventDefault();
+  const r = state.review;
+  const piece = r && (r.data.addable || []).find((p) => p.piece === r.addPiece);
+  if (!piece) return;
+  const error = $("#review-add-error");
+  const details = $("#review-add-details").value.trim();
+  if (piece.piece === "answers" && !details) {
+    error.textContent = "Paste the essay questions from the application form first";
+    error.hidden = false;
+    return;
+  }
+  error.hidden = true;
+  $("#review-error").hidden = true;
+  r.done = null;
+  try {
+    await api("/api/review/add", { id: r.id, piece: piece.piece, details });
+    r.adding = piece; // tellEnded says how it went and shows it once it's written
+    $("#review-add-details").value = "";
+    toast(`The AI is writing your ${piece.label.toLowerCase()}: the review shows it once it's done`);
+    await refreshRuns();
+    schedulePoll();
+  } catch (e) {
+    error.textContent = `Couldn't ask for that: ${e.message}`;
+    error.hidden = false;
+  }
 }
 
 // A document's PDF, where the server makes them: the server renders it (outside the agent,
@@ -1655,6 +1719,10 @@ function renderReviewBusy() {
   $("#review-revise").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a);
   $("#review-undo").disabled = Boolean(a);
+  $("#review-add-submit").disabled = Boolean(a) || !state.ai;
+  $("#review-add-submit").title = state.ai ? "" : applyBlocked({ status: "ready" });
+  $("#review-add-piece").disabled = Boolean(a);
+  $("#review-add-details").disabled = Boolean(a);
 }
 
 function closeReview() {
@@ -1907,9 +1975,20 @@ async function tellEnded(id, runId) {
   const result = (run.results || {})[String(id)];
   const why = (result && result.message) || run.error || "the run stopped before it finished";
   if (run.what === "revise") {
-    const made = result && result.state === "revised";
+    const made = result && ["revised", "added"].includes(result.state);
     const r = state.review;
-    if (r && r.id === id) {
+    if (r && r.id === id && r.adding) {
+      // A piece the form also asked for: say how it went, and show it once it's written.
+      const added = r.adding;
+      const what = added.label.toLowerCase();
+      r.adding = null;
+      r.done = made ? `Added your ${what}: the preview shows it` : null;
+      if (made) r.piece = added.piece;
+      const error = $("#review-add-error");
+      error.textContent = made ? "" : `Couldn't add your ${what}: ${why}`;
+      error.hidden = made;
+      await reloadReview();
+    } else if (r && r.id === id) {
       // The review is open over the page's banner: say how it went inside it.
       r.done = made ? "Made your change: the preview shows it" : null;
       const error = $("#review-error");
@@ -2356,6 +2435,13 @@ function wire() {
   $("#questions-dialog").addEventListener("close", () => (state.questions = null));
   $("#review-form").addEventListener("submit", revisePiece);
   $("#review-undo").addEventListener("click", undoPiece);
+  $("#review-add-form").addEventListener("submit", addPiece);
+  $("#review-add-piece").addEventListener("change", (e) => {
+    if (!state.review) return;
+    state.review.addPiece = e.target.value;
+    $("#review-add-error").hidden = true;
+    renderAddDetails();
+  });
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
