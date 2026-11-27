@@ -239,15 +239,130 @@ pre {
   display: none;
 }
 
-.db {
+/* The account menu: a default profile picture at the top right. */
+
+.account {
+  position: relative;
   margin-left: auto;
+}
+
+.avatar {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  line-height: 0;
+}
+
+.avatar svg {
+  display: block;
+  border-radius: 50%;
+}
+
+.avatar-bg {
+  fill: var(--head);
+  stroke: var(--line);
+}
+
+.avatar-fg {
+  fill: var(--muted);
+}
+
+.avatar:hover:not(:disabled) .avatar-bg,
+.avatar[aria-expanded="true"] .avatar-bg {
+  stroke: var(--accent);
+}
+
+.account-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-width: min(320px, 90vw);
+  padding: 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.15);
+}
+
+.account-email {
+  margin: 0 0 6px;
+  padding: 4px 8px 8px;
+  border-bottom: 1px solid var(--line);
   color: var(--muted);
-  font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 45vw;
+}
+
+.account-email:empty {
+  display: none;
+}
+
+.account-menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.account-menu [role="menuitem"]:hover,
+.account-menu [role="menuitem"]:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+
+.account-menu [aria-current="page"] {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+#menu-sign-out {
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 6px 6px;
+}
+
+/* --- the Data page --- */
+
+.data-page {
+  max-width: 560px;
+  padding: 24px 16px;
+}
+
+.data-page h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+a.button {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: inherit;
+  text-decoration: none;
+}
+
+a.button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
 }
 
 .banner {

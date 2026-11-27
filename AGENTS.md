@@ -36,8 +36,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table and
   Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
-  no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs and
-  Runs (and Download my data) stay hidden until the profile survey is complete (`lockTabs` in
+  no CDN); it must only set job data as text. It is user-facing: no CLI reference; Profile, Data
+  (Download my data) and Sign out live in the profile picture's menu at the top right
+  (`wireMenu` in `app.js`); and Jobs, Runs and Data stay hidden until the profile survey is complete (`lockTabs` in
   `app.js`, which loads them only once unlocked), and the server answers their routes 409 until
   then (`ui.SET_UP_GETS`/`SET_UP_POSTS`); a complete profile is edited in place on the Profile
   page, never walked again.

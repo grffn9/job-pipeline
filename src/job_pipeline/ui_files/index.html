@@ -14,10 +14,7 @@
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
-      <!-- Jobs and Runs stay hidden until the profile is set up: onboarding.js shows them. -->
-      <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="true">
-        Profile <span class="count" id="setup-count"></span>
-      </button>
+      <!-- Hidden until the profile is set up: onboarding.js shows them (app.js lockTabs). -->
       <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false" hidden>
         Jobs <span class="count" id="jobs-count"></span>
       </button>
@@ -25,10 +22,26 @@
         Runs <span class="count" id="runs-count"></span>
       </button>
     </nav>
-    <span class="db" id="signed-in-email"></span>
-    <!-- Shown once the profile is set up and there is data to download (app.js showDownload). -->
-    <a class="db" id="download-data" href="/api/export" download hidden>Download my data</a>
-    <a class="db" href="/cdn-cgi/access/logout">Sign out</a>
+    <!-- The account menu: a default profile picture that opens Profile, Data and Sign out. -->
+    <div class="account" id="account">
+      <button type="button" class="avatar" id="account-button" aria-haspopup="menu"
+              aria-expanded="false" aria-controls="account-menu" aria-label="Account menu">
+        <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true" focusable="false">
+          <circle cx="16" cy="16" r="16" class="avatar-bg"/>
+          <circle cx="16" cy="12.5" r="5.5" class="avatar-fg"/>
+          <path d="M6 27.5c1.6-5.2 5.4-8 10-8s8.4 2.8 10 8a16 16 0 0 1-20 0z" class="avatar-fg"/>
+        </svg>
+      </button>
+      <div class="account-menu" id="account-menu" role="menu" aria-labelledby="account-button" hidden>
+        <p class="account-email" id="signed-in-email" role="none"></p>
+        <button type="button" role="menuitem" id="menu-profile" data-tab="setup" aria-current="page">
+          Profile <span class="count" id="setup-count"></span>
+        </button>
+        <!-- Hidden until the profile is set up, like Jobs and Runs. -->
+        <button type="button" role="menuitem" id="menu-data" data-tab="data" hidden>Data</button>
+        <a role="menuitem" id="menu-sign-out" href="/cdn-cgi/access/logout">Sign out</a>
+      </div>
+    </div>
   </header>
 
   <div class="banner" id="banner" role="alert" hidden>
@@ -37,7 +50,7 @@
   </div>
 
   <main>
-    <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup">
+    <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="menu-profile">
       <div class="survey" id="survey">
         <div class="survey-progress" id="survey-progress">
           <div class="survey-bar" role="progressbar" aria-label="Setup progress" id="survey-bar"
@@ -104,6 +117,17 @@
 
     <section class="tab" id="tab-runs" role="tabpanel" aria-labelledby="tab-btn-runs" hidden>
       <div class="runs" id="run-list"></div>
+    </section>
+
+    <section class="tab" id="tab-data" role="tabpanel" aria-labelledby="menu-data" hidden>
+      <div class="data-page">
+        <h2>Your data</h2>
+        <p class="muted">Download a zip of everything this account keeps: your jobs as a
+          spreadsheet, your profile answers and uploads, and every application packet's files.</p>
+        <!-- Shown once the account has something to put in the zip (app.js showDownload). -->
+        <a class="button primary" id="download-data" href="/api/export" download hidden>Download my data</a>
+        <p class="muted" id="no-data" hidden>There's nothing to download yet.</p>
+      </div>
     </section>
   </main>
 

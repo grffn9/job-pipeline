@@ -751,10 +751,13 @@ def tab_button(page: str, tab: str) -> str:
 
 def test_page_opens_on_the_profile_with_the_other_tabs_hidden_and_no_commands_tab(site):
     # A user-facing app: no command reference, and nothing to look at until the profile is set
-    # up, so the page starts on Profile with Jobs and Runs hidden until the survey shows them.
+    # up, so the page starts on Profile (in the account menu) with Jobs, Runs and Data hidden
+    # until the survey shows them.
     page = call(site, "GET", "/")[2]
-    assert 'aria-selected="true"' in tab_button(page, "setup")
+    assert 'aria-current="page"' in tab_button(page, "setup")
+    assert 'role="menuitem"' in tab_button(page, "setup")
     assert "hidden" in tab_button(page, "jobs") and "hidden" in tab_button(page, "runs")
+    assert "hidden" in tab_button(page, "data")
     assert tab_button(page, "commands") == "" and 'id="tab-commands"' not in page
     assert call(site, "GET", "/api/commands")[0] == 404
 
@@ -2588,10 +2591,43 @@ def test_only_the_profile_shows_until_it_is_set_up(unfinished, browser):
     page = open_page(browser, unfinished)
     assert shown_tabs(page) == ["tab-setup"]
     assert page.is_hidden("#tab-btn-jobs") and page.is_hidden("#tab-btn-runs")
-    assert page.is_hidden("#download-data")
-    assert page.is_visible("#signed-in-email") and page.is_visible("text=Sign out")
+    assert page.is_hidden("#account-menu")
+    page.click("#account-button")
+    assert page.is_visible("#signed-in-email") and page.is_visible("#menu-profile")
+    assert page.is_visible("#menu-sign-out") and page.is_hidden("#menu-data")
     page.evaluate("() => window.showTab('jobs')")
+    page.evaluate("() => window.showTab('data')")
     assert shown_tabs(page) == ["tab-setup"]
+
+
+def test_the_profile_picture_menu_opens_profile_data_and_signs_out(site, browser):
+    set_up_profile(site)
+    page = open_page(browser, site)
+    page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
+    box = page.locator("#account-button").bounding_box()
+    width = page.evaluate("() => document.documentElement.clientWidth")
+    assert box["x"] + box["width"] > width - 40 and box["y"] < 40  # the top right corner
+    assert page.is_hidden("#account-menu")
+    page.click("#account-button")
+    assert page.get_attribute("#account-button", "aria-expanded") == "true"
+    assert page.evaluate("() => document.activeElement.id") == "menu-profile"
+    assert page.get_attribute("#menu-sign-out", "href") == "/cdn-cgi/access/logout"
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("() => document.activeElement.id") == "menu-data"
+    page.keyboard.press("Enter")
+    assert shown_tabs(page) == ["tab-data"] and page.is_hidden("#account-menu")
+    assert page.get_attribute("#download-data", "href") == "/api/export"
+    page.wait_for_selector("#download-data", state="visible")  # its answers are data
+    page.click("#account-button")
+    page.click("#menu-profile")
+    assert shown_tabs(page) == ["tab-setup"] and page.is_hidden("#account-menu")
+    page.click("#account-button")
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#account-menu")
+    assert page.evaluate("() => document.activeElement.id") == "account-button"
+    page.click("#account-button")
+    page.click("#tab-btn-runs")  # clicking elsewhere closes the menu
+    assert page.is_hidden("#account-menu") and shown_tabs(page) == ["tab-runs"]
 
 
 def test_the_page_asks_for_no_jobs_or_runs_until_the_profile_is_set_up(unfinished, browser):
@@ -2618,7 +2654,9 @@ def test_finishing_the_profile_unlocks_the_other_tabs(unfinished, browser):
     page.click("#survey-next")  # the last question: Finish
     page.wait_for_selector("text=Your profile")
     assert page.is_visible("#tab-btn-jobs") and page.is_visible("#tab-btn-runs")
-    page.wait_for_selector("#download-data", state="visible")  # its answers are data
+    page.click("#account-button")
+    assert page.is_visible("#menu-data")
+    page.keyboard.press("Escape")
     assert shown_tabs(page) == ["tab-setup"]  # the profile page stays up to review
     assert page.is_hidden("#survey-back") and page.is_hidden("#survey-progress")
     page.click("text=Go to Jobs")
