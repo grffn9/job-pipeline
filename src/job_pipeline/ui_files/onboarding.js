@@ -56,7 +56,7 @@
       next: "next" in view ? view.next : survey.next,
       letterDrafted: !!view.letter_drafted,
     });
-    if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs and Runs open
+    if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs opens
   }
 
   // Send a file's bytes to path (an upload step's, or an experience's attachments); its answer.
@@ -1866,7 +1866,7 @@
       if (view.complete && window.showTab) window.showTab("jobs");
       render();
     } catch (e) {
-      // Jobs and Runs stay hidden: they only ever show once the profile is known to be set up.
+      // Jobs stays hidden: it only ever shows once the profile is known to be set up.
       $("#survey-stage").replaceChildren(
         el("p", { class: "survey-warn", role: "alert", text: `Couldn't load the setup questions: ${e.message}` }),
       );

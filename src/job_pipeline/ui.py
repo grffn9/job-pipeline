@@ -42,6 +42,7 @@ from . import (
     culture,
     edits,
     from_survey,
+    progress,
     rank,
     redact,
     stability,
@@ -208,6 +209,43 @@ def packet_files(folder: Path) -> list[str]:
     return [p.name for p in own_files(folder)]
 
 
+PIECE_LABELS = {"resume": "Resume", "letter": "Cover letter", "answers": "Essay answers"}
+UNREADABLE = "(This file can't be shown here: download it to read it.)"
+
+
+def review_pieces(folder: Path) -> list[dict]:
+    """The pieces of a packet to review and submit, in order (resume, cover letter, essay
+    answers), each one the folder has: {piece, label, file, text}, text being what it says."""
+    names = set(packet_files(folder))
+    found = []
+    for piece, label in PIECE_LABELS.items():
+        file = apply.piece_file(folder.name, piece)
+        if file not in names:
+            continue
+        try:
+            if piece == "answers":
+                text = (folder / file).read_text(encoding="utf-8")
+            else:
+                text = apply.docx_text(folder / file)
+        except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+            text = UNREADABLE
+        found.append({"piece": piece, "label": label, "file": file, "text": text})
+    return found
+
+
+def review_checks(folder: Path) -> list[str]:
+    """What notes.md's "Review before you submit" lists, one item each; [] for none."""
+    try:
+        notes = (Path(folder) / apply.NOTES).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return []
+    _, found, rest = notes.partition("## Review before you submit\n")
+    if not found:
+        return []
+    section = rest.split("\n## ", 1)[0]
+    return [line[2:].strip() for line in section.splitlines() if line.startswith("- ")]
+
+
 # --- the account's own data, to take away ---
 
 
@@ -251,11 +289,12 @@ def account_archive(
 # --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
 
 Launch = Callable[[list[str], Path], int]  # (job-pipeline arguments, log file) -> exit code
-LOG_TAIL = 64_000  # characters of a run's output the page shows
+LOG_TAIL = 64_000  # characters of a scan's output the page shows
 # What the page is told when a file can't be read or written: the error itself, which names
 # the server's folders, goes to the server log only.
 FILE_TROUBLE = "the server couldn't read or write your files"
-RUN_FIELDS = ("id", "ids", "state", "code", "error", "started", "ended")  # a run as shown
+RUN_FIELDS = ("id", "ids", "what", "state", "code", "error", "started", "ended")  # as shown
+RUN_KINDS = ("apply", "revise")  # a packet build, or a revision of one of its documents
 
 
 class Conflict(Exception):
@@ -264,6 +303,10 @@ class Conflict(Exception):
 
 class OverLimit(Exception):
     """An apply run that would take the account past its packets for the day."""
+
+
+class NotWaiting(Exception):
+    """Answers for a run that isn't waiting for that round of questions (or no such run)."""
 
 
 class Slots:
@@ -370,10 +413,15 @@ def launch(
 
 
 class Runs:
-    """The apply runs an account's page started, oldest first. They run one at a time in the
-    order asked, as `job-pipeline apply` builds packets: each takes minutes and its own agent
-    session. With slots, a run also waits, queued, for one of the server's slots; with usage,
-    each run's start and end are recorded and its daily cap is kept."""
+    """The apply runs an account's page started, oldest first: packet builds and revisions of
+    a packet's documents. They run one at a time in the order asked, as `job-pipeline apply`
+    builds packets: each takes minutes and its own agent session. With slots, a run also
+    waits, queued, for one of the server's slots; with usage, each run's start and end are
+    recorded and its daily cap on packets is kept.
+
+    Each run reports what it is doing to a folder of its own beside its log (`--progress`,
+    progress.py), which its view shows: the job and step it is on, each job's result, and the
+    questions its agent asks the person, which answer() passes back while it waits."""
 
     def __init__(
         self,
@@ -391,21 +439,29 @@ class Runs:
         self._queue: queue.Queue[dict] = queue.Queue()
         self._worker: threading.Thread | None = None
 
-    def submit(self, ids: list[int], args: list[str]) -> dict:
-        """Queue one run of `job-pipeline <args>` for these job ids. Conflict when one of them is
+    def submit(self, ids: list[int], args: list[str], what: str = "apply") -> dict:
+        """Queue one run of `job-pipeline <args>` for these job ids: what is "apply" (a packet
+        build, which counts toward the daily cap) or "revise". Conflict when one of them is
         queued or building already; OverLimit when they would pass the account's daily cap."""
+        if what not in RUN_KINDS:
+            raise ValueError(f"unknown run kind {what!r}")
         with self._lock:
             busy = sorted(set(ids) & self._active())
             if busy:
                 which = ", ".join(f"#{i}" for i in busy)
                 verb = "is" if len(busy) == 1 else "are"
                 raise Conflict(f"{which} {verb} already queued or building")
-            if self.usage is not None:
-                queued = sum(len(r["ids"]) for r in self._runs if r["state"] == "queued")
+            if self.usage is not None and what == "apply":
+                queued = sum(
+                    len(r["ids"])
+                    for r in self._runs
+                    if r["state"] == "queued" and r["what"] == "apply"
+                )
                 self.usage.check(len(ids), queued)
             run = {
                 "id": len(self._runs) + 1,
                 "ids": list(ids),
+                "what": what,
                 "args": list(args),
                 "state": "queued",  # queued | running | done | failed
                 "code": None,
@@ -413,6 +469,7 @@ class Runs:
                 "started": None,
                 "ended": None,
                 "log": None,
+                "progress": None,  # its --progress folder, once it starts
             }
             self._runs.append(run)
             self._queue.put(run)
@@ -430,9 +487,20 @@ class Runs:
         return {i for r in self._runs if r["state"] in ("queued", "running") for i in r["ids"]}
 
     def snapshot(self) -> list[dict]:
-        """Every run, newest first, with the end of its output."""
+        """Every run, newest first, with what it is doing."""
         with self._lock:
             return [self._view(r) for r in reversed(self._runs)]
+
+    def answer(self, run_id: int, ask: int, answers: list[str] | None) -> dict:
+        """Hand a waiting run the person's answers to its question round ask (None: they
+        skipped them); its view. NotWaiting when that run isn't waiting for that round."""
+        with self._lock:
+            run = next((r for r in self._runs if r["id"] == run_id), None)
+            status = self._status(run) if run is not None else {}
+            if run is None or status.get("state") != "waiting" or status.get("ask") != ask:
+                raise NotWaiting(f"run #{run_id} isn't waiting for those answers")
+            progress.answer(run["progress"], ask, answers)
+            return self._view(run)
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         """Wait until no run is queued or building; False if timeout passed first."""
@@ -446,37 +514,67 @@ class Runs:
                 self._run(run)
 
     def _run(self, run: dict) -> None:
-        log = self._log_dir / f"{datetime.now():%Y%m%d-%H%M%S}-run{run['id']}.log"
+        stamp = f"{datetime.now():%Y%m%d-%H%M%S}-run{run['id']}"
+        log = self._log_dir / f"{stamp}.log"
+        folder = self._log_dir / stamp  # where it reports what it is doing (progress.py)
+        what = run["what"]
         with self._lock:  # recorded as it leaves the queue, so the daily cap counts it once
-            run |= {"state": "running", "started": time.time(), "log": log}
-            logged = self.usage.started("apply", jobs=run["ids"]) if self.usage else None
+            run |= {"state": "running", "started": time.time(), "log": log, "progress": folder}
+            logged = self.usage.started(what, jobs=run["ids"]) if self.usage else None
         code, error = None, ""
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
-            code = self._launch(run["args"], log)
+            code = self._launch([*run["args"], "--progress", str(folder)], log)
         except Exception:  # noqa: BLE001 - the server keeps going; the reason goes to its log
-            logging.getLogger(__name__).exception("couldn't start apply run %s", run["id"])
+            logging.getLogger(__name__).exception("couldn't start %s run %s", what, run["id"])
             error = "couldn't run job-pipeline"
         if self.usage:
-            self.usage.ended("apply", logged, code)
+            self.usage.ended(what, logged, code)
         with self._lock:
             state = "done" if code == 0 else "failed"
             run |= {"state": state, "code": code, "error": error, "ended": time.time()}
             self._lock.notify_all()
 
     @staticmethod
-    def _view(run: dict) -> dict:
-        """The run as the page sees it: never its command line or log file's path."""
+    def _status(run: dict) -> dict:
+        """What a running run last reported (progress.read); {} for one not running. A read
+        that finds nothing (on Windows, the moment the run replaces the file) keeps the last
+        one, so a run waiting for answers doesn't flicker to running."""
+        if run["state"] != "running" or run["progress"] is None:
+            return {}
+        found = progress.read(run["progress"])
+        if found:
+            run["status"] = found
+        return run.get("status") or {}
+
+    def _view(self, run: dict) -> dict:
+        """The run as the page sees it: never its command line, log or folders. A running run
+        waiting for the person's answers shows as "waiting", with its questions; each job's
+        result says why it failed, with no server path in it."""
         view = {k: run[k] for k in RUN_FIELDS}
-        output = ""
-        if run["log"] is not None:
-            try:
-                output = Path(run["log"]).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                output = ""
-        if run["error"]:
-            output += ("\n" if output else "") + run["error"]
-        view["output"] = output[-LOG_TAIL:]
+        status = self._status(run)
+        found = progress.read(run["progress"]) if run["progress"] is not None else {}
+        found = found or run.get("status") or {}
+        waiting = status.get("state") == "waiting"
+        if waiting:
+            view["state"] = "waiting"
+        results = found.get("results")
+        job = status.get("job")
+        view |= {
+            "job": job if isinstance(job, int) and not isinstance(job, bool) else None,
+            "step": str(status.get("step") or ""),
+            "ask": status.get("ask", 0) if waiting else 0,
+            "kind": str(status.get("kind") or "") if waiting else "",
+            "questions": [str(q) for q in status.get("questions") or []] if waiting else [],
+            "results": {
+                str(k): {
+                    "state": str(v.get("state") or ""),
+                    "message": redact.paths(str(v.get("message") or "")),
+                }
+                for k, v in (results.items() if isinstance(results, dict) else ())
+                if isinstance(v, dict)
+            },
+        }
         return view
 
 
@@ -715,6 +813,9 @@ UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
+REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
+REVIEW_ZIP = "packet.zip"
+MAX_REQUEST = 2000  # characters of what the person asks a revision to change
 EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archive)
 SEND_CHUNK = 64 * 1024  # bytes of a file written to the browser at a time (_send_file)
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
@@ -723,13 +824,16 @@ SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is se
 # What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
 # until its setup survey is complete, as the page hides them until then. The survey, sign-in,
 # AI key and scan routes it needs stay open.
-SET_UP_GETS = frozenset({"/api/jobs", "/api/runs", "/api/companies"})
+SET_UP_GETS = frozenset({"/api/jobs", "/api/runs", "/api/companies"})  # + PACKET_, REVIEW_PATH
 COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
+RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise"})  # a run's answers, revisions
 SET_UP_POSTS = (
-    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"}) | COMPANY_POSTS
+    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
+    | COMPANY_POSTS
+    | RUN_POSTS
 )
 NO_RESCAN = "this server can't rescan one company: use Scan selected companies on the Jobs tab"
 STATIC = {  # path -> (file in ui_files, content type)
@@ -774,6 +878,9 @@ class Workspace:
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
+    # The flags every revision the review starts gets after its id, piece and request; None:
+    # apply_args.
+    revise_args: list[str] | None = None
     # Its notes and last scan per company (the Companies tab); None: kept with its survey.
     book: CompanyBook | None = None
     # Rescans of one company at a time from the Companies tab; None: this server can't.
@@ -992,7 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
                 text = text.replace("{{TOKEN}}", self.app.token)
             self._send(text.encode("utf-8"), kind)
             return
-        if path in SET_UP_GETS or path.startswith(PACKET_PATH):
+        if path in SET_UP_GETS or path.startswith((PACKET_PATH, REVIEW_PATH)):
             self._need_profile()
         if path == "/api/auth/me":
             self._json({"user": self._user(), "authenticated": True, "ai": self._ws().may_use_ai()})
@@ -1017,6 +1124,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
         elif path.startswith(PACKET_PATH):
             self._download(path.removeprefix(PACKET_PATH))
+        elif path.startswith(REVIEW_PATH):
+            self._review(path.removeprefix(REVIEW_PATH))
         elif path == EXPORT_PATH:
             self._export()
         else:
@@ -1036,18 +1145,23 @@ class Handler(BaseHTTPRequestHandler):
         except NoDatabase:
             return [], True
 
+    def _unticked(self) -> set[str]:
+        """The norm()ed names of the companies unchecked on the Companies tab, whose jobs the
+        Jobs tab hides."""
+        companies = self._onboarding().answers().get("companies")
+        return {
+            norm(c.get("name"))
+            for c in (companies if isinstance(companies, list) else [])
+            if isinstance(c, dict) and not c.get("selected")
+        }
+
     def _jobs(self) -> dict:
         """The Jobs tab: every stored job but those of companies unchecked on the Companies tab
         (hidden says how many those are), best first."""
         ws = self._ws()
         prefs = self._prefs()
         rows, missing = self._stored()
-        companies = self._onboarding().answers().get("companies")
-        off = {
-            norm(c.get("name"))
-            for c in (companies if isinstance(companies, list) else [])
-            if isinstance(c, dict) and not c.get("selected")
-        }
+        off = self._unticked()
         shown = [r for r in rows if norm(r.get("company")) not in off]
         return {
             "columns": COLUMNS,
@@ -1074,6 +1188,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/open":
             self._json(self._open(body))
+        elif path == "/api/runs/answer":
+            self._json({"run": self._answer(body)})
+        elif path == "/api/review/revise":
+            self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
@@ -1561,6 +1679,95 @@ class Handler(BaseHTTPRequestHandler):
         except OverLimit as e:
             raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
 
+    def _answer(self, body) -> dict:
+        """POST /api/runs/answer {"run", "ask", "answers": [text, ...]} (or "skip": true): the
+        person's answers to the questions a run of theirs is waiting on."""
+        run_id = body.get("run") if isinstance(body, dict) else None
+        ask = body.get("ask") if isinstance(body, dict) else None
+        skip = isinstance(body, dict) and body.get("skip") is True
+        answers = None if skip else body.get("answers") if isinstance(body, dict) else None
+        if (
+            not _is_id(run_id)
+            or not _is_id(ask)
+            or (not skip and not isinstance(answers, list))
+            or (answers is not None and len(answers) > progress.MAX_QUESTIONS)
+            or (answers is not None and not all(isinstance(a, str) for a in answers))
+        ):
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"run": run id, "ask": question round, "answers": [text, ...]} '
+                'or "skip": true',
+            )
+        try:
+            return self._ws().runs.answer(run_id, ask, answers)
+        except NotWaiting as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _review(self, rest: str) -> None:
+        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text, the
+        checks notes.md lists, its files); REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one
+        zip, to submit."""
+        job_id, _, what = rest.partition("/")
+        if not job_id.isdigit() or not _is_id(int(job_id)) or what not in ("", REVIEW_ZIP):
+            raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
+        row, folder = self._packet(int(job_id))
+        pieces = review_pieces(folder)
+        if what == REVIEW_ZIP:
+            with tempfile.TemporaryFile() as archive:
+                with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for piece in pieces:
+                        zf.write(folder / piece["file"], piece["file"])
+                self._send_file(
+                    archive, "application/zip",
+                    disposition=f'attachment; filename="{quote(folder.name)}.zip"',
+                )  # fmt: skip
+            return
+        url = str(row.get("url") or "").strip()
+        self._json(
+            {
+                "id": row["id"],
+                "title": row.get("title") or "",
+                "company": row.get("company") or "",
+                "status": row.get("status") or "",
+                "url": url if apply.is_web_link(url) else "",
+                "checks": review_checks(folder),
+                "pieces": pieces,
+                "files": packet_files(folder),
+            }
+        )
+
+    def _revise(self, body) -> dict:
+        """POST /api/review/revise {"id", "piece": resume|letter|answers, "request"}: queue a
+        revision of that piece of the job's packet, as the person asks."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        request = body.get("request") if isinstance(body, dict) else None
+        request = request.strip() if isinstance(request, str) else ""
+        if not _is_id(job_id) or piece not in apply.REVISABLE or not request:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers", '
+                '"request": what to change}',
+            )
+        if len(request) > MAX_REQUEST:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST, f"say what to change in at most {MAX_REQUEST} characters"
+            )
+        self._need_ai("Revising your documents")
+        _, folder = self._packet(job_id)
+        if not (folder / apply.piece_file(folder.name, piece)).is_file():
+            raise _Refused(
+                HTTPStatus.CONFLICT, f"the packet has no {apply.REVISABLE[piece]} to revise"
+            )
+        ws = self._ws()
+        flags = ws.apply_args if ws.revise_args is None else ws.revise_args
+        # --request=: a request that starts with "-" is still the request, not a flag.
+        args = ["revise", str(job_id), piece, f"--request={request}", *flags]
+        try:
+            return ws.runs.submit([job_id], args, what="revise")
+        except Conflict as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
     def _open(self, body) -> dict:
         """What the person's own browser opens for a job: its apply page (a web link only) and
         its packet's files, which download from PACKET_PATH. Nothing opens on the server: the
@@ -1683,7 +1890,9 @@ class Handler(BaseHTTPRequestHandler):
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
         first to last; jobs left out show first, in rank order, and [] goes back to rank order
-        (JobDB.set_order). The day's first change backs up the database, as an edit does."""
+        (JobDB.set_order). The jobs of unticked companies, which the page doesn't show, keep
+        their places for when they're shown again. The day's first change backs up the
+        database, as an edit does."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids, first to last]}')
@@ -1691,8 +1900,10 @@ class Handler(BaseHTTPRequestHandler):
         with ws.open_db() as db:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            off = self._unticked()
+            hidden = [r["id"] for r in db.list() if norm(r.get("company")) in off] if off else []
             try:
-                db.set_order(ids)
+                db.set_order(ids, keep=hidden)
             except JobNotFound as e:
                 raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
             except DBError as e:  # a job listed twice: nothing saved

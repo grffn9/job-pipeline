@@ -161,6 +161,7 @@ uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets wou
 uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
@@ -223,11 +224,11 @@ other Cloudflare settings unset: they are only for [hosting it](docs/DEPLOY.md).
 with "missing required Cloudflare Access configuration", one of the two lines is missing; if the
 browser opens your public hostname and times out, `APP_HOSTNAME` is set.
 
-The page has four tabs:
+The page has three tabs:
 
 - **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
-  Until every question is answered or skipped it is the only tab: Jobs, Companies, Runs and
-  Download my data don't show at all, since there is nothing in them yet.
+  Until every question is answered or skipped it is the only tab: Jobs, Companies and Download
+  my data don't show at all, since there is nothing in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, title fit, where, pay, effort, benefits,
   culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
@@ -252,7 +253,6 @@ The page has four tabs:
   file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
   haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
   applied to or moved on stay. The list is the same one the Profile's Companies question edits.
-- **Runs**: each apply run the page started, with its output as it builds.
 
 When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
@@ -271,7 +271,7 @@ opens a checklist of documents, each with an "optional" tick. What the table wor
 never undoes a correction, even one you cleared. What identifies the job and what job-pipeline
 records itself stay read-only: its ID, board job ID, source, found date, variants, classifier
 reason, form read, packet and AI rule. Marking a job `applied` fills in today as its submitted date
-when it has none, and a `ready` job has a **Mark applied** button next to **Open** for when you
+when it has none, and a `ready` job has a **Mark applied** button next to **Review** for when you
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.
 
@@ -279,12 +279,26 @@ Each `new` job has an **Apply** button; tick several and **Apply to selected** b
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
 `--optional-letters`, `--essays` and `--sources`, and the account's own database and prefs (the agent is headless: `--interactive`
-needs a terminal). The job turns `ready` when its packet is built. **Open** opens a built
-packet's apply page in a new tab and lists its files (resume, cover letter, notes, essay drafts)
-to download: it opens nothing on the computer running the server. Only `new` jobs can be built
-from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output
-is also saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is
-building.
+needs a terminal). While it builds, the job's row says what it is doing ("Reading the posting",
+"Tailoring your resume", "Writing your cover letter", …), and the job turns `ready` when its
+packet is built.
+
+When the AI needs details only you know (the questions the resume and cover letter prompts ask,
+or the stories the essay answers rest on), the build stops and the row shows **Answer
+questions**. Press it to answer them in a dialog: answer what you can and leave the rest blank,
+or skip them. The build then runs the AI again with your answers and finishes. A build waits 30
+minutes for answers, then goes on without them and says so in the review.
+
+**Review** opens a built packet over the page: what to check before you submit (notes.md's
+list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
+AI to change it in your own words ("Lead with the agents project"): it revises that document
+alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
+does, and the review shows the new version. **Download for submission** downloads the pieces in
+one zip, and each piece and the packet's other files (notes, posting) download on their own. The
+review links the job's apply page; nothing opens on the computer running the server. Only `new`
+jobs can be built from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`.
+Each run's output is saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any
+packet it is building.
 
 Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
 only to `APP_HOSTNAME`), and only the page

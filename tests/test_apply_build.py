@@ -2058,3 +2058,214 @@ def test_the_page_check_runs_outside_a_sandboxed_agent(env, rendered, monkeypatc
     assert out.status == "built", out.message
     assert len(seen) == 2 and len(runner.calls) == 2
     assert "- One-page check: resume 1 page after a second run to fit it (Fake)" in notes_of(env)
+
+
+# --- a run the page started: what it is doing, and the questions it asks ---
+
+
+@dataclass
+class FakeProgress:
+    """Plays progress.FileProgress: records each step and result, and answers each question
+    round with the next of answers (None: the person skipped them)."""
+
+    can_ask: bool = True
+    answers: list = field(default_factory=list)
+    steps: list[tuple[int, str]] = field(default_factory=list)
+    asked: list[tuple[int, str, list[str]]] = field(default_factory=list)
+    results: list[tuple[int, str, str]] = field(default_factory=list)
+
+    def step(self, job_id, text):
+        self.steps.append((job_id, text))
+
+    def ask(self, job_id, kind, questions):
+        self.asked.append((job_id, kind, list(questions)))
+        return self.answers.pop(0) if self.answers else None
+
+    def finished(self, job_id, state, message=""):
+        self.results.append((job_id, state, message))
+
+
+def asks(folder: Path, *questions: str):
+    """What a run does that saves questions for the applicant, as the run note says."""
+
+    def write():
+        path = folder / apply.QUESTIONS_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"questions": list(questions)}), encoding="utf-8")
+
+    return write
+
+
+def test_a_build_reports_each_step_as_it_goes(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    seen = FakeProgress(can_ask=False)
+    out, _ = env.build(progress=seen)
+    assert out.status == "built", out.message
+    assert [text for _, text in seen.steps] == [
+        "Reading the posting",
+        "Tailoring your resume",
+        "Writing your cover letter",
+        "Checking your packet",
+    ]
+    assert {job for job, _ in seen.steps} == {1}
+
+
+def test_a_run_that_can_ask_is_told_how(env):
+    out, runner = env.build(progress=FakeProgress())
+    assert out.status == "built", out.message
+    assert f"save your questions as exactly `{apply.QUESTIONS_FILE}`" in runner.prompts[0]
+    assert len(runner.prompts) == 1  # it had nothing to ask: one run
+
+
+def test_questions_the_agent_saves_are_asked_and_the_resume_written_with_the_answers(env):
+    first = Run(save=False, during=asks(env.folder(), "Did you lead the team?"))
+    seen = FakeProgress(answers=[["Yes, four people"]])
+    out, runner = env.build(FakeRunner([first, Run()]), progress=seen)
+    assert out.status == "built", out.message
+    assert seen.asked == [(1, "resume", ["Did you lead the team?"])]
+    assert len(runner.prompts) == 2
+    assert "1. Did you lead the team?\n   Answer: Yes, four people" in runner.prompts[1]
+    assert "questions.json" not in runner.prompts[1]
+    assert not any("without your answers" in f for f in out.flags)
+
+
+def test_skipped_questions_write_the_resume_without_them_and_flag_it(env):
+    first = Run(save=False, during=asks(env.folder(), "Did you lead the team?"))
+    out, runner = env.build(FakeRunner([first, Run()]), progress=FakeProgress(answers=[None]))
+    assert out.status == "built", out.message
+    assert "chose not to answer" in runner.prompts[1]
+    assert any("resume was written without your answers" in f for f in out.flags)
+
+
+def test_the_essays_can_ask_too(env):
+    env.posting = Posting(POSTING, [*RESUME_FORM, ESSAY], "describe")
+    stories = Run(save=False, during=asks(env.folder(), "Which project shows why Acme?"))
+    seen = FakeProgress(answers=[["The agents demo"]])
+    runs = [Run(), stories, Run(answers=answers(WHY))]
+    out, runner = env.build(FakeRunner(runs), progress=seen, essays=True)
+    assert out.status == "built", out.message
+    assert seen.asked == [(1, "questions", ["Which project shows why Acme?"])]
+    assert "Answer: The agents demo" in runner.prompts[2]
+    assert out.drafted == 1
+
+
+def test_a_build_from_the_terminal_never_asks_through_the_page(env):
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert "don't ask or wait" in runner.prompts[0]
+    assert "questions.json" not in runner.prompts[0]
+
+
+# --- revising a built packet's documents from the review ---
+
+
+def built(env, form=LETTER_FORM, **opts):
+    env.posting = Posting(POSTING, form, "describe")
+    out, _ = env.build(**opts)
+    assert out.status == "built", out.message
+    return env.row()
+
+
+def revise(env, piece, request, runner=None, progress=None, survey=None):
+    runner = FakeRunner() if runner is None else runner
+    with JobDB(env.db_path, create=False) as db:
+        out = apply.revise(
+            db,
+            db.get(1),
+            piece,
+            request,
+            prefs=Prefs(),
+            applications=env.apps,
+            resume_dir=env.resume,
+            prompts_dir=None,
+            opts=apply.Options(AgentSpec("claude"), progress=progress),
+            runner=runner,
+            today=date(2026, 11, 21),
+            survey=survey,
+        )
+    return out, runner
+
+
+def test_revising_the_resume_runs_the_resume_prompt_on_the_saved_file(env):
+    built(env)
+    seen = FakeProgress()
+    runner = FakeRunner([Run(("Jane Doe", "Acme first."))])
+    out, runner = revise(env, "resume", "Lead with the Acme project", runner, progress=seen)
+    assert (out.status, out.message) == ("revised", "")
+    folder = env.folder()
+    assert apply.docx_text(folder / RESUME) == "Jane Doe\nAcme first."
+    assert "Lead with the Acme project" in runner.prompts[0]
+    assert f"`{RESUME}` is already saved" in runner.prompts[0]
+    assert "questions.json" not in runner.prompts[0]  # the request is the input: no asking
+    assert seen.steps == [(1, "Revising your resume")]
+    assert not (folder / "resume").exists() and not (folder / ".work").exists()
+    assert not (folder / ".lock").exists()
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    assert "## Revisions\n\n- 2026-11-21 resume: Lead with the Acme project\n" in notes
+    assert env.row()["status"] == "ready"
+
+
+def test_revising_a_survey_packets_resume_uses_the_prompt_that_wrote_it(env):
+    store = survey(env)
+    built(env, survey=store)
+    out, runner = revise(env, "resume", "Shorter", survey=store)
+    assert out.status == "revised", out.message
+    assert PROFILE_PROMPT in runner.prompts[0]
+
+
+def test_revising_a_survey_packets_letter_uses_the_prompt_that_wrote_it(env):
+    store = survey(env, skip=True)
+    built(env, survey=store)
+    out, runner = revise(env, "letter", "Warmer", survey=store)
+    assert out.status == "revised", out.message
+    assert runner.prompts[0].startswith(bundled_prompt("profile-cover-letter"))
+
+
+def test_revising_the_cover_letter_uses_the_letter_prompt(env):
+    built(env)
+    out, runner = revise(env, "letter", "Warmer opening", FakeRunner([Run(("Dear Acme",))]))
+    assert out.status == "revised", out.message
+    letter = env.folder() / "1_Acme_MLEngineer_Cover_Letter.docx"
+    assert apply.docx_text(letter) == "Dear Acme"
+    assert "Save the result as exactly `1_Acme_MLEngineer_Cover_Letter.docx`" in runner.prompts[0]
+
+
+def test_a_failed_revision_keeps_the_document_as_it_was(env):
+    built(env)
+    before = (env.folder() / RESUME).read_bytes()
+    out, _ = revise(env, "resume", "Shorter", FakeRunner([Run(broken=True)]))
+    assert out.status == "failed" and "isn't a readable Word file" in out.message
+    assert (env.folder() / RESUME).read_bytes() == before
+    assert not (env.folder() / ".lock").exists()
+
+
+def test_revising_the_essay_answers_recounts_their_lengths(env):
+    env.posting = Posting(POSTING, [*RESUME_FORM, ESSAY], "describe")
+    out, _ = env.build(FakeRunner([Run(), Run(answers=answers(WHY))]), essays=True)
+    assert out.status == "built", out.message
+    path = env.folder() / "answers.md"
+
+    def shorten():
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace(WHY, "Acme ships agents."), encoding="utf-8")
+
+    out, runner = revise(env, "answers", "Shorter", FakeRunner([Run(save=False, during=shorten)]))
+    assert out.status == "revised", out.message
+    text = path.read_text(encoding="utf-8")
+    assert "Acme ships agents." in text and "Length: 3 of 200 words" in text
+    assert "Save the result as exactly `answers.md`" in runner.prompts[0]
+
+
+def test_a_packet_without_that_piece_cant_be_revised(env):
+    built(env, form=RESUME_FORM)
+    out, runner = revise(env, "letter", "Warmer")
+    assert out.status == "failed" and "has no cover letter" in out.message
+    assert runner.prompts == []
+    out, _ = revise(env, "photo", "Warmer")
+    assert out.status == "failed" and "resume, letter or answers" in out.message
+
+
+def test_a_job_without_a_packet_cant_be_revised(env):
+    out, runner = revise(env, "resume", "Shorter")
+    assert out.status == "failed" and "no packet" in out.message
+    assert runner.prompts == []

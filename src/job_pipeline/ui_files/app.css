@@ -1,4 +1,5 @@
-/* job-pipeline ui: the setup survey, a spreadsheet of jobs and the apply runs. */
+/* job-pipeline ui: the setup survey, a spreadsheet of jobs, each Apply's progress and the
+   review of a built packet. */
 
 :root {
   color-scheme: light dark;
@@ -668,8 +669,8 @@ main {
 
 .sticky-2 {
   left: 76px;
-  width: 124px;
-  min-width: 124px;
+  width: 236px; /* a run's step ("Writing your cover letter…"), or Apply, Review and Mark applied */
+  min-width: 236px;
   box-shadow: 2px 0 0 var(--line);
 }
 
@@ -776,7 +777,23 @@ main {
   font-weight: 600;
 }
 
-.grid td.actions button.mark-applied {
+.grid td.actions button.mark-applied,
+.grid td.actions button.answer {
+  white-space: nowrap;
+}
+
+/* A run that stopped for your answers: the row's one call to action. */
+.grid td.actions button.answer {
+  background: var(--s-ready-bg);
+  border-color: var(--s-ready);
+  color: var(--s-ready);
+  font-weight: 600;
+}
+
+.actions .badge {
+  max-width: 224px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -877,6 +894,7 @@ main {
 
 .badge.queued { color: var(--s-ready); background: var(--s-ready-bg); }
 .badge.running { color: var(--s-new); background: var(--s-new-bg); }
+.badge.waiting { color: var(--s-ready); background: var(--s-ready-bg); }
 .badge.done { color: var(--s-applied); background: var(--s-applied-bg); }
 .badge.failed { color: var(--danger); background: var(--danger-soft); }
 
@@ -947,54 +965,6 @@ main {
   font-size: 10.5px;
 }
 
-/* --- runs --- */
-
-.runs {
-  flex: 1;
-  overflow: auto;
-  padding: 16px 24px 48px;
-}
-
-.run {
-  max-width: 1100px;
-  margin: 0 0 14px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  overflow: hidden;
-}
-
-.run header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
-}
-
-.run header .run-what {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 60%;
-}
-
-.run .log {
-  margin: 0;
-  padding: 10px 12px;
-  max-height: 340px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.run p {
-  margin: 0;
-  padding: 6px 12px;
-  border-top: 1px solid var(--line);
-}
-
 .empty-note {
   color: var(--muted);
 }
@@ -1049,23 +1019,194 @@ dialog::backdrop {
   font-weight: 400;
 }
 
-.packet {
+/* --- a run's questions --- */
+
+.questions {
   display: grid;
   gap: 12px;
   padding: 22px;
 }
 
-.packet h2,
-.packet p {
+.questions h2,
+.questions p {
   margin: 0;
 }
 
-.packet-files {
+#questions-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.question-list {
   margin: 0;
   padding-left: 20px;
   display: grid;
+  gap: 14px;
+  max-height: 55vh;
+  overflow: auto;
+}
+
+.question-list label {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.question-list textarea {
+  width: 100%;
+}
+
+/* --- the review: a built packet over the page --- */
+
+.review-dialog {
+  width: min(1100px, calc(100vw - 32px));
+  height: min(860px, calc(100vh - 32px));
+}
+
+.review {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  padding: 18px 22px;
+}
+
+.review-head {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+}
+
+.review-head h2 {
+  margin: 0;
+  flex: 1;
+  font-size: 17px;
+}
+
+.review-x {
+  border: 0;
+  font-size: 20px;
+  line-height: 1;
+  padding: 0 4px;
+}
+
+.review-checks {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--s-ready-bg);
+  color: var(--fg);
+}
+
+.review-checks h3 {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  color: var(--s-ready);
+}
+
+.review-checks ul {
+  margin: 0;
+  padding-left: 18px;
+  max-height: 96px;
+  overflow: auto;
+}
+
+.review-tabs {
+  display: flex;
   gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.review-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 6px 12px;
+  color: var(--muted);
+}
+
+.review-tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.review-main {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 16px;
+}
+
+/* The document as a page: its text, one paragraph a line. */
+.review-preview {
+  overflow: auto;
+  padding: 28px 36px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  font: 13.5px/1.5 Georgia, "Times New Roman", serif;
+}
+
+.review-preview p {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.review-preview p.blank {
+  min-height: 0.8em;
+}
+
+.review-side {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.review-file {
+  overflow-wrap: anywhere;
+}
+
+.review-busy {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--s-new);
+  background: var(--s-new-bg);
+  font-weight: 600;
+}
+
+.review-form {
+  display: grid;
+  gap: 6px;
+}
+
+.review-form label {
+  font-weight: 600;
+}
+
+.review-form textarea {
+  width: 100%;
+}
+
+.review-form button {
+  justify-self: start;
+}
+
+.review-actions {
+  align-items: center;
+}
+
+.review-actions a.button {
+  margin-top: 0;
+  padding: 4px 10px;
+}
+
+@media (max-width: 760px) {
+  .review-main {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
 }
 
 .dialog-actions {
