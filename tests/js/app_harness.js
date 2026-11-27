@@ -12,7 +12,7 @@
 // key, id, pick: {name: "required" | "optional" | "none"}, press: "save" | "cancel" | "none" |
 // "Escape" | "Enter" | "Enter-optional" | "Enter-cancel" | "blur-outside" | "blur-to-search" |
 // "blur-inside" | "click-inside" | "safari-cancel"} (open that cell's checklist, set each named
-// document, then act on it or leave it open with "none"). Prints {banner, text,
+// document, then act on it or leave it open with "none"). Prints {banner, bannerIn (the id of the element holding the error banner), text,
 // confirms, calls, noEditor, picked}: `picked` is what each checklist had ticked when it
 // opened, `text` every string the page shows (text and title attributes) in the order drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
@@ -103,9 +103,17 @@ class Node {
   append(...kids) {
     for (const k of kids) {
       const kid = k instanceof Node ? k : textNode(k);
+      kid.parent?.children.splice(kid.parent.children.indexOf(kid), 1);
       kid.parent = this;
       this.children.push(kid);
     }
+  }
+  prepend(kid) {
+    this.append(kid);
+    this.children.unshift(this.children.pop());
+  }
+  hasAttribute(k) {
+    return k in this.attrs;
   }
   replaceChildren(...kids) {
     this.children = [];
@@ -137,8 +145,10 @@ class Node {
     topLayer.push(this);
   }
   close() {
+    if (!("open" in this.attrs)) return;
     delete this.attrs.open;
     dropFromTop(this);
+    this.fire("close");
   }
   showPopover() {
     if (topLayer.includes(this)) throw new Error("InvalidStateError: the popover is already showing");
@@ -300,6 +310,7 @@ async function main() {
     return { ok: true, status: 200, json: async () => answer || {} };
   };
   node("banner").hidden = true; // as in index.html
+  node("banner-slot").append(node("banner"));
   node("download-data").hidden = true;
   node("no-data").hidden = true;
   accountMenu.hidden = true;
@@ -551,6 +562,7 @@ async function main() {
   process.stdout.write(
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
+      bannerIn: banner.parent ? banner.parent.attrs.id : "",
       text: shown(),
       confirms,
       calls,

@@ -44,9 +44,13 @@
     </div>
   </header>
 
-  <div class="banner" id="banner" role="alert" hidden>
-    <span id="banner-text"></span>
-    <button type="button" id="banner-close" aria-label="Dismiss">×</button>
+  <!-- The banner's home: showError moves it into an open dialog, which a modal keeps the page
+       behind inert, and the dialog's close puts it back here. -->
+  <div id="banner-slot">
+    <div class="banner" id="banner" role="alert" hidden>
+      <span id="banner-text"></span>
+      <button type="button" id="banner-close" aria-label="Dismiss">×</button>
+    </div>
   </div>
 
   <main>
