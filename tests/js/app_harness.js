@@ -49,7 +49,8 @@
 // Undo last change, {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
-// popovers in the top layer, bottom to top (a browser draws the last over the others).
+// popovers in the top layer, bottom to top (a browser draws the last over the others), and
+// `sheets` the review's drawn Word pages, each as its texts joined with "|".
 "use strict";
 
 const vm = require("node:vm");
@@ -582,6 +583,9 @@ async function main() {
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
+      sheets: [...node("review-preview").walk()]
+        .filter((n) => n.className.split(" ").includes("doc-sheet"))
+        .map((sheet) => [...sheet.walk()].filter((k) => k.textContent && k.tag !== "#text").map((k) => k.textContent).join("|")),
       frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)

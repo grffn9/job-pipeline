@@ -453,6 +453,70 @@ def test_a_pdf_that_fails_to_render_falls_back_to_the_text():
     assert shown["banner"] == ""  # said in the review, not over the page
 
 
+# --- the review's Word pages, drawn from each document's layout ---
+
+
+def word_page(*paragraphs, breaks=()):
+    """A docx_page layout: one paragraph per text, a page break before each index in breaks."""
+    blocks = []
+    for i, text in enumerate(paragraphs):
+        if i in breaks:
+            blocks.append({"kind": "break"})
+        blocks.append(
+            {"kind": "p", "align": "left", "left": 0, "right": 0, "first": 0, "before": 0,
+             "after": 0, "line": 1, "rule": "auto", "font": "Garamond", "size": 11,
+             "tabs": [{"pos": 504, "align": "right"}],
+             "marker": {"text": "•", "suffix": "tab", "font": "Garamond", "size": 11},
+             "runs": [{"text": text, "font": "Garamond", "size": 11, "bold": True},
+                      {"tab": True}, {"text": "2026", "font": "Garamond", "size": 11}]}
+        )  # fmt: skip
+    return {
+        "page": {"width": 612, "height": 792, "top": 72, "right": 72, "bottom": 72, "left": 72},
+        "tab": 36,
+        "blocks": blocks,
+    }
+
+
+def page_views(pdf=False, **page):
+    out = pdf_views() if pdf else review_views()
+    review = out["/api/review/12"]
+    resume, *rest = review["pieces"]
+    layout = word_page("Jane Doe", "Built agents at Acme.", **page)
+    out["/api/review/12"] = review | {"pieces": [resume | {"page": layout}, *rest]}
+    return out
+
+
+def test_the_review_draws_a_word_document_as_its_page():
+    shown = run_page(page_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["sheets"] == ["•|Jane Doe|2026|•|Built agents at Acme.|2026"]
+    assert shown["frames"] == []
+    assert any("Word may break a line" in s for s in shown["text"])
+
+
+def test_a_page_break_starts_a_new_sheet():
+    shown = run_page(page_views(breaks=(1,)), actions=[{"click": "review", "id": 12}])
+    assert shown["sheets"] == ["•|Jane Doe|2026", "•|Built agents at Acme.|2026"]
+
+
+def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
+    shown = run_page(page_views(pdf=True), actions=[{"click": "review", "id": 12}])
+    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["sheets"] == []
+    failed = run_page(
+        page_views(pdf=True),
+        failing={"/api/review/12/pdf/resume": "Couldn't make the PDF: Word crashed"},
+        actions=[{"click": "review", "id": 12}],
+    )
+    assert len(failed["sheets"]) == 1 and failed["frames"] == []
+    assert any("Couldn't make the PDF: Word crashed" in s for s in failed["text"])
+
+
+def test_a_piece_without_a_layout_still_shows_its_text():
+    shown = run_page(page_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["sheets"] == []
+    assert "Dear Acme," in shown["text"]
+
+
 def undo_views(runs=None, failing=False):
     """The review of #12, whose resume a revision changed (an earlier version to put back)."""
     out = review_views(runs=runs)

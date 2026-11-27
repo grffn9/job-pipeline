@@ -1145,6 +1145,73 @@ dialog::backdrop {
   overflow: hidden;
 }
 
+/* A Word document drawn as its pages (app.js drawPages): white sheets on a grey desk, in
+   the document's own fonts and sizes, scaled down to fit. */
+.review-preview.page {
+  padding: 16px;
+  background: #e6e6e6;
+  font: initial;
+}
+
+.doc-frame {
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.doc-pages {
+  width: max-content;
+  transform-origin: top left;
+}
+
+.doc-sheet {
+  box-sizing: border-box;
+  margin: 0 0 16px;
+  background: #fff;
+  color: #000;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 30%);
+  overflow-wrap: break-word;
+  text-align: left;
+}
+
+.doc-sheet:last-child {
+  margin-bottom: 0;
+}
+
+.doc-body {
+  position: relative; /* the tabs measure from the left margin */
+}
+
+.doc-p {
+  margin: 0;
+}
+
+.doc-text {
+  white-space: pre-wrap;
+}
+
+.doc-marker,
+.doc-tab {
+  display: inline-block;
+}
+
+.doc-tab {
+  width: 0;
+}
+
+.doc-table {
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.doc-table td {
+  padding: 0 5.4pt;
+  vertical-align: top;
+}
+
+.doc-table.ruled td {
+  border: 0.5pt solid #000;
+}
+
 .review-pdf {
   display: block;
   width: 100%;
