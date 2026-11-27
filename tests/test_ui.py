@@ -612,6 +612,21 @@ def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
     assert "apply_command" not in data and "database" not in data
 
 
+def test_jobs_api_ranks_by_company_size_when_the_survey_puts_it_first(site):
+    store = onboarding.Onboarding(site.onboarding)
+    store.answer("company_types", ["startup", "large"])
+    store.answer(
+        "companies",
+        [{"name": "Acme", "type": "large", "selected": True},
+         {"name": "Zeta", "type": "startup", "selected": True}],
+    )  # fmt: skip
+    order = [o["value"] for o in onboarding.step("priorities")["options"]]
+    store.answer("priorities", ["size", *(p for p in order if p != "size")])
+    jobs = call(site, "GET", "/api/jobs")[2]["jobs"]
+    assert [j["company"] for j in jobs][:2] == ["Zeta", "Zeta"]  # the startup's jobs lead
+    assert {j["company"] for j in jobs[2:]} == {"Acme"}
+
+
 def test_jobs_api_reports_a_database_problem(site):
     def broken(create=False):
         raise DBError("database disk image is malformed")
@@ -2938,6 +2953,7 @@ def test_finishing_the_survey_writes_the_prefs_and_applicant_profile(site):
             "stability",
             "culture",
             "title",
+            "size",
             "fde",
         ),  # fmt: skip
         "Climate and clean energy",
