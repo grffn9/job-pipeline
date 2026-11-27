@@ -41,8 +41,10 @@
 // `confirm` is what window.confirm answers (false unless given).
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
-// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it. `opened` lists
-// the dialogs open at the end, `links` every shown link's href.
+// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
+// Undo last change. `opened` lists the dialogs open at the end, `links` every shown link's
+// href, `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
+// popovers in the top layer, bottom to top (a browser draws the last over the others).
 "use strict";
 
 const vm = require("node:vm");
@@ -121,10 +123,32 @@ class Node {
     return { top: 100, bottom: 120, height: 20, left: 0, right: 100, width: 100 }; // every row
   }
   scrollIntoView() {}
+  // The top layer as a browser keeps it: a modal dialog or a popover goes on top when shown.
+  showModal() {
+    this.attrs.open = "";
+    topLayer.push(this);
+  }
+  close() {
+    delete this.attrs.open;
+    dropFromTop(this);
+  }
+  showPopover() {
+    if (topLayer.includes(this)) throw new Error("InvalidStateError: the popover is already showing");
+    topLayer.push(this);
+  }
+  hidePopover() {
+    dropFromTop(this);
+  }
   *walk() {
     yield this;
     for (const c of this.children) yield* c.walk();
   }
+}
+
+const topLayer = [];
+function dropFromTop(n) {
+  const at = topLayer.indexOf(n);
+  if (at >= 0) topLayer.splice(at, 1);
 }
 
 // One simple selector: tag, tag.class, tag[attr] or tag[attr="value"].
@@ -342,6 +366,8 @@ async function main() {
     } else if (action.revise !== undefined) {
       node("review-request").value = action.revise;
       node("review-form").fire("submit");
+    } else if (action === "undo") {
+      node("review-undo").fire("click");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
     } else if (action.dragRow) {
@@ -493,7 +519,9 @@ async function main() {
           .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
       ),
       cellRef: node("cell-ref").textContent,
+      reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
+      top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)

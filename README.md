@@ -150,6 +150,7 @@ uv run job-pipeline probe greenhouse board=anthropic           # test one board 
 uv run job-pipeline list --status new          # jobs best first, with ids; filter --company/--category
 uv run job-pipeline list --max-per-company 3   # only each company's best 3
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
+uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -275,6 +276,14 @@ when it has none, and a `ready` job has a **Mark applied** button next to **Revi
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.
 
+`job-pipeline update` takes the same corrections as flags, one per field the table lets you
+fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workplace`,
+`--clearance`, `--deadline`, `--materials` (`"Resume, Cover Letter (optional)"`), `--essays`,
+`--locations` (`"Boston, MA; Remote"`), `--countries` (`"US; CA"`), `--benefits`, `--culture`,
+`--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
+each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
+the same error and saves nothing, even from other flags in the same command.
+
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
@@ -293,7 +302,10 @@ minutes for answers, then goes on without them and says so in the review.
 list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
 AI to change it in your own words ("Lead with the agents project"): it revises that document
 alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
-does, and the review shows the new version. **Download for submission** downloads the pieces in
+does, and the review shows the new version. Each revision keeps the version it replaced in the
+packet's `old-revisions/` folder: **Undo last change** puts it back (and notes the undo in
+notes.md), one change at a time; a rebuild moves those versions aside with the last packet, and
+the review's zip and Download my data leave them out. **Download for submission** downloads the pieces in
 one zip, and each piece and the packet's other files (notes, posting) download on their own. The
 review links the job's apply page; nothing opens on the computer running the server. Only `new`
 jobs can be built from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`.
@@ -349,7 +361,9 @@ stay off.
 
 Because every account's runs share that login and the machine, the server runs at most
 `JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
-own account's queue and show as queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
+own account's queue and show as queued. A build waiting for the person's answers to its
+questions doesn't count: it gives its slot back meanwhile and, once answered, waits its turn
+for one again ("Waiting for a free slot"). `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
 application packets each account may start building per day; past it the page says how many
 are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
 (`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
@@ -455,9 +469,9 @@ your name, contact and education from the Profile. Each
 cover letter is written from your experiences too (the bundled `profile-cover-letter` prompt),
 picking the two or three that best fit the job (from your resume when no experiences are saved),
 and takes only its style from your cover letter upload: its layout, tone and length, never what
-it says. If you skipped the upload, a style template is drafted from your resume, fields and
-titles the first time a packet needs a letter, saved as `cover_letter.docx` beside your other
-uploads and shown on the summary, and used from then on (upload your own to replace it). An
+it says. If you skipped the upload, no style is drafted and no extra run is made: each letter
+uses the prompt's standard style (a `cover_letter.docx` an earlier version drafted for you is
+still followed as your style guide until you upload your own). An
 account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
@@ -624,7 +638,7 @@ experiences or an uploaded resume, its uploads and answers are used instead (see
 survey above). The run says which source it used, and so does each packet's `notes.md`. A
 `cover_letter_template.<ext>` among the sources is the template every cover letter follows. A packet built from the setup survey writes
 its letter with the `profile-cover-letter` prompt instead, from the experiences in its
-`setup-answers.json`, and reads the template as a style guide only; a letter prompt you name in
+`setup-answers.json`, and reads that file as a style guide only (the run's line and `notes.md` call it the cover letter style); a letter prompt you name in
 `apply.letter_prompt` still wins. That packet's essay answers (`--essays`) come from the same
 prompt's questions mode, drawing a different experience for each question where it can, or from the
 resume when no experiences are saved.

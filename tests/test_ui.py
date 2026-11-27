@@ -553,6 +553,77 @@ def test_a_scan_waits_queued_behind_another_accounts_apply_run(tmp_path):
     assert launch.calls == [["apply", "3"], ["scan", "--only", "Fidelity"]]
 
 
+def test_a_run_waiting_for_answers_frees_its_slot_for_another_accounts_run(tmp_path):
+    seen = []
+    slots = ui.Slots(1)
+    a = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "a", slots=slots, poll=0.01)
+    building = FakeLaunch(hold=True)
+    b = ui.Runs(building, tmp_path / "b", slots=slots, poll=0.01)
+    run = a.submit([3], ["apply", "3"])
+    wait_for(lambda: a.snapshot()[0]["state"] == "waiting")
+    b.submit([3], ["apply", "3"])  # another account's build starts while a waits for answers
+    wait_for(lambda: building.calls == [["apply", "3"]])
+    assert b.snapshot()[0]["state"] == "running"
+    a.answer(run["id"], 1, ["Yes", "About 2,000"])
+    wait_for(lambda: a.snapshot()[0]["step"] == "Waiting for a free slot")
+    view = a.snapshot()[0]
+    assert (view["state"], view["questions"]) == ("running", [])
+    time.sleep(0.1)
+    assert seen == []  # its agent doesn't run again until b's build gives the slot back
+    building.release.set()
+    assert a.wait_idle(10) and b.wait_idle(10)
+    assert seen == [["Yes", "About 2,000"]]
+    assert a.snapshot()[0]["state"] == "done"
+
+
+def test_an_answered_run_takes_a_slot_behind_runs_already_waiting_for_one(tmp_path):
+    order = []
+    slots = ui.Slots(1)
+
+    def asks_then_goes_on(folder):
+        from job_pipeline import progress
+
+        files = progress.FileProgress(folder, poll=0.01)
+        files.ask(3, "resume", ["Did you lead it?"])
+        order.append("a goes on")
+
+    a = ui.Runs(FakeLaunch(during=asks_then_goes_on), tmp_path / "a", slots=slots, poll=0.01)
+    building = FakeLaunch(hold=True)
+    b = ui.Runs(building, tmp_path / "b", slots=slots, poll=0.01)
+    c = ui.Runs(FakeLaunch(during=lambda _: order.append("c")), tmp_path / "c", slots=slots)
+    run = a.submit([3], ["apply", "3"])
+    wait_for(lambda: a.snapshot()[0]["state"] == "waiting")
+    b.submit([3], ["apply", "3"])
+    wait_for(lambda: building.calls)
+    c.submit([3], ["apply", "3"])  # queued for the slot b holds
+    time.sleep(0.1)
+    a.answer(run["id"], 1, ["Yes"])
+    wait_for(lambda: a.snapshot()[0]["step"] == "Waiting for a free slot")
+    time.sleep(0.1)
+    building.release.set()
+    assert a.wait_idle(10) and b.wait_idle(10) and c.wait_idle(10)
+    assert order == ["c", "a goes on"]
+
+
+def test_a_slot_wait_given_up_lets_the_next_in_line_go():
+    slots = ui.Slots(1)
+    slots.acquire()
+    give_up = threading.Event()
+    got = []
+    first = threading.Thread(target=lambda: got.append(slots.acquire(give_up)))
+    first.start()
+    time.sleep(0.05)
+    second = threading.Thread(target=lambda: got.append(slots.acquire()))
+    second.start()
+    give_up.set()  # its process ended while it waited
+    first.join(5)
+    assert got == [False]
+    slots.release()
+    second.join(5)
+    assert got == [False, True]
+    slots.release()
+
+
 def test_slots_must_allow_at_least_one_run():
     with pytest.raises(ValueError):
         ui.Slots(0)
@@ -1171,6 +1242,7 @@ JOB_ROUTES = [
     ("GET", "/api/review/4", None),
     ("GET", "/api/review/4/packet.zip", None),
     ("POST", "/api/review/revise", {"id": 4, "piece": "resume", "request": "Shorter"}),
+    ("POST", "/api/review/undo", {"id": 4, "piece": "resume"}),
     ("GET", "/api/companies", None),
     ("POST", "/api/companies/add", {"name": "Globex"}),
     ("POST", "/api/companies/select", {"name": "Fidelity", "selected": False}),
@@ -1860,11 +1932,11 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     ]
     assert data["pieces"] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
-         "text": "Jane Doe\nBuilt agents at Acme."},
+         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
-         "text": "Dear Acme,\nI want to [why]."},
+         "text": "Dear Acme,\nI want to [why].", "undo": False},
         {"piece": "answers", "label": "Essay answers", "file": "answers.md",
-         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n"},
+         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False},
     ]  # fmt: skip
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
@@ -1949,6 +2021,79 @@ def test_only_a_piece_the_packet_has_can_be_revised(site):
                 {"id": site.ids.ready, "piece": "resume", "request": "x"})[0] == 403  # fmt: skip
 
 
+def revised(site, piece="resume"):
+    """The ready job's packet after one revision of piece: the version it replaced is kept."""
+    from test_apply_build import write_docx
+
+    folder = packet(site)
+    kept = folder / apply.REVISIONS
+    kept.mkdir()
+    write_docx(kept / f"1-{apply.piece_file(folder.name, piece)}", ["Jane Doe", "Before."])
+    return folder
+
+
+def test_the_review_offers_to_undo_a_piece_with_an_earlier_version(site):
+    revised(site)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["undo"]) for p in data["pieces"]] == [
+        ("resume", True), ("letter", False), ("answers", False)
+    ]  # fmt: skip
+    assert not [f for f in data["files"] if "revisions" in f or f.startswith("1-")]
+
+
+def test_the_review_zip_and_downloads_leave_earlier_versions_out(site):
+    import io
+    import zipfile
+    from urllib.parse import quote
+
+    revised(site)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", f"/api/review/{site.ids.ready}/packet.zip",
+                 headers={"Host": f"127.0.0.1:{site.port}"})  # fmt: skip
+    body = conn.getresponse().read()
+    conn.close()
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        assert not [n for n in z.namelist() if "revisions" in n]
+    name = quote("old-revisions/1-4_Acme_AI_Resume.docx", safe="")
+    assert call(site, "GET", f"/api/packet/{site.ids.ready}/{name}")[0] == 404
+
+
+def test_undo_puts_the_earlier_version_back(site):
+    folder = revised(site)
+    status, _, data = post(site, "/api/review/undo", {"id": site.ids.ready, "piece": "resume"})
+    assert (status, data) == (200, {"undone": "resume", "flags": []})
+    assert apply.docx_text(folder / "4_Acme_AI_Resume.docx") == "Jane Doe\nBefore."
+    assert "resume: undid the last change" in (folder / "notes.md").read_text(encoding="utf-8")
+    review = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert review["pieces"][0]["undo"] is False
+    assert site.launch.calls == []  # put back on the spot: no run, no AI
+
+
+def test_undo_needs_an_earlier_version(site):
+    packet(site)
+    status, _, data = post(site, "/api/review/undo", {"id": site.ids.ready, "piece": "resume"})
+    assert status == 409 and "no earlier resume" in data["error"]
+    assert server_paths(data, site.tmp_path) == []
+    assert post(site, "/api/review/undo", {"id": site.ids.ml, "piece": "resume"})[0] == 409
+
+
+@pytest.mark.parametrize("body", [{"id": 4, "piece": "photo"}, {"id": 4}, {"piece": "resume"}])
+def test_undo_needs_a_job_and_a_piece(site, body):
+    revised(site)
+    body = {**body, "id": site.ids.ready} if "id" in body else body
+    assert post(site, "/api/review/undo", body)[0] == 400
+
+
+def test_undo_waits_while_a_run_works_on_the_packet(site, monkeypatch):
+    folder = revised(site)
+    monkeypatch.setattr(site.ws.runs, "active_ids", lambda: {site.ids.ready})
+    status, _, data = post(site, "/api/review/undo", {"id": site.ids.ready, "piece": "resume"})
+    assert status == 409 and "working on" in data["error"]
+    assert apply.docx_text(folder / "4_Acme_AI_Resume.docx") == "Jane Doe\nBuilt agents at Acme."
+    body = {"id": site.ids.ready, "piece": "resume"}
+    assert call(site, "POST", "/api/review/undo", body)[0] == 403  # no page token
+
+
 # --- the account's own data, to take away ---
 
 
@@ -2006,6 +2151,14 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
     assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
+
+
+def test_the_data_export_takes_only_a_packets_current_files(site):
+    revised(site)
+    _, _, files = export(site)
+    packets = sorted(n for n in files if n.startswith("packets/"))
+    assert "packets/4_Acme_AI/4_Acme_AI_Resume.docx" in packets
+    assert not [n for n in packets if "revisions" in n]
 
 
 def test_a_new_account_has_nothing_to_download_and_gets_no_database(new_site):

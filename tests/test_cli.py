@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, llm, onboarding, router
+from job_pipeline import cli, edits, llm, onboarding, router
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
 from job_pipeline.match import Target
@@ -2001,3 +2001,64 @@ def test_secret_key_prints_a_new_key_for_own_ai_keys(capsys):
     accounts.Credential(Path("."), key)  # a valid secret
     assert cli.main(["secret-key"]) == 0
     assert capsys.readouterr().out.strip() != key
+
+
+# --- update: correcting what a scan got wrong ---
+
+
+def test_update_corrects_scanned_fields(tmp_path):
+    path = make_db(tmp_path)
+    argv = [
+        "--title", "Applied ML Engineer",
+        "--company", "Acme Labs",
+        "--url", "https://acme.example/jobs/9",
+        "--pay", "$120k-$150k/year",
+        "--materials", "Resume, Cover Letter (optional)",
+        "--deadline", "2026-12-01",
+        "--workplace", "remote",
+        "--locations", "Boston, MA; Remote",
+        "--countries", "us; ca",
+        "--mission", "4",
+        "--balance", "-1",
+        "--culture", "",
+        "--learned-via", "a friend",
+    ]  # fmt: skip
+    assert update(path, 1, *argv) == 0
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert row["title"] == "Applied ML Engineer"
+    assert row["company"] == "Acme Labs"
+    assert row["url"] == "https://acme.example/jobs/9"
+    assert row["pay"]["basis"] == "manual" and row["pay"]["min"] == 120000
+    assert row["materials"] == "Resume, Cover Letter (optional)"
+    assert row["deadline"] == "2026-12-01"
+    assert row["workplace"] == "remote"
+    assert row["locations"] == ["Boston, MA", "Remote"]
+    assert row["countries"] == ["US", "CA"]
+    assert row["mission"] == 4 and row["balance"] == -1
+    assert row["learned_via"] == "a friend"
+    assert {"title", "company", "pay", "mission"} <= set(row["edited"])
+
+
+def test_update_prints_the_edit_error_and_saves_nothing(tmp_path, capsys):
+    path = make_db(tmp_path)
+    capsys.readouterr()
+    assert update(path, 1, "--status", "applied", "--mission", "9") == 2
+    out = capsys.readouterr().out
+    assert "Mission must be from 0 to 5, not 9" in out
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert row["status"] == "new" and row["mission"] == 0
+
+    assert update(path, 1, "--title", "  ") == 2
+    assert "Title can't be blank" in capsys.readouterr().out
+    assert update(path, 1, "--deadline", "someday") == 2
+    assert "Not a date for deadline" in capsys.readouterr().out
+
+
+def test_update_help_lists_the_correction_flags(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["update", "--help"])
+    help_text = capsys.readouterr().out
+    for key in edits.FIELDS:
+        assert "--" + key.replace("_", "-") in help_text

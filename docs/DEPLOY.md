@@ -120,7 +120,8 @@ classifier and the survey's drafts: comma-separated emails, or `*` for everyone 
 is the compose file's default. Everyone's AI use then counts against that one login's plan. To
 limit it, set a list in `.env`; anyone not on it scans with the regex prefilter only and can't
 start Apply. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
-once across every account; the rest wait, queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
+once across every account; the rest wait, queued (a build waiting for its questions' answers
+gives its slot back meanwhile). `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
 account's application packets per day (unset: no cap). Every run's start, end, account and exit
 code are appended to `/data/runs/ai-usage.jsonl`.
 

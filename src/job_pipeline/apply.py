@@ -11,7 +11,8 @@ and parse the agent's reply.
 A build the ui started reports each step through Options.progress, and its agent may ask the
 person the questions its prompt calls for: it saves them in QUESTIONS_FILE instead of the
 document, the person answers them on the page, and the agent runs again with the answers.
-`revise` changes one document of a built packet as the person asks, from the page's review.
+`revise` changes one document of a built packet as the person asks, from the page's review,
+keeping the version it replaced in REVISIONS, and `undo` puts that version back.
 """
 
 from __future__ import annotations
@@ -317,8 +318,8 @@ def run_note(
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
-    "questions" kind runs the letter prompt in questions mode on the form's essay questions,
-    and "template" drafts the applicant's reusable cover letter template with it. A letter
+    "questions" kind runs the letter prompt in questions mode on the form's essay questions.
+    A letter
     run follows letter_template, the applicant's template in the packet, when given; with
     style_only (a survey's upload) it takes only that letter's style, never its content.
     `pages` makes it a fitting run: the document is saved already and renders to that many
@@ -405,15 +406,6 @@ def run_note(
                     f"Follow the applicant's cover letter template `{letter_template}`: keep its "
                     "layout, structure and voice, and write this job's letter in it."
                 )
-        elif kind == "template":
-            points.append(
-                "Write in template mode: draft the applicant's reusable cover letter template, "
-                "not a letter for this job. Build it from the resume sources in resume/ and the "
-                "fields and job titles in resume/setup-answers.json, with bracketed placeholders "
-                "such as [Company], [Role] and [why this company] wherever a letter needs a "
-                "job's specifics. Don't draw on job_description.md: job-pipeline keeps this "
-                "template for every later letter."
-            )
         points.append(
             "Never answer or fill in the job's application-form questions (work authorization, "
             "sponsorship, demographics/EEO, attestations); the applicant does that."
@@ -628,8 +620,10 @@ RESUME_COPY = "resume"
 WORK = ".work"
 SURVEY_VAR = "JOB_PIPELINE_ONBOARDING"  # the setup survey's folder, for its templates
 LETTER_TEMPLATE = onboarding.LETTER_TEMPLATE  # + its extension: the letter template in resume/
-TEMPLATE_DRAFT = f"{WORK}/{LETTER_TEMPLATE}.docx"  # where a template run saves the draft
 NOTES = "notes.md"
+# The versions revisions replaced, as <n>-<file> (n counting up), for the review's undo: a
+# folder, so the review, its zip and the data export (top-level files only) leave them out.
+REVISIONS = "old-revisions"
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
 QUESTIONS_FILE = f"{WORK}/questions.json"  # where a run that can ask saves its questions
@@ -698,11 +692,11 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
         template = letter.get("name") or letter.get("file")
     elif "cover_letter" not in answers:
         template = "none"
-    elif survey.needs_letter_draft():
-        template = "drafted for you with the first letter"
-    else:
+    elif survey.letter_drafted():  # drafted by a build before Setup stopped drafting one
         template = f"drafted for you ({onboarding.LETTER_DRAFT})"
-    return f"Resume sources: {source}; cover letter template: {template} — {survey.folder}"
+    else:
+        template = "the standard style"
+    return f"Resume sources: {source}; cover letter style: {template} — {survey.folder}"
 
 
 PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
@@ -805,7 +799,6 @@ _KINDS = {
     "resume": "resume",
     "letter": "cover letter",
     "questions": "essay answers",
-    "template": "cover letter template",
     "answers": "essay answers",  # answers.md, edited only by a revision
 }
 # What the page says each step of a build is doing.
@@ -813,7 +806,6 @@ _STEPS = {
     "resume": "Tailoring your resume",
     "letter": "Writing your cover letter",
     "questions": "Drafting your essay answers",
-    "template": "Drafting your cover letter template",
 }
 
 
@@ -991,6 +983,110 @@ def piece_file(packet: str, piece: str) -> str:
     }[piece]
 
 
+def _packet_folder(row: dict, applications: Path) -> Path | None:
+    """The job's packet folder, or None when it has none: its name is a plain folder name."""
+    name = str(row.get("packet") or "")
+    folder = applications / name if name and Path(name).name == name != ".." else None
+    return folder if folder is not None and folder.is_dir() else None
+
+
+def _claim(lock: Path) -> str:
+    """Create a packet's .lock, so no other run works on it meanwhile: "" once it is held, else
+    why not, for the person."""
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return "another job-pipeline run is working on this packet: try again soon"
+    except OSError as e:
+        return f"couldn't create {lock}: {e}"
+    return ""
+
+
+_VERSION_RE = re.compile(r"(\d+)-(.+)")
+
+
+def _versions(folder: Path) -> list[tuple[int, Path]]:
+    """The versions kept in a packet's REVISIONS folder: (n, path), plain files only."""
+    kept = folder / REVISIONS
+    if not kept.is_dir() or kept.is_symlink():
+        return []
+    return [
+        (int(m[1]), p)
+        for p in kept.iterdir()
+        if (m := _VERSION_RE.fullmatch(p.name)) and p.is_file() and not p.is_symlink()
+    ]
+
+
+def earlier_version(folder: Path, piece: str) -> Path | None:
+    """The version of piece (REVISABLE) that its last revision in this packet folder replaced,
+    which undo puts back; None when there is none."""
+    file = piece_file(folder.name, piece)
+    found = [(n, p) for n, p in _versions(folder) if p.name == f"{n}-{file}"]
+    return max(found)[1] if found else None
+
+
+def _keep_version(folder: Path, file: str, source: Path) -> None:
+    """Move source, the version of file a revision replaced, into REVISIONS as the newest."""
+    n = max((n for n, _ in _versions(folder)), default=0) + 1
+    (folder / REVISIONS).mkdir(exist_ok=True)
+    os.replace(source, folder / REVISIONS / f"{n}-{file}")
+
+
+def _add_revisions(folder: Path, row: dict, lines: list[str]) -> None:
+    """Add lines to the packet's notes.md, under its Revisions list."""
+    path = folder / NOTES
+    try:
+        text = path.read_text(encoding="utf-8").rstrip()
+    except (OSError, ValueError):
+        text = f"# {row['title']} at {row['company']}"
+    if "\n## Revisions\n" not in f"\n{text}\n":
+        text += "\n\n## Revisions\n"
+    path.write_text(text + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+
+
+def undo(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
+    """Put back the version of one piece of a job's built packet that its last revision
+    replaced, from the page's review, and note the undo in notes.md; each undo steps back one
+    more revision. Outcome "undone", or "failed" with why (the packet is then as it was)."""
+    out = Outcome(row["id"], "failed")
+    if piece not in REVISABLE:
+        out.message = "pick the resume, letter or answers to undo"
+        return out
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to undo a change in"
+        return out
+    out.packet = folder.name
+    label, file = REVISABLE[piece], piece_file(folder.name, piece)
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.message = why
+        return out
+    try:
+        earlier = earlier_version(folder, piece)
+        if earlier is None:
+            out.message = f"there's no earlier {label} to go back to"
+            return out
+        try:
+            os.replace(earlier, folder / file)
+        except OSError:
+            out.message = f"couldn't put the earlier {label} back (is {file} open in Word?)"
+            return out
+        day = (today or date.today()).isoformat()
+        try:
+            _add_revisions(folder, row, [f"- {day} {piece}: undid the last change"])
+        except OSError:
+            out.flags.append(f"couldn't note the undo in {NOTES}")
+        try:
+            (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
+        except OSError:
+            pass
+    finally:
+        lock.unlink(missing_ok=True)
+    out.status, out.files = "undone", [file]
+    return out
+
+
 def revise(
     db: JobDB,
     row: dict,
@@ -1018,12 +1114,11 @@ def revise(
     if not request:
         out.message = "say what to change"
         return out
-    name = str(row.get("packet") or "")
-    folder = applications / name if name and Path(name).name == name != ".." else None
-    if folder is None or not folder.is_dir():
+    folder = _packet_folder(row, applications)
+    if folder is None:
         out.message = f"#{row['id']} has no packet to revise: build it first"
         return out
-    out.packet = name
+    name = out.packet = folder.name
     file = piece_file(name, piece)
     if not (folder / file).is_file():
         out.message = f"the packet has no {REVISABLE[piece]} to revise"
@@ -1042,13 +1137,8 @@ def revise(
         survey=survey,
     )
     lock = folder / LOCK
-    try:
-        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-    except FileExistsError:
-        out.message = "another job-pipeline run is working on this packet: try again soon"
-        return out
-    except OSError as e:
-        out.message = f"couldn't create {lock}: {e}"
+    if why := _claim(lock):
+        out.message = why
         return out
     try:
         out = job.revise(piece, file, request)
@@ -1157,6 +1247,12 @@ class _Job:
         )
         if whole and (self.folder / NESTED).is_dir():  # else a quick retry could lift it
             items.append(self.folder / NESTED)
+        # The versions revisions replaced go aside with the documents they were versions of,
+        # so an undo never reaches back past this build: with --essays-only, answers.md's only.
+        if whole and (self.folder / REVISIONS).is_dir():
+            items.append(self.folder / REVISIONS)
+        elif not whole:
+            items += sorted(p for n, p in _versions(self.folder) if p.name == f"{n}-{ANSWERS}")
         if not items:
             return
         numbers = (int(m[1]) for p in self.folder.iterdir() if (m := _OLD_RE.fullmatch(p.name)))
@@ -1246,8 +1342,6 @@ class _Job:
             self._copy_resume()
             self._make("resume", resume_prompt(self.prefs, self.survey), resume)
             if want:
-                if self.survey and not self.letter_template and self.survey.needs_letter_draft():
-                    self._draft_letter_template()
                 self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
         if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
@@ -1367,33 +1461,6 @@ class _Job:
         found = sorted(p for p in dest.glob(f"{LETTER_TEMPLATE}.*") if p.is_file())
         if found:
             self.letter_template = f"{RESUME_COPY}/{found[0].name}"
-
-    def _draft_letter_template(self) -> None:
-        """Draft the cover letter template the person asked Setup to write, from their
-        resume and the survey's fields and titles, and keep it in the survey for every later
-        letter. One the agent didn't save is flagged, and the letter is written without it."""
-        path = self.folder / TEMPLATE_DRAFT
-        path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
-        self._step(_STEPS["template"])
-        self._run("template", self.prefs.letter_prompt, TEMPLATE_DRAFT)
-        try:
-            docx_text(path)
-            data = path.read_bytes()
-        except (OSError, ValueError):
-            self.flags.append(
-                "the cover letter template Setup offered to write wasn't drafted (the agent "
-                f"didn't save a readable {TEMPLATE_DRAFT}): this letter follows no template, "
-                "and the next one tries again"
-            )
-            return
-        kept = self.survey.save_letter_draft(data) if self.survey else False
-        shutil.copyfile(path, self.folder / RESUME_COPY / path.name)
-        self.letter_template = f"{RESUME_COPY}/{path.name}"
-        if kept:
-            self.flags.append(
-                "your cover letter template was drafted from your resume and saved in Setup "
-                f"as {onboarding.LETTER_DRAFT}: every letter follows it, so check it there"
-            )
 
     def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> None:
         """Run the agent for one document, then check it saved a readable .docx this run, so a
@@ -1669,8 +1736,8 @@ class _Job:
     def revise(self, piece: str, file: str, request: str) -> Outcome:
         """Change file, the packet's piece, as the applicant asked: run its prompt on it in
         revise mode, check what it saved as a build does (a readable document, held to one
-        page; answers.md's lengths counted again) and note the revision in notes.md. A
-        revision that fails puts the file back as it was."""
+        page; answers.md's lengths counted again), keep the version it replaced for undo and
+        note the revision in notes.md. A revision that fails puts the file back as it was."""
         label = REVISABLE[piece]
         self._step(f"Revising your {label}")
         path = self.folder / file
@@ -1702,6 +1769,7 @@ class _Job:
                     self.flags.append(flag)
                 text = self._final_text(file)
             self._review([(kind, file, text)])
+            _keep_version(self.folder, file, before)
             self._note_revision(piece, request)
         except BaseException:
             try:
@@ -1715,16 +1783,8 @@ class _Job:
 
     def _note_revision(self, piece: str, request: str) -> None:
         """Add the revision, and what it flagged, to notes.md's Revisions list."""
-        path = self.folder / NOTES
-        try:
-            text = path.read_text(encoding="utf-8").rstrip()
-        except (OSError, ValueError):
-            text = f"# {self.row['title']} at {self.row['company']}"
-        if "\n## Revisions\n" not in f"\n{text}\n":
-            text += "\n\n## Revisions\n"
         lines = [f"- {self.today.isoformat()} {piece}: {_line(request)}"]
-        lines += [f"  - {f}" for f in self.flags]
-        path.write_text(text + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
 
     def _final_text(self, output: str) -> str:
         """A document's text once every run is done: the letter run can delete or rewrite the
