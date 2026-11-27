@@ -642,6 +642,71 @@ def test_an_answered_run_takes_a_slot_behind_runs_already_waiting_for_one(tmp_pa
     assert order == ["c", "a goes on"]
 
 
+def slot_file(folder):
+    return json.loads((folder / "slot.json").read_text(encoding="utf-8"))
+
+
+def test_a_lent_slot_beats_until_the_run_ends(tmp_path):
+    lent = ui._Lent(None, tmp_path, poll=0.01, beat=0.01)
+    seen = slot_file(tmp_path)["beat"]
+    wait_for(lambda: slot_file(tmp_path)["beat"] >= seen + 3)
+    lent.end()
+    stopped = slot_file(tmp_path)["beat"]
+    time.sleep(0.1)
+    assert slot_file(tmp_path)["beat"] == stopped
+
+
+def test_a_run_queued_for_a_busy_slot_keeps_beating_and_its_grant_survives_the_beats(tmp_path):
+    from job_pipeline import progress
+
+    slots = ui.Slots(1)
+    slots.acquire()  # the run's own
+    lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.01)
+    progress._write(tmp_path / progress.STATUS, {"state": "waiting", "ask": 1})
+    wait_for(lambda: not lent.held)
+    slots.acquire()  # another run takes the slot the waiting run gave back
+    progress._write(tmp_path / progress.STATUS, {"state": "slot", "ask": 1})
+    time.sleep(0.1)  # queued behind the other run: acquire is blocking
+    first = slot_file(tmp_path)
+    assert first["grant"] == 0
+    wait_for(lambda: slot_file(tmp_path)["beat"] >= first["beat"] + 3)
+    slots.release()  # the other run ended
+    wait_for(lambda: slot_file(tmp_path)["grant"] == 1)
+    after = slot_file(tmp_path)["beat"]
+    wait_for(lambda: slot_file(tmp_path)["beat"] > after)
+    assert slot_file(tmp_path)["grant"] == 1
+    lent.end()
+
+
+def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_stops(tmp_path):
+    from job_pipeline import progress
+
+    slots = ui.Slots(1)
+    slots.acquire()  # the run's own
+    lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.02)
+    files = progress.FileProgress(tmp_path, poll=0.01, beat_wait=0.5)
+    got = {}
+
+    def ask():
+        try:
+            got["answers"] = files.ask(3, "resume", ["Did you lead it?"])
+        except progress.ServerGone:
+            got["gone"] = True
+
+    worker = threading.Thread(target=ask)
+    worker.start()
+    wait_for(lambda: progress.read(tmp_path).get("state") == "waiting")
+    wait_for(lambda: not lent.held)
+    slots.acquire()  # another run takes the slot, so no grant comes
+    progress.answer(tmp_path, 1, ["Yes"])
+    wait_for(lambda: progress.read(tmp_path).get("state") == "slot")
+    time.sleep(1.0)  # twice the beat wait, with the server alive
+    assert worker.is_alive() and not got
+    lent.end()  # the server stops
+    worker.join(10)
+    assert got == {"gone": True}
+
+
 def test_a_slot_wait_given_up_lets_the_next_in_line_go():
     slots = ui.Slots(1)
     slots.acquire()

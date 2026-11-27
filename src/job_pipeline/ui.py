@@ -440,18 +440,42 @@ class _Lent:
     """A Runs run's server slot, lent out while its process waits for the person's answers
     (progress.py): it watches the run's progress folder every poll seconds, frees the slot when
     the run shows "waiting", and once the run wants one again ("slot") takes a turn for it
-    behind the runs already waiting and grants it. Without slots it grants at once."""
+    behind the runs already waiting and grants it. Without slots it grants at once.
 
-    def __init__(self, slots: Slots | None, folder: Path, poll: float):
+    A second thread counts up a beat in the run's slot file every beat seconds, also while the
+    watcher is queued for a slot: a run waiting for its grant that sees no new beat knows this
+    server stopped."""
+
+    def __init__(
+        self, slots: Slots | None, folder: Path, poll: float, beat: float = progress.BEAT_EVERY
+    ):
         self.slots = slots
         self.folder = folder
         self.poll = poll
+        self.beat = beat
         self.held = slots is not None  # the run starts holding the slot it waited for
         self.granted = 0
+        self._beats = 0
+        self._publish = threading.Lock()  # the slot file has these two threads as writers
         self._done = threading.Event()
         progress.lend(folder)
         self._watcher = threading.Thread(target=self._watch, name="ui-run-slot", daemon=True)
+        self._beater = threading.Thread(target=self._beat, name="ui-run-beat", daemon=True)
         self._watcher.start()
+        self._beater.start()
+
+    def _write(self, granted: int, beats: int) -> None:
+        progress.grant(self.folder, granted, beats)
+
+    def _beat(self) -> None:
+        while not self._done.wait(self.beat):
+            with self._publish:
+                try:
+                    self._write(self.granted, self._beats + 1)
+                except OSError:  # the next beat tries again
+                    logging.getLogger(__name__).warning("couldn't write a run's heartbeat")
+                    continue
+                self._beats += 1
 
     def _watch(self) -> None:
         while not self._done.wait(self.poll):
@@ -465,17 +489,19 @@ class _Lent:
                     if not self.slots.acquire(give_up=self._done):
                         return
                     self.held = True
-                try:
-                    progress.grant(self.folder, ask)
-                except OSError:  # tried again at the next poll
-                    logging.getLogger(__name__).warning("couldn't grant a run its slot")
-                    continue
-                self.granted = ask
+                with self._publish:
+                    try:
+                        self._write(ask, self._beats)
+                    except OSError:  # tried again at the next poll
+                        logging.getLogger(__name__).warning("couldn't grant a run its slot")
+                        continue
+                    self.granted = ask
 
     def end(self) -> None:
         """The run's process ended: stop watching and give back the slot if it holds one."""
         self._done.set()
         self._watcher.join()
+        self._beater.join()
         if self.held:
             self.slots.release()
             self.held = False
@@ -572,12 +598,14 @@ class Runs:
         slots: Slots | None = None,
         usage: Usage | None = None,
         poll: float = 0.5,
+        beat: float = progress.BEAT_EVERY,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self.slots = slots
         self.usage = usage
         self.poll = poll  # seconds between looks at a running run's progress, for its slot
+        self.beat = beat  # seconds between its heartbeats to a run lent its slot
         self._lock = threading.Condition()
         self._runs: list[dict] = []
         self._queue: queue.Queue[dict] = queue.Queue()
@@ -670,7 +698,7 @@ class Runs:
         code, error, lent = None, "", None
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
-            lent = _Lent(self.slots, folder, self.poll)
+            lent = _Lent(self.slots, folder, self.poll, self.beat)
             code = self._launch([*run["args"], "--progress", str(folder)], log)
         except Exception:  # noqa: BLE001 - the server keeps going; the reason goes to its log
             logging.getLogger(__name__).exception("couldn't start %s run %s", what, run["id"])
