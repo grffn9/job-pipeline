@@ -6,7 +6,7 @@ import pytest
 from job_pipeline import prompts
 from job_pipeline.prompts import Argument, PromptError, find, load, render
 
-BUNDLED = ("cover-letter", "profile-resume", "tailor-resume")
+BUNDLED = ("cover-letter", "profile-cover-letter", "profile-resume", "tailor-resume")
 
 
 def write(folder, name, text, bom=False):
@@ -226,3 +226,14 @@ def test_the_bundled_letter_prompt_has_a_questions_mode_for_apply_essays():
     letter = render(prompts.bundled_prompts()["cover-letter"])
     assert "## Questions mode" in letter
     assert "word or character limit" in letter and "placeholder" in letter
+
+
+def test_the_profile_letter_prompt_writes_from_experiences_with_the_upload_as_style_only():
+    letter = render(prompts.bundled_prompts()["profile-cover-letter"], {"name": "X"})
+    assert "resume/setup-answers.json" in letter and '"experiences"' in letter
+    assert "two or three experiences" in letter  # chosen for this job, not all of them
+    assert "style guide" in letter and "layout, tone and length" in letter
+    assert "standard style" in letter  # with no upload
+    assert "No experiences saved" in letter  # falls back to writing from the resume
+    assert "_Cover_Letter.docx" in letter
+    assert "## Questions mode" not in letter  # essays stay with the cover-letter prompt
