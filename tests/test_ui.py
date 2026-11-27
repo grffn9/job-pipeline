@@ -219,9 +219,9 @@ def test_columns_cover_every_property_a_row_has(jobs):
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
     not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
-    # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials)
-    # and every place the job lists (Location in full).
-    within = {"filtered", "essays", "where_all"}
+    # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials),
+    # every place the job lists (Location in full), and which fields were corrected by hand.
+    within = {"filtered", "essays", "where_all", "edited"}
     assert set(keys) == set(row) - not_shown - sort_only - within
     assert all(c["label"] for c in ui.COLUMNS)
 
@@ -1388,6 +1388,7 @@ JOB_ROUTES = [
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
     ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/jobs/remove", {"id": 1}),
+    ("POST", "/api/jobs/unmark", {"id": 1, "fields": ["pay"]}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
@@ -1658,7 +1659,8 @@ def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
     assert job["materials"] == "Resume, Writing Sample, Transcript"
     assert job["effort"] == 3  # worked out again from the new materials
     assert job["pay"] == ""
-    assert "edited" not in job and "title_key" not in job
+    assert job["edited"] == ["title", "materials", "pay", "locations"]
+    assert "title_key" not in job
     # The whole table, ranked again, so every row's rank follows the change.
     assert {r["id"] for r in data["jobs"]} == set(vars(site.ids).values())
     assert next(r for r in data["jobs"] if r["id"] == ml) == job
@@ -1701,6 +1703,49 @@ def test_the_days_first_edit_backs_up_the_database(site):
     (backup,) = folder.glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
+
+
+def test_unmarking_a_corrected_field_removes_it_from_edited_and_backs_up_db(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    ml = site.ids.ml
+    assert post(site, "/api/update", {"id": ml, "pay": "", "benefits": "3"})[0] == 200
+    status, _, data = post(site, "/api/jobs/unmark", {"id": ml, "fields": ["pay"]})
+    assert status == 200 and data["id"] == ml
+    assert data["job"]["edited"] == ["benefits"]
+    assert next(r for r in data["jobs"] if r["id"] == ml) == data["job"]
+    assert stored(site, ml)["edited"] == ["benefits"]
+    assert stored(site, ml)["pay"] is None  # current value stays until the next scan supplies it
+    assert list(folder.glob("jobs-*.db"))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        "x",
+        {"fields": ["pay"]},
+        {"id": "1", "fields": ["pay"]},
+        {"id": True, "fields": ["pay"]},
+        {"id": 1},
+        {"id": 1, "fields": "pay"},
+        {"id": 1, "fields": []},
+        {"id": 1, "fields": [""]},
+        {"id": 1, "fields": [123]},
+        {"id": 1, "fields": ["notes"]},
+        {"id": 1, "fields": ["scan_date"]},
+    ],
+)
+def test_unmark_refuses_bad_requests(site, body):
+    status, _, data = post(site, "/api/jobs/unmark", body)
+    assert status == 400 and data["error"]
+
+
+def test_unmark_missing_job_and_auth_checks(site):
+    assert post(site, "/api/jobs/unmark", {"id": 999, "fields": ["pay"]})[0] == 404
+    body = {"id": site.ids.ml, "fields": ["pay"]}
+    assert call(site, "POST", "/api/jobs/unmark", body)[0] == 403
+    assert post(site, "/api/jobs/unmark", body, Origin="https://evil.example")[0] == 403
 
 
 # --- the order the person drags the rows into (/api/order) ---
@@ -4918,6 +4963,31 @@ def test_a_reload_that_drops_the_job_being_edited_closes_its_editor(site, browse
     page.wait_for_selector(f"#grid tr[data-id='{site.ids.ml}']", state="detached")
     assert page.locator("#grid input.cell-edit").count() == 0
     assert page.is_hidden("#banner")
+
+
+def test_corrected_cell_is_marked_and_can_be_reset_for_scans_in_browser(site, browser):
+    page = jobs_page(site, browser)
+    cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-pay"
+    page.dblclick(cell)
+    page.fill(f"{cell} input", "")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"{cell}.corrected")
+    assert page.get_attribute(cell, "title") == "Corrected by you"
+    assert stored(site, site.ids.ml)["edited"] == ["pay"]
+
+    page.reload()
+    page.wait_for_selector(f"{cell}.corrected")
+    page.click(cell)
+    page.wait_for_selector("#cell-reset:not([hidden])")
+    assert page.inner_text("#cell-reset") == "Let scans update this again"
+
+    page.click(cell, button="right")
+    page.wait_for_selector("#cell-menu:not([hidden])")
+    page.click("#cell-menu [role=menuitem]:text-is('Let scans update this again')")
+    page.wait_for_selector("#cell-menu", state="hidden")
+    page.wait_for_selector(f"{cell}:not(.corrected)")
+    assert page.is_hidden("#cell-reset")
+    assert stored(site, site.ids.ml)["edited"] == []
 
 
 def test_mark_applied_records_today_and_the_button_goes(site, browser):

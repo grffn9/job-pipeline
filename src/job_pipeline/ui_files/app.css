@@ -546,6 +546,14 @@ main {
   user-select: text;
 }
 
+.cell-reset {
+  flex: none;
+  margin: 0 8px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .grid-wrap {
   flex: 1;
   min-height: 0;
@@ -844,6 +852,27 @@ main {
 /* Cells you track or correct: double-click or Enter edits them in place. */
 .grid td.editable {
   cursor: text;
+}
+
+/* Cells corrected by hand: a small top-right marker (scans leave them alone until reset). */
+.grid td.corrected {
+  position: relative;
+}
+
+.grid td.corrected::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 0;
+  height: 0;
+  border-top: 6px solid var(--accent);
+  border-left: 6px solid transparent;
+  pointer-events: none;
+}
+
+.grid td.corrected:has(.cell-edit, .cell-select, .multi-edit)::after {
+  display: none;
 }
 
 .grid td .cell-edit {
