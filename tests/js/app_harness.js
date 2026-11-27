@@ -7,10 +7,16 @@
 // and press Apply to selected), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
-// selecting it and pressing Enter, type value, press the key). Prints {banner, text, confirms,
-// calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
-// order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
-// editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
+// selecting it and pressing Enter, type value, press the key), {drag: id, onto: id, half: "top"
+// | "bottom", shift} (drag that row by its number onto the top or bottom half of another row,
+// holding Shift as it drops), {key, alt, id} (select that row's first cell and press the key,
+// with Alt), {sort: column label} (click that column's header), {check: element id} (tick that
+// checkbox) or {press: element id} (click that toolbar button). Prints {banner, text, confirms,
+// calls, noEditor, rows, orderReset}: `text` is every string the page shows (text and title attributes) in
+// the order it was drawn, `calls` each request {path, method, body}, `noEditor` the cells whose
+// editor didn't open, and `rows` the job ids of the table's rows, top to bottom, `orderReset` whether
+// Back to rank order shows. With `confirm:
+// true` in the setup every window.confirm is answered OK, else Cancel. "pull:<json>" hands the page a pull's progress as onboarding.js does
 // (window.showPullProgress), and "load" reloads the jobs. The page is unlocked once it has
 // started, as onboarding.js does for a set-up profile, unless setup has `locked: true`.
 "use strict";
@@ -81,6 +87,9 @@ class Node {
   }
   select() {}
   focus() {}
+  getBoundingClientRect() {
+    return { top: 100, bottom: 120, height: 20, left: 0, right: 100, width: 100 }; // every row
+  }
   scrollIntoView() {}
   *walk() {
     yield this;
@@ -180,7 +189,7 @@ function shown() {
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, failing = {}, actions = [], locked = false } = JSON.parse(input);
+  const { script, views, failing = {}, actions = [], locked = false, confirm = false } = JSON.parse(input);
   const calls = [];
   const confirms = [];
   const noEditor = [];
@@ -193,12 +202,13 @@ async function main() {
   };
   node("banner").hidden = true; // as in index.html
   node("download-data").hidden = true;
+  node("order-reset").hidden = true;
   for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
   const store = new Map();
   const window = {
     confirm: (text) => {
       confirms.push(text);
-      return false;
+      return confirm;
     },
     prompt: () => "",
     open() {},
@@ -236,6 +246,30 @@ async function main() {
       window.lockTabs(action === "lock");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
+    } else if (action.drag) {
+      const grid = querySelector("#grid-wrap");
+      const handle = row(action.drag).querySelector("td.rownum");
+      const target = row(action.onto).querySelector("td[data-col]");
+      const transfer = { setData() {}, setDragImage() {}, effectAllowed: "", dropEffect: "" };
+      const at = { clientY: action.half === "bottom" ? 115 : 105, shiftKey: !!action.shift };
+      grid.fire("dragstart", { target: handle, dataTransfer: transfer });
+      grid.fire("dragover", { target, dataTransfer: transfer, ...at });
+      grid.fire("drop", { target, dataTransfer: transfer, ...at });
+      grid.fire("dragend", { target: handle, dataTransfer: transfer });
+    } else if (action.key) {
+      const grid = querySelector("#grid-wrap");
+      grid.fire("click", { target: row(action.id).querySelector("td[data-col]") });
+      grid.fire("keydown", { target: grid, key: action.key, altKey: !!action.alt });
+    } else if (action.sort) {
+      const head = [...querySelector("#grid thead").walk()].find(
+        (n) => n.tag === "button" && n.attrs.title.startsWith(`Sort by ${action.sort} `),
+      );
+      head.fire("click");
+    } else if (action.check) {
+      node(action.check).checked = true;
+      node(action.check).fire("change");
+    } else if (action.press) {
+      node(action.press).fire("click");
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -269,8 +303,10 @@ async function main() {
       confirms,
       calls,
       noEditor,
+      rows: body.children.filter((n) => n.dataset.id !== undefined).map((n) => Number(n.dataset.id)),
       tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
       download: !querySelector("#download-data").hidden,
+      orderReset: !node("order-reset").hidden,
     }),
   );
 }
