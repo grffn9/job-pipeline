@@ -393,12 +393,9 @@ def test_a_survey_packets_letter_uses_the_profile_prompt_unless_another_is_confi
     assert apply.letter_prompt(Prefs(letter_prompt="mine"), None) == "mine"
 
 
-def test_run_note_for_a_letter_template_drafts_one_for_any_job():
-    note = apply.run_note("template", output=".work/cover_letter_template.docx")
-    assert "Save the result as exactly `.work/cover_letter_template.docx`" in note
-    assert "template mode" in note and "not a letter for this job" in note
-    assert "resume/setup-answers.json" in note and "[Company]" in note
-    assert "letter mode" not in note
+def test_there_is_no_template_run_kind():
+    with pytest.raises(ValueError, match="Unknown run kind"):
+        apply.run_note("template", output=".work/cover_letter_template.docx")
 
 
 def test_run_note_for_an_interactive_run_lets_the_agent_ask_and_drops_the_json():
@@ -580,24 +577,24 @@ def test_saved_experiences_make_the_survey_the_source_without_a_resume_upload(tm
     assert str(tmp_path / "survey") in line
 
 
-def test_the_sources_line_says_which_source_and_template_a_run_uses(tmp_path):
+def test_the_sources_line_says_which_source_and_letter_style_a_run_uses(tmp_path):
     assert apply.sources_line(tmp_path / "resume", None) == f"Resume sources: {tmp_path / 'resume'}"
     survey = survey_with_resume(tmp_path / "survey")
     line = apply.sources_line(tmp_path / "resume", survey)
     assert line.startswith("Resume sources: your Setup resume, cv.docx (as the layout)")
     assert str(tmp_path / "survey") in line
     survey.skip("cover_letter")
-    assert "cover letter template: drafted for you with the first letter" in apply.sources_line(
+    assert "cover letter style: the standard style" in apply.sources_line(
         tmp_path / "resume", survey
     )
-    survey.save_letter_draft(DOCX)
-    assert "cover letter template: drafted for you (cover_letter.docx)" in apply.sources_line(
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)  # drafted by an earlier build
+    assert "cover letter style: drafted for you (cover_letter.docx)" in apply.sources_line(
         tmp_path / "resume", survey
     )
     survey.save_file("cover_letter", "Mine.pdf", b"%PDF-1.7\n" + b"\x00" * 60)
     survey.save_file("resume", "cv.md", b"# Ada")
     line = apply.sources_line(tmp_path / "resume", survey)
-    assert "cv.md (as content)" in line and "cover letter template: Mine.pdf" in line
+    assert "cv.md (as content)" in line and "cover letter style: Mine.pdf" in line
 
 
 # --- runs the page started: the agent asks through job-pipeline, then runs again ---

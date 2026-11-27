@@ -1589,47 +1589,33 @@ def test_a_configured_letter_prompt_drafts_a_survey_packets_essays_too(env):
     assert "Write in questions mode" in runner.prompts[1]
 
 
-def test_a_skipped_cover_letter_is_drafted_once_into_the_survey_then_followed(env):
+def test_a_skipped_cover_letter_runs_no_draft_and_the_letter_uses_the_standard_style(env):
     env.posting = Posting(POSTING, LETTER_FORM, "describe")
-    store = survey(env, skip=True)
-    folder = env.folder()
-    seen = []
-    letter = Run(
-        during=lambda: seen.append((folder / "resume" / "cover_letter_template.docx").is_file())
-    )
-    runner = FakeRunner([Run(), Run(paragraphs=("Dear [Company],", "Ada Survey")), letter])
-    out, _ = env.build(runner, survey=store)
-    assert out.status == "built", out.message
-    assert len(runner.prompts) == 3  # resume, template, letter
-    assert "template mode" in runner.prompts[1] and "template mode" not in runner.prompts[2]
-    assert f"{STYLE_NOTE}.docx`" in runner.prompts[2] and seen == [True]
-    drafted = env.tmp / "survey" / "cover_letter.docx"
-    assert apply.docx_text(drafted).startswith("Dear [Company],")
-    assert not store.needs_letter_draft() and store.view()["letter_drafted"] is True
-    assert any("cover_letter.docx" in f for f in out.flags)
-    assert "### Cover letter template" in (folder / "notes.md").read_text(encoding="utf-8")
-
-    again, runner = env.build(survey=store, rebuild=True)  # used from then on, not redrafted
-    assert again.status == "built", again.message
-    assert len(runner.prompts) == 2 and f"{STYLE_NOTE}.docx`" in runner.prompts[1]
-    assert apply.docx_text(drafted).startswith("Dear [Company],")
-
-
-def test_no_template_is_drafted_for_a_packet_without_a_letter(env):
     store = survey(env, skip=True)
     out, runner = env.build(survey=store)
-    assert out.status == "built" and len(runner.prompts) == 1
-    assert store.needs_letter_draft()
+    assert out.status == "built", out.message
+    assert len(runner.prompts) == 2  # resume, letter: no template run between them
+    assert all("template mode" not in p for p in runner.prompts)
+    assert STYLE_NOTE not in runner.prompts[1]
+    assert not (env.tmp / "survey" / "cover_letter.docx").exists()
+    assert not out.flags or not any("cover letter template" in f for f in out.flags)
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "cover letter style: the standard style" in notes
+    assert "cover letter template" not in notes
 
 
-def test_a_template_the_agent_didnt_save_is_flagged_and_the_letter_still_written(env):
+def test_a_cover_letter_drafted_before_is_still_followed_as_a_style_guide(env):
     env.posting = Posting(POSTING, LETTER_FORM, "describe")
     store = survey(env, skip=True)
-    out, runner = env.build(FakeRunner([Run(), Run(save=False)]), survey=store)
+    drafted = env.tmp / "survey" / "cover_letter.docx"
+    write_docx(drafted, ["Dear [Company],", "Ada Survey"])
+    assert store.view()["letter_drafted"] is True
+    out, runner = env.build(survey=store)
     assert out.status == "built", out.message
-    assert len(runner.prompts) == 3 and STYLE_NOTE not in runner.prompts[2]
-    assert any("cover letter template" in f and "wasn't drafted" in f for f in out.flags)
-    assert store.needs_letter_draft()  # tried again with the next letter
+    assert len(runner.prompts) == 2 and f"{STYLE_NOTE}.docx`" in runner.prompts[1]
+    assert apply.docx_text(drafted).startswith("Dear [Company],")
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "cover letter style: drafted for you (cover_letter.docx)" in notes
 
 
 def test_a_template_in_your_own_resume_folder_is_followed_too(env):

@@ -464,9 +464,9 @@ your name, contact and education from the Profile. Each
 cover letter is written from your experiences too (the bundled `profile-cover-letter` prompt),
 picking the two or three that best fit the job (from your resume when no experiences are saved),
 and takes only its style from your cover letter upload: its layout, tone and length, never what
-it says. If you skipped the upload, a style template is drafted from your resume, fields and
-titles the first time a packet needs a letter, saved as `cover_letter.docx` beside your other
-uploads and shown on the summary, and used from then on (upload your own to replace it). An
+it says. If you skipped the upload, no style is drafted and no extra run is made: each letter
+uses the prompt's standard style (a `cover_letter.docx` an earlier version drafted for you is
+still followed as your style guide until you upload your own). An
 account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
@@ -633,7 +633,7 @@ experiences or an uploaded resume, its uploads and answers are used instead (see
 survey above). The run says which source it used, and so does each packet's `notes.md`. A
 `cover_letter_template.<ext>` among the sources is the template every cover letter follows. A packet built from the setup survey writes
 its letter with the `profile-cover-letter` prompt instead, from the experiences in its
-`setup-answers.json`, and reads the template as a style guide only; a letter prompt you name in
+`setup-answers.json`, and reads that file as a style guide only (the run's line and `notes.md` call it the cover letter style); a letter prompt you name in
 `apply.letter_prompt` still wins. That packet's essay answers (`--essays`) come from the same
 prompt's questions mode, drawing a different experience for each question where it can, or from the
 resume when no experiences are saved.
