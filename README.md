@@ -149,9 +149,10 @@ uv run job-pipeline probe greenhouse board=anthropic           # test one board 
 
 uv run job-pipeline list --status new          # jobs best first, with ids; filter --company/--category
 uv run job-pipeline list --max-per-company 3   # only each company's best 3
+uv run job-pipeline list --order yours         # in the order you dragged them into in the ui
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
 uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
-uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
+uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
 uv run job-pipeline add https://example.com/jobs/1 --apply   # from a link, then build the packet
@@ -171,7 +172,10 @@ uv run job-pipeline ui                         # every job and command in a web 
 ```
 
 `scan`, `list`, `export`, `add`, `apply`, `ui` and `prefs build-commute` take `--prefs PATH` to use
-another prefs file; `export` also takes `--max-per-company`.
+another prefs file; `export` also takes `--max-per-company`. `list` and `export` take
+`--order rank|yours` (default `rank`; `yours` is the order you dragged the jobs into on the Jobs
+page, with jobs not placed yet first in rank order). Download my data's workbook uses your order
+once you have one.
 
 Example output:
 

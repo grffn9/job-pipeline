@@ -252,6 +252,19 @@ def rank_rows(rows: list[dict], prefs: Prefs, max_per_company: int | None = None
     return kept
 
 
+def _position_key(rec: dict) -> tuple[bool, int]:
+    value = rec.get("position")
+    pos = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+    return (pos > 0, pos)
+
+
+def in_your_order(ranked: list[dict]) -> list[dict]:
+    """ranked (best first) in the order the person dragged the jobs into (each row's position,
+    1 first; 0 = not placed yet): unplaced jobs first in rank order, then the placed ones by
+    position. With none placed, that is rank order (matches inYourOrder in app.js)."""
+    return sorted(ranked, key=_position_key)
+
+
 def similar_to(rows: list[dict]) -> dict[int, int]:
     """Row id -> id of the first earlier row (in the given, ranked order) at the same company
     whose title dedup.similar() matches. It only marks: no row is hidden. Rows without an id

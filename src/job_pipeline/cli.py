@@ -447,10 +447,16 @@ def _ranked(args, prefs: Prefs) -> list[dict]:
     return rank.rank_rows(rows, prefs, args.max_per_company)
 
 
+def _ordered(ranked: list[dict], args) -> list[dict]:
+    """Apply --order (rank or yours) to already-ranked rows."""
+    return rank.in_your_order(ranked) if args.order == "yours" else ranked
+
+
 def cmd_list(args) -> int:
     prefs = _prefs(args)
-    rows = _ranked(args, prefs)
-    marks = rank.similar_to(rows)
+    ranked = _ranked(args, prefs)
+    marks = rank.similar_to(ranked)
+    rows = _ordered(ranked, args)
     for r in rows:
         _print(_fmt(r, prefs, marks.get(r["id"])))
     _print(f"{len(rows)} jobs")
@@ -476,7 +482,7 @@ def cmd_update(args) -> int:
 
 def cmd_export(args) -> int:
     prefs = _prefs(args)
-    n = export(_ranked(args, prefs), Path(args.file), prefs)
+    n = export(_ordered(_ranked(args, prefs), args), Path(args.file), prefs)
     _print(f"Exported {n} jobs to {args.file}")
     return 0
 
@@ -1774,6 +1780,15 @@ def _filters(p: argparse.ArgumentParser) -> None:
     p.add_argument("--prefs", help=PREFS_HELP)
 
 
+def _order_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--order",
+        choices=("rank", "yours"),
+        default="rank",
+        help="rank: best first (default); yours: the order you dragged the jobs into in the ui",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="job-pipeline", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1826,6 +1841,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ls = sub.add_parser("list", help="show jobs in the database, best first (see prefs.yaml)")
     _filters(ls)
+    _order_flag(ls)
     ls.add_argument("--db", help=DB_HELP)
     _account_flag(ls)
     ls.set_defaults(func=cmd_list)
@@ -1970,6 +1986,7 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
     e.add_argument("file", help="the file to write: .xlsx or .csv")
     _filters(e)
+    _order_flag(e)
     e.add_argument("--db", help=DB_HELP)
     _account_flag(e)
     e.set_defaults(func=cmd_export)
