@@ -355,9 +355,10 @@ def run_note(
             )
         if kind == "resume" and standard_layout and pages is None:
             points.append(
-                "No resume was uploaded to copy a style from: write the resume from the "
-                "experiences and other answers in resume/setup-answers.json, in the prompt's "
-                "standard layout for a resume without a template."
+                "No resume was uploaded to copy a style from: use a standard layout (the "
+                "prompt's layout without a template, in its usual section order), and take the "
+                "applicant's name, contact line and education lines from `personal` and "
+                "`education` in resume/setup-answers.json."
             )
         if kind == "letter":
             points.append(f"Write in letter mode: there are no application questions.{sent}")
@@ -595,6 +596,18 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
     else:
         template = f"drafted for you ({onboarding.LETTER_DRAFT})"
     return f"Resume sources: {source}; cover letter template: {template} — {survey.folder}"
+
+
+PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
+
+
+def resume_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
+    """The resume prompt a build runs: for a packet built from the setup survey, the one that
+    writes from the profile's experiences and keeps the upload for style only, unless
+    apply.resume_prompt names another; for your own resume folder, prefs' (tailor-resume)."""
+    if survey is not None and prefs.resume_prompt == Prefs.resume_prompt:
+        return PROFILE_RESUME
+    return prefs.resume_prompt
 
 
 def ensure_root(path: Path) -> None:
@@ -1018,7 +1031,7 @@ class _Job:
             self._copy_resume()
         else:
             self._copy_resume()
-            self._make("resume", self.prefs.resume_prompt, resume)
+            self._make("resume", resume_prompt(self.prefs, self.survey), resume)
             if want:
                 if self.survey and not self.letter_template and self.survey.needs_letter_draft():
                     self._draft_letter_template()

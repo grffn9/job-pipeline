@@ -1102,6 +1102,7 @@ def test_apply_builds_from_the_setup_survey_when_there_is_no_resume_folder(
     out = capsys.readouterr().out
     assert apply.sources_line(applying.tmp / "nope", store) + "\n" in out
     assert "Resume sources: your Setup resume, My CV.docx (as the layout)" in out
+    assert "Resume prompt: profile-resume — bundled (" in out  # written from the experiences
     assert applying.built[0].survey.folder == store.folder
 
     assert run_apply(applying, "2", "--dry-run") == 0
@@ -1133,7 +1134,9 @@ def test_apply_your_own_resume_folder_wins_over_the_survey(applying, monkeypatch
     store = setup_survey(applying.tmp / "survey")
     monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
     assert run_apply(applying, "1") == 0
-    assert f"Resume sources: {applying.tmp / 'resume'}\n" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"Resume sources: {applying.tmp / 'resume'}\n" in out
+    assert "Resume prompt: tailor-resume — bundled (" in out
     assert applying.built[0].survey is None
 
 

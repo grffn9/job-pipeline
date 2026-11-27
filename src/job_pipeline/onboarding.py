@@ -52,6 +52,8 @@ NO_SOURCES = (
 # The answers copied beside the resume as setup-answers.json, for the prompts to draw on.
 CONTEXT_KEYS = ("fields", "titles", "links", "location", "workplace", "experience",
                 "authorization", "extra", "causes", "priorities")  # fmt: skip
+# With no resume upload, the answers that give a resume its header and education lines too.
+HEADER_KEYS = ("personal", "education")
 DOCUMENTS = (".docx", ".pdf", ".doc", ".odt", ".rtf", ".md", ".txt")
 # Experiences: each a title, a description, and links and files that show it.
 EXPERIENCE_LIMIT = 25  # experiences in one answer
@@ -1280,7 +1282,8 @@ class Onboarding:
         content; none when it was skipped, so the prompt uses its standard layout), the cover
         letter template as cover_letter_template.<ext>, each experience's attached files under
         their attachment-<hex>.<ext> names, and the answers the prompts can use as
-        setup-answers.json (its "experiences" each {"title", "description", "links", "files":
+        setup-answers.json (with no resume upload, the personal and education answers too; its
+        "experiences" each {"title", "description", "links", "files":
         [{"name", "file"}]}, file named relative to dest). The names written: {"resume",
         "letter"}. OnboardingError, nothing written, with neither a resume upload nor saved
         experiences to write a resume from."""
@@ -1302,7 +1305,8 @@ class Onboarding:
             }
             if letter:
                 shutil.copyfile(letter, dest / names["letter"])
-            context = {key: answers[key] for key in CONTEXT_KEYS if key in answers}
+            keys = CONTEXT_KEYS if resume else (*CONTEXT_KEYS, *HEADER_KEYS)
+            context = {key: answers[key] for key in keys if key in answers}
             if "experiences" in answers:
                 context["experiences"] = self._sourced_experiences(answers, dest)
             (dest / "setup-answers.json").write_text(

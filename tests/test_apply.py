@@ -351,8 +351,8 @@ STANDARD = "No resume was uploaded to copy a style from"
 
 def test_run_note_for_a_resume_without_an_upload_writes_it_from_the_experiences():
     note = apply.run_note("resume", output="Jane_Doe_Resume.docx", standard_layout=True)
-    assert f"{STANDARD}: write the resume from the experiences" in note
-    assert "resume/setup-answers.json" in note and "standard layout" in note
+    assert f"{STANDARD}: use a standard layout" in note
+    assert "`personal` and `education` in resume/setup-answers.json" in note
     assert STANDARD not in apply.run_note("resume", output="Jane_Doe_Resume.docx")
     assert STANDARD not in apply.run_note("letter", output="L.docx", standard_layout=True)
 

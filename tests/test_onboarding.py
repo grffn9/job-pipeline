@@ -496,6 +496,27 @@ def test_saved_experiences_are_sources_without_a_resume_upload(tmp_path):
     ]
 
 
+PERSONAL = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
+SCHOOL = {"college": "Example University", "majors": "Computer Science"}
+
+
+def test_without_a_resume_upload_the_header_and_education_come_from_the_profile(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.answer("personal", PERSONAL)
+    store.answer("education", SCHOOL)
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    store.skip("resume")
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["personal"]["name"] == "Ada Lovelace"
+    assert context["education"]["college"] == "Example University"
+    store.save_file("resume", "cv.docx", DOCX)  # the upload gives them: as before
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert "personal" not in context and "education" not in context
+
+
 def test_a_skipped_cover_letter_is_drafted_once_then_used_and_shown(tmp_path):
     store = Onboarding(tmp_path / "survey")
     store.save_file("resume", "cv.docx", DOCX)
