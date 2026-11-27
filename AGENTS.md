@@ -79,7 +79,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   keeping keys and comments and holding a file whose own values differ unless `--force`.
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
-  and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
+  and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
+  (with the experiences in setup-answers.json and only the files they list copied beside it),
   which also drafts the skipped cover letter template once; `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`

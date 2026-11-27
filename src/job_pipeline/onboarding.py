@@ -1237,11 +1237,38 @@ class Onboarding:
             _write_atomic(self.folder / LETTER_DRAFT, data)
             return True
 
+    def _sourced_experiences(self, answers: dict, dest: Path) -> list[dict]:
+        """The saved experiences for setup-answers.json, each file copied into dest under its
+        attachment-<hex>.<ext> name and listed as {"name", "file"}. Only a file a saved
+        experience lists, by that name, in this folder: anything else (a hand-edited path, an
+        attachment not saved yet) is never copied, and a listed file deleted since is left out."""
+        saved = answers.get("experiences")
+        out = []
+        for item in saved if isinstance(saved, list) else []:
+            if not isinstance(item, dict):
+                continue
+            files = []
+            for f in item.get("files") or []:
+                stored = f.get("file") if isinstance(f, dict) else None
+                if not (isinstance(stored, str) and _ATTACHED.fullmatch(stored)):
+                    continue
+                path = self.folder / stored
+                if not path.is_file():
+                    continue
+                shutil.copyfile(path, dest / stored)
+                files.append({"name": f.get("name") or stored, "file": stored})
+            out.append({"title": item.get("title", ""), "description": item.get("description", ""),
+                        "links": item.get("links") or [], "files": files})  # fmt: skip
+        return out
+
     def copy_sources(self, dest: Path) -> dict[str, str | None]:
         """Write a packet's resume sources from the survey into dest: the resume (a .docx as
         template.docx, the layout the resume prompt keeps; any other file as resume.<ext>, its
-        content), the cover letter template as cover_letter_template.<ext> and the answers the
-        prompts can use as setup-answers.json. The names written: {"resume", "letter"}."""
+        content), the cover letter template as cover_letter_template.<ext>, each experience's
+        attached files under their attachment-<hex>.<ext> names, and the answers the prompts
+        can use as setup-answers.json (its "experiences" each {"title", "description",
+        "links", "files": [{"name", "file"}]}, file named relative to dest). The names
+        written: {"resume", "letter"}."""
         with self._lock:
             answers = self._read()["answers"]
             resume = self._resume(answers)
@@ -1258,6 +1285,8 @@ class Onboarding:
             if letter:
                 shutil.copyfile(letter, dest / names["letter"])
             context = {key: answers[key] for key in CONTEXT_KEYS if key in answers}
+            if "experiences" in answers:
+                context["experiences"] = self._sourced_experiences(answers, dest)
             (dest / "setup-answers.json").write_text(
                 json.dumps(context, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
             )
