@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1254,6 +1255,83 @@ def test_an_account_can_keep_only_so_many_attached_files(tmp_path, monkeypatch):
     store.save_attachment("b.pdf", PDF)
     with pytest.raises(SurveyError, match="at most 2"):
         store.save_attachment("c.pdf", PDF)
+
+
+# --- experiences as a packet's resume sources ---
+
+
+def experienced(folder: Path) -> tuple[Onboarding, dict, dict]:
+    """A survey with a resume and two experiences, one listing a PDF and one a poster."""
+    store = Onboarding(folder)
+    store.save_file("resume", "cv.docx", DOCX)
+    paper, poster = store.save_attachment("Paper.pdf", PDF), store.save_attachment("p.png", PNG)
+    store.answer(
+        "experiences",
+        [INTERN | {"links": ["https://github.com/ada/grasp"], "files": [paper]},
+         {"title": "Robotics club lead", "description": "Ran it.", "files": [poster]}],
+    )  # fmt: skip
+    return store, paper, poster
+
+
+def test_the_experiences_and_their_files_are_copied_into_the_sources(tmp_path):
+    store, paper, poster = experienced(tmp_path / "survey")
+    dest = tmp_path / "packet" / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["experiences"] == [
+        INTERN | {"links": ["https://github.com/ada/grasp"],
+                  "files": [{"name": "Paper.pdf", "file": paper["file"]}]},
+        {"title": "Robotics club lead", "description": "Ran it.", "links": [],
+         "files": [{"name": "p.png", "file": poster["file"]}]},
+    ]  # fmt: skip
+    assert (dest / paper["file"]).read_bytes() == PDF  # named as each experience refers to it
+    assert (dest / poster["file"]).read_bytes() == PNG
+
+
+def test_an_attachment_no_saved_experience_lists_is_never_copied(tmp_path):
+    folder = tmp_path / "survey"
+    store, paper, poster = experienced(folder)
+    unsaved = store.save_attachment("draft.pdf", PDF)  # attached, experiences not saved since
+    planted = folder / ("attachment-" + "f" * 32 + ".pdf")  # put in the folder by hand
+    planted.write_bytes(PDF)
+    (tmp_path / "secret.pdf").write_bytes(PDF)
+    data = json.loads(store.path.read_text(encoding="utf-8"))  # answers.json edited by hand
+    data["answers"]["experiences"][0]["files"] += [
+        {"name": "x", "file": "../secret.pdf"},
+        {"name": "y", "file": "answers.json"},
+        {"name": "z", "file": "resume.docx"},
+    ]
+    store.path.write_text(json.dumps(data), encoding="utf-8")
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    assert sorted(p.name for p in dest.iterdir()) == sorted(
+        [paper["file"], poster["file"], "setup-answers.json", "template.docx"]
+    )
+    assert not (dest / unsaved["file"]).exists() and not (dest / planted.name).exists()
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["experiences"][0]["files"] == [{"name": "Paper.pdf", "file": paper["file"]}]
+
+
+def test_a_listed_file_deleted_since_is_left_out_of_the_sources(tmp_path):
+    folder = tmp_path / "survey"
+    store, paper, poster = experienced(folder)
+    (folder / poster["file"]).unlink()  # deleted by hand
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["experiences"][1]["files"] == []
+    assert (dest / paper["file"]).exists() and not (dest / poster["file"]).exists()
+
+
+def test_a_survey_without_experiences_writes_the_sources_as_before(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    store.answer("titles", ["AI Engineer"])  # finished before experiences were asked
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    assert sorted(p.name for p in dest.iterdir()) == ["setup-answers.json", "template.docx"]
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context == {"titles": ["AI Engineer"]}
 
 
 def test_the_resume_and_cover_letter_uploads_are_style_guides():

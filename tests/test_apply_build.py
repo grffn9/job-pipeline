@@ -1372,16 +1372,43 @@ def test_the_surveys_resume_is_the_packets_source_and_the_notes_say_so(env):
     assert not (folder / "resume").exists()
 
 
+def test_the_surveys_experiences_and_their_files_reach_the_agent(env):
+    folder = env.folder()
+    seen = []
+
+    def look():
+        copied = folder / "resume"
+        context = json.loads((copied / "setup-answers.json").read_text(encoding="utf-8"))
+        seen.append((sorted(p.name for p in copied.iterdir()), context["experiences"]))
+
+    store = survey(env)
+    paper = store.save_attachment("Paper.md", b"# Grasp classifier")
+    store.answer("experiences", [{"title": "ML intern", "description": "Built it.",
+                                  "files": [paper]}])  # fmt: skip
+    out, _ = env.build(FakeRunner([Run(during=look)]), survey=store)
+    assert out.status == "built", out.message
+    names, experiences = seen[0]
+    assert names == sorted([paper["file"], "setup-answers.json", "template.docx"])
+    assert experiences[0]["files"] == [{"name": "Paper.md", "file": paper["file"]}]
+
+
 def test_a_survey_without_a_resume_upload_builds_from_its_experiences(env):
     folder = env.folder()
     seen = []
-    copied = Run(during=lambda: seen.append(sorted(p.name for p in (folder / "resume").iterdir())))
+
+    def look():
+        copied = folder / "resume"
+        context = json.loads((copied / "setup-answers.json").read_text(encoding="utf-8"))
+        seen.append((sorted(p.name for p in copied.iterdir()), context["experiences"]))
+
     store = Onboarding(env.tmp / "survey")
     store.skip("resume")
     store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
-    out, runner = env.build(FakeRunner([copied]), survey=store)
+    out, runner = env.build(FakeRunner([Run(during=look)]), survey=store)
     assert out.status == "built", out.message
-    assert seen == [["setup-answers.json"]]  # no template.docx: the prompt's standard layout
+    names, experiences = seen[0]
+    assert names == ["setup-answers.json"]  # no template.docx: the prompt's standard layout
+    assert experiences[0]["title"] == "ML intern, Acme"  # what the resume is written from
     assert "No resume was uploaded to copy a style from" in runner.prompts[0]
 
 
