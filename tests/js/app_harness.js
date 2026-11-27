@@ -13,6 +13,13 @@
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
 // (window.showPullProgress), and "load" reloads the jobs. The page is unlocked once it has
 // started, as onboarding.js does for a set-up profile, unless setup has `locked: true`.
+// Rows: {dragRow: id, onto: id, half: "top" | "bottom", shift} drags that row by its number onto
+// the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
+// row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
+// sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
+// toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
+// also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
+// order shows).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {move: key, dir:
 // "left" | "right"} presses that column's move button in the Columns menu, "columns-reset"
 // presses the menu's Reset, and {select: key, id} clicks a cell. setup `storage` seeds
@@ -87,6 +94,9 @@ class Node {
   }
   select() {}
   focus() {}
+  getBoundingClientRect() {
+    return { top: 100, bottom: 120, height: 20, left: 0, right: 100, width: 100 }; // every row
+  }
   scrollIntoView() {}
   *walk() {
     yield this;
@@ -186,7 +196,9 @@ function shown() {
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, failing = {}, actions = [], locked = false, storage = {} } = JSON.parse(input);
+  const {
+    script, views, failing = {}, actions = [], locked = false, storage = {}, confirm = false,
+  } = JSON.parse(input);
   const calls = [];
   const confirms = [];
   const noEditor = [];
@@ -199,12 +211,13 @@ async function main() {
   };
   node("banner").hidden = true; // as in index.html
   node("download-data").hidden = true;
+  node("order-reset").hidden = true;
   for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
   const store = new Map(Object.entries(storage));
   const window = {
     confirm: (text) => {
       confirms.push(text);
-      return false;
+      return confirm;
     },
     prompt: () => "",
     open() {},
@@ -249,6 +262,30 @@ async function main() {
       window.lockTabs(action === "lock");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
+    } else if (action.dragRow) {
+      const grid = querySelector("#grid-wrap");
+      const handle = row(action.dragRow).querySelector("td.rownum");
+      const target = row(action.onto).querySelector("td[data-col]");
+      const transfer = { setData() {}, setDragImage() {}, effectAllowed: "", dropEffect: "" };
+      const at = { clientY: action.half === "bottom" ? 115 : 105, shiftKey: !!action.shift };
+      grid.fire("dragstart", { target: handle, dataTransfer: transfer });
+      grid.fire("dragover", { target, dataTransfer: transfer, ...at });
+      grid.fire("drop", { target, dataTransfer: transfer, ...at });
+      grid.fire("dragend", { target: handle, dataTransfer: transfer });
+    } else if (action.key) {
+      const grid = querySelector("#grid-wrap");
+      grid.fire("click", { target: row(action.id).querySelector("td[data-col]") });
+      grid.fire("keydown", { target: grid, key: action.key, altKey: !!action.alt });
+    } else if (action.sort) {
+      const button = [...querySelector("#grid thead").walk()].find(
+        (n) => n.tag === "button" && n.attrs.title.startsWith(`Sort by ${action.sort} `),
+      );
+      button.fire("click");
+    } else if (action.check) {
+      node(action.check).checked = true;
+      node(action.check).fire("change");
+    } else if (action.press) {
+      node(action.press).fire("click");
     } else if (action === "columns-reset") {
       node("columns-reset").fire("click");
     } else if (action.drag) {
@@ -301,8 +338,10 @@ async function main() {
       confirms,
       calls,
       noEditor,
+      rows: body.children.filter((n) => n.dataset.id !== undefined).map((n) => Number(n.dataset.id)),
       tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
       download: !querySelector("#download-data").hidden,
+      orderReset: !node("order-reset").hidden,
       heads: heads.map(label),
       toggles: toggles.map((r) => toggleText(r).filter(Boolean).join(" ")),
       moveOff: toggles.flatMap((r) =>

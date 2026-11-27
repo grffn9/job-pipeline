@@ -238,7 +238,12 @@ The page has three tabs:
   browser until the menu's Reset puts it back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
-  similar to a better one start with ≈.
+  similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
+  number: drop it on the top or bottom half of another row to go above or below it, or hold
+  Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
+  above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
+  sort as your order), jobs found later show above the ones you placed, and **Back to rank
+  order** forgets it.
 - **Runs**: each apply run the page started, with its output as it builds.
 
 When the profile is set up, the selected companies are scanned in the background and the matching

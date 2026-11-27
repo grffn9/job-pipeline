@@ -168,6 +168,33 @@ def test_the_basics_ask_where_you_live_and_tidy_the_state_and_zip():
         onboarding.validate("personal", {**BASICS, "state": ""})
 
 
+def test_the_basics_need_a_first_and_a_last_name():
+    # Applications ask for both, so a one-word name can't fill the applicant profile.
+    for one in ("Ada", "  Ada  "):
+        with pytest.raises(SurveyError, match="last name"):
+            onboarding.validate("personal", {**BASICS, "name": one})
+    with pytest.raises(SurveyError, match="Full name is needed"):
+        onboarding.validate("personal", {**BASICS, "name": " "})
+    assert onboarding.validate("personal", {**BASICS, "name": " Ada  Lovelace "})["name"] == (
+        "Ada Lovelace"
+    )
+    assert onboarding.validate("personal", {**BASICS, "name": "Juan de la Cruz"})["name"] == (
+        "Juan de la Cruz"
+    )
+
+
+def test_the_view_says_when_a_saved_name_has_no_last_name(tmp_path):
+    store = Onboarding(tmp_path / "onboarding")
+    assert store.view()["needs_last_name"] is False  # nothing saved yet: the survey asks
+    store.answer("personal", BASICS)
+    assert store.view()["needs_last_name"] is False
+    # An answer saved before both names were required stays as it was.
+    record = json.loads(store.path.read_text(encoding="utf-8"))
+    record["answers"]["personal"]["name"] = "Ada"
+    store.path.write_text(json.dumps(record), encoding="utf-8")
+    assert store.view()["needs_last_name"] is True
+
+
 def test_home_is_the_basics_city_and_state_or_an_older_saved_answer():
     personal = onboarding.validate("personal", {**BASICS, "zip": "02108"})
     assert onboarding.home({"personal": personal}) == "Boston, MA"
@@ -314,7 +341,7 @@ ANSWERS = {  # a valid answer to every step that isn't an upload
     "company_types": ["large", "midsize", "growth", "startup", "small", "public"],
     "companies": [{"name": "Fidelity", "selected": True}],
     "experiences": [{"title": "Analyst intern", "description": "Built a risk model."}],
-    "links":{"linkedin": "https://www.linkedin.com/in/ada"},
+    "links": {"linkedin": "https://www.linkedin.com/in/ada"},
     "location": {"relocate": None},
     "workplace": ["Hybrid"],
     "experience": "entry",
