@@ -14,15 +14,12 @@
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
-      <!-- Jobs and Runs stay hidden until the profile is set up: onboarding.js shows them. -->
+      <!-- Jobs stays hidden until the profile is set up: onboarding.js shows it. -->
       <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="true">
         Profile <span class="count" id="setup-count"></span>
       </button>
       <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false" hidden>
         Jobs <span class="count" id="jobs-count"></span>
-      </button>
-      <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false" hidden>
-        Runs <span class="count" id="runs-count"></span>
       </button>
     </nav>
     <span class="db" id="signed-in-email"></span>
@@ -101,10 +98,6 @@
         <span id="status-left"></span>
       </footer>
     </section>
-
-    <section class="tab" id="tab-runs" role="tabpanel" aria-labelledby="tab-btn-runs" hidden>
-      <div class="runs" id="run-list"></div>
-    </section>
   </main>
 
   <div class="toast" id="toast" role="status" hidden></div>
@@ -124,16 +117,53 @@
       </div>
     </form>
   </dialog>
-  <dialog id="packet-dialog" aria-labelledby="packet-title">
-    <div class="packet">
-      <h2 id="packet-title"></h2>
-      <p><a id="packet-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a></p>
-      <p class="muted">Download the packet's files, review them, then submit the application yourself.</p>
-      <ul class="packet-files" id="packet-files"></ul>
-      <p class="muted" id="packet-empty" hidden>The packet folder has no files yet.</p>
+  <!-- The questions a run's AI asks, opened from its row's Answer questions (app.js). -->
+  <dialog id="questions-dialog" aria-labelledby="questions-title">
+    <form id="questions-form" class="questions" method="dialog">
+      <h2 id="questions-title"></h2>
+      <p class="muted">The AI needs a few details only you know to write this well. Answer what
+        you can and leave the rest blank: it won't make anything up.</p>
+      <ol class="question-list" id="questions-list"></ol>
+      <p class="survey-error" id="questions-error" role="alert" hidden></p>
       <div class="dialog-actions">
-        <button type="button" id="packet-close">Close</button>
+        <button type="button" id="questions-later">Later</button>
+        <button type="button" id="questions-skip">Skip the questions</button>
+        <button type="submit" class="primary" id="questions-send">Send answers</button>
       </div>
+    </form>
+  </dialog>
+  <!-- A built packet to read, change with the AI and download (app.js openReview). -->
+  <dialog id="review-dialog" class="review-dialog" aria-labelledby="review-title">
+    <div class="review">
+      <header class="review-head">
+        <h2 id="review-title"></h2>
+        <a id="review-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a>
+        <button type="button" class="review-x" id="review-close" aria-label="Close the review">×</button>
+      </header>
+      <section class="review-checks" id="review-checks-box" aria-labelledby="review-checks-title" hidden>
+        <h3 id="review-checks-title">Check before you submit</h3>
+        <ul id="review-checks"></ul>
+      </section>
+      <nav class="review-tabs" id="review-tabs" role="tablist" aria-label="Packet documents"></nav>
+      <div class="review-main">
+        <article class="review-preview" id="review-preview" aria-label="Preview" tabindex="0"></article>
+        <aside class="review-side">
+          <a id="review-file" class="review-file" hidden>Download</a>
+          <p class="review-busy" id="review-busy" role="status" hidden></p>
+          <form id="review-form" class="review-form">
+            <label for="review-request" id="review-request-label">Ask the AI to change it</label>
+            <textarea id="review-request" rows="5" maxlength="2000"
+                      placeholder="e.g. Lead with the agents project and cut the summary to two lines"></textarea>
+            <p class="survey-error" id="review-error" role="alert" hidden></p>
+            <button type="submit" id="review-revise">Revise with AI</button>
+          </form>
+        </aside>
+      </div>
+      <footer class="dialog-actions review-actions">
+        <button type="button" id="review-done">Close</button>
+        <button type="button" id="review-applied">Mark applied</button>
+        <a class="button primary" id="review-zip" download>Download for submission</a>
+      </footer>
     </div>
   </dialog>
   </div>

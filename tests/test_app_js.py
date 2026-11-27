@@ -1,4 +1,4 @@
-"""The Jobs and Runs tabs' page script (ui_files/app.js), run in Node against a fake DOM.
+"""The Jobs tab's page script (ui_files/app.js), run in Node against a fake DOM.
 
 The page is user-facing: it never shows a CLI command line or a server file path. Skipped when
 Node isn't installed: the harness in tests/js/ stands in for a browser.
@@ -87,9 +87,18 @@ def jobs_view(jobs: list[dict], **extra) -> dict:
 
 
 def run(id_: int, ids: list[int], state: str, **extra) -> dict:
+    """A run as /api/runs gives it; "args", "log" and "output" are what older servers sent,
+    which the page must never show."""
     return {
         "id": id_,
         "ids": ids,
+        "what": "apply",
+        "job": None,
+        "step": "",
+        "ask": 0,
+        "kind": "",
+        "questions": [],
+        "results": {},
         "args": ["apply", *map(str, ids), "--db", DB, "--llm", "claude"],
         "state": state,
         "code": 0 if state == "done" else None,
@@ -201,18 +210,156 @@ def test_index_html_has_a_place_for_the_pull_progress():
     assert 'id="pull-progress"' in page
 
 
-@pytest.mark.parametrize(
-    "state, ids, words",
-    [
-        ("queued", [12], "Waiting to build the packet for #12"),
-        ("running", [12, 14], "Building packets for #12, #14"),
-        ("done", [12, 14], "Built packets for #12, #14"),
-        ("failed", [12], "Couldn't finish the packet for #12"),
+def test_index_html_has_no_runs_tab():
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'data-tab="runs"' not in page and 'id="tab-runs"' not in page
+    assert "run-list" not in page
+
+
+def apply_buttons(shown: dict) -> int:
+    return shown["text"].count("Build this job's application packet")
+
+
+def test_a_job_being_built_shows_what_its_run_is_doing_in_its_row():
+    building = run(1, [12, 14], "running", job=12, step="Tailoring your resume")
+    shown = run_page(views([job(12), job(14), job(16)], [building]))
+    assert "Tailoring your resume…" in shown["text"]
+    assert "Queued" in shown["text"]  # #14 waits its turn in the same run
+    assert apply_buttons(shown) == 1  # only #16 can be applied to now
+
+
+def test_a_job_whose_run_has_not_started_says_it_is_queued():
+    shown = run_page(views([job(12)], [run(1, [12], "queued")]))
+    assert "Queued" in shown["text"] and apply_buttons(shown) == 0
+
+
+QUESTIONS = ["Did you lead the team on the agents project?", "Roughly how many users?"]
+
+
+def waiting(**extra):
+    return run(1, [12], "waiting", job=12, step="Tailoring your resume", ask=1, kind="resume",
+               questions=QUESTIONS, **extra)  # fmt: skip
+
+
+def test_a_run_with_questions_waits_for_you_to_open_them():
+    shown = run_page(views([job(12)], [waiting()]))
+    assert "Answer questions" in shown["text"]
+    assert "questions-dialog" not in shown["opened"]  # it waits for the button
+
+
+def test_the_answer_button_opens_the_questions_and_sends_your_answers():
+    shown = run_page(
+        views([job(12)], [waiting()]),
+        actions=[{"click": "answer", "id": 12}, {"answers": ["Yes, four of us", "About 2,000"]}],
+    )
+    assert all(q in shown["text"] for q in QUESTIONS)
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/runs/answer"]
+    assert sent == [{"run": 1, "ask": 1, "answers": ["Yes, four of us", "About 2,000"]}]
+    assert "questions-dialog" not in shown["opened"]  # closed once sent
+    assert shown["banner"] == ""
+    # the run still says it is waiting until it reads them: the row doesn't ask again
+    assert "Answer questions" not in shown["text"] and "Tailoring your resume…" in shown["text"]
+
+
+def test_the_questions_say_what_they_are_about():
+    shown = run_page(views([job(12)], [waiting()]), actions=[{"click": "answer", "id": 12}])
+    assert "questions-dialog" in shown["opened"]
+    assert "#12 Acme — ML Engineer 12: questions about your resume" in shown["text"]
+
+
+def test_the_questions_can_be_skipped():
+    shown = run_page(
+        views([job(12)], [waiting()]), actions=[{"click": "answer", "id": 12}, "skip-questions"]
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/runs/answer"]
+    assert sent == [{"run": 1, "ask": 1, "skip": True}]
+
+
+def poll_views(jobs: list[dict], before: dict, after: dict, jobs_after: list[dict]) -> dict:
+    out = views(jobs)
+    out["/api/runs"] = {"seq": [{"runs": [before]}, {"runs": [after]}]}
+    out["/api/jobs"] = {"seq": [jobs_view(jobs), jobs_view(jobs_after)]}
+    return out
+
+
+def test_a_finished_build_says_its_packet_is_ready_to_review():
+    before = run(1, [12], "running", job=12, step="Checking your packet")
+    after = run(1, [12], "done", results={"12": {"state": "built", "message": ""}})
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    shown = run_page(poll_views([job(12)], before, after, [ready]), actions=["poll"])
+    assert any("#12's packet is ready" in s for s in shown["text"])
+    assert "Review" in shown["text"]
+
+
+def test_a_failed_build_says_why():
+    before = run(1, [12], "running", job=12, step="Tailoring your resume")
+    failed = {"12": {"state": "failed", "message": "the agent isn't signed in"}}
+    after = run(1, [12], "failed", code=1, results=failed)
+    shown = run_page(poll_views([job(12)], before, after, [job(12)]), actions=["poll"])
+    assert shown["banner"] == "Couldn't build #12's packet: the agent isn't signed in"
+
+
+# --- reviewing a built packet ---
+
+REVIEW = {
+    "id": 12,
+    "title": "ML Engineer 12",
+    "company": "Acme",
+    "status": "ready",
+    "url": "https://acme.example/jobs/12",
+    "checks": ["12_Acme_Cover_Letter.docx has blanks to fill: [why]"],
+    "pieces": [
+        {"piece": "resume", "label": "Resume", "file": "12_Acme_Resume.docx",
+         "text": "Jane Doe\nBuilt agents at Acme."},
+        {"piece": "letter", "label": "Cover letter", "file": "12_Acme_Cover_Letter.docx",
+         "text": "Dear Acme,\nI want to [why]."},
     ],
-)
-def test_run_cards_say_what_the_run_does_in_plain_words(state, ids, words):
-    shown = run_page(views([job(12), job(14)], [run(1, ids, state)]))
-    assert words in shown["text"]
+    "files": ["12_Acme_Cover_Letter.docx", "12_Acme_Resume.docx", "notes.md"],
+}  # fmt: skip
+
+
+def review_views(jobs=None, runs=None):
+    out = views(jobs or [job(12, status="ready", can_apply=False, can_open=True)], runs)
+    out["/api/review/12"] = REVIEW
+    out["/api/review/revise"] = {"run": run(2, [12], "queued", what="revise")}
+    return out
+
+
+def test_a_built_packet_opens_for_review_over_the_page():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert "review-dialog" in shown["opened"]
+    assert "Jane Doe" in shown["text"] and "Built agents at Acme." in shown["text"]
+    assert "12_Acme_Cover_Letter.docx has blanks to fill: [why]" in shown["text"]
+    assert "/api/review/12/packet.zip" in shown["links"]
+    assert "/api/packet/12/12_Acme_Resume.docx" in shown["links"]
+    assert "https://acme.example/jobs/12" in shown["links"]
+
+
+def test_the_review_shows_each_piece_in_turn():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert "Dear Acme," in shown["text"] and "Jane Doe" not in shown["text"]
+    assert "/api/packet/12/12_Acme_Cover_Letter.docx" in shown["links"]
+
+
+def test_the_review_asks_the_ai_to_change_the_piece_shown():
+    shown = run_page(
+        review_views(),
+        actions=[{"click": "review", "id": 12}, {"tab": "letter"}, {"revise": "Warmer opening"}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/revise"]
+    assert sent == [{"id": 12, "piece": "letter", "request": "Warmer opening"}]
+    assert shown["banner"] == ""
+
+
+def test_an_empty_change_request_is_not_sent():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"revise": "  "}])
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/revise"]
+
+
+def test_the_review_says_while_the_ai_revises_a_piece():
+    revising = run(2, [12], "running", what="revise", job=12, step="Revising your resume")
+    shown = run_page(review_views(runs=[revising]), actions=[{"click": "review", "id": 12}])
+    assert "Revising your resume…" in shown["text"]
 
 
 # --- editing status, dates and notes in the table ---
@@ -310,14 +457,14 @@ def test_only_the_tracking_columns_open_an_editor():
 
 def test_only_the_profile_tab_shows_until_the_profile_is_set_up():
     shown = run_page(views([job(1)]), actions=["lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False}
     assert shown["download"] is False
 
 
 def test_jobs_runs_and_the_download_show_once_the_profile_is_set_up():
     shown = run_page(views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)},
                      actions=["unlock"])  # fmt: skip
-    assert shown["tabs"] == {"setup": True, "jobs": True, "runs": True}
+    assert shown["tabs"] == {"setup": True, "jobs": True}
     assert shown["download"] is True
 
 
@@ -352,7 +499,7 @@ def test_no_jobs_error_shows_on_the_profile_during_setup():
 def test_jobs_and_runs_load_once_the_profile_is_set_up():
     shown = run_page(views([job(1)], [run(1, [1], "done")]), actions=["unlock"], locked=True)
     assert requested(shown, "/api/jobs") == 1 and requested(shown, "/api/runs") == 1
-    assert "ML Engineer 1" in shown["text"] and "Built the packet for #1" in shown["text"]
+    assert "ML Engineer 1" in shown["text"]
 
 
 def test_unlocking_again_does_not_load_everything_again():
@@ -363,7 +510,7 @@ def test_unlocking_again_does_not_load_everything_again():
 def test_locking_again_hides_jobs_runs_and_the_download():
     view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
     shown = run_page(view, actions=["unlock", "lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False}
     assert shown["download"] is False
 
 

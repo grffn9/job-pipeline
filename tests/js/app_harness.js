@@ -19,6 +19,11 @@
 // localStorage. The output also has `heads` (the table's column labels, in order), `toggles`
 // (the Columns menu's, in order), `moveOff` (the menu's disabled move buttons, "key dir"),
 // `cellRef` (the formula bar's cell reference) and `storage` (localStorage at the end).
+// A view may be {seq: [view, ...]}: each request gets the next (the last one repeats). "poll"
+// refreshes the runs; {click: "answer", id} opens a run's questions, {answers: [...]} types
+// and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's review,
+// {tab: piece} picks a piece, {revise: text} asks the AI to change it. `opened` lists the
+// dialogs open at the end, `links` every link's href.
 "use strict";
 
 const vm = require("node:vm");
@@ -122,12 +127,12 @@ function node(id) {
 }
 const meta = new Node("meta");
 meta.attrs.content = "t";
-const tabs = ["setup", "jobs", "runs"].map((name) => {
+const tabs = ["setup", "jobs"].map((name) => {
   const b = new Node("button");
   b.dataset.tab = name;
   return b;
 });
-const sections = ["setup", "jobs", "runs"].map((name) => {
+const sections = ["setup", "jobs"].map((name) => {
   const s = new Node("section");
   s.id = `tab-${name}`;
   return s;
@@ -190,12 +195,19 @@ async function main() {
   const calls = [];
   const confirms = [];
   const noEditor = [];
+  const served = {}; // how many times each path was answered, for a {seq: [...]} view
   const fetch = async (path, opts = {}) => {
     calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
     if (path in failing) {
       return { ok: false, status: 500, statusText: "Error", json: async () => ({ error: failing[path] }) };
     }
-    return { ok: true, status: 200, json: async () => views[path] || {} };
+    let view = views[path] || {};
+    if (Array.isArray(view.seq)) {
+      const n = served[path] || 0;
+      served[path] = n + 1;
+      view = view.seq[Math.min(n, view.seq.length - 1)];
+    }
+    return { ok: true, status: 200, json: async () => view };
   };
   node("banner").hidden = true; // as in index.html
   node("download-data").hidden = true;
@@ -249,6 +261,20 @@ async function main() {
       window.lockTabs(action === "lock");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
+    } else if (action === "poll") {
+      await window.jobPipeline.refreshRuns();
+    } else if (action === "skip-questions") {
+      node("questions-skip").fire("click");
+    } else if (action.answers) {
+      const boxes = [...node("questions-list").walk()].filter((n) => n.tag === "textarea");
+      boxes.forEach((box, i) => (box.value = action.answers[i] ?? ""));
+      node("questions-form").fire("submit");
+    } else if (action.tab) {
+      const tab = [...node("review-tabs").walk()].find((n) => n.tag === "button" && n.dataset.piece === action.tab);
+      tab.fire("click");
+    } else if (action.revise !== undefined) {
+      node("review-request").value = action.revise;
+      node("review-form").fire("submit");
     } else if (action === "columns-reset") {
       node("columns-reset").fire("click");
     } else if (action.drag) {
@@ -311,6 +337,8 @@ async function main() {
           .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
       ),
       cellRef: node("cell-ref").textContent,
+      opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
+      links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
       storage: Object.fromEntries(store),
     }),
   );
