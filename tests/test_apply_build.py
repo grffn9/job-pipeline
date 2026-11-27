@@ -1392,6 +1392,55 @@ def test_the_surveys_experiences_and_their_files_reach_the_agent(env):
     assert experiences[0]["files"] == [{"name": "Paper.md", "file": paper["file"]}]
 
 
+PROFILE_PROMPT = "Write this job's resume from the applicant's experiences"
+
+
+def test_a_survey_built_resume_is_written_from_the_profile_experiences(env):
+    out, runner = env.build(survey=survey(env))
+    assert out.status == "built", out.message
+    first = runner.prompts[0]
+    assert PROFILE_PROMPT in first
+    assert "resume/experiences.json" in first and "resume/setup-answers.json" in first
+    assert "only for style" in first and f"Save the result as exactly `{RESUME}`" in first
+    assert "profile-resume (bundled" in notes_of(env)
+    checked = json.loads((env.folder() / ".checked.json").read_text(encoding="utf-8"))
+    assert checked["documents"][0]["prompt"].startswith("profile-resume (bundled")
+
+
+def test_your_own_resume_folder_keeps_the_tailor_resume_prompt(env):
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert PROFILE_PROMPT not in runner.prompts[0]
+    assert "tailor-resume (bundled" in notes_of(env)
+
+
+def test_a_resume_prompt_you_set_is_used_for_survey_packets_too(env):
+    prompts_dir = env.tmp / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "my-resume.md").write_text("My own resume prompt for {{name}}.", "utf-8")
+    prefs = Prefs(resume_prompt="my-resume")
+    out, runner = env.build(survey=survey(env), prompts_dir=prompts_dir, prefs=prefs)
+    assert out.status == "built", out.message
+    assert runner.prompts[0].startswith("My own resume prompt for 1_Acme_MLEngineer.")
+    assert apply.resume_prompt(prefs, survey(env)) == "my-resume"
+
+
+def test_a_profile_resume_still_gets_the_one_page_check(env, rendered):
+    counts, _ = rendered
+    counts[:] = [2, 1]  # over a page, then fitted
+    out, runner = env.build(survey=survey(env))
+    assert out.status == "built", out.message
+    assert len(runner.prompts) == 2
+    assert all(PROFILE_PROMPT in p for p in runner.prompts)
+    assert "it runs to 2 pages" in runner.prompts[1]
+    assert "resume 1 page after a second run to fit it (Fake)" in notes_of(env)
+
+
+def test_the_resume_prompt_follows_where_the_sources_come_from(env):
+    assert apply.resume_prompt(Prefs(), None) == "tailor-resume"
+    assert apply.resume_prompt(Prefs(), survey(env)) == apply.PROFILE_RESUME == "profile-resume"
+
+
 def test_a_letter_follows_the_surveys_cover_letter_template(env):
     env.posting = Posting(POSTING, LETTER_FORM, "describe")
     out, runner = env.build(survey=survey(env, letter=("Mine.md", b"Dear [Company],")))
@@ -1890,7 +1939,7 @@ def test_the_run_note_leaves_pdf_export_to_job_pipeline(env):
 def test_the_bundled_prompts_no_longer_ask_for_powershell_or_libreoffice():
     from job_pipeline import prompts
 
-    for name in ("tailor-resume", "cover-letter"):
+    for name in ("tailor-resume", "profile-resume", "cover-letter"):
         text = prompts.find(name, None).path.read_text(encoding="utf-8")
         for word in ("PowerShell", "soffice", "Word.Application", "SaveAs2"):
             assert word not in text, (name, word)
