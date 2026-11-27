@@ -6,7 +6,7 @@ import pytest
 from job_pipeline import prompts
 from job_pipeline.prompts import Argument, PromptError, find, load, render
 
-BUNDLED = ("cover-letter", "tailor-resume")
+BUNDLED = ("cover-letter", "profile-resume", "tailor-resume")
 
 
 def write(folder, name, text, bom=False):
@@ -204,6 +204,22 @@ def test_bundled_prompts_render_without_a_prompt_library():
     assert "X_Resume.docx" in render(shipped["tailor-resume"], {"name": "X"})
     assert [a.name for a in shipped["tailor-resume"].arguments] == ["name"]
     assert "_Cover_Letter.docx" in render(shipped["cover-letter"])
+    assert "X_Resume.docx" in render(shipped["profile-resume"], {"name": "X"})
+    assert [a.name for a in shipped["profile-resume"].arguments] == ["name"]
+
+
+def test_the_profile_resume_prompt_writes_from_experiences_and_keeps_the_upload_for_style():
+    text = render(prompts.bundled_prompts()["profile-resume"], {"name": "X"})
+    # where #204 puts the experiences, and their evidence
+    assert "resume/experiences.json" in text and "resume/setup-answers.json" in text
+    assert "links" in text and "files" in text
+    # the upload is a style guide: layout, fonts, section order, tone and length
+    for word in ("layout", "fonts", "section order", "tone", "length"):
+        assert word in text, word
+    assert "template.docx" in text and "standard layout" in text
+    # a profile finished before experiences were asked falls back to the upload's content
+    assert "## With no experiences" in text
+    assert "## Fitting to one page" in text
 
 
 def test_the_bundled_letter_prompt_has_a_questions_mode_for_apply_essays():
