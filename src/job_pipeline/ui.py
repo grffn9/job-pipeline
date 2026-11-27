@@ -40,6 +40,7 @@ from . import (
     ai_usage,
     apply,
     culture,
+    docx_page,
     edits,
     from_survey,
     pages,
@@ -217,9 +218,11 @@ UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text, undo, pdf}, text being what
-    it says, undo whether a revision kept the version it replaced, to put back, and pdf the
-    name its PDF downloads as, for a .docx when pdf is set ("" otherwise)."""
+    answers), each one the folder has: {piece, label, file, text, page, undo, pdf}, text being
+    what it says, page a .docx's page layout for the review to draw (docx_page.read; None for
+    the essay answers or a document it can't read), undo whether a revision kept the version
+    it replaced, to put back, and pdf the name its PDF downloads as, for a .docx when pdf is
+    set ("" otherwise)."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -233,11 +236,17 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
                 text = apply.docx_text(folder / file)
         except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
             text = UNREADABLE
+        page = None
+        if file.endswith(".docx") and text != UNREADABLE:
+            try:
+                page = docx_page.read(folder / file)
+            except ValueError:
+                pass  # the text is the preview
         undo = apply.earlier_version(folder, piece) is not None
         pdf_name = pdf_file(file) if pdf and file.endswith(".docx") else ""
         found.append(
-            {"piece": piece, "label": label, "file": file, "text": text, "undo": undo,
-             "pdf": pdf_name}
+            {"piece": piece, "label": label, "file": file, "text": text, "page": page,
+             "undo": undo, "pdf": pdf_name}
         )  # fmt: skip
     return found
 

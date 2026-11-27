@@ -1995,7 +1995,7 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
         "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
         "check the dates",
     ]
-    assert data["pieces"] == [
+    assert [{k: v for k, v in p.items() if k != "page"} for p in data["pieces"]] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
          "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "pdf": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
@@ -2006,6 +2006,19 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
+
+
+def test_the_review_sends_each_documents_page_layout_to_draw(site):
+    folder = packet(site)
+    (folder / "4_Acme_AI_Cover_Letter.docx").write_text("not a zip", encoding="utf-8")
+    _, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
+    resume, letter, answers = data["pieces"]
+    page = resume["page"]
+    assert page["page"]["width"] == 612 and page["tab"] == 36
+    texts = [r["text"] for b in page["blocks"] for r in b["runs"]]
+    assert texts == ["Jane Doe", "Built agents at Acme."]
+    assert letter["page"] is None  # unreadable: the page shows its text instead
+    assert answers["page"] is None  # not a Word document
 
 
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
@@ -4589,6 +4602,44 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     ]  # fmt: skip
     page.click("#review-done")
     page.wait_for_selector("#review-dialog", state="hidden")
+
+
+def test_the_review_draws_a_word_document_as_pages_with_its_tab_stops(site, browser):
+    """A real browser lays the page out: a right tab stop puts the dates at the stop, and a
+    document longer than a page goes onto a second sheet."""
+    import zipfile
+
+    from test_apply_build import CONTENT_TYPES, RELS, W
+
+    folder = packet(site, letter=False, answers=False)
+    line = (
+        '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr>'
+        "<w:r><w:t>Acme, Boston</w:t><w:tab/><w:t>06/2026 - Present</w:t></w:r></w:p>"
+    )
+    with zipfile.ZipFile(folder / "4_Acme_AI_Resume.docx", "w") as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
+        body = f"<w:body>{line * 80}</w:body>"
+        z.writestr("word/document.xml", f'<?xml version="1.0"?><w:document {W}>{body}</w:document>')
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-preview .doc-sheet")
+    assert page.locator("#review-preview .doc-sheet").count() == 2
+    # where the dates end, from the left margin, in the page's own (unscaled) points
+    end = page.evaluate(
+        """() => {
+            const body = document.querySelector("#review-preview .doc-body");
+            const pages = document.querySelector("#review-preview .doc-pages");
+            const scale = pages.getBoundingClientRect().width / pages.offsetWidth;
+            const dates = body.querySelectorAll(".doc-seg")[1];
+            const px = (dates.getBoundingClientRect().right - body.getBoundingClientRect().left);
+            return px / scale * 3 / 4;
+        }"""
+    )
+    assert abs(end - 468) < 2  # the stop at 9360 twips
+    sheet = "#review-preview .doc-sheet"
+    color = page.eval_on_selector(sheet, "s => getComputedStyle(s).backgroundColor")
+    assert color == "rgb(255, 255, 255)"
 
 
 def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
