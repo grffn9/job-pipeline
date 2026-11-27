@@ -462,15 +462,37 @@ def test_an_uploaded_cover_letter_is_copied_as_the_letter_template(tmp_path):
     assert not store.needs_letter_draft()
 
 
-def test_the_survey_has_no_sources_without_a_resume_file(tmp_path):
+def test_the_survey_has_no_sources_without_a_resume_file_or_experiences(tmp_path):
     store = Onboarding(tmp_path)
-    assert not store.has_resume()
-    with pytest.raises(OnboardingError, match="upload a resume"):
+    store.skip("resume")
+    assert not store.has_sources()
+    with pytest.raises(OnboardingError) as e:
         store.copy_sources(tmp_path / "dest")
+    assert str(e.value) == (
+        "nothing to write your resume from: add your experiences in Profile "
+        "(or upload a resume there)"
+    )
+    assert not (tmp_path / "dest").exists()
     store.save_file("resume", "cv.docx", DOCX)
-    assert store.has_resume()
+    assert store.has_sources()
     (tmp_path / "resume.docx").unlink()  # deleted by hand
-    assert not store.has_resume()
+    assert not store.has_sources()
+
+
+def test_saved_experiences_are_sources_without_a_resume_upload(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.skip("resume")
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    store.answer("titles", ["AI Engineer"])
+    assert store.has_sources()
+    dest = tmp_path / "packet" / "resume"
+    assert store.copy_sources(dest) == {"resume": None, "letter": None}
+    # no template.docx: the resume prompt builds its standard layout
+    assert "setup-answers.json" in [p.name for p in dest.iterdir()]
+    assert not (dest / "template.docx").exists() and not list(dest.glob("resume.*"))
+    assert json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))["titles"] == [
+        "AI Engineer"
+    ]
 
 
 def test_a_skipped_cover_letter_is_drafted_once_then_used_and_shown(tmp_path):
@@ -765,9 +787,20 @@ def test_skipping_the_cover_letter_drops_its_upload_and_asks_for_one_to_be_writt
 def test_only_an_optional_question_can_be_skipped(tmp_path):
     store = Onboarding(tmp_path)
     with pytest.raises(SurveyError, match="needed"):
-        store.skip("resume")
-    with pytest.raises(SurveyError, match="needed"):
         store.skip("fields")
+    with pytest.raises(SurveyError, match="needed"):
+        store.skip("experiences")  # not an upload
+
+
+def test_the_resume_style_upload_can_be_skipped_for_a_standard_layout(tmp_path):
+    spec = onboarding.step("resume")
+    assert spec["optional"] is True and spec["skip_label"] == "Skip: use a standard style"
+    store = Onboarding(tmp_path)
+    store.save_file("resume", "cv.docx", DOCX)
+    view = store.skip("resume")
+    assert view["answers"]["resume"] is None
+    assert not (tmp_path / "resume.docx").exists()  # the upload it had is dropped
+    assert onboarding.next_step(ANSWERS | {"resume": None, "cover_letter": None}) is None
 
 
 def test_company_suggestions_are_kept_with_the_answers_they_came_from(tmp_path):

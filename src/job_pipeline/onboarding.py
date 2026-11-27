@@ -45,6 +45,10 @@ COMPANY_LIMIT = 200  # companies on the list, picked or not
 UPLOAD_LIMIT = 10 * 1024 * 1024  # bytes in one uploaded template
 LETTER_DRAFT = "cover_letter.docx"  # the template drafted when the person skipped the upload
 LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a packet's resume/
+# Why a packet can't be built from the survey: apply prints it, and the ui's Runs show it.
+NO_SOURCES = (
+    "nothing to write your resume from: add your experiences in Profile (or upload a resume there)"
+)
 # The answers copied beside the resume as setup-answers.json, for the prompts to draw on.
 CONTEXT_KEYS = ("fields", "titles", "links", "location", "workplace", "experience",
                 "authorization", "extra", "causes", "priorities")  # fmt: skip
@@ -369,11 +373,13 @@ STEPS: list[dict] = [
         "kind": "file",
         "label": "Resume style",
         "question": "Upload a resume whose style we should copy",
-        "help": "A style guide only: its layout, fonts, section order and tone. What each "
-        "tailored resume says comes from your experiences.",
+        "help": "Optional, and a style guide only: its layout, fonts, section order and tone. "
+        "What each tailored resume says comes from your experiences. Skip it and we'll use a "
+        "standard layout.",
         "accept": list(DOCUMENTS),
         "max_bytes": UPLOAD_LIMIT,
-        "optional": False,
+        "optional": True,
+        "skip_label": "Skip: use a standard style",
     },
     {
         "id": "cover_letter",
@@ -945,6 +951,11 @@ def _attachment_names(experiences: list[dict]) -> set[str]:
     return {f["file"] for item in experiences for f in item["files"]}
 
 
+def _has_experiences(answers: Mapping[str, object]) -> bool:
+    saved = answers.get("experiences")
+    return isinstance(saved, list) and bool(saved)
+
+
 def _letter_skipped(answers: Mapping[str, object]) -> bool:
     """Whether the person skipped the cover letter upload: "write one for me"."""
     return "cover_letter" in answers and answers["cover_letter"] is None
@@ -1197,10 +1208,12 @@ class Onboarding:
         companies = self.answers().get("companies") or []
         return [c["name"] for c in companies if isinstance(c, dict) and c.get("selected")]
 
-    def has_resume(self) -> bool:
-        """Whether the survey has an uploaded resume on disk, to build packets from."""
+    def has_sources(self) -> bool:
+        """Whether the survey has something to build packets from: saved experiences (a
+        resume upload is then only its style) or an uploaded resume on disk."""
         with self._lock:
-            return self._resume(self._read()["answers"]) is not None
+            answers = self._read()["answers"]
+            return _has_experiences(answers) or self._resume(answers) is not None
 
     def _resume(self, answers: dict) -> Path | None:
         saved = answers.get("resume")
@@ -1240,21 +1253,26 @@ class Onboarding:
     def copy_sources(self, dest: Path) -> dict[str, str | None]:
         """Write a packet's resume sources from the survey into dest: the resume (a .docx as
         template.docx, the layout the resume prompt keeps; any other file as resume.<ext>, its
-        content), the cover letter template as cover_letter_template.<ext> and the answers the
-        prompts can use as setup-answers.json. The names written: {"resume", "letter"}."""
+        content; none when it was skipped, so the prompt uses its standard layout), the cover
+        letter template as cover_letter_template.<ext> and the answers the prompts can use as
+        setup-answers.json. The names written: {"resume", "letter"}. OnboardingError, nothing
+        written, with neither a resume upload nor saved experiences to write a resume from."""
         with self._lock:
             answers = self._read()["answers"]
             resume = self._resume(answers)
-            if resume is None:
-                raise OnboardingError("upload a resume in Setup before building an application")
+            if resume is None and not _has_experiences(answers):
+                raise OnboardingError(NO_SOURCES)
             letter = self._letter(answers)
             dest.mkdir(parents=True, exist_ok=True)
-            ext = resume.suffix.lower()
+            kept = None
+            if resume is not None:
+                ext = resume.suffix.lower()
+                kept = "template.docx" if ext == ".docx" else f"resume{ext}"
+                shutil.copyfile(resume, dest / kept)
             names: dict[str, str | None] = {
-                "resume": "template.docx" if ext == ".docx" else f"resume{ext}",
+                "resume": kept,
                 "letter": f"{LETTER_TEMPLATE}{letter.suffix.lower()}" if letter else None,
             }
-            shutil.copyfile(resume, dest / names["resume"])
             if letter:
                 shutil.copyfile(letter, dest / names["letter"])
             context = {key: answers[key] for key in CONTEXT_KEYS if key in answers}
