@@ -349,7 +349,9 @@ stay off.
 
 Because every account's runs share that login and the machine, the server runs at most
 `JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
-own account's queue and show as queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
+own account's queue and show as queued. A build waiting for the person's answers to its
+questions doesn't count: it gives its slot back meanwhile and, once answered, waits its turn
+for one again ("Waiting for a free slot"). `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
 application packets each account may start building per day; past it the page says how many
 are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
 (`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.

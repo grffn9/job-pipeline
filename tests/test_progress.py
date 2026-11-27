@@ -117,6 +117,80 @@ def test_no_answer_within_the_wait_counts_as_skipped(tmp_path):
     assert progress.read(tmp_path)["state"] == "running"
 
 
+# --- the server's run slot: lent back while the run waits, taken again before it goes on ---
+
+
+def wait_for_state(folder, state):
+    for _ in range(500):
+        if progress.read(folder).get("state") == state:
+            return progress.read(folder)
+        threading.Event().wait(0.01)
+    raise AssertionError(f"never reached {state}")
+
+
+def test_a_run_lent_a_slot_waits_for_one_again_after_its_answers(tmp_path):
+    progress.lend(tmp_path)  # the server lends its slot while the run waits for answers
+    files = progress.FileProgress(tmp_path, poll=0.01)
+    files.step(12, "Tailoring your resume")
+    worker, got = ask_in_thread(files, ["Did you lead the team?"])
+    wait_for_waiting(tmp_path)
+    progress.answer(tmp_path, 1, ["Yes"])
+    queued = wait_for_state(tmp_path, "slot")
+    assert (queued["step"], queued["ask"], queued["questions"]) == (progress.SLOT_STEP, 1, [])
+    threading.Event().wait(0.05)
+    assert worker.is_alive()  # no agent runs again until the server gives it a slot
+    progress.grant(tmp_path, 1)
+    worker.join(5)
+    assert got["answers"] == ["Yes"]
+    found = progress.read(tmp_path)
+    assert (found["state"], found["step"]) == ("running", "Tailoring your resume")
+
+
+def test_a_timed_out_round_also_waits_for_a_slot(tmp_path):
+    progress.lend(tmp_path)
+    now = [0.0]
+    seen = []
+
+    def sleep(_):
+        seen.append(progress.read(tmp_path)["state"])
+        if seen[-1] == "waiting":
+            now[0] += 100  # past the answer wait: nobody answered
+        else:
+            progress.grant(tmp_path, 1)
+
+    files = progress.FileProgress(tmp_path, wait=50, clock=lambda: now[0], sleep=sleep)
+    assert files.ask(12, "letter", ["Why Acme?"]) is None
+    assert seen == ["waiting", "slot"]
+    assert progress.read(tmp_path)["state"] == "running"
+
+
+def test_a_run_nobody_lends_a_slot_goes_straight_on(tmp_path):
+    """A run from the terminal (or a server that doesn't lend slots) never waits for a grant."""
+    files = progress.FileProgress(tmp_path, poll=0.01)
+    worker, got = ask_in_thread(files, ["Did you lead the team?"])
+    wait_for_waiting(tmp_path)
+    progress.answer(tmp_path, 1, ["Yes"])
+    worker.join(5)
+    assert got["answers"] == ["Yes"]
+
+
+def test_a_grant_that_never_comes_lets_the_run_go_on_after_the_slot_wait(tmp_path):
+    """A server that stopped meanwhile never grants: the run goes on rather than wait forever."""
+    progress.lend(tmp_path)
+    now = [0.0]
+
+    def sleep(_):
+        if progress.read(tmp_path)["state"] == "waiting":
+            progress.answer(tmp_path, 1, ["Yes"])
+        else:
+            now[0] += 100  # waiting for a slot: time passes and no grant comes
+
+    files = progress.FileProgress(tmp_path, slot_wait=500, clock=lambda: now[0], sleep=sleep)
+    assert files.ask(12, "resume", ["Q?"]) == ["Yes"]
+    assert now[0] >= 500
+    assert progress.read(tmp_path)["state"] == "running"
+
+
 def test_the_questions_asked_are_kept_to_a_readable_number_and_length(tmp_path):
     seen = []
     clock = iter([0.0, 0.0, 100.0])

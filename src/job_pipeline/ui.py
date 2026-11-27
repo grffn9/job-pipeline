@@ -325,19 +325,80 @@ class Slots:
     @contextmanager
     def hold(self) -> Iterator[None]:
         """Wait for this run's turn and a free slot, and keep it while the block runs."""
-        ticket = object()
-        with self._lock:
-            self._waiting.append(ticket)
-            self._lock.wait_for(lambda: self._waiting[0] is ticket and self._running < self.limit)
-            self._waiting.popleft()
-            self._running += 1
-            self._lock.notify_all()  # the next in line may fit too
+        self.acquire()
         try:
             yield
         finally:
-            with self._lock:
-                self._running -= 1
-                self._lock.notify_all()
+            self.release()
+
+    def acquire(self, give_up: threading.Event | None = None) -> bool:
+        """Wait, behind every run that asked before, for a free slot and take it: True. False,
+        without one, once give_up is set (the run that wanted it ended), and the next in line
+        moves up."""
+        ticket = object()
+        with self._lock:
+            self._waiting.append(ticket)
+            while not (self._waiting[0] is ticket and self._running < self.limit):
+                if give_up is not None and give_up.is_set():
+                    self._waiting.remove(ticket)
+                    self._lock.notify_all()
+                    return False
+                self._lock.wait(None if give_up is None else 0.05)
+            self._waiting.popleft()
+            self._running += 1
+            self._lock.notify_all()  # the next in line may fit too
+        return True
+
+    def release(self) -> None:
+        """Give back a slot acquire took."""
+        with self._lock:
+            self._running -= 1
+            self._lock.notify_all()
+
+
+class _Lent:
+    """A Runs run's server slot, lent out while its process waits for the person's answers
+    (progress.py): it watches the run's progress folder every poll seconds, frees the slot when
+    the run shows "waiting", and once the run wants one again ("slot") takes a turn for it
+    behind the runs already waiting and grants it. Without slots it grants at once."""
+
+    def __init__(self, slots: Slots | None, folder: Path, poll: float):
+        self.slots = slots
+        self.folder = folder
+        self.poll = poll
+        self.held = slots is not None  # the run starts holding the slot it waited for
+        self.granted = 0
+        self._done = threading.Event()
+        progress.lend(folder)
+        self._watcher = threading.Thread(target=self._watch, name="ui-run-slot", daemon=True)
+        self._watcher.start()
+
+    def _watch(self) -> None:
+        while not self._done.wait(self.poll):
+            status = progress.read(self.folder)
+            state, ask = status.get("state"), status.get("ask")
+            if state == "waiting" and self.held:
+                self.slots.release()
+                self.held = False
+            elif state == "slot" and isinstance(ask, int) and ask > self.granted:
+                if not self.held and self.slots is not None:
+                    if not self.slots.acquire(give_up=self._done):
+                        return
+                    self.held = True
+                try:
+                    progress.grant(self.folder, ask)
+                except OSError:  # tried again at the next poll
+                    logging.getLogger(__name__).warning("couldn't grant a run its slot")
+                    continue
+                self.granted = ask
+
+    def end(self) -> None:
+        """The run's process ended: stop watching and give back the slot if it holds one."""
+        self._done.set()
+        self._watcher.join()
+        if self.held:
+            self.slots.release()
+            self.held = False
 
 
 @contextmanager
@@ -416,8 +477,9 @@ class Runs:
     """The apply runs an account's page started, oldest first: packet builds and revisions of
     a packet's documents. They run one at a time in the order asked, as `job-pipeline apply`
     builds packets: each takes minutes and its own agent session. With slots, a run also
-    waits, queued, for one of the server's slots; with usage, each run's start and end are
-    recorded and its daily cap on packets is kept.
+    waits, queued, for one of the server's slots, and gives it back while it waits for the
+    person's answers (_Lent); with usage, each run's start and end are recorded and its daily
+    cap on packets is kept.
 
     Each run reports what it is doing to a folder of its own beside its log (`--progress`,
     progress.py), which its view shows: the job and step it is on, each job's result, and the
@@ -429,11 +491,13 @@ class Runs:
         log_dir: Path,
         slots: Slots | None = None,
         usage: Usage | None = None,
+        poll: float = 0.5,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self.slots = slots
         self.usage = usage
+        self.poll = poll  # seconds between looks at a running run's progress, for its slot
         self._lock = threading.Condition()
         self._runs: list[dict] = []
         self._queue: queue.Queue[dict] = queue.Queue()
@@ -510,10 +574,12 @@ class Runs:
     def _work(self) -> None:
         while True:
             run = self._queue.get()
-            with self.slots.hold() if self.slots else _no_limit():
-                self._run(run)
+            if self.slots:
+                self.slots.acquire()
+            self._run(run)
 
     def _run(self, run: dict) -> None:
+        """Run it, holding the slot acquired for it except while it waits for answers."""
         stamp = f"{datetime.now():%Y%m%d-%H%M%S}-run{run['id']}"
         log = self._log_dir / f"{stamp}.log"
         folder = self._log_dir / stamp  # where it reports what it is doing (progress.py)
@@ -521,13 +587,19 @@ class Runs:
         with self._lock:  # recorded as it leaves the queue, so the daily cap counts it once
             run |= {"state": "running", "started": time.time(), "log": log, "progress": folder}
             logged = self.usage.started(what, jobs=run["ids"]) if self.usage else None
-        code, error = None, ""
+        code, error, lent = None, "", None
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
+            lent = _Lent(self.slots, folder, self.poll)
             code = self._launch([*run["args"], "--progress", str(folder)], log)
         except Exception:  # noqa: BLE001 - the server keeps going; the reason goes to its log
             logging.getLogger(__name__).exception("couldn't start %s run %s", what, run["id"])
             error = "couldn't run job-pipeline"
+        finally:
+            if lent is not None:
+                lent.end()
+            elif self.slots:
+                self.slots.release()
         if self.usage:
             self.usage.ended(what, logged, code)
         with self._lock:
