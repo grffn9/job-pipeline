@@ -30,15 +30,18 @@ def run_page(
     actions: list[str] | None = None,
     *,
     locked: bool = False,
+    storage: dict | None = None,
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
-    until an "unlock" action), else it is unlocked once started, as onboarding.js does."""
+    until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
+    what localStorage holds when the page loads."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "failing": failing or {},
         "actions": actions or [],
         "locked": locked,
+        "storage": storage or {},
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -423,3 +426,99 @@ def test_locking_again_hides_jobs_runs_and_the_download():
     shown = run_page(view, actions=["unlock", "lock"])
     assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False}
     assert shown["download"] is False
+
+
+# --- moving the Jobs table's columns ---
+
+ORDER_KEY = "job-pipeline.column-order"
+HIDDEN_KEY = "job-pipeline.hidden-columns"
+FOUR = [
+    {"key": "company", "label": "Company"},
+    {"key": "title", "label": "Position"},
+    {"key": "status", "label": "Status"},
+    {"key": "notes", "label": "Notes"},
+]
+
+
+def four_views(jobs: list[dict] | None = None) -> dict:
+    return views(jobs or [job(1)]) | {"/api/jobs": jobs_view(jobs or [job(1)], columns=FOUR)}
+
+
+def test_dropping_a_column_header_on_another_swaps_them():
+    shown = run_page(four_views(), actions=[{"drag": "company", "drop": "status"}])
+    assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
+
+
+def test_dropping_a_column_header_on_itself_changes_nothing():
+    shown = run_page(four_views(), actions=[{"drag": "title", "drop": "title"}])
+    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
+    assert ORDER_KEY not in shown["storage"]
+
+
+def test_the_columns_menu_lists_the_columns_in_the_tables_order():
+    shown = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}])
+    assert shown["toggles"] == ["Notes", "Position", "Status", "Company"]
+
+
+def test_a_columns_menu_move_button_swaps_a_column_with_its_neighbour():
+    shown = run_page(four_views(), actions=[{"move": "title", "dir": "left"}])
+    assert shown["heads"] == ["Position", "Company", "Status", "Notes"]
+    shown = run_page(four_views(), actions=[{"move": "title", "dir": "right"}])
+    assert shown["heads"] == ["Company", "Status", "Position", "Notes"]
+
+
+def test_the_first_and_last_columns_cant_move_past_the_ends():
+    shown = run_page(four_views())
+    assert shown["moveOff"] == ["company left", "notes right"]
+
+
+def test_the_column_order_is_saved_and_used_on_the_next_visit():
+    moved = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}])
+    saved = moved["storage"][ORDER_KEY]
+    assert json.loads(saved) == ["notes", "title", "status", "company"]
+    again = run_page(four_views(), storage={ORDER_KEY: saved})
+    assert again["heads"] == ["Notes", "Position", "Status", "Company"]
+
+
+def test_a_saved_order_skips_gone_columns_and_puts_new_ones_where_the_server_has_them():
+    saved = json.dumps(["status", "gone", "company"])  # title and notes are new since it was saved
+    shown = run_page(four_views(), storage={ORDER_KEY: saved})
+    assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
+
+
+@pytest.mark.parametrize("saved", ["not json", '{"a": 1}', "[1, null]"])
+def test_a_broken_saved_order_falls_back_to_the_servers_order(saved):
+    shown = run_page(four_views(), storage={ORDER_KEY: saved})
+    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
+
+
+def test_hidden_columns_keep_their_place_when_shown_columns_swap():
+    shown = run_page(
+        four_views(),
+        storage={HIDDEN_KEY: json.dumps(["title"])},
+        actions=[{"drag": "company", "drop": "status"}],
+    )
+    assert shown["heads"] == ["Status", "Company", "Notes"]
+    assert shown["toggles"] == ["Status", "Position", "Company", "Notes"]
+
+
+def test_reset_puts_the_columns_back_in_the_servers_order():
+    shown = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}, "columns-reset"])
+    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
+    assert shown["toggles"] == ["Company", "Position", "Status", "Notes"]
+    assert ORDER_KEY not in shown["storage"]
+
+
+def test_the_selected_cell_moves_with_its_column():
+    shown = run_page(
+        four_views(),
+        actions=[{"select": "company", "id": 1}, {"drag": "company", "drop": "status"}],
+    )
+    assert shown["cellRef"] == "C1 · #1 Company"
+
+
+def test_a_moved_column_keeps_its_cells():
+    jobs = [job(1, notes="first"), job(2, notes="second")]
+    shown = run_page(four_views(jobs), actions=[{"drag": "notes", "drop": "company"}])
+    assert shown["heads"][0] == "Notes"
+    assert shown["text"].index("first") < shown["text"].index("second")
