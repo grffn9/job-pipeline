@@ -362,14 +362,14 @@ def test_each_run_reports_what_it_is_doing_from_its_own_progress_folder(tmp_path
     assert runs.wait_idle(10)
 
 
-def asking(answers_seen: list):
-    """A launch's run that asks two questions and keeps what the page answered."""
+def asking(answers_seen: list, job: int = 3):
+    """A launch's run that asks two questions about job and keeps what the page answered."""
     from job_pipeline import progress
 
     def run(folder):
         files = progress.FileProgress(folder, poll=0.01)
-        files.step(3, "Tailoring your resume")
-        answers_seen.append(files.ask(3, "resume", ["Did you lead it?", "How many users?"]))
+        files.step(job, "Tailoring your resume")
+        answers_seen.append(files.ask(job, "resume", ["Did you lead it?", "How many users?"]))
 
     return run
 
@@ -3205,7 +3205,7 @@ def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browse
 
 def test_a_run_that_asks_waits_for_your_answers_in_a_dialog(site, browser):
     seen = []
-    site.launch.during = asking(seen)
+    site.launch.during = asking(seen, job=site.ids.ml)
     page = jobs_page(site, browser)
     page.once("dialog", lambda d: d.accept())
     page.click(f"#grid tr[data-id='{site.ids.ml}'] button.apply")
