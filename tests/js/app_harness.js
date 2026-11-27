@@ -2,7 +2,9 @@
 // server, then prints what the page shows as JSON. Used by tests/test_app_js.py; reads its
 // setup from stdin:
 //   {script, views: {path: view}, failing: {path: message}, actions: [action, ...]}
-// `views` maps each API path to what it answers; a path in `failing` answers 500 with that error.
+// `views` maps each API path to what it answers; a path in `failing` answers 500 with that error;
+// a path in `pending` (a list) is never answered. The output's `withPdfs` is the review's Include
+// PDFs box: {shown, checked, disabled}.
 // An action is "apply" (press the first row's Apply button), "apply-selected" (tick every row
 // and press Apply to selected), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
@@ -296,7 +298,7 @@ async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
   const {
-    script, views, failing = {}, actions = [], locked = false, storage = {}, confirm = false,
+    script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
   } = JSON.parse(input);
   const calls = [];
   const confirms = [];
@@ -304,6 +306,7 @@ async function main() {
   const picked = [];
   const fetch = async (path, opts = {}) => {
     calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    if (pending.includes(path)) return new Promise(() => {});
     if (path in failing) {
       return { ok: false, status: 500, statusText: "Error", json: async () => ({ error: failing[path] }) };
     }
@@ -600,6 +603,11 @@ async function main() {
         prevented,
       },
       cellRef: node("cell-ref").textContent,
+      withPdfs: {
+        shown: !node("review-with-pdfs-label").hidden,
+        checked: Boolean(node("review-with-pdfs").checked),
+        disabled: Boolean(node("review-with-pdfs").disabled),
+      },
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
       reviewAdd: {
         shown: !node("review-add").hidden,

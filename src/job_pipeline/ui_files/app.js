@@ -1392,6 +1392,9 @@ function renderReview() {
     ),
   );
   const piece = data.pieces.find((p) => p.piece === r.piece);
+  // every document's PDF is started as the review opens, not as its tab is picked, so Download
+  // for submission knows whether all of them are there
+  const made = data.pieces.filter((p) => p.pdf).map((p) => ({ piece: p, pdf: reviewPdf(r, p) }));
   const pdf = reviewPdf(r, piece);
   const preview = $("#review-preview");
   const showPdf = pdf && pdf.state === "ready";
@@ -1424,10 +1427,21 @@ function renderReview() {
     pdfLink.setAttribute("download", piece.pdf);
     pdfLink.textContent = `Download ${piece.pdf}`;
   }
+  const failed = made.filter((m) => m.pdf.state === "failed");
+  const making = made.some((m) => m.pdf.state === "rendering");
+  const offerPdfs = made.length > 0 && !failed.length && !making;
   const withPdfs = $("#review-with-pdfs");
-  withPdfs.checked = r.withPdfs;
-  $("#review-with-pdfs-label").hidden = !data.pdf;
-  const zip = data.pdf && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
+  withPdfs.checked = offerPdfs && r.withPdfs;
+  withPdfs.disabled = !offerPdfs;
+  $("#review-with-pdfs-label").hidden = !made.length;
+  const pdfsNote = $("#review-pdfs-note");
+  pdfsNote.textContent = failed.length
+    ? `The PDFs aren't included in the download. ${failed.map((m) => `${m.piece.label}: ${m.pdf.message}`).join(" ")}`
+    : making
+      ? "Making the PDFs… they can be included in the download once they're all ready."
+      : "";
+  pdfsNote.hidden = !pdfsNote.textContent;
+  const zip = offerPdfs && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
   $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
   $("#review-undo").hidden = !(piece && piece.undo);
   $("#review-form").hidden = !piece;
@@ -1501,8 +1515,8 @@ async function addPiece(event) {
 }
 
 // A document's PDF, where the server makes them: the server renders it (outside the agent,
-// once per version of the file) the first time it is shown, and the review shows the pages
-// once it's ready, its text until then or if it can't be made. null for a piece with no PDF.
+// once per version of the file; a finished build has already done so) and the review shows the
+// pages once it's ready, its text until then or if it can't be made. null for a piece with no PDF.
 function reviewPdf(r, piece) {
   if (!r.data.pdf || !piece || !piece.pdf) return null;
   if (!r.pdfs[piece.piece]) {
@@ -1523,7 +1537,7 @@ async function renderPdf(r, piece) {
   }
   if (r.pdfs !== pdfs) return; // reloaded meanwhile: the new version renders on its own
   pdfs[piece] = done;
-  if (state.review === r && r.piece === piece) renderReview();
+  if (state.review === r) renderReview(); // the document shown, or what Download offers
 }
 
 function pdfPath(id, piece) {
