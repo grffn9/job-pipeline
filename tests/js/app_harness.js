@@ -9,8 +9,10 @@
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
 // selecting it and pressing Enter, type value, press the key), {choose: column key, id, value,
 // press: "Escape"?} (open that cell's dropdown, pick value, or press Escape), or {multi: column
-// key, id, pick: {name: "required" | "optional" | "none"}, press: "save" | "cancel"} (open
-// that cell's checklist, set each named document, press Save or Cancel). Prints {banner, text,
+// key, id, pick: {name: "required" | "optional" | "none"}, press: "save" | "cancel" | "none" |
+// "Escape" | "Enter" | "Enter-optional" | "Enter-cancel" | "blur-outside" | "blur-to-search" |
+// "blur-inside" | "click-inside" | "safari-cancel"} (open that cell's checklist, set each named
+// document, then act on it or leave it open with "none"). Prints {banner, text,
 // confirms, calls, noEditor, picked}: `picked` is what each checklist had ticked when it
 // opened, `text` every string the page shows (text and title attributes) in the order drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
@@ -89,8 +91,11 @@ class Node {
   addEventListener(type, fn) {
     (this.listeners[type] ||= []).push(fn);
   }
+  removeEventListener(type, fn) {
+    if (this.listeners[type]) this.listeners[type] = this.listeners[type].filter((f) => f !== fn);
+  }
   fire(type, event = {}) {
-    for (const fn of this.listeners[type] || []) fn({ target: this, preventDefault() {}, ...event });
+    for (const fn of [...(this.listeners[type] || [])]) fn({ target: this, preventDefault() {}, ...event });
   }
   append(...kids) {
     for (const k of kids) {
@@ -245,6 +250,9 @@ function document_() {
     addEventListener(type, fn) {
       (pageListeners[type] ||= []).push(fn);
     },
+    removeEventListener(type, fn) {
+      if (pageListeners[type]) pageListeners[type] = pageListeners[type].filter((f) => f !== fn);
+    },
     get activeElement() {
       return focused;
     },
@@ -345,7 +353,7 @@ async function main() {
     } else if (action === "menu") {
       accountButton.fire("click");
     } else if (action === "outside-click") {
-      for (const fn of pageListeners.click || []) fn({ target: node("grid-wrap"), preventDefault() {} });
+      for (const fn of [...(pageListeners.click || [])]) fn({ target: node("grid-wrap"), preventDefault() {} });
     } else if (action.menu) {
       const item = tabs.find((b) => b.dataset.tab === action.menu);
       item.fire("click");
@@ -384,8 +392,9 @@ async function main() {
       const key = action.choose || action.multi;
       const td = row(action.id).querySelector(`td.c-${key}`);
       querySelector("#grid-wrap").fire("dblclick", { target: td });
-      const select = td.querySelector("select");
-      const list = td.querySelector("div.multi-edit");
+      const freshTd = row(action.id).querySelector(`td.c-${key}`);
+      const select = freshTd.querySelector("select");
+      const list = freshTd.querySelector("div.multi-edit");
       if (action.choose && select) {
         if (action.press === "Escape") {
           select.fire("keydown", { key: "Escape" });
@@ -409,7 +418,40 @@ async function main() {
           optional.checked = how === "optional";
           optional.fire("change");
         }
-        list.querySelector(`button.${action.press || "save"}`).fire("click");
+        if (action.press === "none") {
+          // leave the checklist open for subsequent actions
+        } else if (action.press === "Escape") {
+          list.fire("keydown", { key: "Escape" });
+        } else if (action.press === "Enter") {
+          list.fire("keydown", { key: "Enter", target: boxes[0] });
+        } else if (action.press === "Enter-optional") {
+          list.fire("keydown", { key: "Enter", target: boxes[1] });
+        } else if (action.press === "Enter-cancel") {
+          const cancel = list.querySelector("button.cancel");
+          cancel.fire("keydown", { key: "Enter", target: cancel });
+          cancel.fire("click");
+        } else if (action.press === "blur-outside") {
+          list.fire("focusout", { relatedTarget: null });
+        } else if (action.press === "blur-to-search") {
+          node("search").focus();
+          list.fire("focusout", { relatedTarget: node("search") });
+        } else if (action.press === "blur-inside") {
+          list.fire("focusout", { relatedTarget: boxes[1] });
+        } else if (action.press === "click-inside") {
+          list.fire("mousedown");
+          list.fire("focusout", { relatedTarget: null });
+          for (const fn of [...(pageListeners.mouseup || [])]) fn({ target: list });
+          for (const fn of [...(pageListeners.click || [])]) fn({ target: list, preventDefault() {} });
+        } else if (action.press === "safari-cancel") {
+          const cancel = list.querySelector("button.cancel");
+          list.fire("mousedown", { target: cancel });
+          list.fire("focusout", { relatedTarget: null });
+          for (const fn of [...(pageListeners.mouseup || [])]) fn({ target: cancel });
+          cancel.fire("click");
+          for (const fn of [...(pageListeners.click || [])]) fn({ target: cancel, preventDefault() {} });
+        } else {
+          list.querySelector(`button.${action.press || "save"}`).fire("click");
+        }
       } else {
         noEditor.push(`#${action.id} ${key}`);
       }
@@ -422,7 +464,7 @@ async function main() {
       } else {
         grid.fire("dblclick", { target: td });
       }
-      const input = td.querySelector("input");
+      const input = row(action.id).querySelector(`td.c-${action.edit}`).querySelector("input");
       if (!input) {
         noEditor.push(`#${action.id} ${action.edit}`);
       } else {
@@ -499,6 +541,8 @@ async function main() {
       calls,
       noEditor,
       picked,
+      multiOpen: Boolean(body.querySelector("div.multi-edit")),
+      focused: focused ? focused.attrs.id || "" : "",
       rows: body.children.filter((n) => n.dataset.id !== undefined).map((n) => Number(n.dataset.id)),
       tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
       views: sections.filter((x) => !x.hidden).map((x) => x.id),
