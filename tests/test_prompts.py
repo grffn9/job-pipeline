@@ -331,5 +331,6 @@ def test_the_profile_resume_prompt_writes_its_bullets_with_resume_bullets():
     assert [a.name for a in bullets.arguments] == ["details", "job_description"]
     text, used = prompts.compose(shipped["profile-resume"], {"name": "X"}, None)
     assert [p.name for p in used] == ["resume-bullets"]
+    text = text.replace("\r\n", "\n")  # a Windows checkout's prompt files can be CRLF
     assert "<job_description>\njob_description.md" in text
     assert "{{" not in text
