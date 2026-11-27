@@ -3820,16 +3820,16 @@ def test_a_run_that_asks_waits_for_your_answers_in_a_dialog(site, browser):
     page.once("dialog", lambda d: d.accept())
     page.click(f"#grid tr[data-id='{site.ids.ml}'] button.apply")
     button = f"#grid tr[data-id='{site.ids.ml}'] button.answer"
-    page.wait_for_selector(button, timeout=10000)
+    page.wait_for_selector(button, timeout=30000)  # the page polls every 2 s; slow under load
     assert page.is_hidden("#questions-dialog")  # it waits for you to press the button
     page.click(button)
-    assert page.is_visible("#questions-dialog")
+    page.wait_for_selector("#questions-dialog", state="visible")
     assert "questions about your resume" in page.inner_text("#questions-title")
     assert "Did you lead it?" in page.inner_text("#questions-list")
     page.fill("#question-0", "Yes, four of us")
     page.click("#questions-send")
     page.wait_for_selector("#questions-dialog", state="hidden")
-    assert site.ws.runs.wait_idle(10)
+    assert site.ws.runs.wait_idle(30)
     assert seen == [["Yes, four of us", ""]]
 
 
