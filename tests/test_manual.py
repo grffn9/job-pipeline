@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from job_pipeline import agent, apply, cli, llm, manual, posting
-from job_pipeline.db import MANUAL_LABEL, JobDB
+from job_pipeline.db import ENTERED_MANUAL, JobDB
 from job_pipeline.http import FetchError
 from job_pipeline.models import Job
 
@@ -244,7 +244,7 @@ def test_the_guided_flow_offers_the_draft_and_takes_corrections(adding, capsys):
     row = only_row(adding)
     assert (row["company"], row["title"]) == ("Acme", "Staff-free ML Engineer")
     assert (row["locations"], row["category"]) == (["Boston, MA"], "Applied ML")
-    assert (row["url"], row["status"], row["learned_via"]) == (LINK, "new", MANUAL_LABEL)
+    assert (row["url"], row["status"], row["entered"]) == (LINK, "new", ENTERED_MANUAL)
     assert any("Company [Acme]" in p for p in adding.prompts)
     assert any("Title [ML Engineer]" in p for p in adding.prompts)
     assert f"Saved as job #{row['id']}" in capsys.readouterr().out

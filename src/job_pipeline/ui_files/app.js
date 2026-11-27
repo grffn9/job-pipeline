@@ -8,7 +8,7 @@ const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttri
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order you put them
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance", "essays", "similar_to"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 // A column the person edits in place has an edit spec from the server ({kind: text | date |
 // int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
@@ -30,7 +30,7 @@ const state = {
   sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
   query: "",
   statusFilter: new Set(),
-  hideFiltered: false,
+  showFiltered: false, // jobs your prefs rule out stay hidden unless you ask for them
   hidden: loadHidden(),
   dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
@@ -216,32 +216,21 @@ function plural(n, one, many = one + "s") {
 
 // --- cell values ---
 
-function variantText(v, withLink) {
-  const parts = [v.title, v.location];
-  if (withLink) parts.push(v.url);
-  return parts.filter(Boolean).join(" — ") || v.url || "";
-}
-
 function display(job, key, full = false) {
   const v = job[key];
   switch (key) {
-    case "locations":
-    case "countries":
-      return (v || []).join("; ");
-    case "variants":
-      return (v || []).map((x) => variantText(x, full)).join("; ");
+    case "where": // full: every other place it lists, not just how many
+      return (full && job.where_all) || v || "";
+    case "materials": // the required essays too, counted from the form or typed in by hand
+      return job.essays > 0 ? `${v}, ${plural(job.essays, "essay")}` : v || "";
     case "form_read":
       return v ? "Yes" : "No";
-    case "essays": // counted from the form, or typed in by hand
-      return job.form_read || v ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
     case "growth": // kinds of career-growth signal it lists; blank when it lists none
     case "mission": // fit with the person's causes, 1-5; blank when there is no signal
       return v ? String(v) : "";
     case "balance": // signals for minus against work-life balance; blank when there are none
       return v > 0 ? `+${v}` : v ? String(v) : "";
-    case "similar_to":
-      return v ? `#${v}` : "";
   }
   if (v === null || v === undefined) return "";
   if (typeof v === "object") return JSON.stringify(v);
@@ -251,7 +240,6 @@ function display(job, key, full = false) {
 function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
-  if (key === "essays") return job.form_read || job.essays ? job.essays : null;
   if (["benefits", "growth", "mission"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
@@ -413,7 +401,7 @@ function visibleJobs() {
   let rows = state.jobs.filter(
     (j) =>
       (state.statusFilter.size === 0 || state.statusFilter.has(j.status)) &&
-      (!state.hideFiltered || !j.filtered) &&
+      (state.showFiltered || !j.filtered) &&
       (!q || state.columns.some((c) => display(j, c.key, true).toLowerCase().includes(q))),
   );
   return state.sort ? [...rows].sort(compare) : inYourOrder(rows);
@@ -465,8 +453,17 @@ function renderGrid() {
   }
   if (open) keepEditor(open, caret);
   renderChips();
+  renderFilteredToggle();
   renderStatus();
   showCell();
+}
+
+// Jobs your prefs rule out (prefs changed since they were found, or added by hand) are kept,
+// so changing the prefs back brings them back, but they stay hidden unless you ask for them.
+function renderFilteredToggle() {
+  const n = state.jobs.filter((j) => j.filtered).length;
+  $("#show-filtered-toggle").hidden = n === 0;
+  $("#show-filtered-text").textContent = `Show ${plural(n, "job")} your preferences rule out`;
 }
 
 // A redraw (a finished scan, run or pull reloads the table at any time) puts the open cell
@@ -554,8 +551,50 @@ function headerCell(col) {
       text: col.label + arrow,
       onclick: () => cycleSort(col.key),
     }),
+    col.help ? helpButton(col) : null,
   );
   return th;
+}
+
+// A column's "?": its explanation in a popup under it (and as its tooltip).
+function helpButton(col) {
+  return el("button", {
+    type: "button",
+    class: "col-help",
+    "aria-label": `What ${col.label} means`,
+    "aria-expanded": "false",
+    title: col.help,
+    text: "?",
+    onclick: (e) => {
+      e.stopPropagation();
+      toggleHelp(e.currentTarget, col);
+    },
+  });
+}
+
+function toggleHelp(button, col) {
+  const pop = $("#col-help");
+  const open = !pop.hidden && pop.dataset.key === col.key;
+  closeHelp();
+  if (open) return;
+  $("#col-help-title").textContent = col.label;
+  $("#col-help-text").textContent = col.help;
+  pop.dataset.key = col.key;
+  pop.hidden = false;
+  const box = button.getBoundingClientRect();
+  const left = Math.max(8, Math.min(box.left, window.innerWidth - pop.offsetWidth - 8));
+  pop.style.left = `${left + window.scrollX}px`;
+  pop.style.top = `${box.bottom + window.scrollY + 4}px`;
+  button.setAttribute("aria-expanded", "true");
+}
+
+function closeHelp() {
+  const pop = $("#col-help");
+  if (pop.hidden) return;
+  pop.hidden = true;
+  for (const b of document.querySelectorAll(".col-help[aria-expanded=true]")) {
+    b.setAttribute("aria-expanded", "false");
+  }
 }
 
 function cycleSort(key) {
@@ -566,9 +605,8 @@ function cycleSort(key) {
 }
 
 function rowFor(job, i, cols) {
-  const classes = [job.filtered ? "dim" : "", job.similar_to ? "similar" : ""].filter(Boolean);
-  const tr = el("tr", { class: classes.join(" ") || undefined, "data-id": job.id });
-  if (job.filtered) tr.title = `Filtered out by your prefs: ${job.filtered}`;
+  const tr = el("tr", { class: job.filtered ? "dim" : undefined, "data-id": job.id });
+  if (job.filtered) tr.title = `Ruled out by your preferences: ${job.filtered}`;
   const box = el("input", {
     type: "checkbox",
     "data-id": job.id,
@@ -1266,8 +1304,8 @@ async function openReview(job) {
     state.review = { id: job.id, data, piece, pdfs: {}, withPdfs: true };
     $("#review-request").value = "";
     $("#review-error").hidden = true;
+    openDialog($("#review-dialog")); // open first: a Word page is laid out by measuring it
     renderReview();
-    openDialog($("#review-dialog"));
   } catch (e) {
     showError(`Couldn't open #${job.id}'s packet: ${e.message}`);
   }
@@ -1318,14 +1356,19 @@ function renderReview() {
   const piece = data.pieces.find((p) => p.piece === r.piece);
   const pdf = reviewPdf(r, piece);
   const preview = $("#review-preview");
-  preview.className = pdf && pdf.state === "ready" ? "review-preview pdf" : "review-preview";
+  const showPdf = pdf && pdf.state === "ready";
+  const showPage = !showPdf && piece && piece.page;
+  preview.className = showPdf ? "review-preview pdf" : showPage ? "review-preview page" : "review-preview";
   preview.replaceChildren(
     ...(!piece
       ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
-      : pdf && pdf.state === "ready"
+      : showPdf
         ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece), title: `${piece.label} (PDF)` })]
-        : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
+        : showPage
+          ? []
+          : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
   );
+  if (showPage) drawPages(preview, piece.page);
   const note = $("#review-pdf-note");
   note.textContent = pdfNote(data, piece, pdf);
   note.hidden = !note.textContent;
@@ -1387,10 +1430,225 @@ function pdfPath(id, piece) {
 
 function pdfNote(data, piece, pdf) {
   if (!piece || !piece.file.endsWith(".docx")) return "";
-  if (!data.pdf) return "A PDF preview isn't available on this server, so this is the document's text.";
-  if (pdf.state === "rendering") return "Making the PDF… this is the document's text until it's ready.";
-  if (pdf.state === "failed") return `${pdf.message}. This is the document's text.`;
+  const shown = piece.page
+    ? "this is the page drawn from the document, and Word may break a line or page a little differently"
+    : "this is the document's text";
+  if (!data.pdf) return `A PDF preview isn't available on this server, so ${shown}.`;
+  if (pdf.state === "rendering") return `Making the PDF… until it's ready, ${shown}.`;
+  if (pdf.state === "failed") return `${pdf.message}. So ${shown}.`;
   return "";
+}
+
+// --- a Word document drawn as white pages, from the layout the server reads (docx_page.py) ---
+// Lines break where the browser breaks them, so it is close to Word, not exact. Every value
+// from the document is set as text or as a style property, never as markup.
+
+const PX = 4 / 3; // CSS pixels in a point
+const pt = (n) => `${Number(n) || 0}pt`;
+// The height of a single-spaced line in Word, as a multiple of the font size, by font.
+const SINGLE_LINE = { calibri: 1.22, aptos: 1.2, arial: 1.15, garamond: 1.12, georgia: 1.14, cambria: 1.17 };
+// Fonts with the same metrics, for a viewer who hasn't the document's own.
+const SAME_METRICS = {
+  calibri: "Carlito",
+  cambria: "Caladea",
+  "times new roman": "Liberation Serif",
+  arial: "Liberation Sans",
+  "courier new": "Liberation Mono",
+  garamond: "EB Garamond",
+};
+const SERIF = /times|garamond|georgia|cambria|book|palatino|baskerville|caslon|minion|serif/i;
+
+function fontStack(name) {
+  const font = String(name || "").replace(/[^\w \-]/g, "");
+  const twin = SAME_METRICS[font.toLowerCase()];
+  const generic = /mono|courier|consol/i.test(font) ? "monospace" : SERIF.test(font) && !/sans/i.test(font) ? "serif" : "sans-serif";
+  return [font && `"${font}"`, twin && `"${twin}"`, generic].filter(Boolean).join(", ");
+}
+
+function lineHeight(p) {
+  const single = SINGLE_LINE[String(p.font || "").toLowerCase()] || 1.15;
+  if (p.rule === "exact") return pt(p.line);
+  if (p.rule === "atLeast") return `max(${single}em, ${pt(p.line)})`;
+  return String(Math.round(single * (Number(p.line) || 1) * 1000) / 1000);
+}
+
+// One line of the paragraph mark's size, in points: an empty paragraph is still a line in Word.
+function lineMinimum(p) {
+  const single = (SINGLE_LINE[String(p.font || "").toLowerCase()] || 1.15) * (Number(p.size) || 10);
+  if (p.rule === "exact") return Number(p.line) || 0;
+  if (p.rule === "atLeast") return Math.max(single, Number(p.line) || 0);
+  return single * (Number(p.line) || 1);
+}
+
+function drawRun(run) {
+  const span = el("span", { text: run.text });
+  const s = span.style;
+  s.fontFamily = fontStack(run.font);
+  s.fontSize = pt(run.valign ? run.size * 0.65 : run.size);
+  if (run.bold) s.fontWeight = "bold";
+  if (run.italic) s.fontStyle = "italic";
+  const lines = [run.underline && "underline", run.strike && "line-through"].filter(Boolean);
+  if (lines.length) s.textDecorationLine = lines.join(" ");
+  if (run.caps) s.textTransform = "uppercase";
+  if (run.small_caps) s.fontVariant = "small-caps";
+  if (/^[0-9A-Fa-f]{6}$/.test(run.color || "")) s.color = `#${run.color}`;
+  if (run.valign === "super" || run.valign === "sub") s.verticalAlign = run.valign;
+  return span;
+}
+
+// A paragraph: an outer box for the space before and after (paddings, so they add up as in
+// Word rather than collapse) around the text box with its indents, border and runs. A tab is
+// an empty inline box sized once the paragraph is on the page (placeTabs).
+function drawParagraph(p) {
+  const text = el("div", { class: "doc-text" });
+  const s = text.style;
+  s.textAlign = p.align;
+  s.marginLeft = pt(p.left);
+  s.marginRight = pt(p.right);
+  s.textIndent = pt(p.first);
+  s.fontFamily = fontStack(p.font);
+  s.fontSize = pt(p.size);
+  s.lineHeight = lineHeight(p);
+  s.minHeight = pt(lineMinimum(p));
+  for (const [side, Side] of [["top", "Top"], ["bottom", "Bottom"]]) {
+    const edge = p.border && p.border[side];
+    if (!edge) continue;
+    const color = /^[0-9A-Fa-f]{6}$/.test(edge.color || "") ? `#${edge.color}` : "#000";
+    s[`border${Side}`] = `${pt(edge.width)} solid ${color}`;
+    s[`padding${Side}`] = pt(edge.space);
+  }
+  const tab = () => el("span", { class: "doc-tab" });
+  if (p.marker) {
+    const marker = drawRun(p.marker);
+    marker.className = "doc-marker";
+    marker.style.textIndent = "0"; // an inline box would indent its own first line again
+    if (p.marker.suffix === "tab" && p.first < 0) marker.style.minWidth = pt(-p.first);
+    text.append(marker);
+    if (p.marker.suffix === "tab" && !(p.first < 0)) text.append(tab());
+    else if (p.marker.suffix === "space") text.append(" ");
+  }
+  let seg = el("span", { class: "doc-seg" });
+  text.append(seg);
+  for (const run of p.runs) {
+    if (run.tab) {
+      seg = el("span", { class: "doc-seg" });
+      text.append(tab(), seg);
+    } else if (run.br) seg.append(el("br"));
+    else seg.append(drawRun(run));
+  }
+  const box = el("div", { class: "doc-p" }, text);
+  box.style.paddingTop = pt(p.before);
+  box.style.paddingBottom = pt(p.after);
+  box.docText = text;
+  box.docBlock = p;
+  return box;
+}
+
+function drawTable(t) {
+  const table = el("table", { class: t.borders ? "doc-table ruled" : "doc-table" });
+  table.append(el("colgroup", {}, ...t.cols.map((w) => {
+    const col = el("col");
+    col.style.width = pt(w);
+    return col;
+  })));
+  const body = el("tbody");
+  for (const row of t.rows) {
+    body.append(el("tr", {}, ...row.map((cell) => {
+      const td = el("td", cell.span > 1 ? { colspan: cell.span } : {});
+      for (const block of cell.blocks) td.append(drawBlock(block));
+      return td;
+    })));
+  }
+  table.append(body);
+  return table;
+}
+
+function drawBlock(block) {
+  return block.kind === "table" ? drawTable(block) : block.kind === "p" ? drawParagraph(block) : el("div");
+}
+
+// Size each tab of a paragraph on the page so the text after it starts at (or, for a right
+// or centered stop, ends at or centers on) the next tab stop, measured from the left margin
+// as Word does: the paragraph's stops, the hanging indent, then the document's default stops.
+function placeTabs(box, layout) {
+  const text = box.docText;
+  const p = box.docBlock;
+  if (!text || !p) return;
+  const tabs = [...text.children].filter((k) => k.className === "doc-tab");
+  const stops = p.tabs.map((s) => ({ pos: s.pos * PX, align: s.align }));
+  if (p.first < 0) stops.push({ pos: p.left * PX, align: "left" });
+  stops.sort((a, b) => a.pos - b.pos);
+  const step = (Number(layout.tab) || 36) * PX;
+  const body = box.parentNode; // the sheet's text area, not yet scaled
+  if (!body || !tabs.length) return;
+  const margin = body.getBoundingClientRect().left;
+  for (const tab of tabs) {
+    const x = tab.getBoundingClientRect().left - margin;
+    const stop = stops.find((s) => s.pos > x + 0.5) || { pos: (Math.floor(x / step) + 1) * step, align: "left" };
+    const after = tab.nextElementSibling ? tab.nextElementSibling.getBoundingClientRect().width : 0;
+    let width = stop.pos - x;
+    if (stop.align === "right" || stop.align === "decimal") width -= after;
+    else if (stop.align === "center") width -= after / 2;
+    // a hair short, so text ending right at the margin doesn't wrap on a rounding error
+    tab.style.width = `${Math.max(0, width - 0.05)}px`;
+  }
+}
+
+function newSheet(pages, page) {
+  const body = el("div", { class: "doc-body" });
+  const sheet = el("div", { class: "doc-sheet" }, body);
+  const s = sheet.style;
+  s.width = pt(page.width);
+  s.minHeight = pt(page.height);
+  s.padding = [page.top, page.right, page.bottom, page.left].map(pt).join(" ");
+  pages.append(sheet);
+  return body;
+}
+
+// The document's blocks laid onto sheets the size of its pages: a block that runs past the
+// bottom margin starts the next sheet, as does a page break. Then the sheets are scaled to fit.
+function drawPages(preview, layout) {
+  const { page } = layout;
+  const pages = el("div", { class: "doc-pages" });
+  const frame = el("div", { class: "doc-frame" }, pages);
+  preview.append(frame);
+  const room = (page.height - page.top - page.bottom) * PX;
+  let body = newSheet(pages, page);
+  for (const block of layout.blocks) {
+    if (block.kind === "break") {
+      body = newSheet(pages, page);
+      continue;
+    }
+    const box = drawBlock(block);
+    body.append(box);
+    placeTabs(box, layout);
+    const measured = box.docText || box;
+    const bottom = (measured.offsetTop || 0) + (measured.offsetHeight || 0);
+    if (bottom > room + 1 && body.children.length > 1) {
+      body = newSheet(pages, page);
+      body.append(box); // moves it
+    }
+  }
+  fitPages(frame);
+}
+
+// Scale the sheets down to the preview's width (never up), keeping their own proportions.
+function fitPages(frame) {
+  const pages = frame.firstChild;
+  const sheet = pages && pages.firstChild;
+  const room = frame.parentNode ? frame.parentNode.clientWidth - 32 : 0;
+  if (!sheet || !room || !sheet.offsetWidth) return;
+  const scale = Math.min(1, room / sheet.offsetWidth);
+  pages.style.transform = `scale(${scale})`;
+  frame.style.width = `${sheet.offsetWidth * scale}px`;
+  frame.style.height = `${pages.offsetHeight * scale}px`;
+}
+
+if (typeof window.addEventListener === "function") {
+  window.addEventListener("resize", () => {
+    const frame = document.querySelector("#review-preview .doc-frame");
+    if (frame) fitPages(frame);
+  });
 }
 
 // While a run is working on the packet open for review (a revision, say), the review says
@@ -1534,6 +1792,7 @@ async function addJob(event) {
       company: $("#add-company").value,
       title: $("#add-title").value,
       url: $("#add-url").value,
+      learned_via: $("#add-learned-via").value,
       notes: $("#add-notes").value,
     });
     closeAddJobDialog();
@@ -2070,10 +2329,17 @@ function wire() {
       renderGrid();
     }, 120);
   });
-  $("#hide-filtered").addEventListener("change", (e) => {
-    state.hideFiltered = e.target.checked;
+  $("#show-filtered").addEventListener("change", (e) => {
+    state.showFiltered = e.target.checked;
     renderGrid();
   });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#col-help")) closeHelp();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeHelp();
+  });
+  $("#grid-wrap").addEventListener("scroll", closeHelp);
   $("#refresh").addEventListener("click", () => {
     loadJobs();
     refreshRuns().catch(() => {});

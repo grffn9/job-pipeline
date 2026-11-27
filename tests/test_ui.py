@@ -96,9 +96,8 @@ def test_job_rows_are_in_rank_order_with_every_stored_property(jobs):
     assert [r["id"] for r in rows] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml, ids.uk]
     assert [r["rank"] for r in rows] == [1, 2, 3, 4, 5, 6]
     for r in rows:
-        assert set(COLUMNS) - {"edited"} | {"id"} <= set(r)  # every stored field
-        for internal in ("title_key", "company_key", "edited"):  # bookkeeping stays out
-            assert internal not in r
+        assert set(COLUMNS) - set(ui._INTERNAL) | {"id"} <= set(r)  # every stored field shown
+        assert not set(ui._INTERNAL) & set(r)  # internal keys stay out
 
 
 def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
@@ -107,10 +106,26 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert ml["pay"] == "$120,000–$150,000 USD/year + equity"
     assert ml["pay_sort"] == 120000
     assert ml["where"] == "other" and ml["effort"] == 2  # no commute tiers; a letter costs 2
-    assert ml["locations"] == ["Boston, MA"] and ml["notes"] == "met them at a fair"
+    assert ml["notes"] == "met them at a fair"
     assert rows[jobs.ids.fde]["pay"] == "" and rows[jobs.ids.fde]["pay_sort"] is None
-    assert rows[jobs.ids.fde2]["similar_to"] == jobs.ids.fde
-    assert rows[jobs.ids.fde]["similar_to"] is None
+    assert not {"similar_to", "variants", "reason", "countries", "locations"} & set(ml)
+
+
+def test_location_sums_up_the_best_place_how_it_is_worked_and_the_others(tmp_path):
+    prefs = Prefs(commute=(("A", ("Boston, MA",)),))
+    job = Job(
+        "Acme", "AI Engineer", "https://a/1", location="Boston, MA",
+        extra_locations=["New York, NY", "Austin, TX"], workplace="hybrid",
+    )  # fmt: skip
+    remote = Job("Beta", "AI Engineer", "https://b/1", location="Remote", workplace="remote")
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([job, remote], "2026-11-14")
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, prefs, tmp_path)}
+    assert got["Acme"]["where"] == "Boston, MA (A) · Hybrid · +2 more"
+    assert got["Acme"]["where_all"] == ("Boston, MA (A) · Hybrid · also New York, NY; Austin, TX")
+    assert got["Beta"]["where"] == got["Beta"]["where_all"] == "remote"
+    assert ("where", "Location") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
 def test_job_rows_show_job_security_as_a_word_and_sort_stable_first(tmp_path):
@@ -204,8 +219,17 @@ def test_columns_cover_every_property_a_row_has(jobs):
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
     not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
-    assert set(keys) == set(row) - not_shown - sort_only
+    # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials)
+    # and every place the job lists (Location in full).
+    within = {"filtered", "essays", "where_all"}
+    assert set(keys) == set(row) - not_shown - sort_only - within
     assert all(c["label"] for c in ui.COLUMNS)
+
+
+def test_the_scores_that_need_it_explain_themselves():
+    helps = {c["key"]: c.get("help", "") for c in ui.COLUMNS}
+    assert {k for k, v in helps.items() if v} == {"culture", "growth", "balance"}
+    assert "mentorship" in helps["growth"] and "on-call" in helps["balance"]
 
 
 # --- apply runs: one `job-pipeline apply` process at a time ---
@@ -1551,7 +1575,7 @@ def test_columns_say_how_each_correctable_field_is_edited():
     assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
     assert spec["culture"]["kind"] == "choice"
     for key in ("rank", "id", "effort", "where", "title_fit", "job_id", "source", "scan_date",
-                "status", "similar_to", "filtered", "packet", "form_read"):  # fmt: skip
+                "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
 
 
@@ -1567,13 +1591,14 @@ def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
     assert job["title"] == "Senior ML Engineer"
     assert job["materials"] == "Resume, Writing Sample, Transcript"
     assert job["effort"] == 3  # worked out again from the new materials
-    assert job["pay"] == "" and job["locations"] == ["Austin, TX"]
+    assert job["pay"] == ""
     assert "edited" not in job and "title_key" not in job
     # The whole table, ranked again, so every row's rank follows the change.
     assert {r["id"] for r in data["jobs"]} == set(vars(site.ids).values())
     assert next(r for r in data["jobs"] if r["id"] == ml) == job
     row = stored(site, ml)
     assert row["pay"] is None and row["edited"] == ["title", "materials", "pay", "locations"]
+    assert row["locations"] == ["Austin, TX"]
 
 
 def test_a_correction_that_cant_be_read_says_why(site):
@@ -1995,7 +2020,7 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
         "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
         "check the dates",
     ]
-    assert data["pieces"] == [
+    assert [{k: v for k, v in p.items() if k != "page"} for p in data["pieces"]] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
          "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "pdf": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
@@ -2006,6 +2031,19 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
+
+
+def test_the_review_sends_each_documents_page_layout_to_draw(site):
+    folder = packet(site)
+    (folder / "4_Acme_AI_Cover_Letter.docx").write_text("not a zip", encoding="utf-8")
+    _, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
+    resume, letter, answers = data["pieces"]
+    page = resume["page"]
+    assert page["page"]["width"] == 612 and page["tab"] == 36
+    texts = [r["text"] for b in page["blocks"] for r in b["runs"]]
+    assert texts == ["Jane Doe", "Built agents at Acme."]
+    assert letter["page"] is None  # unreadable: the page shows its text instead
+    assert answers["page"] is None  # not a Word document
 
 
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
@@ -4599,6 +4637,44 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     ]  # fmt: skip
     page.click("#review-done")
     page.wait_for_selector("#review-dialog", state="hidden")
+
+
+def test_the_review_draws_a_word_document_as_pages_with_its_tab_stops(site, browser):
+    """A real browser lays the page out: a right tab stop puts the dates at the stop, and a
+    document longer than a page goes onto a second sheet."""
+    import zipfile
+
+    from test_apply_build import CONTENT_TYPES, RELS, W
+
+    folder = packet(site, letter=False, answers=False)
+    line = (
+        '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr>'
+        "<w:r><w:t>Acme, Boston</w:t><w:tab/><w:t>06/2026 - Present</w:t></w:r></w:p>"
+    )
+    with zipfile.ZipFile(folder / "4_Acme_AI_Resume.docx", "w") as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
+        body = f"<w:body>{line * 80}</w:body>"
+        z.writestr("word/document.xml", f'<?xml version="1.0"?><w:document {W}>{body}</w:document>')
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-preview .doc-sheet")
+    assert page.locator("#review-preview .doc-sheet").count() == 2
+    # where the dates end, from the left margin, in the page's own (unscaled) points
+    end = page.evaluate(
+        """() => {
+            const body = document.querySelector("#review-preview .doc-body");
+            const pages = document.querySelector("#review-preview .doc-pages");
+            const scale = pages.getBoundingClientRect().width / pages.offsetWidth;
+            const dates = body.querySelectorAll(".doc-seg")[1];
+            const px = (dates.getBoundingClientRect().right - body.getBoundingClientRect().left);
+            return px / scale * 3 / 4;
+        }"""
+    )
+    assert abs(end - 468) < 2  # the stop at 9360 twips
+    sheet = "#review-preview .doc-sheet"
+    color = page.eval_on_selector(sheet, "s => getComputedStyle(s).backgroundColor")
+    assert color == "rgb(255, 255, 255)"
 
 
 def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
