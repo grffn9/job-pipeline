@@ -12,6 +12,9 @@ const WEB_LINK = /^https?:\/\/\S+$/i;
 const EDITABLE = new Set(["submitted", "network", "interview", "notes"]);
 const DATES = new Set(["submitted", "interview"]);
 const EDIT_HINT = "Double-click or press Enter to edit";
+const MOVE_HINT =
+  "Drag to move this row; hold Shift as you drop to swap it with that row. " +
+  "Alt+↑ or Alt+↓ moves the selected row.";
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
 
@@ -22,7 +25,7 @@ const state = {
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
   ownKey: false, // whether this server can keep the account's own AI key
-  sort: null, // {key, dir: 1 | -1}; null = rank order
+  sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
   query: "",
   statusFilter: new Set(),
   hideFiltered: false,
@@ -245,6 +248,135 @@ function compare(a, b) {
   return c * dir || a.rank - b.rank;
 }
 
+// --- your order: the rows as you moved them (each job's position, 1 first; 0 = not placed) ---
+
+function placed() {
+  return state.jobs.some((j) => j.position > 0);
+}
+
+// rows in your order: jobs not placed yet (found since you moved the rows) first, in rank
+// order, then the placed ones by position. With none placed, that is rank order.
+function inYourOrder(rows) {
+  return [...rows].sort(
+    (a, b) => (a.position > 0) - (b.position > 0) || a.position - b.position || a.rank - b.rank,
+  );
+}
+
+// Every job's id in the order the table shows them now, the filters aside: sorted by the
+// header's column if one is picked, else in your order.
+function shownOrder() {
+  return (state.sort ? [...state.jobs].sort(compare) : inYourOrder(state.jobs)).map((j) => j.id);
+}
+
+// Move job id to just "before" or "after" job target, or "swap" the two, in the order the table
+// shows (so moving a row of a sorted table keeps that sort as your order, and rows the filters
+// hide keep their places), and save it.
+function moveRow(id, target, how) {
+  if (id === target) return;
+  const ids = shownOrder();
+  const from = ids.indexOf(id);
+  if (from < 0 || !ids.includes(target)) return;
+  if (how === "swap") {
+    const to = ids.indexOf(target);
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+  } else {
+    ids.splice(from, 1);
+    ids.splice(ids.indexOf(target) + (how === "after" ? 1 : 0), 0, id);
+  }
+  saveOrder(ids, how === "swap" ? `Swapped #${id} and #${target}` : `Moved #${id}`);
+}
+
+// Show ids as your order ([]: rank order) at once, then save it. Saves go one at a time in the
+// order made, so the last move is the one kept; one the server refuses puts the rows back.
+let orderSaves = Promise.resolve();
+function saveOrder(ids, done) {
+  const before = new Map(state.jobs.map((j) => [j.id, j.position || 0]));
+  const position = new Map(ids.map((id, n) => [id, n + 1]));
+  for (const j of state.jobs) j.position = position.get(j.id) || 0;
+  state.sort = null;
+  renderGrid();
+  orderSaves = orderSaves.then(async () => {
+    try {
+      await api("/api/order", { ids });
+      toast(done);
+    } catch (e) {
+      for (const j of state.jobs) if (before.has(j.id)) j.position = before.get(j.id);
+      showError(`Couldn't save the order: ${e.message}`);
+      renderGrid();
+    }
+  });
+}
+
+function resetOrder() {
+  if (window.confirm("Forget the order you moved the rows into, and show them best first again?")) {
+    saveOrder([], "Back to rank order");
+  }
+}
+
+// The row being dragged by its number ({id, redraw}): null when no row is (a column's header
+// drag is state.dragging).
+let rowDrag = null;
+
+function dropMark(tr, how) {
+  for (const row of document.querySelectorAll("#grid tbody tr")) {
+    row.classList.remove("drop-before", "drop-after", "drop-swap");
+  }
+  if (tr && how) tr.classList.add(`drop-${how}`);
+}
+
+// Where a drag over row tr would drop: Shift swaps, else above or below by the half it is over.
+function dropHow(e, tr) {
+  if (e.shiftKey) return "swap";
+  const box = tr.getBoundingClientRect();
+  return e.clientY < box.top + box.height / 2 ? "before" : "after";
+}
+
+function dragTarget(e) {
+  const tr = rowDrag && e.target.closest("tr[data-id]");
+  return tr && Number(tr.dataset.id) !== rowDrag.id ? tr : null;
+}
+
+function wireDrag(grid) {
+  grid.addEventListener("dragstart", (e) => {
+    const handle = e.target.closest("td.rownum");
+    const tr = handle && handle.closest("tr[data-id]");
+    if (!tr) return;
+    rowDrag = { id: Number(tr.dataset.id), redraw: false };
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", `#${tr.dataset.id}`); // Firefox drags only with data
+    e.dataTransfer.setDragImage(tr, 16, 12); // the whole row, not just its number
+    tr.classList.add("dragging");
+  });
+  grid.addEventListener("dragover", (e) => {
+    if (!rowDrag) return; // a column's header, or text or a file dragged in
+    const tr = dragTarget(e);
+    dropMark(tr, tr && dropHow(e, tr));
+    if (!tr) return;
+    e.preventDefault(); // this row takes the drop
+    e.dataTransfer.dropEffect = "move";
+  });
+  grid.addEventListener("drop", (e) => {
+    const tr = dragTarget(e);
+    if (!tr) return;
+    e.preventDefault();
+    const { id } = rowDrag;
+    const how = dropHow(e, tr);
+    endDrag();
+    moveRow(id, Number(tr.dataset.id), how);
+  });
+  grid.addEventListener("dragend", endDrag);
+}
+
+// The drag is over: unmark the rows, and draw the table if a reload came in during it.
+function endDrag() {
+  if (!rowDrag) return;
+  const { redraw } = rowDrag;
+  rowDrag = null;
+  dropMark(null);
+  for (const tr of document.querySelectorAll("#grid tbody tr")) tr.classList.remove("dragging");
+  if (redraw) renderGrid();
+}
+
 function canSelect(job) {
   return state.ai && job.can_apply && !state.active.has(job.id);
 }
@@ -259,11 +391,14 @@ function visibleJobs() {
       (!state.hideFiltered || !j.filtered) &&
       (!q || state.columns.some((c) => display(j, c.key, true).toLowerCase().includes(q))),
   );
-  if (state.sort) rows = [...rows].sort(compare);
-  return rows;
+  return state.sort ? [...rows].sort(compare) : inYourOrder(rows);
 }
 
 function renderGrid() {
+  if (rowDrag) {
+    rowDrag.redraw = true; // a reload mid-drag would take away the row being dragged: wait
+    return;
+  }
   state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
   state.visible = visibleJobs();
   const cols = state.shown;
@@ -278,7 +413,7 @@ function renderGrid() {
   const heads = el(
     "tr",
     { class: "heads" },
-    el("th", { class: "corner sticky-0", text: "#" }),
+    el("th", { class: "corner sticky-0", text: "#", title: MOVE_HINT }),
     el("th", { class: "sticky-1 center" }, selectAllBox()),
     el("th", { class: "sticky-2", text: "Apply" }),
     cols.map(headerCell),
@@ -348,6 +483,7 @@ function selectAllBox() {
 function headerCell(col) {
   const on = state.sort && state.sort.key === col.key;
   const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
+  const back = placed() ? "your order" : "rank order";
   const th = el(
     "th",
     {
@@ -383,7 +519,7 @@ function headerCell(col) {
     el("button", {
       type: "button",
       class: "sort",
-      title: `Sort by ${col.label} (again: reverse, then rank order)`,
+      title: `Sort by ${col.label} (again: reverse, then ${back})`,
       text: col.label + arrow,
       onclick: () => cycleSort(col.key),
     }),
@@ -415,7 +551,7 @@ function rowFor(job, i, cols) {
     },
   });
   tr.append(
-    el("td", { class: "rownum sticky-0", text: String(i + 1) }),
+    el("td", { class: "rownum sticky-0", text: String(i + 1), draggable: "true", title: MOVE_HINT }),
     el("td", { class: "sticky-1 center" }, box),
     el("td", { class: "sticky-2 actions" }, actionsFor(job)),
   );
@@ -622,8 +758,11 @@ function renderStatus() {
     all.checked = selectable.length > 0 && selectable.every((j) => state.selected.has(j.id));
   }
   const hiddenCols = state.columns.length - state.shown.length;
+  const yours = placed();
+  $("#order-reset").hidden = !yours;
   $("#status-left").textContent =
     `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
+    (yours && !state.sort ? " in your order" : "") +
     (picked.length ? ` · ${picked.length} selected` : "") +
     (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "");
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
@@ -739,6 +878,16 @@ function moveCell(dRow, dCol) {
     c = Math.min(state.shown.length - 1, Math.max(0, c + dCol));
   }
   selectCell({ id: state.visible[r].id, key: state.shown[c].key }, true);
+}
+
+// Alt+↑ / Alt+↓: swap the selected cell's row with the row shown above or below it.
+function moveSelectedRow(step) {
+  const r = state.cell ? state.visible.findIndex((j) => j.id === state.cell.id) : -1;
+  const next = state.visible[r + step];
+  if (r < 0 || !next) return;
+  moveRow(state.cell.id, next.id, "swap");
+  const td = cellElement(state.cell);
+  if (td) td.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 // --- actions ---
@@ -1214,6 +1363,7 @@ function wire() {
     renderColumnToggles();
     renderGrid();
   });
+  $("#order-reset").addEventListener("click", resetOrder);
   $("#columns-reset").addEventListener("click", () => {
     state.hidden.clear();
     state.sort = null;
@@ -1224,6 +1374,7 @@ function wire() {
     renderGrid();
   });
   const grid = $("#grid-wrap");
+  wireDrag(grid);
   grid.addEventListener("click", (e) => {
     if (e.target.closest("button, input")) return;
     const cell = cellAt(e.target); // a link still opens; its cell is selected too
@@ -1239,7 +1390,10 @@ function wire() {
   grid.addEventListener("keydown", (e) => {
     if (e.target.closest("input, button")) return;
     const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-    if (moves[e.key]) {
+    if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      moveSelectedRow(e.key === "ArrowUp" ? -1 : 1);
+    } else if (moves[e.key]) {
       e.preventDefault();
       moveCell(...moves[e.key]);
     } else if (e.key === "Enter" && state.cell && EDITABLE.has(state.cell.key)) {

@@ -12,7 +12,7 @@
   const COMMUTE_POLL = 3000;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
-  const AUTOCOMPLETE = { url: "url", email: "email", state: "address-level1", zip: "postal-code" };
+  const AUTOCOMPLETE = { name: "name", url: "url", email: "email", state: "address-level1", zip: "postal-code" };
 
   const survey = {
     steps: [],
@@ -21,6 +21,7 @@
     basis: null, // what a company list would be drafted from now: stale when it differs
     titlesSuggested: {}, // AI-drafted job titles for fields with no built-in list
     unusedPriorities: [], // ranked priorities that don't rank jobs yet
+    needsLastName: false, // the saved basics give one name, from before both were asked
     profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
     next: null, // the first question still needed, as the server says: null once set up
@@ -49,6 +50,7 @@
       basis: view.basis || null,
       titlesSuggested: view.titles_suggested || {},
       unusedPriorities: view.unused_priorities || [],
+      needsLastName: !!view.needs_last_name,
       profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
       next: "next" in view ? view.next : survey.next,
@@ -723,9 +725,18 @@
       value[f.key] = given !== undefined ? given : f.type === "yesno" ? null : "";
     }
     const urlOk = (text) => !text || WEB_URL.test(text);
+    // A full name needs a first and a last part (the server checks the same).
+    const nameOk = (text) => !text || text.split(/\s+/).length >= 2;
     const formatOk = (f) =>
-      f.type === "url" ? urlOk(value[f.key]) : f.type === "zip" ? !value[f.key] || ZIP.test(value[f.key]) : true;
-    const problemText = (f) => (f.type === "zip" ? "Use a 5-digit ZIP like 02108" : "Start the link with https://");
+      f.type === "url"
+        ? urlOk(value[f.key])
+        : f.type === "zip"
+          ? !value[f.key] || ZIP.test(value[f.key])
+          : f.type === "name"
+            ? nameOk(value[f.key])
+            : true;
+    const problemText = (f) =>
+      f.problem || (f.type === "zip" ? "Use a 5-digit ZIP like 02108" : "Start the link with https://");
 
     const rows = step.inputs.map((f) => {
       const id = `survey-${step.id}-${f.key}`;
@@ -1378,8 +1389,8 @@
   }
 
   // What a finished survey couldn't put into the preferences jobs are ranked by: an error,
-  // values the person set themselves (kept, with a button to use the answers instead), and
-  // priorities no ranking uses yet. Nothing otherwise: which server files the answers filled
+  // values the person set themselves (kept, with a button to use the answers instead), a name
+  // saved without a last name (with a button to add it), and priorities no ranking uses yet. Nothing otherwise: which server files the answers filled
   // in, and the file notes (from_survey's), are the CLI's to print, not the page's.
   function profileNote() {
     const sync = survey.profileSync || {};
@@ -1389,21 +1400,42 @@
     const kept = (sync.changes || []).filter((c) => c.conflict && held.includes(c.file));
     const what = kept.map((c) => `${c.key} (${c.old} → ${c.new})`).join(", ");
     if (kept.length) lines.push(`Your own settings were kept, so these answers aren't used there yet: ${what}.`);
+    if (survey.needsLastName) {
+      lines.push("Add your last name under About you, so your applications can be filled in with your full name.");
+    }
     if (survey.unusedPriorities.length) {
       lines.push(`${survey.unusedPriorities.join(", ")}: saved, but jobs aren't ranked by them yet.`);
     }
     if (!lines.length) return null;
-    const button = kept.length
-      ? el("button", {
+    const buttons = [];
+    if (kept.length) {
+      buttons.push(
+        el("button", {
           type: "button",
           id: "use-answers",
           text: "Use my answers instead",
           title: `Replaces ${what}`,
           "aria-label": `Use my answers instead: replaces ${what}`,
           onclick: useAnswers,
-        })
-      : null;
-    return el("div", { class: "profile-note" }, lines.map((text) => el("p", { class: "survey-help", text })), button);
+        }),
+      );
+    }
+    if (survey.needsLastName && survey.editing !== "personal") {
+      buttons.push(
+        el("button", {
+          type: "button",
+          id: "add-last-name",
+          text: "Add my last name",
+          onclick: () => openEditor("personal"),
+        }),
+      );
+    }
+    return el(
+      "div",
+      { class: "profile-note" },
+      lines.map((text) => el("p", { class: "survey-help", text })),
+      buttons,
+    );
   }
 
   // The Profile tab once it is set up: every answer on one page, each edited in place. The

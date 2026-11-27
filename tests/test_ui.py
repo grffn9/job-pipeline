@@ -189,7 +189,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
-    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
+    not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
+    assert set(keys) == set(row) - not_shown - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
 
@@ -686,6 +687,7 @@ JOB_ROUTES = [
     ("POST", "/api/apply", {"ids": [1]}),
     ("POST", "/api/open", {"id": 1}),
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
+    ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
 ]
@@ -939,6 +941,74 @@ def test_the_days_first_edit_backs_up_the_database(site):
     (backup,) = folder.glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
+
+
+# --- the order the person drags the rows into (/api/order) ---
+
+
+def shown_positions(site) -> dict[int, int]:
+    return {j["id"]: j["position"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]}
+
+
+def test_jobs_have_no_position_until_the_rows_are_dragged(site):
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_the_order_the_rows_are_dragged_into_is_saved(site):
+    ids = site.ids
+    ranked = ranked_ids(site)
+    status, _, data = post(site, "/api/order", {"ids": [ids.uk, ids.ml, ids.fde]})
+    assert status == 200 and data == {"ok": True}
+    shown = shown_positions(site)
+    assert (shown[ids.uk], shown[ids.ml], shown[ids.fde]) == (1, 2, 3)
+    assert shown[ids.ready] == 0  # not listed: back in rank order
+    assert ranked_ids(site) == ranked  # the view stays in rank order: the page orders the rows
+
+
+def test_an_empty_order_goes_back_to_rank_order(site):
+    post(site, "/api/order", {"ids": [site.ids.uk, site.ids.ml]})
+    assert post(site, "/api/order", {"ids": []})[0] == 200
+    assert set(shown_positions(site).values()) == {0}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {},
+        {"ids": "1,2"},
+        {"ids": [1, "2"]},
+        {"ids": [1, True]},
+        {"ids": [0]},
+        {"ids": [1, 1]},
+    ],
+)
+def test_an_order_must_list_each_job_once_by_id(site, body):
+    status, _, data = post(site, "/api/order", body)
+    assert status == 400 and data["error"]
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_an_order_naming_a_job_that_is_not_there_saves_nothing(site):
+    status, _, data = post(site, "/api/order", {"ids": [site.ids.ml, 999]})
+    assert status == 404 and "999" in data["error"]
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_saving_an_order_needs_the_pages_token_and_origin(site):
+    body = {"ids": [site.ids.ml]}
+    assert call(site, "POST", "/api/order", body)[0] == 403
+    assert post(site, "/api/order", body, Origin="https://evil.example")[0] == 403
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_the_days_first_order_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    assert post(site, "/api/order", {"ids": [site.ids.uk]})[0] == 200
+    (backup,) = folder.glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.uk)["position"] == 0  # the database as it was before
 
 
 def test_manual_job_can_be_added_from_the_page(site):
@@ -2744,6 +2814,64 @@ def test_the_table_shows_every_job_in_rank_order(site, browser):
     assert row_ids(page) == ranked_ids(site)
     assert column(page, "rank") == [str(n) for n in range(1, len(ranked_ids(site)) + 1)]
     assert page.inner_text("#status-left") == "6 of 6 jobs shown"
+
+
+def stored_order(site) -> list[int]:
+    with JobDB(site.db_path) as db:
+        rows = [r for r in db.list() if r["position"]]
+    return [r["id"] for r in sorted(rows, key=lambda r: r["position"])]
+
+
+def drag_row(page, job_id: int, onto: int, *, top: bool) -> None:
+    """Drag a row by its number onto near the top or bottom edge of another row."""
+    target = page.locator(f"#grid tr[data-id='{onto}'] td.c-company")
+    height = target.bounding_box()["height"]
+    page.drag_and_drop(
+        f"#grid tr[data-id='{job_id}'] td.rownum",
+        f"#grid tr[data-id='{onto}'] td.c-company",
+        target_position={"x": 5, "y": 2 if top else height - 2},
+    )
+
+
+def test_a_row_dragged_by_its_number_moves_and_stays_moved(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    last, first = ranked[-1], ranked[0]
+    drag_row(page, last, first, top=True)
+    moved = [last, *ranked[:-1]]
+    page.wait_for_function(f"() => document.querySelector('#grid tbody tr').dataset.id == {last}")
+    assert row_ids(page) == moved
+    assert column(page, "rank")[0] == str(len(ranked))  # still its rank: only the order changed
+    wait_for(lambda: stored_order(site) == moved)
+    assert page.inner_text("#status-left") == "6 of 6 jobs shown in your order"
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert row_ids(page) == moved
+    assert page.is_visible("#order-reset")
+
+
+def test_alt_and_the_down_arrow_swap_the_selected_row_with_the_next(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    page.click(f"#grid tr[data-id='{ranked[0]}'] td.c-company")
+    page.keyboard.press("Alt+ArrowDown")
+    swapped = [ranked[1], ranked[0], *ranked[2:]]
+    wait_for(lambda: stored_order(site) == swapped)
+    assert row_ids(page) == swapped
+    assert page.locator("#grid td.sel").count() == 1  # the cell stays selected, in its new row
+
+
+def test_back_to_rank_order_forgets_the_order_after_asking(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    assert page.is_hidden("#order-reset")
+    drag_row(page, ranked[0], ranked[2], top=False)
+    wait_for(lambda: stored_order(site) != [])
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.click("#order-reset")
+    wait_for(lambda: stored_order(site) == [])
+    assert row_ids(page) == ranked
+    assert page.is_hidden("#order-reset")
 
 
 def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):

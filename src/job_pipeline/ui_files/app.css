@@ -692,6 +692,28 @@ main {
   background: var(--accent-soft);
 }
 
+/* Moving rows: drag a row by its number (app.js wireDrag). */
+.grid tbody td.rownum[draggable] {
+  cursor: grab;
+}
+
+.grid tbody tr.dragging td {
+  opacity: 0.45;
+}
+
+.grid tbody tr.drop-before td {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.grid tbody tr.drop-after td {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.grid tbody tr.drop-swap td {
+  background: var(--accent-soft);
+  box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent);
+}
+
 .grid td.sel {
   outline: 2px solid var(--sel);
   outline-offset: -2px;
