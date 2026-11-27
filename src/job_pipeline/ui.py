@@ -270,7 +270,7 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
-        file = apply.piece_file(folder.name, piece)
+        file = apply.piece_file(folder, piece)
         if file not in names:
             continue
         try:
@@ -2002,7 +2002,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._need_ai("Revising your documents")
         _, folder = self._packet(job_id)
-        if not (folder / apply.piece_file(folder.name, piece)).is_file():
+        if not (folder / apply.piece_file(folder, piece)).is_file():
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet has no {apply.REVISABLE[piece]} to revise"
             )

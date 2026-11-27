@@ -611,8 +611,9 @@ an AI rule are passed over). For each job, one at a time:
    each .docx (and, with `--essays`, the answers) was written in this run and opens as a Word
    file. Otherwise the job stays `new` and its folder is kept, with the agent's logs in `.work/`.
 
-A packet holds the resume (`<name>_Resume.docx`), the cover letter
-(`<name>_Cover_Letter.docx`) when one was written, `answers.md` with `--essays`,
+A packet holds the resume (`First_Last_Resume.docx`, named after you from `applicant.yaml`, else
+your Profile's name), the cover letter (`First_Last_Cover_Letter.docx`) when one was written,
+`answers.md` with `--essays`,
 `job_description.md`, and `notes.md`: the apply link, what to upload, the form's essay
 questions, and what to review first, such as `[placeholders]` left in the letter or answers,
 answers over their limit, questions the agent would have asked and requirements the documents

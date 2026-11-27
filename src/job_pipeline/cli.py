@@ -597,6 +597,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "applications": apply.applications_root(ROOT),
         "resume_dir": resume_dir,
         "survey": apply.survey_source(resume_dir),
+        "person": apply.applicant_name(ROOT),
         "prompts_dir": prompts.prompts_dir(ROOT),
         "runner": apply.Runner(apply.private_roots(ROOT)),
         "opts": apply.Options(
@@ -934,11 +935,11 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
             f"this job is on {on}: use --open to open its apply page"
         )
         return 1
-    resume = folder / f"{folder.name}_Resume.docx"
+    resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return 1
-    letter = folder / f"{folder.name}_Cover_Letter.docx"
+    letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
     plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
     url = b.source.apply_page(b.params, b.job.job_id)
@@ -972,11 +973,11 @@ def _agent_fill(
 ) -> int:
     """Fill the job's application form using a locked-down browser agent."""
     label = _label(row)
-    resume = folder / f"{folder.name}_Resume.docx"
+    resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return 1
-    letter = folder / f"{folder.name}_Cover_Letter.docx"
+    letter = folder / apply.piece_file(folder, "letter")
     answers_file = folder / apply.ANSWERS
     answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
 

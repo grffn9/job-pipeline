@@ -1732,6 +1732,25 @@ def test_apply_fill_names_boards_it_cannot_fill(filling, capsys):
     assert "--open" in out
 
 
+def test_apply_names_the_packets_documents_after_the_applicant(filling):
+    assert run_apply(filling, "1") == 0
+    assert filling.built[0].person == "Ada Lovelace"  # from applicant.yaml
+
+
+def test_apply_fill_uploads_documents_named_after_the_applicant(filling):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    folder = cli.ROOT / "applications" / "3_Acme_AIEngineer"
+    folder.mkdir(parents=True)
+    (folder / "Ada_Lovelace_Resume.docx").write_bytes(b"docx")
+    (folder / "Ada_Lovelace_Cover_Letter.docx").write_bytes(b"docx")
+    assert run_apply(filling, "3", "--fill") == 0
+    [call] = filling.fills
+    steps = {s.key: s.value for s in call.plan.steps}
+    assert steps["resume"] == str(folder / "Ada_Lovelace_Resume.docx")
+    assert steps["cover_letter"] == str(folder / "Ada_Lovelace_Cover_Letter.docx")
+
+
 def test_apply_fill_needs_the_packets_resume(filling, capsys):
     with JobDB(filling.db) as db:
         db.mark_ready(3, "3_Acme_AIEngineer")

@@ -2046,6 +2046,20 @@ def test_the_review_sends_each_documents_page_layout_to_draw(site):
     assert answers["page"] is None  # not a Word document
 
 
+def test_the_review_finds_documents_named_after_the_applicant(site):
+    from test_apply_build import write_docx
+
+    folder = packet(site, letter=False, answers=False)
+    (folder / "4_Acme_AI_Resume.docx").unlink()
+    write_docx(folder / "Jane_Doe_Resume.docx", ["Jane Doe"])
+    write_docx(folder / "Jane_Doe_Cover_Letter.docx", ["Dear Acme,"])
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["file"]) for p in data["pieces"]] == [
+        ("resume", "Jane_Doe_Resume.docx"),
+        ("letter", "Jane_Doe_Cover_Letter.docx"),
+    ]
+
+
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
     packet(site, letter=False, answers=False)
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
@@ -2254,7 +2268,7 @@ def revised(site, piece="resume"):
     folder = packet(site)
     kept = folder / apply.REVISIONS
     kept.mkdir()
-    write_docx(kept / f"1-{apply.piece_file(folder.name, piece)}", ["Jane Doe", "Before."])
+    write_docx(kept / f"1-{apply.piece_file(folder, piece)}", ["Jane Doe", "Before."])
     return folder
 
 

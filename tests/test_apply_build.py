@@ -166,7 +166,15 @@ class Env:
     reads: list = field(default_factory=list)
 
     def build(
-        self, runner=None, job_id=1, prompts_dir=None, prefs=None, row=None, survey=None, **opts
+        self,
+        runner=None,
+        job_id=1,
+        prompts_dir=None,
+        prefs=None,
+        row=None,
+        survey=None,
+        person="",
+        **opts,
     ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
         runner = FakeRunner() if runner is None else runner
@@ -179,6 +187,7 @@ class Env:
                 applications=self.apps,
                 resume_dir=self.resume,
                 survey=survey,
+                person=person,
                 prompts_dir=prompts_dir,
                 opts=apply.Options(AgentSpec("claude"), **opts),
                 runner=runner,
@@ -2271,6 +2280,48 @@ def revise(env, piece, request, runner=None, progress=None, survey=None):
             survey=survey,
         )
     return out, runner
+
+
+def test_a_build_names_the_documents_after_the_applicant(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, runner = env.build(person="Alex Rivera")
+    assert out.status == "built", out.message
+    assert out.packet == "1_Acme_MLEngineer"  # the folder keeps the job's name
+    assert out.files == ["Alex_Rivera_Resume.docx", "Alex_Rivera_Cover_Letter.docx"]
+    assert "Save the result as exactly `Alex_Rivera_Resume.docx`" in runner.prompts[0]
+    assert "The resume being sent is `Alex_Rivera_Resume.docx`" in runner.prompts[1]
+    assert sorted(p.name for p in env.folder().glob("*.docx")) == [
+        "Alex_Rivera_Cover_Letter.docx",
+        "Alex_Rivera_Resume.docx",
+    ]
+
+
+def test_a_rebuild_of_an_old_packet_renames_its_documents_after_the_applicant(env):
+    built(env)  # built before the applicant's name was known: 1_Acme_MLEngineer_Resume.docx
+    out, _ = env.build(person="Jane Doe", rebuild=True)
+    assert out.status == "built", out.message
+    assert out.files == ["Jane_Doe_Resume.docx", "Jane_Doe_Cover_Letter.docx"]
+    assert not (env.folder() / RESUME).exists()
+    assert (env.folder() / "old-1" / RESUME).is_file()
+
+
+def test_essays_only_reuses_an_old_packets_documents_by_their_names(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    env.build()
+    out, runner = env.build(
+        FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True, person="Jane Doe"
+    )
+    assert out.status == "built", out.message
+    assert out.files[0] == RESUME
+    assert f"The resume being sent is `{RESUME}`" in runner.prompts[0]
+
+
+def test_revising_a_packet_named_after_the_applicant(env):
+    built(env, person="Jane Doe")
+    out, runner = revise(env, "letter", "Warmer")
+    assert out.status == "revised", out.message
+    assert out.files == ["Jane_Doe_Cover_Letter.docx"]
+    assert "The resume being sent is `Jane_Doe_Resume.docx`" in runner.prompts[0]
 
 
 def test_revising_the_resume_runs_the_resume_prompt_on_the_saved_file(env):
