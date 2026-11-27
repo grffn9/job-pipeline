@@ -157,7 +157,7 @@ def test_kept_values_can_be_replaced_with_the_answers_from_the_summary():
     assert {"path": "/api/onboarding/use-answers", "method": "POST"} in shown["calls"]
     assert "Use my answers instead" not in shown["notes"]  # nothing held any more
     assert not any("were kept" in n for n in shown["notes"])
-    assert any("Updated prefs.yaml" in n for n in shown["notes"])
+    assert shown["notes"] == []  # the answers are used: nothing left to say
     assert offered["reloads"] == 1  # finishing reads the jobs view again
     assert shown["reloads"] == 2  # and the jobs table is ranked again by the new values
 
@@ -168,6 +168,20 @@ def test_the_summary_has_no_settings_note_when_everything_was_used():
         {"*": survey_view(answers, at=None, complete=True), "/api/onboarding/pull": IDLE_PULL}, []
     )
     assert shown["notes"] == []
+
+
+def test_the_profile_page_does_not_name_the_files_the_answers_fill_in():
+    # prefs.yaml and applicant.yaml are the server's files, not something the person handles.
+    view = survey_view({i: ["x"] for i in IDS}, at=None, complete=True) | {
+        "profile_sync": {
+            "written": ["prefs.yaml"], "held": [], "changes": [], "unused": [], "error": "",
+            "notes": ["applicant.yaml not filled in: last_name is required"],
+        },
+    }  # fmt: skip
+    shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
+    assert shown["question"] == "Your profile"
+    assert shown["notes"] == []
+    assert ".yaml" not in shown["text"]
 
 
 def test_the_summary_does_not_show_the_servers_folder():
