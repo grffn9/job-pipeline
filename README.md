@@ -233,7 +233,9 @@ The page has three tabs:
   culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
   …). Click a header to sort (Title fit sorts by your job title order, Where by how well the
   place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
-  status, hide jobs your prefs filter out, and show or hide columns. Click a cell to read all of
+  status, hide jobs your prefs filter out, and show or hide columns. Drag a column's header onto
+  another to swap the two (or use the ← → arrows in the Columns menu); the order is kept in this
+  browser until the menu's Reset puts it back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈.

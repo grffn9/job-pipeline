@@ -18,6 +18,12 @@
 // `locked: true`. Also prints `tabs` (which view buttons show: the Jobs and Runs tabs and the
 // account menu's Profile and Data), `views` (the shown sections), `menu` ({open, expanded,
 // email, focused}) and the Data page's `download` and `noData`.
+// Columns: {drag: key, drop: key} drags one column's header onto another's, {move: key, dir:
+// "left" | "right"} presses that column's move button in the Columns menu, "columns-reset"
+// presses the menu's Reset, and {select: key, id} clicks a cell. setup `storage` seeds
+// localStorage. The output also has `heads` (the table's column labels, in order), `toggles`
+// (the Columns menu's, in order), `moveOff` (the menu's disabled move buttons, "key dir"),
+// `cellRef` (the formula bar's cell reference) and `storage` (localStorage at the end).
 "use strict";
 
 const vm = require("node:vm");
@@ -215,7 +221,7 @@ function shown() {
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, failing = {}, actions = [], locked = false } = JSON.parse(input);
+  const { script, views, failing = {}, actions = [], locked = false, storage = {} } = JSON.parse(input);
   const calls = [];
   const confirms = [];
   const noEditor = [];
@@ -232,7 +238,7 @@ async function main() {
   accountMenu.hidden = true;
   for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
   for (const s of sections) s.hidden = s.id !== "tab-setup";
-  const store = new Map();
+  const store = new Map(Object.entries(storage));
   const window = {
     confirm: (text) => {
       confirms.push(text);
@@ -245,7 +251,11 @@ async function main() {
     window,
     document: document_(),
     fetch,
-    localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+    localStorage: {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
     setTimeout: () => 0, // polls and toasts never come back: the page is read once it settles
     clearTimeout() {},
     setImmediate,
@@ -258,6 +268,9 @@ async function main() {
   }
   const body = querySelector("#grid tbody");
   const row = (id) => body.querySelector(`tr[data-id="${id}"]`);
+  const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
+  const toggleRow = (key) => node("column-toggles").children.find((c) => c.dataset.key === key);
+  const transfer = () => ({ effectAllowed: "", dropEffect: "", setData() {}, getData: () => "" });
   for (const action of actions) {
     if (action === "apply") {
       const button = [...body.walk()].find((n) => n.tag === "button" && n.className === "apply");
@@ -286,6 +299,20 @@ async function main() {
       for (const fn of pageListeners.keydown || []) fn({ key: action.key, target, preventDefault() {} });
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
+    } else if (action === "columns-reset") {
+      node("columns-reset").fire("click");
+    } else if (action.drag) {
+      const from = head(action.drag);
+      const to = head(action.drop);
+      const dataTransfer = transfer();
+      from.fire("dragstart", { dataTransfer });
+      to.fire("dragover", { dataTransfer });
+      to.fire("drop", { dataTransfer });
+      from.fire("dragend", { dataTransfer });
+    } else if (action.move) {
+      toggleRow(action.move).querySelector(`button[data-dir="${action.dir}"]`).fire("click");
+    } else if (action.select) {
+      querySelector("#grid-wrap").fire("click", { target: row(action.id).querySelector(`td.c-${action.select}`) });
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -312,6 +339,11 @@ async function main() {
     for (let i = 0; i < 5; i++) await tick();
   }
   const banner = querySelector("#banner");
+  const heads = [...querySelector("#grid thead").walk()].filter((n) => n.tag === "th" && n.dataset.key);
+  const label = (n) =>
+    [...n.walk()].find((k) => k.tag === "button" && k.className === "sort")?.textContent ?? "";
+  const toggles = node("column-toggles").children;
+  const toggleText = (r) => [...r.walk()].filter((k) => k.tag === "#text").map((k) => k.textContent.trim());
   process.stdout.write(
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
@@ -329,6 +361,15 @@ async function main() {
       },
       download: !querySelector("#download-data").hidden,
       noData: !querySelector("#no-data").hidden,
+      heads: heads.map(label),
+      toggles: toggles.map((r) => toggleText(r).filter(Boolean).join(" ")),
+      moveOff: toggles.flatMap((r) =>
+        [...r.walk()]
+          .filter((k) => k.tag === "button" && k.disabled)
+          .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
+      ),
+      cellRef: node("cell-ref").textContent,
+      storage: Object.fromEntries(store),
     }),
   );
 }
