@@ -309,6 +309,7 @@ def run_note(
     questions: Sequence[forms.Field] = (),
     letter_template: str | None = None,
     pages: int | None = None,
+    style_only: bool = False,
     can_ask: bool = False,
     answered: Sequence[tuple[str, str]] | None = None,
     request: str | None = None,
@@ -317,8 +318,10 @@ def run_note(
     names the file to save and says how to finish, whatever the user's prompt file says. The
     "questions" kind runs the letter prompt in questions mode on the form's essay questions,
     and "template" drafts the applicant's reusable cover letter template with it. A letter
-    run follows letter_template, the applicant's template in the packet, when given. `pages`
-    makes it a fitting run: the document is saved already and renders to that many pages.
+    run follows letter_template, the applicant's template in the packet, when given; with
+    style_only (a survey's upload) it takes only that letter's style, never its content.
+    `pages` makes it a fitting run: the document is saved already and renders to that many
+    pages.
 
     A headless run that can_ask saves the questions its prompt would ask in QUESTIONS_FILE
     instead of the document; the run after it gets the applicant's answers (answered: each
@@ -382,7 +385,13 @@ def run_note(
                 )
         if kind == "letter":
             points.append(f"Write in letter mode: there are no application questions.{sent}")
-            if letter_template:
+            if letter_template and style_only:
+                points.append(
+                    f"Use the applicant's cover letter `{letter_template}` as a style guide only: "
+                    "follow its layout, tone and length, and take what this job's letter says "
+                    "from the sources the prompt names and the posting, never from its text."
+                )
+            elif letter_template:
                 points.append(
                     f"Follow the applicant's cover letter template `{letter_template}`: keep its "
                     "layout, structure and voice, and write this job's letter in it."
@@ -694,6 +703,19 @@ def resume_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
     if survey is not None and prefs.resume_prompt == Prefs.resume_prompt:
         return PROFILE_RESUME
     return prefs.resume_prompt
+
+
+# The letter prompt for a packet built from the survey: written from its experiences, with the
+# cover letter upload as a style guide only (as the Profile page says).
+PROFILE_LETTER = "profile-cover-letter"
+
+
+def letter_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
+    """The prompt a packet's cover letter is written with: PROFILE_LETTER for one built from
+    the survey, unless prefs name a letter prompt of their own (which always wins)."""
+    if survey is not None and prefs.letter_prompt == Prefs.letter_prompt:
+        return PROFILE_LETTER
+    return prefs.letter_prompt
 
 
 def ensure_root(path: Path) -> None:
@@ -1212,7 +1234,7 @@ class _Job:
             if want:
                 if self.survey and not self.letter_template and self.survey.needs_letter_draft():
                     self._draft_letter_template()
-                self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
+                self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
         if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
             try:
@@ -1554,6 +1576,7 @@ class _Job:
             questions=self.essays if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
+            style_only=self.survey is not None,
             can_ask=can_ask,
             answered=answered,
             request=request,
@@ -1643,7 +1666,9 @@ class _Job:
         # the prompt that wrote it: a survey packet's resume comes from profile-resume
         if piece == "resume":
             prompt = resume_prompt(self.prefs, self.survey)
-        else:
+        elif piece == "letter":
+            prompt = letter_prompt(self.prefs, self.survey)
+        else:  # the essay answers, drafted with the letter prompt in questions mode
             prompt = self.prefs.letter_prompt
         resume = f"{self.name}_Resume.docx"
         sent = resume if piece != "resume" and (self.folder / resume).is_file() else None

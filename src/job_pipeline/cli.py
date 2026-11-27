@@ -793,7 +793,8 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
     lines = []
     try:
         resume = apply.resume_prompt(prefs, setup["survey"])
-        for kind, name in (("Resume", resume), ("Letter", prefs.letter_prompt)):
+        letter = apply.letter_prompt(prefs, setup["survey"])
+        for kind, name in (("Resume", resume), ("Letter", letter)):
             found = prompts.find(name, setup["prompts_dir"])
             where = f"bundled ({found.path})" if found.bundled else str(found.path)
             lines.append(f"{kind} prompt: {found.name} — {where}")
