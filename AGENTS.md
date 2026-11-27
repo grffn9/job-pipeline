@@ -32,7 +32,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
-  the `edited` column and a scan never changes them again), `redact.py` cuts server paths out of error
+  the `edited` column and a scan never changes them again; `JobDB.remove` marks a job
+  `removed` instead of deleting it, so `JobDB.add` leaves it out when a scan finds it again, and
+  a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
   text the ui shows (the full error goes to the log), `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
@@ -93,11 +95,13 @@ and builds per-job application packets (tailored resume and cover letter) for th
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
   (with the experiences in setup-answers.json and only the files they list copied beside it),
   which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style); `apply.resume_prompt` runs the
-  bundled `profile-resume`, written from the experiences, for those survey packets, and
+  bundled `profile-resume`, written from the experiences, for those survey packets (its
+  frontmatter `uses:` the `resume-bullets` prompt for the bullets: `prompts.compose` adds it), and
   `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
   person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
   built packet as asked, keeping the version it replaced in `old-revisions/` for `apply.undo`,
-  the review's Undo last change), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  the review's Undo last change, and `apply.add` (`revise --add`) writes a piece the packet lacks
+  that the person found the form asks for, the review's Found another application requirement?), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).

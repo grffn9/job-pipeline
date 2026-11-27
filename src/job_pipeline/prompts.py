@@ -34,6 +34,9 @@ class Prompt:
     body: str
     arguments: tuple[Argument, ...]
     bundled: bool = False  # shipped with job-pipeline rather than found in your prompts folder
+    # The prompts this one draws on (frontmatter `uses:`), each with the arguments to fill it
+    # in with: compose adds them after its body, since the agent can't fetch them itself.
+    uses: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
 
 
 def load(path: Path, bundled: bool = False) -> Prompt:
@@ -46,20 +49,42 @@ def load(path: Path, bundled: bool = False) -> Prompt:
         if m := _FRONTMATTER.match(raw):
             meta = yaml.safe_load(m.group(1))
             body = raw[m.end() :]
+        if not isinstance(meta, dict):
+            meta = {}
+        uses = _uses(meta.get("uses"))
     except (OSError, ValueError, yaml.YAMLError) as e:  # ValueError: e.g. a date of Feb 30
         raise PromptError(f"Can't read prompt {path}: {e}") from e
-    if not isinstance(meta, dict):
-        meta = {}
     # node's basename(file, ".md") strips only a lowercase ".md", and never the whole name
     stem = path.name.removesuffix(".md") or path.name
     name = _name(meta.get("name") or stem)
     body = body.strip()
-    return Prompt(name, path, body, _arguments(meta.get("arguments"), body), bundled)
+    return Prompt(name, path, body, _arguments(meta.get("arguments"), body), bundled, uses)
 
 
 def _name(value: object) -> str:
     """A prompt name as the server lists it: trimmed, each run of whitespace a "-"."""
     return re.sub(r"\s+", "-", str(value).strip())
+
+
+def _uses(value: object) -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
+    """`uses:` as a list of prompt names, or a mapping of each name to the arguments it is
+    filled in with (text values). The prompt server ignores it; anything else is an error, so
+    a typo can't silently drop the prompt it names."""
+    if value is None:
+        return ()
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return tuple((_name(v), ()) for v in value)
+    if not isinstance(value, dict):
+        raise ValueError("uses must be a list of prompt names or a mapping of name to arguments")
+    found = []
+    for name, args in value.items():
+        args = {} if args is None else args
+        if not isinstance(args, dict) or not all(
+            isinstance(v, str | int | float) for v in args.values()
+        ):
+            raise ValueError(f"uses: {name}'s arguments must be a mapping of name to text")
+        found.append((_name(name), tuple((str(k), str(v)) for k, v in args.items())))
+    return tuple(found)
 
 
 def _arguments(declared: object, body: str) -> tuple[Argument, ...]:
@@ -150,6 +175,25 @@ def render(prompt: Prompt, values: Mapping[str, str] | None = None) -> str:
     if missing:
         raise PromptError(f"Missing required argument(s): {', '.join(missing)}")
     return _PLACEHOLDER.sub(lambda m: values.get(m.group(1)) or "", prompt.body)
+
+
+def compose(
+    prompt: Prompt, values: Mapping[str, str] | None, folder: Path | None
+) -> tuple[str, list[Prompt]]:
+    """The prompt rendered with values, then each prompt it uses (found as find does, filled
+    in with the arguments its `uses:` gives) in a section of its own, and the used prompts.
+    Only one level deep: a used prompt's own `uses:` is not followed."""
+    parts = [render(prompt, values)]
+    used = []
+    for name, args in prompt.uses:
+        other = find(name, folder)
+        used.append(other)
+        parts.append(
+            f"## The {other.name} prompt\n\n"
+            "The prompt above uses this one; where the two differ, the prompt above wins.\n\n"
+            f"<{other.name}_prompt>\n{render(other, dict(args))}\n</{other.name}_prompt>"
+        )
+    return "\n\n".join(parts), used
 
 
 def prompts_dir(root: Path, environ: Mapping[str, str] | None = None) -> Path | None:

@@ -1322,6 +1322,7 @@ JOB_ROUTES = [
     ("POST", "/api/open", {"id": 1}),
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
     ("POST", "/api/order", {"ids": [1]}),
+    ("POST", "/api/jobs/remove", {"id": 1}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
@@ -2046,6 +2047,20 @@ def test_the_review_sends_each_documents_page_layout_to_draw(site):
     assert answers["page"] is None  # not a Word document
 
 
+def test_the_review_finds_documents_named_after_the_applicant(site):
+    from test_apply_build import write_docx
+
+    folder = packet(site, letter=False, answers=False)
+    (folder / "4_Acme_AI_Resume.docx").unlink()
+    write_docx(folder / "Jane_Doe_Resume.docx", ["Jane Doe"])
+    write_docx(folder / "Jane_Doe_Cover_Letter.docx", ["Dear Acme,"])
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["file"]) for p in data["pieces"]] == [
+        ("resume", "Jane_Doe_Resume.docx"),
+        ("letter", "Jane_Doe_Cover_Letter.docx"),
+    ]
+
+
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
     packet(site, letter=False, answers=False)
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
@@ -2247,6 +2262,83 @@ def test_only_a_piece_the_packet_has_can_be_revised(site):
                 {"id": site.ids.ready, "piece": "resume", "request": "x"})[0] == 403  # fmt: skip
 
 
+def set_ai_rule(site, job_id, rule):
+    with site.ws.open_db() as db:
+        db.set_ai_rule(job_id, rule)
+
+
+def test_the_review_offers_to_add_what_the_packet_lacks(site):
+    packet(site, letter=False, answers=False)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert data["addable"] == [
+        {"piece": "letter", "label": "Cover letter"},
+        {"piece": "answers", "label": "Essay answers"},
+    ]
+    packet(site)
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == []
+
+
+def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
+    packet(site, letter=False, answers=False)
+    set_ai_rule(site, site.ids.ready, "Do not use AI to write your answers.")
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in data["addable"]] == ["letter"]
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 409 and "rule on applicants using AI" in data["error"]
+    assert site.launch.calls == []
+
+
+def test_the_review_asks_the_ai_to_add_a_piece_the_form_asks_for(site):
+    packet(site, letter=False)
+    body = {"id": site.ids.ready, "piece": "letter", "details": "  To Dana Lee  "}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 202 and data["run"]["what"] == "revise"
+    assert data["run"]["ids"] == [site.ids.ready]
+    assert site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1] == [
+        "revise", str(site.ids.ready), "letter", "--add", "--request=To Dana Lee",
+        "--db", str(site.db_path), "--llm", "claude",
+    ]  # fmt: skip
+
+
+def test_a_letter_can_be_added_without_saying_what_the_form_asks(site):
+    packet(site, letter=False)
+    status, _, _ = post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})
+    assert status == 202 and site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1][:4] == ["revise", str(site.ids.ready), "letter", "--add"]
+    assert not [a for a in site.launch.calls[-1] if a.startswith("--request")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"id": 4, "piece": "photo"},
+        {"id": 4, "piece": "answers", "details": "  \n "},
+        {"id": 4, "piece": "answers"},
+        {"id": 4, "piece": "letter", "details": "x" * 3000},
+        {"id": 4, "piece": "letter", "details": 7},
+        {"piece": "letter"},
+    ],
+)
+def test_adding_a_piece_needs_the_piece_and_for_essays_the_questions(site, body):
+    packet(site, letter=False, answers=False)
+    body = {**body, "id": site.ids.ready} if "id" in body else body
+    assert post(site, "/api/review/add", body)[0] == 400
+    assert site.launch.calls == []
+
+
+def test_only_a_piece_the_packet_lacks_can_be_added(site):
+    packet(site)
+    status, _, data = post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})
+    assert status == 409 and "already has a cover letter" in data["error"]
+    assert post(site, "/api/review/add", {"id": site.ids.ml, "piece": "letter"})[0] == 409
+    assert (
+        call(site, "POST", "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 403
+    )
+    assert site.launch.calls == []
+
+
 def revised(site, piece="resume"):
     """The ready job's packet after one revision of piece: the version it replaced is kept."""
     from test_apply_build import write_docx
@@ -2254,7 +2346,7 @@ def revised(site, piece="resume"):
     folder = packet(site)
     kept = folder / apply.REVISIONS
     kept.mkdir()
-    write_docx(kept / f"1-{apply.piece_file(folder.name, piece)}", ["Jane Doe", "Before."])
+    write_docx(kept / f"1-{apply.piece_file(folder, piece)}", ["Jane Doe", "Before."])
     return folder
 
 
@@ -4639,6 +4731,26 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     page.wait_for_selector("#review-dialog", state="hidden")
 
 
+def test_a_requirement_the_build_missed_is_added_from_the_review(site, browser):
+    packet(site, letter=False, answers=False)
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-add", state="visible")
+    assert "Found another application requirement?" in page.inner_text("#review-add")
+    assert page.locator("#review-add-piece option").all_inner_texts() == [
+        "Cover letter", "Essay answers"
+    ]  # fmt: skip
+    page.select_option("#review-add-piece", "answers")
+    assert page.inner_text("#review-add-details-label") == "Paste the form's essay questions"
+    page.fill("#review-add-details", "Why Acme?\n\nWhat would you build first?")
+    page.click("#review-add-submit")
+    wait_for(lambda: site.launch.calls)
+    assert site.launch.calls[-1][:5] == [
+        "revise", str(site.ids.ready), "answers", "--add",
+        "--request=Why Acme?\n\nWhat would you build first?",
+    ]  # fmt: skip
+
+
 def test_the_review_draws_a_word_document_as_pages_with_its_tab_stops(site, browser):
     """A real browser lays the page out: a right tab stop puts the dates at the stop, and a
     document longer than a page goes onto a second sheet."""
@@ -4824,3 +4936,47 @@ def test_commute_tiers_drafted_after_the_survey_reach_the_prefs_file(site):
     set_up_profile(site)
     post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})  # drafts tiers
     assert load_prefs(site.ws.prefs_path).tier_of("Lowell, MA") == "B"
+
+
+# --- removing a job (/api/jobs/remove) ---
+
+
+def test_removing_a_job_takes_it_off_the_table_for_good(site):
+    status, _, data = post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    assert status == 200 and data["ok"] is True and data["id"] == site.ids.fde
+    assert site.ids.fde not in [j["id"] for j in data["jobs"]]
+    assert site.ids.fde not in [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.fde)["removed"] == date.today().isoformat()
+        # a scan that finds it again leaves it out
+        found = Job("Zeta", "Forward Deployed Engineer", "", category="FDE")
+        assert db.add([found], "2026-11-30").removed == 1
+
+
+def test_removing_a_job_you_have_applied_to_is_allowed_too(site):
+    assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200
+    assert site.ids.uk not in [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+@pytest.mark.parametrize("body", [{}, {"id": "3"}, {"id": True}, {"id": 0}, [1]])
+def test_removing_needs_a_job_id(site, body):
+    status, _, data = post(site, "/api/jobs/remove", body)
+    assert status == 400 and "id" in data["error"]
+
+
+def test_removing_a_job_that_is_not_there_is_not_found(site):
+    status, _, data = post(site, "/api/jobs/remove", {"id": 999})
+    assert status == 404 and "job-pipeline" not in data["error"]
+
+
+def test_removing_a_job_without_a_database_is_not_found_and_creates_nothing(new_site):
+    assert post(new_site, "/api/jobs/remove", {"id": 1})[0] == 404
+    assert not new_site.missing.exists()
+
+
+def test_the_days_first_removal_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    assert post(site, "/api/jobs/remove", {"id": site.ids.ml})[0] == 200
+    (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.ml)["removed"] == ""
