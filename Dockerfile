@@ -3,7 +3,7 @@ FROM node:22-trixie-slim AS node
 FROM python:3.12.11-slim
 COPY --from=uv /uv /uvx /bin/
 # Apply's agent is Claude Code, which runs on Node. It writes the documents with Python through
-# uv, and LibreOffice exports them to PDF for the one-page check. It signs in with
+# uv, and job-pipeline exports them to PDF with LibreOffice for the one-page check. It signs in with
 # CLAUDE_CODE_OAUTH_TOKEN (see docs/DEPLOY.md). bubblewrap and socat are Claude Code's Linux
 # sandbox for the agent's shell, which docker-compose.yml turns on (see docs/DEPLOY.md).
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

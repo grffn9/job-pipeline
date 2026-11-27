@@ -74,10 +74,6 @@ CLAUDE_ALLOW = [
     "Glob",
     "Grep",
     "Bash(uv run --no-project:*)",
-    "Bash(powershell:*)",
-    "Bash(pwsh:*)",
-    "Bash(soffice:*)",
-    "Bash(libreoffice:*)",
     "Bash(ls:*)",
     "Bash(mkdir:*)",
     "Bash(mv:*)",
@@ -86,11 +82,18 @@ CLAUDE_ALLOW = [
 
 
 def test_shell_allow_covers_document_tools_and_nothing_that_fetches():
-    for needed in ("uv run --no-project", "powershell", "pwsh", "soffice", "libreoffice", "ls"):
+    for needed in ("uv run --no-project", "ls", "mkdir", "mv", "cp"):
         assert needed in agent.SHELL_ALLOW
     words = {c.split()[0] for c in agent.SHELL_ALLOW}
     assert not words & {"curl", "wget", "git", "pip", "npm", "npx", "python", "python3", "ssh"}
     assert "uvx" not in words  # runs any published tool, no script of ours needed
+
+
+def test_shell_allow_has_no_shell_or_office_suite_that_runs_anything():
+    """job-pipeline renders the PDF and counts its pages itself (pages.py), so the agent needs
+    neither PowerShell nor LibreOffice, which runs macro:/// URLs."""
+    words = {c.split()[0] for c in agent.SHELL_ALLOW}
+    assert not words & {"powershell", "pwsh", "cmd", "bash", "sh", "soffice", "libreoffice"}
 
 
 def test_shell_allow_runs_uv_only_in_the_form_the_run_note_asks_for():
@@ -142,10 +145,6 @@ COPILOT_LOCKDOWN = [
     "--deny-tool=url",
     "--allow-tool=write",
     "--allow-tool=shell(uv:*)",
-    "--allow-tool=shell(powershell:*)",
-    "--allow-tool=shell(pwsh:*)",
-    "--allow-tool=shell(soffice:*)",
-    "--allow-tool=shell(libreoffice:*)",
     "--allow-tool=shell(ls:*)",
     "--allow-tool=shell(mkdir:*)",
     "--allow-tool=shell(mv:*)",
