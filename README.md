@@ -150,6 +150,7 @@ uv run job-pipeline probe greenhouse board=anthropic           # test one board 
 uv run job-pipeline list --status new          # jobs best first, with ids; filter --company/--category
 uv run job-pipeline list --max-per-company 3   # only each company's best 3
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
+uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -274,6 +275,14 @@ reason, form read, packet and AI rule. Marking a job `applied` fills in today as
 when it has none, and a `ready` job has a **Mark applied** button next to **Review** for when you
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.
+
+`job-pipeline update` takes the same corrections as flags, one per field the table lets you
+fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workplace`,
+`--clearance`, `--deadline`, `--materials` (`"Resume, Cover Letter (optional)"`), `--essays`,
+`--locations` (`"Boston, MA; Remote"`), `--countries` (`"US; CA"`), `--benefits`, `--culture`,
+`--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
+each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
+the same error and saves nothing, even from other flags in the same command.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
