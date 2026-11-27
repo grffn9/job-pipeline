@@ -1036,18 +1036,23 @@ class Handler(BaseHTTPRequestHandler):
         except NoDatabase:
             return [], True
 
+    def _unticked(self) -> set[str]:
+        """The norm()ed names of the companies unchecked on the Companies tab, whose jobs the
+        Jobs tab hides."""
+        companies = self._onboarding().answers().get("companies")
+        return {
+            norm(c.get("name"))
+            for c in (companies if isinstance(companies, list) else [])
+            if isinstance(c, dict) and not c.get("selected")
+        }
+
     def _jobs(self) -> dict:
         """The Jobs tab: every stored job but those of companies unchecked on the Companies tab
         (hidden says how many those are), best first."""
         ws = self._ws()
         prefs = self._prefs()
         rows, missing = self._stored()
-        companies = self._onboarding().answers().get("companies")
-        off = {
-            norm(c.get("name"))
-            for c in (companies if isinstance(companies, list) else [])
-            if isinstance(c, dict) and not c.get("selected")
-        }
+        off = self._unticked()
         shown = [r for r in rows if norm(r.get("company")) not in off]
         return {
             "columns": COLUMNS,
@@ -1683,7 +1688,9 @@ class Handler(BaseHTTPRequestHandler):
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
         first to last; jobs left out show first, in rank order, and [] goes back to rank order
-        (JobDB.set_order). The day's first change backs up the database, as an edit does."""
+        (JobDB.set_order). The jobs of unticked companies, which the page doesn't show, keep
+        their places for when they're shown again. The day's first change backs up the
+        database, as an edit does."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids, first to last]}')
@@ -1691,8 +1698,10 @@ class Handler(BaseHTTPRequestHandler):
         with ws.open_db() as db:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            off = self._unticked()
+            hidden = [r["id"] for r in db.list() if norm(r.get("company")) in off] if off else []
             try:
-                db.set_order(ids)
+                db.set_order(ids, keep=hidden)
             except JobNotFound as e:
                 raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
             except DBError as e:  # a job listed twice: nothing saved
