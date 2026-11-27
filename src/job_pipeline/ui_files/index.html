@@ -227,6 +227,19 @@
             <p class="survey-error" id="review-error" role="alert" hidden></p>
             <button type="submit" id="review-revise">Revise with AI</button>
           </form>
+          <section class="review-add" id="review-add" aria-labelledby="review-add-title" hidden>
+            <h3 id="review-add-title">Found another application requirement?</h3>
+            <p class="review-note muted">If the application form asks for something this packet
+              doesn't have, pick it and the AI writes it for you to review here.</p>
+            <form id="review-add-form" class="review-form">
+              <label for="review-add-piece">The form also asks for</label>
+              <select id="review-add-piece"></select>
+              <label for="review-add-details" id="review-add-details-label">What the form says about it (optional)</label>
+              <textarea id="review-add-details" rows="4" maxlength="2000"></textarea>
+              <p class="survey-error" id="review-add-error" role="alert" hidden></p>
+              <button type="submit" id="review-add-submit">Write it with AI</button>
+            </form>
+          </section>
         </aside>
       </div>
       <footer class="dialog-actions review-actions">
