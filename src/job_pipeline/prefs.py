@@ -41,6 +41,11 @@ class Prefs:
     mission: str = ""
     # Job titles wanted, most wanted first: the title rank key ranks jobs by the first they fit.
     titles: tuple[str, ...] = ()
+    # Kinds of company wanted (COMPANY_TYPES), most wanted first: the size rank key ranks jobs
+    # by where their employer's kind sits here. A kind left out is not wanted.
+    company_types: tuple[str, ...] = ()
+    # (employer name, kind) pairs: each employer's kind of company, for the size rank key.
+    employer_types: tuple[tuple[str, str], ...] = ()
     # Pay is compared in bands of this many dollars of annual base.
     comp_band: int = 10_000
     # Prompts `apply` runs, by name: your prompts folder first, else job-pipeline's bundled ones.
@@ -59,6 +64,16 @@ class Prefs:
             if any(_place_key(p) == want for p in places):
                 return name
         return None
+
+    def type_of(self, employer: str) -> str:
+        """The kind of company employer_types gives this employer (any case and spacing), ""
+        for none."""
+        want = _name_key(employer)
+        return next((kind for name, kind in self.employer_types if _name_key(name) == want), "")
+
+
+def _name_key(name: str) -> str:
+    return " ".join(str(name).split()).lower()
 
 
 def _place_key(place: str) -> str:
@@ -81,7 +96,12 @@ RANK_KEYS = (
     "balance",
     "stability",
     "title",
+    "size",
 )
+# The kinds of company the size rank key ranks by, as the setup survey's company types name
+# them: large enterprises, mid-size companies, scale-ups, startups, small businesses and
+# government, nonprofits and universities.
+COMPANY_TYPES = ("large", "midsize", "growth", "startup", "small", "public")
 _TOP_KEYS = (
     "home",
     "commute",
@@ -90,6 +110,8 @@ _TOP_KEYS = (
     "filters",
     "rank",
     "titles",
+    "company_types",
+    "employer_types",
     "comp_band",
     "mission",
     "apply",
@@ -236,6 +258,48 @@ def _titles(value: object) -> tuple[str, ...]:
     return tuple(out.values())
 
 
+def _company_types(value: object) -> tuple[str, ...]:
+    """Kinds of company, most wanted first, each once."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise PrefsError(f"company_types must be a list drawn from {', '.join(COMPANY_TYPES)}")
+    out: list[str] = []
+    for item in value:
+        kind = str(item).strip().lower()
+        if kind not in COMPANY_TYPES:
+            raise PrefsError(
+                f"company_types: unknown kind '{item}'; use any of {', '.join(COMPANY_TYPES)}"
+            )
+        if kind in out:
+            raise PrefsError(f"company_types: '{kind}' is listed twice")
+        out.append(kind)
+    return tuple(out)
+
+
+def _employer_types(value: object) -> tuple[tuple[str, str], ...]:
+    """Each employer's kind of company, as (name, kind) pairs, each name once (any case)."""
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise PrefsError("employer_types must map each employer to its kind, e.g. Fidelity: large")
+    out: dict[str, tuple[str, str]] = {}
+    for raw, raw_kind in value.items():
+        if isinstance(raw, bool) or not isinstance(raw, str | int) or not str(raw).strip():
+            raise PrefsError(f"employer_types: each key must be an employer's name, not {raw!r}")
+        name = " ".join(str(raw).split())
+        kind = str(raw_kind).strip().lower() if isinstance(raw_kind, str) else ""
+        if kind not in COMPANY_TYPES:
+            raise PrefsError(
+                f"employer_types.{name}: '{raw_kind}' isn't a kind of company; use any of "
+                f"{', '.join(COMPANY_TYPES)}"
+            )
+        if _name_key(name) in out:
+            raise PrefsError(f"employer_types: '{name}' is listed twice")
+        out[_name_key(name)] = (name, kind)
+    return tuple(out.values())
+
+
 def _rank(value: object) -> tuple[str, ...]:
     if not isinstance(value, list):
         raise PrefsError(f"rank must be a list drawn from {', '.join(RANK_KEYS)}")
@@ -329,6 +393,8 @@ def parse_prefs(data: dict | None) -> Prefs:
         workplace=_workplaces(filters.get("workplace"), "filters.workplace"),
         rank=d.rank if data.get("rank") is None else _rank(data["rank"]),
         titles=_titles(data.get("titles")),
+        company_types=_company_types(data.get("company_types")),
+        employer_types=_employer_types(data.get("employer_types")),
         comp_band=comp_band,
         mission=" ".join(mission.split()),
         resume_prompt=_prompt_name(

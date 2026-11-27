@@ -4,6 +4,7 @@
 
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
+const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order you put them
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
 const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
@@ -15,7 +16,8 @@ const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
 
 const state = {
-  columns: [],
+  columns: [], // in the order shown: the server's, rearranged as you saved (orderColumns)
+  serverColumns: [], // in the server's order, for the Columns menu's Reset
   jobs: [],
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
@@ -25,6 +27,7 @@ const state = {
   statusFilter: new Set(),
   hideFiltered: false,
   hidden: loadHidden(),
+  dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
   active: new Map(), // job id -> "queued" | "running"
   runsSeen: "",
@@ -89,6 +92,39 @@ function loadHidden() {
 
 function saveHidden() {
   localStorage.setItem(HIDDEN_KEY, JSON.stringify([...state.hidden]));
+}
+
+function loadOrder() {
+  try {
+    const list = JSON.parse(localStorage.getItem(ORDER_KEY) || "[]");
+    return Array.isArray(list) ? list.filter((k) => typeof k === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+// The server's columns in the order you saved: the saved columns take the places the server
+// gives them, in your order, and a column added since keeps the server's place for it.
+function orderColumns(columns) {
+  const keys = new Set(columns.map((c) => c.key));
+  const saved = loadOrder().filter((k) => keys.has(k));
+  const placed = new Set(saved);
+  const byKey = new Map(columns.map((c) => [c.key, c]));
+  let next = 0;
+  return columns.map((c) => (placed.has(c.key) ? byKey.get(saved[next++]) : c));
+}
+
+// Swap two columns (shown or hidden), save the order and redraw the table and the menu.
+function swapColumns(a, b) {
+  const i = state.columns.findIndex((c) => c.key === a);
+  const j = state.columns.findIndex((c) => c.key === b);
+  if (i < 0 || j < 0 || i === j) return;
+  const cols = [...state.columns];
+  [cols[i], cols[j]] = [cols[j], cols[i]];
+  state.columns = cols;
+  localStorage.setItem(ORDER_KEY, JSON.stringify(cols.map((c) => c.key)));
+  renderColumnToggles();
+  renderGrid();
 }
 
 function customStatuses() {
@@ -307,12 +343,43 @@ function selectAllBox() {
   return box;
 }
 
+// A column's header: press it to sort, or drag it onto another header to swap the two (the
+// Columns menu's arrows do the same from the keyboard).
 function headerCell(col) {
   const on = state.sort && state.sort.key === col.key;
   const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
-  return el(
+  const th = el(
     "th",
-    { "aria-sort": on ? (state.sort.dir === 1 ? "ascending" : "descending") : "none" },
+    {
+      "aria-sort": on ? (state.sort.dir === 1 ? "ascending" : "descending") : "none",
+      "data-key": col.key,
+      draggable: "true",
+      ondragstart: (e) => {
+        state.dragging = col.key;
+        th.classList.add("dragging");
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", col.label); // Firefox starts a drag only with data
+      },
+      ondragend: () => {
+        state.dragging = null;
+        th.classList.remove("dragging");
+      },
+      ondragover: (e) => {
+        if (state.dragging === null) return; // not a column: text or a file dragged in
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        th.classList.add("over");
+      },
+      ondragleave: () => th.classList.remove("over"),
+      ondrop: (e) => {
+        e.preventDefault();
+        th.classList.remove("over");
+        const from = state.dragging;
+        state.dragging = null;
+        if (from !== null) swapColumns(from, col.key);
+      },
+    },
+    el("span", { class: "col-grip", "aria-hidden": "true", title: "Drag onto another column to swap them", text: "⠿" }),
     el("button", {
       type: "button",
       class: "sort",
@@ -321,6 +388,7 @@ function headerCell(col) {
       onclick: () => cycleSort(col.key),
     }),
   );
+  return th;
 }
 
 function cycleSort(key) {
@@ -561,9 +629,28 @@ function renderStatus() {
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
 }
 
-function renderColumnToggles() {
-  $("#column-toggles").replaceChildren(
-    ...state.columns.map((col) =>
+// The Columns menu: each column, in the table's order, with a box to show it and arrows that
+// swap it with its neighbour (the keyboard's way to move columns; dragging headers is the other).
+function renderColumnToggles(focus) {
+  const last = state.columns.length - 1;
+  const rows = state.columns.map((col, i) => {
+    const move = (dir, to, text) =>
+      el("button", {
+        type: "button",
+        class: "column-move",
+        "data-dir": dir,
+        "aria-label": `Move ${col.label} ${dir}`,
+        title: `Move ${col.label} ${dir}`,
+        disabled: to < 0 || to > last,
+        text,
+        onclick: () => {
+          swapColumns(col.key, state.columns[to].key);
+          focusMove(col.key, dir);
+        },
+      });
+    return el(
+      "div",
+      { class: "column-row", "data-key": col.key },
       el(
         "label",
         { class: "toggle" },
@@ -579,8 +666,21 @@ function renderColumnToggles() {
         }),
         ` ${col.label}`,
       ),
-    ),
-  );
+      move("left", i - 1, "←"),
+      move("right", i + 1, "→"),
+    );
+  });
+  $("#column-toggles").replaceChildren(...rows);
+}
+
+// After a move redraws the menu, keep focus on the moved column's arrow (or its other arrow,
+// once it has reached the end), so it can be pressed again.
+function focusMove(key, dir) {
+  const row = $("#column-toggles").querySelector(`div[data-key="${key}"]`);
+  if (!row) return;
+  const button = row.querySelector(`button[data-dir="${dir}"]`);
+  const other = row.querySelector(`button[data-dir="${dir === "left" ? "right" : "left"}"]`);
+  (button && !button.disabled ? button : other)?.focus();
 }
 
 // --- the selected cell, Excel's formula bar ---
@@ -796,7 +896,8 @@ async function loadJobs() {
     const data = await api("/api/jobs");
     const first = !state.columns.length;
     Object.assign(state, {
-      columns: data.columns,
+      columns: orderColumns(data.columns),
+      serverColumns: data.columns,
       jobs: data.jobs,
       statuses: data.statuses,
       ai: data.ai !== false,
@@ -1057,6 +1158,8 @@ function wire() {
     state.hidden.clear();
     state.sort = null;
     saveHidden();
+    localStorage.removeItem(ORDER_KEY);
+    state.columns = [...state.serverColumns];
     renderColumnToggles();
     renderGrid();
   });

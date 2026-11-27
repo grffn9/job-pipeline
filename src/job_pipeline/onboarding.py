@@ -29,6 +29,7 @@ from .companies import attach_sources, is_job_board
 from .location import state_code
 from .match import LEVELS, Target
 from .models import Company, Job
+from .prefs import COMPANY_TYPES as COMPANY_KINDS
 from .prefs import Prefs, _place_key, workplace_key
 
 # --- the survey ---
@@ -160,6 +161,7 @@ PRIORITIES = (
     ("stability", "Job security"),
     ("culture", "Team and culture"),
     ("titles", "Job title fit"),
+    ("size", "Company size"),
 )
 # The survey priorities a prefs rank key measures (prefs.RANK_KEYS). The rest need data per job
 # before they can rank anything.
@@ -173,13 +175,15 @@ PRIORITY_RANK = {
     "mission": "mission",
     "stability": "stability",
     "titles": "title",
+    "size": "size",
 }
 # Priorities asked since the survey first shipped: a priorities answer saved before one was
 # asked ranks it after the ones it ordered, where the survey now shows it.
-NEWER_PRIORITIES = ("titles",)
+NEWER_PRIORITIES = ("titles", "size")
 
 
-# The kinds of company the person ranks before the AI drafts their company list.
+# The kinds of company the person ranks before the AI drafts their company list (the values
+# are prefs.COMPANY_TYPES, which the size rank key ranks jobs by).
 COMPANY_TYPES = (
     ("large", "Large enterprises (10,000+ employees)"),
     ("midsize", "Mid-size companies (500 to 10,000)"),
@@ -1124,22 +1128,38 @@ def unused_priorities(answers: Mapping[str, object]) -> list[str]:
     return [labels.get(p, str(p)) for p in order if p not in PRIORITY_RANK]
 
 
+def employer_types(answers: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    """Each listed company's kind (the type the AI drafted it as), as (name, kind) pairs in
+    the list's order, ticked or not: a job found earlier keeps its kind. Companies typed in,
+    or of a kind prefs doesn't know, have none."""
+    companies = answers.get("companies")
+    out: dict[str, tuple[str, str]] = {}
+    for c in companies if isinstance(companies, list) else []:
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str):
+            continue
+        if c.get("type") in COMPANY_KINDS:
+            out.setdefault(c["name"].lower(), (c["name"], c["type"]))
+    return tuple(out.values())
+
+
 def prefs_for_answers(
     base: Prefs, answers: Mapping[str, object], commute: Mapping | None = None
 ) -> Prefs:
     """Overlay survey choices that the current ranker can represent on ``base``.
 
     The survey has broader priorities than the current data model. Pay, location, benefits,
-    career growth, work-life balance, team and culture, mission, job security, and job title fit
-    map to the ranker's comp, location, benefits, growth, balance, culture, mission, stability and
-    title keys (PRIORITY_RANK), and the causes answer becomes the mission prefs the AI judges jobs
-    against (a blank one keeps base's own); the established preferences remain as stable
-    fallbacks for priorities the scraper does not yet measure. A priorities answer saved before a
-    priority was asked ranks it after the ones it ordered, as the survey shows it. The job
-    titles, in the person's order, are what the title key ranks by. A home in the basics that
-    isn't base's own brings its commute tiers: those drafted around it (commute), else just the
-    home.
-    The ways of working picked (workplace) become the workplace filter.
+    career growth, work-life balance, team and culture, mission, job security, job title fit and
+    company size map to the ranker's comp, location, benefits, growth, balance, culture,
+    mission, stability, title and size keys (PRIORITY_RANK), and the causes answer becomes the
+    mission prefs the AI judges jobs against (a blank one keeps base's own); the established
+    preferences remain as stable fallbacks for priorities the scraper does not yet measure. A
+    priorities answer saved before a priority was asked ranks it after the ones it ordered, as
+    the survey shows it. The job titles, in the person's order, are what the title key ranks
+    by. A home in the basics that isn't base's own brings its commute tiers: those drafted
+    around it (commute), else just the home.
+    The ways of working picked (workplace) become the workplace filter. The company types, in
+    the person's order, and the kind each listed company was drafted as are what the size key
+    ranks by.
     """
     requested = answers.get("priorities")
     if isinstance(requested, list) and requested:
@@ -1156,11 +1176,16 @@ def prefs_for_answers(
         key for w in (picked if isinstance(picked, list) else []) if (key := workplace_key(str(w)))
     )
     causes = answers.get("causes")
+    kinds = answers.get("company_types")
     return replace(
         _commute_around(base, place, commute),
         home=place or base.home,
         rank=rank,
         titles=titles_answered(answers) or base.titles,
+        company_types=tuple(k for k in kinds if k in COMPANY_KINDS)
+        if isinstance(kinds, list) and kinds
+        else base.company_types,
+        employer_types=employer_types(answers) or base.employer_types,
         workplace=wanted or base.workplace,
         mission=" ".join(causes.split())
         if isinstance(causes, str) and causes.strip()
