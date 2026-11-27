@@ -697,6 +697,45 @@ main {
 .badge.done { color: var(--s-applied); background: var(--s-applied-bg); }
 .badge.failed { color: var(--danger); background: var(--danger-soft); }
 
+/* --- companies: the add form, the help line and the list's note boxes --- */
+
+.company-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.company-add input {
+  min-width: 180px;
+}
+
+.company-help {
+  margin: 0;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.companies-grid tr.heads th {
+  top: 0; /* no letters row above it, as the Jobs table has */
+}
+
+.companies-grid td.company-status {
+  white-space: nowrap;
+}
+
+.companies-grid td.c-why {
+  max-width: 320px;
+}
+
+.companies-grid textarea.company-notes {
+  width: 100%;
+  min-width: 200px;
+  min-height: 24px;
+  margin: -2px 0;
+  font: inherit;
+  resize: vertical;
+}
+
 .statusbar {
   display: flex;
   gap: 16px;

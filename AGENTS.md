@@ -36,11 +36,17 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table and
   Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
-  no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs and
-  Runs (and Download my data) stay hidden until the profile survey is complete (`lockTabs` in
-  `app.js`, which loads them only once unlocked), and the server answers their routes 409 until
-  then (`ui.SET_UP_GETS`/`SET_UP_POSTS`); a complete profile is edited in place on the Profile
-  page, never walked again.
+  no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs,
+  Companies and Runs (and Download my data) stay hidden until the profile survey is complete
+  (`lockTabs` in `app.js`, which loads them only once unlocked), and the server answers their
+  routes 409 until then (`ui.SET_UP_GETS`/`SET_UP_POSTS`); a complete profile is edited in place
+  on the Profile page, never walked again.
+- Companies tab: the list is the survey's companies answer, edited through
+  `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
+  notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
+  tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
+  the server's slots, logged as a scan run). An unticked company's jobs are hidden from
+  `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
   (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with
