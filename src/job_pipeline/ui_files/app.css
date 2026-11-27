@@ -971,8 +971,11 @@ main {
 
 .toast {
   position: fixed;
-  right: 16px;
-  bottom: 40px;
+  /* a popover (index.html): the browser centres one unless these say where */
+  inset: auto 16px 40px auto;
+  margin: 0;
+  border: 0;
+  overflow: visible;
   max-width: 420px;
   padding: 10px 14px;
   border-radius: 8px;
