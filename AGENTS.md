@@ -95,7 +95,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
   (with the experiences in setup-answers.json and only the files they list copied beside it),
   which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style); `apply.resume_prompt` runs the
-  bundled `profile-resume`, written from the experiences, for those survey packets, and
+  bundled `profile-resume`, written from the experiences, for those survey packets (its
+  frontmatter `uses:` the `resume-bullets` prompt for the bullets: `prompts.compose` adds it), and
   `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
   person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
   built packet as asked, keeping the version it replaced in `old-revisions/` for `apply.undo`,

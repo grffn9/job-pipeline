@@ -834,6 +834,11 @@ def _agent_line(opts: apply.Options) -> str:
     return f"{name} (headless, {(opts.timeout or 0) / 60:g} min timeout)"
 
 
+def _where(prompt: prompts.Prompt) -> str:
+    """Where a prompt came from, as apply's opening lines say it."""
+    return f"bundled ({prompt.path})" if prompt.bundled else str(prompt.path)
+
+
 def _preflight(setup: dict) -> tuple[list[str], str]:
     """Find and fill in both prompts and find the agent's CLI once, before any posting is read
     or agent run, so a mistake stops the run up front instead of failing every job after its
@@ -845,14 +850,16 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
         letter = apply.letter_prompt(prefs, setup["survey"])
         for kind, name in (("Resume", resume), ("Letter", letter)):
             found = prompts.find(name, setup["prompts_dir"])
-            where = f"bundled ({found.path})" if found.bundled else str(found.path)
-            lines.append(f"{kind} prompt: {found.name} — {where}")
+            lines.append(f"{kind} prompt: {found.name} — {_where(found)}")
             try:
                 prompts.render(found, {"name": "x"})  # what apply.build gives it
             except prompts.PromptError as e:
                 raise prompts.PromptError(
                     f"{found.path}: {e} (apply fills in only {{{{name}}}})"
                 ) from e
+            # and the prompts it uses, found and filled in as the build does
+            _, used = prompts.compose(found, {"name": "x"}, setup["prompts_dir"])
+            lines += [f"  uses {p.name} — {_where(p)}" for p in used]
         if opts.interactive:
             agent.interactive_argv(opts.agent, apply.INTERACTIVE_LINE)
         else:
