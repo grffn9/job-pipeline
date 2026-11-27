@@ -3826,8 +3826,38 @@ def test_remove_account_says_when_there_is_no_such_account(gone, capsys):
 # --- the page in a browser: the tabs before and after the profile is set up ---
 
 
+class TracedBrowser:
+    """A browser whose pages record a Playwright trace (screenshots, DOM snapshots, console
+    messages), kept only when the test fails."""
+
+    def __init__(self, browser):
+        self.browser = browser
+        self.contexts = []
+
+    def new_page(self):
+        context = self.browser.new_context()
+        context.tracing.start(screenshots=True, snapshots=True)
+        self.contexts.append(context)
+        return context.new_page()
+
+    def save(self, folder: Path) -> list[Path]:
+        if not self.contexts:
+            return []
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = []
+        for number, context in enumerate(self.contexts, 1):
+            path = folder / f"page-{number}.zip"
+            try:
+                context.tracing.stop(path=str(path))
+                saved.append(path)
+            except Exception:  # noqa: BLE001 - a dead browser must not hide the test failure
+                pass
+        self.contexts = []
+        return saved
+
+
 @pytest.fixture
-def browser():
+def browser(request):
     """Headless Chrome, Edge or Playwright's Chromium; skipped when none starts."""
     sync_api = pytest.importorskip("playwright.sync_api")
     with sync_api.sync_playwright() as p:
@@ -3840,8 +3870,179 @@ def browser():
                 problems.append(f"{channel or 'chromium'}: {str(e).splitlines()[0]}")
         else:
             pytest.skip("couldn't start a browser (" + "; ".join(problems) + ")")
-        yield found
+        traced = request.node.browser_tracer = TracedBrowser(found)
+        yield traced
         found.close()
+
+
+def test_traced_browser_saves_each_opened_page_and_ignores_broken_contexts(tmp_path):
+    events = []
+
+    class FakeTracing:
+        def __init__(self, index, fail=False):
+            self.index = index
+            self.fail = fail
+
+        def start(self, **kwargs):
+            events.append(("start", self.index, kwargs))
+
+        def stop(self, path=None):
+            if self.fail:
+                raise RuntimeError("browser crashed")
+            Path(path).write_bytes(b"zip")
+            events.append(("stop", self.index, Path(path).name))
+
+    class FakeContext:
+        def __init__(self, index, fail=False):
+            self.tracing = FakeTracing(index, fail=fail)
+            self.index = index
+
+        def new_page(self):
+            return f"page-{self.index}"
+
+    class FakeBrowser:
+        def __init__(self, fail_first=False):
+            self.count = 0
+            self.fail_first = fail_first
+
+        def new_context(self):
+            self.count += 1
+            return FakeContext(self.count, fail=self.fail_first and self.count == 1)
+
+    empty = TracedBrowser(FakeBrowser())
+    assert empty.save(tmp_path / "none") == []
+    assert not (tmp_path / "none").exists()
+
+    traced = TracedBrowser(FakeBrowser(fail_first=True))
+    assert [traced.new_page(), traced.new_page()] == ["page-1", "page-2"]
+    assert events[0] == ("start", 1, {"screenshots": True, "snapshots": True})
+    saved = traced.save(tmp_path / "fail")
+    assert saved == [tmp_path / "fail" / "page-2.zip"]
+    assert saved[0].read_bytes() == b"zip"
+    assert traced.save(tmp_path / "fail-again") == []
+
+
+def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_nothing(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import zipfile
+
+    pytest.importorskip("playwright.sync_api")
+    repo = Path(__file__).resolve().parent.parent
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    traces = tmp_path / "traces"
+    (suite / "conftest.py").write_text(
+        "import importlib.util, os, sys\n"
+        "from pathlib import Path\n"
+        'repo_tests = Path(os.environ["REPO_TESTS"])\n'
+        "sys.path.insert(0, str(repo_tests))\n"
+        "spec = importlib.util.spec_from_file_location(\n"
+        '    "repo_conftest", repo_tests / "conftest.py"\n'
+        ")\n"
+        "repo_conftest = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(repo_conftest)\n"
+        'repo_conftest.TRACE_DIR = Path(os.environ["TRACE_OUT"])\n'
+        "pytest_runtest_makereport = repo_conftest.pytest_runtest_makereport\n"
+        "from test_ui import browser  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (suite / "test_probe.py").write_text(
+        "def test_passing(browser):\n"
+        "    page = browser.new_page()\n"
+        "    page.set_content(\"<p>ok</p><script>console.log('ok-msg')</script>\")\n"
+        '    page.click("p")\n'
+        "\n"
+        "def test_failing(browser):\n"
+        "    page = browser.new_page()\n"
+        "    page.set_content(\"<p>bad</p><script>console.error('trace-boom')</script>\")\n"
+        '    page.click("p")\n'
+        "    assert False, 'boom'\n"
+        "\n"
+        "def test_failing_before_opening_a_page(browser):\n"
+        "    assert False, 'no-page'\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["REPO_TESTS"] = str(repo / "tests")
+    env["TRACE_OUT"] = str(traces)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--rootdir",
+            str(suite),
+            "-c",
+            str(repo / "pyproject.toml"),
+            str(suite),
+        ],
+        cwd=str(suite),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if "1 skipped" in result.stdout or "3 skipped" in result.stdout:
+        pytest.skip("no browser available to run Playwright trace test")
+    assert result.returncode == 1
+    zips = list(traces.rglob("*.zip"))
+    assert len(zips) == 1
+    assert zips[0].name == "page-1.zip"
+    assert "test_failing" in zips[0].parent.name
+    assert str(zips[0]) in result.stdout
+    with zipfile.ZipFile(zips[0]) as archive:
+        names = archive.namelist()
+        assert any(name.startswith("screencast/") and name.endswith(".jpeg") for name in names)
+        trace_data = b"".join(
+            archive.read(name) for name in names if name.endswith(".trace")
+        ).decode("utf-8", errors="replace")
+        assert '"type":"console"' in trace_data and "trace-boom" in trace_data
+        assert '"type":"frame-snapshot"' in trace_data
+    assert [p for p in traces.iterdir() if p.is_dir()] == [zips[0].parent]
+
+
+def test_trace_folder_is_gitignored():
+    gitignore = (Path(__file__).resolve().parent.parent / ".gitignore").read_text(encoding="utf-8")
+    assert "test-traces/" in gitignore.splitlines()
+
+
+def test_unhandled_thread_exception_fails_pytest(tmp_path):
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parent.parent
+    case = tmp_path / "test_thread_error.py"
+    case.write_text(
+        "import threading\n"
+        "\n"
+        "def test_background_boom():\n"
+        "    def boom():\n"
+        "        raise RuntimeError('background boom')\n"
+        "    t = threading.Thread(target=boom)\n"
+        "    t.start()\n"
+        "    t.join()\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--rootdir",
+            str(tmp_path),
+            "-c",
+            str(repo / "pyproject.toml"),
+            str(case),
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "PytestUnhandledThreadExceptionWarning" in result.stdout + result.stderr
 
 
 def set_up_profile(site, *, last: bool = True) -> None:
