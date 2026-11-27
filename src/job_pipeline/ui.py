@@ -271,15 +271,16 @@ def has_account_data(rows: list[dict], survey_folder: Path, applications: Path) 
 def account_archive(
     rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path, out: BinaryIO
 ) -> None:
-    """Write to out a zip of one account's data: jobs.xlsx (its jobs, best first, as `export`
-    writes them), survey/ (its answers.json and uploads) and packets/<folder>/ (each packet's
-    files). out is a file, so an account with many packets isn't held in memory."""
+    """Write to out a zip of one account's data: jobs.xlsx (its jobs in the order it dragged
+    them into, else best first, as `export` writes them), survey/ (its answers.json and uploads)
+    and packets/<folder>/ (each packet's files). out is a file, so an account with many packets
+    isn't held in memory."""
     with (
         tempfile.TemporaryDirectory() as tmp,
         zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf,
     ):
         sheet = Path(tmp) / "jobs.xlsx"
-        xlsx_io.export(rank.rank_rows(rows, prefs), sheet, prefs)
+        xlsx_io.export(rank.in_your_order(rank.rank_rows(rows, prefs)), sheet, prefs)
         zf.write(sheet, "jobs.xlsx")
         for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")

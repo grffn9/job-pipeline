@@ -2153,6 +2153,17 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
 
 
+def test_the_download_lists_jobs_in_the_order_you_dragged_them(site, tmp_path):
+    by_rank = sheet_titles(export(site)[2]["jobs.xlsx"])
+    with JobDB(tmp_path / "jobs.db") as db:
+        titles = {r["id"]: r["title"] for r in db.list()}
+        # Place two jobs; the remaining four stay unplaced and keep rank order ahead of them.
+        db.set_order([site.ids.uk, site.ids.fde])
+    placed_titles = [titles[site.ids.uk], titles[site.ids.fde]]
+    expected = [t for t in by_rank if t not in placed_titles] + placed_titles
+    assert sheet_titles(export(site)[2]["jobs.xlsx"]) == expected
+
+
 def test_the_data_export_takes_only_a_packets_current_files(site):
     revised(site)
     _, _, files = export(site)
