@@ -2432,6 +2432,23 @@ def test_revise_undo_and_revise_again_walks_back_one_change_at_a_time(env):
     assert out.status == "failed" and "no earlier resume" in out.message
 
 
+def test_a_packet_keeps_only_the_latest_versions_of_each_piece(env, monkeypatch):
+    monkeypatch.setattr(apply, "MAX_VERSIONS", 3)
+    built(env)
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Dear Acme, warmly",))]))
+    for n in range(1, 6):
+        out, _ = revise(env, "resume", f"Edit {n}", FakeRunner([Run(("Jane Doe", f"Edit {n}."))]))
+        assert out.status == "revised", out.message
+    kept = sorted(p.name for p in (env.folder() / "old-revisions").iterdir())
+    assert kept == [f"1-{LETTER}", f"4-{RESUME}", f"5-{RESUME}", f"6-{RESUME}"]
+    for _ in range(3):
+        assert undo(env, "resume").status == "undone"
+    assert resume_text(env) == "Jane Doe\nEdit 2."
+    out = undo(env, "resume")
+    assert out.status == "failed" and "no earlier resume" in out.message
+    assert undo(env, "letter").status == "undone"  # another piece's version is never pruned
+
+
 def test_each_piece_undoes_only_its_own_changes(env):
     built(env)
     revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))

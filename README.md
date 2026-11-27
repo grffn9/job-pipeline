@@ -164,6 +164,7 @@ uv run job-pipeline apply 12 --open            # open job 12's apply page and pa
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
+uv run job-pipeline revise 12 letter --undo                       # put back the version its last change replaced
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
@@ -309,8 +310,9 @@ list), and the resume, cover letter and essay answers to read one at a time. Und
 AI to change it in your own words ("Lead with the agents project"): it revises that document
 alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
 does, and the review shows the new version. Each revision keeps the version it replaced in the
-packet's `old-revisions/` folder: **Undo last change** puts it back (and notes the undo in
-notes.md), one change at a time; a rebuild moves those versions aside with the last packet, and
+packet's `old-revisions/` folder (the last 10 for each piece; the oldest is deleted when an
+11th is kept): **Undo last change** puts it back (and notes the undo in notes.md), one change
+at a time, as does `job-pipeline revise <id> resume|letter|answers --undo`; a rebuild moves those versions aside with the last packet, and
 the review's zip and Download my data leave them out. **Download for submission** downloads the pieces in
 one zip, and each piece and the packet's other files (notes, posting) download on their own. The
 review links the job's apply page; nothing opens on the computer running the server. Only `new`

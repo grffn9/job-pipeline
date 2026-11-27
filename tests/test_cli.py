@@ -1032,6 +1032,67 @@ def test_a_revision_request_that_looks_like_a_flag_is_still_the_request(revising
     assert revising.revised[0].request == "--db other.db, and shorter"
 
 
+@pytest.fixture
+def undoing(revising, monkeypatch):
+    """revising's setup with apply.undo faked as well: it records the row, piece and packets
+    folder it was given and returns revising.results[id], else an undone Outcome."""
+    from job_pipeline import agent, apply
+
+    revising.undone = []
+
+    def fake_undo(row, piece, *, applications, **kw):
+        revising.undone.append(SimpleNamespace(row=row, piece=piece, applications=applications))
+        return revising.results.get(row["id"]) or apply.Outcome(row["id"], "undone", "p")
+
+    def no_agent(*args, **kw):
+        raise AssertionError("an undo needs no agent")
+
+    monkeypatch.setattr(apply, "undo", fake_undo)
+    monkeypatch.setattr(agent, "parse", no_agent)
+    return revising
+
+
+def test_revise_undo_puts_back_the_last_version_without_an_agent(undoing, capsys):
+    from job_pipeline import apply
+
+    assert run_revise(undoing, "1", "letter", "--undo") == 0
+    (call,) = undoing.undone
+    assert (call.row["id"], call.piece) == (1, "letter")
+    assert call.applications == apply.applications_root(cli.ROOT)
+    assert "Put back the earlier cover letter of #1" in capsys.readouterr().out
+    assert undoing.revised == []
+
+
+def test_revise_undo_says_why_it_failed(undoing, capsys):
+    from job_pipeline import apply
+
+    undoing.results[1] = apply.Outcome(
+        1, "failed", message="there's no earlier resume to go back to"
+    )
+    assert run_revise(undoing, "1", "resume", "--undo") == 1
+    assert "no earlier resume" in capsys.readouterr().out
+    assert run_revise(undoing, "999", "resume", "--undo") == 1
+    assert "No job with id 999" in capsys.readouterr().out
+
+
+def test_revise_undo_prints_what_it_flagged(undoing, capsys):
+    from job_pipeline import apply
+
+    undoing.results[1] = apply.Outcome(
+        1, "undone", "p", flags=["couldn't note the undo in notes.md"]
+    )
+    assert run_revise(undoing, "1", "resume", "--undo") == 0
+    assert "  - couldn't note the undo in notes.md" in capsys.readouterr().out
+
+
+def test_revise_needs_a_request_or_undo_not_both(undoing, capsys):
+    assert run_revise(undoing, "1", "resume") == 2
+    assert "--request" in capsys.readouterr().out
+    assert run_revise(undoing, "1", "resume", "--undo", "--request", "Shorter") == 2
+    assert "--undo" in capsys.readouterr().out
+    assert undoing.undone == [] and undoing.revised == []
+
+
 def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
     path, ids = make_ranked_db(applying.tmp)
     with JobDB(path) as db:

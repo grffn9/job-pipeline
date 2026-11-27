@@ -94,8 +94,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   bundled `profile-resume`, written from the experiences, for those survey packets, and
   `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
   person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
-  built packet as asked, keeping the version it replaced in `old-revisions/` for `apply.undo`,
-  the review's Undo last change), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  built packet as asked, keeping the version it replaced in `old-revisions/` (at most `apply.MAX_VERSIONS` per piece) for `apply.undo`,
+  the review's Undo last change and `job-pipeline revise <id> <piece> --undo`), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
