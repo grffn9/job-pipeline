@@ -346,6 +346,17 @@ def test_run_note_for_a_headless_resume_run_locks_the_agent_into_the_packet():
     assert "letter mode" not in note and "at the terminal" not in note
 
 
+STANDARD = "No resume was uploaded to copy a style from"
+
+
+def test_run_note_for_a_resume_without_an_upload_writes_it_from_the_experiences():
+    note = apply.run_note("resume", output="Jane_Doe_Resume.docx", standard_layout=True)
+    assert f"{STANDARD}: write the resume from the experiences" in note
+    assert "resume/setup-answers.json" in note and "standard layout" in note
+    assert STANDARD not in apply.run_note("resume", output="Jane_Doe_Resume.docx")
+    assert STANDARD not in apply.run_note("letter", output="L.docx", standard_layout=True)
+
+
 def test_run_note_for_a_letter_names_letter_mode_and_the_resume_being_sent():
     note = apply.run_note("letter", output="Cover_Letter.docx", resume="Jane_Doe_Resume.docx")
     assert "letter mode" in note and "no application questions" in note
@@ -532,6 +543,20 @@ def test_no_survey_without_the_variable_or_without_an_uploaded_resume(tmp_path):
     Onboarding(tmp_path / "survey").skip("cover_letter")  # answers, but no resume
     env = {apply.SURVEY_VAR: str(tmp_path / "survey")}
     assert apply.survey_source(tmp_path / "resume", env) is None
+
+
+def test_saved_experiences_make_the_survey_the_source_without_a_resume_upload(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.skip("resume")
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    env = {apply.SURVEY_VAR: str(tmp_path / "survey")}
+    survey = apply.survey_source(tmp_path / "resume", env)
+    assert survey is not None and survey.folder == tmp_path / "survey"
+    line = apply.sources_line(tmp_path / "resume", survey)
+    assert line.startswith(
+        "Resume sources: your Profile experiences, in a standard layout (no resume uploaded)"
+    )
+    assert str(tmp_path / "survey") in line
 
 
 def test_the_sources_line_says_which_source_and_template_a_run_uses(tmp_path):

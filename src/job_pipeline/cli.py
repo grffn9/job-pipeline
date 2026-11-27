@@ -776,9 +776,13 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
 
 
 def _no_resume(resume_dir: Path) -> str:
-    """Why apply has nothing to build from: no resume folder, and no survey upload either."""
+    """Why apply has nothing to build from: no resume folder, and no survey experiences or
+    resume upload either."""
     if os.environ.get(apply.SURVEY_VAR, "").strip():  # a run for a ui account
-        return f"no resume to build from: upload one in Setup (or add your files to {resume_dir})"
+        return (
+            "nothing to write your resume from: add your experiences in Profile (or upload a "
+            f"resume there, or add your files to {resume_dir})"
+        )
     return f"resume folder not found: {resume_dir} (set JOB_PIPELINE_RESUME_DIR)"
 
 

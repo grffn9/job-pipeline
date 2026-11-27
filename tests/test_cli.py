@@ -1108,17 +1108,25 @@ def test_apply_builds_from_the_setup_survey_when_there_is_no_resume_folder(
     assert "Resume sources: your Setup resume, My CV.docx" in capsys.readouterr().out
 
 
-def test_apply_with_a_survey_but_no_resume_anywhere_asks_for_one_in_setup(
+def test_apply_with_neither_a_resume_nor_experiences_says_what_to_add_in_profile(
     applying, monkeypatch, capsys
 ):
     from job_pipeline.onboarding import Onboarding
 
     monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
-    Onboarding(applying.tmp / "survey").skip("cover_letter")  # answers, no resume
+    Onboarding(applying.tmp / "survey").skip("resume")  # answers, no resume or experiences
     monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(applying.tmp / "survey"))
     assert run_apply(applying, "1") == 2
-    assert "error: no resume to build from: upload one in Setup" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert (
+        "error: nothing to write your resume from: add your experiences in Profile "
+        f"(or upload a resume there, or add your files to {applying.tmp / 'nope'})"
+    ) in out
     assert applying.built == []
+    assert run_apply(applying, "1", "--dry-run") == 2
+    assert "Nothing to write your resume from: add your experiences in Profile" in (
+        capsys.readouterr().out
+    )
 
 
 def test_apply_your_own_resume_folder_wins_over_the_survey(applying, monkeypatch, capsys):
@@ -1863,7 +1871,7 @@ def test_apply_for_an_account_without_a_resume_builds_nothing(applying, capsys):
     sources = str(applying.tmp / "sources.yaml")
     assert cli.main(["apply", "1", "--account", "pat@example.com", "--sources", sources]) == 2
     out = capsys.readouterr().out
-    assert "no resume to build from: upload one in Setup" in out
+    assert "nothing to write your resume from: add your experiences in Profile" in out
     assert applying.built == []
 
 

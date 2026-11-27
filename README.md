@@ -397,8 +397,10 @@ order:
    A file is uploaded when you pick it and kept beside your other uploads; one you remove is
    deleted when you save. Your tailored resumes and cover letters are to be written from these.
    Asked in turn, but a survey finished before it was added stays finished.
-8. **Resume style**: upload a resume whose style to copy (.docx, .pdf, .doc, .odt, .rtf, .md or
-   .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and tone.
+8. **Resume style**: optionally upload a resume whose style to copy (.docx, .pdf, .doc, .odt,
+   .rtf, .md or .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and
+   tone. Skip it to use a standard layout; your resumes are then written from your experiences
+   alone, and Apply asks you to add experiences in Profile if there are none.
 9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
    use a standard style.
 10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
@@ -431,7 +433,8 @@ determine the supported ranking keys. Until the resume and cover letter prompts 
 write from your experiences, the uploaded resume (and optional cover-letter template) still
 become the sources for packets started from the page, together with your other Profile answers
 as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md`
-or `.txt` one is its content. Each letter follows your cover letter template. If you skipped it,
+or `.txt` one is its content. With the resume upload skipped, each resume is written from your
+experiences in a standard layout. Each letter follows your cover letter template. If you skipped it,
 one is drafted from your resume, fields and titles the first time a packet needs a letter, saved
 as `cover_letter.docx` beside your other uploads and shown on the summary, and used from then on
 (upload your own to replace it). An account's own `resume/` folder
@@ -594,8 +597,8 @@ missing is an error, and so is a `<prompt name>.md` there that can't be read. A 
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
-when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with an
-uploaded resume, its uploads are used instead (see the setup survey above). The run says which
+when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
+experiences or an uploaded resume, its uploads and answers are used instead (see the setup survey above). The run says which
 source it used, and so does each packet's `notes.md`. A `cover_letter_template.<ext>` among the
 sources is the template every cover letter follows.
 
