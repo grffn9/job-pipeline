@@ -693,6 +693,113 @@ def test_cancel_leaves_the_materials_as_they_were():
     assert "Resume" in shown["text"]
 
 
+def test_clicking_outside_the_open_checklist_closes_it_and_saves():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[
+            {"multi": "materials", "id": 12, "press": "none", "pick": {"Portfolio": "required"}},
+            "outside-click",
+        ],
+    )
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+    assert "Resume, Portfolio" in shown["text"]
+
+
+def test_clicking_outside_an_unchanged_checklist_closes_it_without_saving():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")]),
+        actions=[{"multi": "materials", "id": 12, "press": "none"}, "outside-click"],
+    )
+    assert shown["multiOpen"] is False
+    assert updates(shown) == []
+
+
+def test_tabbing_out_of_the_checklist_closes_it_and_saves_without_stealing_focus():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[{"multi": "materials", "id": 12, "press": "blur-to-search",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+    assert shown["focused"] == "search"
+
+
+def test_blurring_outside_with_no_target_closes_the_checklist_and_saves():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[{"multi": "materials", "id": 12, "press": "blur-outside",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+
+
+def test_tabbing_or_clicking_inside_the_checklist_keeps_it_open():
+    for press in ("blur-inside", "click-inside"):
+        shown = run_page(
+            edit_views([job(12, materials="Resume")]),
+            actions=[{"multi": "materials", "id": 12, "press": press,
+                      "pick": {"Portfolio": "required"}}],
+        )  # fmt: skip
+        assert shown["multiOpen"] is True, press
+        assert updates(shown) == [], press
+
+
+def test_clicking_cancel_when_button_does_not_take_focus_still_cancels():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")]),
+        actions=[{"multi": "materials", "id": 12, "press": "safari-cancel",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == []
+
+
+def test_double_clicking_another_cell_saves_an_open_checklist():
+    views_ = edit_views(
+        [job(12, materials="Resume"), job(14, notes="")], saved(materials="Resume, Portfolio")
+    )
+    views_["/api/update"] = [
+        {"ok": True, "id": 12, "job": saved(materials="Resume, Portfolio")},
+        {"ok": True, "id": 14, "job": saved(notes="call Jane")},
+    ]
+    shown = run_page(
+        views_,
+        actions=[
+            {"multi": "materials", "id": 12, "press": "none", "pick": {"Portfolio": "required"}},
+            {"edit": "notes", "id": 14, "value": "call Jane"},
+        ],
+    )
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [
+        {"id": 12, "materials": ["Resume", "Portfolio"]},
+        {"id": 14, "notes": "call Jane"},
+    ]
+
+
+@pytest.mark.parametrize("press", ["Enter", "Enter-optional"])
+def test_enter_on_a_focused_checkbox_saves_the_checklist(press):
+    shown = run_page(
+        edit_views([job(12, materials="Resume")], saved(materials="Resume, Portfolio")),
+        actions=[{"multi": "materials", "id": 12, "press": press,
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == [{"id": 12, "materials": ["Resume", "Portfolio"]}]
+
+
+def test_enter_on_the_cancel_button_does_not_save_the_checklist():
+    shown = run_page(
+        edit_views([job(12, materials="Resume")]),
+        actions=[{"multi": "materials", "id": 12, "press": "Enter-cancel",
+                  "pick": {"Portfolio": "required"}}],
+    )  # fmt: skip
+    assert shown["multiOpen"] is False
+    assert updates(shown) == []
+
+
 # --- what shows before the profile is set up ---
 
 

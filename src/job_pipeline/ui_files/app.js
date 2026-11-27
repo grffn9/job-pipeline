@@ -732,7 +732,7 @@ function editCell(cell, td = cellElement(cell)) {
   if (!job || !col || !td || !col.edit) return;
   if (editing && editing.id === job.id && editing.key === col.key) return;
   if (editing && editing.multi) {
-    editing.finish(false); // a checklist has no blur to close it: leave it unsaved
+    editing.finish(true);
     td = cellElement(cell);
   }
   const editor = { choice: choiceEditor, multi: materialsEditor }[col.edit.kind] || textEditor;
@@ -740,12 +740,14 @@ function editCell(cell, td = cellElement(cell)) {
 }
 
 // Puts node in td as its cell's editor. finish(save) closes it, saving value() unless that is
-// undefined (nothing changed), and moves the arrow keys back to the table.
-function openEditor(job, col, td, node, value) {
+// undefined (nothing changed), and moves the arrow keys back to the table unless focus already
+// moved elsewhere.
+function openEditor(job, col, td, node, value, onClose) {
   let finished = false;
   const close = () => {
     finished = true;
     if (editing && editing.node === node) editing = null;
+    if (onClose) onClose();
   };
   const finish = async (save) => {
     if (finished) return;
@@ -758,7 +760,14 @@ function openEditor(job, col, td, node, value) {
     } else {
       renderGrid();
     }
-    $("#grid-wrap").focus(); // the arrow keys move from this cell again
+    if (
+      !editing &&
+      (!document.activeElement ||
+        document.activeElement === document.body ||
+        node.contains(document.activeElement))
+    ) {
+      $("#grid-wrap").focus(); // the arrow keys move from this cell again
+    }
   };
   editing = { id: job.id, key: col.key, node, close, finish };
   td.replaceChildren(node);
@@ -871,20 +880,51 @@ function materialsEditor(job, col, td) {
     rows.map((r) => r.line),
     el("div", { class: "multi-actions" }, save, cancel),
   );
-  const finish = openEditor(job, col, td, node, () => {
-    const now = value();
-    return JSON.stringify(now) === before ? undefined : now;
-  });
+  let pointerInside = false;
+  const onMousedown = () => {
+    pointerInside = true;
+  };
+  const onMouseup = () => {
+    pointerInside = false;
+  };
+  const onOutsideClick = (e) => {
+    if (!node.contains(e.target)) finish(true);
+  };
+  const finish = openEditor(
+    job,
+    col,
+    td,
+    node,
+    () => {
+      const now = value();
+      return JSON.stringify(now) === before ? undefined : now;
+    },
+    () => {
+      document.removeEventListener("click", onOutsideClick);
+      document.removeEventListener("mouseup", onMouseup);
+    },
+  );
   editing.multi = true;
   td.classList.add("multi-open"); // the cell grows to show the list
   save.addEventListener("click", () => finish(true));
   cancel.addEventListener("click", () => finish(false));
+  node.addEventListener("mousedown", onMousedown);
   node.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       finish(false);
+    } else if (e.key === "Enter" && e.target.getAttribute("type") === "checkbox") {
+      e.preventDefault();
+      finish(true);
     }
   });
+  // Moving focus within the checklist (Tab between boxes/buttons, or a click inside) keeps it
+  // open; tabbing out or clicking elsewhere closes and saves, as text cells do on blur.
+  node.addEventListener("focusout", (e) => {
+    if (!redrawing && !pointerInside && !node.contains(e.relatedTarget)) finish(true);
+  });
+  document.addEventListener("mouseup", onMouseup);
+  document.addEventListener("click", onOutsideClick);
   if (rows.length) rows[0].box.focus();
 }
 
