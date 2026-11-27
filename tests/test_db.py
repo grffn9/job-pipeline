@@ -5,6 +5,7 @@ import pytest
 
 from job_pipeline.comp import Pay
 from job_pipeline.db import (
+    EDITABLE,
     MANUAL_LABEL,
     SCHEMA_VERSION,
     SOURCE_LABEL,
@@ -1442,6 +1443,86 @@ def test_hand_typed_stability_reads_as_its_sign(tmp_path, typed, read):
         assert db.list()[0]["stability"] == read
 
 
+# --- position: the order the person dragged the ui's rows into (JobDB.set_order) ---
+
+
+def three_jobs(db) -> list[int]:
+    db.add([make("ML Engineer"), make("AI Engineer"), make("FDE")], "2026-11-14")
+    return [r["id"] for r in db.list()]
+
+
+def positions(db) -> dict[int, int]:
+    return {r["id"]: r["position"] for r in db.list()}
+
+
+def test_a_job_has_no_position_until_rows_are_put_in_order(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        ids = three_jobs(db)
+        assert positions(db) == dict.fromkeys(ids, 0)
+
+
+def test_set_order_numbers_the_listed_jobs_and_unplaces_the_rest(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        a, b, c = three_jobs(db)
+        db.set_order([c, a])
+        assert positions(db) == {c: 1, a: 2, b: 0}
+        assert db.get(c)["position"] == 1
+        db.set_order([])  # back to rank order
+        assert positions(db) == {a: 0, b: 0, c: 0}
+
+
+def test_set_order_with_a_job_that_is_not_there_changes_nothing(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        a, b, c = three_jobs(db)
+        db.set_order([a, b])
+        with pytest.raises(JobNotFound):
+            db.set_order([c, 999])
+        assert positions(db) == {a: 1, b: 2, c: 0}
+
+
+def test_set_order_refuses_a_job_listed_twice(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        a, b, _ = three_jobs(db)
+        with pytest.raises(DBError, match="more than once"):
+            db.set_order([a, b, a])
+        assert set(positions(db).values()) == {0}
+
+
+def test_position_is_not_a_field_update_edits(tmp_path):
+    assert "position" not in EDITABLE
+    with JobDB(tmp_path / "jobs.db") as db:
+        (a, *_) = three_jobs(db)
+        with pytest.raises(DBError):
+            db.update(a, position=3)
+
+
+def test_a_rescan_keeps_a_jobs_position(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        a, b, c = three_jobs(db)
+        db.set_order([b, a, c])
+        db.add([make("ML Engineer", stability=1)], "2026-11-15")
+        assert positions(db) == {b: 1, a: 2, c: 3}
+
+
+def test_a_v11_database_gains_the_position_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 11: before positions were stored
+    conn.execute("ALTER TABLE jobs DROP COLUMN position")
+    conn.execute("UPDATE schema_version SET version = 11")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        (row,) = db.list()
+        assert row["position"] == 0  # read before the upgrade: not placed
+        db.set_order([row["id"]])
+        assert db.list()[0]["position"] == 1
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "position" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v11.db"))
+
+
 # --- correcting a job a scan got wrong ---
 
 
@@ -1515,13 +1596,13 @@ def test_a_form_read_later_never_replaces_materials_picked_by_hand(tmp_path):
         )
 
 
-def test_a_v11_database_gains_the_edited_column_at_its_first_write(tmp_path):
+def test_a_v12_database_gains_the_edited_column_at_its_first_write(tmp_path):
     path = tmp_path / "jobs.db"
     with JobDB(path) as db:
         db.add([make("ML Engineer")], "2026-11-14")
-    conn = sqlite3.connect(path)  # back to version 11: before corrections were recorded
+    conn = sqlite3.connect(path)  # back to version 12: before corrections were recorded
     conn.execute("ALTER TABLE jobs DROP COLUMN edited")
-    conn.execute("UPDATE schema_version SET version = 11")
+    conn.execute("UPDATE schema_version SET version = 12")
     conn.commit()
     conn.close()
     with JobDB(path) as db:
@@ -1530,7 +1611,7 @@ def test_a_v11_database_gains_the_edited_column_at_its_first_write(tmp_path):
         db.update(row["id"], level="entry")
         assert db.get(row["id"])["edited"] == ["level"]
     assert version(path) == [(SCHEMA_VERSION,)]
-    assert list(tmp_path.glob("jobs-*-v11.db"))
+    assert list(tmp_path.glob("jobs-*-v12.db"))
 
 
 def test_tracking_your_progress_is_not_a_correction(tmp_path):

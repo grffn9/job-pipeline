@@ -30,17 +30,19 @@ def run_page(
     actions: list[str] | None = None,
     *,
     locked: bool = False,
+    confirm: bool = False,
     storage: dict | None = None,
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
-    what localStorage holds when the page loads."""
+    what localStorage holds when the page loads; confirm: answer every window.confirm OK."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "failing": failing or {},
         "actions": actions or [],
         "locked": locked,
+        "confirm": confirm,
         "storage": storage or {},
     }
     done = subprocess.run(
@@ -522,3 +524,120 @@ def test_a_moved_column_keeps_its_cells():
     shown = run_page(four_views(jobs), actions=[{"drag": "notes", "drop": "company"}])
     assert shown["heads"][0] == "Notes"
     assert shown["text"].index("first") < shown["text"].index("second")
+
+
+# --- moving rows: drag a row's number, Shift to swap, Alt+arrows, back to rank order ---
+
+
+def four_jobs() -> list[dict]:
+    return [job(1), job(2), job(3), job(4)]  # in rank order, as the server sends them
+
+
+def orders(shown: dict) -> list[list[int]]:
+    return [c["body"]["ids"] for c in shown["calls"] if c["path"] == "/api/order"]
+
+
+def test_the_rows_show_in_rank_order_until_they_are_moved():
+    shown = run_page(views(four_jobs()))
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert shown["orderReset"] is False
+    assert orders(shown) == []
+
+
+def test_each_rows_number_says_how_to_move_it():
+    shown = run_page(views(four_jobs()))
+    hint = "Drag to move this row; hold Shift as you drop to swap it with that row"
+    assert any(s.startswith(hint) for s in shown["text"])
+
+
+def test_dropping_a_row_on_the_top_half_of_another_puts_it_above():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 4, "onto": 2, "half": "top"}])
+    assert shown["rows"] == [1, 4, 2, 3]
+    assert orders(shown) == [[1, 4, 2, 3]]
+    assert shown["orderReset"] is True
+    assert shown["banner"] == ""
+
+
+def test_dropping_a_row_on_the_bottom_half_of_another_puts_it_below():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 1, "onto": 3, "half": "bottom"}])
+    assert shown["rows"] == [2, 3, 1, 4]
+    assert orders(shown) == [[2, 3, 1, 4]]
+
+
+def test_holding_shift_as_a_row_drops_swaps_the_two_rows():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 1, "onto": 4, "shift": True}])
+    assert shown["rows"] == [4, 2, 3, 1]
+    assert orders(shown) == [[4, 2, 3, 1]]
+
+
+def test_dropping_a_row_on_itself_moves_nothing():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 2, "onto": 2, "half": "bottom"}])
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert orders(shown) == []
+
+
+def test_saved_positions_show_and_jobs_not_yet_placed_come_first_in_rank_order():
+    placed = [job(1, position=2), job(2), job(3, position=1), job(4)]
+    shown = run_page(views(placed))
+    assert shown["rows"] == [2, 4, 3, 1]
+    assert shown["orderReset"] is True
+    assert any("in your order" in s for s in shown["text"])
+
+
+def test_moving_a_row_while_sorted_keeps_the_sorted_order_as_yours():
+    companies = ["Delta", "Alpha", "Charlie", "Bravo"]
+    jobs = [job(i, company=c) for i, c in enumerate(companies, start=1)]
+    shown = run_page(
+        views(jobs), actions=[{"sort": "Company"}, {"dragRow": 1, "onto": 2, "half": "top"}]
+    )
+    assert orders(shown) == [[1, 2, 4, 3]]  # A, B, C sorted, with Delta moved to the top
+    assert shown["rows"] == [1, 2, 4, 3]
+    assert "Company ▲" not in shown["text"]  # the sort gives way to your order
+
+
+def test_moving_a_row_among_the_shown_ones_keeps_the_hidden_ones_in_place():
+    jobs = [job(1), job(2, filtered="outside your countries"), job(3), job(4)]
+    shown = run_page(
+        views(jobs), actions=[{"check": "hide-filtered"}, {"dragRow": 4, "onto": 1, "half": "top"}]
+    )
+    assert shown["rows"] == [4, 1, 3]
+    assert orders(shown) == [[4, 1, 2, 3]]
+
+
+def test_alt_and_an_arrow_key_swap_the_selected_row_with_its_neighbour():
+    shown = run_page(views(four_jobs()), actions=[{"key": "ArrowDown", "alt": True, "id": 1}])
+    assert shown["rows"] == [2, 1, 3, 4]
+    assert orders(shown) == [[2, 1, 3, 4]]
+    shown = run_page(views(four_jobs()), actions=[{"key": "ArrowUp", "alt": True, "id": 3}])
+    assert shown["rows"] == [1, 3, 2, 4]
+
+
+def test_alt_and_an_arrow_key_past_the_end_moves_nothing():
+    shown = run_page(views(four_jobs()), actions=[{"key": "ArrowUp", "alt": True, "id": 1}])
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert orders(shown) == []
+
+
+def test_back_to_rank_order_asks_then_forgets_your_order():
+    placed = [job(1, position=2), job(2, position=1), job(3), job(4)]
+    shown = run_page(views(placed), actions=[{"press": "order-reset"}], confirm=True)
+    assert len(shown["confirms"]) == 1
+    assert orders(shown) == [[]]
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert shown["orderReset"] is False
+
+
+def test_back_to_rank_order_cancelled_keeps_your_order():
+    placed = [job(1, position=2), job(2, position=1), job(3), job(4)]
+    shown = run_page(views(placed), actions=[{"press": "order-reset"}])
+    assert orders(shown) == []
+    assert shown["rows"] == [3, 4, 2, 1]
+
+
+def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
+    failing = {"/api/order": "database is locked"}
+    drag = {"dragRow": 4, "onto": 1, "half": "top"}
+    shown = run_page(views(four_jobs()), failing, actions=[drag])
+    assert shown["banner"] == "Couldn't save the order: database is locked"
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert shown["orderReset"] is False
