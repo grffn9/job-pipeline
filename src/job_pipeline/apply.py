@@ -684,6 +684,18 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
     )
 
 
+PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
+
+
+def resume_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
+    """The resume prompt a build runs: for a packet built from the setup survey, the one that
+    writes from the profile's experiences and keeps the upload for style only, unless
+    apply.resume_prompt names another; for your own resume folder, prefs' (tailor-resume)."""
+    if survey is not None and prefs.resume_prompt == Prefs.resume_prompt:
+        return PROFILE_RESUME
+    return prefs.resume_prompt
+
+
 def ensure_root(path: Path) -> None:
     """Create the applications folder with a .gitignore of "*", so packets (your resume and
     the agent's logs) are never committed, wherever the folder lives."""
@@ -1196,7 +1208,7 @@ class _Job:
             self._copy_resume()
         else:
             self._copy_resume()
-            self._make("resume", self.prefs.resume_prompt, resume)
+            self._make("resume", resume_prompt(self.prefs, self.survey), resume)
             if want:
                 if self.survey and not self.letter_template and self.survey.needs_letter_draft():
                     self._draft_letter_template()

@@ -441,11 +441,15 @@ before you pick companies in Setup the page asks you to. With no job titles answ
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
-determine the supported ranking keys. Until the resume and cover letter prompts are rewritten to
-write from your experiences, the uploaded resume (and optional cover-letter template) still
-become the sources for packets started from the page, together with your other Profile answers
-as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md`
-or `.txt` one is its content. Each letter follows your cover letter template. If you skipped it,
+determine the supported ranking keys. Packets started from the page are built from your
+Profile, with your other answers as prompt context. Each resume is written from your experiences
+(the bundled `profile-resume` prompt): the ones that fit the posting are picked and rewritten,
+with their links and attached files as evidence. The uploaded resume is used only for style
+(layout, fonts, section order, tone and length): a `.docx` is the layout each resume keeps, and
+another format is styled after in a standard layout. A survey finished before experiences were
+asked has none, so its resumes are tailored from the uploaded resume's content instead. Until the
+cover letter prompt is rewritten to write from your experiences, the optional cover-letter
+template is still a source too. Each letter follows your cover letter template. If you skipped it,
 one is drafted from your resume, fields and titles the first time a packet needs a letter, saved
 as `cover_letter.docx` beside your other uploads and shown on the summary, and used from then on
 (upload your own to replace it). An account's own `resume/` folder
@@ -601,7 +605,8 @@ check, `notes.md` and `answers.md` come out as in a full `--essays` build. Packe
 this record existed need `--rebuild --essays` once.
 
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
-`tailor-resume` and `cover-letter`), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
+`tailor-resume` and `cover-letter`; a packet built from the setup survey runs `profile-resume`
+while `apply.resume_prompt` is left at its default), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
 way a prompt-library MCP server finds them (Markdown files, by frontmatter `name` or file name,
 spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
