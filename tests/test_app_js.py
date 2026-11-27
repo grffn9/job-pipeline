@@ -157,12 +157,39 @@ def test_the_apply_confirm_and_tooltip_have_no_command_line():
     assert "Build this job's application packet" in shown["text"]
 
 
-def test_an_empty_jobs_table_points_at_the_page_buttons():
+def test_an_empty_jobs_table_points_at_the_companies_tab_and_add_job():
     shown = run_page(views([]))
     empty = [s for s in shown["text"] if s.startswith("No jobs yet")]
     assert len(empty) == 1
-    assert "Scan selected companies" in empty[0]
+    assert "Companies tab" in empty[0]
     assert "Add job" in empty[0]
+
+
+def tab_html(tab: str) -> str:
+    """index.html's section for one tab, up to the next tab's."""
+    page = INDEX.read_text(encoding="utf-8")
+    start = page.index(f'id="tab-{tab}"')
+    end = page.find('<section class="tab"', start)
+    return page[start : end if end >= 0 else len(page)]
+
+
+def test_scanning_companies_lives_on_the_companies_tab_not_jobs():
+    assert 'id="scan-selected"' not in tab_html("jobs")
+    assert 'id="scan-selected"' in tab_html("companies")
+
+
+def test_the_scan_button_names_the_companies_tabs_checked_companies():
+    shown = run_page(views([job(1)]))
+    assert "Scan checked companies" in shown["text"]
+    assert "Scan every company ticked on this tab" in shown["text"]
+    assert not any("Scan selected companies" in t for t in shown["text"])
+
+
+def test_the_jobs_tab_has_no_columns_dropdown():
+    jobs = tab_html("jobs")
+    assert 'id="columns-menu"' not in jobs
+    assert "Columns</summary>" not in jobs
+    assert 'id="column-menu"' in INDEX.read_text(encoding="utf-8")
 
 
 # --- the setup survey's company pull, still adding jobs ---
@@ -192,14 +219,14 @@ def test_an_empty_jobs_table_during_a_pull_says_jobs_will_appear():
     empty = [s for s in shown["text"] if s.startswith("No jobs yet")]
     assert len(empty) == 1
     assert "as your companies are checked" in empty[0]
-    assert "Scan selected companies" not in empty[0]
+    assert "Companies tab" not in empty[0]
 
 
-def test_an_empty_jobs_table_points_at_the_buttons_again_once_the_pull_ends():
+def test_an_empty_jobs_table_points_at_the_companies_tab_again_once_the_pull_ends():
     shown = run_page(views([]), actions=[pull(3, 100, 0), "pull:null"])
     empty = [s for s in shown["text"] if s.startswith("No jobs yet")]
     assert len(empty) == 1
-    assert "Scan selected companies" in empty[0]
+    assert "Companies tab" in empty[0]
 
 
 def test_the_pull_progress_stays_when_the_jobs_reload():
@@ -955,21 +982,84 @@ def test_dropping_a_column_header_on_itself_changes_nothing():
     assert ORDER_KEY not in shown["storage"]
 
 
-def test_the_columns_menu_lists_the_columns_in_the_tables_order():
-    shown = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}])
-    assert shown["toggles"] == ["Notes", "Position", "Status", "Company"]
+def test_right_clicking_a_header_opens_its_column_menu():
+    shown = run_page(four_views(), actions=[{"rightClick": "title"}])
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["prevented"] is True  # not the browser's own menu
+    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right"]
+    assert shown["columnMenu"]["off"] == []
 
 
-def test_a_columns_menu_move_button_swaps_a_column_with_its_neighbour():
-    shown = run_page(four_views(), actions=[{"move": "title", "dir": "left"}])
+def test_hide_in_the_column_menu_drops_the_column_and_remembers_it():
+    shown = run_page(
+        four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Hide Position"}]
+    )
+    assert shown["heads"] == ["Company", "Status", "Notes"]
+    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["title"]
+    assert shown["columnMenu"]["open"] is False
+    assert any("1 column hidden" in t and "right-click a header" in t for t in shown["text"])
+
+
+def test_the_column_menu_offers_each_hidden_column_back():
+    hidden = {HIDDEN_KEY: json.dumps(["title", "notes"])}
+    shown = run_page(four_views(), storage=hidden, actions=[{"rightClick": "status"}])
+    assert shown["columnMenu"]["items"] == [
+        "Hide Status", "Move left", "Move right",
+        "Show Position", "Show Notes", "Show all columns", "Reset columns",
+    ]  # fmt: skip
+    shown = run_page(
+        four_views(),
+        storage=hidden,
+        actions=[{"rightClick": "status"}, {"columnItem": "Show Position"}],
+    )
+    assert shown["heads"] == ["Company", "Position", "Status"]
+    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["notes"]
+
+
+def test_show_all_columns_brings_every_hidden_column_back():
+    hidden = {HIDDEN_KEY: json.dumps(["title", "notes"])}
+    shown = run_page(
+        four_views(),
+        storage=hidden,
+        actions=[{"rightClick": "status"}, {"columnItem": "Show all columns"}],
+    )
+    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
+    assert json.loads(shown["storage"][HIDDEN_KEY]) == []
+
+
+def test_the_last_shown_column_cant_be_hidden():
+    hidden = {HIDDEN_KEY: json.dumps(["title", "status", "notes"])}
+    shown = run_page(four_views(), storage=hidden, actions=[{"rightClick": "company"}])
+    assert "Hide Company" in shown["columnMenu"]["off"]
+
+
+def test_column_menu_moves_swap_with_the_neighbouring_shown_column():
+    shown = run_page(four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Move left"}])
     assert shown["heads"] == ["Position", "Company", "Status", "Notes"]
-    shown = run_page(four_views(), actions=[{"move": "title", "dir": "right"}])
+    shown = run_page(four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Move right"}])
     assert shown["heads"] == ["Company", "Status", "Position", "Notes"]
+    # a hidden column between them is stepped over, not swapped with
+    hidden = {HIDDEN_KEY: json.dumps(["title"])}
+    shown = run_page(
+        four_views(),
+        storage=hidden,
+        actions=[{"rightClick": "status"}, {"columnItem": "Move left"}],
+    )
+    assert shown["heads"] == ["Status", "Company", "Notes"]
 
 
 def test_the_first_and_last_columns_cant_move_past_the_ends():
-    shown = run_page(four_views())
-    assert shown["moveOff"] == ["company left", "notes right"]
+    first = run_page(four_views(), actions=[{"rightClick": "company"}])
+    assert first["columnMenu"]["off"] == ["Move left"]
+    last = run_page(four_views(), actions=[{"rightClick": "notes"}])
+    assert last["columnMenu"]["off"] == ["Move right"]
+
+
+def test_escape_or_a_click_elsewhere_closes_the_column_menu():
+    shown = run_page(four_views(), actions=[{"rightClick": "title"}, {"columnKey": "Escape"}])
+    assert shown["columnMenu"]["open"] is False
+    shown = run_page(four_views(), actions=[{"rightClick": "title"}, "outside-click"])
+    assert shown["columnMenu"]["open"] is False
 
 
 def test_the_column_order_is_saved_and_used_on_the_next_visit():
@@ -993,20 +1083,31 @@ def test_a_broken_saved_order_falls_back_to_the_servers_order(saved):
 
 
 def test_hidden_columns_keep_their_place_when_shown_columns_swap():
+    hidden = {HIDDEN_KEY: json.dumps(["title"])}
     shown = run_page(
         four_views(),
-        storage={HIDDEN_KEY: json.dumps(["title"])},
-        actions=[{"drag": "company", "drop": "status"}],
+        storage=hidden,
+        actions=[{"drag": "company", "drop": "status"}, {"rightClick": "status"}],
     )
     assert shown["heads"] == ["Status", "Company", "Notes"]
-    assert shown["toggles"] == ["Status", "Position", "Company", "Notes"]
+    assert json.loads(shown["storage"][ORDER_KEY]) == ["status", "title", "company", "notes"]
 
 
-def test_reset_puts_the_columns_back_in_the_servers_order():
-    shown = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}, "columns-reset"])
+def test_reset_columns_puts_back_the_servers_order_and_shows_every_column():
+    actions = [
+        {"drag": "company", "drop": "notes"},
+        {"rightClick": "title"},
+        {"columnItem": "Reset columns"},
+    ]
+    shown = run_page(four_views(), storage={HIDDEN_KEY: json.dumps(["status"])}, actions=actions)
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
-    assert shown["toggles"] == ["Company", "Position", "Status", "Notes"]
     assert ORDER_KEY not in shown["storage"]
+    assert json.loads(shown["storage"][HIDDEN_KEY]) == []
+
+
+def test_the_column_menu_has_no_reset_when_nothing_was_changed():
+    shown = run_page(four_views(), actions=[{"rightClick": "title"}])
+    assert "Reset columns" not in shown["columnMenu"]["items"]
 
 
 def test_the_selected_cell_moves_with_its_column():

@@ -239,9 +239,9 @@ The page has three tabs:
   culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
   …). Click a header to sort (Title fit sorts by your job title order, Where by how well the
   place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
-  status, hide jobs your prefs filter out, and show or hide columns. Drag a column's header onto
-  another to swap the two (or use the ← → arrows in the Columns menu); the order is kept in this
-  browser until the menu's Reset puts it back. Click a cell to read all of
+  status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
+  left or right, show a hidden column again or reset the columns; or drag a header onto another to
+  swap the two. The columns are kept in this browser until Reset columns puts them back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
@@ -262,7 +262,7 @@ The page has three tabs:
   you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
 
 When the profile is set up, the selected companies are scanned in the background and the matching
-postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
+postings appear in Jobs when it finishes. **Scan checked companies** on the Companies tab runs them again.
 Use **Add job** for a posting you found yourself. The table is where you track progress, as
 `job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
 reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
