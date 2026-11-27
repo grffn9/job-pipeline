@@ -441,70 +441,48 @@ main {
   cursor: pointer;
 }
 
-.menu {
-  position: relative;
-}
-
-.menu summary {
-  list-style: none;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 4px 10px;
-  cursor: pointer;
-}
-
-.menu summary::-webkit-details-marker {
-  display: none;
-}
-
-.menu summary::after {
-  content: " ▾";
-  color: var(--muted);
-}
-
-.menu-body {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 20;
-  width: 220px;
-  max-height: 60vh;
+/* a column header's right-click menu (app.js openColumnMenu), placed where it was opened */
+.column-menu {
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  max-width: min(320px, 90vw);
+  max-height: 70vh;
   overflow: auto;
-  padding: 8px;
+  padding: 6px;
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 8px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.15);
 }
 
-.menu-body .toggle {
-  display: flex;
-  padding: 3px 4px;
+.column-menu [role="menuitem"] {
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
 }
 
-/* a column in the Columns menu: its show box, then arrows that swap it with its neighbour */
-.column-row {
-  display: flex;
-  align-items: center;
-  gap: 2px;
+.column-menu [role="menuitem"]:hover:not(:disabled),
+.column-menu [role="menuitem"]:focus-visible {
+  background: var(--hover);
+  outline: none;
 }
 
-.column-row .toggle {
-  flex: 1;
-  min-width: 0;
+.column-menu [role="menuitem"]:disabled {
+  color: var(--muted);
+  cursor: default;
 }
 
-.column-move {
-  padding: 0 6px;
-  font-size: 12px;
-}
-
-.menu-actions {
-  display: flex;
-  gap: 6px;
-  padding-bottom: 6px;
-  margin-bottom: 6px;
-  border-bottom: 1px solid var(--line);
+.column-menu-sep {
+  margin: 4px 0;
+  border-top: 1px solid var(--line);
 }
 
 .pull-progress {

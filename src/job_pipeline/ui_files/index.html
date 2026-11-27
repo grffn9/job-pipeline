@@ -82,20 +82,9 @@
         <div class="chips" id="status-chips" role="group" aria-label="Status"></div>
         <label class="toggle"><input type="checkbox" id="hide-filtered"> Hide filtered out</label>
         <span class="spacer"></span>
-        <details class="menu" id="columns-menu">
-          <summary>Columns</summary>
-          <div class="menu-body">
-            <div class="menu-actions">
-              <button type="button" id="columns-all">Show all</button>
-              <button type="button" id="columns-reset">Reset</button>
-            </div>
-            <div id="column-toggles"></div>
-          </div>
-        </details>
         <!-- Shown once rows have been moved into your own order (app.js renderStatus). -->
         <button type="button" id="order-reset" hidden
                 title="Forget the order you moved the rows into and show them best first">Back to rank order</button>
-        <button type="button" id="scan-selected">Scan selected companies</button>
         <button type="button" id="add-job">Add job</button>
         <button type="button" id="refresh">Refresh</button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
@@ -107,6 +96,8 @@
         <span class="fx">fx</span>
         <span class="cell-value" id="cell-value"></span>
       </div>
+      <!-- A column header's right-click menu: hide or move it, show hidden columns (app.js openColumnMenu). -->
+      <div class="column-menu" id="column-menu" role="menu" hidden></div>
       <div class="grid-wrap" id="grid-wrap" tabindex="0" aria-label="Jobs table">
         <table class="grid" id="grid">
           <thead></thead>
@@ -129,6 +120,7 @@
           <button type="submit" class="primary" id="company-add">Add company</button>
         </form>
         <span class="spacer"></span>
+        <button type="button" id="scan-selected">Scan checked companies</button>
         <button type="button" id="companies-refresh">Refresh</button>
       </div>
       <p class="company-help muted small">

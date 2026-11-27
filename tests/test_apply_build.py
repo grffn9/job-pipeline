@@ -2190,6 +2190,32 @@ def test_questions_the_agent_saves_are_asked_and_the_resume_written_with_the_ans
     assert not any("without your answers" in f for f in out.flags)
 
 
+def listing(*questions: str) -> str:
+    """A reply that wrote the document and listed its questions in the closing JSON instead
+    of saving them in QUESTIONS_FILE."""
+    found = {"output": "x", "questions": list(questions), "uncovered": [], "placeholders": []}
+    return f"Built it.\n```json\n{json.dumps(found)}\n```"
+
+
+def test_questions_the_agent_only_lists_in_its_reply_are_asked_too(env):
+    first = Run(reply=listing("Any AWS exposure?", "Did the team run Scrum?"))
+    seen = FakeProgress(answers=[["S3 in a class project", "Yes"]])
+    out, runner = env.build(FakeRunner([first, Run()]), progress=seen)
+    assert out.status == "built", out.message
+    assert seen.asked == [(1, "resume", ["Any AWS exposure?", "Did the team run Scrum?"])]
+    assert len(runner.prompts) == 2  # the resume is written again with the answers
+    assert "1. Any AWS exposure?\n   Answer: S3 in a class project" in runner.prompts[1]
+    assert not any(f.startswith("would have asked") for f in out.flags)
+
+
+def test_questions_listed_in_the_reply_and_skipped_are_flagged_once(env):
+    first = Run(reply=listing("Any AWS exposure?"))
+    out, runner = env.build(FakeRunner([first, Run()]), progress=FakeProgress(answers=[None]))
+    assert out.status == "built", out.message
+    assert "chose not to answer" in runner.prompts[1]
+    assert any("resume was written without your answers" in f for f in out.flags)
+
+
 def test_skipped_questions_write_the_resume_without_them_and_flag_it(env):
     first = Run(save=False, during=asks(env.folder(), "Did you lead the team?"))
     out, runner = env.build(FakeRunner([first, Run()]), progress=FakeProgress(answers=[None]))

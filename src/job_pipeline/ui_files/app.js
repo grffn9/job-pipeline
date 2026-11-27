@@ -22,7 +22,7 @@ const POLL_IDLE = 10000;
 
 const state = {
   columns: [], // in the order shown: the server's, rearranged as you saved (orderColumns)
-  serverColumns: [], // in the server's order, for the Columns menu's Reset
+  serverColumns: [], // in the server's order, for the column menu's Reset columns
   jobs: [],
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
@@ -127,7 +127,7 @@ function orderColumns(columns) {
   return columns.map((c) => (placed.has(c.key) ? byKey.get(saved[next++]) : c));
 }
 
-// Swap two columns (shown or hidden), save the order and redraw the table and the menu.
+// Swap two columns (shown or hidden), save the order and redraw the table.
 function swapColumns(a, b) {
   const i = state.columns.findIndex((c) => c.key === a);
   const j = state.columns.findIndex((c) => c.key === b);
@@ -136,7 +136,6 @@ function swapColumns(a, b) {
   [cols[i], cols[j]] = [cols[j], cols[i]];
   state.columns = cols;
   localStorage.setItem(ORDER_KEY, JSON.stringify(cols.map((c) => c.key)));
-  renderColumnToggles();
   renderGrid();
 }
 
@@ -443,7 +442,7 @@ function renderGrid() {
         ? `No jobs to show: ${plural(state.hiddenJobs, "job is", "jobs are")} hidden with the companies you unticked on the Companies tab.`
         : state.pull
         ? "No jobs yet: they'll show up here as your companies are checked."
-        : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
+        : "No jobs yet: scan your companies on the Companies tab to find some, or press Add job to enter one.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
   const open = editing;
@@ -499,8 +498,8 @@ function selectAllBox() {
   return box;
 }
 
-// A column's header: press it to sort, or drag it onto another header to swap the two (the
-// Columns menu's arrows do the same from the keyboard).
+// A column's header: press it to sort, drag it onto another header to swap the two, or
+// right-click it for its column menu (hide or move it, show hidden columns).
 function headerCell(col) {
   const on = state.sort && state.sort.key === col.key;
   const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
@@ -511,6 +510,7 @@ function headerCell(col) {
       "aria-sort": on ? (state.sort.dir === 1 ? "ascending" : "descending") : "none",
       "data-key": col.key,
       draggable: "true",
+      oncontextmenu: (e) => openColumnMenu(col.key, e),
       ondragstart: (e) => {
         state.dragging = col.key;
         th.classList.add("dragging");
@@ -540,7 +540,7 @@ function headerCell(col) {
     el("button", {
       type: "button",
       class: "sort",
-      title: `Sort by ${col.label} (again: reverse, then ${back})`,
+      title: `Sort by ${col.label} (again: reverse, then ${back}). Right-click to hide or move it`,
       text: col.label + arrow,
       onclick: () => cycleSort(col.key),
     }),
@@ -969,63 +969,128 @@ function renderStatus() {
     `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
     (yours && !state.sort ? " in your order" : "") +
     (picked.length ? ` · ${picked.length} selected` : "") +
-    (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "") +
+    (hiddenCols
+      ? ` · ${plural(hiddenCols, "column")} hidden: right-click a header to show ${hiddenCols === 1 ? "it" : "them"}`
+      : "") +
     (state.hiddenJobs ? ` · ${plural(state.hiddenJobs, "job")} from unchecked companies hidden` : "");
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
 }
 
-// The Columns menu: each column, in the table's order, with a box to show it and arrows that
-// swap it with its neighbour (the keyboard's way to move columns; dragging headers is the other).
-function renderColumnToggles(focus) {
-  const last = state.columns.length - 1;
-  const rows = state.columns.map((col, i) => {
-    const move = (dir, to, text) =>
-      el("button", {
-        type: "button",
-        class: "column-move",
-        "data-dir": dir,
-        "aria-label": `Move ${col.label} ${dir}`,
-        title: `Move ${col.label} ${dir}`,
-        disabled: to < 0 || to > last,
-        text,
-        onclick: () => {
-          swapColumns(col.key, state.columns[to].key);
-          focusMove(col.key, dir);
-        },
-      });
-    return el(
-      "div",
-      { class: "column-row", "data-key": col.key },
-      el(
-        "label",
-        { class: "toggle" },
-        el("input", {
-          type: "checkbox",
-          checked: !state.hidden.has(col.key),
-          onchange: (e) => {
-            if (e.target.checked) state.hidden.delete(col.key);
-            else state.hidden.add(col.key);
-            saveHidden();
-            renderGrid();
-          },
-        }),
-        ` ${col.label}`,
-      ),
-      move("left", i - 1, "←"),
-      move("right", i + 1, "→"),
-    );
-  });
-  $("#column-toggles").replaceChildren(...rows);
+// The column menu: right-click a header (or press the menu key or Shift+F10 on it) to hide
+// that column or move it past its shown neighbour (dragging headers is the other way to move
+// them), and to show again the columns hidden before. Reset puts back every column in the
+// server's order.
+let columnMenuFor = null; // the key of the column whose menu is open
+
+function columnsChanged() {
+  return state.hidden.size > 0 || loadOrder().length > 0;
 }
 
-// After a move redraws the menu, keep focus on the moved column's arrow (or its other arrow,
-// once it has reached the end), so it can be pressed again.
-function focusMove(key, dir) {
-  const row = $("#column-toggles").querySelector(`div[data-key="${key}"]`);
-  if (!row) return;
-  const button = row.querySelector(`button[data-dir="${dir}"]`);
-  const other = row.querySelector(`button[data-dir="${dir === "left" ? "right" : "left"}"]`);
-  (button && !button.disabled ? button : other)?.focus();
+function openColumnMenu(key, e) {
+  const col = columnOf(key);
+  if (!col) return;
+  e.preventDefault(); // not the browser's own menu
+  const shown = state.shown;
+  const at = shown.findIndex((c) => c.key === key);
+  const hidden = state.columns.filter((c) => state.hidden.has(c.key));
+  const item = (text, disabled, act) =>
+    el("button", {
+      type: "button",
+      role: "menuitem",
+      tabindex: "-1",
+      disabled,
+      text,
+      onclick: () => {
+        closeColumnMenu();
+        act();
+      },
+    });
+  const sep = () => el("div", { class: "column-menu-sep", role: "separator" });
+  const items = [
+    item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true)),
+    item("Move left", at <= 0, () => swapColumns(key, shown[at - 1].key)),
+    item("Move right", at < 0 || at >= shown.length - 1, () => swapColumns(key, shown[at + 1].key)),
+  ];
+  if (hidden.length) {
+    items.push(sep(), ...hidden.map((c) => item(`Show ${c.label}`, false, () => setHidden([c.key], false))));
+    if (hidden.length > 1) {
+      items.push(item("Show all columns", false, () => setHidden(hidden.map((c) => c.key), false)));
+    }
+  }
+  if (columnsChanged()) items.push(sep(), item("Reset columns", false, resetColumns));
+  const menu = $("#column-menu");
+  menu.replaceChildren(...items);
+  menu.setAttribute("aria-label", `${col.label} column`);
+  menu.hidden = false;
+  columnMenuFor = key;
+  // At the pointer; one opened from the keyboard has no pointer, so under the header.
+  let x = e.clientX;
+  let y = e.clientY;
+  if (!x && !y && e.currentTarget && e.currentTarget.getBoundingClientRect) {
+    const box = e.currentTarget.getBoundingClientRect();
+    x = box.left;
+    y = box.bottom;
+  }
+  const size = menu.getBoundingClientRect();
+  const w = typeof window.innerWidth === "number" ? window.innerWidth : Infinity;
+  const h = typeof window.innerHeight === "number" ? window.innerHeight : Infinity;
+  menu.style.left = `${Math.max(0, Math.min(x || 0, w - size.width - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(y || 0, h - size.height - 4))}px`;
+  const first = items.find((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+  if (first) first.focus();
+}
+
+// Close the column menu; back: put the keyboard back on its column's header.
+function closeColumnMenu(back = false) {
+  const menu = $("#column-menu");
+  if (menu.hidden) return;
+  menu.hidden = true;
+  const key = columnMenuFor;
+  columnMenuFor = null;
+  if (back && key !== null) {
+    const th = $("#grid thead").querySelector(`th[data-key="${key}"]`);
+    const sort = th && th.querySelector("button.sort");
+    if (sort) sort.focus();
+  }
+}
+
+function setHidden(keys, hide) {
+  for (const k of keys) {
+    if (hide) state.hidden.add(k);
+    else state.hidden.delete(k);
+  }
+  saveHidden();
+  renderGrid();
+}
+
+function resetColumns() {
+  state.hidden.clear();
+  state.sort = null;
+  saveHidden();
+  localStorage.removeItem(ORDER_KEY);
+  state.columns = [...state.serverColumns];
+  renderGrid();
+}
+
+function wireColumnMenu() {
+  const menu = $("#column-menu");
+  menu.addEventListener("keydown", (e) => {
+    const items = [...menu.children].filter((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+    const at = items.indexOf(document.activeElement);
+    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      closeColumnMenu(true);
+    } else if (e.key in moves && items.length) {
+      e.preventDefault();
+      items[(moves[e.key] + items.length) % items.length].focus();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!menu.contains(e.target)) closeColumnMenu();
+  });
+  // The menu stays where it opened: scrolling the table or the page would leave it behind.
+  document.addEventListener("scroll", () => closeColumnMenu(), true);
 }
 
 // --- the selected cell, Excel's formula bar ---
@@ -1619,7 +1684,7 @@ async function scanSelected() {
     state.scan = await api("/api/scan", {});
     renderScanButton();
     schedulePoll();
-    toast("Scanning your selected companies in the background");
+    toast("Scanning your checked companies in the background");
     return state.scan;
   } catch (e) {
     showError(`Couldn't start scan: ${e.message}`);
@@ -1638,10 +1703,10 @@ function renderScanButton() {
     ? `Scanning ${plural((scan.companies || []).length, "company")}…`
     : queued
       ? "Scan queued: waiting for a free slot…"
-      : "Scan selected companies";
+      : "Scan checked companies";
   if (scan && scan.state === "unavailable") button.title = "Scanning is not configured for this server";
   else if (scan && scan.companies) button.title = scan.companies.join(", ");
-  else button.title = "Scan the companies selected in Setup";
+  else button.title = "Scan every company ticked on this tab";
 }
 
 async function refreshScan() {
@@ -1703,7 +1768,6 @@ async function loadJobs() {
   if (state.locked) return;
   try {
     const data = await api("/api/jobs");
-    const first = !state.columns.length;
     Object.assign(state, {
       columns: orderColumns(data.columns),
       serverColumns: data.columns,
@@ -1714,7 +1778,6 @@ async function loadJobs() {
       hiddenJobs: Number(data.hidden) || 0,
     });
     showDownload();
-    if (first) renderColumnToggles();
     $("#banner").hidden = true;
     renderGrid();
   } catch (e) {
@@ -2262,22 +2325,8 @@ function wire() {
   $("#apply-selected").addEventListener("click", () => {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
   });
-  $("#columns-all").addEventListener("click", () => {
-    state.hidden.clear();
-    saveHidden();
-    renderColumnToggles();
-    renderGrid();
-  });
   $("#order-reset").addEventListener("click", resetOrder);
-  $("#columns-reset").addEventListener("click", () => {
-    state.hidden.clear();
-    state.sort = null;
-    saveHidden();
-    localStorage.removeItem(ORDER_KEY);
-    state.columns = [...state.serverColumns];
-    renderColumnToggles();
-    renderGrid();
-  });
+  wireColumnMenu();
   const grid = $("#grid-wrap");
   wireDrag(grid);
   grid.addEventListener("click", (e) => {
