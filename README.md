@@ -302,7 +302,10 @@ minutes for answers, then goes on without them and says so in the review.
 list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
 AI to change it in your own words ("Lead with the agents project"): it revises that document
 alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
-does, and the review shows the new version. **Download for submission** downloads the pieces in
+does, and the review shows the new version. Each revision keeps the version it replaced in the
+packet's `old-revisions/` folder: **Undo last change** puts it back (and notes the undo in
+notes.md), one change at a time; a rebuild moves those versions aside with the last packet, and
+the review's zip and Download my data leave them out. **Download for submission** downloads the pieces in
 one zip, and each piece and the packet's other files (notes, posting) download on their own. The
 review links the job's apply page; nothing opens on the computer running the server. Only `new`
 jobs can be built from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`.
