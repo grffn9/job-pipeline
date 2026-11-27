@@ -1145,7 +1145,10 @@ async function sendAnswers(skip) {
 async function openReview(job) {
   try {
     const data = await api(`/api/review/${job.id}`);
-    state.review = { id: job.id, data, piece: data.pieces.length ? data.pieces[0].piece : null };
+    // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed});
+    // withPdfs: whether Download for submission includes them
+    const piece = data.pieces.length ? data.pieces[0].piece : null;
+    state.review = { id: job.id, data, piece, pdfs: {}, withPdfs: true };
     $("#review-request").value = "";
     $("#review-error").hidden = true;
     renderReview();
@@ -1162,6 +1165,7 @@ async function reloadReview() {
     const data = await api(`/api/review/${r.id}`);
     if (state.review !== r) return; // closed or another opened meanwhile
     r.data = data;
+    r.pdfs = {}; // a revision may have changed a document: its PDF is made again
     if (!data.pieces.some((p) => p.piece === r.piece)) r.piece = data.pieces.length ? data.pieces[0].piece : null;
     renderReview();
   } catch (e) {
@@ -1197,11 +1201,19 @@ function renderReview() {
     ),
   );
   const piece = data.pieces.find((p) => p.piece === r.piece);
-  $("#review-preview").replaceChildren(
-    ...(piece
-      ? piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))
-      : [el("p", { class: "muted", text: "This packet has no documents to review yet." })]),
+  const pdf = reviewPdf(r, piece);
+  const preview = $("#review-preview");
+  preview.className = pdf && pdf.state === "ready" ? "review-preview pdf" : "review-preview";
+  preview.replaceChildren(
+    ...(!piece
+      ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
+      : pdf && pdf.state === "ready"
+        ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece), title: `${piece.label} (PDF)` })]
+        : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
   );
+  const note = $("#review-pdf-note");
+  note.textContent = pdfNote(data, piece, pdf);
+  note.hidden = !note.textContent;
   const file = $("#review-file");
   file.hidden = !piece;
   if (piece) {
@@ -1209,12 +1221,61 @@ function renderReview() {
     file.setAttribute("download", piece.file);
     file.textContent = `Download ${piece.file}`;
   }
+  const pdfLink = $("#review-pdf");
+  pdfLink.hidden = !pdf || pdf.state === "failed";
+  if (!pdfLink.hidden) {
+    pdfLink.setAttribute("href", pdfPath(data.id, piece));
+    pdfLink.setAttribute("download", piece.pdf);
+    pdfLink.textContent = `Download ${piece.pdf}`;
+  }
+  const withPdfs = $("#review-with-pdfs");
+  withPdfs.checked = r.withPdfs;
+  $("#review-with-pdfs-label").hidden = !data.pdf;
+  const zip = data.pdf && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
+  $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
   $("#review-undo").hidden = !(piece && piece.undo);
-  $("#review-zip").setAttribute("href", `/api/review/${data.id}/packet.zip`);
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
   renderReviewBusy();
+}
+
+// A document's PDF, where the server makes them: the server renders it (outside the agent,
+// once per version of the file) the first time it is shown, and the review shows the pages
+// once it's ready, its text until then or if it can't be made. null for a piece with no PDF.
+function reviewPdf(r, piece) {
+  if (!r.data.pdf || !piece || !piece.pdf) return null;
+  if (!r.pdfs[piece.piece]) {
+    r.pdfs[piece.piece] = { state: "rendering" };
+    renderPdf(r, piece.piece);
+  }
+  return r.pdfs[piece.piece];
+}
+
+async function renderPdf(r, piece) {
+  const pdfs = r.pdfs;
+  let done;
+  try {
+    await api(`/api/review/${r.id}/pdf/${piece}`);
+    done = { state: "ready" };
+  } catch (e) {
+    done = { state: "failed", message: e.message };
+  }
+  if (r.pdfs !== pdfs) return; // reloaded meanwhile: the new version renders on its own
+  pdfs[piece] = done;
+  if (state.review === r && r.piece === piece) renderReview();
+}
+
+function pdfPath(id, piece) {
+  return `/api/review/${id}/${piece.piece}.pdf`;
+}
+
+function pdfNote(data, piece, pdf) {
+  if (!piece || !piece.file.endsWith(".docx")) return "";
+  if (!data.pdf) return "A PDF preview isn't available on this server, so this is the document's text.";
+  if (pdf.state === "rendering") return "Making the PDF… this is the document's text until it's ready.";
+  if (pdf.state === "failed") return `${pdf.message}. This is the document's text.`;
+  return "";
 }
 
 // While a run is working on the packet open for review (a revision, say), the review says
@@ -1907,6 +1968,11 @@ function wire() {
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
+  $("#review-with-pdfs").addEventListener("change", (e) => {
+    if (!state.review) return;
+    state.review.withPdfs = e.target.checked;
+    renderReview();
+  });
   $("#review-dialog").addEventListener("close", () => (state.review = null));
   $("#add-job-form").addEventListener("submit", addJob);
   $("#ai-key-form").addEventListener("submit", saveAiKey);

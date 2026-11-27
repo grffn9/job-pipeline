@@ -364,6 +364,68 @@ def test_the_review_says_while_the_ai_revises_a_piece():
     assert "Revising your resume…" in shown["text"]
 
 
+# --- the review's PDFs, where the server can make them ---
+
+
+def pdf_views():
+    out = review_views()
+    pieces = [p | {"pdf": p["file"].replace(".docx", ".pdf")} for p in REVIEW["pieces"]]
+    out["/api/review/12"] = REVIEW | {"pdf": True, "pieces": pieces}
+    out["/api/review/12/pdf/resume"] = {"pdf": "12_Acme_Resume.pdf"}
+    out["/api/review/12/pdf/letter"] = {"pdf": "12_Acme_Cover_Letter.pdf"}
+    return out
+
+
+def test_the_review_shows_each_document_as_its_rendered_pdf():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    assert "/api/review/12/pdf/resume" in [c["path"] for c in shown["calls"]]
+    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert "Jane Doe" not in shown["text"]  # the pages, not the text
+    assert "/api/review/12/resume.pdf" in shown["links"]  # Download 12_Acme_Resume.pdf
+    assert "Download 12_Acme_Resume.pdf" in shown["text"]
+    assert "/api/packet/12/12_Acme_Resume.docx" in shown["links"]  # the .docx still downloads
+
+
+def test_the_review_renders_each_documents_pdf_when_it_is_shown():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["frames"] == ["/api/review/12/letter.pdf"]
+    renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
+
+
+def test_download_for_submission_includes_the_pdfs_unless_unticked():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    assert "/api/review/12/packet-with-pdfs.zip" in shown["links"]
+    assert "/api/review/12/packet.zip" not in shown["links"]
+    shown = run_page(
+        pdf_views(), actions=[{"click": "review", "id": 12}, {"uncheck": "review-with-pdfs"}]
+    )
+    assert "/api/review/12/packet.zip" in shown["links"]
+    assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+
+
+def test_a_server_without_pdfs_shows_the_text_and_says_why():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["frames"] == []
+    assert "Jane Doe" in shown["text"]
+    assert any("isn't available on this server" in s for s in shown["text"])
+    assert not [c for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert not [link for link in shown["links"] if link.endswith(".pdf")]
+
+
+def test_a_pdf_that_fails_to_render_falls_back_to_the_text():
+    shown = run_page(
+        pdf_views(),
+        failing={"/api/review/12/pdf/resume": "Couldn't make the PDF: Word crashed"},
+        actions=[{"click": "review", "id": 12}],
+    )
+    assert shown["frames"] == []
+    assert "Jane Doe" in shown["text"]
+    assert any("Couldn't make the PDF: Word crashed" in s for s in shown["text"])
+    assert "/api/review/12/resume.pdf" not in shown["links"]
+    assert shown["banner"] == ""  # said in the review, not over the page
+
+
 def undo_views(runs=None, failing=False):
     """The review of #12, whose resume a revision changed (an earlier version to put back)."""
     out = review_views(runs=runs)

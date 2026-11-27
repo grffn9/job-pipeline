@@ -105,6 +105,46 @@ def test_an_exporter_that_writes_no_readable_pdf_fails(tmp_path):
         pages.count(docx(tmp_path), {"Junk": junk})
 
 
+def test_render_keeps_the_pdf_it_rendered_where_it_is_asked_to(tmp_path):
+    src, seen = docx(tmp_path), []
+    keep = tmp_path / "cache" / "resume.pdf"
+    keep.parent.mkdir()
+    rendered = pages.render(src, keep, {"Missing": unavailable, "Fake": fake(2, seen)})
+    assert (rendered.pages, rendered.by) == (2, "Fake")
+    assert pages.pdf_pages(keep) == 2
+    ((copy, _, out),) = seen
+    assert not copy.exists() and not out.exists()  # rendered in a temp folder, then kept
+    assert sorted(p.name for p in src.parent.iterdir()) == ["1_Acme_Resume.docx"]
+
+
+def test_render_keeps_nothing_when_no_exporter_renders_it(tmp_path):
+    keep = tmp_path / "resume.pdf"
+    with pytest.raises(pages.Unavailable):
+        pages.render(docx(tmp_path), keep, {})
+    with pytest.raises(pages.ExportError):
+        pages.render(docx(tmp_path), keep, {"Broken": failing("crashed")})
+    assert not keep.exists()
+
+
+def test_available_says_whether_any_exporter_is_installed(monkeypatch):
+    assert pages.available({}) is False
+    assert pages.available({"Fake": fake(1)}) is True  # an exporter with no check is installed
+    monkeypatch.setattr(pages, "_soffice", lambda: None)
+    monkeypatch.setattr(pages, "WINDOWS", False)
+    real = {"LibreOffice": pages.libreoffice, "Word": pages.word}
+    assert pages.available(real) is False
+    monkeypatch.setattr(pages, "_soffice", lambda: "/usr/bin/soffice")
+    assert pages.available(real) is True
+    monkeypatch.setattr(pages, "_soffice", lambda: None)
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+    assert pages.available(real) is True
+
+
+def test_available_uses_the_installed_exporters_by_default():
+    assert pages.available() is False  # conftest's no_real_exporters leaves none
+
+
 def test_the_real_exporters_are_libreoffice_then_word(monkeypatch):
     monkeypatch.undo()  # conftest's no_real_exporters
     assert pages.EXPORTERS == {"LibreOffice": pages.libreoffice, "Word": pages.word}

@@ -42,8 +42,9 @@
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
 // review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
-// Undo last change. `opened` lists the dialogs open at the end, `links` every shown link's
-// href, `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
+// Undo last change, {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
+// open at the end, `links` every shown link's href, `frames` every shown frame's src,
+// `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others).
 "use strict";
 
@@ -438,6 +439,9 @@ async function main() {
         (n) => n.tag === "button" && n.attrs.title.startsWith(`Sort by ${action.sort} `),
       );
       button.fire("click");
+    } else if (action.uncheck) {
+      node(action.uncheck).checked = false;
+      node(action.uncheck).fire("change");
     } else if (action.check) {
       node(action.check).checked = true;
       node(action.check).fire("change");
@@ -523,6 +527,7 @@ async function main() {
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
+      frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),
