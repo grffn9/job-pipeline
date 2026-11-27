@@ -905,6 +905,78 @@ def test_apply_needs_ids_or_top_and_refuses_unknown_ids(applying, capsys):
         assert {r["status"] for r in db.list()} == {"new"}
 
 
+def test_apply_with_progress_reports_each_jobs_result_into_that_folder(applying):
+    from job_pipeline import apply, progress
+
+    folder = applying.tmp / "run1"
+    with JobDB(applying.db) as db:
+        ids = sorted(r["id"] for r in db.list())
+    applying.results[ids[1]] = apply.Outcome(ids[1], "failed", message="no agent")
+    assert run_apply(applying, *map(str, ids), "--progress", str(folder)) == 1
+    given = applying.built[0].opts.progress
+    assert isinstance(given, progress.FileProgress) and given.folder == folder
+    assert progress.read(folder)["results"] == {
+        str(ids[0]): {"state": "built", "message": ""},
+        str(ids[1]): {"state": "failed", "message": "no agent"},
+    }
+
+
+def test_apply_from_the_terminal_reports_no_progress(applying):
+    assert run_apply(applying, "1") == 0
+    assert applying.built[0].opts.progress is None
+
+
+@pytest.fixture
+def revising(applying, monkeypatch):
+    """applying's setup with apply.revise faked: it records what it was given and returns
+    applying.results[id], else a revised Outcome."""
+    from job_pipeline import apply
+
+    applying.revised = []
+
+    def fake_revise(db, row, piece, request, **kw):
+        applying.revised.append(SimpleNamespace(row=row, piece=piece, request=request, **kw))
+        return applying.results.get(row["id"]) or apply.Outcome(row["id"], "revised", "p")
+
+    monkeypatch.setattr(apply, "revise", fake_revise)
+    return applying
+
+
+def run_revise(ns, *argv):
+    return cli.main(
+        ["revise", *argv, "--db", str(ns.db), "--sources", str(ns.tmp / "sources.yaml")]
+    )
+
+
+def test_revise_changes_one_piece_of_a_packet_as_asked(revising, capsys):
+    from job_pipeline import progress
+
+    folder = revising.tmp / "run2"
+    argv = ["1", "letter", "--request", "Warmer opening", "--progress", str(folder)]
+    assert run_revise(revising, *argv) == 0
+    (call,) = revising.revised
+    assert (call.row["id"], call.piece, call.request) == (1, "letter", "Warmer opening")
+    assert call.opts.agent.name == "claude" and call.opts.progress.folder == folder
+    assert "Revised the cover letter of #1" in capsys.readouterr().out
+    assert progress.read(folder)["results"] == {"1": {"state": "revised", "message": ""}}
+
+
+def test_revise_says_why_it_failed(revising, capsys):
+    from job_pipeline import apply
+
+    revising.results[1] = apply.Outcome(1, "failed", message="the agent didn't save it")
+    assert run_revise(revising, "1", "resume", "--request", "Shorter") == 1
+    assert "the agent didn't save it" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        run_revise(revising, "1", "photo", "--request", "Shorter")
+    assert run_revise(revising, "999", "resume", "--request", "Shorter") == 1
+
+
+def test_a_revision_request_that_looks_like_a_flag_is_still_the_request(revising):
+    assert run_revise(revising, "1", "resume", "--request=--db other.db, and shorter") == 0
+    assert revising.revised[0].request == "--db other.db, and shorter"
+
+
 def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
     path, ids = make_ranked_db(applying.tmp)
     with JobDB(path) as db:
