@@ -7,6 +7,12 @@ to review and submit. With --essays-only, just the essay answers are drafted aga
 documents an earlier build checked and recorded in .checked.json. The helpers here name
 packets, decide whether a letter is wanted, spot a posting's rules on AI use, read .docx text
 and parse the agent's reply.
+
+A build the ui started reports each step through Options.progress, and its agent may ask the
+person the questions its prompt calls for: it saves them in QUESTIONS_FILE instead of the
+document, the person answers them on the page, and the agent runs again with the answers.
+`revise` changes one document of a built packet as the person asks, from the page's review,
+keeping the version it replaced in REVISIONS, and `undo` puts that version back.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from . import agent, agent_fill, forms, onboarding, pages, posting, prompts
+from . import progress as progress_
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
 from .llm import SIGNED_OUT, LLMError
@@ -303,17 +310,32 @@ def run_note(
     questions: Sequence[forms.Field] = (),
     letter_template: str | None = None,
     pages: int | None = None,
+    standard_layout: bool = False,
+    style_only: bool = False,
+    can_ask: bool = False,
+    answered: Sequence[tuple[str, str]] | None = None,
+    request: str | None = None,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
-    "questions" kind runs the letter prompt in questions mode on the form's essay questions,
-    and "template" drafts the applicant's reusable cover letter template with it. A letter
-    run follows letter_template, the applicant's template in the packet, when given. `pages`
-    makes it a fitting run: the document is saved already and renders to that many pages."""
+    "questions" kind runs the letter prompt in questions mode on the form's essay questions.
+    A letter
+    run follows letter_template, the applicant's template in the packet, when given; with
+    style_only (a survey's upload) it takes only that letter's style, never its content.
+    `pages` makes it a fitting run: the document is saved already and renders to that many
+    pages. standard_layout: a resume run with no resume upload among the sources, only the
+    survey's experiences, written in the prompt's own layout for no template.
+
+    A headless run that can_ask saves the questions its prompt would ask in QUESTIONS_FILE
+    instead of the document; the run after it gets the applicant's answers (answered: each
+    question and its answer, or [] when they skipped them). `request` makes it a revision of
+    the saved document, as the applicant asks; only a revision edits answers.md ("answers")."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
         raise ValueError("A questions run needs the questions to answer")
+    if kind == "answers" and not request:
+        raise ValueError("Only a revision edits answers.md: give the applicant's request")
     summary = _summary({"output": output})  # the shape parse_summary reads back
     sent = f" The resume being sent is `{resume}`." if resume else ""
     points = [
@@ -350,22 +372,40 @@ def run_note(
                 "fitting to one page, and save it under the same name. Leave the rest of it as "
                 "it is."
             )
+        elif request:
+            points.append(
+                f"Revise mode: `{output}` is already saved: it is the applicant's "
+                f"{_KINDS[kind]} for this job. Change it as the applicant asks below (their "
+                "request), following the prompt's rules, and save it under the same name. "
+                "Leave the rest of it as it is."
+            )
+            if kind == "answers":
+                points.append(
+                    f"`{output}` holds the drafts of the application form's essay answers: each "
+                    "question under its ## heading, with its draft in a fenced text block below "
+                    "it. Change only the drafts the request is about, and keep the headings, "
+                    "help text and fences; job-pipeline counts each answer's length again."
+                )
+        if kind == "resume" and standard_layout and pages is None and not request:
+            points.append(
+                "No resume was uploaded to copy a style from: use a standard layout (the "
+                "prompt's layout without a template, in its usual section order), and take the "
+                "applicant's name, contact line and education lines from `personal` and "
+                "`education` in resume/setup-answers.json."
+            )
         if kind == "letter":
             points.append(f"Write in letter mode: there are no application questions.{sent}")
-            if letter_template:
+            if letter_template and style_only:
+                points.append(
+                    f"Use the applicant's cover letter `{letter_template}` as a style guide only: "
+                    "follow its layout, tone and length, and take what this job's letter says "
+                    "from the sources the prompt names and the posting, never from its text."
+                )
+            elif letter_template:
                 points.append(
                     f"Follow the applicant's cover letter template `{letter_template}`: keep its "
                     "layout, structure and voice, and write this job's letter in it."
                 )
-        elif kind == "template":
-            points.append(
-                "Write in template mode: draft the applicant's reusable cover letter template, "
-                "not a letter for this job. Build it from the resume sources in resume/ and the "
-                "fields and job titles in resume/setup-answers.json, with bracketed placeholders "
-                "such as [Company], [Role] and [why this company] wherever a letter needs a "
-                "job's specifics. Don't draw on job_description.md: job-pipeline keeps this "
-                "template for every later letter."
-            )
         points.append(
             "Never answer or fill in the job's application-form questions (work authorization, "
             "sponsorship, demographics/EEO, attestations); the applicant does that."
@@ -392,15 +432,55 @@ def run_note(
             "The applicant is at the terminal: ask them when the prompt says to. No JSON needed."
         )
     else:
-        points.append(
-            "Nobody can answer questions, so don't ask or wait. Where the prompt says to ask, "
-            "make the safest choice it allows and list the question. End your reply with a JSON "
-            "block (uncovered: posting requirements the documents don't cover; placeholders: "
-            "bracketed blanks left for the applicant; summary: what you tailored, in a sentence "
-            f"or two):\n  ```json\n  {json.dumps(summary)}\n  ```"
+        closing = (
+            "End your reply with a JSON block (uncovered: posting requirements the documents "
+            "don't cover; placeholders: bracketed blanks left for the applicant; summary: what "
+            f"you tailored, in a sentence or two):\n  ```json\n  {json.dumps(summary)}\n  ```"
         )
+        if answered and not request and pages is None:
+            points.append(
+                "The applicant answered your questions (below): use their answers, and don't "
+                "ask again. " + closing
+            )
+        elif answered is not None and not request and pages is None:
+            points.append(
+                "The applicant chose not to answer your questions, so don't ask again: where an "
+                "answer was needed, make the conservative choice the prompt allows and list the "
+                "question. " + closing
+            )
+        elif can_ask and not request and pages is None:
+            shape = json.dumps({"questions": ["..."]})
+            points.append(
+                "The applicant is on the page that started this run and answers your questions "
+                "there: job-pipeline pauses the build, shows them your questions and runs you "
+                "again with their answers. Where the prompt says to ask them (or brainstorm "
+                f"with them), save your questions as exactly `{QUESTIONS_FILE}`, JSON shaped "
+                f"like {shape}: one round, no more than the prompt allows, each specific, with "
+                f"a likely answer suggested where you can. Then don't save `{output}` yet: end "
+                "your reply. Every question you have goes in that file: never list them in the "
+                "JSON below instead, and never write the document while you still have one. "
+                "If you need nothing from them, write it now. " + closing
+            )
+        elif pages is not None:
+            points.append(
+                "This run only fits the saved document to one page: ask nothing and leave "
+                "`questions` empty. " + closing
+            )
+        else:
+            points.append(
+                "Nobody can answer questions, so don't ask or wait. Where the prompt says to "
+                "ask, make the safest choice it allows and list the question. " + closing
+            )
     heading = "## job-pipeline run note (overrides the prompt where they differ)"
     note = "\n".join([heading, "", *(f"- {p}" for p in points)]) + "\n"
+    if request:
+        note += "\n### The applicant's request\n\n" + request.strip() + "\n"
+    if answered and not request and pages is None and not interactive:
+        listed = []
+        for i, (question, reply) in enumerate(answered, 1):
+            said = "\n   ".join((reply or "").strip().splitlines()) or "(no answer)"
+            listed.append(f"{i}. {_line(question)}\n   Answer: {said}\n")
+        note += "\n### The applicant's answers\n\n" + "".join(listed)
     if kind == "questions":
         listed = []
         for i, f in enumerate(questions, 1):
@@ -436,6 +516,41 @@ def parse_answers(text: str, count: int) -> list[str]:
         if isinstance(answer, str) and answer.strip() and number <= count:
             drafts.setdefault(number, answer.strip())
     return [drafts.get(n, "") for n in range(1, count + 1)]
+
+
+def parse_questions(text: str) -> list[str]:
+    """The questions an agent saved for the applicant in QUESTIONS_FILE, {"questions": [...]}
+    or the bare list, blanks and non-text dropped; [] for a file that isn't such JSON."""
+    try:
+        found = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+    items = found.get("questions") if isinstance(found, dict) else found
+    if not isinstance(items, list):
+        return []
+    return [q.strip() for q in items if isinstance(q, str) and q.strip()]
+
+
+_FENCE_RE = re.compile(r"^(`{3,})text\n(.*?)\n\1\n", re.S | re.M)
+_LENGTH_RE = re.compile(r"^Length: .*$", re.M)
+_LIMIT_RE = re.compile(r"^Length: \d+ of (\d+) (words|characters)")
+
+
+def recount(text: str) -> str:
+    """answers.md with each "Length:" line counted again from the draft fenced above it,
+    keeping the limit the line states, after a revision changed the drafts."""
+    out, at = [], 0
+    for fence in _FENCE_RE.finditer(text):
+        line = _LENGTH_RE.search(text, fence.end())
+        nxt = _FENCE_RE.search(text, fence.end())
+        if line is None or (nxt is not None and nxt.start() < line.start()):
+            continue
+        limit = _LIMIT_RE.match(line.group(0))
+        found = (int(limit[1]), limit[2]) if limit else None
+        length, _ = answer_length(fence.group(2), found)
+        out += [text[at : line.start()], f"Length: {length}"]
+        at = line.end()
+    return "".join(out) + text[at:]
 
 
 def answer_length(draft: str, limit: tuple[int, str] | None) -> tuple[str, bool]:
@@ -512,10 +627,13 @@ RESUME_COPY = "resume"
 WORK = ".work"
 SURVEY_VAR = "JOB_PIPELINE_ONBOARDING"  # the setup survey's folder, for its templates
 LETTER_TEMPLATE = onboarding.LETTER_TEMPLATE  # + its extension: the letter template in resume/
-TEMPLATE_DRAFT = f"{WORK}/{LETTER_TEMPLATE}.docx"  # where a template run saves the draft
 NOTES = "notes.md"
+# The versions revisions replaced, as <n>-<file> (n counting up), for the review's undo: a
+# folder, so the review, its zip and the data export (top-level files only) leave them out.
+REVISIONS = "old-revisions"
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
+QUESTIONS_FILE = f"{WORK}/questions.json"  # where a run that can ask saves its questions
 # The documents this packet's last build checked (with the prompt and reply that made each),
 # so --essays-only reuses those and never a document no build vouched for.
 CHECKED = ".checked.json"
@@ -551,14 +669,15 @@ def survey_source(
 ) -> onboarding.Onboarding | None:
     """The setup survey (the folder in JOB_PIPELINE_ONBOARDING) whose uploads are the resume
     sources instead of resume_dir: only when resume_dir doesn't exist, so your own folder
-    wins, and the survey has an uploaded resume. None: build from resume_dir."""
+    wins, and the survey has something to write a resume from (saved experiences or an
+    uploaded resume). None: build from resume_dir."""
     env = os.environ if environ is None else environ
     folder = (env.get(SURVEY_VAR) or "").strip()
     if not folder or resume_dir.is_dir():
         return None
     survey = onboarding.Onboarding(Path(folder).expanduser())
     try:
-        return survey if survey.has_resume() else None
+        return survey if survey.has_sources() else None
     except onboarding.OnboardingError:  # an unreadable answers.json: no survey to build from
         return None
 
@@ -570,19 +689,47 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
     answers = survey.answers()
     resume = answers.get("resume") or {}  # changed since survey_source: still say where
     how = "as the layout" if str(resume.get("file")).lower().endswith(".docx") else "as content"
+    source = (
+        f"your Setup resume, {resume.get('name')} ({how})"
+        if resume
+        else "your Profile experiences, in a standard layout (no resume uploaded)"
+    )
     letter = answers.get("cover_letter")
     if isinstance(letter, dict):
         template = letter.get("name") or letter.get("file")
     elif "cover_letter" not in answers:
         template = "none"
-    elif survey.needs_letter_draft():
-        template = "drafted for you with the first letter"
-    else:
+    elif survey.letter_drafted():  # drafted by a build before Setup stopped drafting one
         template = f"drafted for you ({onboarding.LETTER_DRAFT})"
-    return (
-        f"Resume sources: your Setup resume, {resume.get('name')} ({how}); "
-        f"cover letter template: {template} — {survey.folder}"
-    )
+    else:
+        template = "the standard style"
+    return f"Resume sources: {source}; cover letter style: {template} — {survey.folder}"
+
+
+PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
+
+
+def resume_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
+    """The resume prompt a build runs: for a packet built from the setup survey, the one that
+    writes from the profile's experiences and keeps the upload for style only, unless
+    apply.resume_prompt names another; for your own resume folder, prefs' (tailor-resume)."""
+    if survey is not None and prefs.resume_prompt == Prefs.resume_prompt:
+        return PROFILE_RESUME
+    return prefs.resume_prompt
+
+
+# The letter prompt for a packet built from the survey: written from its experiences, with the
+# cover letter upload as a style guide only (as the Profile page says).
+PROFILE_LETTER = "profile-cover-letter"
+
+
+def letter_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
+    """The prompt a packet's cover letter and essay answers are written with: PROFILE_LETTER
+    for one built from the survey, unless prefs name a letter prompt of their own (which
+    always wins)."""
+    if survey is not None and prefs.letter_prompt == Prefs.letter_prompt:
+        return PROFILE_LETTER
+    return prefs.letter_prompt
 
 
 def ensure_root(path: Path) -> None:
@@ -605,6 +752,9 @@ class Options:
     rebuild: bool = False
     agent_fill: bool = False
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
+    # What the build is doing, for the page that started it, which can also answer the
+    # agent's questions (progress.FileProgress); None: a terminal run, which reports nothing.
+    progress: progress_.Progress | None = None
 
 
 def private_roots(root: Path, environ: Mapping[str, str] | None = None) -> tuple[Path, ...]:
@@ -656,7 +806,13 @@ _KINDS = {
     "resume": "resume",
     "letter": "cover letter",
     "questions": "essay answers",
-    "template": "cover letter template",
+    "answers": "essay answers",  # answers.md, edited only by a revision
+}
+# What the page says each step of a build is doing.
+_STEPS = {
+    "resume": "Tailoring your resume",
+    "letter": "Writing your cover letter",
+    "questions": "Drafting your essay answers",
 }
 
 
@@ -822,6 +978,184 @@ def build(
     return out
 
 
+REVISABLE = {"resume": "resume", "letter": "cover letter", "answers": "essay answers"}
+
+
+def piece_file(packet: str, piece: str) -> str:
+    """The file in a packet folder named packet that holds piece (REVISABLE)."""
+    return {
+        "resume": f"{packet}_Resume.docx",
+        "letter": f"{packet}_Cover_Letter.docx",
+        "answers": ANSWERS,
+    }[piece]
+
+
+def _packet_folder(row: dict, applications: Path) -> Path | None:
+    """The job's packet folder, or None when it has none: its name is a plain folder name."""
+    name = str(row.get("packet") or "")
+    folder = applications / name if name and Path(name).name == name != ".." else None
+    return folder if folder is not None and folder.is_dir() else None
+
+
+def _claim(lock: Path) -> str:
+    """Create a packet's .lock, so no other run works on it meanwhile: "" once it is held, else
+    why not, for the person."""
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return "another job-pipeline run is working on this packet: try again soon"
+    except OSError as e:
+        return f"couldn't create {lock}: {e}"
+    return ""
+
+
+_VERSION_RE = re.compile(r"(\d+)-(.+)")
+
+
+def _versions(folder: Path) -> list[tuple[int, Path]]:
+    """The versions kept in a packet's REVISIONS folder: (n, path), plain files only."""
+    kept = folder / REVISIONS
+    if not kept.is_dir() or kept.is_symlink():
+        return []
+    return [
+        (int(m[1]), p)
+        for p in kept.iterdir()
+        if (m := _VERSION_RE.fullmatch(p.name)) and p.is_file() and not p.is_symlink()
+    ]
+
+
+def earlier_version(folder: Path, piece: str) -> Path | None:
+    """The version of piece (REVISABLE) that its last revision in this packet folder replaced,
+    which undo puts back; None when there is none."""
+    file = piece_file(folder.name, piece)
+    found = [(n, p) for n, p in _versions(folder) if p.name == f"{n}-{file}"]
+    return max(found)[1] if found else None
+
+
+def _keep_version(folder: Path, file: str, source: Path) -> None:
+    """Move source, the version of file a revision replaced, into REVISIONS as the newest."""
+    n = max((n for n, _ in _versions(folder)), default=0) + 1
+    (folder / REVISIONS).mkdir(exist_ok=True)
+    os.replace(source, folder / REVISIONS / f"{n}-{file}")
+
+
+def _add_revisions(folder: Path, row: dict, lines: list[str]) -> None:
+    """Add lines to the packet's notes.md, under its Revisions list."""
+    path = folder / NOTES
+    try:
+        text = path.read_text(encoding="utf-8").rstrip()
+    except (OSError, ValueError):
+        text = f"# {row['title']} at {row['company']}"
+    if "\n## Revisions\n" not in f"\n{text}\n":
+        text += "\n\n## Revisions\n"
+    path.write_text(text + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+
+
+def undo(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
+    """Put back the version of one piece of a job's built packet that its last revision
+    replaced, from the page's review, and note the undo in notes.md; each undo steps back one
+    more revision. Outcome "undone", or "failed" with why (the packet is then as it was)."""
+    out = Outcome(row["id"], "failed")
+    if piece not in REVISABLE:
+        out.message = "pick the resume, letter or answers to undo"
+        return out
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to undo a change in"
+        return out
+    out.packet = folder.name
+    label, file = REVISABLE[piece], piece_file(folder.name, piece)
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.message = why
+        return out
+    try:
+        earlier = earlier_version(folder, piece)
+        if earlier is None:
+            out.message = f"there's no earlier {label} to go back to"
+            return out
+        try:
+            os.replace(earlier, folder / file)
+        except OSError:
+            out.message = f"couldn't put the earlier {label} back (is {file} open in Word?)"
+            return out
+        day = (today or date.today()).isoformat()
+        try:
+            _add_revisions(folder, row, [f"- {day} {piece}: undid the last change"])
+        except OSError:
+            out.flags.append(f"couldn't note the undo in {NOTES}")
+        try:
+            (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
+        except OSError:
+            pass
+    finally:
+        lock.unlink(missing_ok=True)
+    out.status, out.files = "undone", [file]
+    return out
+
+
+def revise(
+    db: JobDB,
+    row: dict,
+    piece: str,
+    request: str,
+    *,
+    prefs: Prefs,
+    applications: Path,
+    resume_dir: Path,
+    prompts_dir: Path | None,
+    opts: Options,
+    runner: Runner | None = None,
+    today: date | None = None,
+    survey: onboarding.Onboarding | None = None,
+) -> Outcome:
+    """Change one piece of a job's built packet (its resume, cover letter or essay answers) as
+    the applicant asks in request, from the page's review. The packet keeps its status; its
+    .lock keeps a build out meanwhile. Outcome "revised", or "failed" with why (the file is
+    then as it was)."""
+    out = Outcome(row["id"], "failed")
+    request = (request or "").strip()
+    if piece not in REVISABLE:
+        out.message = "pick the resume, letter or answers to revise"
+        return out
+    if not request:
+        out.message = "say what to change"
+        return out
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to revise: build it first"
+        return out
+    name = out.packet = folder.name
+    file = piece_file(name, piece)
+    if not (folder / file).is_file():
+        out.message = f"the packet has no {REVISABLE[piece]} to revise"
+        return out
+    job = _Job(
+        db=db,
+        row=row,
+        name=name,
+        applications=applications,
+        prefs=prefs,
+        resume_dir=resume_dir,
+        prompts_dir=prompts_dir,
+        opts=opts,
+        runner=runner or Runner(),
+        today=today or date.today(),
+        survey=survey,
+    )
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.message = why
+        return out
+    try:
+        out = job.revise(piece, file, request)
+    except (_Failed, OSError, prompts.PromptError, LLMError) as e:
+        out.message = str(e)
+    finally:
+        lock.unlink(missing_ok=True)
+    return out
+
+
 _OLD_RE = re.compile(r"old-(\d+)")
 
 
@@ -839,6 +1173,7 @@ class _Job:
     today: date
     survey: onboarding.Onboarding | None = None  # its uploads are the sources, not resume_dir
     letter_template: str | None = None  # the applicant's letter template in the packet
+    standard_layout: bool = False  # the survey's resume upload was skipped: none to copy
     flags: list[str] = field(default_factory=list)
     used: list[str] = field(default_factory=list)  # prompt files, in run order, for notes.md
     replies: list[tuple[str, str | None]] = field(default_factory=list)  # (kind, reply)
@@ -919,6 +1254,12 @@ class _Job:
         )
         if whole and (self.folder / NESTED).is_dir():  # else a quick retry could lift it
             items.append(self.folder / NESTED)
+        # The versions revisions replaced go aside with the documents they were versions of,
+        # so an undo never reaches back past this build: with --essays-only, answers.md's only.
+        if whole and (self.folder / REVISIONS).is_dir():
+            items.append(self.folder / REVISIONS)
+        elif not whole:
+            items += sorted(p for n, p in _versions(self.folder) if p.name == f"{n}-{ANSWERS}")
         if not items:
             return
         numbers = (int(m[1]) for p in self.folder.iterdir() if (m := _OLD_RE.fullmatch(p.name)))
@@ -938,6 +1279,7 @@ class _Job:
         record = self._read_checked() if only else {}
         if only:  # before the posting is read: without a checked resume there is nothing to do
             self._reusable(record, "resume", resume)
+        self._step("Reading the posting")
         p = posting.read(self.row, entry)
         if p.fields is None and self.opts.agent_fill:
             b = posting.board(self.row, entry)
@@ -1005,11 +1347,9 @@ class _Job:
             self._copy_resume()
         else:
             self._copy_resume()
-            self._make("resume", self.prefs.resume_prompt, resume)
+            self._make("resume", resume_prompt(self.prefs, self.survey), resume)
             if want:
-                if self.survey and not self.letter_template and self.survey.needs_letter_draft():
-                    self._draft_letter_template()
-                self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
+                self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
         if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
             try:
@@ -1020,6 +1360,7 @@ class _Job:
         texts = [(kind, file, self._final_text(file)) for kind, file in docs]
         if self.drafts is not None:
             texts.append(("questions", ANSWERS, "\n\n".join(self.drafts)))
+        self._step("Checking your packet")
         self._review(texts)
         files = [file for _, file in docs]
         self._write_notes(files, materials, want)  # before the job is marked ready
@@ -1114,7 +1455,7 @@ class _Job:
             )
         try:
             if self.survey:
-                self.survey.copy_sources(dest)
+                self.standard_layout = self.survey.copy_sources(dest)["resume"] is None
             else:
                 shutil.copytree(
                     self.resume_dir,
@@ -1128,39 +1469,14 @@ class _Job:
         if found:
             self.letter_template = f"{RESUME_COPY}/{found[0].name}"
 
-    def _draft_letter_template(self) -> None:
-        """Draft the cover letter template the person asked Setup to write, from their
-        resume and the survey's fields and titles, and keep it in the survey for every later
-        letter. One the agent didn't save is flagged, and the letter is written without it."""
-        path = self.folder / TEMPLATE_DRAFT
-        path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
-        self._run("template", self.prefs.letter_prompt, TEMPLATE_DRAFT)
-        try:
-            docx_text(path)
-            data = path.read_bytes()
-        except (OSError, ValueError):
-            self.flags.append(
-                "the cover letter template Setup offered to write wasn't drafted (the agent "
-                f"didn't save a readable {TEMPLATE_DRAFT}): this letter follows no template, "
-                "and the next one tries again"
-            )
-            return
-        kept = self.survey.save_letter_draft(data) if self.survey else False
-        shutil.copyfile(path, self.folder / RESUME_COPY / path.name)
-        self.letter_template = f"{RESUME_COPY}/{path.name}"
-        if kept:
-            self.flags.append(
-                "your cover letter template was drafted from your resume and saved in Setup "
-                f"as {onboarding.LETTER_DRAFT}: every letter follows it, so check it there"
-            )
-
     def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> None:
         """Run the agent for one document, then check it saved a readable .docx this run, so a
         bad resume stops the build before the letter run. A document that passes goes in
         CHECKED, with its prompt, the agent's replies and its one-page check, for a later
         --essays-only run."""
         replied = len(self.replies)
-        start = self._run(kind, prompt_name, output, resume)
+        self._step(_STEPS[kind])
+        start = self._asking_run(kind, prompt_name, output, resume)
         self._saved(output, start)
         check, flag = self._fit(kind, prompt_name, output, resume)
         replies = [reply for _, reply in self.replies[replied:]]  # a fitting run's is second
@@ -1210,6 +1526,7 @@ class _Job:
         found = self._pages(output)
         fitted = False
         if isinstance(found, pages.Rendered) and found.pages > 1 and not self.opts.interactive:
+            self._step(f"Fitting your {_KINDS[kind]} to one page")
             self._run(kind, prompt_name, output, resume, fit_pages=found.pages)
             self._saved(output, None)  # one the run left as it was is checked as it is
             found, fitted = self._pages(output), True
@@ -1281,11 +1598,13 @@ class _Job:
             self._checked_page(entry["page_check"], entry.get("page_flag"))
 
     def _draft_answers(self, resume: str) -> None:
-        """Run the letter prompt in questions mode on the form's essays, then write answers.md
-        from the drafts it saved, with each one's length against its limit."""
+        """Run the packet's letter prompt in questions mode on the form's essays (for a survey
+        packet, the profile one, drawing on its experiences), then write answers.md from the
+        drafts it saved, with each one's length against its limit."""
         path = self.folder / ANSWERS_FILE
         path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
-        self._run("questions", self.prefs.letter_prompt, ANSWERS_FILE, resume)
+        self._step(_STEPS["questions"])
+        self._asking_run("questions", letter_prompt(self.prefs, self.survey), ANSWERS_FILE, resume)
         if not path.is_file():
             raise _Failed(f"the agent didn't save {ANSWERS_FILE}")
         try:
@@ -1326,11 +1645,16 @@ class _Job:
         output: str,
         resume: str | None = None,
         fit_pages: int | None = None,
+        *,
+        can_ask: bool = False,
+        answered: Sequence[tuple[str, str]] | None = None,
+        request: str | None = None,
     ) -> float:
         """Run the agent once: the rendered prompt, then the run note for kind (a fitting run
-        given the pages the document renders to). When it began; a headless run that times out
-        or fails stops the build. The agent gets "\\n" line endings on every OS, in either mode,
-        whatever the prompt file was saved with."""
+        given the pages the document renders to; can_ask, answered and request as run_note
+        takes them). When it began; a headless run that times out or fails stops the build.
+        The agent gets "\\n" line endings on every OS, in either mode, whatever the prompt
+        file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
         self.used.append(f"{found.name} ({'bundled: ' if found.bundled else ''}{found.path})")
         note = run_note(
@@ -1341,6 +1665,11 @@ class _Job:
             questions=self.essays if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
+            standard_layout=self.standard_layout,
+            style_only=self.survey is not None,
+            can_ask=can_ask,
+            answered=answered,
+            request=request,
         )
         text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
         work = self.folder / WORK
@@ -1351,7 +1680,10 @@ class _Job:
             self.runner.interactive(self.opts.agent, INTERACTIVE_LINE, self.folder)  # any exit
             self.replies.append((kind, None))
         else:  # a folder per run, so the letter run keeps the resume run's logs
-            log_dir = work / (kind if fit_pages is None else f"{kind}-fit")
+            suffix = (
+                "-fit" if fit_pages is not None else "-answered" if answered is not None else ""
+            )
+            log_dir = work / f"{kind}{suffix}"
             timeout = self.opts.timeout
             res = self.runner.headless(self.opts.agent, text, self.folder, log_dir, timeout)
             logs = f"(logs in {log_dir})"
@@ -1370,6 +1702,99 @@ class _Job:
                 raise _Failed(f"the agent exited with code {code} {logs}")
             self.replies.append((kind, res.out))
         return start
+
+    def _step(self, text: str) -> None:
+        if self.opts.progress is not None:
+            self.opts.progress.step(self.id, text)
+
+    def _asking_run(
+        self, kind: str, prompt_name: str, output: str, resume: str | None = None
+    ) -> float:
+        """Run the agent for kind's document, letting it ask the applicant first when the page
+        that started the build can answer (Options.progress): a run that saves questions in
+        QUESTIONS_FILE, or writes the document and lists them in its closing JSON anyway, has
+        them answered on the page and runs again with the answers, once.
+        When the run that wrote the document began."""
+        progress = self.opts.progress
+        if progress is None or not progress.can_ask or self.opts.interactive:
+            return self._run(kind, prompt_name, output, resume)
+        path = self.folder / QUESTIONS_FILE
+        path.unlink(missing_ok=True)  # a failed run's, which must not be asked again
+        start = self._run(kind, prompt_name, output, resume, can_ask=True)
+        try:
+            questions = parse_questions(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):  # it asked nothing; UnicodeDecodeError is a ValueError
+            questions = []
+        path.unlink(missing_ok=True)
+        if not questions:  # one that wrote the document anyway and listed them in its reply
+            questions = parse_summary(self.replies[-1][1] or "").get("questions", [])
+        if not questions:
+            return start
+        self.replies.pop()  # the round that asked: the answered run's reply replaces it
+        answers = progress.ask(self.id, kind, questions)
+        if answers is None:
+            verb = "were" if kind == "questions" else "was"
+            self.flags.append(
+                f"your {_KINDS[kind]} {verb} written without your answers to the AI's questions "
+                "(you skipped them, or didn't answer in time)"
+            )
+            answered: list[tuple[str, str]] = []
+        else:
+            answered = list(zip(questions, [*answers, *[""] * len(questions)], strict=False))
+        return self._run(kind, prompt_name, output, resume, answered=answered)
+
+    def revise(self, piece: str, file: str, request: str) -> Outcome:
+        """Change file, the packet's piece, as the applicant asked: run its prompt on it in
+        revise mode, check what it saved as a build does (a readable document, held to one
+        page; answers.md's lengths counted again), keep the version it replaced for undo and
+        note the revision in notes.md. A revision that fails puts the file back as it was."""
+        label = REVISABLE[piece]
+        self._step(f"Revising your {label}")
+        path = self.folder / file
+        work = self.folder / WORK
+        work.mkdir(exist_ok=True)
+        before = work / f"before-{file}"
+        shutil.copyfile(path, before)
+        kind = piece
+        # the prompt that wrote it: a survey packet's resume comes from profile-resume
+        if piece == "resume":
+            prompt = resume_prompt(self.prefs, self.survey)
+        else:  # the letter, or the essay answers drafted with its prompt in questions mode
+            prompt = letter_prompt(self.prefs, self.survey)
+        resume = f"{self.name}_Resume.docx"
+        sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
+        try:
+            self._copy_resume()
+            start = self._run(kind, prompt, file, sent, request=request)
+            if piece == "answers":
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except (OSError, ValueError):
+                    raise _Failed(f"the agent didn't leave a readable {file}") from None
+                path.write_text(recount(text), encoding="utf-8")
+            else:
+                self._saved(file, start)
+                _, flag = self._fit(kind, prompt, file, sent)
+                if flag:
+                    self.flags.append(flag)
+                text = self._final_text(file)
+            self._review([(kind, file, text)])
+            _keep_version(self.folder, file, before)
+            self._note_revision(piece, request)
+        except BaseException:
+            try:
+                os.replace(before, path)
+            except OSError:
+                pass  # the failed revision's file stays; the message says what failed
+            raise
+        finally:
+            self._clean_up()
+        return Outcome(self.id, "revised", self.name, flags=self.flags, files=[file])
+
+    def _note_revision(self, piece: str, request: str) -> None:
+        """Add the revision, and what it flagged, to notes.md's Revisions list."""
+        lines = [f"- {self.today.isoformat()} {piece}: {_line(request)}"]
+        _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
 
     def _final_text(self, output: str) -> str:
         """A document's text once every run is done: the letter run can delete or rewrite the

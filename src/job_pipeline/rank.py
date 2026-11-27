@@ -1,5 +1,5 @@
 """Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
-mission, balance, stability, title), shared by scan and list."""
+mission, balance, stability, title, size), shared by scan and list."""
 
 from __future__ import annotations
 
@@ -197,6 +197,18 @@ def title_fit(rec: dict, titles: tuple[str, ...]) -> int:
     return min(fits)
 
 
+def size_fit(rec: dict, prefs: Prefs) -> float:
+    """Where the row's employer's kind of company sits in prefs.company_types, as its index
+    (lower is wanted more): a kind left out after every kind wanted, and an employer of
+    unknown kind in the middle, so not knowing neither helps nor sinks it. No company_types:
+    every row ties."""
+    kinds = prefs.company_types
+    kind = prefs.type_of(str(rec.get("company") or ""))
+    if not kind:
+        return (len(kinds) - 1) / 2 if kinds else 0
+    return kinds.index(kind) if kind in kinds else len(kinds)
+
+
 def sort_key(rec: dict, prefs: Prefs) -> tuple:
     """Lower is better: each prefs.rank key in order, then company, title and id."""
     parts: list = []
@@ -225,6 +237,8 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-stability.read(rec.get("stability")))
         elif key == "title":  # no titles: every row ties
             parts.append(title_fit(rec, prefs.titles))
+        elif key == "size":
+            parts.append(size_fit(rec, prefs))
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 
@@ -246,6 +260,19 @@ def rank_rows(rows: list[dict], prefs: Prefs, max_per_company: int | None = None
         if seen[company] <= max_per_company:
             kept.append(rec)
     return kept
+
+
+def _position_key(rec: dict) -> tuple[bool, int]:
+    value = rec.get("position")
+    pos = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+    return (pos > 0, pos)
+
+
+def in_your_order(ranked: list[dict]) -> list[dict]:
+    """ranked (best first) in the order the person dragged the jobs into (each row's position,
+    1 first; 0 = not placed yet): unplaced jobs first in rank order, then the placed ones by
+    position. With none placed, that is rank order (matches inYourOrder in app.js)."""
+    return sorted(ranked, key=_position_key)
 
 
 def similar_to(rows: list[dict]) -> dict[int, int]:

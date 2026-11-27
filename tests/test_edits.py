@@ -1,0 +1,130 @@
+import pytest
+
+from job_pipeline import edits
+from job_pipeline.edits import EditError, read
+
+
+def test_tracking_and_scanned_fields_are_editable_but_identity_and_derived_ones_are_not():
+    for key in ("status", "notes", "title", "company", "url", "pay", "materials", "deadline",
+                "locations", "workplace", "culture", "essays"):  # fmt: skip
+        assert key in edits.FIELDS
+    for key in ("id", "rank", "job_id", "source", "scan_date", "effort", "where", "title_fit",
+                "similar_to", "filtered", "packet", "ai_rule", "form_read", "variants",
+                "reason"):  # fmt: skip
+        assert key not in edits.FIELDS
+
+
+@pytest.mark.parametrize("key", ["title", "company"])
+def test_title_and_company_are_trimmed_and_never_blank(key):
+    assert read(key, "  Applied AI Engineer ") == "Applied AI Engineer"
+    with pytest.raises(EditError):
+        read(key, "  ")
+
+
+def test_a_date_is_stored_as_iso_and_blank_clears_it():
+    assert read("deadline", "12/01/2026") == "2026-12-01"
+    assert read("deadline", "") is None
+    with pytest.raises(EditError, match="Not a date for deadline"):
+        read("deadline", "soon")
+
+
+def test_a_link_must_be_a_web_address_or_blank():
+    assert read("url", " https://boards.example.com/jobs/1 ") == "https://boards.example.com/jobs/1"
+    assert read("url", "") == ""
+    for bad in ("javascript:alert(1)", "boards.example.com", "https://a b"):
+        with pytest.raises(EditError):
+            read("url", bad)
+
+
+def test_pay_is_read_from_the_way_people_write_it():
+    pay = read("pay", "$120,000–$150,000 USD/year + equity")
+    assert (pay["min"], pay["max"], pay["currency"], pay["interval"]) == (
+        120000.0, 150000.0, "USD", "year",
+    )  # fmt: skip
+    assert pay["has_equity"] is True and pay["basis"] == "manual"
+    assert read("pay", "$45/hour")["interval"] == "hour"
+    assert read("pay", "") is None  # unknown
+    with pytest.raises(EditError, match="pay range"):
+        read("pay", "competitive")
+
+
+@pytest.mark.parametrize(
+    "key, text, stored",
+    [("benefits", "3", 3), ("growth", " 2 ", 2), ("mission", "5", 5), ("balance", "+2", 2),
+     ("balance", "-1", -1), ("essays", "4", 4), ("benefits", "", 0), ("mission", "", 0)],
+)  # fmt: skip
+def test_scores_are_whole_numbers_and_blank_means_no_signal(key, text, stored):
+    assert read(key, text) == stored
+
+
+@pytest.mark.parametrize(
+    "key, text", [("benefits", "9"), ("mission", "6"), ("growth", "-1"), ("essays", "two"),
+                  ("balance", "1.5")],
+)  # fmt: skip
+def test_a_score_off_its_scale_is_refused(key, text):
+    with pytest.raises(EditError, match=f"(?i){key}"):
+        read(key, text)
+
+
+def test_choices_are_picked_from_their_options():
+    assert read("culture", "good signs") == 3
+    assert read("culture", "") == 0
+    assert read("stability", "Temporary") == -1
+    assert read("stability", "") == 0
+    assert read("workplace", "Remote") == "remote"
+    assert read("clearance", "obtainable") == "obtainable"
+    assert read("category", "FDE") == "FDE"
+    for key, bad in (("culture", "great"), ("workplace", "moon"), ("category", "Chef")):
+        with pytest.raises(EditError, match=f"(?i){key}"):
+            read(key, bad)
+
+
+def test_every_choice_field_offers_blank_and_its_options():
+    spec = edits.spec("culture")
+    assert spec["kind"] == "choice"
+    assert spec["options"] == ["", "warning signs", "ordinary", "good signs"]
+    assert edits.spec("materials") == {"kind": "multi", "options": list(edits.MATERIALS)}
+    assert edits.spec("notes") == {"kind": "text"}
+    assert edits.spec("id") is None
+
+
+def test_locations_and_countries_are_lists():
+    assert read("locations", "Boston, MA; Remote - US;; ") == ["Boston, MA", "Remote - US"]
+    assert read("countries", "us, ca; GB") == ["US", "CA", "GB"]
+    assert read("locations", ["New York, NY"]) == ["New York, NY"]
+    with pytest.raises(EditError, match="countries"):
+        read("countries", "United States")
+
+
+def test_materials_are_picked_with_an_optional_flag_and_stored_as_text():
+    picked = ["Resume", "cover letter (optional)", "Transcript"]
+    assert read("materials", picked) == "Resume, Cover Letter (optional), Transcript"
+    # One mention each: a required pick wins over an optional one.
+    assert read("materials", ["Portfolio (optional)", "Portfolio"]) == "Portfolio"
+    assert read("materials", []) == ""
+    assert read("materials", "Resume, References") == "Resume, References"
+    # A document an application form named is kept as it was written.
+    assert read("materials", ["Resume", "Design Exercise (optional)"]) == (
+        "Resume, Design Exercise (optional)"
+    )
+    for bad in ([5], ["  "], ["a, b"], "x" * 300):
+        with pytest.raises(EditError, match="materials"):
+            read("materials", bad)
+
+
+def test_values_other_than_text_are_refused_except_lists():
+    with pytest.raises(EditError):
+        read("notes", 5)
+    with pytest.raises(EditError):
+        read("title", ["a"])
+
+
+def test_status_must_not_be_blank():
+    assert read("status", " offer ") == "offer"
+    with pytest.raises(EditError):
+        read("status", " ")
+
+
+def test_an_unknown_field_is_refused():
+    with pytest.raises(EditError, match="Can't edit"):
+        read("job_id", "123")

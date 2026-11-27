@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from job_pipeline.prefs import (
+    COMPANY_TYPES,
     Prefs,
     PrefsError,
     dump_commute,
@@ -762,3 +763,41 @@ def test_titles_are_kept_in_their_priority_order_each_once():
 def test_titles_must_be_a_list_of_job_titles(value):
     with pytest.raises(PrefsError, match="titles"):
         parse_prefs({"titles": value})
+
+
+def test_size_is_a_rank_key():
+    assert parse_prefs({"rank": ["size", "comp"]}).rank == ("size", "comp")
+
+
+def test_company_types_are_kept_in_their_order():
+    p = parse_prefs({"company_types": ["Startup", "large"]})
+    assert p.company_types == ("startup", "large")
+    assert parse_prefs({}).company_types == ()
+
+
+@pytest.mark.parametrize("value", ["large", ["huge"], ["large", "LARGE"], {"large": 1}])
+def test_company_types_must_be_a_list_of_known_kinds_each_once(value):
+    with pytest.raises(PrefsError, match="company_types"):
+        parse_prefs({"company_types": value})
+
+
+def test_employer_types_give_each_employers_kind_in_any_case():
+    p = parse_prefs({"employer_types": {"Fidelity": "large", " Acme  AI ": "Startup"}})
+    assert p.employer_types == (("Fidelity", "large"), ("Acme AI", "startup"))
+    assert p.type_of("acme ai") == "startup" and p.type_of("Nobody") == ""
+    assert parse_prefs({}).employer_types == ()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [["Fidelity"], {"Fidelity": "huge"}, {"Fidelity": None}, {"Acme": "large", "ACME": "small"}],
+)
+def test_employer_types_must_map_names_to_known_kinds(value):
+    with pytest.raises(PrefsError, match="employer_types"):
+        parse_prefs({"employer_types": value})
+
+
+def test_the_survey_company_types_are_the_kinds_prefs_knows():
+    from job_pipeline import onboarding
+
+    assert tuple(v for v, _ in onboarding.COMPANY_TYPES) == COMPANY_TYPES

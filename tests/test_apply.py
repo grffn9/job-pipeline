@@ -8,6 +8,7 @@ import pytest
 from job_pipeline import apply
 from job_pipeline.forms import Field
 from job_pipeline.onboarding import Onboarding
+from job_pipeline.prefs import Prefs
 
 
 def test_packet_name_is_id_company_and_role_before_its_qualifier():
@@ -346,6 +347,17 @@ def test_run_note_for_a_headless_resume_run_locks_the_agent_into_the_packet():
     assert "letter mode" not in note and "at the terminal" not in note
 
 
+STANDARD = "No resume was uploaded to copy a style from"
+
+
+def test_run_note_for_a_resume_without_an_upload_writes_it_from_the_experiences():
+    note = apply.run_note("resume", output="Jane_Doe_Resume.docx", standard_layout=True)
+    assert f"{STANDARD}: use a standard layout" in note
+    assert "`personal` and `education` in resume/setup-answers.json" in note
+    assert STANDARD not in apply.run_note("resume", output="Jane_Doe_Resume.docx")
+    assert STANDARD not in apply.run_note("letter", output="L.docx", standard_layout=True)
+
+
 def test_run_note_for_a_letter_names_letter_mode_and_the_resume_being_sent():
     note = apply.run_note("letter", output="Cover_Letter.docx", resume="Jane_Doe_Resume.docx")
     assert "letter mode" in note and "no application questions" in note
@@ -361,12 +373,29 @@ def test_run_note_for_a_letter_follows_the_applicants_template():
     assert "cover_letter_template" not in apply.run_note("letter", output="Cover_Letter.docx")
 
 
-def test_run_note_for_a_letter_template_drafts_one_for_any_job():
-    note = apply.run_note("template", output=".work/cover_letter_template.docx")
-    assert "Save the result as exactly `.work/cover_letter_template.docx`" in note
-    assert "template mode" in note and "not a letter for this job" in note
-    assert "resume/setup-answers.json" in note and "[Company]" in note
-    assert "letter mode" not in note
+def test_run_note_for_a_survey_letter_reads_its_template_as_a_style_guide_only():
+    template = "resume/cover_letter_template.pdf"
+    note = apply.run_note(
+        "letter", output="Cover_Letter.docx", letter_template=template, style_only=True
+    )
+    assert f"Use the applicant's cover letter `{template}` as a style guide only" in note
+    assert "layout, tone and length" in note and "never from its text" in note
+    assert "Follow the applicant's cover letter template" not in note
+    bare = apply.run_note("letter", output="Cover_Letter.docx", style_only=True)
+    assert "cover_letter_template" not in bare and "style guide" not in bare
+
+
+def test_a_survey_packets_letter_uses_the_profile_prompt_unless_another_is_configured(tmp_path):
+    survey = Onboarding(tmp_path / "survey")
+    assert apply.letter_prompt(Prefs(), None) == "cover-letter"
+    assert apply.letter_prompt(Prefs(), survey) == apply.PROFILE_LETTER == "profile-cover-letter"
+    assert apply.letter_prompt(Prefs(letter_prompt="mine"), survey) == "mine"
+    assert apply.letter_prompt(Prefs(letter_prompt="mine"), None) == "mine"
+
+
+def test_there_is_no_template_run_kind():
+    with pytest.raises(ValueError, match="Unknown run kind"):
+        apply.run_note("template", output=".work/cover_letter_template.docx")
 
 
 def test_run_note_for_an_interactive_run_lets_the_agent_ask_and_drops_the_json():
@@ -534,21 +563,109 @@ def test_no_survey_without_the_variable_or_without_an_uploaded_resume(tmp_path):
     assert apply.survey_source(tmp_path / "resume", env) is None
 
 
-def test_the_sources_line_says_which_source_and_template_a_run_uses(tmp_path):
+def test_saved_experiences_make_the_survey_the_source_without_a_resume_upload(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.skip("resume")
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    env = {apply.SURVEY_VAR: str(tmp_path / "survey")}
+    survey = apply.survey_source(tmp_path / "resume", env)
+    assert survey is not None and survey.folder == tmp_path / "survey"
+    line = apply.sources_line(tmp_path / "resume", survey)
+    assert line.startswith(
+        "Resume sources: your Profile experiences, in a standard layout (no resume uploaded)"
+    )
+    assert str(tmp_path / "survey") in line
+
+
+def test_the_sources_line_says_which_source_and_letter_style_a_run_uses(tmp_path):
     assert apply.sources_line(tmp_path / "resume", None) == f"Resume sources: {tmp_path / 'resume'}"
     survey = survey_with_resume(tmp_path / "survey")
     line = apply.sources_line(tmp_path / "resume", survey)
     assert line.startswith("Resume sources: your Setup resume, cv.docx (as the layout)")
     assert str(tmp_path / "survey") in line
     survey.skip("cover_letter")
-    assert "cover letter template: drafted for you with the first letter" in apply.sources_line(
+    assert "cover letter style: the standard style" in apply.sources_line(
         tmp_path / "resume", survey
     )
-    survey.save_letter_draft(DOCX)
-    assert "cover letter template: drafted for you (cover_letter.docx)" in apply.sources_line(
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)  # drafted by an earlier build
+    assert "cover letter style: drafted for you (cover_letter.docx)" in apply.sources_line(
         tmp_path / "resume", survey
     )
     survey.save_file("cover_letter", "Mine.pdf", b"%PDF-1.7\n" + b"\x00" * 60)
     survey.save_file("resume", "cv.md", b"# Ada")
     line = apply.sources_line(tmp_path / "resume", survey)
-    assert "cv.md (as content)" in line and "cover letter template: Mine.pdf" in line
+    assert "cv.md (as content)" in line and "cover letter style: Mine.pdf" in line
+
+
+# --- runs the page started: the agent asks through job-pipeline, then runs again ---
+
+
+def test_run_note_for_a_run_that_can_ask_saves_the_questions_and_stops():
+    note = apply.run_note("resume", output="Resume.docx", can_ask=True)
+    assert f"save your questions as exactly `{apply.QUESTIONS_FILE}`" in note
+    assert '{"questions": [' in note and "don't save `Resume.docx` yet" in note
+    assert "don't ask or wait" not in note
+    assert "```json" in note  # the closing summary is still asked for
+
+
+def test_run_note_for_a_run_that_can_ask_keeps_questions_out_of_the_closing_json():
+    note = apply.run_note("resume", output="Resume.docx", can_ask=True)
+    assert "not while you run" not in note  # read as "can't answer", so the agent never asked
+    assert "never list them in the JSON" in note
+
+
+def test_run_note_for_a_fitting_run_asks_nothing():
+    note = apply.run_note("resume", output="Resume.docx", pages=2)
+    assert "ask nothing and leave `questions` empty" in note
+    assert "list the question" not in note
+
+
+def test_run_note_with_the_applicants_answers_lists_them_and_asks_no_more():
+    qa = [("Did you lead the team?", "Yes, four people"), ("How many users?", "")]
+    note = apply.run_note("letter", output="Letter.docx", answered=qa)
+    assert "The applicant answered your questions" in note and "don't ask again" in note
+    assert "1. Did you lead the team?\n   Answer: Yes, four people\n" in note
+    assert "2. How many users?\n   Answer: (no answer)\n" in note
+    assert "questions.json" not in note
+
+
+def test_run_note_when_the_applicant_skipped_the_questions():
+    note = apply.run_note("resume", output="Resume.docx", answered=[])
+    assert "chose not to answer" in note and "don't ask again" in note
+    assert "conservative choice" in note
+
+
+def test_run_note_for_a_revision_says_what_to_change_and_to_keep_the_rest():
+    note = apply.run_note("resume", output="Resume.docx", request="Lead with the Acme project")
+    assert "Revise mode" in note and "`Resume.docx` is already saved" in note
+    assert "Lead with the Acme project" in note and "Leave the rest of it as it is" in note
+    assert "don't ask or wait" in note
+
+
+def test_run_note_for_revising_the_essay_answers_keeps_their_layout():
+    note = apply.run_note("answers", output="answers.md", request="Shorten the first answer")
+    assert "Shorten the first answer" in note and "## heading" in note
+    assert "job-pipeline counts each answer's length again" in note
+    with pytest.raises(ValueError):
+        apply.run_note("answers", output="answers.md")  # only a revision edits answers.md
+
+
+def test_questions_file_reads_the_agents_questions():
+    assert apply.parse_questions('{"questions": ["A?", " ", 3, "B?"]}') == ["A?", "B?"]
+    assert apply.parse_questions('["A?"]') == ["A?"]
+    assert apply.parse_questions("not json") == []
+    assert apply.parse_questions('{"questions": "A?"}') == []
+
+
+def test_recount_updates_each_answers_length_and_keeps_its_limit():
+    text = (
+        "## 1. Why Acme?\n\nHelp text: In 200 words or fewer.\n\n"
+        "```text\nI like agents a lot.\n```\n\nLength: 99 of 200 words\n\n"
+        "## 2. A story\n\n```text\n12345\n```\n\nLength: 80 of 4 characters: 76 over\n\n"
+        "## 3. No limit\n\n```text\none two\n```\n\nLength: 9 words (no limit stated)\n"
+    )
+    out = apply.recount(text)
+    assert "Length: 5 of 200 words\n" in out
+    assert "Length: 5 of 4 characters: 1 over\n" in out
+    assert "Length: 2 words (no limit stated)\n" in out
+    assert apply.recount("no answers here\n") == "no answers here\n"

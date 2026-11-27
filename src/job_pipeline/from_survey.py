@@ -3,7 +3,9 @@
 prefs.yaml gets its home, commute tiers, rank order and job titles from the survey: the basics'
 home, the tiers drafted around it, the priorities mapped onto the rank keys (pay is comp,
 location and commute is location, benefits is benefits, mission and impact is mission, job title
-fit is title, then whatever the file already ranks), the job titles in the person's order,
+fit is title, company size is size, then whatever the file already ranks), the job titles in
+the person's order, the company types in their order and the kind each listed company was
+drafted as (company_types and employer_types, for the size key),
 filters.workplace from the ways of working picked, and mission from the causes the person named.
 Priorities no rank key measures yet stay in the answers and are listed
 as not used. The applicant profile gets the name, email, links, work-authorization answers and
@@ -25,7 +27,8 @@ from . import applicant
 from .onboarding import Onboarding, prefs_for_answers, unused_priorities
 from .prefs import WORKPLACES, Prefs, parse_prefs, read_mapping, write_keys
 
-PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "titles", "filters.workplace", "mission")
+PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "titles", "company_types",
+              "employer_types", "filters.workplace", "mission")  # fmt: skip
 _YES_NO_KEYS = ("work_authorization.", "relocate")  # yes/no answers, by dotted key or prefix
 
 
@@ -98,6 +101,8 @@ def _prefs_form(p: Prefs) -> dict:
         "hybrid_only": sorted(p.hybrid_only),
         "rank": list(p.rank),
         "titles": list(p.titles),
+        "company_types": list(p.company_types),
+        "employer_types": dict(p.employer_types),
         "filters.workplace": [w for w in WORKPLACES if w in p.workplace],
         "mission": p.mission,
     }

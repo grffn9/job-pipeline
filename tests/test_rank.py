@@ -761,3 +761,58 @@ def test_stability_ranks_after_the_keys_before_it():
 def test_record_carries_the_stability_signal():
     assert record(Job("Acme", "AI Engineer", "u", stability=-1))["stability"] == -1
     assert record(Job("Acme", "AI Engineer", "u"))["stability"] == 0
+
+
+# --- size: the kind of company, in the order the survey's company types put them ---
+
+KINDS = ("startup", "midsize", "large")  # the person's company types, most wanted first
+EMPLOYERS = (("Acme", "large"), ("Beta", "startup"), ("Cora", "midsize"))
+
+
+def test_jobs_at_a_more_wanted_kind_of_company_rank_first():
+    rows = [row("Acme", id=1), row("Beta", id=2), row("Cora", id=3)]
+    p = prefs("size", company_types=KINDS, employer_types=EMPLOYERS)
+    assert order(rows, p) == ["Beta", "Cora", "Acme"]
+
+
+def test_a_company_of_unknown_kind_ranks_in_the_middle_and_a_kind_switched_off_last():
+    employers = (*EMPLOYERS, ("Dora", "public"))  # public isn't among the kinds wanted
+    rows = [row("Acme"), row("Beta"), row("Dora"), row("Eve")]  # Eve: no kind on file
+    p = prefs("size", company_types=KINDS, employer_types=employers)
+    assert order(rows, p) == ["Beta", "Eve", "Acme", "Dora"]
+
+
+def test_the_company_name_matches_in_any_case_and_spacing():
+    rows = [row("ACME  Corp"), row("beta")]
+    employers = (("Acme Corp", "startup"), ("Beta", "large"))
+    p = prefs("size", company_types=KINDS, employer_types=employers)
+    assert order(rows, p) == ["ACME  Corp", "beta"]
+
+
+def test_without_company_types_the_size_key_leaves_the_order_to_the_next_key():
+    rows = [row("Beta", pay=usd(90_000)), row("Acme", pay=usd(150_000))]
+    assert order(rows, prefs("size", "comp", employer_types=EMPLOYERS)) == ["Acme", "Beta"]
+
+
+# --- in_your_order: the order the person dragged jobs into (position, 1 first; 0 = unplaced) ---
+
+
+def test_in_your_order_puts_unplaced_in_rank_order_then_placed_by_position():
+    from job_pipeline.rank import in_your_order
+
+    ranked = [
+        {"id": 10, "position": 2},
+        {"id": 20, "position": 0},
+        {"id": 30, "position": 1},
+        {"id": 40, "position": -1},
+        {"id": 50},  # missing position reads as unplaced
+    ]
+    assert [r["id"] for r in in_your_order(ranked)] == [20, 40, 50, 30, 10]
+
+
+def test_in_your_order_with_no_placed_jobs_stays_in_rank_order():
+    from job_pipeline.rank import in_your_order
+
+    ranked = [{"id": 5, "position": 0}, {"id": 3, "position": 0}, {"id": 9, "position": 0}]
+    assert in_your_order(ranked) == ranked
+    assert in_your_order(ranked) is not ranked

@@ -7,12 +7,49 @@
 // and press Apply to selected), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
-// selecting it and pressing Enter, type value, press the key). Prints {banner, text, confirms,
-// calls, noEditor}: `text` is every string the page shows (text and title attributes) in the
-// order it was drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
+// selecting it and pressing Enter, type value, press the key), {choose: column key, id, value,
+// press: "Escape"?} (open that cell's dropdown, pick value, or press Escape), or {multi: column
+// key, id, pick: {name: "required" | "optional" | "none"}, press: "save" | "cancel" | "none" |
+// "Escape" | "Enter" | "Enter-optional" | "Enter-cancel" | "blur-outside" | "blur-to-search" |
+// "blur-inside" | "click-inside" | "safari-cancel"} (open that cell's checklist, set each named
+// document, then act on it or leave it open with "none"). Prints {banner, text,
+// confirms, calls, noEditor, picked}: `picked` is what each checklist had ticked when it
+// opened, `text` every string the page shows (text and title attributes) in the order drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
-// (window.showPullProgress), and "load" reloads the jobs. The page is unlocked once it has
-// started, as onboarding.js does for a set-up profile, unless setup has `locked: true`.
+// (window.showPullProgress), and "load" reloads the jobs. "menu" presses the profile picture,
+// {menu: tab} presses that account menu item, {menuKey} presses a key in the open menu, and
+// "outside-click" clicks somewhere else on the page. The page is
+// unlocked once it has started, as onboarding.js does for a set-up profile, unless setup has
+// `locked: true`. Also prints `tabs` (which view buttons show: the Jobs and Runs tabs and the
+// account menu's Profile and Data), `views` (the shown sections), `menu` ({open, expanded,
+// email, focused}) and the Data page's `download` and `noData`.
+// Rows: {dragRow: id, onto: id, half: "top" | "bottom", shift} drags that row by its number onto
+// the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
+// row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
+// sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
+// toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
+// also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
+// order shows).
+// Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
+// right-clicks that column's header (the column menu opens), {columnItem: text} presses the
+// open column menu's item with that text, {columnKey: key} presses a key in the open column
+// menu, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
+// also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
+// shown items' text, off: the disabled ones' text, prevented: whether the right-click kept
+// the browser's own menu away}), `cellRef` (the formula bar's cell reference) and `storage`
+// (localStorage at the end).
+// Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
+// acts on that company's row, {addCompany: name, careers} submits the Add company form and
+// "companies-load" reloads the list; `companies` in the output is the rows' keys, in order.
+// A view may be a list: one answer per request, the last again once they run out. setup
+// `confirm` is what window.confirm answers (false unless given).
+// Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
+// types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
+// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
+// Undo last change, {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
+// open at the end, `links` every shown link's href, `frames` every shown frame's src,
+// `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
+// popovers in the top layer, bottom to top (a browser draws the last over the others).
 "use strict";
 
 const vm = require("node:vm");
@@ -57,8 +94,11 @@ class Node {
   addEventListener(type, fn) {
     (this.listeners[type] ||= []).push(fn);
   }
+  removeEventListener(type, fn) {
+    if (this.listeners[type]) this.listeners[type] = this.listeners[type].filter((f) => f !== fn);
+  }
   fire(type, event = {}) {
-    for (const fn of this.listeners[type] || []) fn({ target: this, preventDefault() {}, ...event });
+    for (const fn of [...(this.listeners[type] || [])]) fn({ target: this, preventDefault() {}, ...event });
   }
   append(...kids) {
     for (const k of kids) {
@@ -71,6 +111,13 @@ class Node {
     this.children = [];
     this.append(...kids);
   }
+  contains(other) {
+    for (let n = other; n; n = n.parent) if (n === this) return true;
+    return false;
+  }
+  focus() {
+    focused = this;
+  }
   closest(sel) {
     const any = sel.split(",").map((s) => s.trim());
     for (let n = this; n; n = n.parent) if (any.some((s) => matches(n, s))) return n;
@@ -80,12 +127,36 @@ class Node {
     return [...this.walk()].slice(1).find((n) => matches(n, sel)) || null;
   }
   select() {}
-  focus() {}
+  getBoundingClientRect() {
+    return { top: 100, bottom: 120, height: 20, left: 0, right: 100, width: 100 }; // every row
+  }
   scrollIntoView() {}
+  // The top layer as a browser keeps it: a modal dialog or a popover goes on top when shown.
+  showModal() {
+    this.attrs.open = "";
+    topLayer.push(this);
+  }
+  close() {
+    delete this.attrs.open;
+    dropFromTop(this);
+  }
+  showPopover() {
+    if (topLayer.includes(this)) throw new Error("InvalidStateError: the popover is already showing");
+    topLayer.push(this);
+  }
+  hidePopover() {
+    dropFromTop(this);
+  }
   *walk() {
     yield this;
     for (const c of this.children) yield* c.walk();
   }
+}
+
+const topLayer = [];
+function dropFromTop(n) {
+  const at = topLayer.indexOf(n);
+  if (at >= 0) topLayer.splice(at, 1);
 }
 
 // One simple selector: tag, tag.class, tag[attr] or tag[attr="value"].
@@ -114,18 +185,38 @@ function node(id) {
   }
   return byId.get(id);
 }
+let focused = null;
 const meta = new Node("meta");
 meta.attrs.content = "t";
-const tabs = ["setup", "jobs", "runs"].map((name) => {
-  const b = new Node("button");
+// The view buttons as in index.html: the Jobs, Companies and Runs tabs, and the account menu's
+// Profile and Data items (inside #account-menu, which sits inside #account with the picture).
+const account = node("account");
+const accountButton = node("account-button");
+const accountMenu = node("account-menu");
+account.append(accountButton, accountMenu);
+const VIEW_BUTTONS = {
+  setup: "menu-profile", jobs: "tab-btn-jobs", companies: "tab-btn-companies",
+  data: "menu-data",
+};
+const TAB_VIEWS = new Set(["jobs", "companies"]);
+const tabs = Object.entries(VIEW_BUTTONS).map(([name, id]) => {
+  const b = node(id);
+  b.tag = "button";
   b.dataset.tab = name;
+  b.attrs.role = TAB_VIEWS.has(name) ? "tab" : "menuitem";
+  if (b.attrs.role === "menuitem") accountMenu.append(b);
   return b;
 });
-const sections = ["setup", "jobs", "runs"].map((name) => {
+const signOut = node("menu-sign-out");
+signOut.tag = "a";
+signOut.attrs.role = "menuitem";
+accountMenu.append(signOut);
+const sections = Object.keys(VIEW_BUTTONS).map((name) => {
   const s = new Node("section");
   s.id = `tab-${name}`;
   return s;
 });
+const pageListeners = {};
 
 function querySelector(sel) {
   if (sel.startsWith("meta")) return meta;
@@ -144,7 +235,9 @@ function querySelector(sel) {
 }
 
 function querySelectorAll(sel) {
-  if (sel === "[role=tab]") return tabs;
+  if (sel === "[role=tab]") return tabs.filter((b) => b.attrs.role === "tab");
+  if (sel === "[data-tab]") return tabs;
+  if (sel === "#account-menu [role=menuitem]") return [...accountMenu.children];
   if (sel === ".tab") return sections;
   if (sel === "#grid tbody input[type=checkbox]") {
     return [...querySelector("#grid tbody").walk()].filter((n) => n.tag === "input" && n.attrs.type === "checkbox");
@@ -157,7 +250,15 @@ function document_() {
     querySelector,
     querySelectorAll,
     createElement: (tag) => new Node(tag),
-    addEventListener() {}, // the column help's close-on-click-away: never fired here
+    addEventListener(type, fn) {
+      (pageListeners[type] ||= []).push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (pageListeners[type]) pageListeners[type] = pageListeners[type].filter((f) => f !== fn);
+    },
+    get activeElement() {
+      return focused;
+    },
   };
 }
 
@@ -181,25 +282,35 @@ function shown() {
 async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const { script, views, failing = {}, actions = [], locked = false } = JSON.parse(input);
+  const {
+    script, views, failing = {}, actions = [], locked = false, storage = {}, confirm = false,
+  } = JSON.parse(input);
   const calls = [];
   const confirms = [];
   const noEditor = [];
+  const picked = [];
   const fetch = async (path, opts = {}) => {
     calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
     if (path in failing) {
       return { ok: false, status: 500, statusText: "Error", json: async () => ({ error: failing[path] }) };
     }
-    return { ok: true, status: 200, json: async () => views[path] || {} };
+    const view = views[path];
+    // A list of answers: one per request, the last one again once they run out.
+    const answer = Array.isArray(view) ? view[Math.min(calls.filter((c) => c.path === path).length, view.length) - 1] : view;
+    return { ok: true, status: 200, json: async () => answer || {} };
   };
   node("banner").hidden = true; // as in index.html
   node("download-data").hidden = true;
+  node("no-data").hidden = true;
+  accountMenu.hidden = true;
+  node("order-reset").hidden = true;
   for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
-  const store = new Map();
+  for (const s of sections) s.hidden = s.id !== "tab-setup";
+  const store = new Map(Object.entries(storage));
   const window = {
     confirm: (text) => {
       confirms.push(text);
-      return false;
+      return confirm;
     },
     prompt: () => "",
     open() {},
@@ -208,7 +319,11 @@ async function main() {
     window,
     document: document_(),
     fetch,
-    localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+    localStorage: {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
     setTimeout: () => 0, // polls and toasts never come back: the page is read once it settles
     clearTimeout() {},
     setImmediate,
@@ -221,6 +336,11 @@ async function main() {
   }
   const body = querySelector("#grid tbody");
   const row = (id) => body.querySelector(`tr[data-id="${id}"]`);
+  const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
+  const columnMenu = node("column-menu");
+  columnMenu.hidden = true; // as in index.html
+  let prevented = false;
+  const transfer = () => ({ effectAllowed: "", dropEffect: "", setData() {}, getData: () => "" });
   for (const action of actions) {
     if (action === "apply") {
       const button = [...body.walk()].find((n) => n.tag === "button" && n.className === "apply");
@@ -235,14 +355,111 @@ async function main() {
       window.showPullProgress(JSON.parse(action.slice("pull:".length)));
     } else if (action === "lock" || action === "unlock") {
       window.lockTabs(action === "lock");
+    } else if (action === "menu") {
+      accountButton.fire("click");
+    } else if (action === "outside-click") {
+      for (const fn of [...(pageListeners.click || [])]) fn({ target: node("grid-wrap"), preventDefault() {} });
+    } else if (action.menu) {
+      const item = tabs.find((b) => b.dataset.tab === action.menu);
+      item.fire("click");
+      for (const fn of pageListeners.click || []) fn({ target: item, preventDefault() {} });
+    } else if (action.menuKey) {
+      accountMenu.fire("keydown", { key: action.menuKey, target: accountMenu });
+    } else if (action === "poll") {
+      await window.jobPipeline.refreshRuns();
+    } else if (action === "skip-questions") {
+      node("questions-skip").fire("click");
+    } else if (action.answers) {
+      const boxes = [...node("questions-list").walk()].filter((n) => n.tag === "textarea");
+      boxes.forEach((box, i) => (box.value = action.answers[i] ?? ""));
+      node("questions-form").fire("submit");
+    } else if (action.tab) {
+      const tab = [...node("review-tabs").walk()].find((n) => n.tag === "button" && n.dataset.piece === action.tab);
+      tab.fire("click");
+    } else if (action.revise !== undefined) {
+      node("review-request").value = action.revise;
+      node("review-form").fire("submit");
+    } else if (action === "undo") {
+      node("review-undo").fire("click");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
-    } else if (action.click) {
-      row(action.id).querySelector(`button.${action.click}`).fire("click");
-    } else if (action.status !== undefined) {
-      const select = row(action.id).querySelector("select");
-      select.value = action.status;
-      select.fire("change");
+    } else if (action.dragRow) {
+      const grid = querySelector("#grid-wrap");
+      const handle = row(action.dragRow).querySelector("td.rownum");
+      const target = row(action.onto).querySelector("td[data-col]");
+      const transfer = { setData() {}, setDragImage() {}, effectAllowed: "", dropEffect: "" };
+      const at = { clientY: action.half === "bottom" ? 115 : 105, shiftKey: !!action.shift };
+      grid.fire("dragstart", { target: handle, dataTransfer: transfer });
+      grid.fire("dragover", { target, dataTransfer: transfer, ...at });
+      grid.fire("drop", { target, dataTransfer: transfer, ...at });
+      grid.fire("dragend", { target: handle, dataTransfer: transfer });
+    } else if (action.choose || action.multi) {
+      const key = action.choose || action.multi;
+      const td = row(action.id).querySelector(`td.c-${key}`);
+      querySelector("#grid-wrap").fire("dblclick", { target: td });
+      const freshTd = row(action.id).querySelector(`td.c-${key}`);
+      const select = freshTd.querySelector("select");
+      const list = freshTd.querySelector("div.multi-edit");
+      if (action.choose && select) {
+        if (action.press === "Escape") {
+          select.fire("keydown", { key: "Escape" });
+        } else {
+          select.value = action.value;
+          select.fire("change");
+        }
+      } else if (action.multi && list) {
+        const boxes = [...list.walk()].filter((n) => n.tag === "input");
+        const box = (kind, name) => boxes.find((n) => n.attrs[`data-${kind}`] === name);
+        picked.push(
+          boxes
+            .filter((n) => n.attrs["data-material"] !== undefined && n.checked)
+            .map((n) => n.attrs["data-material"] + (box("optional", n.attrs["data-material"]).checked ? " (optional)" : "")),
+        );
+        for (const [name, how] of Object.entries(action.pick || {})) {
+          const material = box("material", name);
+          material.checked = how !== "none";
+          material.fire("change");
+          const optional = box("optional", name);
+          optional.checked = how === "optional";
+          optional.fire("change");
+        }
+        if (action.press === "none") {
+          // leave the checklist open for subsequent actions
+        } else if (action.press === "Escape") {
+          list.fire("keydown", { key: "Escape" });
+        } else if (action.press === "Enter") {
+          list.fire("keydown", { key: "Enter", target: boxes[0] });
+        } else if (action.press === "Enter-optional") {
+          list.fire("keydown", { key: "Enter", target: boxes[1] });
+        } else if (action.press === "Enter-cancel") {
+          const cancel = list.querySelector("button.cancel");
+          cancel.fire("keydown", { key: "Enter", target: cancel });
+          cancel.fire("click");
+        } else if (action.press === "blur-outside") {
+          list.fire("focusout", { relatedTarget: null });
+        } else if (action.press === "blur-to-search") {
+          node("search").focus();
+          list.fire("focusout", { relatedTarget: node("search") });
+        } else if (action.press === "blur-inside") {
+          list.fire("focusout", { relatedTarget: boxes[1] });
+        } else if (action.press === "click-inside") {
+          list.fire("mousedown");
+          list.fire("focusout", { relatedTarget: null });
+          for (const fn of [...(pageListeners.mouseup || [])]) fn({ target: list });
+          for (const fn of [...(pageListeners.click || [])]) fn({ target: list, preventDefault() {} });
+        } else if (action.press === "safari-cancel") {
+          const cancel = list.querySelector("button.cancel");
+          list.fire("mousedown", { target: cancel });
+          list.fire("focusout", { relatedTarget: null });
+          for (const fn of [...(pageListeners.mouseup || [])]) fn({ target: cancel });
+          cancel.fire("click");
+          for (const fn of [...(pageListeners.click || [])]) fn({ target: cancel, preventDefault() {} });
+        } else {
+          list.querySelector(`button.${action.press || "save"}`).fire("click");
+        }
+      } else {
+        noEditor.push(`#${action.id} ${key}`);
+      }
     } else if (action.edit) {
       const grid = querySelector("#grid-wrap");
       const td = row(action.id).querySelector(`td.c-${action.edit}`);
@@ -252,17 +469,85 @@ async function main() {
       } else {
         grid.fire("dblclick", { target: td });
       }
-      const input = td.querySelector("input");
+      const input = row(action.id).querySelector(`td.c-${action.edit}`).querySelector("input");
       if (!input) {
         noEditor.push(`#${action.id} ${action.edit}`);
       } else {
         input.value = action.value ?? input.value;
         input.fire("keydown", { key: action.press || "Enter" });
       }
+    } else if (action.key) {
+      const grid = querySelector("#grid-wrap");
+      grid.fire("click", { target: row(action.id).querySelector("td[data-col]") });
+      grid.fire("keydown", { target: grid, key: action.key, altKey: !!action.alt });
+    } else if (action.sort) {
+      const button = [...querySelector("#grid thead").walk()].find(
+        (n) => n.tag === "button" && n.attrs.title.startsWith(`Sort by ${action.sort} `),
+      );
+      button.fire("click");
+    } else if (action.uncheck) {
+      node(action.uncheck).checked = false;
+      node(action.uncheck).fire("change");
+    } else if (action.check) {
+      node(action.check).checked = true;
+      node(action.check).fire("change");
+    } else if (action.press) {
+      node(action.press).fire("click");
+    } else if (action.rightClick) {
+      const th = head(action.rightClick);
+      th.fire("contextmenu", { clientX: 40, clientY: 60, preventDefault: () => (prevented = true) });
+    } else if (action.columnItem) {
+      const item = [...columnMenu.walk()].find(
+        (n) => n.attrs.role === "menuitem" && n.textContent === action.columnItem,
+      );
+      if (!item) throw new Error(`no column menu item ${action.columnItem}`);
+      item.fire("click");
+      for (const fn of [...(pageListeners.click || [])]) fn({ target: item, preventDefault() {} });
+    } else if (action.columnKey) {
+      columnMenu.fire("keydown", { key: action.columnKey, target: columnMenu });
+    } else if (action.drag) {
+      const from = head(action.drag);
+      const to = head(action.drop);
+      const dataTransfer = transfer();
+      from.fire("dragstart", { dataTransfer });
+      to.fire("dragover", { dataTransfer });
+      to.fire("drop", { dataTransfer });
+      from.fire("dragend", { dataTransfer });
+    } else if (action.select) {
+      querySelector("#grid-wrap").fire("click", { target: row(action.id).querySelector(`td.c-${action.select}`) });
+    } else if (action.company) {
+      const tr = node("company-list").querySelector(`tr[data-company="${action.company.toLowerCase()}"]`);
+      if (action.do === "check" || action.do === "uncheck") {
+        const box = tr.querySelector("input");
+        box.checked = action.do === "check";
+        box.fire("change");
+      } else if (action.do === "notes") {
+        const area = tr.querySelector("textarea");
+        area.value = action.value;
+        area.fire("change");
+      } else {
+        tr.querySelector(`button.${action.do}`).fire("click");
+      }
+    } else if (action.addCompany !== undefined) {
+      node("company-add-name").value = action.addCompany;
+      node("company-add-careers").value = action.careers || "";
+      node("company-add-form").fire("submit");
+    } else if (action === "companies-load") {
+      await window.jobPipeline.loadCompanies();
+    } else if (action.click) {
+      row(action.id).querySelector(`button.${action.click}`).fire("click");
+    } else if (action.status !== undefined) {
+      const select = row(action.id).querySelector("select");
+      select.value = action.status;
+      select.fire("change");
     }
     for (let i = 0; i < 5; i++) await tick();
   }
   const banner = querySelector("#banner");
+  const heads = [...querySelector("#grid thead").walk()].filter((n) => n.tag === "th" && n.dataset.key);
+  const label = (n) =>
+    [...n.walk()].find((k) => k.tag === "button" && k.className === "sort")?.textContent ?? "";
+  const menuItemsShown = [...columnMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   process.stdout.write(
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
@@ -270,8 +555,38 @@ async function main() {
       confirms,
       calls,
       noEditor,
+      picked,
+      multiOpen: Boolean(body.querySelector("div.multi-edit")),
+      focused: focused ? focused.attrs.id || "" : "",
+      rows: body.children.filter((n) => n.dataset.id !== undefined).map((n) => Number(n.dataset.id)),
       tabs: Object.fromEntries(tabs.map((b) => [b.dataset.tab, !b.hidden])),
+      views: sections.filter((x) => !x.hidden).map((x) => x.id),
+      menu: {
+        open: !accountMenu.hidden,
+        expanded: accountButton.attrs["aria-expanded"] === "true",
+        email: node("signed-in-email").textContent,
+        focused: focused ? focused.attrs.id || "" : "",
+      },
       download: !querySelector("#download-data").hidden,
+      noData: !querySelector("#no-data").hidden,
+      orderReset: !node("order-reset").hidden,
+      heads: heads.map(label),
+      columnMenu: {
+        open: !columnMenu.hidden,
+        items: menuItemsShown.map((n) => n.textContent),
+        off: menuItemsShown.filter((n) => n.disabled).map((n) => n.textContent),
+        prevented,
+      },
+      cellRef: node("cell-ref").textContent,
+      reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
+      opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
+      top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
+      links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
+      frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
+      companies: node("company-list")
+        .children.filter((r) => r.tag === "tr" && r.dataset.company)
+        .map((r) => r.dataset.company),
+      storage: Object.fromEntries(store),
     }),
   );
 }

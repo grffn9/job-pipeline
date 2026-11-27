@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ ORDER = [
     "titles",
     "company_types",
     "companies",
+    "experiences",
     "resume",
     "cover_letter",
     "links",
@@ -167,6 +169,33 @@ def test_the_basics_ask_where_you_live_and_tidy_the_state_and_zip():
         onboarding.validate("personal", {**BASICS, "state": ""})
 
 
+def test_the_basics_need_a_first_and_a_last_name():
+    # Applications ask for both, so a one-word name can't fill the applicant profile.
+    for one in ("Ada", "  Ada  "):
+        with pytest.raises(SurveyError, match="last name"):
+            onboarding.validate("personal", {**BASICS, "name": one})
+    with pytest.raises(SurveyError, match="Full name is needed"):
+        onboarding.validate("personal", {**BASICS, "name": " "})
+    assert onboarding.validate("personal", {**BASICS, "name": " Ada  Lovelace "})["name"] == (
+        "Ada Lovelace"
+    )
+    assert onboarding.validate("personal", {**BASICS, "name": "Juan de la Cruz"})["name"] == (
+        "Juan de la Cruz"
+    )
+
+
+def test_the_view_says_when_a_saved_name_has_no_last_name(tmp_path):
+    store = Onboarding(tmp_path / "onboarding")
+    assert store.view()["needs_last_name"] is False  # nothing saved yet: the survey asks
+    store.answer("personal", BASICS)
+    assert store.view()["needs_last_name"] is False
+    # An answer saved before both names were required stays as it was.
+    record = json.loads(store.path.read_text(encoding="utf-8"))
+    record["answers"]["personal"]["name"] = "Ada"
+    store.path.write_text(json.dumps(record), encoding="utf-8")
+    assert store.view()["needs_last_name"] is True
+
+
 def test_home_is_the_basics_city_and_state_or_an_older_saved_answer():
     personal = onboarding.validate("personal", {**BASICS, "zip": "02108"})
     assert onboarding.home({"personal": personal}) == "Boston, MA"
@@ -312,6 +341,7 @@ ANSWERS = {  # a valid answer to every step that isn't an upload
     "titles": ["Financial Analyst"],
     "company_types": ["large", "midsize", "growth", "startup", "small", "public"],
     "companies": [{"name": "Fidelity", "selected": True}],
+    "experiences": [{"title": "Analyst intern", "description": "Built a risk model."}],
     "links": {"linkedin": "https://www.linkedin.com/in/ada"},
     "location": {"relocate": None},
     "workplace": ["Hybrid"],
@@ -366,6 +396,20 @@ def test_the_next_question_is_the_first_one_unanswered_until_all_are(tmp_path):
     assert view["next"] is None and view["complete"] is True
 
 
+def test_an_unfinished_survey_asks_an_unneeded_question_in_turn(tmp_path):
+    store = Onboarding(tmp_path)
+    for step_id, value in ANSWERS.items():
+        if step_id != "experiences":
+            store.answer(step_id, value)
+    # Unfinished, so an unneeded question still comes in turn: a reload doesn't skip it.
+    assert store.view()["next"] == "experiences"
+    store.save_file("resume", "My CV.docx", DOCX)
+    assert store.view()["next"] == "experiences"
+    store.skip("cover_letter")
+    view = store.view()  # every needed question answered: finished without the experiences
+    assert view["next"] is None and view["complete"] is True
+
+
 def test_an_upload_is_saved_under_the_steps_own_name_and_replaces_the_last(tmp_path):
     store = Onboarding(tmp_path)
     view = store.save_file("resume", "../../My CV.DOCX", DOCX)
@@ -416,50 +460,80 @@ def test_an_uploaded_cover_letter_is_copied_as_the_letter_template(tmp_path):
     dest = tmp_path / "resume"
     assert store.copy_sources(dest)["letter"] == "cover_letter_template.pdf"
     assert (dest / "cover_letter_template.pdf").read_bytes() == PDF
-    assert not store.needs_letter_draft()
 
 
-def test_the_survey_has_no_sources_without_a_resume_file(tmp_path):
+def test_the_survey_has_no_sources_without_a_resume_file_or_experiences(tmp_path):
     store = Onboarding(tmp_path)
-    assert not store.has_resume()
-    with pytest.raises(OnboardingError, match="upload a resume"):
+    store.skip("resume")
+    assert not store.has_sources()
+    with pytest.raises(OnboardingError) as e:
         store.copy_sources(tmp_path / "dest")
+    assert str(e.value) == (
+        "nothing to write your resume from: add your experiences in Profile "
+        "(or upload a resume there)"
+    )
+    assert not (tmp_path / "dest").exists()
     store.save_file("resume", "cv.docx", DOCX)
-    assert store.has_resume()
+    assert store.has_sources()
     (tmp_path / "resume.docx").unlink()  # deleted by hand
-    assert not store.has_resume()
+    assert not store.has_sources()
 
 
-def test_a_skipped_cover_letter_is_drafted_once_then_used_and_shown(tmp_path):
+def test_saved_experiences_are_sources_without_a_resume_upload(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.skip("resume")
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    store.answer("titles", ["AI Engineer"])
+    assert store.has_sources()
+    dest = tmp_path / "packet" / "resume"
+    assert store.copy_sources(dest) == {"resume": None, "letter": None}
+    # no template.docx: the resume prompt builds its standard layout
+    assert "setup-answers.json" in [p.name for p in dest.iterdir()]
+    assert not (dest / "template.docx").exists() and not list(dest.glob("resume.*"))
+    assert json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))["titles"] == [
+        "AI Engineer"
+    ]
+
+
+PERSONAL = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA"}
+SCHOOL = {"college": "Example University", "majors": "Computer Science"}
+
+
+def test_without_a_resume_upload_the_header_and_education_come_from_the_profile(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.answer("personal", PERSONAL)
+    store.answer("education", SCHOOL)
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    store.skip("resume")
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["personal"]["name"] == "Ada Lovelace"
+    assert context["education"]["college"] == "Example University"
+    store.save_file("resume", "cv.docx", DOCX)  # the upload gives them: as before
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert "personal" not in context and "education" not in context
+
+
+def test_a_skipped_cover_letter_has_no_style_file_until_one_was_drafted_earlier(tmp_path):
     store = Onboarding(tmp_path / "survey")
     store.save_file("resume", "cv.docx", DOCX)
-    assert not store.needs_letter_draft()  # not asked yet: not skipped
     store.skip("cover_letter")
-    assert store.needs_letter_draft() and store.view()["letter_drafted"] is False
-    assert store.save_letter_draft(DOCX) is True
-    assert (tmp_path / "survey" / "cover_letter.docx").read_bytes() == DOCX
-    assert not store.needs_letter_draft()
+    assert store.view()["letter_drafted"] is False
+    assert store.copy_sources(tmp_path / "resume")["letter"] is None
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)  # an earlier build's draft
     assert store.view()["letter_drafted"] is True
     assert store.view()["answers"]["cover_letter"] is None  # still the person's own answer
-    dest = tmp_path / "resume"
+    dest = tmp_path / "resume2"
     assert store.copy_sources(dest)["letter"] == "cover_letter_template.docx"
     assert (dest / "cover_letter_template.docx").read_bytes() == DOCX
-
-
-def test_a_letter_draft_never_replaces_a_template_uploaded_meanwhile(tmp_path):
-    store = Onboarding(tmp_path)
-    store.skip("cover_letter")
-    assert store.needs_letter_draft()
-    store.save_file("cover_letter", "mine.docx", DOCX + b"mine")  # while the draft ran
-    assert store.save_letter_draft(DOCX) is False
-    assert (tmp_path / "cover_letter.docx").read_bytes() == DOCX + b"mine"
-    assert store.view()["letter_drafted"] is False
 
 
 def test_uploading_a_cover_letter_replaces_the_draft(tmp_path):
     store = Onboarding(tmp_path)
     store.skip("cover_letter")
-    store.save_letter_draft(DOCX)
+    (tmp_path / "cover_letter.docx").write_bytes(DOCX)
     store.save_file("cover_letter", "mine.pdf", PDF)
     assert not (tmp_path / "cover_letter.docx").exists()
     assert store.view()["letter_drafted"] is False
@@ -470,7 +544,7 @@ def test_survey_pay_and_location_priorities_affect_the_supported_rank_keys():
         Prefs(rank=("fde", "effort")),
         {"priorities": ["pay", "location"], "personal": BASICS},
     )
-    assert prefs.rank == ("comp", "location", "title", "fde", "effort")  # title: asked since
+    assert prefs.rank == ("comp", "location", "title", "size", "fde", "effort")  # newer ones
     assert prefs.home == "Boston, MA"
 
 
@@ -479,7 +553,7 @@ def test_survey_culture_priority_ranks_by_the_culture_key():
         Prefs(rank=("fde",)),
         {"priorities": ["culture", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("culture", "comp", "title", "fde")
+    assert prefs.rank == ("culture", "comp", "title", "size", "fde")
     assert onboarding.PRIORITY_RANK["culture"] == "culture"
 
 
@@ -488,7 +562,7 @@ def test_survey_benefits_priority_ranks_by_the_benefits_key():
         Prefs(rank=("fde",)),
         {"priorities": ["benefits", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("benefits", "comp", "title", "fde")
+    assert prefs.rank == ("benefits", "comp", "title", "size", "fde")
     assert onboarding.PRIORITY_RANK["benefits"] == "benefits"
     assert set(onboarding.PRIORITY_RANK.values()) <= set(RANK_KEYS)
 
@@ -500,7 +574,7 @@ def test_job_title_fit_is_a_priority_that_ranks_by_the_title_key():
         Prefs(rank=("fde",)),
         {"priorities": ["titles", "pay", "mission"], "titles": ["AI Engineer", "Data Scientist"]},
     )
-    assert prefs.rank == ("title", "comp", "mission", "fde")
+    assert prefs.rank == ("title", "comp", "mission", "size", "fde")
 
 
 def test_the_survey_titles_become_the_prefs_titles_in_the_persons_order():
@@ -513,7 +587,36 @@ def test_the_survey_titles_become_the_prefs_titles_in_the_persons_order():
 def test_an_older_priorities_answer_ranks_a_newer_priority_after_the_ones_it_ordered():
     older = [p for p in PRIORITY_ORDER if p != "titles"]  # saved before job title fit was asked
     prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), {"priorities": older})
-    assert prefs.rank[-2:] == ("title", "fde")
+    assert prefs.rank[-3:] == ("size", "title", "fde")
+
+
+def test_company_size_is_a_priority_that_ranks_by_the_size_key():
+    assert "size" in PRIORITY_ORDER
+    assert onboarding.PRIORITY_RANK["size"] == "size"
+    prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), {"priorities": ["size", "pay"]})
+    assert prefs.rank == ("size", "comp", "title", "fde")
+
+
+def test_the_company_types_and_each_companys_type_become_the_size_prefs():
+    answers = {
+        "company_types": ["startup", "large"],
+        "companies": [
+            {"name": "Acme AI", "type": "startup", "selected": True},
+            {"name": "Fidelity", "type": "large", "selected": False},
+            {"name": "My Pick", "type": "", "selected": True, "custom": True},  # typed in
+        ],
+    }
+    prefs = onboarding.prefs_for_answers(Prefs(), answers)
+    assert prefs.company_types == ("startup", "large")
+    assert prefs.employer_types == (("Acme AI", "startup"), ("Fidelity", "large"))
+    kept = Prefs(company_types=("small",), employer_types=(("Beta", "small"),))
+    assert onboarding.prefs_for_answers(kept, {}) == kept  # unanswered: the file's own
+
+
+def test_an_older_priorities_answer_ranks_company_size_last_after_job_title_fit():
+    older = [p for p in PRIORITY_ORDER if p not in ("titles", "size")]
+    prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), {"priorities": older})
+    assert prefs.rank[-3:] == ("title", "size", "fde")
 
 
 def test_the_titles_step_asks_for_the_picks_in_priority_order():
@@ -528,7 +631,7 @@ def test_survey_growth_priority_ranks_by_the_growth_key():
         Prefs(rank=("fde",)),
         {"priorities": ["growth", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("growth", "comp", "title", "fde")
+    assert prefs.rank == ("growth", "comp", "title", "size", "fde")
     assert onboarding.PRIORITY_RANK["growth"] == "growth"
 
 
@@ -537,7 +640,7 @@ def test_survey_job_security_priority_ranks_by_the_stability_key():
         Prefs(rank=("fde",)),
         {"priorities": ["stability", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("stability", "comp", "title", "fde")
+    assert prefs.rank == ("stability", "comp", "title", "size", "fde")
     assert onboarding.PRIORITY_RANK["stability"] == "stability"
     assert onboarding.unused_priorities({"priorities": ["stability"]}) == []
 
@@ -549,7 +652,7 @@ def test_survey_mission_priority_ranks_by_the_mission_key_with_the_causes_given(
         "personal": BASICS,
     }
     prefs = onboarding.prefs_for_answers(Prefs(rank=("fde",)), answers)
-    assert prefs.rank == ("mission", "comp", "balance", "title", "fde")
+    assert prefs.rank == ("mission", "comp", "balance", "title", "size", "fde")
     assert prefs.mission == "Climate; public health"
     assert onboarding.PRIORITY_RANK["mission"] == "mission"
 
@@ -587,7 +690,7 @@ def test_survey_balance_priority_ranks_by_the_balance_key():
         Prefs(rank=("fde",)),
         {"priorities": ["balance", "pay"], "personal": BASICS},
     )
-    assert prefs.rank == ("balance", "comp", "title", "fde")
+    assert prefs.rank == ("balance", "comp", "title", "size", "fde")
     assert onboarding.PRIORITY_RANK["balance"] == "balance"
     assert "Work-life balance" not in onboarding.unused_priorities({"priorities": ["balance"]})
 
@@ -693,9 +796,20 @@ def test_skipping_the_cover_letter_drops_its_upload_and_asks_for_one_to_be_writt
 def test_only_an_optional_question_can_be_skipped(tmp_path):
     store = Onboarding(tmp_path)
     with pytest.raises(SurveyError, match="needed"):
-        store.skip("resume")
-    with pytest.raises(SurveyError, match="needed"):
         store.skip("fields")
+    with pytest.raises(SurveyError, match="needed"):
+        store.skip("experiences")  # not an upload
+
+
+def test_the_resume_style_upload_can_be_skipped_for_a_standard_layout(tmp_path):
+    spec = onboarding.step("resume")
+    assert spec["optional"] is True and spec["skip_label"] == "Skip: use a standard style"
+    store = Onboarding(tmp_path)
+    store.save_file("resume", "cv.docx", DOCX)
+    view = store.skip("resume")
+    assert view["answers"]["resume"] is None
+    assert not (tmp_path / "resume.docx").exists()  # the upload it had is dropped
+    assert onboarding.next_step(ANSWERS | {"resume": None, "cover_letter": None}) is None
 
 
 def test_company_suggestions_are_kept_with_the_answers_they_came_from(tmp_path):
@@ -718,6 +832,37 @@ def test_the_selected_companies_are_the_ticked_ones(tmp_path):
          {"name": "Globex", "selected": True, "custom": True}],
     )  # fmt: skip
     assert store.selected_companies() == ["Fidelity", "Globex"]
+
+
+def test_the_company_list_is_changed_in_one_step_and_checked_as_an_answer(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("companies", [{"name": "Fidelity", "selected": True, "why": "asset manager"}])
+
+    def add(companies):
+        return [*companies, {"name": "Globex", "selected": True, "custom": True}]
+
+    view = store.update_companies(add)
+    assert [c["name"] for c in view["answers"]["companies"]] == ["Fidelity", "Globex"]
+    assert view["answers"]["companies"][0]["why"] == "asset manager"  # the rest kept
+    assert store.selected_companies() == ["Fidelity", "Globex"]
+
+
+def test_a_company_list_change_the_survey_would_refuse_saves_nothing(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("companies", [{"name": "Fidelity", "selected": True}])
+    with pytest.raises(SurveyError, match="select at least 1"):
+        store.update_companies(lambda cs: [c | {"selected": False} for c in cs])
+    with pytest.raises(SurveyError, match="job board"):
+        store.update_companies(
+            lambda cs: [*cs, {"name": "X", "careers": "https://www.linkedin.com/company/x"}]
+        )
+    assert store.selected_companies() == ["Fidelity"]
+
+
+def test_changing_the_company_list_before_it_is_answered_starts_from_none(tmp_path):
+    store = Onboarding(tmp_path)
+    store.update_companies(lambda cs: [*cs, {"name": "Globex", "selected": True}])
+    assert store.selected_companies() == ["Globex"]
 
 
 @pytest.mark.parametrize("text", ["{not json", "[]", '{"answers": []}'])
@@ -797,6 +942,19 @@ def test_a_pull_goes_through_each_company_in_turn_and_reports_each():
     assert done["companies"][0] == {
         "name": "Fidelity", "state": "done", "jobs": 3, "source": None, "message": "3 jobs",
     }  # fmt: skip
+
+
+def test_a_pull_hands_each_companys_outcome_to_on_done():
+    seen = []
+    fetch = FakeFetch({"Vanguard": RuntimeError("board is down")})
+    pull = onboarding.Pull(fetch, on_done=lambda name, outcome: seen.append((name, outcome)))
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    assert [(n, o["state"], o["message"]) for n, o in seen] == [
+        ("Fidelity", "done", "3 jobs"),
+        ("Vanguard", "failed", "board is down"),
+    ]
+    assert seen[0][1]["jobs"] == 3
 
 
 def test_one_company_failing_never_stops_the_others():
@@ -978,7 +1136,7 @@ def test_priorities_no_rank_key_measures_are_shown_as_not_used_yet(tmp_path):
     store = Onboarding(tmp_path)
     assert store.view()["unused_priorities"] == []
     order = ["culture", "pay", "benefits", "location", "growth", "balance", "mission", "stability",
-             "titles"]  # fmt: skip
+             "titles", "size"]  # fmt: skip
     view = store.answer("priorities", order)
     assert view["unused_priorities"] == []  # every priority ranks by its own key
     assert onboarding.unused_priorities({"priorities": ["pay", "someday"]}) == ["someday"]
@@ -997,3 +1155,196 @@ def test_the_survey_workplace_answer_filters_what_the_ui_ranks():
     assert prefs.workplace == frozenset({"remote", "onsite"})
     base = Prefs(workplace=frozenset({"hybrid"}))
     assert onboarding.prefs_for_answers(base, {}).workplace == {"hybrid"}  # unanswered: kept
+
+
+# --- experiences: what resumes and cover letters are written from ---
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 60
+INTERN = {"title": "ML intern, Acme Robotics", "description": "Built a grasp classifier."}
+
+
+def test_experiences_are_asked_before_the_resume_and_never_hold_a_finished_survey_open():
+    spec = onboarding.step("experiences")
+    assert spec["kind"] == "experiences" and spec["min"] == 1
+    assert spec.get("needed") is False  # added later: a finished survey stays finished
+    assert ".pdf" in spec["accept"] and ".png" in spec["accept"]
+    assert onboarding.next_step(ANSWERS | {"resume": {}, "cover_letter": None}) is None
+
+
+def test_an_experience_is_kept_with_its_title_description_and_links():
+    value = onboarding.validate(
+        "experiences",
+        [{"title": "  ML intern,  Acme Robotics ", "description": " Built it.\n\nShipped. ",
+                   "links": ["https://github.com/ada/grasp", "https://github.com/ada/grasp"]}],
+    )  # fmt: skip
+    assert value == [{"title": "ML intern, Acme Robotics", "description": "Built it.\n\nShipped.",
+                      "links": ["https://github.com/ada/grasp"], "files": []}]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ([], "at least 1"),
+        ("intern", "list"),
+        (["intern"], "title and a description"),
+        ([INTERN | {"title": " "}], "title"),
+        ([INTERN | {"description": ""}], "description"),
+        ([INTERN | {"description": "x" * (onboarding.TEXT_LIMIT + 1)}], "too long"),
+        ([INTERN | {"links": ["github.com/ada"]}], "https://"),
+        ([INTERN | {"links": "https://github.com/ada"}], "links"),
+        ([INTERN | {"links": [f"https://a.com/{n}" for n in range(11)]}], "at most 10"),
+        ([INTERN | {"files": [{"name": "x.pdf", "file": "../answers.json"}]}], "attach"),
+        ([INTERN | {"files": [{"name": "x.pdf", "file": "resume.pdf"}]}], "attach"),
+        ([INTERN | {"surprise": 1}], "unknown"),
+        ([INTERN] * (onboarding.EXPERIENCE_LIMIT + 1), "at most"),
+    ],
+)
+def test_an_experience_the_survey_cant_take_is_refused(value, problem):
+    with pytest.raises(SurveyError, match=problem):
+        onboarding.validate("experiences", value)
+
+
+def test_a_file_attached_to_an_experience_is_saved_under_its_own_name(tmp_path):
+    store = Onboarding(tmp_path)
+    attached = store.save_attachment("../My Poster.PNG", PNG)
+    assert attached["name"] == "My Poster.PNG" and attached["size"] == len(PNG)
+    assert attached["file"].startswith("attachment-") and attached["file"].endswith(".png")
+    assert (tmp_path / attached["file"]).read_bytes() == PNG
+    assert "experiences" not in store.view()["answers"]  # attached, not yet saved
+    view = store.answer("experiences", [INTERN | {"files": [attached]}])
+    assert view["answers"]["experiences"][0]["files"] == [attached]
+
+
+def test_an_attachment_is_checked_like_any_upload(tmp_path):
+    store = Onboarding(tmp_path)
+    with pytest.raises(SurveyError, match="isn't a .png"):
+        store.save_attachment("poster.png", DOCX)
+    with pytest.raises(SurveyError, match="can't be attached"):
+        store.save_attachment("tool.exe", DOCX)
+    with pytest.raises(SurveyError, match="too big"):
+        store.save_attachment("notes.txt", b"x" * (onboarding.UPLOAD_LIMIT + 1))
+    assert not tmp_path.exists() or not list(tmp_path.iterdir())
+
+
+def test_an_answer_naming_a_file_that_was_never_attached_is_refused(tmp_path):
+    store = Onboarding(tmp_path)
+    missing = {"name": "x.pdf", "file": "attachment-" + "0" * 32 + ".pdf"}
+    with pytest.raises(SurveyError, match="upload it again"):
+        store.answer("experiences", [INTERN | {"files": [missing]}])
+
+
+def test_the_size_of_an_attachment_is_read_from_the_file_not_the_page(tmp_path):
+    store = Onboarding(tmp_path)
+    attached = store.save_attachment("poster.png", PNG)
+    view = store.answer("experiences", [INTERN | {"files": [attached | {"size": 1}]}])
+    assert view["answers"]["experiences"][0]["files"][0]["size"] == len(PNG)
+
+
+def test_a_file_dropped_from_the_experiences_is_deleted_when_they_are_saved(tmp_path):
+    store = Onboarding(tmp_path)
+    kept, dropped = store.save_attachment("a.pdf", PDF), store.save_attachment("b.pdf", PDF)
+    store.answer("experiences", [INTERN | {"files": [kept, dropped]}])
+    store.answer("experiences", [INTERN | {"files": [kept]}])
+    assert (tmp_path / kept["file"]).exists() and not (tmp_path / dropped["file"]).exists()
+
+
+def test_a_refused_experiences_answer_deletes_no_attachment(tmp_path):
+    store = Onboarding(tmp_path)
+    attached = store.save_attachment("a.pdf", PDF)
+    with pytest.raises(SurveyError):
+        store.answer("experiences", [INTERN | {"title": "", "files": [attached]}])
+    assert (tmp_path / attached["file"]).exists()
+
+
+def test_an_account_can_keep_only_so_many_attached_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(onboarding, "ATTACHMENT_LIMIT", 2)
+    store = Onboarding(tmp_path)
+    store.save_attachment("a.pdf", PDF)
+    store.save_attachment("b.pdf", PDF)
+    with pytest.raises(SurveyError, match="at most 2"):
+        store.save_attachment("c.pdf", PDF)
+
+
+# --- experiences as a packet's resume sources ---
+
+
+def experienced(folder: Path) -> tuple[Onboarding, dict, dict]:
+    """A survey with a resume and two experiences, one listing a PDF and one a poster."""
+    store = Onboarding(folder)
+    store.save_file("resume", "cv.docx", DOCX)
+    paper, poster = store.save_attachment("Paper.pdf", PDF), store.save_attachment("p.png", PNG)
+    store.answer(
+        "experiences",
+        [INTERN | {"links": ["https://github.com/ada/grasp"], "files": [paper]},
+         {"title": "Robotics club lead", "description": "Ran it.", "files": [poster]}],
+    )  # fmt: skip
+    return store, paper, poster
+
+
+def test_the_experiences_and_their_files_are_copied_into_the_sources(tmp_path):
+    store, paper, poster = experienced(tmp_path / "survey")
+    dest = tmp_path / "packet" / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["experiences"] == [
+        INTERN | {"links": ["https://github.com/ada/grasp"],
+                  "files": [{"name": "Paper.pdf", "file": paper["file"]}]},
+        {"title": "Robotics club lead", "description": "Ran it.", "links": [],
+         "files": [{"name": "p.png", "file": poster["file"]}]},
+    ]  # fmt: skip
+    assert (dest / paper["file"]).read_bytes() == PDF  # named as each experience refers to it
+    assert (dest / poster["file"]).read_bytes() == PNG
+
+
+def test_an_attachment_no_saved_experience_lists_is_never_copied(tmp_path):
+    folder = tmp_path / "survey"
+    store, paper, poster = experienced(folder)
+    unsaved = store.save_attachment("draft.pdf", PDF)  # attached, experiences not saved since
+    planted = folder / ("attachment-" + "f" * 32 + ".pdf")  # put in the folder by hand
+    planted.write_bytes(PDF)
+    (tmp_path / "secret.pdf").write_bytes(PDF)
+    data = json.loads(store.path.read_text(encoding="utf-8"))  # answers.json edited by hand
+    data["answers"]["experiences"][0]["files"] += [
+        {"name": "x", "file": "../secret.pdf"},
+        {"name": "y", "file": "answers.json"},
+        {"name": "z", "file": "resume.docx"},
+    ]
+    store.path.write_text(json.dumps(data), encoding="utf-8")
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    assert sorted(p.name for p in dest.iterdir()) == sorted(
+        [paper["file"], poster["file"], "setup-answers.json", "template.docx"]
+    )
+    assert not (dest / unsaved["file"]).exists() and not (dest / planted.name).exists()
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["experiences"][0]["files"] == [{"name": "Paper.pdf", "file": paper["file"]}]
+
+
+def test_a_listed_file_deleted_since_is_left_out_of_the_sources(tmp_path):
+    folder = tmp_path / "survey"
+    store, paper, poster = experienced(folder)
+    (folder / poster["file"]).unlink()  # deleted by hand
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context["experiences"][1]["files"] == []
+    assert (dest / paper["file"]).exists() and not (dest / poster["file"]).exists()
+
+
+def test_a_survey_without_experiences_writes_the_sources_as_before(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    store.answer("titles", ["AI Engineer"])  # finished before experiences were asked
+    dest = tmp_path / "resume"
+    store.copy_sources(dest)
+    assert sorted(p.name for p in dest.iterdir()) == ["setup-answers.json", "template.docx"]
+    context = json.loads((dest / "setup-answers.json").read_text(encoding="utf-8"))
+    assert context == {"titles": ["AI Engineer"]}
+
+
+def test_the_resume_and_cover_letter_uploads_are_style_guides():
+    resume, letter = onboarding.step("resume"), onboarding.step("cover_letter")
+    for spec in (resume, letter):
+        assert "style" in spec["question"].lower() and "style guide" in spec["help"].lower()
+        assert "experiences" in spec["help"]
+    assert "write one for me" not in letter["skip_label"]

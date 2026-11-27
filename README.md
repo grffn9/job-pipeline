@@ -149,8 +149,10 @@ uv run job-pipeline probe greenhouse board=anthropic           # test one board 
 
 uv run job-pipeline list --status new          # jobs best first, with ids; filter --company/--category
 uv run job-pipeline list --max-per-company 3   # only each company's best 3
+uv run job-pipeline list --order yours         # in the order you dragged them into in the ui
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
-uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order
+uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
+uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
 uv run job-pipeline add https://example.com/jobs/1 --apply   # from a link, then build the packet
@@ -161,6 +163,7 @@ uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets wou
 uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
@@ -169,7 +172,10 @@ uv run job-pipeline ui                         # every job and command in a web 
 ```
 
 `scan`, `list`, `export`, `add`, `apply`, `ui` and `prefs build-commute` take `--prefs PATH` to use
-another prefs file; `export` also takes `--max-per-company`.
+another prefs file; `export` also takes `--max-per-company`. `list` and `export` take
+`--order rank|yours` (default `rank`; `yours` is the order you dragged the jobs into on the Jobs
+page, with jobs not placed yet first in rank order). Download my data's workbook uses your order
+once you have one.
 
 Example output:
 
@@ -226,40 +232,91 @@ browser opens your public hostname and times out, `APP_HOSTNAME` is set.
 The page has three tabs:
 
 - **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
-  Until every question is answered or skipped it is the only tab: Jobs, Runs and Download my
-  data don't show at all, since there is nothing in them yet.
+  Until every question is answered or skipped it is the only tab: Jobs, Companies and Download
+  my data don't show at all, since there is nothing in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, title fit, where, pay, effort, benefits,
   culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
   …). Click a header to sort (Title fit sorts by your job title order, Where by how well the
   place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
-  status, hide jobs your prefs filter out, and show or hide columns. Click a cell to read all of
+  status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
+  left or right, show a hidden column again or reset the columns; or drag a header onto another to
+  swap the two. The columns are kept in this browser until Reset columns puts them back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
-  similar to a better one start with ≈.
-- **Runs**: each apply run the page started, with its output as it builds.
+  similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
+  number: drop it on the top or bottom half of another row to go above or below it, or hold
+  Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
+  above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
+  sort as your order), jobs found later show above the ones you placed, and **Back to rank
+  order** forgets it.
+- **Companies**: the companies your profile picked, each with how it stands (scanned, with
+  the jobs its last scan found; no job board found; scan failed; scanning; unchecked), its
+  jobs, type and why it was suggested. Untick a company to skip it in scans and hide its jobs
+  from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
+  notes, **Add company** (it is ticked and scanned, its job board found first when none is on
+  file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
+  haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
+  applied to or moved on stay. Companies that only appear in your stored jobs (added by hand,
+  imported, or scanned from the command line) follow at the bottom as "Not on your list", where
+  you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
 
 When the profile is set up, the selected companies are scanned in the background and the matching
-postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
+postings appear in Jobs when it finishes. **Scan checked companies** on the Companies tab runs them again.
 Use **Add job** for a posting you found yourself. The table is where you track progress, as
 `job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
 reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
 it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date that can't be
-read is refused with nothing saved. Marking a job `applied` fills in today as its submitted date
-when it has none, and a `ready` job has a **Mark applied** button next to **Open** for when you
+read is refused with nothing saved.
+
+When a scan got a job wrong or didn't pull something, correct it the same way: the position,
+company, link, pay (typed as you'd write it, such as `$120,000–$150,000/year`), category, level,
+workplace, clearance, deadline, locations, countries, essays and the benefits, culture, growth,
+mission, balance and job-security scores. Fields with set answers open a dropdown, and Materials
+opens a checklist of documents, each with an "optional" tick. What the table works out from them
+(rank, where, effort, title fit, similar to, filtered out) follows the change, and a later scan
+never undoes a correction, even one you cleared. What identifies the job and what job-pipeline
+records itself stay read-only: its ID, board job ID, source, found date, variants, classifier
+reason, form read, packet and AI rule. Marking a job `applied` fills in today as its submitted date
+when it has none, and a `ready` job has a **Mark applied** button next to **Review** for when you
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.
+
+`job-pipeline update` takes the same corrections as flags, one per field the table lets you
+fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workplace`,
+`--clearance`, `--deadline`, `--materials` (`"Resume, Cover Letter (optional)"`), `--essays`,
+`--locations` (`"Boston, MA; Remote"`), `--countries` (`"US; CA"`), `--benefits`, `--culture`,
+`--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
+each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
+the same error and saves nothing, even from other flags in the same command.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
 `--optional-letters`, `--essays` and `--sources`, and the account's own database and prefs (the agent is headless: `--interactive`
-needs a terminal). The job turns `ready` when its packet is built. **Open** opens a built
-packet's apply page in a new tab and lists its files (resume, cover letter, notes, essay drafts)
-to download: it opens nothing on the computer running the server. Only `new` jobs can be built
-from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output
-is also saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is
-building.
+needs a terminal). While it builds, the job's row says what it is doing ("Reading the posting",
+"Tailoring your resume", "Writing your cover letter", …), and the job turns `ready` when its
+packet is built.
+
+When the AI needs details only you know (the questions the resume and cover letter prompts ask,
+or the stories the essay answers rest on), the build stops and the row shows **Answer
+questions**. Press it to answer them in a dialog: answer what you can and leave the rest blank,
+or skip them. The build then runs the AI again with your answers and finishes. A build waits 30
+minutes for answers, then goes on without them and says so in the review.
+
+**Review** opens a built packet over the page: what to check before you submit (notes.md's
+list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
+AI to change it in your own words ("Lead with the agents project"): it revises that document
+alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
+does, and the review shows the new version. Each revision keeps the version it replaced in the
+packet's `old-revisions/` folder: **Undo last change** puts it back (and notes the undo in
+notes.md), one change at a time; a rebuild moves those versions aside with the last packet, and
+the review's zip and Download my data leave them out. **Download for submission** downloads the pieces in
+one zip, and each piece and the packet's other files (notes, posting) download on their own. The
+review links the job's apply page; nothing opens on the computer running the server. Only `new`
+jobs can be built from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`.
+Each run's output is saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any
+packet it is building.
 
 Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
 only to `APP_HOSTNAME`), and only the page
@@ -283,9 +340,10 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
-**Download my data**, at the top of the page once the profile is set up and the account has
-anything to download, gives the signed-in account a zip of its own data:
-`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers and uploads) and
+**Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
+the profile is set up), gives the signed-in account a zip of its own data:
+`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers, uploads and company
+notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
 email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,
@@ -309,7 +367,9 @@ stay off.
 
 Because every account's runs share that login and the machine, the server runs at most
 `JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
-own account's queue and show as queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
+own account's queue and show as queued. A build waiting for the person's answers to its
+questions doesn't count: it gives its slot back meanwhile and, once answered, waits its turn
+for one again ("Waiting for a free slot"). `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
 application packets each account may start building per day; past it the page says how many
 are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
 (`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
@@ -364,19 +424,30 @@ order:
    add your own, or ask again after changing an answer it was drafted from or the number to
    ask for (the number is saved with your answers). If no AI answers,
    you can still add companies yourself.
-7. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
-8. **Cover letter**: upload a template, or skip it to have one written for you.
-9. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
-10. **Relocation**: whether you'd move for the right job.
-11. **Workplace**: remote, hybrid and/or on-site.
-12. **Experience**: internship, entry, mid, senior, or lead.
-13. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
+7. **Experiences**: jobs, internships, projects, research and anything else you'd put on a
+   resume, one card each: a title, what you did, and optional links (web links only) and files
+   that show it (documents, .pptx, .png or .jpg, up to 10 MB each, at most 10 links and 10 files
+   per experience). It starts with one card; **Add another experience** adds more (up to 25).
+   A file is uploaded when you pick it and kept beside your other uploads; one you remove is
+   deleted when you save. Your tailored resumes and cover letters are to be written from these.
+   Asked in turn, but a survey finished before it was added stays finished.
+8. **Resume style**: optionally upload a resume whose style to copy (.docx, .pdf, .doc, .odt,
+   .rtf, .md or .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and
+   tone. Skip it to use a standard layout; your resumes are then written from your experiences
+   alone, and Apply asks you to add experiences in Profile if there are none.
+9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
+   use a standard style.
+10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
+11. **Relocation**: whether you'd move for the right job.
+12. **Workplace**: remote, hybrid and/or on-site.
+13. **Experience**: internship, entry, mid, senior, or lead.
+14. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
     answer on each form (the same answers `applicant.yaml` takes).
-14. **Anything else**: free text, such as a clearance, languages or companies to avoid.
-15. **Causes**: optional free text naming the causes you want your work to serve, such as
+15. **Anything else**: free text, such as a clearance, languages or companies to avoid.
+16. **Causes**: optional free text naming the causes you want your work to serve, such as
     climate, public health or education. The survey counts as finished without it (it was added
     later, so a survey finished before it stays finished), and you can answer it any time.
-16. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
+17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, team and culture, and job title fit into your order. A priorities answer
     saved before job title fit was asked keeps its order, with job title fit last.
 
@@ -392,13 +463,22 @@ before you pick companies in Setup the page asks you to. With no job titles answ
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
-determine the supported ranking keys; the uploaded resume (and optional cover-letter template)
-become the sources for packets started from the page, together with your other Profile answers
-as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md`
-or `.txt` one is its content. Each letter follows your cover letter template. If you skipped it,
-one is drafted from your resume, fields and titles the first time a packet needs a letter, saved
-as `cover_letter.docx` beside your other uploads and shown on the summary, and used from then on
-(upload your own to replace it). An account's own `resume/` folder
+determine the supported ranking keys. Packets started from the page are built from your
+Profile, with your other answers as prompt context. Each resume is written from your experiences
+(the bundled `profile-resume` prompt): the ones that fit the posting are picked and rewritten,
+with their links and attached files as evidence. The uploaded resume is used only for style
+(layout, fonts, section order, tone and length): a `.docx` is the layout each resume keeps, and
+another format is styled after in a standard layout. A survey finished before experiences were
+asked has none, so its resumes are tailored from the uploaded resume's content instead. With the
+resume upload skipped, each resume is written from your experiences in a standard layout, with
+your name, contact and education from the Profile. Each
+cover letter is written from your experiences too (the bundled `profile-cover-letter` prompt),
+picking the two or three that best fit the job (from your resume when no experiences are saved),
+and takes only its style from your cover letter upload: its layout, tone and length, never what
+it says. If you skipped the upload, no style is drafted and no extra run is made: each letter
+uses the prompt's standard style (a `cover_letter.docx` an earlier version drafted for you is
+still followed as your style guide until you upload your own). An
+account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
 
@@ -418,8 +498,9 @@ any answer after that, or commute tiers drafted later, updates them):
   from your job titles in your order, and `rank` from your priorities: pay is `comp`, location
   and commute is `location`, benefits is `benefits`, career growth is `growth`, work-life
   balance is `balance`, team and culture is `culture`, mission and impact is `mission`, job
-  security is `stability`, job title fit is `title`, in your order, ahead of whatever the file
-  already ranks (`fde` by default). `filters.workplace` gets the ways of working you picked, so
+  security is `stability`, job title fit is `title`, company size is `size`, in your order,
+  ahead of whatever the file already ranks (`fde` by default). `company_types` gets your company
+  types in your order, and `employer_types` the kind each listed company was drafted as. `filters.workplace` gets the ways of working you picked, so
   jobs known to be only another kind are filtered out, and `mission` gets the causes you named
   (a blank answer leaves the file's own).
 - `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
@@ -550,17 +631,23 @@ check, `notes.md` and `answers.md` come out as in a full `--essays` build. Packe
 this record existed need `--rebuild --essays` once.
 
 The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
-`tailor-resume` and `cover-letter`), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
+`tailor-resume` and `cover-letter`; a packet built from the setup survey runs `profile-resume`
+while `apply.resume_prompt` is left at its default), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
 way a prompt-library MCP server finds them (Markdown files, by frontmatter `name` or file name,
 spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
-when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with an
-uploaded resume, its uploads are used instead (see the setup survey above). The run says which
-source it used, and so does each packet's `notes.md`. A `cover_letter_template.<ext>` among the
-sources is the template every cover letter follows.
+when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
+experiences or an uploaded resume, its uploads and answers are used instead (see the setup
+survey above). The run says which source it used, and so does each packet's `notes.md`. A
+`cover_letter_template.<ext>` among the sources is the template every cover letter follows. A packet built from the setup survey writes
+its letter with the `profile-cover-letter` prompt instead, from the experiences in its
+`setup-answers.json`, and reads that file as a style guide only (the run's line and `notes.md` call it the cover letter style); a letter prompt you name in
+`apply.letter_prompt` still wins. That packet's essay answers (`--essays`) come from the same
+prompt's questions mode, drawing a different experience for each question where it can, or from the
+resume when no experiences are saved.
 
 How the agent runs (`--llm claude` by default, or `copilot`, experimental):
 
@@ -604,8 +691,8 @@ limits back it up:
   `--interactive` sessions (you approve what runs) or for Copilot.
 
 Review each packet before you send it. Word's PDF export can hang when run unattended: the
-check gives up after 2 minutes, but a hidden `WINWORD.EXE` it leaves isn't ended with it, so end
-it in Task Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
+check gives up after 2 minutes and ends the hidden Word it started (a Word you already had open
+is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan.
 
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
@@ -747,6 +834,8 @@ filters:
   workplace: [remote, hybrid]   # drop jobs known to be only other ways of working (empty: no filter)
 rank: [location, fde, comp, effort]   # default: [fde]
 titles: [Research Engineer, AI Engineer]   # job titles you want, most wanted first (for `title`)
+company_types: [startup, midsize, large]   # kinds of company you want, most first (for `size`)
+employer_types: {Acme AI: startup, Fidelity: large}   # each employer's kind of company
 comp_band: 10000           # pay in the same $10K band counts as equal
 mission: climate and clean energy; public health   # causes the mission rank key judges against
 apply:                     # prompts `job-pipeline apply` runs, by name (these are the defaults)
@@ -815,6 +904,12 @@ kept.
   survey's titles) and the first title whose every word is in the posting's title, in any
   order ("Engineer, Machine Learning" fits Machine Learning Engineer), whichever you want
   more. With no `titles`, every job ties and the next key decides.
+- `size`: jobs at the kind of company you want more first, in the order of `company_types`
+  (any of `large`, `midsize`, `growth` for scale-ups, `startup`, `small` and `public` for
+  government, nonprofits and universities). `employer_types` gives each employer's kind; the
+  survey fills both from your company types and the kind the AI drafted each company as. A
+  company of a kind left out of `company_types` ranks last; one with no kind (a company you
+  typed in) ranks in the middle, not last. With no `company_types`, every job ties.
 
 Changing prefs re-orders `list` and `export` straight away, without a rescan. Filters apply
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes

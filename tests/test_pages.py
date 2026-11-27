@@ -105,6 +105,46 @@ def test_an_exporter_that_writes_no_readable_pdf_fails(tmp_path):
         pages.count(docx(tmp_path), {"Junk": junk})
 
 
+def test_render_keeps_the_pdf_it_rendered_where_it_is_asked_to(tmp_path):
+    src, seen = docx(tmp_path), []
+    keep = tmp_path / "cache" / "resume.pdf"
+    keep.parent.mkdir()
+    rendered = pages.render(src, keep, {"Missing": unavailable, "Fake": fake(2, seen)})
+    assert (rendered.pages, rendered.by) == (2, "Fake")
+    assert pages.pdf_pages(keep) == 2
+    ((copy, _, out),) = seen
+    assert not copy.exists() and not out.exists()  # rendered in a temp folder, then kept
+    assert sorted(p.name for p in src.parent.iterdir()) == ["1_Acme_Resume.docx"]
+
+
+def test_render_keeps_nothing_when_no_exporter_renders_it(tmp_path):
+    keep = tmp_path / "resume.pdf"
+    with pytest.raises(pages.Unavailable):
+        pages.render(docx(tmp_path), keep, {})
+    with pytest.raises(pages.ExportError):
+        pages.render(docx(tmp_path), keep, {"Broken": failing("crashed")})
+    assert not keep.exists()
+
+
+def test_available_says_whether_any_exporter_is_installed(monkeypatch):
+    assert pages.available({}) is False
+    assert pages.available({"Fake": fake(1)}) is True  # an exporter with no check is installed
+    monkeypatch.setattr(pages, "_soffice", lambda: None)
+    monkeypatch.setattr(pages, "WINDOWS", False)
+    real = {"LibreOffice": pages.libreoffice, "Word": pages.word}
+    assert pages.available(real) is False
+    monkeypatch.setattr(pages, "_soffice", lambda: "/usr/bin/soffice")
+    assert pages.available(real) is True
+    monkeypatch.setattr(pages, "_soffice", lambda: None)
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+    assert pages.available(real) is True
+
+
+def test_available_uses_the_installed_exporters_by_default():
+    assert pages.available() is False  # conftest's no_real_exporters leaves none
+
+
 def test_the_real_exporters_are_libreoffice_then_word(monkeypatch):
     monkeypatch.undo()  # conftest's no_real_exporters
     assert pages.EXPORTERS == {"LibreOffice": pages.libreoffice, "Word": pages.word}
@@ -195,3 +235,76 @@ def test_word_exports_through_a_fixed_script_with_the_paths_in_the_environment(
     assert kw["env"]["JOB_PIPELINE_DOCX"] == str(src)
     assert kw["env"]["JOB_PIPELINE_PDF"] == str(pdf)
     assert kw["timeout"] == pages.EXPORT_WAIT
+
+
+@pytest.fixture
+def word_run(tmp_path, monkeypatch):
+    """Fake subprocess.run for pages.word: the first call is the PowerShell script, which
+    writes `pid` to its pid file (if not None) and then does `outcome`; later calls are
+    taskkill's. Returns every argv run."""
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+    calls: list[list[str]] = []
+
+    def install(pid=None, outcome="timeout", taskkill=None):
+        def run(argv, **kw):
+            calls.append(argv)
+            if len(calls) > 1:
+                if taskkill:
+                    raise taskkill
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if pid is not None:
+                Path(kw["env"]["JOB_PIPELINE_PIDFILE"]).write_text(pid)
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            return subprocess.CompletedProcess(argv, outcome, "", "boom")
+
+        monkeypatch.setattr(pages.subprocess, "run", run)
+        return calls
+
+    return install
+
+
+def test_word_script_records_the_pid_of_the_word_it_started(tmp_path, monkeypatch, ran):
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+    pages.word(tmp_path / "doc.docx", tmp_path)
+    ((_, kw),) = ran
+    assert Path(kw["env"]["JOB_PIPELINE_PIDFILE"]).parent == tmp_path
+    assert "JOB_PIPELINE_PIDFILE" in pages.WORD_SCRIPT
+
+
+def test_word_that_times_out_ends_the_word_it_started(tmp_path, word_run):
+    calls = word_run(pid="4242")
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert calls[1:] == [["taskkill", "/PID", "4242", "/F", "/FI", "IMAGENAME eq WINWORD.EXE"]]
+
+
+def test_word_that_times_out_before_writing_a_pid_ends_nothing(tmp_path, word_run):
+    calls = word_run(pid=None)
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("pid", ["", "0", "-5", "not a pid"])
+def test_word_timeout_with_an_unusable_pid_ends_nothing(tmp_path, word_run, pid):
+    calls = word_run(pid=pid)
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", [OSError("no taskkill"), subprocess.TimeoutExpired("x", 30)])
+def test_word_timeout_still_reports_when_taskkill_fails(tmp_path, word_run, failure):
+    word_run(pid="4242", taskkill=failure)
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+
+
+def test_word_that_fails_without_timing_out_ends_nothing(tmp_path, word_run):
+    calls = word_run(pid="4242", outcome=1)
+    with pytest.raises(pages.ExportError, match="exited with code 1"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert len(calls) == 1

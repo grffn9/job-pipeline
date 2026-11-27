@@ -14,21 +14,34 @@
   <header class="top">
     <span class="brand">job-pipeline</span>
     <nav class="tabs" role="tablist" aria-label="Views">
-      <!-- Jobs and Runs stay hidden until the profile is set up: onboarding.js shows them. -->
-      <button type="button" role="tab" id="tab-btn-setup" data-tab="setup" aria-selected="true">
-        Profile <span class="count" id="setup-count"></span>
-      </button>
+      <!-- Hidden until the profile is set up: onboarding.js shows them (app.js lockTabs). -->
       <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false" hidden>
         Jobs <span class="count" id="jobs-count"></span>
       </button>
-      <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false" hidden>
-        Runs <span class="count" id="runs-count"></span>
+      <button type="button" role="tab" id="tab-btn-companies" data-tab="companies" aria-selected="false" hidden>
+        Companies <span class="count" id="companies-count"></span>
       </button>
     </nav>
-    <span class="db" id="signed-in-email"></span>
-    <!-- Shown once the profile is set up and there is data to download (app.js showDownload). -->
-    <a class="db" id="download-data" href="/api/export" download hidden>Download my data</a>
-    <a class="db" href="/cdn-cgi/access/logout">Sign out</a>
+    <!-- The account menu: a default profile picture that opens Profile, Data and Sign out. -->
+    <div class="account" id="account">
+      <button type="button" class="avatar" id="account-button" aria-haspopup="menu"
+              aria-expanded="false" aria-controls="account-menu" aria-label="Account menu">
+        <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true" focusable="false">
+          <circle cx="16" cy="16" r="16" class="avatar-bg"/>
+          <circle cx="16" cy="12.5" r="5.5" class="avatar-fg"/>
+          <path d="M6 27.5c1.6-5.2 5.4-8 10-8s8.4 2.8 10 8a16 16 0 0 1-20 0z" class="avatar-fg"/>
+        </svg>
+      </button>
+      <div class="account-menu" id="account-menu" role="menu" aria-labelledby="account-button" hidden>
+        <p class="account-email" id="signed-in-email" role="none"></p>
+        <button type="button" role="menuitem" id="menu-profile" data-tab="setup" aria-current="page">
+          Profile <span class="count" id="setup-count"></span>
+        </button>
+        <!-- Hidden until the profile is set up, like Jobs and Companies. -->
+        <button type="button" role="menuitem" id="menu-data" data-tab="data" hidden>Data</button>
+        <a role="menuitem" id="menu-sign-out" href="/cdn-cgi/access/logout">Sign out</a>
+      </div>
+    </div>
   </header>
 
   <div class="banner" id="banner" role="alert" hidden>
@@ -37,7 +50,7 @@
   </div>
 
   <main>
-    <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="tab-btn-setup">
+    <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="menu-profile">
       <div class="survey" id="survey">
         <div class="survey-progress" id="survey-progress">
           <div class="survey-bar" role="progressbar" aria-label="Setup progress" id="survey-bar"
@@ -69,17 +82,9 @@
         <div class="chips" id="status-chips" role="group" aria-label="Status"></div>
         <label class="toggle" id="show-filtered-toggle" hidden><input type="checkbox" id="show-filtered"> <span id="show-filtered-text">Show jobs your preferences rule out</span></label>
         <span class="spacer"></span>
-        <details class="menu" id="columns-menu">
-          <summary>Columns</summary>
-          <div class="menu-body">
-            <div class="menu-actions">
-              <button type="button" id="columns-all">Show all</button>
-              <button type="button" id="columns-reset">Reset</button>
-            </div>
-            <div id="column-toggles"></div>
-          </div>
-        </details>
-        <button type="button" id="scan-selected">Scan selected companies</button>
+        <!-- Shown once rows have been moved into your own order (app.js renderStatus). -->
+        <button type="button" id="order-reset" hidden
+                title="Forget the order you moved the rows into and show them best first">Back to rank order</button>
         <button type="button" id="add-job">Add job</button>
         <button type="button" id="refresh">Refresh</button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
@@ -91,6 +96,8 @@
         <span class="fx">fx</span>
         <span class="cell-value" id="cell-value"></span>
       </div>
+      <!-- A column header's right-click menu: hide or move it, show hidden columns (app.js openColumnMenu). -->
+      <div class="column-menu" id="column-menu" role="menu" hidden></div>
       <div class="grid-wrap" id="grid-wrap" tabindex="0" aria-label="Jobs table">
         <table class="grid" id="grid">
           <thead></thead>
@@ -102,12 +109,60 @@
       </footer>
     </section>
 
-    <section class="tab" id="tab-runs" role="tabpanel" aria-labelledby="tab-btn-runs" hidden>
-      <div class="runs" id="run-list"></div>
+    <section class="tab" id="tab-companies" role="tabpanel" aria-labelledby="tab-btn-companies" hidden>
+      <div class="toolbar">
+        <input type="search" id="company-search" placeholder="Filter companies…" aria-label="Filter companies">
+        <form class="company-add" id="company-add-form">
+          <input id="company-add-name" name="name" required maxlength="100" placeholder="Company name"
+                 aria-label="Company to add" autocomplete="organization">
+          <input id="company-add-careers" name="careers" type="url" maxlength="200"
+                 placeholder="Careers page (optional)" aria-label="Its careers page">
+          <button type="submit" class="primary" id="company-add">Add company</button>
+        </form>
+        <span class="spacer"></span>
+        <button type="button" id="scan-selected">Scan checked companies</button>
+        <button type="button" id="companies-refresh">Refresh</button>
+      </div>
+      <p class="company-help muted small">
+        Untick a company to skip it in scans and hide its jobs from Jobs; tick it again to bring
+        them back. Remove takes it off your list for good, with its jobs you haven't acted on.
+      </p>
+      <div class="grid-wrap" aria-label="Companies table">
+        <table class="grid companies-grid" id="company-grid">
+          <thead>
+            <tr class="heads">
+              <th class="center">Checked</th>
+              <th>Company</th>
+              <th>Status</th>
+              <th class="num">Jobs</th>
+              <th>Type</th>
+              <th>Why</th>
+              <th>Notes</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="company-list"></tbody>
+        </table>
+      </div>
+      <footer class="statusbar">
+        <span id="companies-status"></span>
+      </footer>
+    </section>
+
+    <section class="tab" id="tab-data" role="tabpanel" aria-labelledby="menu-data" hidden>
+      <div class="data-page">
+        <h2>Your data</h2>
+        <p class="muted">Download a zip of everything this account keeps: your jobs as a
+          spreadsheet, your profile answers and uploads, and every application packet's files.</p>
+        <!-- Shown once the account has something to put in the zip (app.js showDownload). -->
+        <a class="button primary" id="download-data" href="/api/export" download hidden>Download my data</a>
+        <p class="muted" id="no-data" hidden>There's nothing to download yet.</p>
+      </div>
     </section>
   </main>
 
-  <div class="toast" id="toast" role="status" hidden></div>
+  <!-- A popover, so it shows over an open dialog too (app.js toast). -->
+  <div class="toast" id="toast" role="status" popover="manual" hidden></div>
   <div class="col-help-pop" id="col-help" role="dialog" aria-labelledby="col-help-title" hidden>
     <strong id="col-help-title"></strong>
     <p id="col-help-text"></p>
@@ -129,16 +184,59 @@
       </div>
     </form>
   </dialog>
-  <dialog id="packet-dialog" aria-labelledby="packet-title">
-    <div class="packet">
-      <h2 id="packet-title"></h2>
-      <p><a id="packet-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a></p>
-      <p class="muted">Download the packet's files, review them, then submit the application yourself.</p>
-      <ul class="packet-files" id="packet-files"></ul>
-      <p class="muted" id="packet-empty" hidden>The packet folder has no files yet.</p>
+  <!-- The questions a run's AI asks, opened from its row's Answer questions (app.js). -->
+  <dialog id="questions-dialog" aria-labelledby="questions-title">
+    <form id="questions-form" class="questions" method="dialog">
+      <h2 id="questions-title"></h2>
+      <p class="muted">The AI needs a few details only you know to write this well. Answer what
+        you can and leave the rest blank: it won't make anything up.</p>
+      <ol class="question-list" id="questions-list"></ol>
+      <p class="survey-error" id="questions-error" role="alert" hidden></p>
       <div class="dialog-actions">
-        <button type="button" id="packet-close">Close</button>
+        <button type="button" id="questions-later">Later</button>
+        <button type="button" id="questions-skip">Skip the questions</button>
+        <button type="submit" class="primary" id="questions-send">Send answers</button>
       </div>
+    </form>
+  </dialog>
+  <!-- A built packet to read, change with the AI and download (app.js openReview). -->
+  <dialog id="review-dialog" class="review-dialog" aria-labelledby="review-title">
+    <div class="review">
+      <header class="review-head">
+        <h2 id="review-title"></h2>
+        <a id="review-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a>
+        <button type="button" class="review-x" id="review-close" aria-label="Close the review">×</button>
+      </header>
+      <section class="review-checks" id="review-checks-box" aria-labelledby="review-checks-title" hidden>
+        <h3 id="review-checks-title">Check before you submit</h3>
+        <ul id="review-checks"></ul>
+      </section>
+      <nav class="review-tabs" id="review-tabs" role="tablist" aria-label="Packet documents"></nav>
+      <div class="review-main">
+        <article class="review-preview" id="review-preview" aria-label="Preview" tabindex="0"></article>
+        <aside class="review-side">
+          <a id="review-file" class="review-file" hidden>Download</a>
+          <a id="review-pdf" class="review-file" hidden>Download PDF</a>
+          <p class="review-note muted" id="review-pdf-note" role="status" hidden></p>
+          <button type="button" id="review-undo" class="review-undo" hidden>Undo last change</button>
+          <p class="review-busy" id="review-busy" role="status" hidden></p>
+          <form id="review-form" class="review-form">
+            <label for="review-request" id="review-request-label">Ask the AI to change it</label>
+            <textarea id="review-request" rows="5" maxlength="2000"
+                      placeholder="e.g. Lead with the agents project and cut the summary to two lines"></textarea>
+            <p class="survey-error" id="review-error" role="alert" hidden></p>
+            <button type="submit" id="review-revise">Revise with AI</button>
+          </form>
+        </aside>
+      </div>
+      <footer class="dialog-actions review-actions">
+        <button type="button" id="review-done">Close</button>
+        <button type="button" id="review-applied">Mark applied</button>
+        <label class="review-with-pdfs" id="review-with-pdfs-label" hidden>
+          <input type="checkbox" id="review-with-pdfs" checked> Include PDFs
+        </label>
+        <a class="button primary" id="review-zip" download>Download for submission</a>
+      </footer>
     </div>
   </dialog>
   </div>

@@ -103,7 +103,7 @@ To change membership, update both the Access policy and `ALLOWED_EMAILS`, then r
 
 Taking someone out of `ALLOWED_EMAILS` only stops them signing in: their jobs, resume, survey
 answers and packets stay in their account folder. Each person can take a copy first with
-**Download my data** at the top of the page (a zip of their jobs as a spreadsheet, survey
+**Download my data** on the Data page, in the profile picture's menu at the top right (a zip of their jobs as a spreadsheet, survey
 answers, uploads and packets). Once they are out of `ALLOWED_EMAILS` and `app` has restarted,
 delete their folder:
 
@@ -120,7 +120,8 @@ classifier and the survey's drafts: comma-separated emails, or `*` for everyone 
 is the compose file's default. Everyone's AI use then counts against that one login's plan. To
 limit it, set a list in `.env`; anyone not on it scans with the regex prefilter only and can't
 start Apply. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
-once across every account; the rest wait, queued. `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
+once across every account; the rest wait, queued (a build waiting for its questions' answers
+gives its slot back meanwhile). `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
 account's application packets per day (unset: no cap). Every run's start, end, account and exit
 code are appended to `/data/runs/ai-usage.jsonl`.
 

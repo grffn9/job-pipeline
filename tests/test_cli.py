@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, llm, onboarding, router
+from job_pipeline import cli, edits, llm, onboarding, router
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
 from job_pipeline.match import Target
@@ -637,6 +637,61 @@ def test_export_follows_rank_order_with_the_new_columns(tmp_path):
     assert ws.cell(2, 2).value == "Forward Deployed Engineer"  # no prefs: FDE first
 
 
+def test_list_and_export_support_rank_and_yours_order(tmp_path, capsys):
+    path, ids = make_ranked_db(tmp_path)
+    prefs = write_prefs(tmp_path, NEAR_HOME)
+    # Rank order with NEAR_HOME: acme/1, zeta/1, acme/2, acme/3
+    expected_rank = [
+        ids["https://acme/1"],
+        ids["https://zeta/1"],
+        ids["https://acme/2"],
+        ids["https://acme/3"],
+    ]
+    base = ["--db", str(path), "--prefs", str(prefs)]
+    capsys.readouterr()
+
+    # Without a dragged order, --order yours matches rank order.
+    assert cli.main(["list", *base, "--order", "yours"]) == 0
+    assert [int(line.split()[0]) for line in listed(capsys.readouterr().out)] == expected_rank
+
+    with JobDB(path) as db:
+        # Place acme/2 first, acme/1 second; leave zeta/1 and acme/3 unplaced so acme/3 prints
+        # ahead of acme/2 while still showing "similar to" the better-ranked acme/2.
+        db.set_order([ids["https://acme/2"], ids["https://acme/1"]])
+
+    assert cli.main(["list", *base]) == 0
+    default_lines = listed(capsys.readouterr().out)
+    assert [int(line.split()[0]) for line in default_lines] == expected_rank
+
+    assert cli.main(["list", *base, "--order", "rank"]) == 0
+    assert listed(capsys.readouterr().out) == default_lines
+
+    assert cli.main(["list", *base, "--order", "yours"]) == 0
+    yours_lines = listed(capsys.readouterr().out)
+    expected_yours = [
+        ids["https://zeta/1"],  # unplaced, best rank
+        ids["https://acme/3"],  # unplaced, next rank
+        ids["https://acme/2"],  # position 1
+        ids["https://acme/1"],  # position 2
+    ]
+    assert [int(line.split()[0]) for line in yours_lines] == expected_yours
+    acme3_line = next(line for line in yours_lines if "https://acme/3" in line)
+    assert acme3_line.endswith(f"· similar to #{ids['https://acme/2']}")
+
+    out_rank = tmp_path / "rank.csv"
+    assert cli.main(["export", str(out_rank), *base]) == 0
+    with open(out_rank, encoding="utf-8-sig", newline="") as f:
+        rank_urls = [r["Link to Application"] for r in csv.DictReader(f)]
+    by_id = {v: k for k, v in ids.items()}
+    assert rank_urls == [by_id[i] for i in expected_rank]
+
+    out_yours = tmp_path / "yours.csv"
+    assert cli.main(["export", str(out_yours), *base, "--order", "yours"]) == 0
+    with open(out_yours, encoding="utf-8-sig", newline="") as f:
+        yours_urls = [r["Link to Application"] for r in csv.DictReader(f)]
+    assert yours_urls == [by_id[i] for i in expected_yours]
+
+
 TIERS = '{"A": ["Arden, ME", "Ashford, ME"], "B": ["Portsmouth, NH"], "C": []}'
 
 
@@ -722,7 +777,7 @@ def survey_in(folder):
     store.answer("personal", SURVEY_BASICS)
     store.answer("links", {"github": "https://github.com/ada"})
     store.answer("priorities", ["pay", "location", "benefits", "growth", "balance", "mission",
-                                "stability", "culture", "titles"])  # fmt: skip
+                                "stability", "culture", "titles", "size"])  # fmt: skip
     return store
 
 
@@ -738,6 +793,7 @@ def test_from_survey_writes_prefs_and_the_applicant_profile(tmp_path, capsys):
     assert load_prefs(tmp_path / "prefs.yaml").rank == (
         "comp", "location", "benefits", "growth", "balance", "mission", "stability", "culture",
         "title",
+        "size",
         "fde",
     )  # fmt: skip
     assert "github: https://github.com/ada" in (tmp_path / "applicant.yaml").read_text("utf-8")
@@ -902,6 +958,78 @@ def test_apply_needs_ids_or_top_and_refuses_unknown_ids(applying, capsys):
     assert applying.built == []
     with JobDB(applying.db) as db:
         assert {r["status"] for r in db.list()} == {"new"}
+
+
+def test_apply_with_progress_reports_each_jobs_result_into_that_folder(applying):
+    from job_pipeline import apply, progress
+
+    folder = applying.tmp / "run1"
+    with JobDB(applying.db) as db:
+        ids = sorted(r["id"] for r in db.list())
+    applying.results[ids[1]] = apply.Outcome(ids[1], "failed", message="no agent")
+    assert run_apply(applying, *map(str, ids), "--progress", str(folder)) == 1
+    given = applying.built[0].opts.progress
+    assert isinstance(given, progress.FileProgress) and given.folder == folder
+    assert progress.read(folder)["results"] == {
+        str(ids[0]): {"state": "built", "message": ""},
+        str(ids[1]): {"state": "failed", "message": "no agent"},
+    }
+
+
+def test_apply_from_the_terminal_reports_no_progress(applying):
+    assert run_apply(applying, "1") == 0
+    assert applying.built[0].opts.progress is None
+
+
+@pytest.fixture
+def revising(applying, monkeypatch):
+    """applying's setup with apply.revise faked: it records what it was given and returns
+    applying.results[id], else a revised Outcome."""
+    from job_pipeline import apply
+
+    applying.revised = []
+
+    def fake_revise(db, row, piece, request, **kw):
+        applying.revised.append(SimpleNamespace(row=row, piece=piece, request=request, **kw))
+        return applying.results.get(row["id"]) or apply.Outcome(row["id"], "revised", "p")
+
+    monkeypatch.setattr(apply, "revise", fake_revise)
+    return applying
+
+
+def run_revise(ns, *argv):
+    return cli.main(
+        ["revise", *argv, "--db", str(ns.db), "--sources", str(ns.tmp / "sources.yaml")]
+    )
+
+
+def test_revise_changes_one_piece_of_a_packet_as_asked(revising, capsys):
+    from job_pipeline import progress
+
+    folder = revising.tmp / "run2"
+    argv = ["1", "letter", "--request", "Warmer opening", "--progress", str(folder)]
+    assert run_revise(revising, *argv) == 0
+    (call,) = revising.revised
+    assert (call.row["id"], call.piece, call.request) == (1, "letter", "Warmer opening")
+    assert call.opts.agent.name == "claude" and call.opts.progress.folder == folder
+    assert "Revised the cover letter of #1" in capsys.readouterr().out
+    assert progress.read(folder)["results"] == {"1": {"state": "revised", "message": ""}}
+
+
+def test_revise_says_why_it_failed(revising, capsys):
+    from job_pipeline import apply
+
+    revising.results[1] = apply.Outcome(1, "failed", message="the agent didn't save it")
+    assert run_revise(revising, "1", "resume", "--request", "Shorter") == 1
+    assert "the agent didn't save it" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        run_revise(revising, "1", "photo", "--request", "Shorter")
+    assert run_revise(revising, "999", "resume", "--request", "Shorter") == 1
+
+
+def test_a_revision_request_that_looks_like_a_flag_is_still_the_request(revising):
+    assert run_revise(revising, "1", "resume", "--request=--db other.db, and shorter") == 0
+    assert revising.revised[0].request == "--db other.db, and shorter"
 
 
 def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
@@ -1101,30 +1229,41 @@ def test_apply_builds_from_the_setup_survey_when_there_is_no_resume_folder(
     out = capsys.readouterr().out
     assert apply.sources_line(applying.tmp / "nope", store) + "\n" in out
     assert "Resume sources: your Setup resume, My CV.docx (as the layout)" in out
+    assert "Resume prompt: profile-resume — bundled (" in out  # written from the experiences
     assert applying.built[0].survey.folder == store.folder
 
     assert run_apply(applying, "2", "--dry-run") == 0
     assert "Resume sources: your Setup resume, My CV.docx" in capsys.readouterr().out
 
 
-def test_apply_with_a_survey_but_no_resume_anywhere_asks_for_one_in_setup(
+def test_apply_with_neither_a_resume_nor_experiences_says_what_to_add_in_profile(
     applying, monkeypatch, capsys
 ):
     from job_pipeline.onboarding import Onboarding
 
     monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
-    Onboarding(applying.tmp / "survey").skip("cover_letter")  # answers, no resume
+    Onboarding(applying.tmp / "survey").skip("resume")  # answers, no resume or experiences
     monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(applying.tmp / "survey"))
     assert run_apply(applying, "1") == 2
-    assert "error: no resume to build from: upload one in Setup" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert (
+        "error: nothing to write your resume from: add your experiences in Profile "
+        f"(or upload a resume there, or add your files to {applying.tmp / 'nope'})"
+    ) in out
     assert applying.built == []
+    assert run_apply(applying, "1", "--dry-run") == 2
+    assert "Nothing to write your resume from: add your experiences in Profile" in (
+        capsys.readouterr().out
+    )
 
 
 def test_apply_your_own_resume_folder_wins_over_the_survey(applying, monkeypatch, capsys):
     store = setup_survey(applying.tmp / "survey")
     monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
     assert run_apply(applying, "1") == 0
-    assert f"Resume sources: {applying.tmp / 'resume'}\n" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"Resume sources: {applying.tmp / 'resume'}\n" in out
+    assert "Resume prompt: tailor-resume — bundled (" in out
     assert applying.built[0].survey is None
 
 
@@ -1179,6 +1318,27 @@ def test_apply_summary_line_counts_what_to_review_instead_of_listing_it():
     assert line([], drafted=1) == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE (1 essay answer)"
     both = line([], ["2_Zeta_FDE_Resume.docx", "2_Zeta_FDE_Cover_Letter.docx"], drafted=2)
     assert both == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE (cover letter, 2 essay answers)"
+
+
+def test_apply_dry_run_names_the_profile_letter_prompt_for_survey_sources(
+    applying, monkeypatch, capsys
+):
+    import shutil
+    import zipfile
+
+    from job_pipeline import apply
+
+    shutil.rmtree(applying.tmp / "resume")  # no resume folder: the survey's upload instead
+    docx = applying.tmp / "cv.docx"
+    with zipfile.ZipFile(docx, "w") as z:
+        z.writestr("word/document.xml", "<w:document/>")
+    store = onboarding.Onboarding(applying.tmp / "survey")
+    store.save_file("resume", "My CV.docx", docx.read_bytes())
+    monkeypatch.setenv(apply.SURVEY_VAR, str(store.folder))
+    assert run_apply(applying, "1", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "Letter prompt: profile-cover-letter — bundled (" in out
+    assert "Resume sources: your Setup resume, My CV.docx" in out
 
 
 def test_apply_dry_run_says_whether_an_optional_letter_is_written(applying, capsys):
@@ -1862,7 +2022,7 @@ def test_apply_for_an_account_without_a_resume_builds_nothing(applying, capsys):
     sources = str(applying.tmp / "sources.yaml")
     assert cli.main(["apply", "1", "--account", "pat@example.com", "--sources", sources]) == 2
     out = capsys.readouterr().out
-    assert "no resume to build from: upload one in Setup" in out
+    assert "nothing to write your resume from: add your experiences in Profile" in out
     assert applying.built == []
 
 
@@ -1896,3 +2056,64 @@ def test_secret_key_prints_a_new_key_for_own_ai_keys(capsys):
     accounts.Credential(Path("."), key)  # a valid secret
     assert cli.main(["secret-key"]) == 0
     assert capsys.readouterr().out.strip() != key
+
+
+# --- update: correcting what a scan got wrong ---
+
+
+def test_update_corrects_scanned_fields(tmp_path):
+    path = make_db(tmp_path)
+    argv = [
+        "--title", "Applied ML Engineer",
+        "--company", "Acme Labs",
+        "--url", "https://acme.example/jobs/9",
+        "--pay", "$120k-$150k/year",
+        "--materials", "Resume, Cover Letter (optional)",
+        "--deadline", "2026-12-01",
+        "--workplace", "remote",
+        "--locations", "Boston, MA; Remote",
+        "--countries", "us; ca",
+        "--mission", "4",
+        "--balance", "-1",
+        "--culture", "",
+        "--learned-via", "a friend",
+    ]  # fmt: skip
+    assert update(path, 1, *argv) == 0
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert row["title"] == "Applied ML Engineer"
+    assert row["company"] == "Acme Labs"
+    assert row["url"] == "https://acme.example/jobs/9"
+    assert row["pay"]["basis"] == "manual" and row["pay"]["min"] == 120000
+    assert row["materials"] == "Resume, Cover Letter (optional)"
+    assert row["deadline"] == "2026-12-01"
+    assert row["workplace"] == "remote"
+    assert row["locations"] == ["Boston, MA", "Remote"]
+    assert row["countries"] == ["US", "CA"]
+    assert row["mission"] == 4 and row["balance"] == -1
+    assert row["learned_via"] == "a friend"
+    assert {"title", "company", "pay", "mission"} <= set(row["edited"])
+
+
+def test_update_prints_the_edit_error_and_saves_nothing(tmp_path, capsys):
+    path = make_db(tmp_path)
+    capsys.readouterr()
+    assert update(path, 1, "--status", "applied", "--mission", "9") == 2
+    out = capsys.readouterr().out
+    assert "Mission must be from 0 to 5, not 9" in out
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert row["status"] == "new" and row["mission"] == 0
+
+    assert update(path, 1, "--title", "  ") == 2
+    assert "Title can't be blank" in capsys.readouterr().out
+    assert update(path, 1, "--deadline", "someday") == 2
+    assert "Not a date for deadline" in capsys.readouterr().out
+
+
+def test_update_help_lists_the_correction_flags(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["update", "--help"])
+    help_text = capsys.readouterr().out
+    for key in edits.FIELDS:
+        assert "--" + key.replace("_", "-") in help_text
