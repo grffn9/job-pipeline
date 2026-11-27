@@ -195,3 +195,76 @@ def test_word_exports_through_a_fixed_script_with_the_paths_in_the_environment(
     assert kw["env"]["JOB_PIPELINE_DOCX"] == str(src)
     assert kw["env"]["JOB_PIPELINE_PDF"] == str(pdf)
     assert kw["timeout"] == pages.EXPORT_WAIT
+
+
+@pytest.fixture
+def word_run(tmp_path, monkeypatch):
+    """Fake subprocess.run for pages.word: the first call is the PowerShell script, which
+    writes `pid` to its pid file (if not None) and then does `outcome`; later calls are
+    taskkill's. Returns every argv run."""
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+    calls: list[list[str]] = []
+
+    def install(pid=None, outcome="timeout", taskkill=None):
+        def run(argv, **kw):
+            calls.append(argv)
+            if len(calls) > 1:
+                if taskkill:
+                    raise taskkill
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if pid is not None:
+                Path(kw["env"]["JOB_PIPELINE_PIDFILE"]).write_text(pid)
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            return subprocess.CompletedProcess(argv, outcome, "", "boom")
+
+        monkeypatch.setattr(pages.subprocess, "run", run)
+        return calls
+
+    return install
+
+
+def test_word_script_records_the_pid_of_the_word_it_started(tmp_path, monkeypatch, ran):
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+    pages.word(tmp_path / "doc.docx", tmp_path)
+    ((_, kw),) = ran
+    assert Path(kw["env"]["JOB_PIPELINE_PIDFILE"]).parent == tmp_path
+    assert "JOB_PIPELINE_PIDFILE" in pages.WORD_SCRIPT
+
+
+def test_word_that_times_out_ends_the_word_it_started(tmp_path, word_run):
+    calls = word_run(pid="4242")
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert calls[1:] == [["taskkill", "/PID", "4242", "/F", "/FI", "IMAGENAME eq WINWORD.EXE"]]
+
+
+def test_word_that_times_out_before_writing_a_pid_ends_nothing(tmp_path, word_run):
+    calls = word_run(pid=None)
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("pid", ["", "0", "-5", "not a pid"])
+def test_word_timeout_with_an_unusable_pid_ends_nothing(tmp_path, word_run, pid):
+    calls = word_run(pid=pid)
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", [OSError("no taskkill"), subprocess.TimeoutExpired("x", 30)])
+def test_word_timeout_still_reports_when_taskkill_fails(tmp_path, word_run, failure):
+    word_run(pid="4242", taskkill=failure)
+    with pytest.raises(pages.ExportError, match="didn't finish"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+
+
+def test_word_that_fails_without_timing_out_ends_nothing(tmp_path, word_run):
+    calls = word_run(pid="4242", outcome=1)
+    with pytest.raises(pages.ExportError, match="exited with code 1"):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert len(calls) == 1

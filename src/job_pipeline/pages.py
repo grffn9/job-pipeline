@@ -50,12 +50,19 @@ def _last_line(text: str) -> str:
     return lines[-1] if lines else ""
 
 
-def _run(argv: list[str], what: str, env: Mapping[str, str] | None = None) -> None:
+def _run(
+    argv: list[str],
+    what: str,
+    env: Mapping[str, str] | None = None,
+    on_timeout: Callable[[], None] | None = None,
+) -> None:
     try:
         done = subprocess.run(
             argv, capture_output=True, text=True, errors="replace", timeout=EXPORT_WAIT, env=env
         )
     except subprocess.TimeoutExpired:
+        if on_timeout:
+            on_timeout()
         raise ExportError(f"{what} didn't finish within {EXPORT_WAIT} s") from None
     except OSError as e:
         raise ExportError(f"{what} couldn't start: {e}") from None
@@ -95,13 +102,24 @@ def libreoffice(docx: Path, out: Path) -> Path:
 # the file opened read-only and saved as PDF (wdFormatPDF = 17), then Word quit without saving
 # (the [ref] arguments are how PowerShell passes Close's and Quit's by-reference options). An
 # error comes back as one plain line. The paths come from the environment, so the script never
-# changes and no file name is ever parsed as PowerShell.
+# changes and no file name is ever parsed as PowerShell. The PID of the Word it started (the one
+# WINWORD process that wasn't running before; Word's Hwnd is empty while hidden) goes to a file
+# as soon as Word is up, so a timeout can end that Word and never one the person had open. Best
+# effort: if it can't be told apart, nothing is recorded and the export carries on.
 WORD_SCRIPT = """\
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try {
+    $open = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
     $word = New-Object -ComObject Word.Application
     try {
+        try {
+            $started = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.Id } | Where-Object { $open -notcontains $_ })
+            if ($started.Count -eq 1) {
+                [System.IO.File]::WriteAllText($env:JOB_PIPELINE_PIDFILE, [string]$started[0])
+            }
+        } catch {}
         $word.Visible = $false
         $word.DisplayAlerts = 0
         $word.AutomationSecurity = 3
@@ -123,17 +141,41 @@ try {
 """
 
 
+def _end_word(pidfile: Path) -> None:
+    """End the Word a timed-out export started, by the PID its script wrote. taskkill's filter
+    ends only a process still named WINWORD.EXE, so a reused PID is safe."""
+    try:
+        wordpid = int(pidfile.read_text().strip())
+    except (OSError, ValueError):
+        return
+    if wordpid <= 0:
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(wordpid), "/F", "/FI", "IMAGENAME eq WINWORD.EXE"],
+            capture_output=True, timeout=30,
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def word(docx: Path, out: Path) -> Path:
-    """Export with Microsoft Word on Windows. A Word that hangs past EXPORT_WAIT is left
-    running hidden: it isn't in PowerShell's process tree, so ending PowerShell can't end it."""
+    """Export with Microsoft Word on Windows. A Word that hangs past EXPORT_WAIT is ended by
+    PID: it isn't in PowerShell's process tree, so ending PowerShell can't end it."""
     shell = (shutil.which("powershell") or shutil.which("pwsh")) if WINDOWS else None
     if not shell:
         raise Unavailable("Word export runs only on Windows")
     pdf = out / f"{docx.stem}.pdf"
-    env = {**os.environ, "JOB_PIPELINE_DOCX": str(docx), "JOB_PIPELINE_PDF": str(pdf)}
+    pidfile = out / "word.pid"
+    env = {
+        **os.environ,
+        "JOB_PIPELINE_DOCX": str(docx),
+        "JOB_PIPELINE_PDF": str(pdf),
+        "JOB_PIPELINE_PIDFILE": str(pidfile),
+    }
     script = base64.b64encode(WORD_SCRIPT.encode("utf-16-le")).decode("ascii")
     _run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-          "-EncodedCommand", script], "Word", env)  # fmt: skip
+          "-EncodedCommand", script], "Word", env, lambda: _end_word(pidfile))  # fmt: skip
     if not pdf.is_file():
         raise ExportError("Word wrote no PDF (is it installed?)")
     return pdf
