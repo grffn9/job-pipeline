@@ -4237,10 +4237,80 @@ def test_traced_browser_saves_each_opened_page_and_ignores_broken_contexts(tmp_p
     assert traced.save(tmp_path / "fail-again") == []
 
 
-def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_nothing(tmp_path):
+def _run_isolated_pytest(
+    root: Path,
+    target: Path,
+    tmp_dir: Path,
+    extra_env: dict[str, str] | None = None,
+):
+    """Run pytest on target inside root with private temp vars and --confcutdir."""
     import os
     import subprocess
     import sys
+
+    repo = Path(__file__).resolve().parent.parent
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    env.pop("PYTEST_DEBUG_TEMPROOT", None)
+    for var in ("TMP", "TEMP", "TMPDIR"):
+        env[var] = str(tmp_dir)
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--rootdir",
+            str(root),
+            "--confcutdir",
+            str(root),
+            "-c",
+            str(repo / "pyproject.toml"),
+            str(target),
+        ],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_run_isolated_pytest_sets_private_temp_vars_and_bounds_collection(tmp_path):
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    private_tmp = tmp_path / "private_tmp"
+    # A broken conftest above suite must never be scanned or loaded when --confcutdir=suite.
+    (tmp_path / "conftest.py").write_text(
+        "raise RuntimeError('parent conftest should not be collected')\n",
+        encoding="utf-8",
+    )
+    (suite / "test_env.py").write_text(
+        "import json, os, tempfile\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_temp_env():\n"
+        "    out = Path(os.environ['OUT'])\n"
+        "    out.write_text(json.dumps({\n"
+        "        'TMP': os.environ.get('TMP'),\n"
+        "        'TEMP': os.environ.get('TEMP'),\n"
+        "        'TMPDIR': os.environ.get('TMPDIR'),\n"
+        "        'gettempdir': tempfile.gettempdir(),\n"
+        "    }), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "env.json"
+    result = _run_isolated_pytest(suite, suite, private_tmp, {"OUT": str(out)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["TMP"] == str(private_tmp)
+    assert data["TEMP"] == str(private_tmp)
+    assert data["TMPDIR"] == str(private_tmp)
+    assert Path(data["gettempdir"]).resolve() == private_tmp.resolve()
+
+
+def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_nothing(tmp_path):
     import zipfile
 
     pytest.importorskip("playwright.sync_api")
@@ -4279,25 +4349,11 @@ def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_no
         "    assert False, 'no-page'\n",
         encoding="utf-8",
     )
-    env = os.environ.copy()
-    env["REPO_TESTS"] = str(repo / "tests")
-    env["TRACE_OUT"] = str(traces)
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--rootdir",
-            str(suite),
-            "-c",
-            str(repo / "pyproject.toml"),
-            str(suite),
-        ],
-        cwd=str(suite),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    result = _run_isolated_pytest(
+        suite,
+        suite,
+        tmp_path / "tmp",
+        {"REPO_TESTS": str(repo / "tests"), "TRACE_OUT": str(traces)},
     )
     if "1 skipped" in result.stdout or "3 skipped" in result.stdout:
         pytest.skip("no browser available to run Playwright trace test")
@@ -4324,11 +4380,9 @@ def test_trace_folder_is_gitignored():
 
 
 def test_unhandled_thread_exception_fails_pytest(tmp_path):
-    import subprocess
-    import sys
-
-    repo = Path(__file__).resolve().parent.parent
-    case = tmp_path / "test_thread_error.py"
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    case = suite / "test_thread_error.py"
     case.write_text(
         "import threading\n"
         "\n"
@@ -4340,24 +4394,65 @@ def test_unhandled_thread_exception_fails_pytest(tmp_path):
         "    t.join()\n",
         encoding="utf-8",
     )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--rootdir",
-            str(tmp_path),
-            "-c",
-            str(repo / "pyproject.toml"),
-            str(case),
-        ],
-        cwd=str(tmp_path),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_isolated_pytest(suite, case, tmp_path / "tmp")
     assert result.returncode != 0
     assert "PytestUnhandledThreadExceptionWarning" in result.stdout + result.stderr
+
+
+def test_pytest_in_pytest_ui_tests_pass_during_system_temp_churn(tmp_path):
+    import subprocess
+    import sys
+    import tempfile
+
+    churner_code = (
+        "import os, shutil, sys, tempfile, time\n"
+        "from pathlib import Path\n"
+        "temp = Path(tempfile.gettempdir())\n"
+        "ready, stop = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "ready.write_text('ok', encoding='utf-8')\n"
+        "deadline = time.monotonic() + 60\n"
+        "i = 0\n"
+        "while not stop.exists() and time.monotonic() < deadline:\n"
+        "    d = temp / f'playwright_chromiumdev_profile-churn-{os.getpid()}-{i}'\n"
+        "    try:\n"
+        "        d.mkdir(exist_ok=True)\n"
+        "        (d / 'sub').mkdir(exist_ok=True)\n"
+        "        shutil.rmtree(d, ignore_errors=True)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    i += 1\n"
+    )
+    ready = tmp_path / "ready"
+    stop = tmp_path / "stop"
+    churner = subprocess.Popen([sys.executable, "-c", churner_code, str(ready), str(stop)])
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if time.monotonic() >= deadline or churner.poll() is not None:
+                raise AssertionError("temp churn helper failed to start")
+            time.sleep(0.02)
+
+        thread_tmp = tmp_path / "thread"
+        thread_tmp.mkdir()
+        test_unhandled_thread_exception_fails_pytest(thread_tmp)
+
+        trace_tmp = tmp_path / "trace"
+        trace_tmp.mkdir()
+        with contextlib.suppress(pytest.skip.Exception):
+            test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_nothing(
+                trace_tmp
+            )
+    finally:
+        stop.write_text("stop", encoding="utf-8")
+        try:
+            churner.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            churner.terminate()
+            churner.wait(timeout=5)
+        for leftover in Path(tempfile.gettempdir()).glob(
+            f"playwright_chromiumdev_profile-churn-{churner.pid}-*"
+        ):
+            shutil.rmtree(leftover, ignore_errors=True)
 
 
 def set_up_profile(site, *, last: bool = True) -> None:
