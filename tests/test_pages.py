@@ -274,6 +274,20 @@ def test_word_script_records_the_pid_of_the_word_it_started(tmp_path, monkeypatc
     assert "JOB_PIPELINE_PIDFILE" in pages.WORD_SCRIPT
 
 
+def test_word_script_finds_its_pid_without_words_window_handle():
+    """Hidden Word has no window handle, and casting its null Hwnd to an IntPtr failed every
+    export with 'Cannot convert null to type "System.IntPtr"' (#249). The PID comes from the
+    WINWORD processes that weren't running before, in a try of its own, so a failure to tell
+    them apart never stops the export."""
+    script = pages.WORD_SCRIPT
+    assert "Hwnd" not in script and "IntPtr" not in script
+    started = script.index("New-Object -ComObject Word.Application")
+    lookup = script.index("Get-Process -Name WINWORD", started)
+    guard = script.rindex("try {", started, lookup)  # a try opened after Word starts
+    swallowed = script.index("} catch {}", lookup)
+    assert started < guard < lookup < swallowed < script.index("Documents.Open")
+
+
 def test_word_that_times_out_ends_the_word_it_started(tmp_path, word_run):
     calls = word_run(pid="4242")
     with pytest.raises(pages.ExportError, match="didn't finish"):
