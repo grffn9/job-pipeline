@@ -152,6 +152,8 @@ uv run job-pipeline list --max-per-company 3   # only each company's best 3
 uv run job-pipeline list --order yours         # in the order you dragged them into in the ui
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
 uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
+uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
+uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -281,6 +283,18 @@ reason, form read, packet and AI rule. Marking a job `applied` fills in today as
 when it has none, and a `ready` job has a **Mark applied** button next to **Review** for when you
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.
+
+Every row ends with a **×** (Remove) button for a job you don't want. It asks first, then takes
+the job off the table, and no scan adds it again: the job stays in the database marked removed,
+so a rescan that finds the same posting, a repost at a new link or a level variant of it leaves
+it out (`job-pipeline list --removed` shows them, and `job-pipeline restore <id>` puts one back;
+adding it again with **Add job** does too). A job you have started on can be removed as well,
+and the dialog says so; its packet's files stay.
+
+A rescan never replaces anything on a job you have started on (one whose status is no longer
+`new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
+materials its packet was built for. It may still add a new posting or place for the role, or
+fill in a field the row has no value for.
 
 `job-pipeline update` takes the same corrections as flags, one per field the table lets you
 fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workplace`,
@@ -955,6 +969,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
+| `removed` | the day you removed the job (`remove`, or the ui's Remove button); empty while it shows. Scans leave removed jobs out |
 | `submitted`, `network`, `interview`, `notes` | yours to fill in (`--status applied` sets `submitted` to today when it's empty) |
 
 A database from an older job-pipeline is upgraded the first time a command writes to it: it
@@ -962,7 +977,8 @@ gains the columns added since, blank or 0 until a scan or `apply` fills them (`s
 fills the scores of older rows). The old file is copied first to `runs/<date>/backup/` as
 `jobs-<hash>-v<N>.db`: the database's name, a short hash of its path, and the version it had.
 Rescanning a job whose form wasn't read before fills
-`form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added.
+`form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added, unless
+you have started on the job.
 
 ### Moving from the Excel log
 

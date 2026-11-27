@@ -687,8 +687,9 @@ main {
 
 .sticky-2 {
   left: 76px;
-  width: 236px; /* a run's step ("Writing your cover letter…"), or Apply, Review and Mark applied */
-  min-width: 236px;
+  /* a run's step ("Writing your cover letter…"), or Apply, Review and Mark applied; then Remove */
+  width: 264px;
+  min-width: 264px;
   box-shadow: 2px 0 0 var(--line);
 }
 
@@ -793,6 +794,22 @@ main {
 .grid td.actions button.answer,
 .grid td.actions button.add-to-list {
   white-space: nowrap;
+}
+
+/* Remove: quiet and last, so it is never mistaken for the row's call to action. */
+.grid td.actions button.remove-job {
+  margin-left: auto;
+  padding: 1px 7px;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+.grid td.actions button.remove-job:hover,
+.grid td.actions button.remove-job:focus-visible {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger);
 }
 
 /* A run that stopped for your answers: the row's one call to action. */

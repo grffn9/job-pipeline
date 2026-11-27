@@ -1322,6 +1322,7 @@ JOB_ROUTES = [
     ("POST", "/api/open", {"id": 1}),
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
     ("POST", "/api/order", {"ids": [1]}),
+    ("POST", "/api/jobs/remove", {"id": 1}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
@@ -4824,3 +4825,47 @@ def test_commute_tiers_drafted_after_the_survey_reach_the_prefs_file(site):
     set_up_profile(site)
     post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})  # drafts tiers
     assert load_prefs(site.ws.prefs_path).tier_of("Lowell, MA") == "B"
+
+
+# --- removing a job (/api/jobs/remove) ---
+
+
+def test_removing_a_job_takes_it_off_the_table_for_good(site):
+    status, _, data = post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    assert status == 200 and data["ok"] is True and data["id"] == site.ids.fde
+    assert site.ids.fde not in [j["id"] for j in data["jobs"]]
+    assert site.ids.fde not in [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.fde)["removed"] == date.today().isoformat()
+        # a scan that finds it again leaves it out
+        found = Job("Zeta", "Forward Deployed Engineer", "", category="FDE")
+        assert db.add([found], "2026-11-30").removed == 1
+
+
+def test_removing_a_job_you_have_applied_to_is_allowed_too(site):
+    assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200
+    assert site.ids.uk not in [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+@pytest.mark.parametrize("body", [{}, {"id": "3"}, {"id": True}, {"id": 0}, [1]])
+def test_removing_needs_a_job_id(site, body):
+    status, _, data = post(site, "/api/jobs/remove", body)
+    assert status == 400 and "id" in data["error"]
+
+
+def test_removing_a_job_that_is_not_there_is_not_found(site):
+    status, _, data = post(site, "/api/jobs/remove", {"id": 999})
+    assert status == 404 and "job-pipeline" not in data["error"]
+
+
+def test_removing_a_job_without_a_database_is_not_found_and_creates_nothing(new_site):
+    assert post(new_site, "/api/jobs/remove", {"id": 1})[0] == 404
+    assert not new_site.missing.exists()
+
+
+def test_the_days_first_removal_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    assert post(site, "/api/jobs/remove", {"id": site.ids.ml})[0] == 200
+    (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.ml)["removed"] == ""

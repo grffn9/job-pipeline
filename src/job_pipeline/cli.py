@@ -162,7 +162,7 @@ def cmd_scan(args) -> int:
 
     db = None if args.dry_run else _open_db(args, backup=True)
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
-    totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0}
+    totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0, "removed": 0}
     updated: list[int] = []
     filtered: Counter[str] = Counter()
     all_results: list[Result] = []
@@ -198,6 +198,7 @@ def cmd_scan(args) -> int:
                 try:
                     added = db.add(res.matches, today)
                     totals["added"] += added.added
+                    totals["removed"] += added.removed
                     updated.extend(added.updated)
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
@@ -214,6 +215,9 @@ def cmd_scan(args) -> int:
         if updated
         else ""
     )
+    if totals["removed"]:  # postings of jobs you removed: a scan never adds them again
+        n = totals["removed"]
+        changed += f", {n} removed job{'' if n == 1 else 's'} left out"
     _print(
         f"\nDone: {totals['companies']} companies, {totals['matches']} matches, "
         f"{totals['added']} new jobs{changed}, {totals['errors']} errors. Reports: {run_dir}"
@@ -438,13 +442,20 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · packet {r['packet']}"
     if r.get("ai_rule"):  # apply found a rule on applicants using AI; --top passes over it
         line += " · AI rule"
+    if r.get("removed"):  # you removed it (list --removed): scans leave it out
+        line += f" · removed {r['removed']}"
     return line
 
 
 def _ranked(args, prefs: Prefs) -> list[dict]:
     """The matching rows best first, at most --max-per-company per company."""
     with _open_db(args, create=False) as db:
-        rows = db.list(company=args.company, category=args.category, status=args.status)
+        rows = db.list(
+            company=args.company,
+            category=args.category,
+            status=args.status,
+            removed=getattr(args, "removed", False),
+        )
     return rank.rank_rows(rows, prefs, args.max_per_company)
 
 
@@ -478,6 +489,40 @@ def cmd_update(args) -> int:
             return 1
         row = db.get(args.id)
     _print(_fmt(row))
+    return 0
+
+
+def cmd_remove(args) -> int:
+    """Remove jobs: they leave list, export and the ui, and a scan never adds them again."""
+    return _remove_or_restore(args, restore=False)
+
+
+def cmd_restore(args) -> int:
+    """Put removed jobs back (see `list --removed`)."""
+    return _remove_or_restore(args, restore=True)
+
+
+def _remove_or_restore(args, restore: bool) -> int:
+    ids = list(dict.fromkeys(args.ids))
+    with _open_db(args, backup=True, create=False) as db:
+        try:
+            for job_id in ids:  # every id is checked first: a missing one changes nothing
+                db.get(job_id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        today = date.today().isoformat()
+        for job_id in ids:
+            if restore:
+                db.restore(job_id)
+            else:
+                db.remove(job_id, today)
+    which = ", ".join(f"#{i}" for i in ids)
+    if restore:
+        _print(f"Restored {which}")
+    else:
+        them = "it" if len(ids) == 1 else "them"
+        _print(f"Removed {which}: a scan won't add {them} again (`restore` puts {them} back)")
     return 0
 
 
@@ -1851,9 +1896,30 @@ def build_parser() -> argparse.ArgumentParser:
     ls = sub.add_parser("list", help="show jobs in the database, best first (see prefs.yaml)")
     _filters(ls)
     _order_flag(ls)
+    ls.add_argument(
+        "--removed", action="store_true", help="only the jobs you removed (`restore` puts one back)"
+    )
     ls.add_argument("--db", help=DB_HELP)
     _account_flag(ls)
     ls.set_defaults(func=cmd_list)
+
+    rm = sub.add_parser(
+        "remove", help="remove jobs you don't want, e.g. remove 12: scans never add them again"
+    )
+    rm.add_argument(
+        "ids", type=int, nargs="+", metavar="id", help="job id from `job-pipeline list`"
+    )
+    rm.add_argument("--db", help=DB_HELP)
+    _account_flag(rm)
+    rm.set_defaults(func=cmd_remove)
+
+    rs = sub.add_parser("restore", help="put removed jobs back, e.g. restore 12")
+    rs.add_argument(
+        "ids", type=int, nargs="+", metavar="id", help="job id from `job-pipeline list --removed`"
+    )
+    rs.add_argument("--db", help=DB_HELP)
+    _account_flag(rs)
+    rs.set_defaults(func=cmd_restore)
 
     u = sub.add_parser("update", help="record progress on one job, e.g. update 12 --status applied")
     u.add_argument("id", type=int, help="job id from `job-pipeline list`")

@@ -679,7 +679,45 @@ function actionsFor(job) {
       }),
     );
   }
+  out.push(
+    el("button", {
+      type: "button",
+      class: "remove-job",
+      title: "Remove this job: it leaves your jobs, and a scan won't add it again",
+      "aria-label": `Remove #${job.id}`,
+      text: "×",
+      onclick: () => removeJob(job),
+    }),
+  );
   return out;
+}
+
+async function removeJob(job) {
+  // A job you started on (moved its status on, or had its packet built) can go too, but say
+  // what goes with it: it was the record of that application.
+  const started = job.status !== "new" || job.can_open;
+  const record = started
+    ? `
+
+You've marked it ${job.status}: it leaves the table with what you recorded on it ` +
+      "(its packet's files stay)."
+    : "";
+  const ok = window.confirm(
+    `Remove #${job.id} ${job.company} — ${job.title}?
+
+It leaves your jobs, and a scan won't add it again.${record}`,
+  );
+  if (!ok) return;
+  try {
+    const data = await api("/api/jobs/remove", { id: job.id });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    else state.jobs = state.jobs.filter((j) => j.id !== job.id);
+    state.selected.delete(job.id);
+    toast(`Removed #${job.id}: a scan won't add it again`);
+  } catch (e) {
+    showError(`Couldn't remove #${job.id}: ${e.message}`);
+  }
+  renderGrid();
 }
 
 function applyBlocked(job) {
