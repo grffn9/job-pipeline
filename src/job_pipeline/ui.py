@@ -2129,7 +2129,7 @@ class Handler(BaseHTTPRequestHandler):
         self._need_ai("Adding to your documents")
         row, folder = self._packet(job_id)
         label = apply.REVISABLE[piece]
-        if (folder / apply.piece_file(folder.name, piece)).exists():
+        if (folder / apply.piece_file(folder, piece)).exists():
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
             )

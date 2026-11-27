@@ -1262,13 +1262,14 @@ def add(
     runner: Runner | None = None,
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
+    person: str = "",
 ) -> Outcome:
     """Write a piece a job's built packet lacks (its resume, cover letter or essay answers)
     because the applicant found the application form asks for it too, from the page's review.
     details is what they noted the form asks for it (may be ""); for the essay answers, the
     questions themselves (essay_fields). It is written and checked as a build writes it, and
     the packet keeps its status. Outcome "added", or "failed" with why (the packet is then as
-    it was)."""
+    it was). person (applicant_name) names a new document, as a build names it."""
     out = Outcome(row["id"], "failed")
     details = (details or "").strip()
     if piece not in REVISABLE:
@@ -1280,7 +1281,7 @@ def add(
         out.message = f"#{row['id']} has no packet to add a {label} to: build it first"
         return out
     name = out.packet = folder.name
-    file = piece_file(name, piece)
+    file = piece_file(folder, piece, person)
     if (folder / file).exists():
         out.message = f"the packet already has a {label}: ask the AI to change it instead"
         return out
@@ -1307,6 +1308,7 @@ def add(
         today=today or date.today(),
         survey=survey,
         essays=essays,
+        person=person,
     )
     lock = folder / LOCK
     if why := _claim(lock):
@@ -1971,7 +1973,7 @@ class _Job:
         """Write file, the piece the packet lacks, as a build writes it (the essay answers
         from self.essays), check it the same way and note it in notes.md's Revisions list. An
         add that fails leaves the packet as it was."""
-        resume = f"{self.name}_Resume.docx"
+        resume = piece_file(self.folder, "resume", self.person)
         sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
         record = self.folder / CHECKED
         try:

@@ -2475,7 +2475,7 @@ def test_a_job_without_a_packet_cant_be_revised(env):
 # --- adding a piece the application form also asks for, from the review ---
 
 
-def add(env, piece, details="", runner=None, progress=None, survey=None):
+def add(env, piece, details="", runner=None, progress=None, survey=None, person=""):
     runner = FakeRunner() if runner is None else runner
     with JobDB(env.db_path, create=False) as db:
         out = apply.add(
@@ -2491,6 +2491,7 @@ def add(env, piece, details="", runner=None, progress=None, survey=None):
             runner=runner,
             today=date(2026, 11, 21),
             survey=survey,
+            person=person,
         )
     return out, runner
 
@@ -2515,6 +2516,14 @@ def test_a_cover_letter_the_form_also_asks_for_is_written_into_the_packet(env):
     assert "## Revisions\n\n- 2026-11-21 added the cover letter: Address it to Dana Lee\n" in notes
     assert env.row()["status"] == "ready"
     assert apply.earlier_version(folder, "letter") is None  # nothing to undo back to
+
+
+def test_an_added_letter_is_named_after_the_applicant_like_the_resume(env):
+    built(env, form=RESUME_FORM, person="Jane Doe")
+    out, runner = add(env, "letter", "", FakeRunner([Run(("Dear Dana Lee",))]), person="Jane Doe")
+    assert (out.status, out.message, out.files) == ("added", "", ["Jane_Doe_Cover_Letter.docx"])
+    assert "The resume being sent is `Jane_Doe_Resume.docx`" in runner.prompts[0]
+    assert apply.docx_text(env.folder() / "Jane_Doe_Cover_Letter.docx") == "Dear Dana Lee"
 
 
 def test_an_added_letter_can_ask_the_applicant_first(env):
