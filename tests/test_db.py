@@ -1022,6 +1022,39 @@ def test_get_returns_one_decoded_row_or_raises_job_not_found(tmp_path):
             db.get(999)
 
 
+def test_remove_company_deletes_its_untouched_jobs_and_keeps_the_rest(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [make("ML Engineer", company="Acme  AI"), make("AI Engineer", company="acme ai"),
+             make("Built", company="Acme AI"), make("Applied", company="Acme AI"),
+             make("Other", company="Zeta")],
+            "2026-11-14",
+        )  # fmt: skip
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.mark_ready(ids["Built"], "0003-acme-built")
+        db.update(ids["Applied"], status="applied")
+        assert db.remove_company("ACME AI") == (2, 2)  # (deleted, kept)
+        assert sorted(r["title"] for r in db.list()) == ["Applied", "Built", "Other"]
+
+
+def test_remove_company_with_no_jobs_deletes_nothing(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("Other", company="Zeta")], "2026-11-14")
+        assert db.remove_company("Acme") == (0, 0)
+        assert len(db.list()) == 1
+
+
+def test_remove_company_backs_up_the_database_first(tmp_path):
+    backups = tmp_path / "backups"
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", company="Acme")], "2026-11-14")
+    with JobDB(tmp_path / "jobs.db", backup_dir=backups) as db:
+        db.remove_company("Acme")
+    (copy,) = backups.iterdir()
+    with JobDB(copy) as old:
+        assert [r["title"] for r in old.list()] == ["ML Engineer"]
+
+
 def test_mark_ready_sets_status_and_packet_on_a_new_row(tmp_path):
     with JobDB(tmp_path / "jobs.db") as db:
         db.add([make("ML Engineer"), make("AI Engineer")], "2026-11-14")

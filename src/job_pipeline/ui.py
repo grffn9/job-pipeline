@@ -50,7 +50,8 @@ from . import (
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
-from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
+from .company_book import CompanyBook
+from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase, norm
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
@@ -578,6 +579,130 @@ class ScanRun:
             return self._lock.wait_for(lambda: not self._busy(), timeout)
 
 
+# --- the Companies tab: rescans of one company at a time, and each company as listed ---
+
+
+class CompanyScans:
+    """The rescans an account's Companies tab asked for, one company at a time in the order
+    asked. Each pulls the company's jobs as the setup survey's pull does (fetch: finds its job
+    board when none is on file, scans it and saves the matches). With slots each waits, queued,
+    for one of the server's slots; with usage each is recorded as a scan run; on_done(company,
+    outcome) is told how each went."""
+
+    def __init__(
+        self,
+        fetch: survey.Fetch,
+        slots: Slots | None = None,
+        usage: Usage | None = None,
+        on_done: Callable[[str, dict], object] | None = None,
+    ):
+        self._fetch = fetch
+        self.slots = slots
+        self.usage = usage
+        self._on_done = on_done
+        self._lock = threading.Condition()
+        self._states: dict[str, str] = {}  # norm(company) -> "queued" | "running"
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._worker: threading.Thread | None = None
+
+    def submit(self, names: list[str]) -> list[str]:
+        """Queue a rescan of each company not already queued or scanning; the names queued."""
+        queued = []
+        with self._lock:
+            for name in names:
+                key = norm(name)
+                if key and key not in self._states:
+                    self._states[key] = "queued"
+                    self._queue.put(name)
+                    queued.append(name)
+            if queued and self._worker is None:
+                self._worker = threading.Thread(target=self._work, name="ui-rescan", daemon=True)
+                self._worker.start()
+        return queued
+
+    def states(self) -> dict[str, str]:
+        """The companies queued or scanning, by db.norm of their name."""
+        with self._lock:
+            return dict(self._states)
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait until no company is queued or scanning; False if timeout passed first."""
+        with self._lock:
+            return self._lock.wait_for(lambda: not self._states, timeout)
+
+    def _work(self) -> None:
+        while True:
+            name = self._queue.get()
+            with self.slots.hold() if self.slots else _no_limit():
+                self._scan(name)
+
+    def _scan(self, name: str) -> None:
+        with self._lock:
+            self._states[norm(name)] = "running"
+        logged = self.usage.started("scan", companies=[name]) if self.usage else None
+        result = survey.fetch_once(self._fetch, name)
+        if self.usage:
+            self.usage.ended("scan", logged, 1 if result["state"] == "failed" else 0)
+        if self._on_done is not None:
+            survey.done_with(self._on_done, name, result)
+        with self._lock:
+            self._states.pop(norm(name), None)
+            self._lock.notify_all()
+
+
+# How a company stands, by the word company_rows gives: busy first, then how its last scan went.
+COMPANY_STATES = ("unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned")
+_SCAN_STATUS = {"done": "scanned", "skipped": "no_board", "failed": "failed"}
+
+
+def company_rows(
+    companies: list[dict], book: dict[str, dict], rows: list[dict], busy: dict[str, str]
+) -> list[dict]:
+    """The survey's companies, in its list's order, as the Companies tab shows them: what the
+    survey has (name, selected, custom, type, why, careers), the person's notes, the company's
+    stored jobs (jobs, new_jobs, last_found: the latest day one was found) and how it stands:
+    status, one of COMPANY_STATES, with the last scan's message, source and scanned_at. book is
+    CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
+    scanning ("queued" | "running"), each keyed by db.norm of the name."""
+    found: dict[str, list[dict]] = {}
+    for row in rows:
+        found.setdefault(norm(row.get("company")), []).append(row)
+    out = []
+    for c in companies:
+        key = norm(c.get("name"))
+        entry = book.get(key) or {}
+        scan = entry.get("scan") if isinstance(entry.get("scan"), dict) else {}
+        jobs = found.get(key, [])
+        dates = [str(r["scan_date"]) for r in jobs if r.get("scan_date")]
+        if not c.get("selected"):
+            status = "unchecked"
+        elif key in busy:
+            status = "queued" if busy[key] == "queued" else "scanning"
+        elif scan.get("state") in _SCAN_STATUS:
+            status = _SCAN_STATUS[scan["state"]]
+        else:
+            status = "scanned" if jobs else "not_scanned"
+        out.append(
+            {
+                "name": str(c.get("name") or ""),
+                "selected": bool(c.get("selected")),
+                "custom": bool(c.get("custom")),
+                "type": str(c.get("type") or ""),
+                "why": str(c.get("why") or ""),
+                "careers": str(c.get("careers") or ""),
+                "notes": str(entry.get("notes") or ""),
+                "jobs": len(jobs),
+                "new_jobs": sum(r.get("status") == "new" for r in jobs),
+                "last_found": max(dates) if dates else None,
+                "status": status,
+                "message": str(scan.get("message") or ""),
+                "source": scan.get("source") or None,
+                "scanned_at": scan.get("at"),
+            }
+        )
+    return out
+
+
 # --- the server: the page, its JSON API, and nothing reachable from another site ---
 
 HOST = "127.0.0.1"  # this machine only: the page starts agents on it
@@ -598,8 +723,15 @@ SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is se
 # What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
 # until its setup survey is complete, as the page hides them until then. The survey, sign-in,
 # AI key and scan routes it needs stay open.
-SET_UP_GETS = frozenset({"/api/jobs", "/api/runs"})
-SET_UP_POSTS = frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
+SET_UP_GETS = frozenset({"/api/jobs", "/api/runs", "/api/companies"})
+COMPANY_POSTS = frozenset(
+    {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
+     "/api/companies/remove", "/api/companies/rescan"}
+)  # fmt: skip
+SET_UP_POSTS = (
+    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"}) | COMPANY_POSTS
+)
+NO_RESCAN = "this server can't rescan one company: use Scan selected companies on the Jobs tab"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -642,6 +774,14 @@ class Workspace:
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
+    # Its notes and last scan per company (the Companies tab); None: kept with its survey.
+    book: CompanyBook | None = None
+    # Rescans of one company at a time from the Companies tab; None: this server can't.
+    company_scans: CompanyScans | None = None
+
+    def __post_init__(self) -> None:
+        if self.book is None:
+            self.book = CompanyBook(self.onboarding.folder)
 
     def own_key(self) -> bool:
         """Whether it has its own AI key saved, which its runs and drafts then use."""
@@ -860,6 +1000,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._jobs())
         elif path == "/api/runs":
             self._json({"runs": self._ws().runs.snapshot()})
+        elif path == "/api/companies":
+            self._json(self._companies())
         elif path == "/api/onboarding":
             self._json(self._onboarding().view())
         elif path == "/api/onboarding/companies":
@@ -885,19 +1027,32 @@ class Handler(BaseHTTPRequestHandler):
         store = self._onboarding()
         return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
 
+    def _stored(self) -> tuple[list[dict], bool]:
+        """The account's stored jobs, and whether it has no database yet (viewing the page
+        never creates one)."""
+        try:
+            with self._ws().open_db() as db:
+                return db.list(), False
+        except NoDatabase:
+            return [], True
+
     def _jobs(self) -> dict:
+        """The Jobs tab: every stored job but those of companies unchecked on the Companies tab
+        (hidden says how many those are), best first."""
         ws = self._ws()
         prefs = self._prefs()
-        try:
-            with ws.open_db() as db:
-                rows = db.list()
-        except NoDatabase:  # a new account: viewing the page never creates its database
-            rows, missing = [], True
-        else:
-            missing = False
+        rows, missing = self._stored()
+        companies = self._onboarding().answers().get("companies")
+        off = {
+            norm(c.get("name"))
+            for c in (companies if isinstance(companies, list) else [])
+            if isinstance(c, dict) and not c.get("selected")
+        }
+        shown = [r for r in rows if norm(r.get("company")) not in off]
         return {
             "columns": COLUMNS,
-            "jobs": job_rows(rows, prefs, ws.applications),
+            "jobs": job_rows(shown, prefs, ws.applications),
+            "hidden": len(rows) - len(shown),
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
@@ -948,6 +1103,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._order(body))
         elif path == "/api/add":
             self._json(self._add_manual(body), HTTPStatus.CREATED)
+        elif path == "/api/companies/add":
+            self._json(self._add_company(body), HTTPStatus.CREATED)
+        elif path == "/api/companies/select":
+            self._json(self._select_company(body))
+        elif path == "/api/companies/notes":
+            self._json(self._company_notes(body))
+        elif path == "/api/companies/remove":
+            self._json(self._remove_company(body))
+        elif path == "/api/companies/rescan":
+            self._json(self._rescan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/remove":
@@ -1235,6 +1400,140 @@ class Handler(BaseHTTPRequestHandler):
         if not names:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to pull jobs from first")
         return self._ws().pull.start(names)
+
+    # --- the Companies tab: the survey's company list, edited in place ---
+
+    def _companies(self) -> dict:
+        """Each of the survey's companies as company_rows has it, busy ones by what is
+        scanning them now: a rescan from this tab, the Jobs tab's scan or the survey's pull."""
+        ws = self._ws()
+        listed = self._onboarding().answers().get("companies")
+        companies = [c for c in listed if isinstance(c, dict)] if isinstance(listed, list) else []
+        busy: dict[str, str] = {}
+        pull = ws.pull.snapshot()
+        if pull.get("state") == "running":
+            for c in pull.get("companies") or []:
+                if c.get("state") in ("queued", "running"):
+                    busy[norm(c.get("name"))] = c["state"]
+        scan = ws.scan_run.snapshot() if ws.scan_run else {}
+        if scan.get("state") in ("queued", "running"):
+            busy |= {norm(n): scan["state"] for n in scan.get("companies") or []}
+        if ws.company_scans is not None:
+            busy |= ws.company_scans.states()
+        rows, _ = self._stored()
+        return {
+            "companies": company_rows(companies, ws.book.entries(), rows, busy),
+            "can_rescan": ws.company_scans is not None,
+        }
+
+    @staticmethod
+    def _name(body, what: str = 'send {"name": the company\'s name}') -> str:
+        name = body.get("name") if isinstance(body, dict) else None
+        if not isinstance(name, str) or not " ".join(name.split()):
+            raise _Refused(HTTPStatus.BAD_REQUEST, what)
+        return " ".join(name.split())
+
+    def _listed(self, name: str) -> dict:
+        """The survey's entry for this company; refused when it isn't on the list."""
+        for c in self._onboarding().answers().get("companies") or []:
+            if isinstance(c, dict) and norm(c.get("name")) == norm(name):
+                return c
+        raise _Refused(HTTPStatus.NOT_FOUND, f"{name} isn't one of your companies")
+
+    def _change_companies(self, name: str, change: Callable[[dict], dict | None]) -> None:
+        """Change (or, when change gives None, drop) one listed company's survey entry."""
+        self._listed(name)
+
+        def edit(companies: list[dict]) -> list[dict]:
+            out = []
+            for c in companies:
+                if norm(c.get("name")) == norm(name):
+                    c = change(c)
+                if c is not None:
+                    out.append(c)
+            return out
+
+        self._onboarding().update_companies(edit)
+
+    def _add_company(self, body) -> dict:
+        """Add a company to the list, ticked, with its careers link if given, and queue its
+        first scan (which finds its job board); one already listed is ticked again."""
+        name = self._name(body)
+        careers = body.get("careers") or ""
+        if not isinstance(careers, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "send the careers link as text")
+        added = []
+
+        def add(companies: list[dict]) -> list[dict]:
+            for c in companies:
+                if norm(c.get("name")) == norm(name):
+                    c["selected"] = True
+                    if careers.strip() and not c.get("careers"):
+                        c["careers"] = careers.strip()
+                    return companies
+            added.append(name)
+            entry = {"name": name, "why": "", "selected": True, "custom": True,
+                     "careers": careers.strip()}  # fmt: skip
+            return [*companies, entry]
+
+        self._onboarding().update_companies(add)
+        listed = str(self._listed(name)["name"])
+        scans = self._ws().company_scans
+        queued = scans.submit([listed]) if scans is not None else []
+        return self._companies() | {"added": bool(added), "queued": queued}
+
+    def _select_company(self, body) -> dict:
+        """Tick a company (its jobs show on the Jobs tab and it is scanned) or untick it (its
+        jobs are hidden there, never deleted, and scans pass it by)."""
+        name = self._name(body)
+        selected = body.get("selected")
+        if not isinstance(selected, bool):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "selected": true or false}')
+        self._change_companies(name, lambda c: c | {"selected": selected})
+        return self._companies()
+
+    def _company_notes(self, body) -> dict:
+        name = self._name(body)
+        notes = body.get("notes")
+        if not isinstance(notes, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "notes": text}')
+        listed = self._listed(name)
+        self._ws().book.save_notes(str(listed["name"]), notes)
+        return self._companies()
+
+    def _remove_company(self, body) -> dict:
+        """Take a company off the list for good: its notes and scan record go, and so do its
+        jobs that are still untouched (JobDB.remove_company); those you moved on stay. The
+        list is changed first, so a removal the survey refuses deletes nothing."""
+        name = self._name(body)
+        listed = str(self._listed(name)["name"])
+        self._change_companies(name, lambda c: None)
+        ws = self._ws()
+        ws.book.forget(listed)
+        deleted = kept = 0
+        try:
+            with ws.open_db() as db:
+                if ws.backups is not None:
+                    db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+                deleted, kept = db.remove_company(listed)
+        except NoDatabase:
+            pass  # no jobs to delete
+        return self._companies() | {"removed": listed, "deleted_jobs": deleted, "kept_jobs": kept}
+
+    def _rescan(self, body) -> dict:
+        """Queue a rescan of each ticked company named: {"names": [companies]}."""
+        names = body.get("names") if isinstance(body, dict) else None
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"names": [companies]}')
+        scans = self._ws().company_scans
+        if scans is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_RESCAN)
+        listed = [self._listed(n) for n in names]
+        for c in listed:
+            if not c.get("selected"):
+                raise _Refused(HTTPStatus.CONFLICT, f"Check {c['name']} first to scan it")
+        queued = scans.submit(list(dict.fromkeys(str(c["name"]) for c in listed)))
+        return self._companies() | {"queued": queued}
 
     # --- apply and open ---
 

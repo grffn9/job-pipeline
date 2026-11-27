@@ -1,4 +1,4 @@
-// job-pipeline ui: the Jobs and Runs tabs. Job data comes from scraped postings, so it
+// job-pipeline ui: the Jobs, Companies and Runs tabs. Job data comes from scraped postings, so it
 // is only ever set as text (textContent, attributes), never parsed as markup.
 "use strict";
 
@@ -43,6 +43,11 @@ const state = {
   started: false, // start() has signed in and wired the page
   opened: false, // Jobs and Runs have been loaded and their polls started (openJobs)
   hasData: false, // the account has something for Download my data (the jobs view's has_data)
+  hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
+  companies: [], // the Companies tab's list, as the server gives it
+  canRescan: true, // whether this server can rescan one company
+  companyQuery: "",
+  companiesStale: false, // a redraw waits while you type a note
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -423,7 +428,9 @@ function renderGrid() {
   if (!body.length) {
     const text = state.jobs.length
       ? "No jobs match these filters."
-      : state.pull
+      : state.hiddenJobs
+        ? `No jobs to show: ${plural(state.hiddenJobs, "job is", "jobs are")} hidden with the companies you unticked on the Companies tab.`
+        : state.pull
         ? "No jobs yet: they'll show up here as your companies are checked."
         : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
@@ -890,7 +897,8 @@ function renderStatus() {
     `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
     (yours && !state.sort ? " in your order" : "") +
     (picked.length ? ` · ${picked.length} selected` : "") +
-    (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "");
+    (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "") +
+    (state.hiddenJobs ? ` · ${plural(state.hiddenJobs, "job")} from unchecked companies hidden` : "");
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
 }
 
@@ -1177,6 +1185,7 @@ async function loadJobs() {
       statuses: data.statuses,
       ai: data.ai !== false,
       hasData: data.has_data === true,
+      hiddenJobs: Number(data.hidden) || 0,
     });
     showDownload();
     if (first) renderColumnToggles();
@@ -1272,12 +1281,12 @@ function schedulePoll() {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
     try {
-      await Promise.all([refreshRuns(), refreshScan()]);
+      await Promise.all([refreshRuns(), refreshScan(), loadCompanies()]);
     } catch {
       // the server may be restarting; try again next time
     }
     schedulePoll();
-  }, state.active.size ? POLL_ACTIVE : POLL_IDLE);
+  }, state.active.size || companiesBusy() ? POLL_ACTIVE : POLL_IDLE);
 }
 
 // --- the Runs tab ---
@@ -1331,6 +1340,205 @@ function renderRuns(runs) {
   for (const pre of list.querySelectorAll(".running pre")) pre.scrollTop = pre.scrollHeight;
 }
 
+// --- the Companies tab: the companies your profile picked, edited in place ---
+
+// How a company stands (the server's status word): a label and its badge's look.
+const COMPANY_STATUS = {
+  unchecked: ["Unchecked", "skipped"],
+  queued: ["Queued", "queued"],
+  scanning: ["Scanning…", "running"],
+  scanned: ["Scanned", "done"],
+  no_board: ["No job board", "skipped"],
+  failed: ["Scan failed", "failed"],
+  not_scanned: ["Not scanned yet", "idle"],
+};
+const COMPANY_BUSY = new Set(["queued", "scanning"]);
+
+function companyKey(name) {
+  return String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function companiesBusy() {
+  return state.companies.some((c) => COMPANY_BUSY.has(c.status));
+}
+
+// What a company's status adds: its last scan's message, else what it means, and when.
+function companyDetail(c) {
+  const when = c.scanned_at ? new Date(c.scanned_at * 1000).toLocaleDateString() : "";
+  const what =
+    c.message ||
+    (c.status === "unchecked" ? "skipped in scans; its jobs are hidden from Jobs" : "") ||
+    (c.status === "scanned" && !c.scanned_at && c.last_found ? `jobs found ${c.last_found}` : "");
+  return [what, when].filter(Boolean).join(" · ");
+}
+
+function renderCompanies() {
+  // A redraw while you type a note would lose it: wait until you leave the box.
+  const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest("#company-list");
+  if (typing) {
+    state.companiesStale = true;
+    return;
+  }
+  state.companiesStale = false;
+  const q = state.companyQuery.trim().toLowerCase();
+  const shown = state.companies.filter(
+    (c) => !q || [c.name, c.type, c.why, c.notes, c.careers].some((v) => String(v || "").toLowerCase().includes(q)),
+  );
+  const rows = shown.map(companyRow);
+  if (!rows.length) {
+    const text = state.companies.length
+      ? "No companies match this filter."
+      : "No companies yet: add one above, or pick them in your Profile.";
+    rows.push(el("tr", {}, el("td", { class: "empty", colspan: 8, text })));
+  }
+  $("#company-list").replaceChildren(...rows);
+  const checked = state.companies.filter((c) => c.selected).length;
+  const total = plural(state.companies.length, "company", "companies");
+  $("#companies-status").textContent =
+    (shown.length === state.companies.length ? total : `${shown.length} of ${total} shown`) + ` · ${checked} checked`;
+  $("#companies-count").textContent = state.companies.length ? String(state.companies.length) : "";
+}
+
+function companyRow(c) {
+  const [label, look] = COMPANY_STATUS[c.status] || [c.status, "queued"];
+  const detail = companyDetail(c);
+  const name = WEB_LINK.test(c.careers || "")
+    ? el("a", { href: c.careers, target: "_blank", rel: "noopener noreferrer", title: "Open its careers page", text: c.name })
+    : c.name;
+  const notes = el("textarea", {
+    class: "company-notes",
+    rows: 1,
+    maxlength: 4000,
+    "aria-label": `Notes on ${c.name}`,
+    placeholder: "Add a note…",
+    onchange: (e) => companyChange("/api/companies/notes", { name: c.name, notes: e.target.value }, `Saved your notes on ${c.name}`, false),
+    onblur: () => state.companiesStale && setTimeout(renderCompanies, 0),
+  });
+  notes.value = c.notes || "";
+  const buttons = [];
+  if (c.selected && state.canRescan) {
+    buttons.push(
+      el("button", {
+        type: "button",
+        class: "rescan",
+        disabled: COMPANY_BUSY.has(c.status),
+        title: "Scan its careers site for jobs again now",
+        text: "Rescan",
+        onclick: () => rescanCompany(c),
+      }),
+    );
+  }
+  buttons.push(
+    el("button", {
+      type: "button",
+      class: "remove",
+      title: "Take it off your companies for good",
+      text: "Remove",
+      onclick: () => removeCompany(c),
+    }),
+  );
+  return el(
+    "tr",
+    { "data-company": companyKey(c.name), class: c.selected ? undefined : "dim" },
+    el(
+      "td",
+      { class: "center" },
+      el("input", {
+        type: "checkbox",
+        checked: c.selected,
+        "aria-label": `Scan ${c.name} and show its jobs`,
+        title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
+        onchange: (e) => {
+          const on = e.target.checked;
+          const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
+          companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
+        },
+      }),
+    ),
+    el("td", { class: "c-title" }, name, c.custom ? el("span", { class: "muted small", text: " (added by you)" }) : null),
+    el(
+      "td",
+      { class: "company-status" },
+      el("span", { class: `badge ${look}`, text: label }),
+      detail ? el("span", { class: "muted small", text: ` ${detail}` }) : null,
+    ),
+    el("td", { class: "num", title: c.jobs ? `${c.new_jobs} new` : undefined, text: String(c.jobs) }),
+    el("td", { text: c.type || "" }),
+    el("td", { class: "c-why", text: c.why || "" }),
+    el("td", { class: "c-notes" }, notes),
+    el("td", { class: "actions" }, buttons),
+  );
+}
+
+// Send one change and show the list the server answers with; reload the jobs it may have
+// shown or hidden (jobs: false for a note, which changes none).
+async function companyChange(path, body, done, jobs = true) {
+  try {
+    const data = await api(path, body);
+    state.companies = data.companies || [];
+    renderCompanies();
+    toast(typeof done === "function" ? done(data) : done);
+    if (jobs) await loadJobs();
+    schedulePoll(); // poll at the busy pace while a company it queued is scanned
+    return data;
+  } catch (e) {
+    showError(`Couldn't change ${body.name || body.names.join(", ")}: ${e.message}`);
+    renderCompanies(); // the box or note back as the server has it
+    return null;
+  }
+}
+
+function rescanCompany(c) {
+  companyChange("/api/companies/rescan", { names: [c.name] }, `Rescanning ${c.name} for jobs`, false);
+}
+
+function removeCompany(c) {
+  const jobs = c.new_jobs ? ` Its ${plural(c.new_jobs, "new job")} will be deleted;` : "";
+  const ok = window.confirm(
+    `Remove ${c.name} from your companies?${jobs} jobs you've built, applied to or moved on stay. ` +
+      "This can't be undone, but you can add the company again.",
+  );
+  if (!ok) return;
+  companyChange(
+    "/api/companies/remove",
+    { name: c.name },
+    (d) => `Removed ${c.name}: ${plural(d.deleted_jobs || 0, "job")} deleted, ${d.kept_jobs || 0} kept`,
+  );
+}
+
+async function addCompany(event) {
+  event.preventDefault();
+  const name = $("#company-add-name").value.trim();
+  if (!name) return;
+  const careers = $("#company-add-careers").value.trim();
+  const data = await companyChange("/api/companies/add", { name, careers }, (d) =>
+    d.added
+      ? `Added ${name}` + (d.queued && d.queued.length ? ": scanning it for jobs now" : "")
+      : `${name} was already listed: it is checked now`,
+  );
+  if (data) {
+    $("#company-add-name").value = "";
+    $("#company-add-careers").value = "";
+  }
+}
+
+async function loadCompanies() {
+  if (state.locked) return;
+  const wasBusy = new Set(state.companies.filter((c) => COMPANY_BUSY.has(c.status)).map((c) => companyKey(c.name)));
+  try {
+    const data = await api("/api/companies");
+    state.companies = data.companies || [];
+    state.canRescan = data.can_rescan !== false;
+  } catch (e) {
+    showError(`Couldn't load your companies: ${e.message}`);
+    return;
+  }
+  renderCompanies();
+  // A company that was being scanned is done: the jobs it found go on the Jobs tab.
+  const finished = state.companies.some((c) => wasBusy.has(companyKey(c.name)) && !COMPANY_BUSY.has(c.status));
+  if (finished) await loadJobs();
+}
+
 // --- wiring ---
 
 // The page's views: Jobs and Runs are tabs, Profile ("setup") and Data are items in the account
@@ -1349,8 +1557,8 @@ function showTab(name) {
 }
 
 // Hide every view but Profile (back to it), or show them all. onboarding.js calls this with
-// whether the profile is set up; the page starts locked, so Jobs, Runs and Data never show
-// before it is: not even their buttons.
+// whether the profile is set up; the page starts locked, so Jobs, Companies, Runs and Data never
+// show before it is: not even their buttons.
 function lockTabs(locked) {
   state.locked = locked;
   for (const button of document.querySelectorAll("[data-tab]")) {
@@ -1367,6 +1575,7 @@ function openJobs() {
   if (state.opened || state.locked || !state.started) return;
   state.opened = true;
   loadJobs();
+  loadCompanies();
   Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
 }
 
@@ -1474,6 +1683,16 @@ function wire() {
     refreshScan().catch(() => {});
   });
   $("#scan-selected").addEventListener("click", () => scanSelected().catch(() => {}));
+  $("#company-add-form").addEventListener("submit", addCompany);
+  $("#companies-refresh").addEventListener("click", () => loadCompanies());
+  let companyTimer;
+  $("#company-search").addEventListener("input", (e) => {
+    clearTimeout(companyTimer);
+    companyTimer = setTimeout(() => {
+      state.companyQuery = e.target.value;
+      renderCompanies();
+    }, 120);
+  });
   $("#add-job").addEventListener("click", addJobDialog);
   $("#add-job-cancel").addEventListener("click", closeAddJobDialog);
   $("#packet-close").addEventListener("click", closePacket);
@@ -1534,7 +1753,7 @@ async function start() {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
-    window.jobPipeline = { scanSelected, loadJobs };
+    window.jobPipeline = { scanSelected, loadJobs, loadCompanies };
     state.ai = auth.ai !== false;
     showCell();
     loadAiKey();

@@ -223,11 +223,11 @@ other Cloudflare settings unset: they are only for [hosting it](docs/DEPLOY.md).
 with "missing required Cloudflare Access configuration", one of the two lines is missing; if the
 browser opens your public hostname and times out, `APP_HOSTNAME` is set.
 
-The page has three tabs:
+The page has four tabs:
 
 - **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
-  Until every question is answered or skipped it is the only tab: Jobs, Runs and Download my
-  data don't show at all, since there is nothing in them yet.
+  Until every question is answered or skipped it is the only tab: Jobs, Companies, Runs and
+  Download my data don't show at all, since there is nothing in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, title fit, where, pay, effort, benefits,
   culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
@@ -244,6 +244,14 @@ The page has three tabs:
   above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
   sort as your order), jobs found later show above the ones you placed, and **Back to rank
   order** forgets it.
+- **Companies**: the companies your profile picked, each with how it stands (scanned, with
+  the jobs its last scan found; no job board found; scan failed; scanning; unchecked), its
+  jobs, type and why it was suggested. Untick a company to skip it in scans and hide its jobs
+  from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
+  notes, **Add company** (it is ticked and scanned, its job board found first when none is on
+  file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
+  haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
+  applied to or moved on stay. The list is the same one the Profile's Companies question edits.
 - **Runs**: each apply run the page started, with its output as it builds.
 
 When the profile is set up, the selected companies are scanned in the background and the matching
@@ -302,7 +310,8 @@ already has jobs or packets; the originals are left as they are).
 
 **Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
 the profile is set up), gives the signed-in account a zip of its own data:
-`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers and uploads) and
+`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers, uploads and company
+notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
 email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,

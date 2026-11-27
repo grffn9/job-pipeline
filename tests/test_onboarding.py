@@ -792,6 +792,37 @@ def test_the_selected_companies_are_the_ticked_ones(tmp_path):
     assert store.selected_companies() == ["Fidelity", "Globex"]
 
 
+def test_the_company_list_is_changed_in_one_step_and_checked_as_an_answer(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("companies", [{"name": "Fidelity", "selected": True, "why": "asset manager"}])
+
+    def add(companies):
+        return [*companies, {"name": "Globex", "selected": True, "custom": True}]
+
+    view = store.update_companies(add)
+    assert [c["name"] for c in view["answers"]["companies"]] == ["Fidelity", "Globex"]
+    assert view["answers"]["companies"][0]["why"] == "asset manager"  # the rest kept
+    assert store.selected_companies() == ["Fidelity", "Globex"]
+
+
+def test_a_company_list_change_the_survey_would_refuse_saves_nothing(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("companies", [{"name": "Fidelity", "selected": True}])
+    with pytest.raises(SurveyError, match="select at least 1"):
+        store.update_companies(lambda cs: [c | {"selected": False} for c in cs])
+    with pytest.raises(SurveyError, match="job board"):
+        store.update_companies(
+            lambda cs: [*cs, {"name": "X", "careers": "https://www.linkedin.com/company/x"}]
+        )
+    assert store.selected_companies() == ["Fidelity"]
+
+
+def test_changing_the_company_list_before_it_is_answered_starts_from_none(tmp_path):
+    store = Onboarding(tmp_path)
+    store.update_companies(lambda cs: [*cs, {"name": "Globex", "selected": True}])
+    assert store.selected_companies() == ["Globex"]
+
+
 @pytest.mark.parametrize("text", ["{not json", "[]", '{"answers": []}'])
 def test_an_unreadable_answers_file_is_an_error_not_a_fresh_start(tmp_path, text):
     (tmp_path / "answers.json").write_text(text, encoding="utf-8")
@@ -869,6 +900,19 @@ def test_a_pull_goes_through_each_company_in_turn_and_reports_each():
     assert done["companies"][0] == {
         "name": "Fidelity", "state": "done", "jobs": 3, "source": None, "message": "3 jobs",
     }  # fmt: skip
+
+
+def test_a_pull_hands_each_companys_outcome_to_on_done():
+    seen = []
+    fetch = FakeFetch({"Vanguard": RuntimeError("board is down")})
+    pull = onboarding.Pull(fetch, on_done=lambda name, outcome: seen.append((name, outcome)))
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    assert [(n, o["state"], o["message"]) for n, o in seen] == [
+        ("Fidelity", "done", "3 jobs"),
+        ("Vanguard", "failed", "board is down"),
+    ]
+    assert seen[0][1]["jobs"] == 3
 
 
 def test_one_company_failing_never_stops_the_others():

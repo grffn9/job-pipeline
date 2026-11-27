@@ -702,6 +702,18 @@ class JobDB:
                 raise JobNotFound(f"No job with id {job_id}")
         return False
 
+    def remove_company(self, company: str) -> tuple[int, int]:
+        """Delete a company's jobs that are still untouched: new, with no packet. Jobs you have
+        moved on (built, applied, interviewing...) stay, as the record of your applications.
+        The company matches ignoring case and spacing. Returns (deleted, kept)."""
+        key = norm(company)
+        untouched = "company_key = ? AND status = 'new' AND packet = ''"
+        with self.write():
+            deleted = self.conn.execute(f"DELETE FROM jobs WHERE {untouched}", (key,)).rowcount
+            q = "SELECT COUNT(*) FROM jobs WHERE company_key = ?"
+            kept = self.conn.execute(q, (key,)).fetchone()[0]
+        return deleted, kept
+
     def set_ai_rule(self, job_id: int, rule: str) -> None:
         """Record the rule on applicants using AI that apply found in one job's posting, on one
         line ("" clears it). Its own short write; the status is left as it is.

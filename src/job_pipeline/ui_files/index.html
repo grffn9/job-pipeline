@@ -18,6 +18,9 @@
       <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false" hidden>
         Jobs <span class="count" id="jobs-count"></span>
       </button>
+      <button type="button" role="tab" id="tab-btn-companies" data-tab="companies" aria-selected="false" hidden>
+        Companies <span class="count" id="companies-count"></span>
+      </button>
       <button type="button" role="tab" id="tab-btn-runs" data-tab="runs" aria-selected="false" hidden>
         Runs <span class="count" id="runs-count"></span>
       </button>
@@ -115,6 +118,45 @@
       </div>
       <footer class="statusbar">
         <span id="status-left"></span>
+      </footer>
+    </section>
+
+    <section class="tab" id="tab-companies" role="tabpanel" aria-labelledby="tab-btn-companies" hidden>
+      <div class="toolbar">
+        <input type="search" id="company-search" placeholder="Filter companies…" aria-label="Filter companies">
+        <form class="company-add" id="company-add-form">
+          <input id="company-add-name" name="name" required maxlength="100" placeholder="Company name"
+                 aria-label="Company to add" autocomplete="organization">
+          <input id="company-add-careers" name="careers" type="url" maxlength="200"
+                 placeholder="Careers page (optional)" aria-label="Its careers page">
+          <button type="submit" class="primary" id="company-add">Add company</button>
+        </form>
+        <span class="spacer"></span>
+        <button type="button" id="companies-refresh">Refresh</button>
+      </div>
+      <p class="company-help muted small">
+        Untick a company to skip it in scans and hide its jobs from Jobs; tick it again to bring
+        them back. Remove takes it off your list for good, with its jobs you haven't acted on.
+      </p>
+      <div class="grid-wrap" aria-label="Companies table">
+        <table class="grid companies-grid" id="company-grid">
+          <thead>
+            <tr class="heads">
+              <th class="center">Checked</th>
+              <th>Company</th>
+              <th>Status</th>
+              <th class="num">Jobs</th>
+              <th>Type</th>
+              <th>Why</th>
+              <th>Notes</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="company-list"></tbody>
+        </table>
+      </div>
+      <footer class="statusbar">
+        <span id="companies-status"></span>
       </footer>
     </section>
 

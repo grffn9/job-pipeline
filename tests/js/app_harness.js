@@ -34,6 +34,11 @@
 // localStorage. The output also has `heads` (the table's column labels, in order), `toggles`
 // (the Columns menu's, in order), `moveOff` (the menu's disabled move buttons, "key dir"),
 // `cellRef` (the formula bar's cell reference) and `storage` (localStorage at the end).
+// Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
+// acts on that company's row, {addCompany: name, careers} submits the Add company form and
+// "companies-load" reloads the list; `companies` in the output is the rows' keys, in order.
+// A view may be a list: one answer per request, the last again once they run out. setup
+// `confirm` is what window.confirm answers (false unless given).
 "use strict";
 
 const vm = require("node:vm");
@@ -147,18 +152,22 @@ function node(id) {
 let focused = null;
 const meta = new Node("meta");
 meta.attrs.content = "t";
-// The view buttons as in index.html: the Jobs and Runs tabs, and the account menu's Profile
-// and Data items (inside #account-menu, which sits inside #account with the picture).
+// The view buttons as in index.html: the Jobs, Companies and Runs tabs, and the account menu's
+// Profile and Data items (inside #account-menu, which sits inside #account with the picture).
 const account = node("account");
 const accountButton = node("account-button");
 const accountMenu = node("account-menu");
 account.append(accountButton, accountMenu);
-const VIEW_BUTTONS = { setup: "menu-profile", jobs: "tab-btn-jobs", runs: "tab-btn-runs", data: "menu-data" };
+const VIEW_BUTTONS = {
+  setup: "menu-profile", jobs: "tab-btn-jobs", companies: "tab-btn-companies", runs: "tab-btn-runs",
+  data: "menu-data",
+};
+const TAB_VIEWS = new Set(["jobs", "companies", "runs"]);
 const tabs = Object.entries(VIEW_BUTTONS).map(([name, id]) => {
   const b = node(id);
   b.tag = "button";
   b.dataset.tab = name;
-  b.attrs.role = name === "jobs" || name === "runs" ? "tab" : "menuitem";
+  b.attrs.role = TAB_VIEWS.has(name) ? "tab" : "menuitem";
   if (b.attrs.role === "menuitem") accountMenu.append(b);
   return b;
 });
@@ -166,7 +175,7 @@ const signOut = node("menu-sign-out");
 signOut.tag = "a";
 signOut.attrs.role = "menuitem";
 accountMenu.append(signOut);
-const sections = ["setup", "jobs", "runs", "data"].map((name) => {
+const sections = Object.keys(VIEW_BUTTONS).map((name) => {
   const s = new Node("section");
   s.id = `tab-${name}`;
   return s;
@@ -246,7 +255,10 @@ async function main() {
     if (path in failing) {
       return { ok: false, status: 500, statusText: "Error", json: async () => ({ error: failing[path] }) };
     }
-    return { ok: true, status: 200, json: async () => views[path] || {} };
+    const view = views[path];
+    // A list of answers: one per request, the last one again once they run out.
+    const answer = Array.isArray(view) ? view[Math.min(calls.filter((c) => c.path === path).length, view.length) - 1] : view;
+    return { ok: true, status: 200, json: async () => answer || {} };
   };
   node("banner").hidden = true; // as in index.html
   node("download-data").hidden = true;
@@ -401,6 +413,25 @@ async function main() {
       toggleRow(action.move).querySelector(`button[data-dir="${action.dir}"]`).fire("click");
     } else if (action.select) {
       querySelector("#grid-wrap").fire("click", { target: row(action.id).querySelector(`td.c-${action.select}`) });
+    } else if (action.company) {
+      const tr = node("company-list").querySelector(`tr[data-company="${action.company.toLowerCase()}"]`);
+      if (action.do === "check" || action.do === "uncheck") {
+        const box = tr.querySelector("input");
+        box.checked = action.do === "check";
+        box.fire("change");
+      } else if (action.do === "notes") {
+        const area = tr.querySelector("textarea");
+        area.value = action.value;
+        area.fire("change");
+      } else {
+        tr.querySelector(`button.${action.do}`).fire("click");
+      }
+    } else if (action.addCompany !== undefined) {
+      node("company-add-name").value = action.addCompany;
+      node("company-add-careers").value = action.careers || "";
+      node("company-add-form").fire("submit");
+    } else if (action === "companies-load") {
+      await window.jobPipeline.loadCompanies();
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -444,6 +475,9 @@ async function main() {
           .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
       ),
       cellRef: node("cell-ref").textContent,
+      companies: node("company-list")
+        .children.filter((r) => r.tag === "tr" && r.dataset.company)
+        .map((r) => r.dataset.company),
       storage: Object.fromEntries(store),
     }),
   );

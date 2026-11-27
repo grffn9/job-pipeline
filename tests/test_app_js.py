@@ -373,14 +373,16 @@ def test_cancel_leaves_the_materials_as_they_were():
 
 def test_only_the_profile_shows_until_the_profile_is_set_up():
     shown = run_page(views([job(1)]), actions=["lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False, "data": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "runs": False,
+                             "data": False}  # fmt: skip
     assert shown["download"] is False
 
 
 def test_jobs_runs_and_data_show_once_the_profile_is_set_up():
     shown = run_page(views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)},
                      actions=["unlock"])  # fmt: skip
-    assert shown["tabs"] == {"setup": True, "jobs": True, "runs": True, "data": True}
+    assert shown["tabs"] == {"setup": True, "jobs": True, "companies": True, "runs": True,
+                             "data": True}  # fmt: skip
     assert shown["download"] is True and shown["noData"] is False
 
 
@@ -492,7 +494,8 @@ def test_unlocking_again_does_not_load_everything_again():
 def test_locking_again_hides_jobs_runs_and_the_download():
     view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
     shown = run_page(view, actions=["unlock", "lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "runs": False, "data": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "runs": False,
+                             "data": False}  # fmt: skip
     assert shown["download"] is False
 
 
@@ -590,6 +593,161 @@ def test_a_moved_column_keeps_its_cells():
     shown = run_page(four_views(jobs), actions=[{"drag": "notes", "drop": "company"}])
     assert shown["heads"][0] == "Notes"
     assert shown["text"].index("first") < shown["text"].index("second")
+
+
+# --- the Companies tab ---
+
+
+def firm(name: str, status: str = "scanned", **extra) -> dict:
+    return {
+        "name": name, "selected": status != "unchecked", "custom": False, "type": "startup",
+        "why": f"{name} builds robots", "careers": "", "notes": "", "jobs": 3, "new_jobs": 2,
+        "last_found": "2026-11-20", "status": status, "message": "", "source": None,
+        "scanned_at": None,
+    } | extra  # fmt: skip
+
+
+def company_views(companies: list[dict], **answers) -> dict:
+    """The page over companies; each company route answers with answers[path] (or the list)."""
+    out = views([job(1)]) | {"/api/companies": {"companies": companies, "can_rescan": True}}
+    for path in ("add", "select", "notes", "remove", "rescan"):
+        out[f"/api/companies/{path}"] = answers.get(path) or {"companies": companies}
+    return out
+
+
+def company_calls(shown: dict, path: str) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == f"/api/companies/{path}"]
+
+
+def test_the_companies_tab_lists_each_company_with_its_status_and_jobs():
+    shown = run_page(
+        company_views(
+            [firm("Acme", message="3 jobs", scanned_at=1_790_000_000),
+             firm("Zeta", "no_board", message="no job board on file yet", jobs=0),
+             firm("Kappa", "unchecked"), firm("Iota", "failed", message="board is down")]
+        )
+    )  # fmt: skip
+    assert shown["companies"] == ["acme", "zeta", "kappa", "iota"]
+    text = "\n".join(shown["text"])
+    assert "Scanned" in text and "3 jobs ·" in text  # with the day it was scanned
+    assert "No job board" in text and "no job board on file yet" in text
+    assert "Unchecked" in text and "Scan failed" in text and "board is down" in text
+    assert "Acme builds robots" in text
+    assert "4 companies · 3 checked" in text
+    assert_no_cli_details(shown["text"])
+
+
+def test_the_companies_are_not_asked_for_until_the_profile_is_set_up():
+    shown = run_page(company_views([firm("Acme")]), locked=True)
+    assert requested(shown, "/api/companies") == 0
+
+
+def test_unticking_a_company_saves_it_and_reloads_the_jobs():
+    after = {"companies": [firm("Acme", "unchecked")]}
+    shown = run_page(
+        company_views([firm("Acme")], select=after),
+        actions=[{"company": "Acme", "do": "uncheck"}],
+    )
+    assert company_calls(shown, "select") == [{"name": "Acme", "selected": False}]
+    assert requested(shown, "/api/jobs") == 2  # once to open, again for the jobs it hid
+    assert "Unchecked" in shown["text"]
+    assert any("Acme unchecked" in s for s in shown["text"])
+
+
+def test_a_refused_untick_shows_why_and_keeps_the_box_ticked():
+    shown = run_page(
+        company_views([firm("Acme")]),
+        failing={"/api/companies/select": "Companies: select at least 1"},
+        actions=[{"company": "Acme", "do": "uncheck"}],
+    )
+    assert shown["banner"] == "Couldn't change Acme: Companies: select at least 1"
+    assert "Scanned" in shown["text"]
+
+
+def test_notes_on_a_company_are_saved_when_changed():
+    after = {"companies": [firm("Acme", notes="met at a fair")]}
+    shown = run_page(
+        company_views([firm("Acme")], notes=after),
+        actions=[{"company": "Acme", "do": "notes", "value": "met at a fair"}],
+    )
+    assert company_calls(shown, "notes") == [{"name": "Acme", "notes": "met at a fair"}]
+    assert any("Saved your notes on Acme" in s for s in shown["text"])
+
+
+def test_rescan_queues_the_company_and_shows_it_scanning():
+    after = {"companies": [firm("Acme", "scanning")], "queued": ["Acme"]}
+    shown = run_page(
+        company_views([firm("Acme")], rescan=after),
+        actions=[{"company": "Acme", "do": "rescan"}],
+    )
+    assert company_calls(shown, "rescan") == [{"names": ["Acme"]}]
+    assert "Scanning…" in shown["text"]
+
+
+def test_an_unticked_company_has_no_rescan_button():
+    shown = run_page(company_views([firm("Acme", "unchecked"), firm("Zeta")]))
+    rescans = [s for s in shown["text"] if s == "Rescan"]
+    assert len(rescans) == 1
+
+
+def test_removing_a_company_asks_first_and_does_nothing_when_cancelled():
+    shown = run_page(company_views([firm("Acme")]), actions=[{"company": "Acme", "do": "remove"}])
+    assert len(shown["confirms"]) == 1
+    assert "Remove Acme" in shown["confirms"][0] and "2 new jobs" in shown["confirms"][0]
+    assert company_calls(shown, "remove") == []
+
+
+def test_removing_a_company_once_confirmed_says_what_went():
+    after = {"companies": [], "removed": "Acme", "deleted_jobs": 2, "kept_jobs": 1}
+    shown = run_page(
+        company_views([firm("Acme")], remove=after),
+        actions=[{"company": "Acme", "do": "remove"}],
+        confirm=True,
+    )
+    assert company_calls(shown, "remove") == [{"name": "Acme"}]
+    assert shown["companies"] == []
+    assert any("Removed Acme: 2 jobs deleted, 1 kept" in s for s in shown["text"])
+    assert requested(shown, "/api/jobs") == 2
+
+
+def test_adding_a_company_lists_it_and_says_it_is_being_scanned():
+    after = {"companies": [firm("Acme"), firm("Globex", "queued")], "added": True,
+             "queued": ["Globex"]}  # fmt: skip
+    shown = run_page(
+        company_views([firm("Acme")], add=after),
+        actions=[{"addCompany": "Globex", "careers": "https://globex.example/jobs"}],
+    )
+    assert company_calls(shown, "add") == [
+        {"name": "Globex", "careers": "https://globex.example/jobs"}
+    ]
+    assert shown["companies"] == ["acme", "globex"]
+    assert any("Added Globex: scanning it for jobs now" in s for s in shown["text"])
+
+
+def test_a_finished_rescan_reloads_the_jobs():
+    busy = {"companies": [firm("Acme", "scanning")], "can_rescan": True}
+    done = {"companies": [firm("Acme")], "can_rescan": True}
+    page = company_views([firm("Acme")]) | {"/api/companies": [busy, done]}
+    shown = run_page(page, actions=["companies-load"])
+    assert requested(shown, "/api/jobs") == 2
+
+
+def test_the_jobs_tab_says_how_many_jobs_unticked_companies_hide():
+    page = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], hidden=4)}
+    shown = run_page(page)
+    assert any("4 jobs from unchecked companies hidden" in s for s in shown["text"])
+
+
+def test_index_html_has_the_companies_tab_hidden_until_set_up():
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="tab-companies"' in page and 'id="company-list"' in page
+    assert 'data-tab="companies" aria-selected="false" hidden' in page
+
+
+def test_an_empty_jobs_table_says_when_unticked_companies_hide_its_jobs():
+    page = views([]) | {"/api/jobs": jobs_view([], hidden=3)}
+    empty = [s for s in run_page(page)["text"] if s.startswith("No jobs to show")]
+    assert len(empty) == 1 and "Companies tab" in empty[0]
 
 
 # --- moving rows: drag a row's number, Shift to swap, Alt+arrows, back to rank order ---

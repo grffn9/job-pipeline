@@ -1179,6 +1179,19 @@ class Onboarding:
             data["synced"] = record
             self._write(data)
 
+    def update_companies(self, change: Callable[[list[dict]], list[dict]]) -> dict:
+        """Change the company list in one step, as the Companies tab does: change gets a copy
+        of the saved list ([] before it is answered) and returns the new one, which is checked
+        as the companies answer is. The view after it; SurveyError leaves everything as it was."""
+        with self._lock:
+            data = self._read()
+            saved = data["answers"].get("companies")
+            listed = saved if isinstance(saved, list) else []
+            companies = [dict(c) for c in listed if isinstance(c, dict)]
+            data["answers"]["companies"] = validate("companies", change(companies))
+            self._write(data)
+            return self._shown(data)
+
     def selected_companies(self) -> list[str]:
         """The companies the person kept ticked, in their list's order."""
         companies = self.answers().get("companies") or []
@@ -1413,7 +1426,7 @@ def board_scanner(
     return pull
 
 
-def _outcome(result: object) -> dict:
+def outcome(result: object) -> dict:
     """A fetch's answer in the shape the page shows; anything else is the fetch failing."""
     if not isinstance(result, dict):
         return {"state": "failed", "message": "the pull returned nothing usable"}
@@ -1427,13 +1440,34 @@ def _outcome(result: object) -> dict:
     }
 
 
+def fetch_once(fetch: Fetch, company: str) -> dict:
+    """Pull one company's jobs with fetch: its outcome, a failure when fetch raises (the error
+    goes to the log, the page gets it without server paths)."""
+    try:
+        return outcome(fetch(company))
+    except Exception as e:  # noqa: BLE001 - shown on the page; the rest still run
+        logging.getLogger(__name__).exception("couldn't pull %s", company)
+        return {"state": "failed", "jobs": None, "source": None,
+                "message": redact.paths(str(e)) or type(e).__name__}  # fmt: skip
+
+
+def done_with(on_done: Callable[[str, dict], object], company: str, result: dict) -> None:
+    """Tell on_done how a company's pull went; a record that can't be kept is only logged."""
+    try:
+        on_done(company, dict(result))
+    except Exception:  # noqa: BLE001 - the jobs are saved; only the record is missing
+        logging.getLogger(__name__).exception("couldn't record how %s's pull went", company)
+
+
 class Pull:
     """Pulls the approved companies' jobs in the background, one company at a time, so the
     page can show each one's progress. Asking again for the same companies carries on; a new
-    list starts over, and the old pull stops after the company it is on."""
+    list starts over, and the old pull stops after the company it is on. on_done(company,
+    outcome) is told each company's outcome as it finishes (the Companies tab keeps them)."""
 
-    def __init__(self, fetch: Fetch):
+    def __init__(self, fetch: Fetch, on_done: Callable[[str, dict], object] | None = None):
         self._fetch = fetch
+        self._on_done = on_done
         self._lock = threading.Condition()
         self._run: dict | None = None
         self._generation = 0
@@ -1466,13 +1500,11 @@ class Pull:
                 if generation != self._generation:
                     return  # a newer pull replaced this one
                 company["state"] = "running"
-            try:
-                outcome = _outcome(self._fetch(company["name"]))
-            except Exception as e:  # noqa: BLE001 - shown on the page; the rest still run
-                logging.getLogger(__name__).exception("couldn't pull %s", company["name"])
-                outcome = {"state": "failed", "message": redact.paths(str(e)) or type(e).__name__}
+            result = fetch_once(self._fetch, company["name"])
             with self._lock:
-                company.update(outcome)
+                company.update(result)
+            if self._on_done is not None:
+                done_with(self._on_done, company["name"], result)
         with self._lock:
             if generation == self._generation:
                 run |= {"state": "done", "ended": time.time()}
