@@ -1423,6 +1423,7 @@ async function addJob(event) {
     });
     closeAddJobDialog();
     await loadJobs();
+    loadCompanies();
     toast(job.added ? `Added #${job.job.id}` : `#${job.job.id} was already in your jobs`);
   } catch (e) {
     error.textContent = `Couldn't add this job: ${e.message}`;
@@ -1612,6 +1613,7 @@ const COMPANY_STATUS = {
   no_board: ["No job board", "skipped"],
   failed: ["Scan failed", "failed"],
   not_scanned: ["Not scanned yet", "idle"],
+  unlisted: ["Not on your list", "idle"],
 };
 const COMPANY_BUSY = new Set(["queued", "scanning"]);
 
@@ -1629,6 +1631,7 @@ function companyDetail(c) {
   const what =
     c.message ||
     (c.status === "unchecked" ? "skipped in scans; its jobs are hidden from Jobs" : "") ||
+    (c.status === "unlisted" ? "found in your jobs; add it to scan it" : "") ||
     (c.status === "scanned" && !c.scanned_at && c.last_found ? `jobs found ${c.last_found}` : "");
   return [what, when].filter(Boolean).join(" · ");
 }
@@ -1677,6 +1680,22 @@ function companyRow(c) {
   });
   notes.value = c.notes || "";
   const buttons = [];
+  if (c.listed === false) {
+    buttons.push(
+      el("button", {
+        type: "button",
+        class: "add-to-list",
+        title: "Add it to your companies, checked, and scan it",
+        text: "Add to list",
+        onclick: () =>
+          companyChange("/api/companies/add", { name: c.name }, (d) =>
+            d.added
+              ? `Added ${c.name}` + (d.queued && d.queued.length ? ": scanning it for jobs now" : "")
+              : `${c.name} was already listed: it is checked now`,
+          ),
+      }),
+    );
+  }
   if (c.selected && state.canRescan) {
     buttons.push(
       el("button", {
@@ -1693,28 +1712,30 @@ function companyRow(c) {
     el("button", {
       type: "button",
       class: "remove",
-      title: "Take it off your companies for good",
+      title: c.listed === false ? "Delete its untouched jobs and notes" : "Take it off your companies for good",
       text: "Remove",
       onclick: () => removeCompany(c),
     }),
   );
   return el(
     "tr",
-    { "data-company": companyKey(c.name), class: c.selected ? undefined : "dim" },
+    { "data-company": companyKey(c.name), class: c.selected || c.listed === false ? undefined : "dim" },
     el(
       "td",
       { class: "center" },
-      el("input", {
-        type: "checkbox",
-        checked: c.selected,
-        "aria-label": `Scan ${c.name} and show its jobs`,
-        title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
-        onchange: (e) => {
-          const on = e.target.checked;
-          const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
-          companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
-        },
-      }),
+      c.listed === false
+        ? null
+        : el("input", {
+            type: "checkbox",
+            checked: c.selected,
+            "aria-label": `Scan ${c.name} and show its jobs`,
+            title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
+            onchange: (e) => {
+              const on = e.target.checked;
+              const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
+              companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
+            },
+          }),
     ),
     el("td", { class: "c-title" }, name, c.custom ? el("span", { class: "muted small", text: " (added by you)" }) : null),
     el(
@@ -1756,7 +1777,7 @@ function rescanCompany(c) {
 function removeCompany(c) {
   const jobs = c.new_jobs ? ` Its ${plural(c.new_jobs, "new job")} will be deleted;` : "";
   const ok = window.confirm(
-    `Remove ${c.name} from your companies?${jobs} jobs you've built, applied to or moved on stay. ` +
+    `Remove ${c.name}${c.listed === false ? "" : " from your companies"}?${jobs} jobs you've built, applied to or moved on stay. ` +
       "This can't be undone, but you can add the company again.",
   );
   if (!ok) return;
@@ -1815,6 +1836,7 @@ function showTab(name) {
   for (const section of document.querySelectorAll(".tab")) {
     section.hidden = section.id !== `tab-${name}`;
   }
+  if (name === "companies" && state.opened) loadCompanies();
 }
 
 // Hide every view but Profile (back to it), or show them all. onboarding.js calls this with

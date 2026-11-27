@@ -836,8 +836,19 @@ class CompanyScans:
 
 
 # How a company stands, by the word company_rows gives: busy first, then how its last scan went.
-COMPANY_STATES = ("unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned")
+COMPANY_STATES = (
+    "unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned", "unlisted",
+)  # fmt: skip
 _SCAN_STATUS = {"done": "scanned", "skipped": "no_board", "failed": "failed"}
+
+
+def _job_counts(jobs: list[dict]) -> dict:
+    dates = [str(r["scan_date"]) for r in jobs if r.get("scan_date")]
+    return {
+        "jobs": len(jobs),
+        "new_jobs": sum(r.get("status") == "new" for r in jobs),
+        "last_found": max(dates) if dates else None,
+    }
 
 
 def company_rows(
@@ -848,7 +859,9 @@ def company_rows(
     stored jobs (jobs, new_jobs, last_found: the latest day one was found) and how it stands:
     status, one of COMPANY_STATES, with the last scan's message, source and scanned_at. book is
     CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
-    scanning ("queued" | "running"), each keyed by db.norm of the name."""
+    scanning ("queued" | "running"), each keyed by db.norm of the name. Companies that have
+    stored jobs but aren't on the list follow the listed ones, by name, with listed False and
+    status "unlisted": their jobs show on Jobs, and the page offers to add them."""
     found: dict[str, list[dict]] = {}
     for row in rows:
         found.setdefault(norm(row.get("company")), []).append(row)
@@ -858,7 +871,6 @@ def company_rows(
         entry = book.get(key) or {}
         scan = entry.get("scan") if isinstance(entry.get("scan"), dict) else {}
         jobs = found.get(key, [])
-        dates = [str(r["scan_date"]) for r in jobs if r.get("scan_date")]
         if not c.get("selected"):
             status = "unchecked"
         elif key in busy:
@@ -870,20 +882,43 @@ def company_rows(
         out.append(
             {
                 "name": str(c.get("name") or ""),
+                "listed": True,
                 "selected": bool(c.get("selected")),
                 "custom": bool(c.get("custom")),
                 "type": str(c.get("type") or ""),
                 "why": str(c.get("why") or ""),
                 "careers": str(c.get("careers") or ""),
                 "notes": str(entry.get("notes") or ""),
-                "jobs": len(jobs),
-                "new_jobs": sum(r.get("status") == "new" for r in jobs),
-                "last_found": max(dates) if dates else None,
                 "status": status,
                 "message": str(scan.get("message") or ""),
                 "source": scan.get("source") or None,
                 "scanned_at": scan.get("at"),
             }
+            | _job_counts(jobs)
+        )
+    listed_keys = {norm(c.get("name")) for c in companies}
+    unlisted_names: dict[str, str] = {}
+    for row in rows:
+        key = norm(row.get("company"))
+        if key and key not in listed_keys:
+            unlisted_names.setdefault(key, " ".join(str(row["company"]).split()))
+    for key, name in sorted(unlisted_names.items(), key=lambda kv: kv[1].casefold()):
+        out.append(
+            {
+                "name": name,
+                "listed": False,
+                "selected": False,
+                "custom": False,
+                "type": "",
+                "why": "",
+                "careers": "",
+                "notes": str((book.get(key) or {}).get("notes") or ""),
+                "status": "unlisted",
+                "message": "",
+                "source": None,
+                "scanned_at": None,
+            }
+            | _job_counts(found[key])
         )
     return out
 
@@ -1657,6 +1692,18 @@ class Handler(BaseHTTPRequestHandler):
                 return c
         raise _Refused(HTTPStatus.NOT_FOUND, f"{name} isn't one of your companies")
 
+    def _known(self, name: str) -> tuple[str, bool]:
+        """A company's name as the list has it (listed=True), else as its stored jobs do
+        (listed=False); refused when it is neither."""
+        try:
+            return str(self._listed(name)["name"]), True
+        except _Refused:
+            rows, _ = self._stored()
+            for row in rows:
+                if norm(row.get("company")) == norm(name):
+                    return " ".join(str(row["company"]).split()), False
+            raise
+
     def _change_companies(self, name: str, change: Callable[[dict], dict | None]) -> None:
         """Change (or, when change gives None, drop) one listed company's survey entry."""
         self._listed(name)
@@ -1714,28 +1761,30 @@ class Handler(BaseHTTPRequestHandler):
         notes = body.get("notes")
         if not isinstance(notes, str):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "notes": text}')
-        listed = self._listed(name)
-        self._ws().book.save_notes(str(listed["name"]), notes)
+        known, _ = self._known(name)
+        self._ws().book.save_notes(known, notes)
         return self._companies()
 
     def _remove_company(self, body) -> dict:
         """Take a company off the list for good: its notes and scan record go, and so do its
         jobs that are still untouched (JobDB.remove_company); those you moved on stay. The
-        list is changed first, so a removal the survey refuses deletes nothing."""
+        list is changed first, so a removal the survey refuses deletes nothing. A company
+        that is only in your stored jobs has no list entry to drop."""
         name = self._name(body)
-        listed = str(self._listed(name)["name"])
-        self._change_companies(name, lambda c: None)
+        known, listed = self._known(name)
+        if listed:
+            self._change_companies(name, lambda c: None)
         ws = self._ws()
-        ws.book.forget(listed)
+        ws.book.forget(known)
         deleted = kept = 0
         try:
             with ws.open_db() as db:
                 if ws.backups is not None:
                     db.backup_dir = ws.backups / date.today().isoformat() / "backup"
-                deleted, kept = db.remove_company(listed)
+                deleted, kept = db.remove_company(known)
         except NoDatabase:
             pass  # no jobs to delete
-        return self._companies() | {"removed": listed, "deleted_jobs": deleted, "kept_jobs": kept}
+        return self._companies() | {"removed": known, "deleted_jobs": deleted, "kept_jobs": kept}
 
     def _rescan(self, body) -> dict:
         """Queue a rescan of each ticked company named: {"names": [companies]}."""

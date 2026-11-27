@@ -58,7 +58,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
   notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
-  the server's slots, logged as a scan run). An unticked company's jobs are hidden from
+  the server's slots, logged as a scan run). Companies that only appear in stored jobs follow
+  the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login

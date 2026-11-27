@@ -922,7 +922,8 @@ def test_a_moved_column_keeps_its_cells():
 
 def firm(name: str, status: str = "scanned", **extra) -> dict:
     return {
-        "name": name, "selected": status != "unchecked", "custom": False, "type": "startup",
+        "name": name, "listed": status != "unlisted",
+        "selected": status not in ("unchecked", "unlisted"), "custom": False, "type": "startup",
         "why": f"{name} builds robots", "careers": "", "notes": "", "jobs": 3, "new_jobs": 2,
         "last_found": "2026-11-20", "status": status, "message": "", "source": None,
         "scanned_at": None,
@@ -1044,6 +1045,31 @@ def test_adding_a_company_lists_it_and_says_it_is_being_scanned():
     ]
     assert shown["companies"] == ["acme", "globex"]
     assert any("Added Globex: scanning it for jobs now" in s for s in shown["text"])
+
+
+def test_an_unlisted_company_shows_not_on_your_list_and_can_be_added_or_removed():
+    unlisted = firm("Beta", "unlisted", type="", why="")
+    shown = run_page(
+        company_views([unlisted]),
+        actions=[{"company": "Beta", "do": "remove"}],
+    )
+    assert "Not on your list" in shown["text"]
+    assert "Add to list" in shown["text"]
+    assert "Delete its untouched jobs and notes" in shown["text"]
+    assert "Tick to scan it and show its jobs" not in shown["text"]
+    assert "1 company · 0 checked" in shown["text"]
+    assert shown["confirms"] and "Remove Beta?" in shown["confirms"][0]
+    assert "from your companies" not in shown["confirms"][0]
+
+    after_add = {"companies": [firm("Beta", "queued", custom=True)], "added": True,
+                 "queued": ["Beta"]}  # fmt: skip
+    added = run_page(
+        company_views([unlisted], add=after_add),
+        actions=[{"company": "Beta", "do": "add-to-list"}],
+    )
+    assert company_calls(added, "add") == [{"name": "Beta"}]
+    assert any("Added Beta: scanning it for jobs now" in s for s in added["text"])
+    assert "1 company · 1 checked" in added["text"]
 
 
 def test_a_finished_rescan_reloads_the_jobs():
