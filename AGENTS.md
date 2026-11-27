@@ -83,7 +83,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (with the experiences in setup-answers.json and only the files they list copied beside it),
   which also drafts the skipped cover letter template once; `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets, and
-  `apply.letter_prompt` the bundled `profile-cover-letter`), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).

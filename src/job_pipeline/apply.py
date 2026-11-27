@@ -612,8 +612,9 @@ PROFILE_LETTER = "profile-cover-letter"
 
 
 def letter_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
-    """The prompt a packet's cover letter is written with: PROFILE_LETTER for one built from
-    the survey, unless prefs name a letter prompt of their own (which always wins)."""
+    """The prompt a packet's cover letter and essay answers are written with: PROFILE_LETTER
+    for one built from the survey, unless prefs name a letter prompt of their own (which
+    always wins)."""
     if survey is not None and prefs.letter_prompt == Prefs.letter_prompt:
         return PROFILE_LETTER
     return prefs.letter_prompt
@@ -1315,11 +1316,12 @@ class _Job:
             self._checked_page(entry["page_check"], entry.get("page_flag"))
 
     def _draft_answers(self, resume: str) -> None:
-        """Run the letter prompt in questions mode on the form's essays, then write answers.md
-        from the drafts it saved, with each one's length against its limit."""
+        """Run the packet's letter prompt in questions mode on the form's essays (for a survey
+        packet, the profile one, drawing on its experiences), then write answers.md from the
+        drafts it saved, with each one's length against its limit."""
         path = self.folder / ANSWERS_FILE
         path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
-        self._run("questions", self.prefs.letter_prompt, ANSWERS_FILE, resume)
+        self._run("questions", letter_prompt(self.prefs, self.survey), ANSWERS_FILE, resume)
         if not path.is_file():
             raise _Failed(f"the agent didn't save {ANSWERS_FILE}")
         try:
