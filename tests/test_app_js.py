@@ -364,6 +364,70 @@ def test_the_review_says_while_the_ai_revises_a_piece():
     assert "Revising your resume…" in shown["text"]
 
 
+def revision_views(after_results: dict, state: str = "done") -> dict:
+    """The review's job with a revision running, then ended with after_results by the poll."""
+    out = review_views()
+    before = run(2, [12], "running", what="revise", job=12, step="Revising your resume")
+    after = run(2, [12], state, what="revise", results=after_results)
+    out["/api/runs"] = [{"runs": [before]}, {"runs": [after]}]
+    return out
+
+
+def test_a_failed_revision_says_why_inside_the_open_review():
+    failed = {"12": {"state": "failed", "message": "the agent isn't signed in"}}
+    shown = run_page(
+        revision_views(failed, "failed"), actions=[{"click": "review", "id": 12}, "poll"]
+    )
+    assert "review-dialog" in shown["opened"]
+    assert "Couldn't make your change: the agent isn't signed in" in shown["text"]
+    assert shown["banner"] == ""  # not behind the review, where it can't be seen
+    assert "Revising your resume…" not in shown["text"]
+
+
+def test_a_finished_revision_says_so_inside_the_open_review():
+    done = {"12": {"state": "revised", "message": ""}}
+    shown = run_page(revision_views(done), actions=[{"click": "review", "id": 12}, "poll"])
+    assert "Made your change: the preview shows it" in shown["text"]  # the review's own line
+    assert "Made your change to #12's packet" not in shown["text"]  # no toast behind it
+    reloads = [c for c in shown["calls"] if c["path"] == "/api/review/12"]
+    assert len(reloads) == 2  # opened, then reloaded to show the change
+
+
+def test_a_revision_outcome_clears_when_you_ask_for_another_change():
+    failed = {"12": {"state": "failed", "message": "the agent isn't signed in"}}
+    shown = run_page(
+        revision_views(failed, "failed"),
+        actions=[{"click": "review", "id": 12}, "poll", {"revise": "Shorter summary"}],
+    )
+    assert not any("Couldn't make your change" in s for s in shown["text"])
+
+
+def test_a_revision_ending_with_the_review_closed_tells_the_page():
+    failed = {"12": {"state": "failed", "message": "the agent isn't signed in"}}
+    shown = run_page(revision_views(failed, "failed"), actions=["poll"])
+    assert shown["banner"] == "Couldn't change #12's packet: the agent isn't signed in"
+
+
+def test_a_toast_raised_over_an_open_dialog_shows_above_it():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"revise": "Warmer"}])
+    assert shown["top"] == ["review-dialog", "toast"]
+
+
+def test_a_showing_toast_stays_above_a_dialog_opened_after_it():
+    before = run(1, [12], "running", job=12, step="Checking your packet")
+    after = run(1, [12], "done", results={"12": {"state": "built", "message": ""}})
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    page = poll_views([job(12)], before, after, [ready])
+    page["/api/review/12"] = REVIEW
+    shown = run_page(page, actions=["poll", {"click": "review", "id": 12}])
+    assert shown["top"] == ["review-dialog", "toast"]
+
+
+def test_index_html_shows_the_toast_in_the_top_layer():
+    page = INDEX.read_text(encoding="utf-8")
+    assert '<div class="toast" id="toast" role="status" popover="manual" hidden>' in page
+
+
 # --- editing what you track, and correcting what a scan got wrong, in the table ---
 
 EDIT_KEYS = ("company", "status", "submitted", "notes", "title", "workplace", "materials",

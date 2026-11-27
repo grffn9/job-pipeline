@@ -167,13 +167,30 @@ function showError(message) {
   $("#banner").hidden = false;
 }
 
+// The toast is a popover, so it shows in the top layer over any open dialog. Showing it again
+// puts it back on top of whatever opened since (raiseToast).
 let toastTimer;
 function toast(message) {
   const box = $("#toast");
   box.textContent = message;
   box.hidden = false;
+  raiseToast();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (box.hidden = true), 4000);
+  toastTimer = setTimeout(() => {
+    box.hidden = true;
+    if (typeof box.hidePopover === "function") box.hidePopover();
+  }, 4000);
+}
+
+function raiseToast() {
+  const box = $("#toast");
+  if (box.hidden || typeof box.showPopover !== "function") return;
+  try {
+    box.hidePopover();
+    box.showPopover();
+  } catch {
+    // an older browser without the top layer: the toast shows as it did
+  }
 }
 
 function letter(i) {
@@ -1067,6 +1084,7 @@ async function applyTo(jobs) {
 function openDialog(dialog) {
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", "");
+  raiseToast(); // a toast already showing stays above the dialog
 }
 
 function closeDialog(dialog) {
@@ -1199,14 +1217,15 @@ function renderReview() {
 }
 
 // While a run is working on the packet open for review (a revision, say), the review says
-// what it is doing and takes no other change.
+// what it is doing and takes no other change; once a revision is made it says so (r.done).
 function renderReviewBusy() {
   const r = state.review;
   if (!r) return;
   const a = state.active.get(r.id);
   const busy = $("#review-busy");
-  busy.hidden = !a;
-  busy.textContent = a ? runWords(a) : "";
+  const words = a ? runWords(a) : r.done || "";
+  busy.hidden = !words;
+  busy.textContent = words;
   $("#review-revise").disabled = Boolean(a) || !state.ai;
   $("#review-revise").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a);
@@ -1229,6 +1248,7 @@ async function revisePiece(event) {
     return;
   }
   error.hidden = true;
+  r.done = null;
   try {
     await api("/api/review/revise", { id: r.id, piece: r.piece, request });
     $("#review-request").value = "";
@@ -1295,15 +1315,12 @@ function addJobDialog() {
   const dialog = $("#add-job-dialog");
   $("#add-job-error").hidden = true;
   $("#add-job-form").reset();
-  if (typeof dialog.showModal === "function") dialog.showModal();
-  else dialog.setAttribute("open", "");
+  openDialog(dialog);
   $("#add-company").focus();
 }
 
 function closeAddJobDialog() {
-  const dialog = $("#add-job-dialog");
-  if (typeof dialog.close === "function") dialog.close();
-  else dialog.removeAttribute("open");
+  closeDialog($("#add-job-dialog"));
 }
 
 async function addJob(event) {
@@ -1442,9 +1459,17 @@ async function tellEnded(id, runId) {
   const result = (run.results || {})[String(id)];
   const why = (result && result.message) || run.error || "the run stopped before it finished";
   if (run.what === "revise") {
-    if (result && result.state === "revised") toast(`Made your change to #${id}'s packet`);
+    const made = result && result.state === "revised";
+    const r = state.review;
+    if (r && r.id === id) {
+      // The review is open over the page's banner: say how it went inside it.
+      r.done = made ? "Made your change: the preview shows it" : null;
+      const error = $("#review-error");
+      error.textContent = made ? "" : `Couldn't make your change: ${why}`;
+      error.hidden = made;
+      await reloadReview();
+    } else if (made) toast(`Made your change to #${id}'s packet`);
     else showError(`Couldn't change #${id}'s packet: ${why}`);
-    if (state.review && state.review.id === id) await reloadReview();
     return;
   }
   if (result && result.state === "built") toast(`#${id}'s packet is ready: press Review to check it`);
