@@ -36,11 +36,15 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table and
   Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
-  no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs and
-  Runs (and Download my data) stay hidden until the profile survey is complete (`lockTabs` in
+  no CDN); it must only set job data as text. It is user-facing: no CLI reference, and Jobs
+  (and Download my data) stay hidden until the profile survey is complete (`lockTabs` in
   `app.js`, which loads them only once unlocked), and the server answers their routes 409 until
   then (`ui.SET_UP_GETS`/`SET_UP_POSTS`); a complete profile is edited in place on the Profile
-  page, never walked again.
+  page, never walked again. There is no Runs tab: each run reports its step, each job's result
+  and its agent's questions to a `--progress` folder of its own (`progress.py`), the job's row
+  shows them, its Answer questions dialog answers them (`ui.Runs.answer`), and a built packet's
+  Review dialog shows its pieces (`ui.review_pieces`), queues `job-pipeline revise` runs and
+  downloads them as one zip.
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
   (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with
@@ -68,7 +72,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Apply pipeline: `apply.py` builds a job's application packet (the per-job steps and their
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`,
-  which also drafts the skipped cover letter template once), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  which also drafts the skipped cover letter template once; a build the ui started may ask the
+  person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
+  built packet as asked), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
