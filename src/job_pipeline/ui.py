@@ -129,11 +129,11 @@ COLUMNS = [
     )
 ]
 # Stored properties the page doesn't show: the duplicate-check keys, which fields were corrected
-# by hand, how the row got here, the classifier's old reasons, and the places and ways of
-# working that the Location column sums up.
+# by hand, how the row got here, whether it was removed (a shown row never is), the classifier's
+# old reasons, and the places and ways of working that the Location column sums up.
 _INTERNAL = (
-    "title_key", "company_key", "edited", "entered", "reason", "variants", "locations",
-    "countries", "workplace",
+    "title_key", "company_key", "edited", "entered", "removed", "reason", "variants",
+    "locations", "countries", "workplace",
 )  # fmt: skip
 
 
@@ -1012,7 +1012,9 @@ COMPANY_POSTS = frozenset(
 # a run's answers, and the review's revisions and undos
 RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise", "/api/review/undo"})
 SET_UP_POSTS = (
-    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
+    frozenset(
+        {"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add", "/api/jobs/remove"}
+    )
     | COMPANY_POSTS
     | RUN_POSTS
 )
@@ -1404,6 +1406,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._scan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/update":
             self._json(self._edit(body))
+        elif path == "/api/jobs/remove":
+            self._json(self._remove_job(body))
         elif path == "/api/order":
             self._json(self._order(body))
         elif path == "/api/add":
@@ -2158,6 +2162,27 @@ class Handler(BaseHTTPRequestHandler):
         table = job_rows(rows, self._prefs(), ws.applications)
         job = next(r for r in table if r["id"] == job_id)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
+
+    def _remove_job(self, body) -> dict:
+        """Remove one job the person doesn't want: {"id": job id}. It leaves the table, and a
+        scan that finds it again leaves it out (JobDB.remove); a job they applied to may go too.
+        The day's first change backs up the database, as an edit does. Returns the table
+        ranked again (jobs)."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        ws = self._ws()
+        with ws.open_db() as db:
+            if ws.backups is not None:
+                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            try:
+                db.remove(job_id, date.today().isoformat())
+            except JobNotFound as e:
+                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+            rows = db.list()
+        off = self._unticked()
+        shown = [r for r in rows if norm(r.get("company")) not in off]
+        return {"ok": True, "id": job_id, "jobs": job_rows(shown, self._prefs(), ws.applications)}
 
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
