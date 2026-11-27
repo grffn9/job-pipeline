@@ -411,8 +411,10 @@ order:
    A file is uploaded when you pick it and kept beside your other uploads; one you remove is
    deleted when you save. Your tailored resumes and cover letters are to be written from these.
    Asked in turn, but a survey finished before it was added stays finished.
-8. **Resume style**: upload a resume whose style to copy (.docx, .pdf, .doc, .odt, .rtf, .md or
-   .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and tone.
+8. **Resume style**: optionally upload a resume whose style to copy (.docx, .pdf, .doc, .odt,
+   .rtf, .md or .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and
+   tone. Skip it to use a standard layout; your resumes are then written from your experiences
+   alone, and Apply asks you to add experiences in Profile if there are none.
 9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
    use a standard style.
 10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
@@ -447,7 +449,9 @@ Profile, with your other answers as prompt context. Each resume is written from 
 with their links and attached files as evidence. The uploaded resume is used only for style
 (layout, fonts, section order, tone and length): a `.docx` is the layout each resume keeps, and
 another format is styled after in a standard layout. A survey finished before experiences were
-asked has none, so its resumes are tailored from the uploaded resume's content instead. Each
+asked has none, so its resumes are tailored from the uploaded resume's content instead. With the
+resume upload skipped, each resume is written from your experiences in a standard layout, with
+your name, contact and education from the Profile. Each
 cover letter is written from your experiences too (the bundled `profile-cover-letter` prompt),
 picking the two or three that best fit the job (from your resume when no experiences are saved),
 and takes only its style from your cover letter upload: its layout, tone and length, never what
@@ -615,10 +619,10 @@ missing is an error, and so is a `<prompt name>.md` there that can't be read. A 
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
-when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with an
-uploaded resume, its uploads are used instead (see the setup survey above). The run says which
-source it used, and so does each packet's `notes.md`. A `cover_letter_template.<ext>` among the
-sources is the template every cover letter follows. A packet built from the setup survey writes
+when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
+experiences or an uploaded resume, its uploads and answers are used instead (see the setup
+survey above). The run says which source it used, and so does each packet's `notes.md`. A
+`cover_letter_template.<ext>` among the sources is the template every cover letter follows. A packet built from the setup survey writes
 its letter with the `profile-cover-letter` prompt instead, from the experiences in its
 `setup-answers.json`, and reads the template as a style guide only; a letter prompt you name in
 `apply.letter_prompt` still wins. That packet's essay answers (`--essays`) come from the same

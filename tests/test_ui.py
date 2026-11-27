@@ -2410,10 +2410,12 @@ def test_an_answer_the_survey_cant_take_is_refused_with_why(unfinished, body, pr
     assert not (unfinished.onboarding / "answers.json").exists()
 
 
-def test_the_cover_letter_can_be_skipped_but_not_the_resume(site):
+def test_the_style_uploads_can_be_skipped_but_not_a_needed_question(site):
     status, _, data = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
     assert status == 200 and data["answers"]["cover_letter"] is None
     status, _, data = post(site, "/api/onboarding/skip", {"step": "resume"})
+    assert status == 200 and data["answers"]["resume"] is None
+    status, _, data = post(site, "/api/onboarding/skip", {"step": "fields"})
     assert status == 400 and "can't be skipped" in data["error"]
 
 

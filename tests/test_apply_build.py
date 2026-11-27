@@ -1401,6 +1401,32 @@ def test_the_surveys_experiences_and_their_files_reach_the_agent(env):
     assert experiences[0]["files"] == [{"name": "Paper.md", "file": paper["file"]}]
 
 
+def test_a_survey_without_a_resume_upload_builds_from_its_experiences(env):
+    folder = env.folder()
+    seen = []
+
+    def look():
+        copied = folder / "resume"
+        context = json.loads((copied / "setup-answers.json").read_text(encoding="utf-8"))
+        seen.append((sorted(p.name for p in copied.iterdir()), context["experiences"]))
+
+    store = Onboarding(env.tmp / "survey")
+    store.skip("resume")
+    store.answer("experiences", [{"title": "ML intern, Acme", "description": "Built it."}])
+    out, runner = env.build(FakeRunner([Run(during=look)]), survey=store)
+    assert out.status == "built", out.message
+    names, experiences = seen[0]
+    assert names == ["setup-answers.json"]  # no template.docx: the prompt's standard layout
+    assert experiences[0]["title"] == "ML intern, Acme"  # what the resume is written from
+    assert "No resume was uploaded to copy a style from" in runner.prompts[0]
+
+
+def test_a_survey_with_a_resume_upload_is_built_as_before(env):
+    out, runner = env.build(survey=survey(env))
+    assert out.status == "built", out.message
+    assert "No resume was uploaded" not in runner.prompts[0]
+
+
 PROFILE_PROMPT = "Write this job's resume from the applicant's experiences"
 
 

@@ -309,6 +309,7 @@ def run_note(
     questions: Sequence[forms.Field] = (),
     letter_template: str | None = None,
     pages: int | None = None,
+    standard_layout: bool = False,
     style_only: bool = False,
     can_ask: bool = False,
     answered: Sequence[tuple[str, str]] | None = None,
@@ -321,7 +322,8 @@ def run_note(
     run follows letter_template, the applicant's template in the packet, when given; with
     style_only (a survey's upload) it takes only that letter's style, never its content.
     `pages` makes it a fitting run: the document is saved already and renders to that many
-    pages.
+    pages. standard_layout: a resume run with no resume upload among the sources, only the
+    survey's experiences, written in the prompt's own layout for no template.
 
     A headless run that can_ask saves the questions its prompt would ask in QUESTIONS_FILE
     instead of the document; the run after it gets the applicant's answers (answered: each
@@ -383,6 +385,13 @@ def run_note(
                     "it. Change only the drafts the request is about, and keep the headings, "
                     "help text and fences; job-pipeline counts each answer's length again."
                 )
+        if kind == "resume" and standard_layout and pages is None and not request:
+            points.append(
+                "No resume was uploaded to copy a style from: use a standard layout (the "
+                "prompt's layout without a template, in its usual section order), and take the "
+                "applicant's name, contact line and education lines from `personal` and "
+                "`education` in resume/setup-answers.json."
+            )
         if kind == "letter":
             points.append(f"Write in letter mode: there are no application questions.{sent}")
             if letter_template and style_only:
@@ -659,14 +668,15 @@ def survey_source(
 ) -> onboarding.Onboarding | None:
     """The setup survey (the folder in JOB_PIPELINE_ONBOARDING) whose uploads are the resume
     sources instead of resume_dir: only when resume_dir doesn't exist, so your own folder
-    wins, and the survey has an uploaded resume. None: build from resume_dir."""
+    wins, and the survey has something to write a resume from (saved experiences or an
+    uploaded resume). None: build from resume_dir."""
     env = os.environ if environ is None else environ
     folder = (env.get(SURVEY_VAR) or "").strip()
     if not folder or resume_dir.is_dir():
         return None
     survey = onboarding.Onboarding(Path(folder).expanduser())
     try:
-        return survey if survey.has_resume() else None
+        return survey if survey.has_sources() else None
     except onboarding.OnboardingError:  # an unreadable answers.json: no survey to build from
         return None
 
@@ -678,6 +688,11 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
     answers = survey.answers()
     resume = answers.get("resume") or {}  # changed since survey_source: still say where
     how = "as the layout" if str(resume.get("file")).lower().endswith(".docx") else "as content"
+    source = (
+        f"your Setup resume, {resume.get('name')} ({how})"
+        if resume
+        else "your Profile experiences, in a standard layout (no resume uploaded)"
+    )
     letter = answers.get("cover_letter")
     if isinstance(letter, dict):
         template = letter.get("name") or letter.get("file")
@@ -687,10 +702,7 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
         template = "drafted for you with the first letter"
     else:
         template = f"drafted for you ({onboarding.LETTER_DRAFT})"
-    return (
-        f"Resume sources: your Setup resume, {resume.get('name')} ({how}); "
-        f"cover letter template: {template} — {survey.folder}"
-    )
+    return f"Resume sources: {source}; cover letter template: {template} — {survey.folder}"
 
 
 PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
@@ -1064,6 +1076,7 @@ class _Job:
     today: date
     survey: onboarding.Onboarding | None = None  # its uploads are the sources, not resume_dir
     letter_template: str | None = None  # the applicant's letter template in the packet
+    standard_layout: bool = False  # the survey's resume upload was skipped: none to copy
     flags: list[str] = field(default_factory=list)
     used: list[str] = field(default_factory=list)  # prompt files, in run order, for notes.md
     replies: list[tuple[str, str | None]] = field(default_factory=list)  # (kind, reply)
@@ -1341,7 +1354,7 @@ class _Job:
             )
         try:
             if self.survey:
-                self.survey.copy_sources(dest)
+                self.standard_layout = self.survey.copy_sources(dest)["resume"] is None
             else:
                 shutil.copytree(
                     self.resume_dir,
@@ -1578,6 +1591,7 @@ class _Job:
             questions=self.essays if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
+            standard_layout=self.standard_layout,
             style_only=self.survey is not None,
             can_ask=can_ask,
             answered=answered,

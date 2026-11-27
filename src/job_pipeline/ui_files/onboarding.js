@@ -708,7 +708,10 @@
             )
           : null,
         now === null
-          ? el("p", { class: "survey-note", text: "Skipped: we'll use a standard style. Upload a letter here to copy its style instead." })
+          ? el("p", {
+              class: "survey-note",
+              text: `Skipped: we'll use a standard style. Upload a ${step.id === "resume" ? "resume" : "letter"} here to copy its style instead.`,
+            })
           : null,
         zone,
         input,
