@@ -34,3 +34,6 @@ browser-profile/
 onboarding/
 accounts.json
 profiles/
+
+# Playwright traces saved when a ui browser test fails
+test-traces/
