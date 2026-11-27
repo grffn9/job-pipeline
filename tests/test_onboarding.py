@@ -809,6 +809,26 @@ def test_one_company_failing_never_stops_the_others():
     assert second["state"] == "done"
 
 
+def test_a_failed_company_shows_no_server_path_and_logs_it(tmp_path, caplog):
+    db = tmp_path / "profiles" / "abc" / "jobs.db"
+    fetch = FakeFetch({"Fidelity": RuntimeError(f"can't write {db}: disk I/O error")})
+    pull = onboarding.Pull(fetch)
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10)
+    (first,) = pull.snapshot()["companies"]
+    assert (first["state"], first["message"]) == ("failed", "can't write jobs.db: disk I/O error")
+    assert str(db) in caplog.text
+
+
+def test_a_scan_error_naming_a_file_shows_only_its_name(tmp_path):
+    error = f"OSError: can't read {tmp_path / 'cache' / 'workday.json'}"
+    pull = onboarding.Pull(onboarding.board_scanner(SOURCES, FakeScan({"Fidelity": ([], error)}),
+                                                    lambda found: None))  # fmt: skip
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10)
+    assert pull.snapshot()["companies"][0]["message"] == "OSError: can't read workday.json"
+
+
 def test_the_same_companies_are_not_pulled_twice_but_a_new_list_starts_over():
     fetch = FakeFetch(hold=True)
     pull = onboarding.Pull(fetch)

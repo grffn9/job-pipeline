@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,20 +88,24 @@ def _model(spec: AgentSpec) -> list[str]:
     return ["--model", spec.model] if spec.model else []
 
 
-def headless_argv(spec: AgentSpec) -> list[str]:
-    """argv for an unattended run; the prompt arrives on stdin.
+def headless_argv(
+    spec: AgentSpec, packet: Path | None = None, private: Iterable[Path] = ()
+) -> list[str]:
+    """argv for an unattended run in `packet`; the prompt arrives on stdin.
 
     Claude: --restricted and --strict-mcp-config keep the user's settings, hooks and MCP
     servers out, and dontAsk denies anything off the allow list instead of waiting for an
-    answer. Copilot support is experimental: its flags are less proven than Claude's.
+    answer. Where its shell is sandboxed, it can't read the `private` paths except `packet`
+    (sandbox_settings). Copilot support is experimental: its flags are less proven than
+    Claude's.
     """
     check_own_key(spec)
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-s", "--no-ask-user", *_copilot_allow(), *_model(spec)]
     return [exe, "-p", "--output-format", "text", "--no-session-persistence", "--restricted",
-            "--strict-mcp-config", "--permission-mode", "dontAsk", *_sandbox(spec),
-            *_claude_allow(), *_model(spec)]  # fmt: skip
+            "--strict-mcp-config", "--permission-mode", "dontAsk",
+            *_sandbox(spec, packet, private), *_claude_allow(), *_model(spec)]  # fmt: skip
 
 
 def _check_line(line: str) -> None:
@@ -252,21 +256,32 @@ def agent_uv_cache() -> Path:
     return Path.home() / ".cache" / "job-pipeline" / "agent-uv"
 
 
-def sandbox_settings() -> dict:
+def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -> dict:
     """Claude Code settings (passed with --settings) that run every shell command the agent
     starts, and their children, in the OS sandbox: writes only to the working folder (the
     packet), its temp folder and its own uv cache, network only to SANDBOX_DOMAINS, no reads of
-    common credential stores, and no retrying a command outside it. failIfUnavailable makes
-    Claude Code refuse to start where the sandbox can't run, rather than run without it."""
+    common credential stores or of the `private` paths (apply.private_roots: every account's
+    files, the packets and the project's .env), and no retrying a command outside it. The run's
+    own `packet` is read again with allowRead, the narrower rule winning inside a denied
+    folder. failIfUnavailable makes Claude Code refuse to start where the sandbox can't run,
+    rather than run without it.
+
+    Paths are made absolute: Claude Code reads a relative one against its settings file."""
     cache = agent_uv_cache()
     cache.mkdir(parents=True, exist_ok=True)  # a write path must exist to be bound in
+    files: dict[str, list[str]] = {
+        "allowWrite": [str(cache)],
+        "denyRead": [*SANDBOX_DENY_READ, *(str(Path(p).resolve()) for p in private)],
+    }
+    if packet is not None:
+        files["allowRead"] = [str(Path(packet).resolve())]
     sandbox = {
         "enabled": True,
         "failIfUnavailable": True,
         "allowUnsandboxedCommands": False,
         "autoAllowBashIfSandboxed": False,  # SHELL_ALLOW still decides what may run
         "network": {"allowedDomains": list(SANDBOX_DOMAINS), "strictAllowlist": True},
-        "filesystem": {"allowWrite": [str(cache)], "denyRead": list(SANDBOX_DENY_READ)},
+        "filesystem": files,
     }
     return {"sandbox": sandbox}
 
@@ -304,12 +319,13 @@ def check_linux_sandbox() -> None:
         )
 
 
-def _sandbox(spec: AgentSpec) -> list[str]:
+def _sandbox(spec: AgentSpec, packet: Path | None, private: Iterable[Path]) -> list[str]:
     if spec.name != "claude" or sandbox_mode() == "off":
         return []
     if LINUX:
         check_linux_sandbox()
-    return ["--settings", json.dumps(sandbox_settings(), separators=(",", ":"))]
+    settings = sandbox_settings(packet, private)
+    return ["--settings", json.dumps(settings, separators=(",", ":"))]
 
 
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:

@@ -13,6 +13,7 @@ uploaded templates. from_survey.py turns them into prefs.yaml and the applicant 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
+from . import redact
 from .companies import attach_sources, is_job_board
 from .location import state_code
 from .match import LEVELS, Target
@@ -837,14 +839,17 @@ class Onboarding:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except ValueError as e:
-            raise OnboardingError(f"{self.path} can't be read: {e}") from None
+            raise OnboardingError(f"{ANSWERS_FILE} can't be read: {e}") from None
         if (
             not isinstance(data, dict)
             or not isinstance(data.get("answers"), dict)
             or not isinstance(data.get("suggested"), dict | None)
         ):
-            raise OnboardingError(f"{self.path} can't be read: it isn't the survey's answers")
+            raise OnboardingError(f"{ANSWERS_FILE} can't be read: it isn't the survey's answers")
         commute, titles = data.get("commute"), data.get("titles_suggested")
+        if isinstance(commute, dict) and isinstance(commute.get("error"), str):
+            # a draft that failed before errors were cut to file names may still name a path
+            commute = commute | {"error": redact.paths(commute["error"])}
         synced = data.get("synced")
         return {
             "answers": data["answers"],
@@ -1226,7 +1231,7 @@ def _outcome(result: object) -> dict:
         "state": state if state in PULL_STATES else "done",
         "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
         "source": str(result["source"]) if result.get("source") else None,
-        "message": str(result.get("message") or ""),
+        "message": redact.paths(str(result.get("message") or "")),
     }
 
 
@@ -1272,7 +1277,8 @@ class Pull:
             try:
                 outcome = _outcome(self._fetch(company["name"]))
             except Exception as e:  # noqa: BLE001 - shown on the page; the rest still run
-                outcome = {"state": "failed", "message": str(e) or type(e).__name__}
+                logging.getLogger(__name__).exception("couldn't pull %s", company["name"])
+                outcome = {"state": "failed", "message": redact.paths(str(e)) or type(e).__name__}
             with self._lock:
                 company.update(outcome)
         with self._lock:

@@ -593,7 +593,9 @@ limits back it up:
 - **OS sandbox (macOS and Linux, headless claude)**: every shell command runs in Claude Code's
   sandbox (Seatbelt on macOS; bubblewrap and socat on Linux, which you install), writing only
   to the packet folder and a uv cache of its own, reaching only PyPI (for `uv run --with`), and
-  never reading common credential stores such as `~/.ssh` or `~/.aws`. If it can't start, the
+  never reading common credential stores such as `~/.ssh` or `~/.aws`, the profiles folder
+  (every ui account's files), the applications folder or the project's `.env`: of those it
+  reads only the packet it is building. If it can't start, the
   run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
   says why. The container runs it too, under the repo's own seccomp profile
   ([docs/DEPLOY.md](docs/DEPLOY.md)). LibreOffice can't start inside it, which is one reason

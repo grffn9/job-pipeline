@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import json
 import re
+import shutil
 import threading
 import time
 from datetime import date
@@ -13,7 +14,7 @@ import pytest
 from job_pipeline import accounts, ai_usage, apply, boards, cli, llm, onboarding, scan, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
-from job_pipeline.prefs import Prefs
+from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.sources import Source
 
 SECRET = "u0ROuRSRJKBDyfD0kfXzb6k3yVxkFyTA3B8D7RKyQ4M="  # a Fernet key, made for these tests
@@ -542,6 +543,7 @@ def site(jobs, tmp_path):
         draft_commute=commute,
         background=lambda work: work(),  # drafting runs before the answer returns
     )
+    set_up_profile(SimpleNamespace(onboarding=tmp_path / "onboarding"))  # Jobs and Runs open
     server = ui.serve(app, port=0)
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     yield SimpleNamespace(
@@ -602,7 +604,8 @@ def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
     assert status == 200
     assert data["columns"] == ui.COLUMNS
     ids = site.ids
-    assert [j["id"] for j in data["jobs"]] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml,
+    # The survey ranks pay, then place, first: the paid Boston job leads.
+    assert [j["id"] for j in data["jobs"]] == [ids.ml, ids.fde, ids.fde2, ids.gone, ids.ready,
                                                ids.uk]  # fmt: skip
     assert data["statuses"] == ["new", "ready", "applied", "interviewing", "offer", "rejected"]
     # The page is user-facing: no command line or server file path to show.
@@ -657,6 +660,72 @@ def test_adding_a_job_without_a_database_creates_it(new_site):
     assert [j["title"] for j in call(new_site, "GET", "/api/jobs")[2]["jobs"]] == [
         "Applied AI Engineer"
     ]
+
+
+# --- jobs and runs stay closed until the profile is set up ---
+
+# Every route that reads or changes the account's jobs or runs, with a request it would take.
+JOB_ROUTES = [
+    ("GET", "/api/jobs", None),
+    ("GET", "/api/runs", None),
+    ("POST", "/api/apply", {"ids": [1]}),
+    ("POST", "/api/open", {"id": 1}),
+    ("POST", "/api/update", {"id": 1, "status": "applied"}),
+    ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
+    ("GET", "/api/packet/4/x.docx", None),
+]
+
+
+@pytest.fixture
+def unfinished(site):
+    """The server for an account that hasn't answered the setup survey yet (site's is answered),
+    with jobs already saved."""
+    shutil.rmtree(site.onboarding)
+    return site
+
+
+def request(site, method: str, path: str, body):
+    return post(site, path, body) if method == "POST" else call(site, method, path)
+
+
+@pytest.mark.parametrize("method, path, body", JOB_ROUTES)
+def test_job_and_run_routes_wait_for_the_profile_to_be_set_up(unfinished, method, path, body):
+    status, _, data = request(unfinished, method, path, body)
+    assert status == 409 and data == {"error": ui.SET_UP_FIRST}
+    assert unfinished.launch.calls == [] and unfinished.ws.runs.snapshot() == []
+
+
+def test_a_job_route_refused_during_setup_changes_nothing(unfinished):
+    post(unfinished, "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"})
+    post(unfinished, "/api/update", {"id": unfinished.ids.ml, "status": "applied"})
+    with JobDB(unfinished.db_path) as db:
+        rows = db.list()
+    assert "Applied AI Engineer" not in [r["title"] for r in rows]
+    assert next(r for r in rows if r["id"] == unfinished.ids.ml)["status"] == "new"
+
+
+def test_job_routes_still_need_the_pages_token_during_setup(unfinished):
+    status, _, _ = call(unfinished, "POST", "/api/apply", {"ids": [1]})  # no token
+    assert status == 403
+
+
+def test_the_survey_and_its_scan_keep_working_during_setup(unfinished):
+    assert call(unfinished, "GET", "/api/auth/me")[0] == 200
+    assert call(unfinished, "GET", "/api/onboarding")[0] == 200
+    assert call(unfinished, "GET", "/api/onboarding/pull")[0] == 200
+    assert call(unfinished, "GET", "/api/ai-key")[0] == 200
+    assert call(unfinished, "GET", "/api/scan")[0] == 200
+    status, _, view = post(unfinished, "/api/onboarding/answer",
+                           {"step": "fields", "value": ["Space Tech"]})  # fmt: skip
+    assert status == 200 and view["answers"]["fields"] == ["Space Tech"]
+
+
+def test_job_and_run_routes_open_once_the_profile_is_set_up(unfinished):
+    set_up_profile(unfinished)
+    assert call(unfinished, "GET", "/api/jobs")[0] == 200
+    assert call(unfinished, "GET", "/api/runs")[0] == 200
+    status, _, _ = post(unfinished, "/api/add", {"company": "Manual Co", "title": "AI Engineer"})
+    assert status == 201
 
 
 def tab_button(page: str, tab: str) -> str:
@@ -909,6 +978,76 @@ def test_a_file_error_answers_a_plain_message_and_logs_the_path(site, caplog):
     assert logged_file(caplog) == str(site.tmp_path / "prefs.yaml")
 
 
+def test_a_broken_job_database_answers_without_its_path_and_logs_it(site, caplog):
+    site.db_path.write_bytes(b"not a database " * 100)
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and "jobs.db" in body["error"]
+    assert server_paths(body, site.tmp_path) == []
+    assert str(site.db_path) in caplog.text
+
+
+def test_unreadable_prefs_answer_without_their_path_and_log_it(site, caplog):
+    path = site.tmp_path / "prefs.yaml"
+    path.mkdir()  # a folder where the prefs file goes: it can't be read
+    site.ws.prefs = lambda: load_prefs(path)
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and body["error"].startswith("Can't read prefs.yaml")
+    assert server_paths(body, site.tmp_path) == []
+    assert str(path) in caplog.text
+
+
+def test_a_bad_prefs_value_keeps_its_wording(site):
+    path = site.tmp_path / "prefs.yaml"
+    path.write_text("rank: [nope]\n", encoding="utf-8")
+    site.ws.prefs = lambda: load_prefs(path)
+    status, _, body = call(site, "GET", "/api/jobs")
+    assert status == 500 and "unknown key 'nope'" in body["error"]
+    assert server_paths(body, site.tmp_path) == []
+
+
+def test_unreadable_survey_answers_answer_without_their_path_and_log_it(site, caplog):
+    site.onboarding.mkdir(parents=True, exist_ok=True)
+    (site.onboarding / "answers.json").write_text("{not json", encoding="utf-8")
+    status, _, body = call(site, "GET", "/api/onboarding")
+    assert status == 500 and body["error"].startswith("answers.json can't be read")
+    assert server_paths(body, site.tmp_path) == []
+    assert "answers.json" in caplog.text
+
+
+def test_failed_ai_drafts_show_no_server_path_and_log_it(site, caplog):
+    claude = site.tmp_path / "bin" / "claude"
+    error = f"all LLM backends failed: claude: can't run {claude}: not found"
+    site.app.suggest_titles = FakeTitles(error=error)
+    site.app.suggest = FakeSuggest(error=error)
+    site.app.draft_commute = FakeCommute(error=error)
+    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Space Tech"]})
+    status, _, titles = post(site, "/api/onboarding/titles", {})
+    assert status == 503 and "couldn't suggest job titles" in titles["error"]
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Rocket Engineer"]})
+    _, _, companies = post(site, "/api/onboarding/companies", {})
+    assert companies["state"] == "failed" and "couldn't suggest companies" in companies["error"]
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    commute = call(site, "GET", "/api/onboarding/commute")[2]
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert commute["state"] == "failed" and "all LLM backends failed" in commute["error"]
+    for shown in (titles, companies, commute, view):
+        assert server_paths(shown, site.tmp_path) == []
+    assert caplog.text.count(str(claude)) >= 3  # each one, in full
+
+
+def test_a_commute_error_saved_with_a_path_is_shown_without_it(site):
+    site.app.draft_commute = FakeCommute(error="no backend can browse")
+    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    answers = site.onboarding / "answers.json"
+    saved = json.loads(answers.read_text(encoding="utf-8"))
+    saved["commute"]["error"] = f"can't run {site.tmp_path / 'bin' / 'claude'}"  # an older draft
+    answers.write_text(json.dumps(saved), encoding="utf-8")
+    commute = call(site, "GET", "/api/onboarding/commute")[2]
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert commute["error"] == view["commute"]["error"] == "can't run claude"
+    assert server_paths(commute, site.tmp_path) == server_paths(view, site.tmp_path) == []
+
+
 def test_apply_refuses_a_job_already_queued(site):
     site.launch.release.clear()
     assert post(site, "/api/apply", {"ids": [site.ids.ml]})[0] == 202
@@ -1067,8 +1206,9 @@ def test_the_accounts_data_downloads_as_one_zip(site):
 
 
 def test_a_new_account_has_nothing_to_download_and_gets_no_database(new_site):
+    shutil.rmtree(new_site.onboarding)  # nothing answered yet
     assert export(new_site)[0] == 404
-    assert call(new_site, "GET", "/api/jobs")[2]["has_data"] is False
+    assert call(new_site, "GET", "/api/jobs")[0] == 409  # nor any jobs until it is set up
     assert not new_site.missing.exists()
 
 
@@ -1189,6 +1329,7 @@ def accounts_site(tmp_path):
             credential=(cred := accounts.Credential(root, SECRET)),
             own_ai=lambda cred=cred, email=email: f"{email}'s own" if cred.saved() else None,
         )
+        set_up_profile(SimpleNamespace(onboarding=root / "onboarding"))  # Jobs and Runs open
     titles, commute, suggest = FakeTitles(), FakeCommute(), FakeSuggest()
     app = ui.App(
         workspace_for=lambda user: spaces[user["email"]],
@@ -1237,12 +1378,12 @@ def test_an_accounts_changes_stay_in_its_own_database(accounts_site):
 
 
 def test_each_account_has_its_own_survey(accounts_site):
-    value = ["Finance & Banking"]
+    value = ["Space Tech"]
     as_user(accounts_site, "a@example.com", "POST", "/api/onboarding/answer",
             {"step": "fields", "value": value})  # fmt: skip
     a = as_user(accounts_site, "a@example.com", "GET", "/api/onboarding")[2]
     b = as_user(accounts_site, "b@example.com", "GET", "/api/onboarding")[2]
-    assert a["answers"]["fields"] == value and b["answers"] == {}
+    assert a["answers"]["fields"] == value and b["answers"]["fields"] == ["Finance & Banking"]
 
 
 def test_each_account_sees_only_its_own_runs(accounts_site):
@@ -1432,19 +1573,19 @@ def upload(site, step, data, name="My CV.docx", **headers):
     return call(site, "POST", f"/api/onboarding/files/{step}", raw=data, headers=sent)
 
 
-def test_survey_api_gives_every_question_and_where_to_start(site):
-    status, _, data = call(site, "GET", "/api/onboarding")
+def test_survey_api_gives_every_question_and_where_to_start(unfinished):
+    status, _, data = call(unfinished, "GET", "/api/onboarding")
     assert status == 200
     assert data["steps"] == json.loads(json.dumps(onboarding.STEPS))
     assert data["next"] == "personal" and data["answers"] == {} and data["complete"] is False
 
 
-def test_an_answer_is_saved_and_the_next_question_given(site):
-    status, _, data = post(site, "/api/onboarding/answer",
+def test_an_answer_is_saved_and_the_next_question_given(unfinished):
+    status, _, data = post(unfinished, "/api/onboarding/answer",
                            {"step": "fields", "value": ["finance & banking"]})  # fmt: skip
     assert status == 200
     assert data["answers"]["fields"] == ["Finance & Banking"] and data["next"] == "personal"
-    saved = json.loads((site.onboarding / "answers.json").read_text(encoding="utf-8"))
+    saved = json.loads((unfinished.onboarding / "answers.json").read_text(encoding="utf-8"))
     assert saved["answers"]["fields"] == ["Finance & Banking"]
 
 
@@ -1457,10 +1598,10 @@ def test_an_answer_is_saved_and_the_next_question_given(site):
         (["fields"], 'send {"step"'),
     ],
 )
-def test_an_answer_the_survey_cant_take_is_refused_with_why(site, body, problem):
-    status, _, data = post(site, "/api/onboarding/answer", body)
+def test_an_answer_the_survey_cant_take_is_refused_with_why(unfinished, body, problem):
+    status, _, data = post(unfinished, "/api/onboarding/answer", body)
     assert status == 400 and problem in data["error"]
-    assert not (site.onboarding / "answers.json").exists()
+    assert not (unfinished.onboarding / "answers.json").exists()
 
 
 def test_the_cover_letter_can_be_skipped_but_not_the_resume(site):
@@ -1470,7 +1611,7 @@ def test_the_cover_letter_can_be_skipped_but_not_the_resume(site):
     assert status == 400 and "can't be skipped" in data["error"]
 
 
-def test_survey_changes_need_the_pages_token(site):
+def test_survey_changes_need_the_pages_token(unfinished):
     for path, body in [
         ("/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]}),
         ("/api/onboarding/skip", {"step": "cover_letter"}),
@@ -1478,9 +1619,9 @@ def test_survey_changes_need_the_pages_token(site):
         ("/api/onboarding/company-count", {"count": 20}),
         ("/api/onboarding/pull", {}),
     ]:
-        assert call(site, "POST", path, body)[0] == 403
-    assert upload(site, "resume", DOCX, **{"X-Job-Pipeline-Token": "guess"})[0] == 403
-    assert not site.onboarding.exists() and site.suggest.calls == []
+        assert call(unfinished, "POST", path, body)[0] == 403
+    assert upload(unfinished, "resume", DOCX, **{"X-Job-Pipeline-Token": "guess"})[0] == 403
+    assert not unfinished.onboarding.exists() and unfinished.suggest.calls == []
 
 
 BASICS = {"name": "Ada Lovelace", "email": "ada@example.com", "city": "Boston", "state": "MA",
@@ -1542,23 +1683,23 @@ def test_a_number_of_companies_outside_1_to_100_is_refused(site, body):
     assert "company_count" not in call(site, "GET", "/api/onboarding")[2]["answers"]
 
 
-def test_custom_fields_get_ai_drafted_titles_once_and_known_fields_need_no_ai(site):
-    status, _, data = post(site, "/api/onboarding/titles", {})
+def test_custom_fields_get_ai_drafted_titles_once_and_known_fields_need_no_ai(unfinished):
+    status, _, data = post(unfinished, "/api/onboarding/titles", {})
     assert status == 409 and "field" in data["error"]
-    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
-    status, _, data = post(site, "/api/onboarding/titles", {})
-    assert status == 200 and site.titles.calls == []
+    post(unfinished, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    status, _, data = post(unfinished, "/api/onboarding/titles", {})
+    assert status == 200 and unfinished.titles.calls == []
     assert data["titles"] == {
         "Finance & Banking": onboarding.TITLE_SUGGESTIONS["Finance & Banking"]
     }
-    post(site, "/api/onboarding/answer",
+    post(unfinished, "/api/onboarding/answer",
          {"step": "fields", "value": ["Finance & Banking", "Space Tech"]})  # fmt: skip
-    status, _, data = post(site, "/api/onboarding/titles", {})
-    assert status == 200 and site.titles.calls == [["Space Tech"]]
+    status, _, data = post(unfinished, "/api/onboarding/titles", {})
+    assert status == 200 and unfinished.titles.calls == [["Space Tech"]]
     assert data["titles"]["Space Tech"] == ["Space Tech Analyst", "Space Tech Engineer"]
-    post(site, "/api/onboarding/titles", {})
-    assert site.titles.calls == [["Space Tech"]]  # kept, not asked again
-    view = call(site, "GET", "/api/onboarding")[2]
+    post(unfinished, "/api/onboarding/titles", {})
+    assert unfinished.titles.calls == [["Space Tech"]]  # kept, not asked again
+    view = call(unfinished, "GET", "/api/onboarding")[2]
     assert view["titles_suggested"] == {"Space Tech": data["titles"]["Space Tech"]}
 
 
@@ -1594,16 +1735,16 @@ def test_a_failed_commute_draft_is_kept_and_the_home_still_ranks_first(site):
     assert rows[site.ids.ml]["where"] == "Boston, MA (A)"
 
 
-def test_the_commute_status_follows_the_draft_for_the_current_home(site):
+def test_the_commute_status_follows_the_draft_for_the_current_home(unfinished):
     held = []
-    site.app.background = held.append  # the draft waits until the test runs it
-    assert call(site, "GET", "/api/onboarding/commute")[2] == {
+    unfinished.app.background = held.append  # the draft waits until the test runs it
+    assert call(unfinished, "GET", "/api/onboarding/commute")[2] == {
         "state": "none", "home": "", "sizes": {}, "error": ""}  # fmt: skip
-    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
-    status, _, data = call(site, "GET", "/api/onboarding/commute")
+    post(unfinished, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    status, _, data = call(unfinished, "GET", "/api/onboarding/commute")
     assert status == 200 and (data["state"], data["home"]) == ("drafting", "Boston, MA")
     held.pop()()
-    ready = call(site, "GET", "/api/onboarding/commute")[2]
+    ready = call(unfinished, "GET", "/api/onboarding/commute")[2]
     assert ready == {"state": "ready", "home": "Boston, MA", "sizes": {"A": 2, "B": 1, "C": 0},
                      "error": ""}  # fmt: skip
 
@@ -1637,19 +1778,19 @@ def test_a_commute_draft_already_running_is_not_started_again(site):
     assert status == 202 and data["state"] == "drafting" and len(held) == 1
 
 
-def test_redrafting_the_commute_needs_a_home_and_the_pages_token(site):
-    status, _, data = post(site, "/api/onboarding/commute", {})
+def test_redrafting_the_commute_needs_a_home_and_the_pages_token(unfinished):
+    status, _, data = post(unfinished, "/api/onboarding/commute", {})
     assert status == 409 and "basics" in data["error"]
-    post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
-    assert call(site, "POST", "/api/onboarding/commute", {})[0] == 403
-    assert site.commute.calls == ["Boston, MA 02108"]
+    post(unfinished, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+    assert call(unfinished, "POST", "/api/onboarding/commute", {})[0] == 403
+    assert unfinished.commute.calls == ["Boston, MA 02108"]
 
 
-def test_companies_wait_for_the_field_and_title_answers(site):
-    post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
-    status, _, data = post(site, "/api/onboarding/companies", {})
+def test_companies_wait_for_the_field_and_title_answers(unfinished):
+    post(unfinished, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
+    status, _, data = post(unfinished, "/api/onboarding/companies", {})
     assert status == 409 and "job title" in data["error"]
-    assert site.suggest.calls == []
+    assert unfinished.suggest.calls == []
 
 
 def test_a_failed_suggestion_says_why(site):
@@ -1675,36 +1816,37 @@ def test_a_running_suggestion_carries_on_instead_of_starting_again(site):
     assert data["state"] == "done" and data["suggested"]["companies"] == site.suggest.companies
 
 
-def test_an_upload_is_saved_in_the_onboarding_folder(site):
-    status, _, data = upload(site, "resume", DOCX)
+def test_an_upload_is_saved_in_the_onboarding_folder(unfinished):
+    status, _, data = upload(unfinished, "resume", DOCX)
     assert status == 200
     assert data["answers"]["resume"] == {"name": "My CV.docx", "file": "resume.docx", "size": 64}
-    assert (site.onboarding / "resume.docx").read_bytes() == DOCX
+    assert (unfinished.onboarding / "resume.docx").read_bytes() == DOCX
     assert data["next"] == "personal"
 
 
-def test_an_upload_the_survey_cant_take_is_refused(site):
-    assert upload(site, "resume", DOCX, **{"Content-Type": "application/json"})[0] == 415
-    status, _, data = upload(site, "resume", b"%PDF-1.7", name="cv.docx")
+def test_an_upload_the_survey_cant_take_is_refused(unfinished):
+    assert upload(unfinished, "resume", DOCX, **{"Content-Type": "application/json"})[0] == 415
+    status, _, data = upload(unfinished, "resume", b"%PDF-1.7", name="cv.docx")
     assert status == 400 and "isn't a .docx" in data["error"]
-    assert upload(site, "fields", DOCX)[0] == 400
-    assert upload(site, "nope", DOCX)[0] == 400
+    assert upload(unfinished, "fields", DOCX)[0] == 400
+    assert upload(unfinished, "nope", DOCX)[0] == 400
     too_big = {"Content-Length": str(onboarding.UPLOAD_LIMIT + 1)}
-    assert upload(site, "resume", b"", **too_big)[0] == 413
-    assert not site.onboarding.exists()
+    assert upload(unfinished, "resume", b"", **too_big)[0] == 413
+    assert not unfinished.onboarding.exists()
 
 
-def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(site):
+def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(unfinished):
     # Closing a connection with request bytes still unread resets it, and the client can
     # lose the answer (issue #77): a body bigger than the socket buffers shows it at once.
     big = DOCX + b"\x00" * 2_000_000
     for _ in range(5):
-        assert upload(site, "resume", big, **{"Content-Type": "application/json"})[0] == 415
-        assert upload(site, "nope", big)[0] == 400
-        assert upload(site, "fields", big)[0] == 400
-        status, _, data = post(site, "/api/apply", {"ids": [1], "pad": "x" * 2_000_000})
+        assert upload(unfinished, "resume", big, **{"Content-Type": "application/json"})[0] == 415
+        assert upload(unfinished, "nope", big)[0] == 400
+        assert upload(unfinished, "fields", big)[0] == 400
+        status, _, data = post(unfinished, "/api/onboarding/answer",
+                               {"step": "extra", "value": "x" * 2_000_000})  # fmt: skip
         assert status == 413 and "too big" in data["error"]
-    assert not site.onboarding.exists()
+    assert not unfinished.onboarding.exists()
 
 
 def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
@@ -1721,16 +1863,16 @@ def test_the_pull_starts_with_the_selected_companies_and_reports_each(site):
     assert site.fetch.calls == ["Fidelity", "Globex"]
 
 
-def test_the_pull_waits_for_the_companies_answer(site):
-    status, _, data = post(site, "/api/onboarding/pull", {})
+def test_the_pull_waits_for_the_companies_answer(unfinished):
+    status, _, data = post(unfinished, "/api/onboarding/pull", {})
     assert status == 409 and "companies" in data["error"]
-    assert site.fetch.calls == []
+    assert unfinished.fetch.calls == []
 
 
-def test_an_unreadable_answers_file_is_reported(site):
-    site.onboarding.mkdir()
-    (site.onboarding / "answers.json").write_text("{oops", encoding="utf-8")
-    status, _, data = call(site, "GET", "/api/onboarding")
+def test_an_unreadable_answers_file_is_reported(unfinished):
+    unfinished.onboarding.mkdir()
+    (unfinished.onboarding / "answers.json").write_text("{oops", encoding="utf-8")
+    status, _, data = call(unfinished, "GET", "/api/onboarding")
     assert status == 500 and "answers.json" in data["error"]
 
 
@@ -2427,8 +2569,8 @@ def shown_tabs(page) -> list[str]:
     )  # noqa: E501
 
 
-def test_only_the_profile_shows_until_it_is_set_up(site, browser):
-    page = open_page(browser, site)
+def test_only_the_profile_shows_until_it_is_set_up(unfinished, browser):
+    page = open_page(browser, unfinished)
     assert shown_tabs(page) == ["tab-setup"]
     assert page.is_hidden("#tab-btn-jobs") and page.is_hidden("#tab-btn-runs")
     assert page.is_hidden("#download-data")
@@ -2437,9 +2579,26 @@ def test_only_the_profile_shows_until_it_is_set_up(site, browser):
     assert shown_tabs(page) == ["tab-setup"]
 
 
-def test_finishing_the_profile_unlocks_the_other_tabs(site, browser):
-    set_up_profile(site, last=False)
-    page = open_page(browser, site)
+def test_the_page_asks_for_no_jobs_or_runs_until_the_profile_is_set_up(unfinished, browser):
+    set_up_profile(unfinished, last=False)
+    page = browser.new_page()
+    asked = []
+    page.on("request", lambda r: asked.append(r.url.split(str(unfinished.port), 1)[1]))
+    page.goto(f"http://127.0.0.1:{unfinished.port}/")
+    page.wait_for_selector("#survey-q", state="attached")
+    page.wait_for_load_state("networkidle")
+    assert "/api/jobs" not in asked and "/api/runs" not in asked
+    assert page.is_hidden("#banner")
+    page.click("#survey-next")  # the last question: Finish
+    page.wait_for_selector("#tab-btn-jobs", state="visible")
+    page.wait_for_load_state("networkidle")
+    assert "/api/jobs" in asked and "/api/runs" in asked
+    assert page.is_hidden("#banner")
+
+
+def test_finishing_the_profile_unlocks_the_other_tabs(unfinished, browser):
+    set_up_profile(unfinished, last=False)
+    page = open_page(browser, unfinished)
     assert page.is_hidden("#tab-btn-jobs")
     page.click("#survey-next")  # the last question: Finish
     page.wait_for_selector("text=Your profile")
@@ -2464,6 +2623,7 @@ def test_a_set_up_profile_opens_on_jobs_with_every_tab_open(site, browser):
 def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_jobs(
     new_site, browser
 ):
+    shutil.rmtree(new_site.onboarding)  # nothing answered yet
     page = open_page(browser, new_site)
     assert shown_tabs(page) == ["tab-setup"]  # the survey isn't done: the first stop
     set_up_profile(new_site)
@@ -2828,13 +2988,13 @@ def test_using_the_answers_replaces_the_kept_values(site):
     assert again["profile_sync"]["held"] == []
 
 
-def test_using_the_answers_needs_the_page_token_and_a_finished_survey(site):
-    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
-    status, _, _ = call(site, "POST", "/api/onboarding/use-answers", {})
+def test_using_the_answers_needs_the_page_token_and_a_finished_survey(unfinished):
+    unfinished.ws.prefs_path = unfinished.tmp_path / "prefs.yaml"
+    status, _, _ = call(unfinished, "POST", "/api/onboarding/use-answers", {})
     assert status == 403  # no page token
-    status, _, body = post(site, "/api/onboarding/use-answers", {})
+    status, _, body = post(unfinished, "/api/onboarding/use-answers", {})
     assert status == 409 and "finish" in body["error"]
-    assert not site.ws.prefs_path.exists()
+    assert not unfinished.ws.prefs_path.exists()
 
 
 def test_using_the_answers_changes_only_the_signed_in_accounts_files(accounts_site):
@@ -2863,11 +3023,11 @@ def test_a_failed_profile_sync_shows_a_plain_message_and_logs_the_error(site, ca
     assert "prefs.yaml" in caplog.text
 
 
-def test_an_unfinished_survey_writes_no_prefs(site):
-    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
-    _, _, view = post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
+def test_an_unfinished_survey_writes_no_prefs(unfinished):
+    unfinished.ws.prefs_path = unfinished.tmp_path / "prefs.yaml"
+    _, _, view = post(unfinished, "/api/onboarding/answer", {"step": "personal", "value": BASICS})
     assert "profile_sync" not in view
-    assert not site.ws.prefs_path.exists()
+    assert not unfinished.ws.prefs_path.exists()
 
 
 def test_commute_tiers_drafted_after_the_survey_reach_the_prefs_file(site):

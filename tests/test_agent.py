@@ -443,6 +443,43 @@ def test_the_sandboxed_shell_writes_only_the_folder_and_its_own_uv_cache(on_path
     assert env == {"PATH": "/bin", "UV_CACHE_DIR": str(tmp_path / "agent-uv")}
 
 
+def test_the_sandboxed_shell_reads_no_other_accounts_files_only_its_own_packet(
+    on_path, posix, tmp_path
+):
+    """On the multi-user server every account's files sit under one profiles folder: the
+    shell can't read them, the applications folder or the server's .env, yet still reads the
+    one packet it builds, which sits inside them."""
+    profiles = tmp_path / "profiles"
+    applications = profiles / "abc123" / "applications"
+    packet = applications / "1_Acme_MLEngineer"
+    packet.mkdir(parents=True)
+    private = (profiles, applications, tmp_path / ".env")
+    argv = agent.headless_argv(agent.AgentSpec("claude"), packet=packet, private=private)
+    files = _settings(argv)["sandbox"]["filesystem"]
+    for path in private:
+        assert str(path.resolve()) in files["denyRead"]
+    assert "~/.ssh" in files["denyRead"]  # the credential stores stay denied too
+    assert files["allowRead"] == [str(packet.resolve())]
+
+
+def test_private_paths_reach_the_sandbox_as_absolute_paths(on_path, posix, tmp_path, monkeypatch):
+    """Claude Code resolves a relative sandbox path against its settings file, not the folder
+    job-pipeline means, so every path it gets is absolute."""
+    monkeypatch.chdir(tmp_path)
+    argv = agent.headless_argv(
+        agent.AgentSpec("claude"), packet=Path("apps/1_x"), private=(Path("profiles"),)
+    )
+    files = _settings(argv)["sandbox"]["filesystem"]
+    assert str((tmp_path / "profiles").resolve()) in files["denyRead"]
+    assert files["allowRead"] == [str((tmp_path / "apps" / "1_x").resolve())]
+
+
+def test_without_a_packet_the_sandbox_reopens_nothing(on_path, posix):
+    files = _settings(agent.headless_argv(agent.AgentSpec("claude")))["sandbox"]["filesystem"]
+    assert "allowRead" not in files
+    assert files["denyRead"] == list(agent.SANDBOX_DENY_READ)
+
+
 def test_the_sandbox_can_be_turned_off_explicitly(on_path, posix, monkeypatch):
     monkeypatch.setenv("JOB_PIPELINE_AGENT_SANDBOX", "off")
     assert "--settings" not in agent.headless_argv(agent.AgentSpec("claude"))

@@ -1686,6 +1686,47 @@ def test_the_runner_gives_each_agent_its_own_clis_environment(monkeypatch, tmp_p
     assert token in want and other not in want
 
 
+def test_the_private_roots_are_the_profiles_applications_and_env(tmp_path):
+    assert apply.private_roots(tmp_path, {}) == (
+        tmp_path / "profiles",
+        tmp_path / "applications",
+        tmp_path / ".env",
+    )
+    account = tmp_path / "data" / "profiles" / "abc" / "applications"
+    environ = {
+        "JOB_PIPELINE_PROFILES": str(tmp_path / "data" / "profiles"),
+        "JOB_PIPELINE_APPLICATIONS": str(account),
+    }
+    assert apply.private_roots(tmp_path, environ) == (
+        tmp_path / "data" / "profiles",
+        account,
+        tmp_path / ".env",
+    )
+
+
+def test_the_runner_sandboxes_the_agent_to_read_only_its_packet(monkeypatch, tmp_path):
+    """The headless run's sandbox denies the runner's private roots and re-opens only the
+    packet it runs in."""
+    monkeypatch.setattr(agent, "WINDOWS", False)
+    monkeypatch.setattr(agent, "LINUX", False)
+    monkeypatch.delenv("JOB_PIPELINE_AGENT_SANDBOX", raising=False)
+    monkeypatch.setattr(agent, "agent_uv_cache", lambda: tmp_path / "agent-uv")
+    monkeypatch.setattr(agent.shutil, "which", lambda name: f"/bin/{name}")
+    seen = {}
+
+    def fake_headless(argv, prompt, cwd, log_dir, timeout, env=None):
+        seen["argv"] = argv
+        return RunResult(0, False, "", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_headless)
+    profiles, packet = tmp_path / "profiles", tmp_path / "profiles" / "a" / "applications" / "1_x"
+    apply.Runner((profiles,)).headless(AgentSpec("claude"), "Go.", packet, tmp_path / "logs", 60)
+    argv = seen["argv"]
+    files = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]
+    assert str(profiles.resolve()) in files["denyRead"]
+    assert files["allowRead"] == [str(packet.resolve())]
+
+
 # ---------------------------------------------------------------- one-page check
 
 

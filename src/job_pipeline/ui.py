@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote, unquote
 
-from . import accounts, ai_usage, apply, culture, from_survey, rank, stability, xlsx_io
+from . import accounts, ai_usage, apply, culture, from_survey, rank, redact, stability, xlsx_io
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
@@ -580,6 +580,12 @@ EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archiv
 SEND_CHUNK = 64 * 1024  # bytes of a file written to the browser at a time (_send_file)
 NO_JOBS_YET = "There are no jobs yet: scan your companies or add a job first"
 NOTHING_TO_DOWNLOAD = "There's nothing to download yet: set up your profile first"
+SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is set up"
+# What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
+# until its setup survey is complete, as the page hides them until then. The survey, sign-in,
+# AI key and scan routes it needs stay open.
+SET_UP_GETS = frozenset({"/api/jobs", "/api/runs"})
+SET_UP_POSTS = frozenset({"/api/apply", "/api/open", "/api/update", "/api/add"})
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -820,7 +826,9 @@ class Handler(BaseHTTPRequestHandler):
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
             self._json({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except (DBError, PrefsError, survey.OnboardingError) as e:
-            self._json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            # its text may name a file: the page gets the name alone, the log the whole error
+            logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
+            self._json({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _get(self, path: str) -> None:
         if path in STATIC:
@@ -830,6 +838,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = text.replace("{{TOKEN}}", self.app.token)
             self._send(text.encode("utf-8"), kind)
             return
+        if path in SET_UP_GETS or path.startswith(PACKET_PATH):
+            self._need_profile()
         if path == "/api/auth/me":
             self._json({"user": self._user(), "authenticated": True, "ai": self._ws().may_use_ai()})
         elif path == "/api/jobs":
@@ -885,6 +895,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(UPLOAD_PATH):
             self._json(self._ws().sync_profile(self._upload(path.removeprefix(UPLOAD_PATH))))
             return
+        if path in SET_UP_POSTS:
+            self._need_profile()
         body = self._body()
         if path == "/api/apply":
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
@@ -932,6 +944,11 @@ class Handler(BaseHTTPRequestHandler):
         if not view.get("complete"):
             raise _Refused(HTTPStatus.CONFLICT, "finish the survey first")
         return ws.sync_profile(view, force=True)
+
+    def _need_profile(self) -> None:
+        """Refuse a jobs or runs request while the account's setup survey is incomplete."""
+        if not self._onboarding().view().get("complete"):
+            raise _Refused(HTTPStatus.CONFLICT, SET_UP_FIRST)
 
     def _check_caller(self) -> None:
         """Only the page itself may start or open anything: it alone has the token, and a
@@ -1081,7 +1098,9 @@ class Handler(BaseHTTPRequestHandler):
                 store.save_suggestions(basis, self.app.suggest(basis, own_ai()))
                 result = {"state": "done", "error": ""}
             except Exception as e:  # noqa: BLE001 - shown on the page, which offers Try again
-                result = {"state": "failed", "error": f"couldn't suggest companies: {e}"}
+                logging.getLogger(__name__).exception("couldn't suggest companies")
+                why = redact.paths(str(e))
+                result = {"state": "failed", "error": f"couldn't suggest companies: {why}"}
             with self.app._drafting_lock:
                 self.app._suggesting[key] = result
 
@@ -1109,9 +1128,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 new = self.app.suggest_titles(missing, ws.own_ai())
             except LLMError as e:
+                logging.getLogger(__name__).exception("couldn't suggest job titles")
                 # Not 502: Cloudflare swaps an origin's 502 for its own page, hiding the reason.
                 raise _Refused(
-                    HTTPStatus.SERVICE_UNAVAILABLE, f"couldn't suggest job titles: {e}"
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    f"couldn't suggest job titles: {redact.paths(str(e))}",
                 ) from None
             drafted = store.save_titles(new)["titles_suggested"]
         return {"titles": survey.titles_for(fields, drafted), "titles_suggested": drafted}
@@ -1176,7 +1197,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 view = store.save_commute(place, tiers=draft(query, ws.own_ai()))
             except Exception as e:  # noqa: BLE001 - kept for the page; the home still ranks first
-                store.save_commute(place, error=str(e) or type(e).__name__)
+                logging.getLogger(__name__).exception("couldn't draft commute tiers")
+                store.save_commute(place, error=redact.paths(str(e)) or type(e).__name__)
             else:
                 ws.sync_profile(view)  # a finished survey's prefs get the tiers too
             finally:
