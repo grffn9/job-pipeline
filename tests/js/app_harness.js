@@ -41,8 +41,9 @@
 // `confirm` is what window.confirm answers (false unless given).
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
-// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it. `opened` lists
-// the dialogs open at the end, `links` every shown link's href.
+// review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
+// Undo last change. `opened` lists the dialogs open at the end, `links` every shown link's
+// href, `reviewUndo` whether that button is shown and disabled.
 "use strict";
 
 const vm = require("node:vm");
@@ -342,6 +343,8 @@ async function main() {
     } else if (action.revise !== undefined) {
       node("review-request").value = action.revise;
       node("review-form").fire("submit");
+    } else if (action === "undo") {
+      node("review-undo").fire("click");
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
     } else if (action.dragRow) {
@@ -493,6 +496,7 @@ async function main() {
           .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
       ),
       cellRef: node("cell-ref").textContent,
+      reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
       companies: node("company-list")

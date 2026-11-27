@@ -2269,3 +2269,139 @@ def test_a_job_without_a_packet_cant_be_revised(env):
     out, runner = revise(env, "resume", "Shorter")
     assert out.status == "failed" and "no packet" in out.message
     assert runner.prompts == []
+
+
+# --- undoing a revision from the review ---
+
+
+def undo(env, piece):
+    with JobDB(env.db_path, create=False) as db:
+        row = db.get(1)
+    return apply.undo(row, piece, applications=env.apps, today=date(2026, 11, 22))
+
+
+def resume_text(env):
+    return apply.docx_text(env.folder() / RESUME)
+
+
+def test_a_revision_keeps_the_version_it_replaced_outside_the_packet(env):
+    built(env)
+    first = (env.folder() / RESUME).read_bytes()
+    assert apply.earlier_version(env.folder(), "resume") is None
+    out, _ = revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    assert out.status == "revised", out.message
+    kept = env.folder() / "old-revisions" / f"1-{RESUME}"
+    assert kept.read_bytes() == first
+    assert apply.earlier_version(env.folder(), "resume") == kept
+    assert apply.earlier_version(env.folder(), "letter") is None
+
+
+def test_undo_puts_the_last_version_back_and_notes_it(env):
+    built(env)
+    first = (env.folder() / RESUME).read_bytes()
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    out = undo(env, "resume")
+    assert (out.status, out.message, out.packet) == ("undone", "", "1_Acme_MLEngineer")
+    assert out.files == [RESUME]
+    assert (env.folder() / RESUME).read_bytes() == first
+    assert apply.earlier_version(env.folder(), "resume") is None
+    assert not (env.folder() / ".lock").exists()
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert notes.endswith(
+        "## Revisions\n\n- 2026-11-21 resume: Shorter\n- 2026-11-22 resume: undid the last change\n"
+    )
+
+
+def test_revise_undo_and_revise_again_walks_back_one_change_at_a_time(env):
+    built(env)
+    for text in ("Second.", "Third."):
+        out, _ = revise(env, "resume", text, FakeRunner([Run(("Jane Doe", text))]))
+        assert out.status == "revised", out.message
+    assert undo(env, "resume").status == "undone"
+    assert resume_text(env) == "Jane Doe\nSecond."
+    out, _ = revise(env, "resume", "Fourth.", FakeRunner([Run(("Jane Doe", "Fourth."))]))
+    assert out.status == "revised", out.message
+    assert undo(env, "resume").status == "undone"
+    assert resume_text(env) == "Jane Doe\nSecond."
+    assert undo(env, "resume").status == "undone"
+    assert resume_text(env).startswith("Jane Doe") and "Second." not in resume_text(env)
+    out = undo(env, "resume")
+    assert out.status == "failed" and "no earlier resume" in out.message
+
+
+def test_each_piece_undoes_only_its_own_changes(env):
+    built(env)
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Dear Acme, warmly",))]))
+    assert undo(env, "letter").status == "undone"
+    assert resume_text(env) == "Jane Doe\nShorter."
+    assert apply.docx_text(env.folder() / LETTER) != "Dear Acme, warmly"
+    assert apply.earlier_version(env.folder(), "letter") is None
+    assert apply.earlier_version(env.folder(), "resume") is not None
+
+
+def test_a_failed_revision_keeps_no_version_to_undo(env):
+    built(env)
+    out, _ = revise(env, "resume", "Shorter", FakeRunner([Run(broken=True)]))
+    assert out.status == "failed"
+    assert apply.earlier_version(env.folder(), "resume") is None
+    assert not (env.folder() / "old-revisions").exists()
+
+
+def test_undo_waits_for_a_run_working_on_the_packet(env):
+    built(env)
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    (env.folder() / ".lock").touch()
+    out = undo(env, "resume")
+    assert out.status == "failed" and "another job-pipeline run" in out.message
+    assert resume_text(env) == "Jane Doe\nShorter."
+
+
+def test_undo_needs_a_packet_and_a_piece(env):
+    out = undo(env, "resume")
+    assert out.status == "failed" and "no packet" in out.message
+    built(env)
+    out = undo(env, "photo")
+    assert out.status == "failed" and "resume, letter or answers" in out.message
+
+
+def test_a_rebuild_moves_the_kept_versions_aside_with_the_last_packet(env):
+    built(env)
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    out, _ = env.build(FakeRunner([Run(("Rebuilt",))]), rebuild=True)
+    assert out.status == "built", out.message
+    folder = env.folder()
+    assert apply.earlier_version(folder, "resume") is None
+    assert (folder / "old-1" / "old-revisions" / f"1-{RESUME}").is_file()
+    assert undo(env, "resume").status == "failed"
+    assert resume_text(env) == "Rebuilt"
+
+
+def test_a_failed_rebuild_puts_the_kept_versions_back(env):
+    built(env)
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    out, _ = env.build(FakeRunner([Run(broken=True)]), rebuild=True)
+    assert out.status == "failed"
+    assert apply.earlier_version(env.folder(), "resume") is not None
+    assert not (env.folder() / "old-1").exists()
+
+
+def test_essays_only_moves_aside_only_the_answers_versions(env):
+    env.posting = Posting(POSTING, LETTER_ESSAY_FORM, "describe")
+    env.build(FakeRunner([Run(), Run(), Run(answers=answers("First draft."))]), essays=True)
+    path = env.folder() / "answers.md"
+
+    def shorten():
+        path.write_text(path.read_text(encoding="utf-8") + "\nShorter.\n", encoding="utf-8")
+
+    revise(env, "answers", "Shorter", FakeRunner([Run(save=False, during=shorten)]))
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    assert apply.earlier_version(env.folder(), "answers") is not None
+    out, _ = env.build(FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True)
+    assert out.status == "built", out.message
+    folder = env.folder()
+    assert apply.earlier_version(folder, "answers") is None
+    assert apply.earlier_version(folder, "resume") is not None
+    assert sorted(p.name for p in (folder / "old-1").iterdir()) == [
+        "1-answers.md", "answers.md", "notes.md"
+    ]  # fmt: skip

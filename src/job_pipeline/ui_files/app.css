@@ -1167,6 +1167,10 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 
+.review-undo {
+  align-self: flex-start;
+}
+
 .review-busy {
   margin: 0;
   padding: 6px 10px;
