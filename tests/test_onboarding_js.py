@@ -768,3 +768,13 @@ def test_an_older_priorities_answer_keeps_its_order_and_adds_job_title_fit_last(
         ["submit"],
     )
     assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles"]}
+
+
+def test_an_older_priorities_answer_adds_job_title_fit_then_company_size_last():
+    older = [p for p, _ in onboarding.PRIORITIES if p not in ("titles", "size")]
+    answers = {i: ["x"] for i in IDS[: IDS.index("priorities")]} | {"priorities": older}
+    shown = run_survey(
+        {"*": survey_view(answers, at="priorities"), "/api/onboarding/pull": IDLE_PULL},
+        ["submit"],
+    )
+    assert sent_answer(shown) == {"step": "priorities", "value": [*older, "titles", "size"]}
