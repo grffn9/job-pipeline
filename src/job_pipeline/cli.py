@@ -39,6 +39,7 @@ from . import (
 from . import prefs as prefs_file
 from .auth import cloudflare_access
 from .companies import attach_sources, load_sources, parse_checklist, tick
+from .company_book import CompanyBook
 from .db import DBError, JobDB, JobNotFound
 from .match import prefilter
 from .models import STATUSES, Company
@@ -1396,7 +1397,10 @@ def _ui_workspace(
         careers=careers,
         can_propose=lambda: ai or credential.saved(),
     )
-    pull = onboarding.Pull(onboarding.board_scanner(on_file, scan_for_survey, save, find=finder))
+    fetch = onboarding.board_scanner(on_file, scan_for_survey, save, find=finder)
+    book = CompanyBook(paths.onboarding)  # the Companies tab's notes and how each scan went
+    pull = onboarding.Pull(fetch, on_done=book.record_scan)
+    rescans = ui.CompanyScans(fetch, slots=limits.slots, usage=usage, on_done=book.record_scan)
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
@@ -1414,6 +1418,8 @@ def _ui_workspace(
         own_ai=own_ai,
         prefs_path=paths.prefs,
         applicant_path=paths.applicant,
+        book=book,
+        company_scans=rescans,
     )
 
 

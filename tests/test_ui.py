@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, ai_usage, apply, boards, cli, llm, onboarding, scan, ui
+from job_pipeline import accounts, ai_usage, apply, boards, cli, edits, llm, onboarding, scan, ui
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs, load_prefs
@@ -83,8 +83,9 @@ def test_job_rows_are_in_rank_order_with_every_stored_property(jobs):
     assert [r["id"] for r in rows] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml, ids.uk]
     assert [r["rank"] for r in rows] == [1, 2, 3, 4, 5, 6]
     for r in rows:
-        assert set(COLUMNS) | {"id"} <= set(r)  # every stored field
-        assert "title_key" not in r and "company_key" not in r  # internal keys stay out
+        assert set(COLUMNS) - {"edited"} | {"id"} <= set(r)  # every stored field
+        for internal in ("title_key", "company_key", "edited"):  # bookkeeping stays out
+            assert internal not in r
 
 
 def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
@@ -189,7 +190,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
-    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
+    not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
+    assert set(keys) == set(row) - not_shown - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
 
@@ -539,6 +541,148 @@ def test_slots_must_allow_at_least_one_run():
         ui.Slots(0)
 
 
+# --- rescans of one company at a time, from the Companies tab ---
+
+
+class HeldFetch:
+    """Stands in for pulling one company's jobs, each pull waiting until the test releases it;
+    answers from results by company (an exception is raised)."""
+
+    def __init__(self, results: dict | None = None, hold: bool = True):
+        self.results = results or {}
+        self.calls: list[str] = []
+        self.release = threading.Event()
+        if not hold:
+            self.release.set()
+
+    def __call__(self, company):
+        self.calls.append(company)
+        self.release.wait(10)
+        result = self.results.get(company, {"state": "done", "jobs": 2, "message": "2 jobs"})
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def test_company_rescans_go_one_at_a_time_and_report_each_outcome():
+    fetch = HeldFetch({"Zeta": RuntimeError("board is down")})
+    done = []
+    scans = ui.CompanyScans(fetch, on_done=lambda name, outcome: done.append((name, outcome)))
+    assert scans.submit(["Acme", "Zeta"]) == ["Acme", "Zeta"]
+    wait_for(lambda: scans.states() == {"acme": "running", "zeta": "queued"})
+    fetch.release.set()
+    assert scans.wait_idle(10)
+    assert scans.states() == {}
+    assert fetch.calls == ["Acme", "Zeta"]
+    assert [(n, o["state"], o["message"]) for n, o in done] == [
+        ("Acme", "done", "2 jobs"), ("Zeta", "failed", "board is down"),
+    ]  # fmt: skip
+
+
+def test_a_company_already_waiting_or_scanning_is_not_queued_again():
+    fetch = HeldFetch()
+    scans = ui.CompanyScans(fetch)
+    scans.submit(["Acme"])
+    wait_for(lambda: scans.states() == {"acme": "running"})
+    assert scans.submit(["acme", "Zeta", "Zeta"]) == ["Zeta"]
+    fetch.release.set()
+    assert scans.wait_idle(10)
+    assert fetch.calls == ["Acme", "Zeta"]
+
+
+def test_a_company_rescan_waits_for_a_slot_and_is_logged_as_a_scan_run(tmp_path):
+    ledger = ai_usage.Ledger(tmp_path / "usage.jsonl")
+    launch = FakeLaunch(hold=True)
+    slots = ui.Slots(1)
+    runs = ui.Runs(launch, tmp_path / "a", slots=slots)
+    fetch = HeldFetch(hold=False)
+    scans = ui.CompanyScans(fetch, slots=slots, usage=ui.Usage(ledger, "b@example.com"))
+    runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0]["state"] == "running")
+    scans.submit(["Acme"])
+    time.sleep(0.1)
+    assert fetch.calls == [] and scans.states() == {"acme": "queued"}  # no free slot yet
+    launch.release.set()
+    assert runs.wait_idle(10) and scans.wait_idle(10)
+    assert fetch.calls == ["Acme"]
+    lines = [json.loads(x) for x in (tmp_path / "usage.jsonl").read_text("utf-8").splitlines()]
+    scan = [(e["what"], e["event"], e.get("companies")) for e in lines if e["account"] != ""]
+    assert scan == [("scan", "start", ["Acme"]), ("scan", "end", None)]
+
+
+# --- the Companies tab's list: each company, its jobs and how its scans went ---
+
+
+def company(name: str, selected: bool = True, **extra) -> dict:
+    return {"name": name, "why": "", "selected": selected, "custom": False, "type": "",
+            "careers": ""} | extra  # fmt: skip
+
+
+def job_row(company: str, status: str = "new", scan_date: str = "2026-11-14") -> dict:
+    return {"company": company, "status": status, "scan_date": scan_date}
+
+
+def by_name(rows: list[dict]) -> dict:
+    return {r["name"]: r for r in rows}
+
+
+def test_company_rows_count_each_companys_jobs_and_keep_the_lists_order():
+    rows = ui.company_rows(
+        [company("Zeta"), company("Acme AI")],
+        {},
+        [job_row("acme  ai"), job_row("Acme AI", "applied", "2026-11-20"), job_row("Other")],
+        {},
+    )
+    assert [r["name"] for r in rows] == ["Zeta", "Acme AI"]
+    acme = by_name(rows)["Acme AI"]
+    assert (acme["jobs"], acme["new_jobs"], acme["last_found"]) == (2, 1, "2026-11-20")
+    assert by_name(rows)["Zeta"]["jobs"] == 0 and by_name(rows)["Zeta"]["last_found"] is None
+
+
+def test_company_rows_say_how_each_company_stands():
+    book = {
+        "done": {"notes": "", "scan": {"state": "done", "jobs": 3, "message": "3 jobs",
+                                        "source": "lever", "at": 1_790_000_000.0}},
+        "board": {"notes": "", "scan": {"state": "skipped", "message": "no job board on file yet",
+                                         "jobs": None, "source": None, "at": 1.0}},
+        "broke": {"notes": "", "scan": {"state": "failed", "message": "board is down",
+                                         "jobs": None, "source": None, "at": 1.0}},
+        "off": {"notes": "", "scan": {"state": "done", "jobs": 3, "message": "", "at": 1.0}},
+        "busy": {"notes": "", "scan": {"state": "done", "jobs": 3, "message": "", "at": 1.0}},
+    }  # fmt: skip
+    names = ["done", "board", "broke", "off", "busy", "waits", "earlier", "never"]
+    rows = by_name(
+        ui.company_rows(
+            [company(n, selected=n != "off") for n in names],
+            book,
+            [job_row("earlier")],
+            {"busy": "running", "waits": "queued"},
+        )
+    )
+    assert {n: rows[n]["status"] for n in names} == {
+        "done": "scanned", "board": "no_board", "broke": "failed", "off": "unchecked",
+        "busy": "scanning", "waits": "queued", "earlier": "scanned", "never": "not_scanned",
+    }  # fmt: skip
+    assert (rows["done"]["message"], rows["done"]["scanned_at"]) == ("3 jobs", 1_790_000_000.0)
+    assert rows["done"]["source"] == "lever"
+    assert rows["broke"]["message"] == "board is down"
+    assert rows["earlier"]["scanned_at"] is None and rows["never"]["message"] == ""
+
+
+def test_company_rows_carry_the_notes_and_what_the_survey_has():
+    rows = ui.company_rows(
+        [company("Acme", why="robots", type="startup", careers="https://acme.ai/jobs",
+                 custom=True)],
+        {"acme": {"notes": "met them", "scan": None}},
+        [],
+        {},
+    )  # fmt: skip
+    (acme,) = rows
+    assert acme["notes"] == "met them" and acme["why"] == "robots"
+    assert (acme["type"], acme["custom"]) == ("startup", True)
+    assert acme["careers"] == "https://acme.ai/jobs"
+
+
 def clock_at(text: str):
     """A ledger clock fixed at a local time, "2026-11-26 09:00"."""
     return lambda: time.mktime(time.strptime(text, "%Y-%m-%d %H:%M"))
@@ -644,6 +788,8 @@ def site(jobs, tmp_path):
         database=str(db_path),
         scan_run=ui.ScanRun(launch, tmp_path / "logs", ["scan", "--rescan", "--no-tick"]),
     )
+    rescan = HeldFetch(hold=False)
+    ws.company_scans = ui.CompanyScans(rescan, on_done=ws.book.record_scan)
     app = ui.App(
         workspace_for=lambda user: ws,
         suggest=suggest,
@@ -658,6 +804,7 @@ def site(jobs, tmp_path):
         app=app, ws=ws, port=server.server_address[1], launch=launch, ids=jobs.ids,
         applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
         onboarding=tmp_path / "onboarding", titles=titles, commute=commute, tmp_path=tmp_path,
+        rescan=rescan,
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -785,6 +932,212 @@ def test_adding_a_job_without_a_database_creates_it(new_site):
     ]
 
 
+# --- the Companies tab ---
+
+
+def list_companies(site, *companies: dict) -> None:
+    """The survey's company list, as the person left it (site's jobs are at Acme and Zeta)."""
+    onboarding.Onboarding(site.onboarding).answer(
+        "companies", list(companies) or [company("Acme"), company("Zeta")]
+    )
+
+
+def companies_of(site) -> dict:
+    status, _, data = call(site, "GET", "/api/companies")
+    assert status == 200, data
+    return by_name(data["companies"])
+
+
+def shown_companies(site) -> list[str]:
+    return [j["company"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+def test_the_companies_api_lists_the_surveys_companies_with_their_jobs(site):
+    list_companies(site)
+    got = companies_of(site)
+    assert list(got) == ["Acme", "Zeta"]
+    assert (got["Acme"]["jobs"], got["Acme"]["new_jobs"]) == (4, 1)
+    assert got["Zeta"]["status"] == "scanned"  # it has jobs from an earlier scan
+    assert server_paths(call(site, "GET", "/api/companies")[2], site.tmp_path) == []
+
+
+def test_unchecking_a_company_takes_its_jobs_off_the_jobs_page_until_checked_again(site):
+    list_companies(site)
+    status, _, data = post(site, "/api/companies/select", {"name": "zeta", "selected": False})
+    assert status == 200 and by_name(data["companies"])["Zeta"]["status"] == "unchecked"
+    assert "Zeta" not in shown_companies(site)
+    assert call(site, "GET", "/api/jobs")[2]["hidden"] == 2
+    assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme"]
+    with JobDB(site.db_path) as db:
+        assert {r["company"] for r in db.list()} == {"Acme", "Zeta"}  # nothing deleted
+    post(site, "/api/companies/select", {"name": "Zeta", "selected": True})
+    assert "Zeta" in shown_companies(site)
+    assert call(site, "GET", "/api/jobs")[2]["hidden"] == 0
+
+
+def test_the_last_checked_company_cant_be_unchecked(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/select", {"name": "Acme", "selected": False})
+    assert status == 400 and "select at least 1" in data["error"]
+    assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme"]
+
+
+def test_a_company_added_is_checked_listed_and_scanned(site):
+    list_companies(site)
+    body = {"name": "  Globex  Corp ", "careers": "https://globex.example/careers"}
+    status, _, data = post(site, "/api/companies/add", body)
+    assert status == 201 and data["added"] is True and data["queued"] == ["Globex Corp"]
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Globex Corp"]
+    got = companies_of(site)["Globex Corp"]
+    assert got["selected"] and got["custom"] and got["careers"] == "https://globex.example/careers"
+    assert (got["status"], got["message"]) == ("scanned", "2 jobs")
+    assert "Globex Corp" in onboarding.Onboarding(site.onboarding).selected_companies()
+
+
+def test_adding_a_company_already_listed_ticks_it_again(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/add", {"name": "zeta"})
+    assert status == 201 and data["added"] is False
+    assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme", "Zeta"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"name": ""}, {"name": 12}, {"name": "X", "careers": "https://www.indeed.com/cmp/x"},
+     {"name": "X", "careers": "not a link"}],
+)  # fmt: skip
+def test_adding_a_company_refuses_a_bad_request(site, body):
+    list_companies(site)
+    assert post(site, "/api/companies/add", body)[0] == 400
+    assert list(companies_of(site)) == ["Acme", "Zeta"]
+
+
+def test_notes_on_a_company_are_saved_and_shown(site):
+    list_companies(site)
+    status, _, data = post(site, "/api/companies/notes", {"name": "acme", "notes": "met at a fair"})
+    assert status == 200 and by_name(data["companies"])["Acme"]["notes"] == "met at a fair"
+    assert companies_of(site)["Acme"]["notes"] == "met at a fair"
+
+
+def test_a_company_not_on_the_list_is_not_found(site):
+    list_companies(site)
+    for path, body in [
+        ("/api/companies/notes", {"name": "Nope", "notes": "x"}),
+        ("/api/companies/select", {"name": "Nope", "selected": False}),
+        ("/api/companies/remove", {"name": "Nope"}),
+        ("/api/companies/rescan", {"names": ["Nope"]}),
+    ]:
+        assert post(site, path, body)[0] == 404, path
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [("/api/companies/notes", {"name": "Acme"}), ("/api/companies/notes", {"name": "Acme",
+                                                                           "notes": 3}),
+     ("/api/companies/select", {"name": "Acme", "selected": "no"}),
+     ("/api/companies/remove", {"name": ["Acme"]}), ("/api/companies/rescan", {"names": "Acme"}),
+     ("/api/companies/rescan", {"names": []})],
+)  # fmt: skip
+def test_the_company_routes_refuse_a_bad_request(site, path, body):
+    list_companies(site)
+    assert post(site, path, body)[0] == 400
+
+
+def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
+    list_companies(site)
+    post(site, "/api/companies/notes", {"name": "Acme", "notes": "x"})
+    status, _, data = post(site, "/api/companies/remove", {"name": "acme"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
+    assert list(by_name(data["companies"])) == ["Zeta"]
+    with JobDB(site.db_path) as db:
+        acme = [r for r in db.list() if r["company"] == "Acme"]
+    assert len(acme) == 3 and all(r["status"] != "new" for r in acme)
+    list_companies(site, company("Zeta"), company("Acme"))  # listed again: no old notes
+    assert companies_of(site)["Acme"]["notes"] == ""
+
+
+def test_removing_the_last_checked_company_is_refused_and_keeps_its_jobs(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/remove", {"name": "Acme"})
+    assert status == 400 and "select at least 1" in data["error"]
+    with JobDB(site.db_path) as db:
+        assert len([r for r in db.list() if r["company"] == "Acme"]) == 4
+
+
+def test_removing_a_company_backs_up_the_database_first(site):
+    site.ws.backups = site.tmp_path / "backups"
+    list_companies(site)
+    post(site, "/api/companies/remove", {"name": "Zeta"})
+    (copy,) = (site.ws.backups / date.today().isoformat() / "backup").iterdir()
+    with JobDB(copy) as db:
+        assert "Zeta" in {r["company"] for r in db.list()}
+
+
+def test_rescanning_a_company_queues_it_and_keeps_how_it_went(site):
+    list_companies(site)
+    site.rescan.results["Zeta"] = {"state": "skipped", "message": "no job board on file yet"}
+    status, _, data = post(site, "/api/companies/rescan", {"names": ["acme", "Zeta"]})
+    assert status == 202 and data["queued"] == ["Acme", "Zeta"]  # by their listed names
+    assert site.ws.company_scans.wait_idle(10)
+    got = companies_of(site)
+    assert (got["Acme"]["status"], got["Zeta"]["status"]) == ("scanned", "no_board")
+    assert got["Zeta"]["message"] == "no job board on file yet" and got["Acme"]["scanned_at"]
+
+
+def test_a_company_rescanning_shows_as_scanning(site):
+    list_companies(site)
+    site.rescan.release.clear()
+    post(site, "/api/companies/rescan", {"names": ["Acme", "Zeta"]})
+    wait_for(lambda: companies_of(site)["Acme"]["status"] == "scanning")
+    assert companies_of(site)["Zeta"]["status"] == "queued"
+    site.rescan.release.set()
+    assert site.ws.company_scans.wait_idle(10)
+
+
+def test_an_unchecked_company_isnt_rescanned(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/companies/rescan", {"names": ["Zeta"]})
+    assert status == 409 and "Check Zeta" in data["error"]
+    assert site.rescan.calls == []
+
+
+def test_rescanning_needs_a_server_that_can(site):
+    list_companies(site)
+    site.ws.company_scans = None
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 503
+    status, _, data = post(site, "/api/companies/add", {"name": "Globex"})
+    assert status == 201 and data["queued"] == []  # listed, scanned with the others later
+    assert call(site, "GET", "/api/companies")[2]["can_rescan"] is False
+
+
+def test_the_companies_tab_shows_the_setup_pull_and_the_scan_as_they_run(site):
+    list_companies(site)
+    site.launch.release.clear()
+    site.ws.scan_run.start(["Zeta"])
+    pull_fetch = HeldFetch()
+    site.ws.pull = onboarding.Pull(pull_fetch)
+    site.ws.pull.start(["Acme"])
+    wait_for(lambda: pull_fetch.calls == ["Acme"])
+    got = companies_of(site)
+    assert (got["Acme"]["status"], got["Zeta"]["status"]) == ("scanning", "scanning")
+    pull_fetch.release.set()
+    site.launch.release.set()
+    assert site.ws.pull.wait_idle(10) and site.ws.scan_run.wait_idle(10)
+
+
+def test_the_company_routes_need_the_pages_token(site):
+    list_companies(site)
+    status, _, _ = call(site, "POST", "/api/companies/remove", {"name": "Acme"})
+    assert status == 403
+    assert "Acme" in companies_of(site)
+
+
+def test_the_companies_tab_button_starts_hidden_like_jobs(site):
+    page = call(site, "GET", "/")[2]
+    assert "hidden" in tab_button(page, "companies") and 'id="tab-companies"' in page
+
+
 # --- jobs and runs stay closed until the profile is set up ---
 
 # Every route that reads or changes the account's jobs or runs, with a request it would take.
@@ -794,12 +1147,19 @@ JOB_ROUTES = [
     ("POST", "/api/apply", {"ids": [1]}),
     ("POST", "/api/open", {"id": 1}),
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
+    ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
     ("GET", "/api/review/4", None),
     ("GET", "/api/review/4/packet.zip", None),
     ("POST", "/api/review/revise", {"id": 4, "piece": "resume", "request": "Shorter"}),
+    ("GET", "/api/companies", None),
+    ("POST", "/api/companies/add", {"name": "Globex"}),
+    ("POST", "/api/companies/select", {"name": "Fidelity", "selected": False}),
+    ("POST", "/api/companies/notes", {"name": "Fidelity", "notes": "x"}),
+    ("POST", "/api/companies/remove", {"name": "Fidelity"}),
+    ("POST", "/api/companies/rescan", {"names": ["Fidelity"]}),
 ]
 
 
@@ -863,11 +1223,13 @@ def tab_button(page: str, tab: str) -> str:
 
 def test_page_opens_on_the_profile_with_the_other_tabs_hidden_and_no_commands_tab(site):
     # A user-facing app: no command reference, and nothing to look at until the profile is set
-    # up, so the page starts on Profile with Jobs hidden until the survey shows it. There is
-    # no Runs tab: each job's row shows how its build is going.
+    # up, so the page starts on Profile (in the account menu) with Jobs and Data hidden until
+    # the survey shows them. There is no Runs tab: each job's row shows how its build is going.
     page = call(site, "GET", "/")[2]
-    assert 'aria-selected="true"' in tab_button(page, "setup")
+    assert 'aria-current="page"' in tab_button(page, "setup")
+    assert 'role="menuitem"' in tab_button(page, "setup")
     assert "hidden" in tab_button(page, "jobs") and tab_button(page, "runs") == ""
+    assert "hidden" in tab_button(page, "data")
     assert tab_button(page, "commands") == "" and 'id="tab-commands"' not in page
     assert call(site, "GET", "/api/commands")[0] == 404
 
@@ -967,10 +1329,12 @@ def test_marking_a_job_applied_records_today_as_submitted(site):
     status, _, data = post(site, "/api/update", {"id": site.ids.ready, "status": "applied"})
     today = date.today().isoformat()
     assert status == 200
-    assert data["job"] == {
+    tracked = {k: data["job"][k] for k in ("status", "submitted", "network", "interview", "notes")}
+    assert tracked == {
         "status": "applied", "submitted": today, "network": None, "interview": None,
-        "notes": None, "can_apply": False,
+        "notes": None,
     }  # fmt: skip
+    assert data["job"]["can_apply"] is False
     assert stored(site, site.ids.ready)["submitted"] == today
     # A date already recorded is kept; one given wins.
     post(site, "/api/update", {"id": site.ids.ready, "status": "interviewing"})
@@ -1008,7 +1372,11 @@ def test_a_bad_date_shows_the_error_and_saves_nothing(site):
 @pytest.mark.parametrize(
     "body",
     [
-        {"title": "Chief AI Officer"},  # a scanned field
+        {"job_id": "123"},  # the board's own id for it
+        {"source": "lever"},  # which board apply reads it from
+        {"effort": "1"},  # worked out from its materials
+        {"title": " "},  # a job needs a title
+        {"materials": "Resume", "pay": "competitive"},  # one bad value saves nothing
         {"packet": "../elsewhere"},  # only apply sets it
         {"notes": 5},
         {"status": None},
@@ -1020,6 +1388,45 @@ def test_only_the_editable_fields_can_be_changed(site, body):
     status, _, data = post(site, "/api/update", {"id": site.ids.ml} | body)
     assert status == 400 and data["error"]
     assert stored(site, site.ids.ml) == before
+
+
+def test_columns_say_how_each_correctable_field_is_edited():
+    spec = {c["key"]: c.get("edit") for c in ui.COLUMNS}
+    assert spec["title"] == {"kind": "text"}
+    assert spec["deadline"]["kind"] == "date"
+    assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
+    assert spec["culture"]["kind"] == "choice"
+    for key in ("rank", "id", "effort", "where", "title_fit", "job_id", "source", "scan_date",
+                "status", "similar_to", "filtered", "packet", "form_read"):  # fmt: skip
+        assert spec[key] is None, key  # status has its own picker
+
+
+def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
+    ml = site.ids.ml
+    before = next(r for r in call(site, "GET", "/api/jobs")[2]["jobs"] if r["id"] == ml)
+    assert before["effort"] == 2  # its cover letter
+    body = {"id": ml, "title": "Senior ML Engineer", "materials": ["Resume", "Writing Sample",
+            "Transcript"], "pay": "", "locations": "Austin, TX"}  # fmt: skip
+    status, _, data = post(site, "/api/update", body)
+    assert status == 200 and data["id"] == ml
+    job = data["job"]
+    assert job["title"] == "Senior ML Engineer"
+    assert job["materials"] == "Resume, Writing Sample, Transcript"
+    assert job["effort"] == 3  # worked out again from the new materials
+    assert job["pay"] == "" and job["locations"] == ["Austin, TX"]
+    assert "edited" not in job and "title_key" not in job
+    # The whole table, ranked again, so every row's rank follows the change.
+    assert {r["id"] for r in data["jobs"]} == set(vars(site.ids).values())
+    assert next(r for r in data["jobs"] if r["id"] == ml) == job
+    row = stored(site, ml)
+    assert row["pay"] is None and row["edited"] == ["title", "materials", "pay", "locations"]
+
+
+def test_a_correction_that_cant_be_read_says_why(site):
+    status, _, data = post(site, "/api/update", {"id": site.ids.ml, "mission": "9"})
+    assert status == 400 and "from 0 to 5" in data["error"]
+    status, _, data = post(site, "/api/update", {"id": site.ids.ml, "notes": ["x"]})
+    assert status == 400 and data["error"]
 
 
 @pytest.mark.parametrize("body", [[], "x", {"notes": "x"}, {"id": "1", "notes": "x"},
@@ -1049,6 +1456,74 @@ def test_the_days_first_edit_backs_up_the_database(site):
     (backup,) = folder.glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
+
+
+# --- the order the person drags the rows into (/api/order) ---
+
+
+def shown_positions(site) -> dict[int, int]:
+    return {j["id"]: j["position"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]}
+
+
+def test_jobs_have_no_position_until_the_rows_are_dragged(site):
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_the_order_the_rows_are_dragged_into_is_saved(site):
+    ids = site.ids
+    ranked = ranked_ids(site)
+    status, _, data = post(site, "/api/order", {"ids": [ids.uk, ids.ml, ids.fde]})
+    assert status == 200 and data == {"ok": True}
+    shown = shown_positions(site)
+    assert (shown[ids.uk], shown[ids.ml], shown[ids.fde]) == (1, 2, 3)
+    assert shown[ids.ready] == 0  # not listed: back in rank order
+    assert ranked_ids(site) == ranked  # the view stays in rank order: the page orders the rows
+
+
+def test_an_empty_order_goes_back_to_rank_order(site):
+    post(site, "/api/order", {"ids": [site.ids.uk, site.ids.ml]})
+    assert post(site, "/api/order", {"ids": []})[0] == 200
+    assert set(shown_positions(site).values()) == {0}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {},
+        {"ids": "1,2"},
+        {"ids": [1, "2"]},
+        {"ids": [1, True]},
+        {"ids": [0]},
+        {"ids": [1, 1]},
+    ],
+)
+def test_an_order_must_list_each_job_once_by_id(site, body):
+    status, _, data = post(site, "/api/order", body)
+    assert status == 400 and data["error"]
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_an_order_naming_a_job_that_is_not_there_saves_nothing(site):
+    status, _, data = post(site, "/api/order", {"ids": [site.ids.ml, 999]})
+    assert status == 404 and "999" in data["error"]
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_saving_an_order_needs_the_pages_token_and_origin(site):
+    body = {"ids": [site.ids.ml]}
+    assert call(site, "POST", "/api/order", body)[0] == 403
+    assert post(site, "/api/order", body, Origin="https://evil.example")[0] == 403
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_the_days_first_order_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    assert post(site, "/api/order", {"ids": [site.ids.uk]})[0] == 200
+    (backup,) = folder.glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.uk)["position"] == 0  # the database as it was before
 
 
 def test_manual_job_can_be_added_from_the_page(site):
@@ -2127,6 +2602,37 @@ def test_an_upload_the_survey_cant_take_is_refused(unfinished):
     assert not unfinished.onboarding.exists()
 
 
+def attach(site, data, name="Grasp poster.pdf", **headers):
+    sent = {
+        "X-Job-Pipeline-Token": site.app.token,
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": name.replace(" ", "%20"),
+    } | headers
+    return call(site, "POST", "/api/onboarding/attachments", raw=data, headers=sent)
+
+
+PDF = b"%PDF-1.7\n" + b"\x00" * 60
+
+
+def test_a_file_is_attached_to_an_experience_then_saved_with_it(unfinished):
+    status, _, attached = attach(unfinished, PDF)
+    assert status == 200 and attached["name"] == "Grasp poster.pdf" and attached["size"] == 69
+    assert (unfinished.onboarding / attached["file"]).read_bytes() == PDF
+    experience = {"title": "ML intern", "description": "Built a grasp classifier.",
+                  "links": ["https://github.com/ada/grasp"], "files": [attached]}  # fmt: skip
+    status, _, view = post(unfinished, "/api/onboarding/answer",
+                           {"step": "experiences", "value": [experience]})  # fmt: skip
+    assert status == 200 and view["answers"]["experiences"] == [experience]
+
+
+def test_an_attachment_needs_the_page_token_and_a_file_it_can_take(unfinished):
+    assert attach(unfinished, PDF, **{"X-Job-Pipeline-Token": "wrong"})[0] == 403
+    assert attach(unfinished, PDF, **{"Content-Type": "application/json"})[0] == 415
+    status, _, data = attach(unfinished, PDF, name="tool.exe")
+    assert status == 400 and "can't be attached" in data["error"]
+    assert not unfinished.onboarding.exists()
+
+
 def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(unfinished):
     # Closing a connection with request bytes still unread resets it, and the client can
     # lose the answer (issue #77): a body bigger than the socket buffers shows it at once.
@@ -2230,6 +2736,17 @@ def test_ui_serves_each_account_and_opens_the_page(served, capsys):
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
     assert "AI: test@example.com" in out
+
+
+def test_ui_gives_each_account_its_company_notes_and_rescans(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    assert me.book.folder == folder_of(ME) / "onboarding"  # kept with its survey, so exported
+    assert friend.book.folder == folder_of(FRIEND) / "onboarding"
+    assert me.company_scans is not None and me.company_scans is not friend.company_scans
+    assert me.company_scans.slots is me.runs.slots  # rescans share the server's run slots
+    assert me.company_scans.usage.account == me.runs.usage.account
 
 
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
@@ -2888,10 +3405,43 @@ def test_only_the_profile_shows_until_it_is_set_up(unfinished, browser):
     page = open_page(browser, unfinished)
     assert shown_tabs(page) == ["tab-setup"]
     assert page.is_hidden("#tab-btn-jobs") and page.locator("#tab-btn-runs").count() == 0
-    assert page.is_hidden("#download-data")
-    assert page.is_visible("#signed-in-email") and page.is_visible("text=Sign out")
+    assert page.is_hidden("#account-menu")
+    page.click("#account-button")
+    assert page.is_visible("#signed-in-email") and page.is_visible("#menu-profile")
+    assert page.is_visible("#menu-sign-out") and page.is_hidden("#menu-data")
     page.evaluate("() => window.showTab('jobs')")
+    page.evaluate("() => window.showTab('data')")
     assert shown_tabs(page) == ["tab-setup"]
+
+
+def test_the_profile_picture_menu_opens_profile_data_and_signs_out(site, browser):
+    set_up_profile(site)
+    page = open_page(browser, site)
+    page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
+    box = page.locator("#account-button").bounding_box()
+    width = page.evaluate("() => document.documentElement.clientWidth")
+    assert box["x"] + box["width"] > width - 40 and box["y"] < 40  # the top right corner
+    assert page.is_hidden("#account-menu")
+    page.click("#account-button")
+    assert page.get_attribute("#account-button", "aria-expanded") == "true"
+    assert page.evaluate("() => document.activeElement.id") == "menu-profile"
+    assert page.get_attribute("#menu-sign-out", "href") == "/cdn-cgi/access/logout"
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("() => document.activeElement.id") == "menu-data"
+    page.keyboard.press("Enter")
+    assert shown_tabs(page) == ["tab-data"] and page.is_hidden("#account-menu")
+    assert page.get_attribute("#download-data", "href") == "/api/export"
+    page.wait_for_selector("#download-data", state="visible")  # its answers are data
+    page.click("#account-button")
+    page.click("#menu-profile")
+    assert shown_tabs(page) == ["tab-setup"] and page.is_hidden("#account-menu")
+    page.click("#account-button")
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#account-menu")
+    assert page.evaluate("() => document.activeElement.id") == "account-button"
+    page.click("#account-button")
+    page.click("#tab-btn-companies")  # clicking elsewhere closes the menu
+    assert page.is_hidden("#account-menu") and shown_tabs(page) == ["tab-companies"]
 
 
 def test_the_page_asks_for_no_jobs_or_runs_until_the_profile_is_set_up(unfinished, browser):
@@ -2918,7 +3468,9 @@ def test_finishing_the_profile_unlocks_the_other_tabs(unfinished, browser):
     page.click("#survey-next")  # the last question: Finish
     page.wait_for_selector("text=Your profile")
     assert page.is_visible("#tab-btn-jobs")
-    page.wait_for_selector("#download-data", state="visible")  # its answers are data
+    page.click("#account-button")
+    assert page.is_visible("#menu-data")
+    page.keyboard.press("Escape")
     assert shown_tabs(page) == ["tab-setup"]  # the profile page stays up to review
     assert page.is_hidden("#survey-back") and page.is_hidden("#survey-progress")
     page.click("text=Go to Jobs")
@@ -3004,6 +3556,64 @@ def test_the_table_shows_every_job_in_rank_order(site, browser):
     assert row_ids(page) == ranked_ids(site)
     assert column(page, "rank") == [str(n) for n in range(1, len(ranked_ids(site)) + 1)]
     assert page.inner_text("#status-left") == "6 of 6 jobs shown"
+
+
+def stored_order(site) -> list[int]:
+    with JobDB(site.db_path) as db:
+        rows = [r for r in db.list() if r["position"]]
+    return [r["id"] for r in sorted(rows, key=lambda r: r["position"])]
+
+
+def drag_row(page, job_id: int, onto: int, *, top: bool) -> None:
+    """Drag a row by its number onto near the top or bottom edge of another row."""
+    target = page.locator(f"#grid tr[data-id='{onto}'] td.c-company")
+    height = target.bounding_box()["height"]
+    page.drag_and_drop(
+        f"#grid tr[data-id='{job_id}'] td.rownum",
+        f"#grid tr[data-id='{onto}'] td.c-company",
+        target_position={"x": 5, "y": 2 if top else height - 2},
+    )
+
+
+def test_a_row_dragged_by_its_number_moves_and_stays_moved(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    last, first = ranked[-1], ranked[0]
+    drag_row(page, last, first, top=True)
+    moved = [last, *ranked[:-1]]
+    page.wait_for_function(f"() => document.querySelector('#grid tbody tr').dataset.id == {last}")
+    assert row_ids(page) == moved
+    assert column(page, "rank")[0] == str(len(ranked))  # still its rank: only the order changed
+    wait_for(lambda: stored_order(site) == moved)
+    assert page.inner_text("#status-left") == "6 of 6 jobs shown in your order"
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert row_ids(page) == moved
+    assert page.is_visible("#order-reset")
+
+
+def test_alt_and_the_down_arrow_swap_the_selected_row_with_the_next(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    page.click(f"#grid tr[data-id='{ranked[0]}'] td.c-company")
+    page.keyboard.press("Alt+ArrowDown")
+    swapped = [ranked[1], ranked[0], *ranked[2:]]
+    wait_for(lambda: stored_order(site) == swapped)
+    assert row_ids(page) == swapped
+    assert page.locator("#grid td.sel").count() == 1  # the cell stays selected, in its new row
+
+
+def test_back_to_rank_order_forgets_the_order_after_asking(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    assert page.is_hidden("#order-reset")
+    drag_row(page, ranked[0], ranked[2], top=False)
+    wait_for(lambda: stored_order(site) != [])
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.click("#order-reset")
+    wait_for(lambda: stored_order(site) == [])
+    assert row_ids(page) == ranked
+    assert page.is_hidden("#order-reset")
 
 
 def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):

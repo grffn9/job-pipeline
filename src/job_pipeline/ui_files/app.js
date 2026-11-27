@@ -1,7 +1,7 @@
-// job-pipeline ui: the Jobs tab, each Apply's progress and questions, and the review of a
-// built packet. Job data comes from scraped postings (and the questions and documents from
-// an agent that read them), so it is only ever set as text (textContent, attributes), never
-// parsed as markup.
+// job-pipeline ui: the Jobs and Companies tabs, each Apply's progress and questions,
+// and the review of a built packet. Job data comes from scraped postings (and the
+// questions and documents from an agent that read them), so it is only ever set as
+// text (textContent, attributes), never parsed as markup.
 "use strict";
 
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
@@ -10,10 +10,13 @@ const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order y
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
 const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance", "essays", "similar_to"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
-// What you track yourself, edited in place (status has its own picker); the server checks dates.
-const EDITABLE = new Set(["submitted", "network", "interview", "notes"]);
-const DATES = new Set(["submitted", "interview"]);
+// A column the person edits in place has an edit spec from the server ({kind: text | date |
+// int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
+// wrong or didn't pull. Status has its own picker; the server checks every value it is sent.
 const EDIT_HINT = "Double-click or press Enter to edit";
+const MOVE_HINT =
+  "Drag to move this row; hold Shift as you drop to swap it with that row. " +
+  "Alt+↑ or Alt+↓ moves the selected row.";
 const POLL_ACTIVE = 2000;
 const POLL_IDLE = 10000;
 
@@ -24,7 +27,7 @@ const state = {
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
   ownKey: false, // whether this server can keep the account's own AI key
-  sort: null, // {key, dir: 1 | -1}; null = rank order
+  sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
   query: "",
   statusFilter: new Set(),
   hideFiltered: false,
@@ -45,6 +48,11 @@ const state = {
   started: false, // start() has signed in and wired the page
   opened: false, // Jobs and its runs have been loaded and their polls started (openJobs)
   hasData: false, // the account has something for Download my data (the jobs view's has_data)
+  hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
+  companies: [], // the Companies tab's list, as the server gives it
+  canRescan: true, // whether this server can rescan one company
+  companyQuery: "",
+  companiesStale: false, // a redraw waits while you type a note
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -198,8 +206,8 @@ function display(job, key, full = false) {
       return (v || []).map((x) => variantText(x, full)).join("; ");
     case "form_read":
       return v ? "Yes" : "No";
-    case "essays":
-      return job.form_read ? String(v ?? "") : "";
+    case "essays": // counted from the form, or typed in by hand
+      return job.form_read || v ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
     case "growth": // kinds of career-growth signal it lists; blank when it lists none
     case "mission": // fit with the person's causes, 1-5; blank when there is no signal
@@ -217,7 +225,7 @@ function display(job, key, full = false) {
 function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
-  if (key === "essays") return job.form_read ? job.essays : null;
+  if (key === "essays") return job.form_read || job.essays ? job.essays : null;
   if (["benefits", "growth", "mission"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
@@ -239,6 +247,135 @@ function compare(a, b) {
   return c * dir || a.rank - b.rank;
 }
 
+// --- your order: the rows as you moved them (each job's position, 1 first; 0 = not placed) ---
+
+function placed() {
+  return state.jobs.some((j) => j.position > 0);
+}
+
+// rows in your order: jobs not placed yet (found since you moved the rows) first, in rank
+// order, then the placed ones by position. With none placed, that is rank order.
+function inYourOrder(rows) {
+  return [...rows].sort(
+    (a, b) => (a.position > 0) - (b.position > 0) || a.position - b.position || a.rank - b.rank,
+  );
+}
+
+// Every job's id in the order the table shows them now, the filters aside: sorted by the
+// header's column if one is picked, else in your order.
+function shownOrder() {
+  return (state.sort ? [...state.jobs].sort(compare) : inYourOrder(state.jobs)).map((j) => j.id);
+}
+
+// Move job id to just "before" or "after" job target, or "swap" the two, in the order the table
+// shows (so moving a row of a sorted table keeps that sort as your order, and rows the filters
+// hide keep their places), and save it.
+function moveRow(id, target, how) {
+  if (id === target) return;
+  const ids = shownOrder();
+  const from = ids.indexOf(id);
+  if (from < 0 || !ids.includes(target)) return;
+  if (how === "swap") {
+    const to = ids.indexOf(target);
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+  } else {
+    ids.splice(from, 1);
+    ids.splice(ids.indexOf(target) + (how === "after" ? 1 : 0), 0, id);
+  }
+  saveOrder(ids, how === "swap" ? `Swapped #${id} and #${target}` : `Moved #${id}`);
+}
+
+// Show ids as your order ([]: rank order) at once, then save it. Saves go one at a time in the
+// order made, so the last move is the one kept; one the server refuses puts the rows back.
+let orderSaves = Promise.resolve();
+function saveOrder(ids, done) {
+  const before = new Map(state.jobs.map((j) => [j.id, j.position || 0]));
+  const position = new Map(ids.map((id, n) => [id, n + 1]));
+  for (const j of state.jobs) j.position = position.get(j.id) || 0;
+  state.sort = null;
+  renderGrid();
+  orderSaves = orderSaves.then(async () => {
+    try {
+      await api("/api/order", { ids });
+      toast(done);
+    } catch (e) {
+      for (const j of state.jobs) if (before.has(j.id)) j.position = before.get(j.id);
+      showError(`Couldn't save the order: ${e.message}`);
+      renderGrid();
+    }
+  });
+}
+
+function resetOrder() {
+  if (window.confirm("Forget the order you moved the rows into, and show them best first again?")) {
+    saveOrder([], "Back to rank order");
+  }
+}
+
+// The row being dragged by its number ({id, redraw}): null when no row is (a column's header
+// drag is state.dragging).
+let rowDrag = null;
+
+function dropMark(tr, how) {
+  for (const row of document.querySelectorAll("#grid tbody tr")) {
+    row.classList.remove("drop-before", "drop-after", "drop-swap");
+  }
+  if (tr && how) tr.classList.add(`drop-${how}`);
+}
+
+// Where a drag over row tr would drop: Shift swaps, else above or below by the half it is over.
+function dropHow(e, tr) {
+  if (e.shiftKey) return "swap";
+  const box = tr.getBoundingClientRect();
+  return e.clientY < box.top + box.height / 2 ? "before" : "after";
+}
+
+function dragTarget(e) {
+  const tr = rowDrag && e.target.closest("tr[data-id]");
+  return tr && Number(tr.dataset.id) !== rowDrag.id ? tr : null;
+}
+
+function wireDrag(grid) {
+  grid.addEventListener("dragstart", (e) => {
+    const handle = e.target.closest("td.rownum");
+    const tr = handle && handle.closest("tr[data-id]");
+    if (!tr) return;
+    rowDrag = { id: Number(tr.dataset.id), redraw: false };
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", `#${tr.dataset.id}`); // Firefox drags only with data
+    e.dataTransfer.setDragImage(tr, 16, 12); // the whole row, not just its number
+    tr.classList.add("dragging");
+  });
+  grid.addEventListener("dragover", (e) => {
+    if (!rowDrag) return; // a column's header, or text or a file dragged in
+    const tr = dragTarget(e);
+    dropMark(tr, tr && dropHow(e, tr));
+    if (!tr) return;
+    e.preventDefault(); // this row takes the drop
+    e.dataTransfer.dropEffect = "move";
+  });
+  grid.addEventListener("drop", (e) => {
+    const tr = dragTarget(e);
+    if (!tr) return;
+    e.preventDefault();
+    const { id } = rowDrag;
+    const how = dropHow(e, tr);
+    endDrag();
+    moveRow(id, Number(tr.dataset.id), how);
+  });
+  grid.addEventListener("dragend", endDrag);
+}
+
+// The drag is over: unmark the rows, and draw the table if a reload came in during it.
+function endDrag() {
+  if (!rowDrag) return;
+  const { redraw } = rowDrag;
+  rowDrag = null;
+  dropMark(null);
+  for (const tr of document.querySelectorAll("#grid tbody tr")) tr.classList.remove("dragging");
+  if (redraw) renderGrid();
+}
+
 function canSelect(job) {
   return state.ai && job.can_apply && !state.active.has(job.id);
 }
@@ -253,11 +390,14 @@ function visibleJobs() {
       (!state.hideFiltered || !j.filtered) &&
       (!q || state.columns.some((c) => display(j, c.key, true).toLowerCase().includes(q))),
   );
-  if (state.sort) rows = [...rows].sort(compare);
-  return rows;
+  return state.sort ? [...rows].sort(compare) : inYourOrder(rows);
 }
 
 function renderGrid() {
+  if (rowDrag) {
+    rowDrag.redraw = true; // a reload mid-drag would take away the row being dragged: wait
+    return;
+  }
   state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
   state.visible = visibleJobs();
   const cols = state.shown;
@@ -272,7 +412,7 @@ function renderGrid() {
   const heads = el(
     "tr",
     { class: "heads" },
-    el("th", { class: "corner sticky-0", text: "#" }),
+    el("th", { class: "corner sticky-0", text: "#", title: MOVE_HINT }),
     el("th", { class: "sticky-1 center" }, selectAllBox()),
     el("th", { class: "sticky-2", text: "Apply" }),
     cols.map(headerCell),
@@ -282,13 +422,15 @@ function renderGrid() {
   if (!body.length) {
     const text = state.jobs.length
       ? "No jobs match these filters."
-      : state.pull
+      : state.hiddenJobs
+        ? `No jobs to show: ${plural(state.hiddenJobs, "job is", "jobs are")} hidden with the companies you unticked on the Companies tab.`
+        : state.pull
         ? "No jobs yet: they'll show up here as your companies are checked."
         : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
   const open = editing;
-  const caret = open && [open.input.selectionStart, open.input.selectionEnd];
+  const caret = open && open.input ? [open.input.selectionStart, open.input.selectionEnd] : [0, 0];
   redrawing = true; // removing the open editor blurs it: that isn't the person leaving it
   try {
     $("#grid tbody").replaceChildren(...body);
@@ -309,9 +451,12 @@ function keepEditor(open, [start, end]) {
     open.close(); // its job or column is gone: there is nothing left to save it to
     return;
   }
-  td.replaceChildren(open.input);
-  open.input.focus();
-  open.input.setSelectionRange(start, end);
+  td.replaceChildren(open.node);
+  if (open.multi) td.classList.add("multi-open");
+  if (open.input) {
+    open.input.focus();
+    open.input.setSelectionRange(start, end);
+  }
 }
 
 function selectAllBox() {
@@ -342,6 +487,7 @@ function selectAllBox() {
 function headerCell(col) {
   const on = state.sort && state.sort.key === col.key;
   const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
+  const back = placed() ? "your order" : "rank order";
   const th = el(
     "th",
     {
@@ -377,7 +523,7 @@ function headerCell(col) {
     el("button", {
       type: "button",
       class: "sort",
-      title: `Sort by ${col.label} (again: reverse, then rank order)`,
+      title: `Sort by ${col.label} (again: reverse, then ${back})`,
       text: col.label + arrow,
       onclick: () => cycleSort(col.key),
     }),
@@ -409,7 +555,7 @@ function rowFor(job, i, cols) {
     },
   });
   tr.append(
-    el("td", { class: "rownum sticky-0", text: String(i + 1) }),
+    el("td", { class: "rownum sticky-0", text: String(i + 1), draggable: "true", title: MOVE_HINT }),
     el("td", { class: "sticky-1 center" }, box),
     el("td", { class: "sticky-2 actions" }, actionsFor(job)),
   );
@@ -495,7 +641,7 @@ function cellFor(job, col, ci) {
   const text = display(job, col.key);
   const classes = [`c-${col.key}`];
   if (NUMERIC.has(col.key)) classes.push("num");
-  if (EDITABLE.has(col.key)) classes.push("editable");
+  if (col.edit) classes.push("editable");
   if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
   const td = el("td", { class: classes.join(" "), "data-col": ci });
   const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
@@ -507,7 +653,7 @@ function cellFor(job, col, ci) {
     td.textContent = text;
   }
   if (text) td.title = display(job, col.key, true);
-  else if (EDITABLE.has(col.key)) td.title = EDIT_HINT;
+  else if (col.edit) td.title = EDIT_HINT;
   return td;
 }
 
@@ -536,14 +682,16 @@ function statusPicker(job) {
   return select;
 }
 
-// --- editing what you track: status, dates, network and notes ---
+// --- editing a job: what you track, and corrections to what a scan found ---
 
 async function saveEdit(job, fields, done) {
-  // The server checks each value (a bad date saves nothing) and answers with what it stored;
-  // marking a job applied fills in its submitted date.
+  // The server checks each value (a bad date saves nothing) and answers with the job as stored
+  // and the whole table ranked again, since a correction changes what is worked out from it
+  // (effort, where, rank); marking a job applied fills in its submitted date.
   try {
-    const { job: stored } = await api("/api/update", { id: job.id, ...fields });
-    Object.assign(job, stored);
+    const data = await api("/api/update", { id: job.id, ...fields });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    else Object.assign(job, data.job);
     toast(done);
   } catch (e) {
     showError(`Couldn't update #${job.id}: ${e.message}`);
@@ -551,42 +699,70 @@ async function saveEdit(job, fields, done) {
   renderGrid();
 }
 
-// The cell editor open now ({id, key, input, close}), which renderGrid keeps open, and
-// whether renderGrid is replacing the rows (so the editor's blur isn't the person leaving it).
+// The cell editor open now ({id, key, node, input?, multi?, close}), which renderGrid keeps
+// open, and whether renderGrid is replacing the rows (so the editor's blur isn't the person
+// leaving it).
 let editing = null;
 let redrawing = false;
 
+function columnOf(key) {
+  return state.columns.find((c) => c.key === key);
+}
+
 function editCell(cell, td = cellElement(cell)) {
   const job = cell && state.jobs.find((j) => j.id === cell.id);
-  const col = cell && state.columns.find((c) => c.key === cell.key);
-  if (!job || !col || !td || !EDITABLE.has(col.key) || td.querySelector("input")) return;
-  const before = display(job, col.key);
-  const input = el("input", {
-    type: "text",
-    class: "cell-edit",
-    "aria-label": `${col.label} for #${job.id}`,
-    placeholder: DATES.has(col.key) ? "YYYY-MM-DD" : undefined,
-    title: "Enter saves, Escape cancels",
-  });
-  input.value = before;
+  const col = cell && columnOf(cell.key);
+  if (!job || !col || !td || !col.edit) return;
+  if (editing && editing.id === job.id && editing.key === col.key) return;
+  if (editing && editing.multi) {
+    editing.finish(false); // a checklist has no blur to close it: leave it unsaved
+    td = cellElement(cell);
+  }
+  const editor = { choice: choiceEditor, multi: materialsEditor }[col.edit.kind] || textEditor;
+  editor(job, col, td);
+}
+
+// Puts node in td as its cell's editor. finish(save) closes it, saving value() unless that is
+// undefined (nothing changed), and moves the arrow keys back to the table.
+function openEditor(job, col, td, node, value) {
   let finished = false;
   const close = () => {
     finished = true;
-    if (editing && editing.input === input) editing = null;
+    if (editing && editing.node === node) editing = null;
   };
   const finish = async (save) => {
     if (finished) return;
     close();
-    const value = input.value.trim();
+    const v = save ? value() : undefined;
     // A reload while it was open replaced the job's object: save to the one shown now.
     const current = state.jobs.find((j) => j.id === job.id) || job;
-    if (save && value !== before) {
-      await saveEdit(current, { [col.key]: value }, `Saved #${job.id}'s ${col.label.toLowerCase()}`);
+    if (v !== undefined) {
+      await saveEdit(current, { [col.key]: v }, `Saved #${job.id}'s ${col.label.toLowerCase()}`);
     } else {
       renderGrid();
     }
     $("#grid-wrap").focus(); // the arrow keys move from this cell again
   };
+  editing = { id: job.id, key: col.key, node, close, finish };
+  td.replaceChildren(node);
+  return finish;
+}
+
+function textEditor(job, col, td) {
+  const before = display(job, col.key);
+  const input = el("input", {
+    type: "text",
+    class: "cell-edit",
+    "aria-label": `${col.label} for #${job.id}`,
+    placeholder: col.edit.placeholder,
+    title: "Enter saves, Escape cancels",
+  });
+  input.value = before;
+  const finish = openEditor(job, col, td, input, () => {
+    const value = input.value.trim();
+    return value === before ? undefined : value;
+  });
+  editing.input = input; // renderGrid puts back what was typed, and the caret
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === "Escape") {
       e.preventDefault();
@@ -596,10 +772,103 @@ function editCell(cell, td = cellElement(cell)) {
   input.addEventListener("blur", () => {
     if (!redrawing) finish(true);
   });
-  editing = { id: job.id, key: col.key, input, close };
-  td.replaceChildren(input);
   input.focus();
   input.select();
+}
+
+// A dropdown of the field's options ("" first, shown as —); picking one saves it. A value the
+// job has that isn't an option (an old import's category) stays on the list, so it isn't lost.
+function choiceEditor(job, col, td) {
+  const before = display(job, col.key);
+  const options = col.edit.options.includes(before) ? col.edit.options : [...col.edit.options, before];
+  const select = el("select", {
+    class: "cell-select",
+    "aria-label": `${col.label} for #${job.id}`,
+    title: "Pick one; Escape cancels",
+  });
+  for (const option of options) select.append(el("option", { value: option, text: option || "—" }));
+  select.value = before;
+  const finish = openEditor(job, col, td, select, () => (select.value === before ? undefined : select.value));
+  select.addEventListener("change", () => finish(true));
+  select.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" || e.key === "Enter") {
+      e.preventDefault();
+      finish(e.key === "Enter");
+    }
+  });
+  select.addEventListener("blur", () => {
+    if (!redrawing) finish(false);
+  });
+  select.focus();
+}
+
+const OPTIONAL = /\s*\(optional\)$/i;
+
+// The job's materials as [name, optional] pairs, from "Resume, Cover Letter (optional)".
+function materialsOf(job) {
+  return String(job.materials || "")
+    .split(/[,;\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => [item.replace(OPTIONAL, ""), OPTIONAL.test(item)]);
+}
+
+// A checklist of documents, each with an "optional" tick: the known ones, plus any other the
+// job asks for (a document its application form named). Save sends the ticked ones.
+function materialsEditor(job, col, td) {
+  const have = new Map(materialsOf(job).map(([name, optional]) => [name.toLowerCase(), [name, optional]]));
+  const known = new Set(col.edit.options.map((name) => name.toLowerCase()));
+  const choices = [
+    ...col.edit.options.map((name) => [name, have.get(name.toLowerCase())]),
+    ...[...have.values()].filter(([name]) => !known.has(name.toLowerCase())).map((pair) => [pair[0], pair]),
+  ];
+  const rows = choices.map(([name, picked]) => {
+    const box = el("input", { type: "checkbox", "data-material": name, checked: Boolean(picked) });
+    const optional = el("input", {
+      type: "checkbox",
+      "data-optional": name,
+      checked: Boolean(picked && picked[1]),
+      disabled: !picked,
+      "aria-label": `${name} is optional`,
+    });
+    box.addEventListener("change", () => {
+      optional.disabled = !box.checked;
+      if (!box.checked) optional.checked = false;
+    });
+    const line = el(
+      "div",
+      { class: "multi-row" },
+      el("label", {}, box, ` ${name}`),
+      el("label", { class: "multi-optional" }, optional, " optional"),
+    );
+    return { name, box, optional, line };
+  });
+  const value = () =>
+    rows.filter((r) => r.box.checked).map((r) => (r.optional.checked ? `${r.name} (optional)` : r.name));
+  const before = JSON.stringify(value());
+  const save = el("button", { type: "button", class: "save", text: "Save" });
+  const cancel = el("button", { type: "button", class: "cancel", text: "Cancel" });
+  const node = el(
+    "div",
+    { class: "multi-edit", role: "group", "aria-label": `${col.label} for #${job.id}` },
+    rows.map((r) => r.line),
+    el("div", { class: "multi-actions" }, save, cancel),
+  );
+  const finish = openEditor(job, col, td, node, () => {
+    const now = value();
+    return JSON.stringify(now) === before ? undefined : now;
+  });
+  editing.multi = true;
+  td.classList.add("multi-open"); // the cell grows to show the list
+  save.addEventListener("click", () => finish(true));
+  cancel.addEventListener("click", () => finish(false));
+  node.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      finish(false);
+    }
+  });
+  if (rows.length) rows[0].box.focus();
 }
 
 function renderChips() {
@@ -637,10 +906,14 @@ function renderStatus() {
     all.checked = selectable.length > 0 && selectable.every((j) => state.selected.has(j.id));
   }
   const hiddenCols = state.columns.length - state.shown.length;
+  const yours = placed();
+  $("#order-reset").hidden = !yours;
   $("#status-left").textContent =
     `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
+    (yours && !state.sort ? " in your order" : "") +
     (picked.length ? ` · ${picked.length} selected` : "") +
-    (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "");
+    (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "") +
+    (state.hiddenJobs ? ` · ${plural(state.hiddenJobs, "job")} from unchecked companies hidden` : "");
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
 }
 
@@ -754,6 +1027,16 @@ function moveCell(dRow, dCol) {
     c = Math.min(state.shown.length - 1, Math.max(0, c + dCol));
   }
   selectCell({ id: state.visible[r].id, key: state.shown[c].key }, true);
+}
+
+// Alt+↑ / Alt+↓: swap the selected cell's row with the row shown above or below it.
+function moveSelectedRow(step) {
+  const r = state.cell ? state.visible.findIndex((j) => j.id === state.cell.id) : -1;
+  const next = state.visible[r + step];
+  if (r < 0 || !next) return;
+  moveRow(state.cell.id, next.id, "swap");
+  const td = cellElement(state.cell);
+  if (td) td.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 // --- actions ---
@@ -1065,6 +1348,7 @@ async function loadJobs() {
       statuses: data.statuses,
       ai: data.ai !== false,
       hasData: data.has_data === true,
+      hiddenJobs: Number(data.hidden) || 0,
     });
     showDownload();
     if (first) renderColumnToggles();
@@ -1199,32 +1483,236 @@ function schedulePoll() {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
     try {
-      await Promise.all([refreshRuns(), refreshScan()]);
+      await Promise.all([refreshRuns(), refreshScan(), loadCompanies()]);
     } catch {
       // the server may be restarting; try again next time
     }
     schedulePoll();
-  }, state.active.size ? POLL_ACTIVE : POLL_IDLE);
+  }, state.active.size || companiesBusy() ? POLL_ACTIVE : POLL_IDLE);
+}
+
+// --- the Companies tab: the companies your profile picked, edited in place ---
+
+// How a company stands (the server's status word): a label and its badge's look.
+const COMPANY_STATUS = {
+  unchecked: ["Unchecked", "skipped"],
+  queued: ["Queued", "queued"],
+  scanning: ["Scanning…", "running"],
+  scanned: ["Scanned", "done"],
+  no_board: ["No job board", "skipped"],
+  failed: ["Scan failed", "failed"],
+  not_scanned: ["Not scanned yet", "idle"],
+};
+const COMPANY_BUSY = new Set(["queued", "scanning"]);
+
+function companyKey(name) {
+  return String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function companiesBusy() {
+  return state.companies.some((c) => COMPANY_BUSY.has(c.status));
+}
+
+// What a company's status adds: its last scan's message, else what it means, and when.
+function companyDetail(c) {
+  const when = c.scanned_at ? new Date(c.scanned_at * 1000).toLocaleDateString() : "";
+  const what =
+    c.message ||
+    (c.status === "unchecked" ? "skipped in scans; its jobs are hidden from Jobs" : "") ||
+    (c.status === "scanned" && !c.scanned_at && c.last_found ? `jobs found ${c.last_found}` : "");
+  return [what, when].filter(Boolean).join(" · ");
+}
+
+function renderCompanies() {
+  // A redraw while you type a note would lose it: wait until you leave the box.
+  const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest("#company-list");
+  if (typing) {
+    state.companiesStale = true;
+    return;
+  }
+  state.companiesStale = false;
+  const q = state.companyQuery.trim().toLowerCase();
+  const shown = state.companies.filter(
+    (c) => !q || [c.name, c.type, c.why, c.notes, c.careers].some((v) => String(v || "").toLowerCase().includes(q)),
+  );
+  const rows = shown.map(companyRow);
+  if (!rows.length) {
+    const text = state.companies.length
+      ? "No companies match this filter."
+      : "No companies yet: add one above, or pick them in your Profile.";
+    rows.push(el("tr", {}, el("td", { class: "empty", colspan: 8, text })));
+  }
+  $("#company-list").replaceChildren(...rows);
+  const checked = state.companies.filter((c) => c.selected).length;
+  const total = plural(state.companies.length, "company", "companies");
+  $("#companies-status").textContent =
+    (shown.length === state.companies.length ? total : `${shown.length} of ${total} shown`) + ` · ${checked} checked`;
+  $("#companies-count").textContent = state.companies.length ? String(state.companies.length) : "";
+}
+
+function companyRow(c) {
+  const [label, look] = COMPANY_STATUS[c.status] || [c.status, "queued"];
+  const detail = companyDetail(c);
+  const name = WEB_LINK.test(c.careers || "")
+    ? el("a", { href: c.careers, target: "_blank", rel: "noopener noreferrer", title: "Open its careers page", text: c.name })
+    : c.name;
+  const notes = el("textarea", {
+    class: "company-notes",
+    rows: 1,
+    maxlength: 4000,
+    "aria-label": `Notes on ${c.name}`,
+    placeholder: "Add a note…",
+    onchange: (e) => companyChange("/api/companies/notes", { name: c.name, notes: e.target.value }, `Saved your notes on ${c.name}`, false),
+    onblur: () => state.companiesStale && setTimeout(renderCompanies, 0),
+  });
+  notes.value = c.notes || "";
+  const buttons = [];
+  if (c.selected && state.canRescan) {
+    buttons.push(
+      el("button", {
+        type: "button",
+        class: "rescan",
+        disabled: COMPANY_BUSY.has(c.status),
+        title: "Scan its careers site for jobs again now",
+        text: "Rescan",
+        onclick: () => rescanCompany(c),
+      }),
+    );
+  }
+  buttons.push(
+    el("button", {
+      type: "button",
+      class: "remove",
+      title: "Take it off your companies for good",
+      text: "Remove",
+      onclick: () => removeCompany(c),
+    }),
+  );
+  return el(
+    "tr",
+    { "data-company": companyKey(c.name), class: c.selected ? undefined : "dim" },
+    el(
+      "td",
+      { class: "center" },
+      el("input", {
+        type: "checkbox",
+        checked: c.selected,
+        "aria-label": `Scan ${c.name} and show its jobs`,
+        title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
+        onchange: (e) => {
+          const on = e.target.checked;
+          const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
+          companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
+        },
+      }),
+    ),
+    el("td", { class: "c-title" }, name, c.custom ? el("span", { class: "muted small", text: " (added by you)" }) : null),
+    el(
+      "td",
+      { class: "company-status" },
+      el("span", { class: `badge ${look}`, text: label }),
+      detail ? el("span", { class: "muted small", text: ` ${detail}` }) : null,
+    ),
+    el("td", { class: "num", title: c.jobs ? `${c.new_jobs} new` : undefined, text: String(c.jobs) }),
+    el("td", { text: c.type || "" }),
+    el("td", { class: "c-why", text: c.why || "" }),
+    el("td", { class: "c-notes" }, notes),
+    el("td", { class: "actions" }, buttons),
+  );
+}
+
+// Send one change and show the list the server answers with; reload the jobs it may have
+// shown or hidden (jobs: false for a note, which changes none).
+async function companyChange(path, body, done, jobs = true) {
+  try {
+    const data = await api(path, body);
+    state.companies = data.companies || [];
+    renderCompanies();
+    toast(typeof done === "function" ? done(data) : done);
+    if (jobs) await loadJobs();
+    schedulePoll(); // poll at the busy pace while a company it queued is scanned
+    return data;
+  } catch (e) {
+    showError(`Couldn't change ${body.name || body.names.join(", ")}: ${e.message}`);
+    renderCompanies(); // the box or note back as the server has it
+    return null;
+  }
+}
+
+function rescanCompany(c) {
+  companyChange("/api/companies/rescan", { names: [c.name] }, `Rescanning ${c.name} for jobs`, false);
+}
+
+function removeCompany(c) {
+  const jobs = c.new_jobs ? ` Its ${plural(c.new_jobs, "new job")} will be deleted;` : "";
+  const ok = window.confirm(
+    `Remove ${c.name} from your companies?${jobs} jobs you've built, applied to or moved on stay. ` +
+      "This can't be undone, but you can add the company again.",
+  );
+  if (!ok) return;
+  companyChange(
+    "/api/companies/remove",
+    { name: c.name },
+    (d) => `Removed ${c.name}: ${plural(d.deleted_jobs || 0, "job")} deleted, ${d.kept_jobs || 0} kept`,
+  );
+}
+
+async function addCompany(event) {
+  event.preventDefault();
+  const name = $("#company-add-name").value.trim();
+  if (!name) return;
+  const careers = $("#company-add-careers").value.trim();
+  const data = await companyChange("/api/companies/add", { name, careers }, (d) =>
+    d.added
+      ? `Added ${name}` + (d.queued && d.queued.length ? ": scanning it for jobs now" : "")
+      : `${name} was already listed: it is checked now`,
+  );
+  if (data) {
+    $("#company-add-name").value = "";
+    $("#company-add-careers").value = "";
+  }
+}
+
+async function loadCompanies() {
+  if (state.locked) return;
+  const wasBusy = new Set(state.companies.filter((c) => COMPANY_BUSY.has(c.status)).map((c) => companyKey(c.name)));
+  try {
+    const data = await api("/api/companies");
+    state.companies = data.companies || [];
+    state.canRescan = data.can_rescan !== false;
+  } catch (e) {
+    showError(`Couldn't load your companies: ${e.message}`);
+    return;
+  }
+  renderCompanies();
+  // A company that was being scanned is done: the jobs it found go on the Jobs tab.
+  const finished = state.companies.some((c) => wasBusy.has(companyKey(c.name)) && !COMPANY_BUSY.has(c.status));
+  if (finished) await loadJobs();
 }
 
 // --- wiring ---
 
+// The page's views: Jobs and Companies are tabs, Profile ("setup") and Data are items in the account
+// menu. Every button that opens one has data-tab; the shown one is marked selected (a tab) or
+// current (a menu item).
 function showTab(name) {
   if (state.locked && name !== "setup") return; // nothing to look at before the profile is set up
-  for (const button of document.querySelectorAll("[role=tab]")) {
-    button.setAttribute("aria-selected", String(button.dataset.tab === name));
+  for (const button of document.querySelectorAll("[data-tab]")) {
+    const on = button.dataset.tab === name;
+    if (button.getAttribute("role") === "tab") button.setAttribute("aria-selected", String(on));
+    else button.setAttribute("aria-current", on ? "page" : "false");
   }
   for (const section of document.querySelectorAll(".tab")) {
     section.hidden = section.id !== `tab-${name}`;
   }
 }
 
-// Hide every tab but Profile (back to it), or show them all. onboarding.js calls this with
-// whether the profile is set up; the page starts locked, so Jobs never shows before it is: not
-// even its tab button.
+// Hide every view but Profile (back to it), or show them all. onboarding.js calls this with
+// whether the profile is set up; the page starts locked, so Jobs, Companies and Data never
+// show before it is: not even their buttons.
 function lockTabs(locked) {
   state.locked = locked;
-  for (const button of document.querySelectorAll("[role=tab]")) {
+  for (const button of document.querySelectorAll("[data-tab]")) {
     button.hidden = locked && button.dataset.tab !== "setup";
   }
   showDownload();
@@ -1238,13 +1726,68 @@ function openJobs() {
   if (state.opened || state.locked || !state.started) return;
   state.opened = true;
   loadJobs();
+  loadCompanies();
   Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
 }
 
-// Download my data shows once the profile is set up and the account has something to put in
-// the zip (the server says which in the jobs view's has_data).
+// The Data page's Download my data shows once the profile is set up and the account has
+// something to put in the zip (the server says which in the jobs view's has_data); until then
+// the page says there is nothing to download.
 function showDownload() {
-  $("#download-data").hidden = state.locked || !state.hasData;
+  const ready = !state.locked && state.hasData;
+  $("#download-data").hidden = !ready;
+  $("#no-data").hidden = ready;
+}
+
+// --- the account menu: the profile picture at the top right opens Profile, Data and Sign out ---
+
+function menuItems() {
+  return [...document.querySelectorAll("#account-menu [role=menuitem]")].filter((item) => !item.hidden);
+}
+
+function openMenu() {
+  $("#account-menu").hidden = false;
+  $("#account-button").setAttribute("aria-expanded", "true");
+  const first = menuItems()[0];
+  if (first) first.focus();
+}
+
+// Close the menu; back: put the keyboard back on the profile picture.
+function closeMenu(back = false) {
+  if ($("#account-menu").hidden) return;
+  $("#account-menu").hidden = true;
+  $("#account-button").setAttribute("aria-expanded", "false");
+  if (back) $("#account-button").focus();
+}
+
+function wireMenu() {
+  const button = $("#account-button");
+  const menu = $("#account-menu");
+  button.addEventListener("click", () => (menu.hidden ? openMenu() : closeMenu()));
+  for (const item of document.querySelectorAll("[data-tab]")) {
+    if (item.getAttribute("role") !== "menuitem") continue;
+    item.addEventListener("click", () => {
+      showTab(item.dataset.tab);
+      closeMenu();
+    });
+  }
+  menu.addEventListener("keydown", (e) => {
+    const items = menuItems();
+    const at = items.indexOf(document.activeElement);
+    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeMenu(true);
+    } else if (e.key === "Tab") {
+      closeMenu();
+    } else if (e.key in moves && items.length) {
+      e.preventDefault();
+      items[(moves[e.key] + items.length) % items.length].focus();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!$("#account").contains(e.target)) closeMenu();
+  });
 }
 
 // The setup survey's company pull, still adding jobs: onboarding.js hands over each snapshot
@@ -1271,6 +1814,7 @@ function wire() {
   for (const button of document.querySelectorAll("[role=tab]")) {
     button.addEventListener("click", () => showTab(button.dataset.tab));
   }
+  wireMenu();
   $("#banner-close").addEventListener("click", () => ($("#banner").hidden = true));
   let searchTimer;
   $("#search").addEventListener("input", (e) => {
@@ -1290,6 +1834,16 @@ function wire() {
     refreshScan().catch(() => {});
   });
   $("#scan-selected").addEventListener("click", () => scanSelected().catch(() => {}));
+  $("#company-add-form").addEventListener("submit", addCompany);
+  $("#companies-refresh").addEventListener("click", () => loadCompanies());
+  let companyTimer;
+  $("#company-search").addEventListener("input", (e) => {
+    clearTimeout(companyTimer);
+    companyTimer = setTimeout(() => {
+      state.companyQuery = e.target.value;
+      renderCompanies();
+    }, 120);
+  });
   $("#add-job").addEventListener("click", addJobDialog);
   $("#add-job-cancel").addEventListener("click", closeAddJobDialog);
   $("#questions-form").addEventListener("submit", (e) => {
@@ -1316,6 +1870,7 @@ function wire() {
     renderColumnToggles();
     renderGrid();
   });
+  $("#order-reset").addEventListener("click", resetOrder);
   $("#columns-reset").addEventListener("click", () => {
     state.hidden.clear();
     state.sort = null;
@@ -1326,25 +1881,29 @@ function wire() {
     renderGrid();
   });
   const grid = $("#grid-wrap");
+  wireDrag(grid);
   grid.addEventListener("click", (e) => {
-    if (e.target.closest("button, input")) return;
+    if (e.target.closest("button, input, select, label")) return;
     const cell = cellAt(e.target); // a link still opens; its cell is selected too
     if (cell) selectCell(cell);
   });
   grid.addEventListener("dblclick", (e) => {
-    if (e.target.closest("button, input, select, a")) return;
+    if (e.target.closest("button, input, select, label, a")) return;
     const cell = cellAt(e.target);
     if (!cell) return;
     selectCell(cell);
     editCell(cell, e.target.closest("td[data-col]"));
   });
   grid.addEventListener("keydown", (e) => {
-    if (e.target.closest("input, button")) return;
+    if (e.target.closest("input, button, select")) return;
     const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-    if (moves[e.key]) {
+    if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      moveSelectedRow(e.key === "ArrowUp" ? -1 : 1);
+    } else if (moves[e.key]) {
       e.preventDefault();
       moveCell(...moves[e.key]);
-    } else if (e.key === "Enter" && state.cell && EDITABLE.has(state.cell.key)) {
+    } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);
     }
@@ -1356,7 +1915,7 @@ async function start() {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
-    window.jobPipeline = { scanSelected, loadJobs, refreshRuns };
+    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns };
     state.ai = auth.ai !== false;
     showCell();
     loadAiKey();

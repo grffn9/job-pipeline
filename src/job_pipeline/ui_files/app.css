@@ -240,15 +240,130 @@ pre {
   display: none;
 }
 
-.db {
+/* The account menu: a default profile picture at the top right. */
+
+.account {
+  position: relative;
   margin-left: auto;
+}
+
+.avatar {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  line-height: 0;
+}
+
+.avatar svg {
+  display: block;
+  border-radius: 50%;
+}
+
+.avatar-bg {
+  fill: var(--head);
+  stroke: var(--line);
+}
+
+.avatar-fg {
+  fill: var(--muted);
+}
+
+.avatar:hover:not(:disabled) .avatar-bg,
+.avatar[aria-expanded="true"] .avatar-bg {
+  stroke: var(--accent);
+}
+
+.account-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-width: min(320px, 90vw);
+  padding: 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.15);
+}
+
+.account-email {
+  margin: 0 0 6px;
+  padding: 4px 8px 8px;
+  border-bottom: 1px solid var(--line);
   color: var(--muted);
-  font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 45vw;
+}
+
+.account-email:empty {
+  display: none;
+}
+
+.account-menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.account-menu [role="menuitem"]:hover,
+.account-menu [role="menuitem"]:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+
+.account-menu [aria-current="page"] {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+#menu-sign-out {
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 6px 6px;
+}
+
+/* --- the Data page --- */
+
+.data-page {
+  max-width: 560px;
+  padding: 24px 16px;
+}
+
+.data-page h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+a.button {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: inherit;
+  text-decoration: none;
+}
+
+a.button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
 }
 
 .banner {
@@ -578,6 +693,28 @@ main {
   background: var(--accent-soft);
 }
 
+/* Moving rows: drag a row by its number (app.js wireDrag). */
+.grid tbody td.rownum[draggable] {
+  cursor: grab;
+}
+
+.grid tbody tr.dragging td {
+  opacity: 0.45;
+}
+
+.grid tbody tr.drop-before td {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.grid tbody tr.drop-after td {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.grid tbody tr.drop-swap td {
+  background: var(--accent-soft);
+  box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent);
+}
+
 .grid td.sel {
   outline: 2px solid var(--sel);
   outline-offset: -2px;
@@ -666,7 +803,7 @@ main {
   font-size: 12px;
 }
 
-/* Cells you track yourself: double-click or Enter edits them in place. */
+/* Cells you track or correct: double-click or Enter edits them in place. */
 .grid td.editable {
   cursor: text;
 }
@@ -681,6 +818,52 @@ main {
   background: var(--bg);
   border: 1px solid var(--accent);
   border-radius: 4px;
+}
+
+.grid td .cell-select {
+  min-width: 120px;
+  margin: -2px 0;
+  padding: 1px 4px;
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+}
+
+/* Materials: a checklist of documents, each with an "optional" tick; the cell grows to fit. */
+.grid td.multi-open {
+  overflow: visible;
+  white-space: normal;
+  height: auto;
+  vertical-align: top;
+}
+
+.grid td .multi-edit {
+  display: grid;
+  gap: 2px;
+  min-width: 220px;
+  padding: 4px 6px;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+}
+
+.grid td .multi-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.grid td .multi-optional {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.grid td .multi-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 .grid td.empty {
@@ -714,6 +897,45 @@ main {
 .badge.waiting { color: var(--s-ready); background: var(--s-ready-bg); }
 .badge.done { color: var(--s-applied); background: var(--s-applied-bg); }
 .badge.failed { color: var(--danger); background: var(--danger-soft); }
+
+/* --- companies: the add form, the help line and the list's note boxes --- */
+
+.company-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.company-add input {
+  min-width: 180px;
+}
+
+.company-help {
+  margin: 0;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.companies-grid tr.heads th {
+  top: 0; /* no letters row above it, as the Jobs table has */
+}
+
+.companies-grid td.company-status {
+  white-space: nowrap;
+}
+
+.companies-grid td.c-why {
+  max-width: 320px;
+}
+
+.companies-grid textarea.company-notes {
+  width: 100%;
+  min-width: 200px;
+  min-height: 24px;
+  margin: -2px 0;
+  font: inherit;
+  resize: vertical;
+}
 
 .statusbar {
   display: flex;
@@ -795,23 +1017,6 @@ dialog::backdrop {
 #add-job-form textarea {
   width: 100%;
   font-weight: 400;
-}
-
-a.button {
-  display: inline-block;
-  font: inherit;
-  color: inherit;
-  text-decoration: none;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 4px 10px;
-}
-
-a.button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 600;
 }
 
 /* --- a run's questions --- */
@@ -990,6 +1195,11 @@ a.button.primary {
 
 .review-actions {
   align-items: center;
+}
+
+.review-actions a.button {
+  margin-top: 0;
+  padding: 4px 10px;
 }
 
 @media (max-width: 760px) {
@@ -1437,6 +1647,87 @@ button.link:hover:not(:disabled) {
 
 .textbox .muted {
   justify-self: end;
+}
+
+/* experiences */
+
+.experiences {
+  display: grid;
+  gap: 16px;
+}
+
+.experience {
+  display: grid;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.experience-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.experience-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.experience .field {
+  max-width: none;
+}
+
+.experience .add-row {
+  margin-top: 0;
+}
+
+.experience-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.experience-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.experience-item {
+  overflow-wrap: anywhere;
+}
+
+.attach {
+  display: block;
+  padding: 12px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.attach:hover,
+.experience .field:focus-within .attach {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.add-experience {
+  justify-self: start;
+}
+
+.summary-experiences {
+  display: grid;
+  gap: 10px;
+}
+
+.summary-experience {
+  display: grid;
+  gap: 4px;
 }
 
 /* priorities */

@@ -40,6 +40,7 @@ from . import (
     ai_usage,
     apply,
     culture,
+    edits,
     from_survey,
     progress,
     rank,
@@ -50,16 +51,18 @@ from . import (
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
-from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
+from .company_book import CompanyBook
+from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase, norm
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
-# The spreadsheet's columns, in order: a row's key and its header.
+# The spreadsheet's columns, in order: a row's key, its header and, for a field the person may
+# correct or track, how its cell is edited (edits.spec; status has its own picker).
 COLUMNS = [
-    {"key": key, "label": label}
+    {"key": key, "label": label} | ({"edit": spec} if (spec := edits.spec(key)) else {})
     for key, label in (
         ("rank", "Rank"),
         ("id", "ID"),
@@ -103,7 +106,8 @@ COLUMNS = [
         ("variants", "Variants"),
     )
 ]
-_INTERNAL = ("title_key", "company_key")  # duplicate-check keys, not properties
+# Duplicate-check keys and which fields were corrected by hand: bookkeeping, not properties.
+_INTERNAL = ("title_key", "company_key", "edited")
 
 
 def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
@@ -667,6 +671,130 @@ class ScanRun:
             return self._lock.wait_for(lambda: not self._busy(), timeout)
 
 
+# --- the Companies tab: rescans of one company at a time, and each company as listed ---
+
+
+class CompanyScans:
+    """The rescans an account's Companies tab asked for, one company at a time in the order
+    asked. Each pulls the company's jobs as the setup survey's pull does (fetch: finds its job
+    board when none is on file, scans it and saves the matches). With slots each waits, queued,
+    for one of the server's slots; with usage each is recorded as a scan run; on_done(company,
+    outcome) is told how each went."""
+
+    def __init__(
+        self,
+        fetch: survey.Fetch,
+        slots: Slots | None = None,
+        usage: Usage | None = None,
+        on_done: Callable[[str, dict], object] | None = None,
+    ):
+        self._fetch = fetch
+        self.slots = slots
+        self.usage = usage
+        self._on_done = on_done
+        self._lock = threading.Condition()
+        self._states: dict[str, str] = {}  # norm(company) -> "queued" | "running"
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._worker: threading.Thread | None = None
+
+    def submit(self, names: list[str]) -> list[str]:
+        """Queue a rescan of each company not already queued or scanning; the names queued."""
+        queued = []
+        with self._lock:
+            for name in names:
+                key = norm(name)
+                if key and key not in self._states:
+                    self._states[key] = "queued"
+                    self._queue.put(name)
+                    queued.append(name)
+            if queued and self._worker is None:
+                self._worker = threading.Thread(target=self._work, name="ui-rescan", daemon=True)
+                self._worker.start()
+        return queued
+
+    def states(self) -> dict[str, str]:
+        """The companies queued or scanning, by db.norm of their name."""
+        with self._lock:
+            return dict(self._states)
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait until no company is queued or scanning; False if timeout passed first."""
+        with self._lock:
+            return self._lock.wait_for(lambda: not self._states, timeout)
+
+    def _work(self) -> None:
+        while True:
+            name = self._queue.get()
+            with self.slots.hold() if self.slots else _no_limit():
+                self._scan(name)
+
+    def _scan(self, name: str) -> None:
+        with self._lock:
+            self._states[norm(name)] = "running"
+        logged = self.usage.started("scan", companies=[name]) if self.usage else None
+        result = survey.fetch_once(self._fetch, name)
+        if self.usage:
+            self.usage.ended("scan", logged, 1 if result["state"] == "failed" else 0)
+        if self._on_done is not None:
+            survey.done_with(self._on_done, name, result)
+        with self._lock:
+            self._states.pop(norm(name), None)
+            self._lock.notify_all()
+
+
+# How a company stands, by the word company_rows gives: busy first, then how its last scan went.
+COMPANY_STATES = ("unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned")
+_SCAN_STATUS = {"done": "scanned", "skipped": "no_board", "failed": "failed"}
+
+
+def company_rows(
+    companies: list[dict], book: dict[str, dict], rows: list[dict], busy: dict[str, str]
+) -> list[dict]:
+    """The survey's companies, in its list's order, as the Companies tab shows them: what the
+    survey has (name, selected, custom, type, why, careers), the person's notes, the company's
+    stored jobs (jobs, new_jobs, last_found: the latest day one was found) and how it stands:
+    status, one of COMPANY_STATES, with the last scan's message, source and scanned_at. book is
+    CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
+    scanning ("queued" | "running"), each keyed by db.norm of the name."""
+    found: dict[str, list[dict]] = {}
+    for row in rows:
+        found.setdefault(norm(row.get("company")), []).append(row)
+    out = []
+    for c in companies:
+        key = norm(c.get("name"))
+        entry = book.get(key) or {}
+        scan = entry.get("scan") if isinstance(entry.get("scan"), dict) else {}
+        jobs = found.get(key, [])
+        dates = [str(r["scan_date"]) for r in jobs if r.get("scan_date")]
+        if not c.get("selected"):
+            status = "unchecked"
+        elif key in busy:
+            status = "queued" if busy[key] == "queued" else "scanning"
+        elif scan.get("state") in _SCAN_STATUS:
+            status = _SCAN_STATUS[scan["state"]]
+        else:
+            status = "scanned" if jobs else "not_scanned"
+        out.append(
+            {
+                "name": str(c.get("name") or ""),
+                "selected": bool(c.get("selected")),
+                "custom": bool(c.get("custom")),
+                "type": str(c.get("type") or ""),
+                "why": str(c.get("why") or ""),
+                "careers": str(c.get("careers") or ""),
+                "notes": str(entry.get("notes") or ""),
+                "jobs": len(jobs),
+                "new_jobs": sum(r.get("status") == "new" for r in jobs),
+                "last_found": max(dates) if dates else None,
+                "status": status,
+                "message": str(scan.get("message") or ""),
+                "source": scan.get("source") or None,
+                "scanned_at": scan.get("at"),
+            }
+        )
+    return out
+
+
 # --- the server: the page, its JSON API, and nothing reachable from another site ---
 
 HOST = "127.0.0.1"  # this machine only: the page starts agents on it
@@ -676,6 +804,7 @@ MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD
 DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before closing (_drain)
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
+ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
@@ -689,9 +818,18 @@ SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is se
 # What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
 # until its setup survey is complete, as the page hides them until then. The survey, sign-in,
 # AI key and scan routes it needs stay open.
-SET_UP_GETS = frozenset({"/api/jobs", "/api/runs"})  # and PACKET_PATH and REVIEW_PATH
-SET_UP_POSTS = frozenset({"/api/apply", "/api/open", "/api/update", "/api/add",
-                          "/api/runs/answer", "/api/review/revise"})  # fmt: skip
+SET_UP_GETS = frozenset({"/api/jobs", "/api/runs", "/api/companies"})  # + PACKET_, REVIEW_PATH
+COMPANY_POSTS = frozenset(
+    {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
+     "/api/companies/remove", "/api/companies/rescan"}
+)  # fmt: skip
+RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise"})  # a run's answers, revisions
+SET_UP_POSTS = (
+    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
+    | COMPANY_POSTS
+    | RUN_POSTS
+)
+NO_RESCAN = "this server can't rescan one company: use Scan selected companies on the Jobs tab"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -737,6 +875,14 @@ class Workspace:
     # The flags every revision the review starts gets after its id, piece and request; None:
     # apply_args.
     revise_args: list[str] | None = None
+    # Its notes and last scan per company (the Companies tab); None: kept with its survey.
+    book: CompanyBook | None = None
+    # Rescans of one company at a time from the Companies tab; None: this server can't.
+    company_scans: CompanyScans | None = None
+
+    def __post_init__(self) -> None:
+        if self.book is None:
+            self.book = CompanyBook(self.onboarding.folder)
 
     def own_key(self) -> bool:
         """Whether it has its own AI key saved, which its runs and drafts then use."""
@@ -955,6 +1101,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._jobs())
         elif path == "/api/runs":
             self._json({"runs": self._ws().runs.snapshot()})
+        elif path == "/api/companies":
+            self._json(self._companies())
         elif path == "/api/onboarding":
             self._json(self._onboarding().view())
         elif path == "/api/onboarding/companies":
@@ -982,19 +1130,32 @@ class Handler(BaseHTTPRequestHandler):
         store = self._onboarding()
         return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
 
+    def _stored(self) -> tuple[list[dict], bool]:
+        """The account's stored jobs, and whether it has no database yet (viewing the page
+        never creates one)."""
+        try:
+            with self._ws().open_db() as db:
+                return db.list(), False
+        except NoDatabase:
+            return [], True
+
     def _jobs(self) -> dict:
+        """The Jobs tab: every stored job but those of companies unchecked on the Companies tab
+        (hidden says how many those are), best first."""
         ws = self._ws()
         prefs = self._prefs()
-        try:
-            with ws.open_db() as db:
-                rows = db.list()
-        except NoDatabase:  # a new account: viewing the page never creates its database
-            rows, missing = [], True
-        else:
-            missing = False
+        rows, missing = self._stored()
+        companies = self._onboarding().answers().get("companies")
+        off = {
+            norm(c.get("name"))
+            for c in (companies if isinstance(companies, list) else [])
+            if isinstance(c, dict) and not c.get("selected")
+        }
+        shown = [r for r in rows if norm(r.get("company")) not in off]
         return {
             "columns": COLUMNS,
-            "jobs": job_rows(rows, prefs, ws.applications),
+            "jobs": job_rows(shown, prefs, ws.applications),
+            "hidden": len(rows) - len(shown),
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
@@ -1005,6 +1166,9 @@ class Handler(BaseHTTPRequestHandler):
         self._check_caller()
         if path.startswith(UPLOAD_PATH):
             self._json(self._ws().sync_profile(self._upload(path.removeprefix(UPLOAD_PATH))))
+            return
+        if path == ATTACH_PATH:
+            self._json(self._onboarding().save_attachment(*self._file_body()))
             return
         if path in SET_UP_POSTS:
             self._need_profile()
@@ -1042,8 +1206,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._scan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/update":
             self._json(self._edit(body))
+        elif path == "/api/order":
+            self._json(self._order(body))
         elif path == "/api/add":
             self._json(self._add_manual(body), HTTPStatus.CREATED)
+        elif path == "/api/companies/add":
+            self._json(self._add_company(body), HTTPStatus.CREATED)
+        elif path == "/api/companies/select":
+            self._json(self._select_company(body))
+        elif path == "/api/companies/notes":
+            self._json(self._company_notes(body))
+        elif path == "/api/companies/remove":
+            self._json(self._remove_company(body))
+        elif path == "/api/companies/rescan":
+            self._json(self._rescan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/remove":
@@ -1176,13 +1352,16 @@ class Handler(BaseHTTPRequestHandler):
     def _upload(self, step_id: str) -> dict:
         """Save the request's bytes as an upload step's file: the raw file, not a form, with its
         name percent-encoded in X-File-Name."""
+        survey.step(step_id)  # an unknown step is refused before anything is read
+        return self._onboarding().save_file(step_id, *self._file_body())
+
+    def _file_body(self) -> tuple[str, bytes]:
+        """An uploaded file's name (from X-File-Name) and bytes (the raw request body)."""
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if kind != "application/octet-stream":
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "send the file's bytes")
-        survey.step(step_id)  # an unknown step is refused before anything is read
         data = self._read(self._size(survey.UPLOAD_LIMIT))
-        name = unquote(self.headers.get("X-File-Name") or "")
-        return self._onboarding().save_file(step_id, name, data)
+        return unquote(self.headers.get("X-File-Name") or ""), data
 
     def _suggest(self, body) -> dict:
         """Start asking the AI for companies from the saved fields, job titles, ranked company
@@ -1328,6 +1507,140 @@ class Handler(BaseHTTPRequestHandler):
         if not names:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to pull jobs from first")
         return self._ws().pull.start(names)
+
+    # --- the Companies tab: the survey's company list, edited in place ---
+
+    def _companies(self) -> dict:
+        """Each of the survey's companies as company_rows has it, busy ones by what is
+        scanning them now: a rescan from this tab, the Jobs tab's scan or the survey's pull."""
+        ws = self._ws()
+        listed = self._onboarding().answers().get("companies")
+        companies = [c for c in listed if isinstance(c, dict)] if isinstance(listed, list) else []
+        busy: dict[str, str] = {}
+        pull = ws.pull.snapshot()
+        if pull.get("state") == "running":
+            for c in pull.get("companies") or []:
+                if c.get("state") in ("queued", "running"):
+                    busy[norm(c.get("name"))] = c["state"]
+        scan = ws.scan_run.snapshot() if ws.scan_run else {}
+        if scan.get("state") in ("queued", "running"):
+            busy |= {norm(n): scan["state"] for n in scan.get("companies") or []}
+        if ws.company_scans is not None:
+            busy |= ws.company_scans.states()
+        rows, _ = self._stored()
+        return {
+            "companies": company_rows(companies, ws.book.entries(), rows, busy),
+            "can_rescan": ws.company_scans is not None,
+        }
+
+    @staticmethod
+    def _name(body, what: str = 'send {"name": the company\'s name}') -> str:
+        name = body.get("name") if isinstance(body, dict) else None
+        if not isinstance(name, str) or not " ".join(name.split()):
+            raise _Refused(HTTPStatus.BAD_REQUEST, what)
+        return " ".join(name.split())
+
+    def _listed(self, name: str) -> dict:
+        """The survey's entry for this company; refused when it isn't on the list."""
+        for c in self._onboarding().answers().get("companies") or []:
+            if isinstance(c, dict) and norm(c.get("name")) == norm(name):
+                return c
+        raise _Refused(HTTPStatus.NOT_FOUND, f"{name} isn't one of your companies")
+
+    def _change_companies(self, name: str, change: Callable[[dict], dict | None]) -> None:
+        """Change (or, when change gives None, drop) one listed company's survey entry."""
+        self._listed(name)
+
+        def edit(companies: list[dict]) -> list[dict]:
+            out = []
+            for c in companies:
+                if norm(c.get("name")) == norm(name):
+                    c = change(c)
+                if c is not None:
+                    out.append(c)
+            return out
+
+        self._onboarding().update_companies(edit)
+
+    def _add_company(self, body) -> dict:
+        """Add a company to the list, ticked, with its careers link if given, and queue its
+        first scan (which finds its job board); one already listed is ticked again."""
+        name = self._name(body)
+        careers = body.get("careers") or ""
+        if not isinstance(careers, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "send the careers link as text")
+        added = []
+
+        def add(companies: list[dict]) -> list[dict]:
+            for c in companies:
+                if norm(c.get("name")) == norm(name):
+                    c["selected"] = True
+                    if careers.strip() and not c.get("careers"):
+                        c["careers"] = careers.strip()
+                    return companies
+            added.append(name)
+            entry = {"name": name, "why": "", "selected": True, "custom": True,
+                     "careers": careers.strip()}  # fmt: skip
+            return [*companies, entry]
+
+        self._onboarding().update_companies(add)
+        listed = str(self._listed(name)["name"])
+        scans = self._ws().company_scans
+        queued = scans.submit([listed]) if scans is not None else []
+        return self._companies() | {"added": bool(added), "queued": queued}
+
+    def _select_company(self, body) -> dict:
+        """Tick a company (its jobs show on the Jobs tab and it is scanned) or untick it (its
+        jobs are hidden there, never deleted, and scans pass it by)."""
+        name = self._name(body)
+        selected = body.get("selected")
+        if not isinstance(selected, bool):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "selected": true or false}')
+        self._change_companies(name, lambda c: c | {"selected": selected})
+        return self._companies()
+
+    def _company_notes(self, body) -> dict:
+        name = self._name(body)
+        notes = body.get("notes")
+        if not isinstance(notes, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "notes": text}')
+        listed = self._listed(name)
+        self._ws().book.save_notes(str(listed["name"]), notes)
+        return self._companies()
+
+    def _remove_company(self, body) -> dict:
+        """Take a company off the list for good: its notes and scan record go, and so do its
+        jobs that are still untouched (JobDB.remove_company); those you moved on stay. The
+        list is changed first, so a removal the survey refuses deletes nothing."""
+        name = self._name(body)
+        listed = str(self._listed(name)["name"])
+        self._change_companies(name, lambda c: None)
+        ws = self._ws()
+        ws.book.forget(listed)
+        deleted = kept = 0
+        try:
+            with ws.open_db() as db:
+                if ws.backups is not None:
+                    db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+                deleted, kept = db.remove_company(listed)
+        except NoDatabase:
+            pass  # no jobs to delete
+        return self._companies() | {"removed": listed, "deleted_jobs": deleted, "kept_jobs": kept}
+
+    def _rescan(self, body) -> dict:
+        """Queue a rescan of each ticked company named: {"names": [companies]}."""
+        names = body.get("names") if isinstance(body, dict) else None
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"names": [companies]}')
+        scans = self._ws().company_scans
+        if scans is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_RESCAN)
+        listed = [self._listed(n) for n in names]
+        for c in listed:
+            if not c.get("selected"):
+                raise _Refused(HTTPStatus.CONFLICT, f"Check {c['name']} first to scan it")
+        queued = scans.submit(list(dict.fromkeys(str(c["name"]) for c in listed)))
+        return self._companies() | {"queued": queued}
 
     # --- apply and open ---
 
@@ -1525,10 +1838,13 @@ class Handler(BaseHTTPRequestHandler):
         return scan_run.start(companies)
 
     def _edit(self, body) -> dict:
-        """Change a job's EDITABLE fields, as `job-pipeline update` does: {"id": job id, field:
-        text, ...}. Marking it applied records today as submitted (JobDB.edit); dates are
-        checked first, so a bad one saves nothing. The day's first edit backs up the database
-        (Workspace.backups). Returns the job's editable fields as stored, and can_apply."""
+        """Change a job's EDITABLE fields: {"id": job id, field: text (or a list for materials
+        and places), ...}: what the person tracks, as `job-pipeline update` does, or a scanned
+        field they correct (edits.read). Marking it applied records today as submitted
+        (JobDB.edit); every value is checked first, so a bad one saves nothing. The day's
+        first edit backs up the database (Workspace.backups). Returns the job as the table
+        shows it, and the whole table ranked again (jobs): a correction can move any row and
+        changes what is worked out from it, such as effort."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, field: value, ...}')
@@ -1540,7 +1856,10 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.BAD_REQUEST, f"can't edit {', '.join(unknown)}: only {_EDITS}"
             )
-        if not all(isinstance(v, str) for v in fields.values()):
+        lists = {k for k, f in edits.FIELDS.items() if f.kind in ("multi", "list", "countries")}
+        if not all(
+            isinstance(v, str) or (k in lists and isinstance(v, list)) for k, v in fields.items()
+        ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
         ws = self._ws()
         with ws.open_db() as db:
@@ -1552,9 +1871,29 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
             except DBError as e:  # a bad date or an empty status: nothing saved
                 raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
-            row = db.get(job_id)
-        job = {k: row[k] for k in sorted(EDITABLE)} | {"can_apply": row["status"] == "new"}
-        return {"ok": True, "id": job_id, "job": job}
+            rows = db.list()
+        table = job_rows(rows, self._prefs(), ws.applications)
+        job = next(r for r in table if r["id"] == job_id)
+        return {"ok": True, "id": job_id, "job": job, "jobs": table}
+
+    def _order(self, body) -> dict:
+        """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
+        first to last; jobs left out show first, in rank order, and [] goes back to rank order
+        (JobDB.set_order). The day's first change backs up the database, as an edit does."""
+        ids = body.get("ids") if isinstance(body, dict) else None
+        if not isinstance(ids, list) or not all(_is_id(i) for i in ids):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids, first to last]}')
+        ws = self._ws()
+        with ws.open_db() as db:
+            if ws.backups is not None:
+                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            try:
+                db.set_order(ids)
+            except JobNotFound as e:
+                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+            except DBError as e:  # a job listed twice: nothing saved
+                raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return {"ok": True}
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url and notes optional."""

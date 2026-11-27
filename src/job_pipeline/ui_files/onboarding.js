@@ -12,7 +12,7 @@
   const COMMUTE_POLL = 3000;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
-  const AUTOCOMPLETE = { url: "url", email: "email", state: "address-level1", zip: "postal-code" };
+  const AUTOCOMPLETE = { name: "name", url: "url", email: "email", state: "address-level1", zip: "postal-code" };
 
   const survey = {
     steps: [],
@@ -21,6 +21,7 @@
     basis: null, // what a company list would be drafted from now: stale when it differs
     titlesSuggested: {}, // AI-drafted job titles for fields with no built-in list
     unusedPriorities: [], // ranked priorities that don't rank jobs yet
+    needsLastName: false, // the saved basics give one name, from before both were asked
     profileSync: null, // how the last save filled the preferences: {held, changes, notes, error}
     complete: false,
     next: null, // the first question still needed, as the server says: null once set up
@@ -49,6 +50,7 @@
       basis: view.basis || null,
       titlesSuggested: view.titles_suggested || {},
       unusedPriorities: view.unused_priorities || [],
+      needsLastName: !!view.needs_last_name,
       profileSync: view.profile_sync || survey.profileSync,
       complete: view.complete,
       next: "next" in view ? view.next : survey.next,
@@ -57,8 +59,9 @@
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs opens
   }
 
-  async function uploadFile(stepId, file) {
-    const resp = await fetch(`/api/onboarding/files/${encodeURIComponent(stepId)}`, {
+  // Send a file's bytes to path (an upload step's, or an experience's attachments); its answer.
+  async function uploadFile(path, file) {
+    const resp = await fetch(path, {
       method: "POST",
       headers: {
         "Content-Type": "application/octet-stream",
@@ -88,6 +91,13 @@
   // node's children become kids, leaving out the null ones (replaceChildren would print "null").
   const fill = (node, ...kids) => node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined));
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const hostOf = (url) => {
+    try {
+      return new URL(url).host;
+    } catch {
+      return "";
+    }
+  };
   const answered = (step) => Object.prototype.hasOwnProperty.call(survey.answers, step.id);
 
   function refreshNext() {
@@ -386,13 +396,6 @@
       return Object.keys(now).some((k) => JSON.stringify(was[k]) !== JSON.stringify(now[k]));
     };
     const picked = () => list.filter((c) => c.selected).length;
-    const host = (url) => {
-      try {
-        return new URL(url).host;
-      } catch {
-        return "";
-      }
-    };
 
     const suggest = () => follow(api("/api/onboarding/companies", { count: asked }));
 
@@ -535,7 +538,7 @@
             c.custom ? el("span", { class: "tag", text: "added by you" }) : null,
             c.type && typeLabels[c.type] ? el("span", { class: "tag", text: typeLabels[c.type] }) : null,
             c.why ? el("span", { class: "why", text: c.why }) : null,
-            c.careers && host(c.careers) ? el("span", { class: "why", text: `Careers site: ${host(c.careers)}` }) : null,
+            c.careers && hostOf(c.careers) ? el("span", { class: "why", text: `Careers site: ${hostOf(c.careers)}` }) : null,
           ),
         );
       });
@@ -658,7 +661,7 @@
       draw();
       refreshNext();
       try {
-        applyView(await uploadFile(step.id, file));
+        applyView(await uploadFile(`/api/onboarding/files/${encodeURIComponent(step.id)}`, file));
       } catch (e) {
         showStepError(`Couldn't upload ${file.name}: ${e.message}`);
       }
@@ -705,7 +708,7 @@
             )
           : null,
         now === null
-          ? el("p", { class: "survey-note", text: "Skipped: we'll write one for you. Upload a file here to use yours instead." })
+          ? el("p", { class: "survey-note", text: "Skipped: we'll use a standard style. Upload a letter here to copy its style instead." })
           : null,
         zone,
         input,
@@ -716,6 +719,231 @@
     return { body: box, valid: () => !uploading && Boolean(survey.answers[step.id]), save: async () => null };
   }
 
+  // The person's experiences: one card each (a title, what they did, and links and files that
+  // show it), starting with one, with more added below. A file is uploaded when it is picked
+  // (attachments) and joins the answer when the experiences are saved.
+  function experiencesScreen(step, answer) {
+    const blank = () => ({ title: "", description: "", links: [], files: [] });
+    const copy = (x) => ({
+      title: typeof x.title === "string" ? x.title : "",
+      description: typeof x.description === "string" ? x.description : "",
+      links: Array.isArray(x.links) ? x.links.filter((l) => typeof l === "string") : [],
+      files: Array.isArray(x.files) ? x.files.filter((f) => f && typeof f === "object").map((f) => ({ ...f })) : [],
+    });
+    const items = Array.isArray(answer) ? answer.filter((x) => x && typeof x === "object").map(copy) : [];
+    if (!items.length) items.push(blank());
+    const max = step.max || 4000;
+    const limit = step.limit || 25;
+    const linksLimit = step.links_limit || 10;
+    const filesLimit = step.files_limit || 10;
+    let uploading = 0;
+    const box = el("div", { class: "experiences" });
+
+    function redraw(focus) {
+      draw();
+      refreshNext();
+      const target = focus && $(focus);
+      if (target) target.focus();
+    }
+
+    async function attach(item, file) {
+      uploading++;
+      showStepError("");
+      redraw();
+      try {
+        item.files.push(await uploadFile("/api/onboarding/attachments", file));
+      } catch (e) {
+        showStepError(`Couldn't attach ${file.name}: ${e.message}`);
+      }
+      uploading--;
+      if (box.isConnected !== false) redraw();
+    }
+
+    function card(item, i) {
+      const n = i + 1;
+      const id = (part) => `exp-${i}-${part}`;
+      const counter = el("span", { class: "muted small", text: `${item.description.length} / ${max}` });
+      const about = el("textarea", {
+        id: id("description"),
+        rows: 5,
+        maxlength: max,
+        placeholder: step.description_placeholder || "",
+        oninput: (e) => {
+          item.description = e.target.value;
+          counter.textContent = `${item.description.length} / ${max}`;
+          refreshNext();
+        },
+      });
+      about.value = item.description;
+      const problem = el("span", { class: "field-error", hidden: true, text: "Start the link with https://" });
+      const link = el("input", {
+        type: "url",
+        id: id("link"),
+        maxlength: 200,
+        placeholder: "https://github.com/you/project",
+        "aria-label": `A link for experience ${n}`,
+        disabled: item.links.length >= linksLimit,
+        oninput: () => {
+          problem.hidden = true;
+        },
+        onkeydown: (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault(); // Enter adds the link; Next moves on
+            addLink();
+          }
+        },
+      });
+      function addLink() {
+        const text = link.value.trim();
+        if (!text) return;
+        if (!WEB_URL.test(text)) {
+          problem.hidden = false;
+          return;
+        }
+        if (!item.links.some((l) => same(l, text))) item.links.push(text);
+        redraw(`#${id("link")}`);
+      }
+      const file = el("input", {
+        type: "file",
+        id: id("file"),
+        class: "visually-hidden",
+        accept: step.accept.join(","),
+        disabled: item.files.length >= filesLimit,
+        onchange: () => file.files[0] && attach(item, file.files[0]),
+      });
+      const remove = (what, list, x) =>
+        el("button", {
+          type: "button",
+          class: "link",
+          text: "Remove",
+          "aria-label": `Remove ${what}`,
+          onclick: () => {
+            list.splice(list.indexOf(x), 1);
+            redraw();
+          },
+        });
+      return el(
+        "section",
+        { class: "experience", "aria-labelledby": id("head") },
+        el(
+          "div",
+          { class: "experience-head" },
+          el("h2", { id: id("head"), text: `Experience ${n}` }),
+          el("span", { class: "spacer" }),
+          items.length > 1 ? remove(`experience ${n}`, items, item) : null,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("title"), text: "Title" }),
+          el("input", {
+            type: "text",
+            id: id("title"),
+            maxlength: 200,
+            required: true,
+            placeholder: step.title_placeholder || "",
+            value: item.title,
+            oninput: (e) => {
+              item.title = e.target.value;
+              refreshNext();
+            },
+          }),
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("description"), text: "What you did" }),
+          el("div", { class: "textbox" }, about, counter),
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("link"), text: "Links (optional)" }),
+          item.links.length
+            ? el(
+                "ul",
+                { class: "experience-list" },
+                item.links.map((l) => el("li", {}, el("span", { class: "experience-item", text: l }), remove(`link ${l}`, item.links, l))),
+              )
+            : null,
+          el(
+            "div",
+            { class: "add-row" },
+            link,
+            el("button", {
+              type: "button",
+              text: "Add link",
+              "aria-label": `Add link to experience ${n}`,
+              disabled: item.links.length >= linksLimit,
+              onclick: addLink,
+            }),
+          ),
+          problem,
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("span", { class: "field-label", text: "Files (optional)" }),
+          item.files.length
+            ? el(
+                "ul",
+                { class: "experience-list" },
+                item.files.map((f) =>
+                  el(
+                    "li",
+                    {},
+                    el("span", { class: "experience-item", text: f.name }),
+                    el("span", { class: "muted small", text: bytes(f.size || 0) }),
+                    remove(`file ${f.name}`, item.files, f),
+                  ),
+                ),
+              )
+            : null,
+          item.files.length < filesLimit
+            ? el(
+                "label",
+                { class: "attach", for: id("file") },
+                el("strong", { text: uploading ? "Uploading…" : "Attach a file" }),
+                el("span", {
+                  class: "muted small hint",
+                  text: ` ${step.accept.join(", ")} · up to ${bytes(step.max_bytes || 0)}`,
+                }),
+              )
+            : null,
+          file,
+        ),
+      );
+    }
+
+    function draw() {
+      fill(
+        box,
+        ...items.map(card),
+        el("button", {
+          type: "button",
+          class: "add-experience",
+          text: "Add another experience",
+          disabled: items.length >= limit,
+          onclick: () => {
+            items.push(blank());
+            redraw(`#exp-${items.length - 1}-title`);
+          },
+        }),
+      );
+    }
+
+    draw();
+    return {
+      body: box,
+      value: () =>
+        items.map((x) => ({ title: x.title.trim(), description: x.description.trim(), links: x.links, files: x.files })),
+      valid: () =>
+        !uploading &&
+        items.length >= (step.min || 1) &&
+        items.every((x) => x.title.trim() && x.description.trim() && x.description.length <= max),
+    };
+  }
+
   function fieldsScreen(step, answer) {
     const value = {};
     for (const f of step.inputs) {
@@ -723,9 +951,18 @@
       value[f.key] = given !== undefined ? given : f.type === "yesno" ? null : "";
     }
     const urlOk = (text) => !text || WEB_URL.test(text);
+    // A full name needs a first and a last part (the server checks the same).
+    const nameOk = (text) => !text || text.split(/\s+/).length >= 2;
     const formatOk = (f) =>
-      f.type === "url" ? urlOk(value[f.key]) : f.type === "zip" ? !value[f.key] || ZIP.test(value[f.key]) : true;
-    const problemText = (f) => (f.type === "zip" ? "Use a 5-digit ZIP like 02108" : "Start the link with https://");
+      f.type === "url"
+        ? urlOk(value[f.key])
+        : f.type === "zip"
+          ? !value[f.key] || ZIP.test(value[f.key])
+          : f.type === "name"
+            ? nameOk(value[f.key])
+            : true;
+    const problemText = (f) =>
+      f.problem || (f.type === "zip" ? "Use a 5-digit ZIP like 02108" : "Start the link with https://");
 
     const rows = step.inputs.map((f) => {
       const id = `survey-${step.id}-${f.key}`;
@@ -890,6 +1127,7 @@
     fields: fieldsScreen,
     text: textScreen,
     rank: rankScreen,
+    experiences: experiencesScreen,
   };
 
   // --- the job pull, shown while ranking priorities and on the summary ---
@@ -1131,7 +1369,7 @@
     ["You", ["personal", "education", "links"]],
     ["The work", ["fields", "titles", "experience", "workplace", "location"]],
     ["Employers", ["company_types", "companies"]],
-    ["Documents", ["resume", "cover_letter"]],
+    ["Experiences and style guides", ["experiences", "resume", "cover_letter"]],
     ["Eligibility and priorities", ["authorization", "priorities", "causes", "extra"]],
   ];
   const COMPANIES_SHOWN = 12;
@@ -1178,9 +1416,30 @@
         }
         return quiet(
           step.id === "cover_letter" && survey.letterDrafted
-            ? "Written for you from your resume (cover_letter.docx), used for every letter"
-            : "Skipped: we'll write one for you",
+            ? "Skipped: a standard style was drafted for you (cover_letter.docx) and used for every letter"
+            : "Skipped: we'll use a standard style",
         );
+      case "experiences": {
+        const list = (Array.isArray(v) ? v : []).filter((x) => x && typeof x === "object" && x.title);
+        if (!list.length) return quiet("None added");
+        return el(
+          "div",
+          { class: "summary-experiences" },
+          list.map((x) => {
+            const shown = [
+              ...(x.links || []).map((l) => hostOf(l) || l),
+              ...(x.files || []).map((f) => f.name),
+            ];
+            return el(
+              "div",
+              { class: "summary-experience" },
+              el("strong", { text: x.title }),
+              x.description ? el("p", { class: "summary-text", text: x.description }) : null,
+              shown.length ? tags(shown) : null,
+            );
+          }),
+        );
+      }
       case "fields": {
         const pairs = step.inputs
           .map((f) => {
@@ -1378,8 +1637,8 @@
   }
 
   // What a finished survey couldn't put into the preferences jobs are ranked by: an error,
-  // values the person set themselves (kept, with a button to use the answers instead), and
-  // priorities no ranking uses yet. Nothing otherwise: which server files the answers filled
+  // values the person set themselves (kept, with a button to use the answers instead), a name
+  // saved without a last name (with a button to add it), and priorities no ranking uses yet. Nothing otherwise: which server files the answers filled
   // in, and the file notes (from_survey's), are the CLI's to print, not the page's.
   function profileNote() {
     const sync = survey.profileSync || {};
@@ -1389,21 +1648,42 @@
     const kept = (sync.changes || []).filter((c) => c.conflict && held.includes(c.file));
     const what = kept.map((c) => `${c.key} (${c.old} → ${c.new})`).join(", ");
     if (kept.length) lines.push(`Your own settings were kept, so these answers aren't used there yet: ${what}.`);
+    if (survey.needsLastName) {
+      lines.push("Add your last name under About you, so your applications can be filled in with your full name.");
+    }
     if (survey.unusedPriorities.length) {
       lines.push(`${survey.unusedPriorities.join(", ")}: saved, but jobs aren't ranked by them yet.`);
     }
     if (!lines.length) return null;
-    const button = kept.length
-      ? el("button", {
+    const buttons = [];
+    if (kept.length) {
+      buttons.push(
+        el("button", {
           type: "button",
           id: "use-answers",
           text: "Use my answers instead",
           title: `Replaces ${what}`,
           "aria-label": `Use my answers instead: replaces ${what}`,
           onclick: useAnswers,
-        })
-      : null;
-    return el("div", { class: "profile-note" }, lines.map((text) => el("p", { class: "survey-help", text })), button);
+        }),
+      );
+    }
+    if (survey.needsLastName && survey.editing !== "personal") {
+      buttons.push(
+        el("button", {
+          type: "button",
+          id: "add-last-name",
+          text: "Add my last name",
+          onclick: () => openEditor("personal"),
+        }),
+      );
+    }
+    return el(
+      "div",
+      { class: "profile-note" },
+      lines.map((text) => el("p", { class: "survey-help", text })),
+      buttons,
+    );
   }
 
   // The Profile tab once it is set up: every answer on one page, each edited in place. The

@@ -17,6 +17,7 @@ ORDER = [
     "titles",
     "company_types",
     "companies",
+    "experiences",
     "resume",
     "cover_letter",
     "links",
@@ -167,6 +168,33 @@ def test_the_basics_ask_where_you_live_and_tidy_the_state_and_zip():
         onboarding.validate("personal", {**BASICS, "state": ""})
 
 
+def test_the_basics_need_a_first_and_a_last_name():
+    # Applications ask for both, so a one-word name can't fill the applicant profile.
+    for one in ("Ada", "  Ada  "):
+        with pytest.raises(SurveyError, match="last name"):
+            onboarding.validate("personal", {**BASICS, "name": one})
+    with pytest.raises(SurveyError, match="Full name is needed"):
+        onboarding.validate("personal", {**BASICS, "name": " "})
+    assert onboarding.validate("personal", {**BASICS, "name": " Ada  Lovelace "})["name"] == (
+        "Ada Lovelace"
+    )
+    assert onboarding.validate("personal", {**BASICS, "name": "Juan de la Cruz"})["name"] == (
+        "Juan de la Cruz"
+    )
+
+
+def test_the_view_says_when_a_saved_name_has_no_last_name(tmp_path):
+    store = Onboarding(tmp_path / "onboarding")
+    assert store.view()["needs_last_name"] is False  # nothing saved yet: the survey asks
+    store.answer("personal", BASICS)
+    assert store.view()["needs_last_name"] is False
+    # An answer saved before both names were required stays as it was.
+    record = json.loads(store.path.read_text(encoding="utf-8"))
+    record["answers"]["personal"]["name"] = "Ada"
+    store.path.write_text(json.dumps(record), encoding="utf-8")
+    assert store.view()["needs_last_name"] is True
+
+
 def test_home_is_the_basics_city_and_state_or_an_older_saved_answer():
     personal = onboarding.validate("personal", {**BASICS, "zip": "02108"})
     assert onboarding.home({"personal": personal}) == "Boston, MA"
@@ -312,6 +340,7 @@ ANSWERS = {  # a valid answer to every step that isn't an upload
     "titles": ["Financial Analyst"],
     "company_types": ["large", "midsize", "growth", "startup", "small", "public"],
     "companies": [{"name": "Fidelity", "selected": True}],
+    "experiences": [{"title": "Analyst intern", "description": "Built a risk model."}],
     "links": {"linkedin": "https://www.linkedin.com/in/ada"},
     "location": {"relocate": None},
     "workplace": ["Hybrid"],
@@ -363,6 +392,20 @@ def test_the_next_question_is_the_first_one_unanswered_until_all_are(tmp_path):
     assert store.view()["next"] == "cover_letter"
     store.skip("cover_letter")
     view = store.view()
+    assert view["next"] is None and view["complete"] is True
+
+
+def test_an_unfinished_survey_asks_an_unneeded_question_in_turn(tmp_path):
+    store = Onboarding(tmp_path)
+    for step_id, value in ANSWERS.items():
+        if step_id != "experiences":
+            store.answer(step_id, value)
+    # Unfinished, so an unneeded question still comes in turn: a reload doesn't skip it.
+    assert store.view()["next"] == "experiences"
+    store.save_file("resume", "My CV.docx", DOCX)
+    assert store.view()["next"] == "experiences"
+    store.skip("cover_letter")
+    view = store.view()  # every needed question answered: finished without the experiences
     assert view["next"] is None and view["complete"] is True
 
 
@@ -749,6 +792,37 @@ def test_the_selected_companies_are_the_ticked_ones(tmp_path):
     assert store.selected_companies() == ["Fidelity", "Globex"]
 
 
+def test_the_company_list_is_changed_in_one_step_and_checked_as_an_answer(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("companies", [{"name": "Fidelity", "selected": True, "why": "asset manager"}])
+
+    def add(companies):
+        return [*companies, {"name": "Globex", "selected": True, "custom": True}]
+
+    view = store.update_companies(add)
+    assert [c["name"] for c in view["answers"]["companies"]] == ["Fidelity", "Globex"]
+    assert view["answers"]["companies"][0]["why"] == "asset manager"  # the rest kept
+    assert store.selected_companies() == ["Fidelity", "Globex"]
+
+
+def test_a_company_list_change_the_survey_would_refuse_saves_nothing(tmp_path):
+    store = Onboarding(tmp_path)
+    store.answer("companies", [{"name": "Fidelity", "selected": True}])
+    with pytest.raises(SurveyError, match="select at least 1"):
+        store.update_companies(lambda cs: [c | {"selected": False} for c in cs])
+    with pytest.raises(SurveyError, match="job board"):
+        store.update_companies(
+            lambda cs: [*cs, {"name": "X", "careers": "https://www.linkedin.com/company/x"}]
+        )
+    assert store.selected_companies() == ["Fidelity"]
+
+
+def test_changing_the_company_list_before_it_is_answered_starts_from_none(tmp_path):
+    store = Onboarding(tmp_path)
+    store.update_companies(lambda cs: [*cs, {"name": "Globex", "selected": True}])
+    assert store.selected_companies() == ["Globex"]
+
+
 @pytest.mark.parametrize("text", ["{not json", "[]", '{"answers": []}'])
 def test_an_unreadable_answers_file_is_an_error_not_a_fresh_start(tmp_path, text):
     (tmp_path / "answers.json").write_text(text, encoding="utf-8")
@@ -826,6 +900,19 @@ def test_a_pull_goes_through_each_company_in_turn_and_reports_each():
     assert done["companies"][0] == {
         "name": "Fidelity", "state": "done", "jobs": 3, "source": None, "message": "3 jobs",
     }  # fmt: skip
+
+
+def test_a_pull_hands_each_companys_outcome_to_on_done():
+    seen = []
+    fetch = FakeFetch({"Vanguard": RuntimeError("board is down")})
+    pull = onboarding.Pull(fetch, on_done=lambda name, outcome: seen.append((name, outcome)))
+    pull.start(["Fidelity", "Vanguard"])
+    assert pull.wait_idle(10)
+    assert [(n, o["state"], o["message"]) for n, o in seen] == [
+        ("Fidelity", "done", "3 jobs"),
+        ("Vanguard", "failed", "board is down"),
+    ]
+    assert seen[0][1]["jobs"] == 3
 
 
 def test_one_company_failing_never_stops_the_others():
@@ -1026,3 +1113,119 @@ def test_the_survey_workplace_answer_filters_what_the_ui_ranks():
     assert prefs.workplace == frozenset({"remote", "onsite"})
     base = Prefs(workplace=frozenset({"hybrid"}))
     assert onboarding.prefs_for_answers(base, {}).workplace == {"hybrid"}  # unanswered: kept
+
+
+# --- experiences: what resumes and cover letters are written from ---
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 60
+INTERN = {"title": "ML intern, Acme Robotics", "description": "Built a grasp classifier."}
+
+
+def test_experiences_are_asked_before_the_resume_and_never_hold_a_finished_survey_open():
+    spec = onboarding.step("experiences")
+    assert spec["kind"] == "experiences" and spec["min"] == 1
+    assert spec.get("needed") is False  # added later: a finished survey stays finished
+    assert ".pdf" in spec["accept"] and ".png" in spec["accept"]
+    assert onboarding.next_step(ANSWERS | {"resume": {}, "cover_letter": None}) is None
+
+
+def test_an_experience_is_kept_with_its_title_description_and_links():
+    value = onboarding.validate(
+        "experiences",
+        [{"title": "  ML intern,  Acme Robotics ", "description": " Built it.\n\nShipped. ",
+                   "links": ["https://github.com/ada/grasp", "https://github.com/ada/grasp"]}],
+    )  # fmt: skip
+    assert value == [{"title": "ML intern, Acme Robotics", "description": "Built it.\n\nShipped.",
+                      "links": ["https://github.com/ada/grasp"], "files": []}]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ([], "at least 1"),
+        ("intern", "list"),
+        (["intern"], "title and a description"),
+        ([INTERN | {"title": " "}], "title"),
+        ([INTERN | {"description": ""}], "description"),
+        ([INTERN | {"description": "x" * (onboarding.TEXT_LIMIT + 1)}], "too long"),
+        ([INTERN | {"links": ["github.com/ada"]}], "https://"),
+        ([INTERN | {"links": "https://github.com/ada"}], "links"),
+        ([INTERN | {"links": [f"https://a.com/{n}" for n in range(11)]}], "at most 10"),
+        ([INTERN | {"files": [{"name": "x.pdf", "file": "../answers.json"}]}], "attach"),
+        ([INTERN | {"files": [{"name": "x.pdf", "file": "resume.pdf"}]}], "attach"),
+        ([INTERN | {"surprise": 1}], "unknown"),
+        ([INTERN] * (onboarding.EXPERIENCE_LIMIT + 1), "at most"),
+    ],
+)
+def test_an_experience_the_survey_cant_take_is_refused(value, problem):
+    with pytest.raises(SurveyError, match=problem):
+        onboarding.validate("experiences", value)
+
+
+def test_a_file_attached_to_an_experience_is_saved_under_its_own_name(tmp_path):
+    store = Onboarding(tmp_path)
+    attached = store.save_attachment("../My Poster.PNG", PNG)
+    assert attached["name"] == "My Poster.PNG" and attached["size"] == len(PNG)
+    assert attached["file"].startswith("attachment-") and attached["file"].endswith(".png")
+    assert (tmp_path / attached["file"]).read_bytes() == PNG
+    assert "experiences" not in store.view()["answers"]  # attached, not yet saved
+    view = store.answer("experiences", [INTERN | {"files": [attached]}])
+    assert view["answers"]["experiences"][0]["files"] == [attached]
+
+
+def test_an_attachment_is_checked_like_any_upload(tmp_path):
+    store = Onboarding(tmp_path)
+    with pytest.raises(SurveyError, match="isn't a .png"):
+        store.save_attachment("poster.png", DOCX)
+    with pytest.raises(SurveyError, match="can't be attached"):
+        store.save_attachment("tool.exe", DOCX)
+    with pytest.raises(SurveyError, match="too big"):
+        store.save_attachment("notes.txt", b"x" * (onboarding.UPLOAD_LIMIT + 1))
+    assert not tmp_path.exists() or not list(tmp_path.iterdir())
+
+
+def test_an_answer_naming_a_file_that_was_never_attached_is_refused(tmp_path):
+    store = Onboarding(tmp_path)
+    missing = {"name": "x.pdf", "file": "attachment-" + "0" * 32 + ".pdf"}
+    with pytest.raises(SurveyError, match="upload it again"):
+        store.answer("experiences", [INTERN | {"files": [missing]}])
+
+
+def test_the_size_of_an_attachment_is_read_from_the_file_not_the_page(tmp_path):
+    store = Onboarding(tmp_path)
+    attached = store.save_attachment("poster.png", PNG)
+    view = store.answer("experiences", [INTERN | {"files": [attached | {"size": 1}]}])
+    assert view["answers"]["experiences"][0]["files"][0]["size"] == len(PNG)
+
+
+def test_a_file_dropped_from_the_experiences_is_deleted_when_they_are_saved(tmp_path):
+    store = Onboarding(tmp_path)
+    kept, dropped = store.save_attachment("a.pdf", PDF), store.save_attachment("b.pdf", PDF)
+    store.answer("experiences", [INTERN | {"files": [kept, dropped]}])
+    store.answer("experiences", [INTERN | {"files": [kept]}])
+    assert (tmp_path / kept["file"]).exists() and not (tmp_path / dropped["file"]).exists()
+
+
+def test_a_refused_experiences_answer_deletes_no_attachment(tmp_path):
+    store = Onboarding(tmp_path)
+    attached = store.save_attachment("a.pdf", PDF)
+    with pytest.raises(SurveyError):
+        store.answer("experiences", [INTERN | {"title": "", "files": [attached]}])
+    assert (tmp_path / attached["file"]).exists()
+
+
+def test_an_account_can_keep_only_so_many_attached_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(onboarding, "ATTACHMENT_LIMIT", 2)
+    store = Onboarding(tmp_path)
+    store.save_attachment("a.pdf", PDF)
+    store.save_attachment("b.pdf", PDF)
+    with pytest.raises(SurveyError, match="at most 2"):
+        store.save_attachment("c.pdf", PDF)
+
+
+def test_the_resume_and_cover_letter_uploads_are_style_guides():
+    resume, letter = onboarding.step("resume"), onboarding.step("cover_letter")
+    for spec in (resume, letter):
+        assert "style" in spec["question"].lower() and "style guide" in spec["help"].lower()
+        assert "experiences" in spec["help"]
+    assert "write one for me" not in letter["skip_label"]

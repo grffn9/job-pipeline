@@ -224,11 +224,11 @@ other Cloudflare settings unset: they are only for [hosting it](docs/DEPLOY.md).
 with "missing required Cloudflare Access configuration", one of the two lines is missing; if the
 browser opens your public hostname and times out, `APP_HOSTNAME` is set.
 
-The page has two tabs:
+The page has three tabs:
 
 - **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
-  Until every question is answered or skipped it is the only tab: Jobs and Download my data
-  don't show at all, since there is nothing in them yet.
+  Until every question is answered or skipped it is the only tab: Jobs, Companies and Download
+  my data don't show at all, since there is nothing in them yet.
 - **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
   stored property as a column (status, category, title fit, where, pay, effort, benefits,
   culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
@@ -239,7 +239,20 @@ The page has two tabs:
   browser until the menu's Reset puts it back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
-  similar to a better one start with ≈.
+  similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
+  number: drop it on the top or bottom half of another row to go above or below it, or hold
+  Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
+  above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
+  sort as your order), jobs found later show above the ones you placed, and **Back to rank
+  order** forgets it.
+- **Companies**: the companies your profile picked, each with how it stands (scanned, with
+  the jobs its last scan found; no job board found; scan failed; scanning; unchecked), its
+  jobs, type and why it was suggested. Untick a company to skip it in scans and hide its jobs
+  from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
+  notes, **Add company** (it is ticked and scanned, its job board found first when none is on
+  file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
+  haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
+  applied to or moved on stay. The list is the same one the Profile's Companies question edits.
 
 When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
@@ -247,7 +260,17 @@ Use **Add job** for a posting you found yourself. The table is where you track p
 `job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
 reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
 it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date that can't be
-read is refused with nothing saved. Marking a job `applied` fills in today as its submitted date
+read is refused with nothing saved.
+
+When a scan got a job wrong or didn't pull something, correct it the same way: the position,
+company, link, pay (typed as you'd write it, such as `$120,000–$150,000/year`), category, level,
+workplace, clearance, deadline, locations, countries, essays and the benefits, culture, growth,
+mission, balance and job-security scores. Fields with set answers open a dropdown, and Materials
+opens a checklist of documents, each with an "optional" tick. What the table works out from them
+(rank, where, effort, title fit, similar to, filtered out) follows the change, and a later scan
+never undoes a correction, even one you cleared. What identifies the job and what job-pipeline
+records itself stay read-only: its ID, board job ID, source, found date, variants, classifier
+reason, form read, packet and AI rule. Marking a job `applied` fills in today as its submitted date
 when it has none, and a `ready` job has a **Mark applied** button next to **Review** for when you
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.
@@ -299,9 +322,10 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
-**Download my data**, at the top of the page once the profile is set up and the account has
-anything to download, gives the signed-in account a zip of its own data:
-`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers and uploads) and
+**Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
+the profile is set up), gives the signed-in account a zip of its own data:
+`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers, uploads and company
+notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
 email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,
@@ -380,19 +404,28 @@ order:
    add your own, or ask again after changing an answer it was drafted from or the number to
    ask for (the number is saved with your answers). If no AI answers,
    you can still add companies yourself.
-7. **Resume**: upload your template (.docx, .pdf, .doc, .odt, .rtf, .md or .txt, up to 10 MB).
-8. **Cover letter**: upload a template, or skip it to have one written for you.
-9. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
-10. **Relocation**: whether you'd move for the right job.
-11. **Workplace**: remote, hybrid and/or on-site.
-12. **Experience**: internship, entry, mid, senior, or lead.
-13. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
+7. **Experiences**: jobs, internships, projects, research and anything else you'd put on a
+   resume, one card each: a title, what you did, and optional links (web links only) and files
+   that show it (documents, .pptx, .png or .jpg, up to 10 MB each, at most 10 links and 10 files
+   per experience). It starts with one card; **Add another experience** adds more (up to 25).
+   A file is uploaded when you pick it and kept beside your other uploads; one you remove is
+   deleted when you save. Your tailored resumes and cover letters are to be written from these.
+   Asked in turn, but a survey finished before it was added stays finished.
+8. **Resume style**: upload a resume whose style to copy (.docx, .pdf, .doc, .odt, .rtf, .md or
+   .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and tone.
+9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
+   use a standard style.
+10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
+11. **Relocation**: whether you'd move for the right job.
+12. **Workplace**: remote, hybrid and/or on-site.
+13. **Experience**: internship, entry, mid, senior, or lead.
+14. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
     answer on each form (the same answers `applicant.yaml` takes).
-14. **Anything else**: free text, such as a clearance, languages or companies to avoid.
-15. **Causes**: optional free text naming the causes you want your work to serve, such as
+15. **Anything else**: free text, such as a clearance, languages or companies to avoid.
+16. **Causes**: optional free text naming the causes you want your work to serve, such as
     climate, public health or education. The survey counts as finished without it (it was added
     later, so a survey finished before it stays finished), and you can answer it any time.
-16. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
+17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, team and culture, and job title fit into your order. A priorities answer
     saved before job title fit was asked keeps its order, with job title fit last.
 
@@ -408,7 +441,8 @@ before you pick companies in Setup the page asks you to. With no job titles answ
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
-determine the supported ranking keys; the uploaded resume (and optional cover-letter template)
+determine the supported ranking keys. Until the resume and cover letter prompts are rewritten to
+write from your experiences, the uploaded resume (and optional cover-letter template) still
 become the sources for packets started from the page, together with your other Profile answers
 as prompt context: a `.docx` resume is the layout each tailored resume keeps, and a `.pdf`, `.md`
 or `.txt` one is its content. Each letter follows your cover letter template. If you skipped it,
