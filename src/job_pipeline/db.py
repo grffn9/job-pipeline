@@ -138,6 +138,7 @@ COLUMNS = {
 KEYS = {"title_key", "company_key"}  # duplicate-check keys, kept in step with title and company
 # What update() changes: what you track and the scanned fields you may correct (edits.FIELDS).
 EDITABLE = frozenset(edits.FIELDS)
+CORRECTABLE = EDITABLE - edits.TRACKING  # scanned fields whose edits are recorded in `edited`
 
 
 class DBError(RuntimeError):
@@ -734,6 +735,27 @@ class JobDB:
             if new := [k for k in corrected if k not in before]:
                 fields["edited"] = [*before, *new]
             self.set_fields(job_id, **fields)
+
+    def unmark_edited(self, job_id: int, *fields: str) -> None:
+        """Remove fields from a job's edited list so future scans can fill or merge them again.
+
+        Leaves current field values intact. JobNotFound if the job is missing; DBError if no
+        fields are named or any field is not correctable.
+        """
+        if not fields:
+            raise DBError("Name at least one field to un-mark")
+        unknown = set(fields) - CORRECTABLE
+        if unknown:
+            raise DBError(f"Can't un-mark {', '.join(sorted(unknown))}")
+        drop = set(fields)
+        with self.write():
+            row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise JobNotFound(f"No job with id {job_id}")
+            before = _decode(row)["edited"]
+            after = [k for k in before if k not in drop]
+            if after != before:
+                self.set_fields(job_id, edited=after)
 
     def edit(self, job_id: int, today: str, **fields) -> None:
         """update, as `job-pipeline update` and the ui's table edit a job: marking it applied

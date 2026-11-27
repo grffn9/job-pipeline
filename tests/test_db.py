@@ -1706,6 +1706,46 @@ def test_tracking_your_progress_is_not_a_correction(tmp_path):
         assert db.get(row["id"])["edited"] == []
 
 
+def test_unmark_edited_lets_the_next_scan_fill_and_merge_again(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        pay = Pay(120000, 150000)
+        db.add(
+            [make("ML Engineer", url="https://acme/1", pay=pay, benefits=1, location="Boston, MA")],
+            "2026-11-14",
+        )
+        (row,) = db.list()
+        db.update(row["id"], pay="", benefits="3", locations="Cambridge, MA")
+        assert db.get(row["id"])["edited"] == ["pay", "benefits", "locations"]
+        db.unmark_edited(row["id"], "pay", "locations", "clearance")  # clearance wasn't marked
+        assert db.get(row["id"])["edited"] == ["benefits"]
+        again = make(
+            "ML Engineer",
+            url="https://acme/1",
+            pay=pay,
+            benefits=2,
+            location="Austin, TX",
+        )
+        res = db.add([again], "2026-11-15")
+        assert res.updated == [row["id"]]
+        after = db.get(row["id"])
+        assert after["pay"] == pay.to_dict()
+        assert after["locations"] == ["Cambridge, MA", "Austin, TX"]
+        assert after["benefits"] == 3  # still protected
+
+
+def test_unmark_edited_validates_job_and_fields(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        with pytest.raises(JobNotFound):
+            db.unmark_edited(999, "pay")
+        with pytest.raises(DBError):
+            db.unmark_edited(row["id"])
+        for bad in ("notes", "status", "scan_date", "position"):
+            with pytest.raises(DBError, match="un-mark"):
+                db.unmark_edited(row["id"], bad)
+
+
 # --- removing a job: it stays removed, however a scan finds it again ---
 
 
