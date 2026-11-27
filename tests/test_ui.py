@@ -3200,6 +3200,72 @@ def test_ui_pull_classifies_with_the_surveys_level(finance_board, served, monkey
     assert "Target roles: Budget Analyst" in prompts[0] and "2-5 years" in prompts[0]
 
 
+class Classifier:
+    """A fake AI backend that matches each posting as a mid-level Budget Analyst, and says
+    whose it is."""
+
+    def __init__(self, whose: str, calls: list):
+        self.whose, self.calls = whose, calls
+
+    def run(self, prompt, web=False, task=None):
+        self.calls.append((self.whose, task))
+        if task != "classify":
+            return "[]"
+        return json.dumps([{"id": 0, "match": True, "level": "mid",
+                            "category": "Budget Analyst", "reason": "ok"}])  # fmt: skip
+
+
+def ai_seams(monkeypatch) -> tuple[list, list]:
+    """The server's AI and an account's own-key router swapped for fakes: (the AI calls by
+    whose backend, the own-key routers loaded with their ledger and keys)."""
+    calls, loaded = [], []
+    monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier("server", calls))
+
+    def load(path=None, ledger=None, own=None):
+        loaded.append((ledger, own))
+        return Classifier("own", calls)
+
+    monkeypatch.setattr(cli.router.Router, "load", load)
+    return calls, loaded
+
+
+def test_ui_pull_and_rescans_classify_with_the_accounts_own_key(finance_board, served, monkeypatch):
+    app, _ = own_key_server(served, monkeypatch, "--sources", str(finance_board))
+    calls, loaded = ai_seams(monkeypatch)
+    friend = app.workspace_for(FRIEND)  # not allowed the server's AI
+    friend.credential.save(API_KEY)
+    survey_of(FRIEND, titles=["Budget Analyst"], experience="mid")
+    friend.pull.start(["Fidelity"])
+    assert friend.pull.wait_idle(10)
+    assert friend.pull.snapshot()["companies"][0]["message"] == "1 job"  # the AI's one match
+    assert friend.company_scans.submit(["Fidelity"]) == ["Fidelity"]  # the Companies tab's
+    assert friend.company_scans.wait_idle(10)
+    assert calls and {whose for whose, _ in calls} == {"own"}  # none of the server's AI
+    own_ledger = folder_of(FRIEND) / "runs" / "ai-usage.jsonl"  # as its scan runs spend
+    assert loaded and set(map(repr, loaded)) == {repr((own_ledger, {accounts.KEY_VAR: API_KEY}))}
+    with JobDB(folder_of(FRIEND) / "jobs.db") as db:
+        assert [(r["title"], r["category"]) for r in db.list()] == [
+            ("Budget Analyst", "Budget Analyst")
+        ]
+
+
+def test_ui_pull_without_a_key_or_the_servers_ai_classifies_with_the_rules(
+    finance_board, served, monkeypatch
+):
+    app, _ = own_key_server(served, monkeypatch, "--sources", str(finance_board))
+    calls, loaded = ai_seams(monkeypatch)
+    friend = app.workspace_for(FRIEND)
+    friend.credential.save(API_KEY)
+    friend.credential.remove()  # a key saved once, then removed: no AI again
+    survey_of(FRIEND, titles=["Financial Analyst", "Budget Analyst"], experience="entry")
+    friend.pull.start(["Fidelity"])
+    assert friend.pull.wait_idle(10)
+    assert friend.company_scans.submit(["Fidelity"]) == ["Fidelity"]
+    assert friend.company_scans.wait_idle(10)
+    assert friend.pull.snapshot()["companies"][0]["message"] == "2 jobs"  # the title rules
+    assert (calls, loaded) == ([], [])
+
+
 def test_ui_pull_without_survey_titles_keeps_the_ai_ml_scan(finance_board, served):
     assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
     pull = served.servers[0].app.workspace_for(FRIEND).pull

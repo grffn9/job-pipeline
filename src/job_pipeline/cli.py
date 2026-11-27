@@ -1322,7 +1322,8 @@ def _ui_workspace(
     account: str = "",
 ) -> ui.Workspace:
     """One account's Workspace: its database, prefs, survey, packets and runs, every run
-    pointed at its own files. With its own AI key saved its runs and drafts use that key and
+    pointed at its own files. With its own AI key saved its runs, drafts, pulls and rescans
+    use that key and
     none of the server's AI, and keep their spend and pauses in its own ledger; else with ai
     they use the server's, and without either its scans classify with the regex prefilter
     alone and its pull has no AI agent find a board sources.yaml lacks (find_board does,
@@ -1355,7 +1356,8 @@ def _ui_workspace(
         return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
 
     def own_ai() -> router.Router | None:
-        """The AI the account's survey drafts use on its own key, or None for the server's."""
+        """The AI the account's survey drafts, pulls and rescans use on its own key, or None
+        for the server's."""
         if not credential.saved():
             return None
         return router.Router.load(ledger=own_ledger, own={accounts.KEY_VAR: credential.key()})
@@ -1370,12 +1372,16 @@ def _ui_workspace(
 
     def scan_for_survey(company: Company) -> Result:
         """One of the survey's companies scanned for its job titles and level, ranked by its
-        answers, as the ui ranks the job table."""
+        answers, as the ui ranks the job table. It classifies as the account's scan runs do:
+        on its own key (spending in its own ledger), else the server's AI, else the regex
+        prefilter alone."""
         answers = store.answers()
         prefs = onboarding.prefs_for_answers(
             prefs_file.load_prefs(paths.prefs), answers, store.commute()
         )
-        backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger()) if ai else None
+        backend = own_ai()
+        if backend is None and ai:
+            backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger())
         target = onboarding.target_for_answers(answers)
         return scan_company(company, backend, prefs, target=target)
 
