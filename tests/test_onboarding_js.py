@@ -184,6 +184,42 @@ def test_the_profile_page_does_not_name_the_files_the_answers_fill_in():
     assert ".yaml" not in shown["text"]
 
 
+LAST_NAME_HINT = "Add your last name too"
+
+
+def test_the_basics_ask_for_a_last_name_before_moving_on():
+    view = survey_view({}, at="personal")
+    filled = ["set:survey-personal-email=ada@example.com", "set:survey-personal-city=Boston",
+              "set:survey-personal-state=MA"]  # fmt: skip
+    one = run_survey({"*": view}, [*filled, "set:survey-personal-name=Ada", "submit"])
+    assert LAST_NAME_HINT in one["text"]  # said in plain words, by the field
+    assert posts_to(one, "/api/onboarding/answer") == []  # Next waits for it
+
+    both = run_survey({"*": view}, [*filled, "set:survey-personal-name=Ada Lovelace", "submit"])
+    assert LAST_NAME_HINT not in both["text"]
+    assert [p["value"]["name"] for p in posts_to(both, "/api/onboarding/answer")] == [
+        "Ada Lovelace"
+    ]
+
+
+def test_a_profile_with_one_name_is_asked_for_the_last_name():
+    answers = {i: ["x"] for i in IDS} | {"personal": {**ALL_ANSWERED["personal"], "name": "Ada"}}
+    view = survey_view(answers, at=None, complete=True) | {"needs_last_name": True}
+    shown = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, [])
+    assert shown["question"] == "Your profile"
+    assert any("last name" in n for n in shown["notes"])
+    assert ".yaml" not in shown["text"] and "last_name" not in shown["text"]
+
+    editing = run_survey({"*": view, "/api/onboarding/pull": IDLE_PULL}, ["click:Add my last name"])
+    assert any(b["label"] == "Save About you" for b in editing["buttons"])  # About you is open
+
+    fixed = survey_view(answers, at=None, complete=True) | {"needs_last_name": False}
+    assert not any(
+        "last name" in n
+        for n in run_survey({"*": fixed, "/api/onboarding/pull": IDLE_PULL}, [])["notes"]
+    )
+
+
 def test_the_summary_does_not_show_the_servers_folder():
     view = survey_view({i: ["x"] for i in IDS if i != "resume"} | {"resume": RESUME}, at=None,
                        complete=True) | {"folder": "/data/profiles/abc123/onboarding"}  # fmt: skip

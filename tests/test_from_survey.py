@@ -1,5 +1,7 @@
 """Turning the setup survey's answers into prefs.yaml and applicant.yaml (from_survey.py)."""
 
+import json
+
 import pytest
 import yaml
 
@@ -121,9 +123,24 @@ def test_a_multi_word_name_keeps_everything_after_the_first_word_as_the_last_nam
     assert (a.first_name, a.last_name) == ("Juan", "de la Cruz")
 
 
-def test_a_one_word_name_leaves_a_new_applicant_profile_unwritten_and_says_why(files):
+def test_valid_basics_always_fill_the_applicant_profile(files):
+    # The survey takes a name only with a first and a last part, so sync never lacks one.
+    store, _, person = files
+    named = {"Ada Lovelace": "Lovelace", "Juan de la Cruz": "de la Cruz",
+             " Grace  Hopper ": "Hopper"}  # fmt: skip
+    for name, last in named.items():
+        store.answer("personal", BASICS | {"name": name})
+        result = sync(files, force=True)
+        assert not any("last_name" in note for note in result.notes)
+        assert applicant.load(person).last_name == last
+
+
+def test_an_older_one_word_name_leaves_a_new_applicant_profile_unwritten_and_says_why(files):
     store, prefs, person = files
-    store.answer("personal", BASICS | {"name": "Ada"})
+    # Saved before the survey needed a last name: the answer stays as it was.
+    record = json.loads(store.path.read_text(encoding="utf-8"))
+    record["answers"]["personal"]["name"] = "Ada"
+    store.path.write_text(json.dumps(record), encoding="utf-8")
     result = sync(files)
     assert not person.exists()
     assert prefs in result.written  # prefs still written
