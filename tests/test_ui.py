@@ -202,14 +202,23 @@ class FakeLaunch:
     """Stands in for the job-pipeline process: records its arguments, writes a log line and exits
     with the next code. With hold, each run waits until the test releases it."""
 
-    def __init__(self, *codes: int, hold: bool = False):
+    def __init__(self, *codes: int, hold: bool = False, during=None):
         self.codes = list(codes)
-        self.calls: list[list[str]] = []
+        self.calls: list[list[str]] = []  # each run's arguments, without its --progress folder
+        self.progress: list[Path] = []  # each apply run's --progress folder
+        self.during = during  # called with the run's progress folder while it "runs"
         self.release = threading.Event()
         if not hold:
             self.release.set()
 
     def __call__(self, args: list[str], log: Path) -> int:
+        args = list(args)
+        if "--progress" in args:
+            at = args.index("--progress")
+            self.progress.append(Path(args[at + 1]))
+            del args[at : at + 2]
+            if self.during:
+                self.during(self.progress[-1])
         self.calls.append(args)
         log.write_text(f"ran {' '.join(args)}\n", encoding="utf-8")
         self.release.wait(10)
@@ -323,20 +332,136 @@ def test_runs_report_their_output_and_whether_they_failed(tmp_path):
     assert runs.wait_idle(10)
     newest, oldest = runs.snapshot()  # newest first
     assert (oldest["state"], oldest["code"], oldest["ids"]) == ("done", 0, [3])
-    assert oldest["output"] == "ran apply 3\n"
     assert (newest["state"], newest["code"]) == ("failed", 1)
     assert newest["started"] <= newest["ended"]
-    assert sorted(p.suffix for p in (tmp_path / "logs").iterdir()) == [".log", ".log"]
+    assert sorted(p.suffix for p in (tmp_path / "logs").iterdir() if p.is_file()) == [".log"] * 2
 
 
-def test_a_runs_view_has_no_command_line_or_log_path(tmp_path):
+def test_a_runs_view_has_no_command_line_log_or_output(tmp_path):
     runs = ui.Runs(FakeLaunch(0), tmp_path / "logs")
     queued = runs.submit([3], ["apply", "3", "--db", str(tmp_path / "jobs.db")])
     assert runs.wait_idle(10)
     for view in (queued, runs.snapshot()[0]):
-        assert "args" not in view and "log" not in view
+        assert "args" not in view and "log" not in view and "output" not in view
         assert server_paths(view, tmp_path) == []
-    assert runs.snapshot()[0]["output"].startswith("ran apply 3")
+
+
+def test_each_run_reports_what_it_is_doing_from_its_own_progress_folder(tmp_path):
+    from job_pipeline import progress
+
+    def builds(folder):
+        progress.FileProgress(folder).step(3, "Tailoring your resume")
+
+    launch = FakeLaunch(hold=True, during=builds)
+    runs = ui.Runs(launch, tmp_path / "logs")
+    runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0].get("step"))
+    view = runs.snapshot()[0]
+    assert (view["state"], view["job"], view["step"]) == ("running", 3, "Tailoring your resume")
+    assert view["questions"] == [] and view["what"] == "apply"
+    assert launch.progress[0].parent == tmp_path / "logs"  # beside its log, not in the packet
+    launch.release.set()
+    assert runs.wait_idle(10)
+
+
+def asking(answers_seen: list, job: int = 3):
+    """A launch's run that asks two questions about job and keeps what the page answered."""
+    from job_pipeline import progress
+
+    def run(folder):
+        files = progress.FileProgress(folder, poll=0.01)
+        files.step(job, "Tailoring your resume")
+        answers_seen.append(files.ask(job, "resume", ["Did you lead it?", "How many users?"]))
+
+    return run
+
+
+def test_a_run_waiting_for_answers_shows_its_questions_and_takes_the_answers(tmp_path):
+    seen = []
+    runs = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "logs")
+    run = runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0]["state"] == "waiting")
+    view = runs.snapshot()[0]
+    assert view["questions"] == ["Did you lead it?", "How many users?"]
+    assert (view["ask"], view["kind"], view["job"]) == (1, "resume", 3)
+    assert runs.active_ids() == {3}  # still building, as far as Apply goes
+    answered = runs.answer(run["id"], 1, ["Yes", "About 2,000"])
+    assert answered["id"] == run["id"]
+    assert runs.wait_idle(10)
+    assert seen == [["Yes", "About 2,000"]]
+    assert runs.snapshot()[0]["state"] == "done"
+
+
+def test_a_status_read_that_fails_for_a_moment_shows_the_last_one(tmp_path, monkeypatch):
+    """Windows refuses a read while the run replaces its status: the run still shows waiting."""
+    from job_pipeline import progress
+
+    seen = []
+    runs = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "logs")
+    run = runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0]["state"] == "waiting")
+    with monkeypatch.context() as m:
+        m.setattr(progress, "read", lambda folder: {})
+        view = runs.snapshot()[0]
+    assert view["state"] == "waiting"
+    assert view["questions"] == ["Did you lead it?", "How many users?"]
+    runs.answer(run["id"], 1, None)
+    assert runs.wait_idle(10)
+
+
+def test_skipping_the_questions_lets_the_run_go_on_without_them(tmp_path):
+    seen = []
+    runs = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "logs")
+    run = runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0]["state"] == "waiting")
+    runs.answer(run["id"], 1, None)
+    assert runs.wait_idle(10) and seen == [None]
+
+
+def test_answers_only_go_to_the_round_a_run_is_waiting_for(tmp_path):
+    seen = []
+    runs = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "logs")
+    run = runs.submit([3], ["apply", "3"])
+    with pytest.raises(ui.NotWaiting):
+        runs.answer(99, 1, ["Yes"])  # no such run
+    wait_for(lambda: runs.snapshot()[0]["state"] == "waiting")
+    with pytest.raises(ui.NotWaiting):
+        runs.answer(run["id"], 2, ["Yes"])  # not this round
+    runs.answer(run["id"], 1, ["Yes", "No"])
+    assert runs.wait_idle(10)
+    with pytest.raises(ui.NotWaiting):
+        runs.answer(run["id"], 1, ["Again"])  # it's done
+
+
+def test_each_jobs_result_shows_without_server_paths(tmp_path):
+    from job_pipeline import progress
+
+    where = tmp_path / "apps" / "3_Acme" / ".work" / "resume"
+
+    def fails(folder):
+        progress.FileProgress(folder).finished(
+            3, "failed", f"the agent timed out (logs in {where})"
+        )
+
+    runs = ui.Runs(FakeLaunch(1, during=fails), tmp_path / "logs")
+    runs.submit([3], ["apply", "3"])
+    assert runs.wait_idle(10)
+    view = runs.snapshot()[0]
+    assert view["results"]["3"]["state"] == "failed"
+    assert view["results"]["3"]["message"].startswith("the agent timed out")
+    assert server_paths(view, tmp_path) == []
+
+
+def test_a_revision_is_queued_like_a_build_but_is_not_a_packet_for_the_daily_cap(tmp_path):
+    usage = ui.Usage(ai_usage.Ledger(tmp_path / "usage.jsonl"), "a@example.com", daily_jobs=1)
+    runs = ui.Runs(FakeLaunch(), tmp_path / "logs", usage=usage)
+    runs.submit([3], ["apply", "3"])
+    assert runs.wait_idle(10)
+    revision = runs.submit([3], ["revise", "3", "resume"], what="revise")
+    assert revision["what"] == "revise"
+    assert runs.wait_idle(10)
+    with pytest.raises(ui.OverLimit):
+        runs.submit([4], ["apply", "4"])
 
 
 def test_a_job_already_queued_or_running_is_not_queued_again(tmp_path):
@@ -365,7 +490,7 @@ def test_a_run_that_cannot_start_fails_and_logs_the_reason_for_the_server(tmp_pa
     assert runs.wait_idle(10)
     run = runs.snapshot()[0]
     assert run["state"] == "failed" and run["code"] is None
-    assert run["output"] == run["error"] == "couldn't run job-pipeline"
+    assert run["error"] == "couldn't run job-pipeline"
     assert server_paths(run, tmp_path) == []
     assert logged_file(caplog) == str(tmp_path / "bin" / "jp")
 
@@ -1042,6 +1167,10 @@ JOB_ROUTES = [
     ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
+    ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
+    ("GET", "/api/review/4", None),
+    ("GET", "/api/review/4/packet.zip", None),
+    ("POST", "/api/review/revise", {"id": 4, "piece": "resume", "request": "Shorter"}),
     ("GET", "/api/companies", None),
     ("POST", "/api/companies/add", {"name": "Globex"}),
     ("POST", "/api/companies/select", {"name": "Fidelity", "selected": False}),
@@ -1111,12 +1240,12 @@ def tab_button(page: str, tab: str) -> str:
 
 def test_page_opens_on_the_profile_with_the_other_tabs_hidden_and_no_commands_tab(site):
     # A user-facing app: no command reference, and nothing to look at until the profile is set
-    # up, so the page starts on Profile (in the account menu) with Jobs, Runs and Data hidden
-    # until the survey shows them.
+    # up, so the page starts on Profile (in the account menu) with Jobs and Data hidden until
+    # the survey shows them. There is no Runs tab: each job's row shows how its build is going.
     page = call(site, "GET", "/")[2]
     assert 'aria-current="page"' in tab_button(page, "setup")
     assert 'role="menuitem"' in tab_button(page, "setup")
-    assert "hidden" in tab_button(page, "jobs") and "hidden" in tab_button(page, "runs")
+    assert "hidden" in tab_button(page, "jobs") and tab_button(page, "runs") == ""
     assert "hidden" in tab_button(page, "data")
     assert tab_button(page, "commands") == "" and 'id="tab-commands"' not in page
     assert call(site, "GET", "/api/commands")[0] == 404
@@ -1129,9 +1258,9 @@ def test_apply_queues_job_pipeline_apply_for_the_jobs_picked(site):
     args = ["apply", str(site.ids.ml), str(site.ids.fde), "--db", str(site.db_path), "--llm",
             "claude"]  # fmt: skip
     assert site.launch.calls == [args]
+    assert len(site.launch.progress) == 1  # it reports to a folder of its own
     status, _, data = call(site, "GET", "/api/runs")
     assert status == 200 and data["runs"][0]["state"] == "done"
-    assert data["runs"][0]["output"] == f"ran {' '.join(args)}\n"
 
 
 def test_the_apply_and_runs_answers_name_no_server_file(site):
@@ -1659,6 +1788,167 @@ def test_a_job_without_a_packet_has_nothing_to_download(site):
     assert download(site, "abc", "x.docx")[0] == 404
 
 
+# --- answering a run's questions, and reviewing a built packet ---
+
+
+def test_the_page_answers_a_runs_questions(site):
+    seen = []
+    site.launch.during = asking(seen)
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml]})
+    run_id = data["run"]["id"]
+    wait_for(lambda: call(site, "GET", "/api/runs")[2]["runs"][0]["state"] == "waiting")
+    body = {"run": run_id, "ask": 1, "answers": ["Yes", "About 2,000"]}
+    status, _, data = post(site, "/api/runs/answer", body)
+    assert status == 200 and data["run"]["id"] == run_id
+    assert site.ws.runs.wait_idle(10) and seen == [["Yes", "About 2,000"]]
+    status, _, data = post(site, "/api/runs/answer", body)
+    assert status == 409 and "isn't waiting" in data["error"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"run": 1, "ask": 1},
+        {"run": "1", "ask": 1, "answers": []},
+        {"run": 1, "ask": 1, "answers": [3]},
+        {"run": 1, "ask": 1, "answers": ["a"] * 50},
+    ],
+)
+def test_answers_must_be_a_list_of_text_for_a_run_and_round(site, body):
+    assert post(site, "/api/runs/answer", body)[0] == 400
+
+
+def test_skipping_a_runs_questions(site):
+    seen = []
+    site.launch.during = asking(seen)
+    run_id = post(site, "/api/apply", {"ids": [site.ids.ml]})[2]["run"]["id"]
+    wait_for(lambda: call(site, "GET", "/api/runs")[2]["runs"][0]["state"] == "waiting")
+    assert post(site, "/api/runs/answer", {"run": run_id, "ask": 1, "skip": True})[0] == 200
+    assert site.ws.runs.wait_idle(10) and seen == [None]
+
+
+def packet(site, letter=True, answers=True):
+    """The ready job's packet: a resume, a cover letter, essay answers and notes."""
+    from test_apply_build import write_docx
+
+    folder = site.applications / "4_Acme_AI"
+    write_docx(folder / "4_Acme_AI_Resume.docx", ["Jane Doe", "Built agents at Acme."])
+    if letter:
+        write_docx(folder / "4_Acme_AI_Cover_Letter.docx", ["Dear Acme,", "I want to [why]."])
+    if answers:
+        (folder / "answers.md").write_text("## 1. Why Acme?\n\n```text\nAgents.\n```\n",
+                                           encoding="utf-8")  # fmt: skip
+    (folder / "notes.md").write_text(
+        "# AI Engineer at Acme\n\n## Review before you submit\n\n"
+        "- 4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]\n- check the dates\n\n"
+        "## Questions the application asks\n\nNone.\n",
+        encoding="utf-8",
+    )
+    (folder / "job_description.md").write_text("# AI Engineer", encoding="utf-8")
+    return folder
+
+
+def test_the_review_shows_each_piece_of_the_packet_to_read(site):
+    packet(site)
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
+    assert status == 200
+    assert (data["id"], data["title"], data["company"]) == (site.ids.ready, "AI Engineer", "Acme")
+    assert data["url"] == "https://example.com/AI-Engineer"
+    assert data["checks"] == [
+        "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
+        "check the dates",
+    ]
+    assert data["pieces"] == [
+        {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
+         "text": "Jane Doe\nBuilt agents at Acme."},
+        {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
+         "text": "Dear Acme,\nI want to [why]."},
+        {"piece": "answers", "label": "Essay answers", "file": "answers.md",
+         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n"},
+    ]  # fmt: skip
+    assert "notes.md" in data["files"] and "job_description.md" in data["files"]
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_the_review_shows_only_the_pieces_a_packet_has(site):
+    packet(site, letter=False, answers=False)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in data["pieces"]] == ["resume"]
+
+
+def test_a_job_without_a_packet_has_nothing_to_review(site):
+    assert call(site, "GET", f"/api/review/{site.ids.ml}")[0] == 409
+    assert call(site, "GET", "/api/review/999")[0] == 404
+    assert call(site, "GET", "/api/review/abc")[0] == 404
+
+
+def test_the_reviewed_pieces_download_together_as_one_zip(site):
+    import io
+    import zipfile
+
+    packet(site)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", f"/api/review/{site.ids.ready}/packet.zip",
+                 headers={"Host": f"127.0.0.1:{site.port}"})  # fmt: skip
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and resp.getheader("Content-Type") == "application/zip"
+    assert resp.getheader("Content-Disposition") == 'attachment; filename="4_Acme_AI.zip"'
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        assert sorted(z.namelist()) == [
+            "4_Acme_AI_Cover_Letter.docx", "4_Acme_AI_Resume.docx", "answers.md"
+        ]  # fmt: skip
+
+
+def test_the_review_asks_the_ai_to_revise_one_piece(site):
+    packet(site)
+    body = {"id": site.ids.ready, "piece": "letter", "request": "  Warmer opening  "}
+    status, _, data = post(site, "/api/review/revise", body)
+    assert status == 202 and data["run"]["what"] == "revise"
+    assert data["run"]["ids"] == [site.ids.ready]
+    assert site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1] == [
+        "revise",
+        str(site.ids.ready),
+        "letter",
+        "--request=Warmer opening",
+        "--db",
+        str(site.db_path),
+        "--llm",
+        "claude",
+    ]  # fmt: skip  (--request=: a request starting with "-" is still the request)
+
+
+@pytest.mark.parametrize(
+    "body, code",
+    [
+        ({"id": 4, "piece": "photo", "request": "x"}, 400),
+        ({"id": 4, "piece": "resume", "request": "   "}, 400),
+        ({"id": 4, "piece": "resume", "request": "x" * 3000}, 400),
+        ({"id": 4, "piece": "resume"}, 400),
+        ({"piece": "resume", "request": "x"}, 400),
+    ],
+)
+def test_a_revision_needs_a_piece_and_a_request(site, body, code):
+    packet(site)
+    body = {**body, "id": site.ids.ready} if "id" in body else body
+    assert post(site, "/api/review/revise", body)[0] == code
+    assert site.launch.calls == []
+
+
+def test_only_a_piece_the_packet_has_can_be_revised(site):
+    packet(site, letter=False)
+    status, _, data = post(site, "/api/review/revise",
+                           {"id": site.ids.ready, "piece": "letter", "request": "x"})  # fmt: skip
+    assert status == 409 and "no cover letter" in data["error"]
+    status, _, _ = post(site, "/api/review/revise",
+                        {"id": site.ids.ml, "piece": "resume", "request": "x"})  # fmt: skip
+    assert status == 409
+    assert call(site, "POST", "/api/review/revise",
+                {"id": site.ids.ready, "piece": "resume", "request": "x"})[0] == 403  # fmt: skip
+
+
 # --- the account's own data, to take away ---
 
 
@@ -1930,6 +2220,9 @@ def test_an_account_without_ai_cannot_start_an_apply_run(accounts_site):
     b_job = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["jobs"][0]["id"]
     status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/apply",
                               {"ids": [b_job]})  # fmt: skip
+    assert status == 403 and "AI_ALLOWED_EMAILS" in data["error"]
+    status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/review/revise",
+                              {"id": b_job, "piece": "resume", "request": "x"})  # fmt: skip
     assert status == 403 and "AI_ALLOWED_EMAILS" in data["error"]
     assert accounts_site.launch.calls == []
 
@@ -2632,6 +2925,29 @@ def test_an_accounts_runs_on_its_own_key_get_it_and_none_of_the_servers(served, 
     assert args[args.index("--llm") + 1] == "auto"
 
 
+def test_an_accounts_revisions_on_its_own_key_run_claude_too(served, monkeypatch):
+    app, launched = own_key_server(served, monkeypatch, "--llm", "copilot", "--essays")
+    friend = app.workspace_for(FRIEND)
+    folder = folder_of(FRIEND)
+    assert friend.revise_args == [
+        "--db",
+        str(folder / "jobs.db"),
+        "--sources",
+        str(Path("sources.yaml").resolve()),
+        "--llm",
+        "copilot",
+        "--timeout",
+        "30",
+        "--prefs",
+        str(folder / "prefs.yaml"),
+    ]  # fmt: skip  (a build's --essays and --optional-letters don't apply to a revision)
+    friend.credential.save(API_KEY)
+    friend.runs.submit([1], ["revise", "1", "resume", "--request", "x", *friend.revise_args])
+    assert friend.runs.wait_idle(10)
+    args, environ = launched[-1]
+    assert args[args.index("--llm") + 1] == "claude" and environ["ANTHROPIC_API_KEY"] == API_KEY
+
+
 def test_an_account_without_a_key_or_the_servers_ai_scans_without_ai(served, monkeypatch):
     app, launched = own_key_server(served, monkeypatch)
     friend = app.workspace_for(FRIEND)
@@ -3127,7 +3443,7 @@ def shown_tabs(page) -> list[str]:
 def test_only_the_profile_shows_until_it_is_set_up(unfinished, browser):
     page = open_page(browser, unfinished)
     assert shown_tabs(page) == ["tab-setup"]
-    assert page.is_hidden("#tab-btn-jobs") and page.is_hidden("#tab-btn-runs")
+    assert page.is_hidden("#tab-btn-jobs") and page.locator("#tab-btn-runs").count() == 0
     assert page.is_hidden("#account-menu")
     page.click("#account-button")
     assert page.is_visible("#signed-in-email") and page.is_visible("#menu-profile")
@@ -3163,8 +3479,8 @@ def test_the_profile_picture_menu_opens_profile_data_and_signs_out(site, browser
     assert page.is_hidden("#account-menu")
     assert page.evaluate("() => document.activeElement.id") == "account-button"
     page.click("#account-button")
-    page.click("#tab-btn-runs")  # clicking elsewhere closes the menu
-    assert page.is_hidden("#account-menu") and shown_tabs(page) == ["tab-runs"]
+    page.click("#tab-btn-companies")  # clicking elsewhere closes the menu
+    assert page.is_hidden("#account-menu") and shown_tabs(page) == ["tab-companies"]
 
 
 def test_the_page_asks_for_no_jobs_or_runs_until_the_profile_is_set_up(unfinished, browser):
@@ -3190,7 +3506,7 @@ def test_finishing_the_profile_unlocks_the_other_tabs(unfinished, browser):
     assert page.is_hidden("#tab-btn-jobs")
     page.click("#survey-next")  # the last question: Finish
     page.wait_for_selector("text=Your profile")
-    assert page.is_visible("#tab-btn-jobs") and page.is_visible("#tab-btn-runs")
+    assert page.is_visible("#tab-btn-jobs")
     page.click("#account-button")
     assert page.is_visible("#menu-data")
     page.keyboard.press("Escape")
@@ -3198,8 +3514,6 @@ def test_finishing_the_profile_unlocks_the_other_tabs(unfinished, browser):
     assert page.is_hidden("#survey-back") and page.is_hidden("#survey-progress")
     page.click("text=Go to Jobs")
     assert shown_tabs(page) == ["tab-jobs"]
-    page.click("#tab-btn-runs")
-    assert shown_tabs(page) == ["tab-runs"]
 
 
 def test_a_set_up_profile_opens_on_jobs_with_every_tab_open(site, browser):
@@ -3207,7 +3521,7 @@ def test_a_set_up_profile_opens_on_jobs_with_every_tab_open(site, browser):
     page = open_page(browser, site)
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
     assert shown_tabs(page) == ["tab-jobs"]
-    assert page.is_visible("#tab-btn-jobs") and page.is_visible("#tab-btn-runs")
+    assert page.is_visible("#tab-btn-jobs")
 
 
 def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_jobs(
@@ -3523,6 +3837,8 @@ def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browse
     page.once("dialog", lambda d: d.accept())
     page.click("#apply-selected")
     page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge")
+    words = {page.inner_text(f"#grid tr[data-id='{i}'] .badge") for i in (ids.ml, ids.fde)}
+    assert words <= {"Queued", "Starting…"}  # FakeLaunch reports no step: the row says so
     in_rank = [str(i) for i in ranked_ids(site) if i in (ids.ml, ids.fde)]
     tail = ["--db", str(site.db_path), "--llm", "claude"]
     wait_for(lambda: site.launch.calls)  # the run starts in its own thread
@@ -3530,13 +3846,51 @@ def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browse
     assert page.is_disabled("#apply-selected")  # the picked jobs are building
     site.launch.release.set()
     page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge", state="detached", timeout=10000)
-    page.click("#tab-btn-runs")
-    assert "Done" in page.inner_text("#run-list .run")
-    page.click("#tab-btn-jobs")
     page.once("dialog", lambda d: d.accept())
     page.click(f"#grid tr[data-id='{ids.fde2}'] button.apply")  # one row's own Apply
     wait_for(lambda: len(site.launch.calls) == 2)
     assert site.launch.calls[-1] == ["apply", str(ids.fde2), *tail]
+
+
+def test_a_run_that_asks_waits_for_your_answers_in_a_dialog(site, browser):
+    seen = []
+    site.launch.during = asking(seen, job=site.ids.ml)
+    page = jobs_page(site, browser)
+    page.once("dialog", lambda d: d.accept())
+    page.click(f"#grid tr[data-id='{site.ids.ml}'] button.apply")
+    button = f"#grid tr[data-id='{site.ids.ml}'] button.answer"
+    page.wait_for_selector(button, timeout=30000)  # the page polls every 2 s; slow under load
+    assert page.is_hidden("#questions-dialog")  # it waits for you to press the button
+    page.click(button)
+    page.wait_for_selector("#questions-dialog", state="visible")
+    assert "questions about your resume" in page.inner_text("#questions-title")
+    assert "Did you lead it?" in page.inner_text("#questions-list")
+    page.fill("#question-0", "Yes, four of us")
+    page.click("#questions-send")
+    page.wait_for_selector("#questions-dialog", state="hidden")
+    assert site.ws.runs.wait_idle(30)
+    assert seen == [["Yes, four of us", ""]]
+
+
+def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, browser):
+    packet(site)
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-dialog", state="visible")
+    assert "Built agents at Acme." in page.inner_text("#review-preview")
+    assert "check the dates" in page.inner_text("#review-checks")
+    href = page.get_attribute("#review-zip", "href")
+    assert href == f"/api/review/{site.ids.ready}/packet.zip"
+    page.click("#review-tabs button[data-piece='letter']")
+    assert "Dear Acme," in page.inner_text("#review-preview")
+    page.fill("#review-request", "Warmer opening")
+    page.click("#review-revise")
+    wait_for(lambda: site.launch.calls)
+    assert site.launch.calls[-1][:4] == [
+        "revise", str(site.ids.ready), "letter", "--request=Warmer opening"
+    ]  # fmt: skip
+    page.click("#review-done")
+    page.wait_for_selector("#review-dialog", state="hidden")
 
 
 def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
