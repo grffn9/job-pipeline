@@ -43,6 +43,7 @@ from . import (
     docx_page,
     edits,
     from_survey,
+    location,
     pages,
     progress,
     rank,
@@ -57,15 +58,41 @@ from .company_book import CompanyBook
 from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase, norm
 from .llm import LLMError
 from .models import STATUSES, Job
-from .prefs import Prefs, PrefsError
+from .prefs import Prefs, PrefsError, workplace_key
 from .previews import Previews
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
-# The spreadsheet's columns, in order: a row's key, its header and, for a field the person may
-# correct or track, how its cell is edited (edits.spec; status has its own picker).
+# What a column's "?" explains, for the scores that aren't plain from their name.
+HELP = {
+    "culture": (
+        "What the AI read about the team and its culture in the posting. Good signs: a real "
+        "onboarding plan or mentorship, how the team works together, a sustainable pace, "
+        "inclusion backed by specifics. Warning signs: “work hard, play hard”, "
+        "“like a family”, always on call, long hours or constant pressure. Ordinary: "
+        "mixed, or nothing that stands out. Blank: the posting says nothing about its team."
+    ),
+    "growth": (
+        "How many kinds of career-growth support the posting lists, 0 to 4, one point each: "
+        "mentorship for you, a learning or conference budget (or tuition help), a new-grad, "
+        "rotational or apprenticeship program, and a career ladder or promotion path. "
+        "Blank: it lists none, which usually means it doesn't say."
+    ),
+    "balance": (
+        "How the posting leans on work-life balance: +1 for each sign for it (flexible hours, "
+        "no on-call, a four-day week, stated core hours) and −1 for each sign against it "
+        "(an on-call rotation, required travel, “fast-paced”, long hours or weekend "
+        "work). Blank: the posting says nothing either way, or as much each way. Remote or "
+        "hybrid work counts under Location, not here."
+    ),
+}
+# The spreadsheet's columns, in order: a row's key, its header, for a field the person may
+# correct or track how its cell is edited (edits.spec; status has its own picker), and for a
+# score that needs it what its "?" explains (HELP).
 COLUMNS = [
-    {"key": key, "label": label} | ({"edit": spec} if (spec := edits.spec(key)) else {})
+    {"key": key, "label": label}
+    | ({"edit": spec} if (spec := edits.spec(key)) else {})
+    | ({"help": HELP[key]} if key in HELP else {})
     for key, label in (
         ("rank", "Rank"),
         ("id", "ID"),
@@ -74,7 +101,7 @@ COLUMNS = [
         ("title", "Position"),
         ("title_fit", "Title fit"),
         ("company", "Company"),
-        ("where", "Where"),
+        ("where", "Location"),
         ("pay", "Pay"),
         ("effort", "Effort"),
         ("benefits", "Benefits"),
@@ -83,18 +110,12 @@ COLUMNS = [
         ("mission", "Mission"),
         ("balance", "Balance"),
         ("stability", "Job security"),
-        ("workplace", "Workplace"),
         ("clearance", "Clearance"),
         ("deadline", "Deadline"),
         ("materials", "Materials"),
-        ("essays", "Essays"),
         ("form_read", "Form read"),
         ("level", "Level"),
-        ("locations", "Locations"),
-        ("countries", "Countries"),
         ("url", "Link"),
-        ("similar_to", "Similar to"),
-        ("filtered", "Filtered out"),
         ("packet", "Packet"),
         ("ai_rule", "AI rule"),
         ("submitted", "Submitted"),
@@ -105,24 +126,27 @@ COLUMNS = [
         ("source", "Source"),
         ("job_id", "Board job ID"),
         ("scan_date", "Found"),
-        ("reason", "Classifier reason"),
-        ("variants", "Variants"),
     )
 ]
-# Duplicate-check keys and which fields were corrected by hand: bookkeeping, not properties.
-_INTERNAL = ("title_key", "company_key", "edited")
+# Stored properties the page doesn't show: the duplicate-check keys, which fields were corrected
+# by hand, how the row got here, the classifier's old reasons, and the places and ways of
+# working that the Location column sums up.
+_INTERNAL = (
+    "title_key", "company_key", "edited", "entered", "reason", "variants", "locations",
+    "countries", "workplace",
+)  # fmt: skip
 
 
 def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     """rows (as JobDB.list gives them) in the prefs' rank order, as `list` shows them, each
-    with every stored property plus: its rank, where (place and tier, and where_sort), pay as
+    with every stored property plus: its rank, where (the best place with its tier and how the
+    job is worked, and how many other places it lists; where_all names them; where_sort), pay as
     text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
     score, None for no signal), stability as text (and stability_sort, -1 stable or 1 temporary,
     None for no signal), the prefs job title it fits (title_fit, "" for none, and
-    title_fit_sort, 1 for the most wanted, None for none), the better job it is similar_to, why
-    the prefs filter it out ("" when they keep it), and whether it can be applied or opened."""
+    title_fit_sort, 1 for the most wanted, None for none), why the prefs filter it out (""
+    when they keep it), and whether it can be applied or opened."""
     ranked = rank.rank_rows(rows, prefs)
-    similar = rank.similar_to(ranked)
     out = []
     for n, row in enumerate(ranked, start=1):
         summary = rank.summary(row, prefs)
@@ -130,9 +154,11 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
         rec = {k: v for k, v in row.items() if k not in _INTERNAL}
         pay = _pay(row.get("pay"))
         usd = pay is not None and str(pay.currency).upper() == "USD"
+        where, where_all = _where(row, summary["where"], verdict)
         rec |= {
             "rank": n,
-            "where": summary["where"],
+            "where": where,
+            "where_all": where_all,
             "where_sort": verdict.sort,  # lower suits you better, as the location rank key
             "pay": pay_text(pay),
             "pay_sort": pay.annual_min if usd and math.isfinite(pay.annual_min) else None,
@@ -145,13 +171,31 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "title_fit_sort": prefs.titles.index(summary["title_fit"]) + 1
             if summary["title_fit"]
             else None,
-            "similar_to": similar.get(row["id"]),
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",
             "can_open": packet_folder(row, applications) is not None,
         }
         out.append(rec)
     return out
+
+
+WORKPLACE_LABELS = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site"}
+
+
+def _where(row: dict, place: str, verdict: location.Verdict) -> tuple[str, str]:
+    """The Location column, short and in full: the place that suits you best (its commute tier
+    in brackets) and how that posting is worked, or why your prefs rule the job out, then how
+    many other places the job lists, or in full which they are."""
+    places = rank.places(row)
+    worked = dict(places).get(verdict.best, str(row.get("workplace") or ""))
+    parts = [place]
+    mode = workplace_key(worked)
+    if verdict.keep and mode and mode != workplace_key(place):  # a drop reason says it
+        parts.append(WORKPLACE_LABELS[mode])
+    others = [p for p, _ in places if p != verdict.best]
+    short = " · ".join(parts + ([f"+{len(others)} more"] if others else []))
+    full = " · ".join(parts + (["also " + "; ".join(others)] if others else []))
+    return short, full
 
 
 def _pay(data) -> Pay | None:
@@ -2139,20 +2183,22 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True}
 
     def _add_manual(self, body) -> dict:
-        """Add a job manually from the UI: title + company required, url and notes optional."""
+        """Add a job manually from the UI: title + company required, url, how you learned of
+        it (learned_via) and notes optional."""
         if not isinstance(body, dict):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
         title = str(body.get("title") or "").strip()
         company = str(body.get("company") or "").strip()
         url = str(body.get("url") or "").strip()
         notes = str(body.get("notes") or "").strip()
+        learned_via = str(body.get("learned_via") or "").strip()
         if not title or not company:
             raise _Refused(HTTPStatus.BAD_REQUEST, "title and company are required")
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
             with ws.open_db(create=True) as db:
-                job_id, added = db.add_manual(job, date.today().isoformat())
+                job_id, added = db.add_manual(job, date.today().isoformat(), learned_via)
                 if notes:
                     db.update(job_id, notes=notes)
                 row = db.get(job_id)

@@ -8,7 +8,7 @@ const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttri
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order you put them
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance", "essays", "similar_to"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 // A column the person edits in place has an edit spec from the server ({kind: text | date |
 // int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
@@ -30,7 +30,7 @@ const state = {
   sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
   query: "",
   statusFilter: new Set(),
-  hideFiltered: false,
+  showFiltered: false, // jobs your prefs rule out stay hidden unless you ask for them
   hidden: loadHidden(),
   dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
@@ -206,32 +206,21 @@ function plural(n, one, many = one + "s") {
 
 // --- cell values ---
 
-function variantText(v, withLink) {
-  const parts = [v.title, v.location];
-  if (withLink) parts.push(v.url);
-  return parts.filter(Boolean).join(" — ") || v.url || "";
-}
-
 function display(job, key, full = false) {
   const v = job[key];
   switch (key) {
-    case "locations":
-    case "countries":
-      return (v || []).join("; ");
-    case "variants":
-      return (v || []).map((x) => variantText(x, full)).join("; ");
+    case "where": // full: every other place it lists, not just how many
+      return (full && job.where_all) || v || "";
+    case "materials": // the required essays too, counted from the form or typed in by hand
+      return job.essays > 0 ? `${v}, ${plural(job.essays, "essay")}` : v || "";
     case "form_read":
       return v ? "Yes" : "No";
-    case "essays": // counted from the form, or typed in by hand
-      return job.form_read || v ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
     case "growth": // kinds of career-growth signal it lists; blank when it lists none
     case "mission": // fit with the person's causes, 1-5; blank when there is no signal
       return v ? String(v) : "";
     case "balance": // signals for minus against work-life balance; blank when there are none
       return v > 0 ? `+${v}` : v ? String(v) : "";
-    case "similar_to":
-      return v ? `#${v}` : "";
   }
   if (v === null || v === undefined) return "";
   if (typeof v === "object") return JSON.stringify(v);
@@ -241,7 +230,6 @@ function display(job, key, full = false) {
 function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
-  if (key === "essays") return job.form_read || job.essays ? job.essays : null;
   if (["benefits", "growth", "mission"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
@@ -403,7 +391,7 @@ function visibleJobs() {
   let rows = state.jobs.filter(
     (j) =>
       (state.statusFilter.size === 0 || state.statusFilter.has(j.status)) &&
-      (!state.hideFiltered || !j.filtered) &&
+      (state.showFiltered || !j.filtered) &&
       (!q || state.columns.some((c) => display(j, c.key, true).toLowerCase().includes(q))),
   );
   return state.sort ? [...rows].sort(compare) : inYourOrder(rows);
@@ -455,8 +443,17 @@ function renderGrid() {
   }
   if (open) keepEditor(open, caret);
   renderChips();
+  renderFilteredToggle();
   renderStatus();
   showCell();
+}
+
+// Jobs your prefs rule out (prefs changed since they were found, or added by hand) are kept,
+// so changing the prefs back brings them back, but they stay hidden unless you ask for them.
+function renderFilteredToggle() {
+  const n = state.jobs.filter((j) => j.filtered).length;
+  $("#show-filtered-toggle").hidden = n === 0;
+  $("#show-filtered-text").textContent = `Show ${plural(n, "job")} your preferences rule out`;
 }
 
 // A redraw (a finished scan, run or pull reloads the table at any time) puts the open cell
@@ -544,8 +541,50 @@ function headerCell(col) {
       text: col.label + arrow,
       onclick: () => cycleSort(col.key),
     }),
+    col.help ? helpButton(col) : null,
   );
   return th;
+}
+
+// A column's "?": its explanation in a popup under it (and as its tooltip).
+function helpButton(col) {
+  return el("button", {
+    type: "button",
+    class: "col-help",
+    "aria-label": `What ${col.label} means`,
+    "aria-expanded": "false",
+    title: col.help,
+    text: "?",
+    onclick: (e) => {
+      e.stopPropagation();
+      toggleHelp(e.currentTarget, col);
+    },
+  });
+}
+
+function toggleHelp(button, col) {
+  const pop = $("#col-help");
+  const open = !pop.hidden && pop.dataset.key === col.key;
+  closeHelp();
+  if (open) return;
+  $("#col-help-title").textContent = col.label;
+  $("#col-help-text").textContent = col.help;
+  pop.dataset.key = col.key;
+  pop.hidden = false;
+  const box = button.getBoundingClientRect();
+  const left = Math.max(8, Math.min(box.left, window.innerWidth - pop.offsetWidth - 8));
+  pop.style.left = `${left + window.scrollX}px`;
+  pop.style.top = `${box.bottom + window.scrollY + 4}px`;
+  button.setAttribute("aria-expanded", "true");
+}
+
+function closeHelp() {
+  const pop = $("#col-help");
+  if (pop.hidden) return;
+  pop.hidden = true;
+  for (const b of document.querySelectorAll(".col-help[aria-expanded=true]")) {
+    b.setAttribute("aria-expanded", "false");
+  }
 }
 
 function cycleSort(key) {
@@ -556,9 +595,8 @@ function cycleSort(key) {
 }
 
 function rowFor(job, i, cols) {
-  const classes = [job.filtered ? "dim" : "", job.similar_to ? "similar" : ""].filter(Boolean);
-  const tr = el("tr", { class: classes.join(" ") || undefined, "data-id": job.id });
-  if (job.filtered) tr.title = `Filtered out by your prefs: ${job.filtered}`;
+  const tr = el("tr", { class: job.filtered ? "dim" : undefined, "data-id": job.id });
+  if (job.filtered) tr.title = `Ruled out by your preferences: ${job.filtered}`;
   const box = el("input", {
     type: "checkbox",
     "data-id": job.id,
@@ -1744,6 +1782,7 @@ async function addJob(event) {
       company: $("#add-company").value,
       title: $("#add-title").value,
       url: $("#add-url").value,
+      learned_via: $("#add-learned-via").value,
       notes: $("#add-notes").value,
     });
     closeAddJobDialog();
@@ -2279,10 +2318,17 @@ function wire() {
       renderGrid();
     }, 120);
   });
-  $("#hide-filtered").addEventListener("change", (e) => {
-    state.hideFiltered = e.target.checked;
+  $("#show-filtered").addEventListener("change", (e) => {
+    state.showFiltered = e.target.checked;
     renderGrid();
   });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#col-help")) closeHelp();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeHelp();
+  });
+  $("#grid-wrap").addEventListener("scroll", closeHelp);
   $("#refresh").addEventListener("click", () => {
     loadJobs();
     refreshRuns().catch(() => {});

@@ -635,7 +635,7 @@ def test_index_html_shows_the_toast_in_the_top_layer():
 
 # --- editing what you track, and correcting what a scan got wrong, in the table ---
 
-EDIT_KEYS = ("company", "status", "submitted", "notes", "title", "workplace", "materials",
+EDIT_KEYS = ("company", "status", "submitted", "notes", "title", "clearance", "materials",
              "effort", "job_id")  # fmt: skip
 TRACKING = [c for c in ui.COLUMNS if c["key"] in EDIT_KEYS]  # as the server sends them
 
@@ -734,20 +734,20 @@ def test_a_title_a_scan_got_wrong_is_corrected_and_the_table_reranked():
 
 def test_a_choice_is_picked_from_a_dropdown():
     shown = run_page(
-        edit_views([job(12, workplace="")], saved(workplace="hybrid")),
-        actions=[{"choose": "workplace", "id": 12, "value": "hybrid"}],
+        edit_views([job(12, clearance="")], saved(clearance="obtainable")),
+        actions=[{"choose": "clearance", "id": 12, "value": "obtainable"}],
     )
     assert shown["noEditor"] == []
-    assert updates(shown) == [{"id": 12, "workplace": "hybrid"}]
+    assert updates(shown) == [{"id": 12, "clearance": "obtainable"}]
 
 
 def test_escape_leaves_a_dropdown_without_saving():
     shown = run_page(
-        edit_views([job(12, workplace="remote")]),
-        actions=[{"choose": "workplace", "id": 12, "value": "onsite", "press": "Escape"}],
+        edit_views([job(12, clearance="active")]),
+        actions=[{"choose": "clearance", "id": 12, "value": "obtainable", "press": "Escape"}],
     )
     assert updates(shown) == []
-    assert "remote" in shown["text"]
+    assert "active" in shown["text"]
 
 
 def test_materials_are_a_multi_select_with_an_optional_flag():
@@ -1441,9 +1441,7 @@ def test_moving_a_row_while_sorted_keeps_the_sorted_order_as_yours():
 
 def test_moving_a_row_among_the_shown_ones_keeps_the_hidden_ones_in_place():
     jobs = [job(1), job(2, filtered="outside your countries"), job(3), job(4)]
-    shown = run_page(
-        views(jobs), actions=[{"check": "hide-filtered"}, {"dragRow": 4, "onto": 1, "half": "top"}]
-    )
+    shown = run_page(views(jobs), actions=[{"dragRow": 4, "onto": 1, "half": "top"}])
     assert shown["rows"] == [4, 1, 3]
     assert orders(shown) == [[4, 1, 2, 3]]
 

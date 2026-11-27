@@ -321,8 +321,8 @@ def test_import_keeps_conflicting_values_in_notes(tmp_path):
         db.add([Job("Acme", "FDE", "https://acme/1")], "2026-11-14")
         assert import_xlsx(path, db, delete=True).deleted is True
         (rec,) = db.list()
-    assert rec["learned_via"] == "Company careers site"
-    assert "How did you learn about this position?: Handshake" in rec["notes"]
+    assert rec["learned_via"] == "Handshake"  # your answer replaces the scan's own label
+    assert "How did you learn about this position?" not in (rec["notes"] or "")
 
 
 def test_import_keeps_identical_workbook_rows_as_separate_applications(tmp_path):
