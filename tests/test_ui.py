@@ -721,8 +721,9 @@ def test_company_rows_count_each_companys_jobs_and_keep_the_lists_order():
         [job_row("acme  ai"), job_row("Acme AI", "applied", "2026-11-20"), job_row("Other")],
         {},
     )
-    assert [r["name"] for r in rows] == ["Zeta", "Acme AI"]
+    assert [r["name"] for r in rows] == ["Zeta", "Acme AI", "Other"]
     acme = by_name(rows)["Acme AI"]
+    assert acme["listed"] is True and by_name(rows)["Other"]["listed"] is False
     assert (acme["jobs"], acme["new_jobs"], acme["last_found"]) == (2, 1, "2026-11-20")
     assert by_name(rows)["Zeta"]["jobs"] == 0 and by_name(rows)["Zeta"]["last_found"] is None
 
@@ -769,6 +770,22 @@ def test_company_rows_carry_the_notes_and_what_the_survey_has():
     assert acme["notes"] == "met them" and acme["why"] == "robots"
     assert (acme["type"], acme["custom"]) == ("startup", True)
     assert acme["careers"] == "https://acme.ai/jobs"
+
+
+def test_company_rows_list_stored_jobs_companies_that_are_not_on_the_list():
+    rows = ui.company_rows(
+        [company("Listed")],
+        {"zed": {"notes": "cold", "scan": None}},
+        [job_row("Zed"), job_row("zed", "applied", "2026-11-20"), job_row("Alpha"), job_row("")],
+        {},
+    )
+    assert [(r["name"], r["listed"]) for r in rows] == [
+        ("Listed", True), ("Alpha", False), ("Zed", False),
+    ]  # fmt: skip
+    zed = by_name(rows)["Zed"]
+    assert (zed["status"], zed["selected"]) == ("unlisted", False)
+    assert (zed["jobs"], zed["new_jobs"]) == (2, 1)
+    assert zed["notes"] == "cold" and zed["last_found"] == "2026-11-20"
 
 
 def clock_at(text: str):
@@ -1137,12 +1154,44 @@ def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
     post(site, "/api/companies/notes", {"name": "Acme", "notes": "x"})
     status, _, data = post(site, "/api/companies/remove", {"name": "acme"})
     assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
-    assert list(by_name(data["companies"])) == ["Zeta"]
+    assert [(c["name"], c["listed"]) for c in data["companies"]] == [
+        ("Zeta", True),
+        ("Acme", False),
+    ]
     with JobDB(site.db_path) as db:
         acme = [r for r in db.list() if r["company"] == "Acme"]
     assert len(acme) == 3 and all(r["status"] != "new" for r in acme)
     list_companies(site, company("Zeta"), company("Acme"))  # listed again: no old notes
     assert companies_of(site)["Acme"]["notes"] == ""
+
+
+def test_a_company_only_in_stored_jobs_can_take_notes_be_added_or_be_removed(site):
+    with JobDB(site.db_path) as db:
+        insert(db, title="Solo Role", company="Solo")
+    list_companies(site, company("Zeta"))
+    got = companies_of(site)
+    assert (got["Acme"]["listed"], got["Acme"]["status"], got["Acme"]["jobs"]) == (
+        False, "unlisted", 4,
+    )  # fmt: skip
+    assert (got["Solo"]["listed"], got["Solo"]["jobs"]) == (False, 1)
+    status, _, data = post(site, "/api/companies/notes", {"name": "acme", "notes": "ask Sam"})
+    assert status == 200 and by_name(data["companies"])["Acme"]["notes"] == "ask Sam"
+    assert post(site, "/api/companies/select", {"name": "Acme", "selected": False})[0] == 404
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 404
+    status, _, data = post(site, "/api/companies/add", {"name": "Acme"})
+    assert status == 201 and data["added"]
+    acme = by_name(data["companies"])["Acme"]
+    assert (acme["listed"], acme["selected"], acme["notes"]) == (True, True, "ask Sam")
+    list_companies(site, company("Zeta"))  # Acme is unlisted again, and Zeta is the only listed one
+    status, _, data = post(site, "/api/companies/remove", {"name": "Acme"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
+    assert by_name(data["companies"])["Acme"]["notes"] == ""
+    assert by_name(data["companies"])["Acme"]["listed"] is False
+    status, _, data = post(site, "/api/companies/remove", {"name": "Solo"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 0)
+    assert "Solo" not in by_name(data["companies"])
+    assert post(site, "/api/companies/notes", {"name": "Nowhere", "notes": "x"})[0] == 404
+    assert post(site, "/api/companies/remove", {"name": "Nowhere"})[0] == 404
 
 
 def test_removing_the_last_checked_company_is_refused_and_keeps_its_jobs(site):

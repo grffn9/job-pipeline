@@ -253,7 +253,9 @@ The page has three tabs:
   notes, **Add company** (it is ticked and scanned, its job board found first when none is on
   file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
   haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
-  applied to or moved on stay. The list is the same one the Profile's Companies question edits.
+  applied to or moved on stay. Companies that only appear in your stored jobs (added by hand,
+  imported, or scanned from the command line) follow at the bottom as "Not on your list", where
+  you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
 
 When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. The **Scan selected companies** button runs them again.
