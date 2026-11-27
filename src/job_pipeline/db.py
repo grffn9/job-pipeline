@@ -19,7 +19,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, Job
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
 SOURCE_LABEL = "AI job search"
@@ -107,6 +107,10 @@ V13_COLUMNS = {"edited": "TEXT NOT NULL DEFAULT '[]'"}
 # Column added in version 14: how the row got here (ENTERED_SCAN, ENTERED_MANUAL, or "" for an
 # Excel import), which learned_via said until it became a field you edit.
 V14_COLUMNS = {"entered": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 15: the day (YYYY-MM-DD) the person removed the job ("" = not
+# removed). A removed job's row stays, so a scan that finds it again (find) leaves it out
+# (add), and list() skips it.
+V15_COLUMNS = {"removed": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -121,6 +125,7 @@ ADDED_COLUMNS = {  # in the order added
     **V12_COLUMNS,
     **V13_COLUMNS,
     **V14_COLUMNS,
+    **V15_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay", "edited"}  # stored as JSON text
 
@@ -221,6 +226,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
     rec["entered"] = rec.get("entered") or ""
+    rec["removed"] = rec.get("removed") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
 
@@ -249,6 +255,13 @@ def _count(value) -> int:
 class AddResult:
     added: int = 0
     updated: list[int] = field(default_factory=list)  # ids of existing rows that changed
+    removed: int = 0  # postings left out because the person removed their job
+
+
+def started(rec: dict) -> bool:
+    """Whether the person has started on the job: moved its status on from "new" (built,
+    applied, interviewing, or a status of their own) or had its packet built."""
+    return (rec.get("status") or "new") != "new" or bool(rec.get("packet"))
 
 
 def _variant(v: dict) -> dict:
@@ -324,11 +337,13 @@ def _merge(cur: dict, job: Job) -> dict:
         scanned |= {"workplace": job.workplace, "countries": list(job.countries)}
     changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
     own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
-    if job.form_read and own_posting and not cur.get("form_read"):
+    if job.form_read and own_posting and not cur.get("form_read") and not started(cur):
         # The form is what the board actually asks for: it replaces materials this scanner
         # guessed from the description, never ones typed in. Only the row's own posting
         # counts: find() also matches other postings by title, and their forms may differ.
-        # Excel log rows (entered "") keep theirs, and so do rows added by hand.
+        # Excel log rows (entered "") keep theirs, and so do rows added by hand. A job you have
+        # started on keeps them too: its packet was built for them, and a scan never replaces
+        # anything on it (it may still add a posting or fill in what the row lacks).
         changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
         if cur.get("entered") == ENTERED_SCAN:
             changes["materials"] = ", ".join(job.materials or ["Resume"])
@@ -606,12 +621,18 @@ class JobDB:
     def add(self, jobs: list[Job], scan_date: str) -> AddResult:
         """Insert jobs not already in the log and fold the rest into their rows (see _merge).
 
-        Returns how many rows were added and the ids of existing rows that changed.
+        A posting whose row the person removed is left out: removed jobs never come back.
+
+        Returns how many rows were added, the ids of existing rows that changed, and how many
+        postings were left out as removed.
         """
         result = AddResult()
         with self.write():
             for job in jobs:
                 cur = self.find(job)
+                if cur is not None and cur["removed"]:
+                    result.removed += 1
+                    continue
                 if cur is not None:
                     if changes := _merge(cur, job):
                         self.set_fields(cur["id"], **changes)
@@ -625,9 +646,13 @@ class JobDB:
     def add_manual(self, job: Job, entered: str, learned_via: str = "") -> tuple[int, bool]:
         """Save a job entered by hand unless it is already there (see find_exact), in one
         transaction, with how you learned of it. Returns its id and whether it was added; an
-        existing row is not changed."""
+        existing row is not changed, except that one you removed is put back (and counts as
+        added): entering it by hand means you want it after all."""
         with self.write():
             cur = self.find_exact(job.url, job.company, job.title)
+            if cur is not None and cur["removed"]:
+                self.set_fields(cur["id"], removed="")
+                return cur["id"], True
             if cur is not None:
                 return cur["id"], False
             source = job.source or MANUAL_SOURCE
@@ -738,15 +763,34 @@ class JobDB:
 
     def remove_company(self, company: str) -> tuple[int, int]:
         """Delete a company's jobs that are still untouched: new, with no packet. Jobs you have
-        moved on (built, applied, interviewing...) stay, as the record of your applications.
-        The company matches ignoring case and spacing. Returns (deleted, kept)."""
+        moved on (built, applied, interviewing...) stay, as the record of your applications,
+        and so do the ones you removed (uncounted), so adding the company again doesn't bring
+        them back. The company matches ignoring case and spacing. Returns (deleted, kept)."""
         key = norm(company)
-        untouched = "company_key = ? AND status = 'new' AND packet = ''"
+        untouched = "company_key = ? AND status = 'new' AND packet = '' AND removed = ''"
         with self.write():
             deleted = self.conn.execute(f"DELETE FROM jobs WHERE {untouched}", (key,)).rowcount
-            q = "SELECT COUNT(*) FROM jobs WHERE company_key = ?"
+            q = "SELECT COUNT(*) FROM jobs WHERE company_key = ? AND removed = ''"
             kept = self.conn.execute(q, (key,)).fetchone()[0]
         return deleted, kept
+
+    def remove(self, job_id: int, today: str) -> None:
+        """Remove one job: it leaves list() (and so the ui's table and exports) and gives up
+        its place in your order, while its row stays as the record that you removed it, so a
+        scan that finds it again leaves it out (add). today (YYYY-MM-DD) is kept as when;
+        removing it again keeps the first date. JobNotFound if there is no such job."""
+        with self.write():
+            self.get(job_id)
+            self.conn.execute(
+                "UPDATE jobs SET removed = ?, position = 0 WHERE id = ? AND removed = ''",
+                (today, job_id),
+            )
+
+    def restore(self, job_id: int) -> None:
+        """Put a removed job back as it was (unplaced in your order). JobNotFound if there is
+        no such job."""
+        with self.write():
+            self.set_fields(job_id, removed="")
 
     def set_ai_rule(self, job_id: int, rule: str) -> None:
         """Record the rule on applicants using AI that apply found in one job's posting, on one
@@ -791,13 +835,19 @@ class JobDB:
         return _decode(row)
 
     def list(
-        self, company: str | None = None, category: str | None = None, status: str | None = None
+        self,
+        company: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        removed: bool = False,
     ) -> list[dict]:
-        """Jobs FDE-first (category priority), then by company and title.
+        """Jobs FDE-first (category priority), then by company and title: the ones you haven't
+        removed, or with removed=True only the ones you have.
 
         company and category match case-insensitively anywhere in the value; status exactly.
         """
         rows = [_decode(r) for r in self.conn.execute("SELECT * FROM jobs")]
+        rows = [r for r in rows if bool(r["removed"]) == removed]
         if company:
             rows = [r for r in rows if norm(company) in r["company_key"]]
         if category:
