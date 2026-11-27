@@ -43,7 +43,7 @@ TEXT_LIMIT = 4000  # characters in a free-text answer
 FIELD_LIMIT = 200  # characters in a one-line field
 COMPANY_LIMIT = 200  # companies on the list, picked or not
 UPLOAD_LIMIT = 10 * 1024 * 1024  # bytes in one uploaded template
-LETTER_DRAFT = "cover_letter.docx"  # the template drafted when the person skipped the upload
+LETTER_DRAFT = "cover_letter.docx"  # a style guide an earlier build drafted for a skipped upload
 LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a packet's resume/
 # Why a packet can't be built from the survey: apply prints it, and the ui's Runs show it.
 NO_SOURCES = (
@@ -1225,7 +1225,7 @@ class Onboarding:
         return path if path.is_file() else None
 
     def _letter(self, answers: dict) -> Path | None:
-        """The cover letter template: the person's upload, else the one drafted for them."""
+        """The cover letter style guide: the person's upload, else one drafted for them earlier."""
         saved = answers.get("cover_letter")
         if isinstance(saved, dict) and isinstance(saved.get("file"), str):
             path = self.folder / saved["file"]
@@ -1235,22 +1235,12 @@ class Onboarding:
             return None
         return path if path.is_file() else None
 
-    def needs_letter_draft(self) -> bool:
-        """Whether the person skipped the cover letter (write one for me) and none is drafted
-        yet: the next packet that needs a letter drafts the template first."""
+    def letter_drafted(self) -> bool:
+        """Whether the person skipped the cover letter and an earlier build left a drafted one
+        in its place (new builds draft none: a skipped letter uses the prompt's standard style)."""
         with self._lock:
             answers = self._read()["answers"]
-            return _letter_skipped(answers) and self._letter(answers) is None
-
-    def save_letter_draft(self, data: bytes) -> bool:
-        """Keep the cover letter template drafted for the person as cover_letter.docx, used by
-        every later packet. False (and nothing saved) when they uploaded one meanwhile."""
-        with self._lock:
-            answers = self._read()["answers"]
-            if not _letter_skipped(answers):
-                return False
-            _write_atomic(self.folder / LETTER_DRAFT, data)
-            return True
+            return _letter_skipped(answers) and self._letter(answers) is not None
 
     def _sourced_experiences(self, answers: dict, dest: Path) -> list[dict]:
         """The saved experiences for setup-answers.json, each file copied into dest under its

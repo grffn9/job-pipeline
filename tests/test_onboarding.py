@@ -460,7 +460,6 @@ def test_an_uploaded_cover_letter_is_copied_as_the_letter_template(tmp_path):
     dest = tmp_path / "resume"
     assert store.copy_sources(dest)["letter"] == "cover_letter_template.pdf"
     assert (dest / "cover_letter_template.pdf").read_bytes() == PDF
-    assert not store.needs_letter_draft()
 
 
 def test_the_survey_has_no_sources_without_a_resume_file_or_experiences(tmp_path):
@@ -517,36 +516,24 @@ def test_without_a_resume_upload_the_header_and_education_come_from_the_profile(
     assert "personal" not in context and "education" not in context
 
 
-def test_a_skipped_cover_letter_is_drafted_once_then_used_and_shown(tmp_path):
+def test_a_skipped_cover_letter_has_no_style_file_until_one_was_drafted_earlier(tmp_path):
     store = Onboarding(tmp_path / "survey")
     store.save_file("resume", "cv.docx", DOCX)
-    assert not store.needs_letter_draft()  # not asked yet: not skipped
     store.skip("cover_letter")
-    assert store.needs_letter_draft() and store.view()["letter_drafted"] is False
-    assert store.save_letter_draft(DOCX) is True
-    assert (tmp_path / "survey" / "cover_letter.docx").read_bytes() == DOCX
-    assert not store.needs_letter_draft()
+    assert store.view()["letter_drafted"] is False
+    assert store.copy_sources(tmp_path / "resume")["letter"] is None
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)  # an earlier build's draft
     assert store.view()["letter_drafted"] is True
     assert store.view()["answers"]["cover_letter"] is None  # still the person's own answer
-    dest = tmp_path / "resume"
+    dest = tmp_path / "resume2"
     assert store.copy_sources(dest)["letter"] == "cover_letter_template.docx"
     assert (dest / "cover_letter_template.docx").read_bytes() == DOCX
-
-
-def test_a_letter_draft_never_replaces_a_template_uploaded_meanwhile(tmp_path):
-    store = Onboarding(tmp_path)
-    store.skip("cover_letter")
-    assert store.needs_letter_draft()
-    store.save_file("cover_letter", "mine.docx", DOCX + b"mine")  # while the draft ran
-    assert store.save_letter_draft(DOCX) is False
-    assert (tmp_path / "cover_letter.docx").read_bytes() == DOCX + b"mine"
-    assert store.view()["letter_drafted"] is False
 
 
 def test_uploading_a_cover_letter_replaces_the_draft(tmp_path):
     store = Onboarding(tmp_path)
     store.skip("cover_letter")
-    store.save_letter_draft(DOCX)
+    (tmp_path / "cover_letter.docx").write_bytes(DOCX)
     store.save_file("cover_letter", "mine.pdf", PDF)
     assert not (tmp_path / "cover_letter.docx").exists()
     assert store.view()["letter_drafted"] is False

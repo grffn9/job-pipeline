@@ -39,7 +39,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
   job's `position`; the jobs view itself stays in rank order) and
   Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
-  and scan processes at once across accounts, `ui.Slots`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
+  and scan processes at once across accounts, `ui.Slots`; a run waiting for answers lends
+  its slot back, `ui._Lent` and `progress.lend`/`grant`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference; Profile, Data
   (Download my data) and Sign out live in the profile picture's menu at the top right
   (`wireMenu` in `app.js`); and Jobs, Companies and Data stay hidden until the profile
@@ -88,9 +89,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
   (with the experiences in setup-answers.json and only the files they list copied beside it),
-  which also drafts the skipped cover letter template once; `apply.resume_prompt` runs the
+  which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style); `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets, and
-  `apply.letter_prompt` the bundled `profile-cover-letter`; a build the ui started may ask the
+  `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
   person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
   built packet as asked), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`

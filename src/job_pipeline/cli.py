@@ -24,6 +24,7 @@ from . import (
     applicant,
     apply,
     boards,
+    edits,
     fill,
     from_survey,
     llm,
@@ -458,13 +459,9 @@ def cmd_list(args) -> int:
 
 
 def cmd_update(args) -> int:
-    fields = {
-        k: getattr(args, k)
-        for k in ("status", "submitted", "network", "interview", "notes")
-        if getattr(args, k) is not None
-    }
+    fields = {k: getattr(args, k) for k in edits.FIELDS if getattr(args, k) is not None}
     if not fields:
-        _print("Nothing to change: pass --status, --submitted, --network, --interview or --notes")
+        _print("Nothing to change: pass a field to set, e.g. --status; see `update --help`")
         return 2
     with _open_db(args, backup=True, create=False) as db:
         try:
@@ -1681,6 +1678,25 @@ def _account_flag(p: argparse.ArgumentParser) -> None:
     p.add_argument("--account", metavar="EMAIL", help=ACCOUNT_HELP)
 
 
+TRACKED_FLAGS = ("status", "submitted", "network", "interview", "notes")  # spelled out in update
+
+
+def _correction_help(key: str, field: edits.Field) -> str:
+    """Help for an `update` flag that corrects a scanned field (edits.read reads its value)."""
+    spec = edits.spec(key) or {}
+    if field.kind in ("choice", "multi"):
+        hint = "one of: " + ", ".join(o for o in spec["options"] if o)
+        if field.kind == "multi":
+            hint = "documents, comma-separated, e.g. 'Resume, Cover Letter (optional)'; " + hint
+    elif field.kind == "int":
+        hint = f"a whole number from {field.low} to {field.high}"
+    elif "placeholder" in spec:
+        hint = f"e.g. {spec['placeholder']}"
+    else:
+        hint = "text"
+    return f"correct the job's {key.replace('_', ' ')} ({hint}); '' clears it"
+
+
 DB_HELP = "job database (default: JOB_PIPELINE_DB from .env, else jobs.db)"
 PREFS_HELP = "prefs file (default: JOB_PIPELINE_PREFS from .env, else prefs.yaml if present)"
 COMPANIES_HELP = (
@@ -1828,6 +1844,9 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--network", help="who you know there, or Yes/No")
     u.add_argument("--interview", metavar="DATE", help="interview date (YYYY-MM-DD); '' clears")
     u.add_argument("--notes", help="your notes on the job (replaces them)")
+    for key, field in edits.FIELDS.items():
+        if key not in TRACKED_FLAGS:
+            u.add_argument(f"--{key.replace('_', '-')}", help=_correction_help(key, field))
     u.add_argument("--db", help=DB_HELP)
     _account_flag(u)
     u.set_defaults(func=cmd_update)

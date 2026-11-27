@@ -317,8 +317,8 @@ def run_note(
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
-    "questions" kind runs the letter prompt in questions mode on the form's essay questions,
-    and "template" drafts the applicant's reusable cover letter template with it. A letter
+    "questions" kind runs the letter prompt in questions mode on the form's essay questions.
+    A letter
     run follows letter_template, the applicant's template in the packet, when given; with
     style_only (a survey's upload) it takes only that letter's style, never its content.
     `pages` makes it a fitting run: the document is saved already and renders to that many
@@ -405,15 +405,6 @@ def run_note(
                     f"Follow the applicant's cover letter template `{letter_template}`: keep its "
                     "layout, structure and voice, and write this job's letter in it."
                 )
-        elif kind == "template":
-            points.append(
-                "Write in template mode: draft the applicant's reusable cover letter template, "
-                "not a letter for this job. Build it from the resume sources in resume/ and the "
-                "fields and job titles in resume/setup-answers.json, with bracketed placeholders "
-                "such as [Company], [Role] and [why this company] wherever a letter needs a "
-                "job's specifics. Don't draw on job_description.md: job-pipeline keeps this "
-                "template for every later letter."
-            )
         points.append(
             "Never answer or fill in the job's application-form questions (work authorization, "
             "sponsorship, demographics/EEO, attestations); the applicant does that."
@@ -628,7 +619,6 @@ RESUME_COPY = "resume"
 WORK = ".work"
 SURVEY_VAR = "JOB_PIPELINE_ONBOARDING"  # the setup survey's folder, for its templates
 LETTER_TEMPLATE = onboarding.LETTER_TEMPLATE  # + its extension: the letter template in resume/
-TEMPLATE_DRAFT = f"{WORK}/{LETTER_TEMPLATE}.docx"  # where a template run saves the draft
 NOTES = "notes.md"
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
@@ -698,11 +688,11 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
         template = letter.get("name") or letter.get("file")
     elif "cover_letter" not in answers:
         template = "none"
-    elif survey.needs_letter_draft():
-        template = "drafted for you with the first letter"
-    else:
+    elif survey.letter_drafted():  # drafted by a build before Setup stopped drafting one
         template = f"drafted for you ({onboarding.LETTER_DRAFT})"
-    return f"Resume sources: {source}; cover letter template: {template} — {survey.folder}"
+    else:
+        template = "the standard style"
+    return f"Resume sources: {source}; cover letter style: {template} — {survey.folder}"
 
 
 PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
@@ -723,8 +713,9 @@ PROFILE_LETTER = "profile-cover-letter"
 
 
 def letter_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
-    """The prompt a packet's cover letter is written with: PROFILE_LETTER for one built from
-    the survey, unless prefs name a letter prompt of their own (which always wins)."""
+    """The prompt a packet's cover letter and essay answers are written with: PROFILE_LETTER
+    for one built from the survey, unless prefs name a letter prompt of their own (which
+    always wins)."""
     if survey is not None and prefs.letter_prompt == Prefs.letter_prompt:
         return PROFILE_LETTER
     return prefs.letter_prompt
@@ -804,7 +795,6 @@ _KINDS = {
     "resume": "resume",
     "letter": "cover letter",
     "questions": "essay answers",
-    "template": "cover letter template",
     "answers": "essay answers",  # answers.md, edited only by a revision
 }
 # What the page says each step of a build is doing.
@@ -812,7 +802,6 @@ _STEPS = {
     "resume": "Tailoring your resume",
     "letter": "Writing your cover letter",
     "questions": "Drafting your essay answers",
-    "template": "Drafting your cover letter template",
 }
 
 
@@ -1245,8 +1234,6 @@ class _Job:
             self._copy_resume()
             self._make("resume", resume_prompt(self.prefs, self.survey), resume)
             if want:
-                if self.survey and not self.letter_template and self.survey.needs_letter_draft():
-                    self._draft_letter_template()
                 self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
         if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
@@ -1366,33 +1353,6 @@ class _Job:
         found = sorted(p for p in dest.glob(f"{LETTER_TEMPLATE}.*") if p.is_file())
         if found:
             self.letter_template = f"{RESUME_COPY}/{found[0].name}"
-
-    def _draft_letter_template(self) -> None:
-        """Draft the cover letter template the person asked Setup to write, from their
-        resume and the survey's fields and titles, and keep it in the survey for every later
-        letter. One the agent didn't save is flagged, and the letter is written without it."""
-        path = self.folder / TEMPLATE_DRAFT
-        path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
-        self._step(_STEPS["template"])
-        self._run("template", self.prefs.letter_prompt, TEMPLATE_DRAFT)
-        try:
-            docx_text(path)
-            data = path.read_bytes()
-        except (OSError, ValueError):
-            self.flags.append(
-                "the cover letter template Setup offered to write wasn't drafted (the agent "
-                f"didn't save a readable {TEMPLATE_DRAFT}): this letter follows no template, "
-                "and the next one tries again"
-            )
-            return
-        kept = self.survey.save_letter_draft(data) if self.survey else False
-        shutil.copyfile(path, self.folder / RESUME_COPY / path.name)
-        self.letter_template = f"{RESUME_COPY}/{path.name}"
-        if kept:
-            self.flags.append(
-                "your cover letter template was drafted from your resume and saved in Setup "
-                f"as {onboarding.LETTER_DRAFT}: every letter follows it, so check it there"
-            )
 
     def _make(self, kind: str, prompt_name: str, output: str, resume: str | None = None) -> None:
         """Run the agent for one document, then check it saved a readable .docx this run, so a
@@ -1523,12 +1483,13 @@ class _Job:
             self._checked_page(entry["page_check"], entry.get("page_flag"))
 
     def _draft_answers(self, resume: str) -> None:
-        """Run the letter prompt in questions mode on the form's essays, then write answers.md
-        from the drafts it saved, with each one's length against its limit."""
+        """Run the packet's letter prompt in questions mode on the form's essays (for a survey
+        packet, the profile one, drawing on its experiences), then write answers.md from the
+        drafts it saved, with each one's length against its limit."""
         path = self.folder / ANSWERS_FILE
         path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
         self._step(_STEPS["questions"])
-        self._asking_run("questions", self.prefs.letter_prompt, ANSWERS_FILE, resume)
+        self._asking_run("questions", letter_prompt(self.prefs, self.survey), ANSWERS_FILE, resume)
         if not path.is_file():
             raise _Failed(f"the agent didn't save {ANSWERS_FILE}")
         try:
@@ -1680,10 +1641,8 @@ class _Job:
         # the prompt that wrote it: a survey packet's resume comes from profile-resume
         if piece == "resume":
             prompt = resume_prompt(self.prefs, self.survey)
-        elif piece == "letter":
+        else:  # the letter, or the essay answers drafted with its prompt in questions mode
             prompt = letter_prompt(self.prefs, self.survey)
-        else:  # the essay answers, drafted with the letter prompt in questions mode
-            prompt = self.prefs.letter_prompt
         resume = f"{self.name}_Resume.docx"
         sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
         try:
