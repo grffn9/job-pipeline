@@ -2117,3 +2117,40 @@ def test_update_help_lists_the_correction_flags(capsys):
     help_text = capsys.readouterr().out
     for key in edits.FIELDS:
         assert "--" + key.replace("_", "-") in help_text
+
+
+def test_remove_hides_jobs_and_restore_brings_them_back(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert cli.main(["remove", "1", "2", "--db", str(path)]) == 0
+    assert "Removed #1, #2: a scan won't add them again" in capsys.readouterr().out
+    assert cli.main(["list", "--db", str(path)]) == 0
+    assert "0 jobs" in capsys.readouterr().out
+    assert cli.main(["list", "--removed", "--db", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "ML Engineer" in out and f"removed {date.today().isoformat()}" in out
+    assert cli.main(["restore", "1", "--db", str(path)]) == 0
+    assert "Restored #1" in capsys.readouterr().out
+    with JobDB(path) as db:
+        assert [r["id"] for r in db.list()] == [1]
+
+
+def test_remove_reports_a_missing_job_and_changes_nothing(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert cli.main(["remove", "1", "99", "--db", str(path)]) == 1
+    assert "No job with id 99" in capsys.readouterr().out
+    with JobDB(path) as db:
+        assert len(db.list()) == 2
+
+
+def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, capsys):
+    db_path = project / "jobs.db"
+    assert run(project, "scan", "--db", str(db_path)) == 0
+    with JobDB(db_path) as db:
+        acme_id = next(r["id"] for r in db.list() if r["company"] == "Acme")
+        db.remove(acme_id, "2026-11-20")
+    capsys.readouterr()
+    assert run(project, "scan", "--db", str(db_path), "--rescan") == 0
+    out = capsys.readouterr().out
+    assert "0 new jobs, 1 removed job left out" in out
+    with JobDB(db_path) as db:
+        assert all(r["company"] != "Acme" for r in db.list())
