@@ -4821,6 +4821,80 @@ def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
     assert page.evaluate("() => window.injected") is None
 
 
+# --- the Companies tab in a browser: its wiring to Jobs and the server, and its layout ---
+
+
+def companies_page(site, browser):
+    """The page on a set-up profile whose companies are Acme and Zeta, open on Companies."""
+    set_up_profile(site)  # first: it answers the companies question too
+    list_companies(site)
+    page = open_page(browser, site)
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.click("#tab-btn-companies")
+    page.wait_for_selector("#company-list tr[data-company='acme']")
+    assert shown_tabs(page) == ["tab-companies"]
+    return page
+
+
+def shown_job_ids(page) -> list[int]:
+    page.click("#tab-btn-jobs")
+    return row_ids(page)
+
+
+def test_unticking_a_company_hides_its_jobs_from_jobs_and_ticking_it_brings_them_back(
+    site, browser
+):
+    page = companies_page(site, browser)
+    zeta = [site.ids.fde, site.ids.fde2]
+    box = "#company-list tr[data-company='zeta'] input[type=checkbox]"
+    assert page.is_checked(box)
+    page.uncheck(box)
+    page.wait_for_selector("#company-list tr[data-company='zeta'].dim")
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"#grid tr[data-id='{zeta[0]}']", state="detached")
+    assert not set(zeta) & set(row_ids(page))
+    assert set(row_ids(page)) == set(ranked_ids(site)) and len(ranked_ids(site)) == 4
+    page.click("#tab-btn-companies")
+    page.check(box)
+    page.wait_for_selector("#company-list tr[data-company='zeta']:not(.dim)")
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"#grid tr[data-id='{zeta[0]}']")
+    assert set(zeta) <= set(row_ids(page)) and len(row_ids(page)) == 6
+
+
+def test_a_note_typed_on_a_company_is_still_there_after_a_reload(site, browser):
+    page = companies_page(site, browser)
+    note = "Met their recruiter at the fair; ask about the FDE team."
+    box = "#company-list textarea[aria-label='Notes on Acme']"
+    with page.expect_response(lambda r: r.url.endswith("/api/companies/notes")):
+        page.fill(box, note)
+        page.press(box, "Tab")  # leaving the box saves it
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.click("#tab-btn-companies")
+    page.wait_for_selector(box)
+    assert page.input_value(box) == note
+    assert page.input_value("#company-list textarea[aria-label='Notes on Zeta']") == ""
+
+
+def test_the_companies_header_does_not_cover_the_first_row(site, browser):
+    page = companies_page(site, browser)
+    # Waited for, not read once: the list can still be laying out (or redrawing on a poll) on
+    # a busy machine. A header that covers the row for good still fails at the timeout.
+    page.wait_for_function(
+        """() => {
+            const head = document.querySelector('#company-grid thead tr.heads');
+            const cell = document.querySelector('#company-list tr td.c-title');
+            if (!head || !cell) return false;
+            const box = cell.getBoundingClientRect();
+            if (head.getBoundingClientRect().bottom > box.top + 1) return false;
+            const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+            return !!top && !top.closest('thead');
+        }""",
+        timeout=10_000,
+    )
+
+
 # --- finishing the survey fills the account's prefs and applicant profile ---
 
 

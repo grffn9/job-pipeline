@@ -2116,8 +2116,10 @@ function companyDetail(c) {
 }
 
 function renderCompanies() {
-  // A redraw while you type a note would lose it: wait until you leave the box.
-  const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest("#company-list");
+  // A redraw while you type a note would lose it: wait until you leave the box. A ticked
+  // checkbox keeps focus but holds nothing to lose, so its row redraws at once.
+  const focus = document.activeElement;
+  const typing = focus && focus.closest && focus.tagName === "TEXTAREA" && focus.closest("#company-list");
   if (typing) {
     state.companiesStale = true;
     return;
