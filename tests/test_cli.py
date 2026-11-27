@@ -1193,6 +1193,27 @@ def test_apply_summary_line_counts_what_to_review_instead_of_listing_it():
     assert both == "  ✓ #2 Zeta — FDE -> 2_Zeta_FDE (cover letter, 2 essay answers)"
 
 
+def test_apply_dry_run_names_the_profile_letter_prompt_for_survey_sources(
+    applying, monkeypatch, capsys
+):
+    import shutil
+    import zipfile
+
+    from job_pipeline import apply
+
+    shutil.rmtree(applying.tmp / "resume")  # no resume folder: the survey's upload instead
+    docx = applying.tmp / "cv.docx"
+    with zipfile.ZipFile(docx, "w") as z:
+        z.writestr("word/document.xml", "<w:document/>")
+    store = onboarding.Onboarding(applying.tmp / "survey")
+    store.save_file("resume", "My CV.docx", docx.read_bytes())
+    monkeypatch.setenv(apply.SURVEY_VAR, str(store.folder))
+    assert run_apply(applying, "1", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "Letter prompt: profile-cover-letter — bundled (" in out
+    assert "Resume sources: your Setup resume, My CV.docx" in out
+
+
 def test_apply_dry_run_says_whether_an_optional_letter_is_written(applying, capsys):
     with JobDB(applying.db) as db:
         db.conn.execute(

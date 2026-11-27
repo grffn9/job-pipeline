@@ -304,15 +304,17 @@ def run_note(
     letter_template: str | None = None,
     pages: int | None = None,
     standard_layout: bool = False,
+    style_only: bool = False,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
     "questions" kind runs the letter prompt in questions mode on the form's essay questions,
     and "template" drafts the applicant's reusable cover letter template with it. A letter
-    run follows letter_template, the applicant's template in the packet, when given. `pages`
-    makes it a fitting run: the document is saved already and renders to that many pages.
-    standard_layout: a resume run with no resume upload among the sources, only the survey's
-    experiences, written in the prompt's own layout for no template."""
+    run follows letter_template, the applicant's template in the packet, when given; with
+    style_only (a survey's upload) it takes only that letter's style, never its content.
+    `pages` makes it a fitting run: the document is saved already and renders to that many
+    pages. standard_layout: a resume run with no resume upload among the sources, only the
+    survey's experiences, written in the prompt's own layout for no template."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
@@ -362,7 +364,13 @@ def run_note(
             )
         if kind == "letter":
             points.append(f"Write in letter mode: there are no application questions.{sent}")
-            if letter_template:
+            if letter_template and style_only:
+                points.append(
+                    f"Use the applicant's cover letter `{letter_template}` as a style guide only: "
+                    "follow its layout, tone and length, and take what this job's letter says "
+                    "from the sources the prompt names and the posting, never from its text."
+                )
+            elif letter_template:
                 points.append(
                     f"Follow the applicant's cover letter template `{letter_template}`: keep its "
                     "layout, structure and voice, and write this job's letter in it."
@@ -608,6 +616,19 @@ def resume_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
     if survey is not None and prefs.resume_prompt == Prefs.resume_prompt:
         return PROFILE_RESUME
     return prefs.resume_prompt
+
+
+# The letter prompt for a packet built from the survey: written from its experiences, with the
+# cover letter upload as a style guide only (as the Profile page says).
+PROFILE_LETTER = "profile-cover-letter"
+
+
+def letter_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
+    """The prompt a packet's cover letter is written with: PROFILE_LETTER for one built from
+    the survey, unless prefs name a letter prompt of their own (which always wins)."""
+    if survey is not None and prefs.letter_prompt == Prefs.letter_prompt:
+        return PROFILE_LETTER
+    return prefs.letter_prompt
 
 
 def ensure_root(path: Path) -> None:
@@ -1035,7 +1056,7 @@ class _Job:
             if want:
                 if self.survey and not self.letter_template and self.survey.needs_letter_draft():
                     self._draft_letter_template()
-                self._make("letter", self.prefs.letter_prompt, letter, resume=resume)
+                self._make("letter", letter_prompt(self.prefs, self.survey), letter, resume=resume)
                 docs.append(("letter", letter))
         if (self.opts.essays or only) and self.essays and not rule:  # never under an AI rule
             try:
@@ -1368,6 +1389,7 @@ class _Job:
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
             standard_layout=self.standard_layout,
+            style_only=self.survey is not None,
         )
         text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
         work = self.folder / WORK
