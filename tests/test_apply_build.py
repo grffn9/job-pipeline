@@ -2187,6 +2187,14 @@ def test_revising_a_survey_packets_resume_uses_the_prompt_that_wrote_it(env):
     assert PROFILE_PROMPT in runner.prompts[0]
 
 
+def test_revising_a_survey_packets_letter_uses_the_prompt_that_wrote_it(env):
+    store = survey(env, skip=True)
+    built(env, survey=store)
+    out, runner = revise(env, "letter", "Warmer", survey=store)
+    assert out.status == "revised", out.message
+    assert runner.prompts[0].startswith(bundled_prompt("profile-cover-letter"))
+
+
 def test_revising_the_cover_letter_uses_the_letter_prompt(env):
     built(env)
     out, runner = revise(env, "letter", "Warmer opening", FakeRunner([Run(("Dear Acme",))]))
