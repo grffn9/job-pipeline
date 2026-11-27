@@ -14,6 +14,12 @@ const WEB_LINK = /^https?:\/\/\S+$/i;
 // int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
 // wrong or didn't pull. Status has its own picker; the server checks every value it is sent.
 const EDIT_HINT = "Double-click or press Enter to edit";
+const CORRECTED_HINT = "Corrected by you";
+// Columns that summarize other correctable fields in the database.
+const CELL_FIELDS = {
+  where: ["locations", "countries", "workplace"],
+  materials: ["materials", "essays"],
+};
 const MOVE_HINT =
   "Drag to move this row; hold Shift as you drop to swap it with that row. " +
   "Alt+↑ or Alt+↓ moves the selected row.";
@@ -740,11 +746,18 @@ function applyBlocked(job) {
   return `Status is ${job.status}: only new jobs are built`;
 }
 
+function editedFields(job, key) {
+  const edited = new Set(Array.isArray(job?.edited) ? job.edited : []);
+  return (CELL_FIELDS[key] || [key]).filter((f) => edited.has(f));
+}
+
 function cellFor(job, col, ci) {
   const text = display(job, col.key);
+  const isCorrected = editedFields(job, col.key).length > 0;
   const classes = [`c-${col.key}`];
   if (NUMERIC.has(col.key)) classes.push("num");
   if (col.edit) classes.push("editable");
+  if (isCorrected) classes.push("corrected");
   if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
   const td = el("td", { class: classes.join(" "), "data-col": ci });
   const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
@@ -755,7 +768,9 @@ function cellFor(job, col, ci) {
   } else {
     td.textContent = text;
   }
-  if (text) td.title = display(job, col.key, true);
+  const full = text ? display(job, col.key, true) : "";
+  if (full) td.title = isCorrected ? `${full}\n${CORRECTED_HINT}` : full;
+  else if (isCorrected) td.title = CORRECTED_HINT;
   else if (col.edit) td.title = EDIT_HINT;
   return td;
 }
@@ -798,6 +813,18 @@ async function saveEdit(job, fields, done) {
     toast(done);
   } catch (e) {
     showError(`Couldn't update #${job.id}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+async function unmarkEdited(job, col, fields) {
+  try {
+    const data = await api("/api/jobs/unmark", { id: job.id, fields });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    else Object.assign(job, data.job);
+    toast(`Scans can update #${job.id}'s ${col.label.toLowerCase()} again`);
+  } catch (e) {
+    showError(`Couldn't reset #${job.id}'s ${col.label.toLowerCase()}: ${e.message}`);
   }
   renderGrid();
 }
@@ -1072,10 +1099,53 @@ function columnsChanged() {
   return state.hidden.size > 0 || loadOrder().length > 0;
 }
 
+function openPopupMenu(menu, label, items, e, anchor) {
+  menu.replaceChildren(...items);
+  menu.setAttribute("aria-label", label);
+  menu.hidden = false;
+  // At the pointer; one opened from the keyboard has no pointer, so under the anchor.
+  let x = e.clientX;
+  let y = e.clientY;
+  const target = anchor || e.currentTarget;
+  if (!x && !y && target && target.getBoundingClientRect) {
+    const box = target.getBoundingClientRect();
+    x = box.left;
+    y = box.bottom;
+  }
+  const size = menu.getBoundingClientRect();
+  const w = typeof window.innerWidth === "number" ? window.innerWidth : Infinity;
+  const h = typeof window.innerHeight === "number" ? window.innerHeight : Infinity;
+  menu.style.left = `${Math.max(0, Math.min(x || 0, w - size.width - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(y || 0, h - size.height - 4))}px`;
+  const first = items.find((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+  if (first) first.focus();
+}
+
+function wirePopupMenu(menu, close) {
+  menu.addEventListener("keydown", (e) => {
+    const items = [...menu.children].filter((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+    const at = items.indexOf(document.activeElement);
+    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      close(true);
+    } else if (e.key in moves && items.length) {
+      e.preventDefault();
+      items[(moves[e.key] + items.length) % items.length].focus();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!menu.contains(e.target)) close(false);
+  });
+  // The menu stays where it opened: scrolling the table or the page would leave it behind.
+  document.addEventListener("scroll", () => close(false), true);
+}
+
 function openColumnMenu(key, e) {
   const col = columnOf(key);
   if (!col) return;
   e.preventDefault(); // not the browser's own menu
+  closeCellMenu(false);
   const shown = state.shown;
   const at = shown.findIndex((c) => c.key === key);
   const hidden = state.columns.filter((c) => state.hidden.has(c.key));
@@ -1104,26 +1174,8 @@ function openColumnMenu(key, e) {
     }
   }
   if (columnsChanged()) items.push(sep(), item("Reset columns", false, resetColumns));
-  const menu = $("#column-menu");
-  menu.replaceChildren(...items);
-  menu.setAttribute("aria-label", `${col.label} column`);
-  menu.hidden = false;
   columnMenuFor = key;
-  // At the pointer; one opened from the keyboard has no pointer, so under the header.
-  let x = e.clientX;
-  let y = e.clientY;
-  if (!x && !y && e.currentTarget && e.currentTarget.getBoundingClientRect) {
-    const box = e.currentTarget.getBoundingClientRect();
-    x = box.left;
-    y = box.bottom;
-  }
-  const size = menu.getBoundingClientRect();
-  const w = typeof window.innerWidth === "number" ? window.innerWidth : Infinity;
-  const h = typeof window.innerHeight === "number" ? window.innerHeight : Infinity;
-  menu.style.left = `${Math.max(0, Math.min(x || 0, w - size.width - 4))}px`;
-  menu.style.top = `${Math.max(0, Math.min(y || 0, h - size.height - 4))}px`;
-  const first = items.find((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
-  if (first) first.focus();
+  openPopupMenu($("#column-menu"), `${col.label} column`, items, e);
 }
 
 // Close the column menu; back: put the keyboard back on its column's header.
@@ -1159,24 +1211,39 @@ function resetColumns() {
 }
 
 function wireColumnMenu() {
-  const menu = $("#column-menu");
-  menu.addEventListener("keydown", (e) => {
-    const items = [...menu.children].filter((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
-    const at = items.indexOf(document.activeElement);
-    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
-    if (e.key === "Escape" || e.key === "Tab") {
-      e.preventDefault();
-      closeColumnMenu(true);
-    } else if (e.key in moves && items.length) {
-      e.preventDefault();
-      items[(moves[e.key] + items.length) % items.length].focus();
-    }
+  wirePopupMenu($("#column-menu"), closeColumnMenu);
+}
+
+// A corrected cell's right-click menu: offer to let scans update that field again.
+function openCellMenu(cell, td, e) {
+  const job = cell && state.jobs.find((j) => j.id === cell.id);
+  const col = cell && columnOf(cell.key);
+  const fields = job && col ? editedFields(job, col.key) : [];
+  if (!fields.length) return;
+  e.preventDefault();
+  closeColumnMenu(false);
+  const reset = el("button", {
+    type: "button",
+    role: "menuitem",
+    tabindex: "-1",
+    text: "Let scans update this again",
+    onclick: () => {
+      closeCellMenu(false);
+      unmarkEdited(job, col, fields);
+    },
   });
-  document.addEventListener("click", (e) => {
-    if (!menu.contains(e.target)) closeColumnMenu();
-  });
-  // The menu stays where it opened: scrolling the table or the page would leave it behind.
-  document.addEventListener("scroll", () => closeColumnMenu(), true);
+  openPopupMenu($("#cell-menu"), `${col.label} for #${job.id}`, [reset], e, td);
+}
+
+function closeCellMenu(back = false) {
+  const menu = $("#cell-menu");
+  if (menu.hidden) return;
+  menu.hidden = true;
+  if (back) $("#grid-wrap").focus();
+}
+
+function wireCellMenu() {
+  wirePopupMenu($("#cell-menu"), closeCellMenu);
 }
 
 // --- the selected cell, Excel's formula bar ---
@@ -1210,10 +1277,12 @@ function showCell() {
   const cell = state.cell;
   const job = cell && state.jobs.find((j) => j.id === cell.id);
   const col = cell && state.columns.find((c) => c.key === cell.key);
+  const reset = $("#cell-reset");
   if (!job || !col) {
     $("#cell-ref").textContent = "—";
     $("#cell-value").textContent = "Click a cell to see all of it here.";
     $("#cell-value").classList.add("muted");
+    if (reset) reset.hidden = true;
     return;
   }
   const row = state.visible.indexOf(job) + 1;
@@ -1222,6 +1291,7 @@ function showCell() {
   $("#cell-ref").textContent = `${ref}#${job.id} ${col.label}`;
   $("#cell-value").textContent = display(job, col.key, true);
   $("#cell-value").classList.remove("muted");
+  if (reset) reset.hidden = editedFields(job, col.key).length === 0;
 }
 
 function moveCell(dRow, dCol) {
@@ -2523,7 +2593,15 @@ function wire() {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
   });
   $("#order-reset").addEventListener("click", resetOrder);
+  $("#cell-reset").addEventListener("click", () => {
+    const cell = state.cell;
+    const job = cell && state.jobs.find((j) => j.id === cell.id);
+    const col = cell && columnOf(cell.key);
+    const fields = job && col ? editedFields(job, col.key) : [];
+    if (fields.length) unmarkEdited(job, col, fields);
+  });
   wireColumnMenu();
+  wireCellMenu();
   const grid = $("#grid-wrap");
   wireDrag(grid);
   grid.addEventListener("click", (e) => {
@@ -2538,6 +2616,12 @@ function wire() {
     selectCell(cell);
     editCell(cell, e.target.closest("td[data-col]"));
   });
+  grid.addEventListener("contextmenu", (e) => {
+    if (e.target.closest("input, select, textarea, .multi-edit")) return;
+    const td = e.target.closest("td[data-col]");
+    const cell = td && cellAt(td);
+    if (cell) openCellMenu(cell, td, e);
+  });
   grid.addEventListener("keydown", (e) => {
     if (e.target.closest("input, button, select")) return;
     const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
@@ -2550,6 +2634,8 @@ function wire() {
     } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);
+    } else if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && state.cell) {
+      openCellMenu(state.cell, cellElement(state.cell), e);
     }
   });
 }

@@ -1079,6 +1079,104 @@ def test_enter_on_the_cancel_button_does_not_save_the_checklist():
     assert updates(shown) == []
 
 
+def corrected_views(jobs: list[dict], after: list[dict] | None = None) -> dict:
+    cols = [c for c in ui.COLUMNS if c["key"] in (*EDIT_KEYS, "pay", "where")]
+    out = views(jobs)
+    out["/api/jobs"] = jobs_view(jobs, columns=cols)
+    if after is not None:
+        out["/api/jobs/unmark"] = {"ok": True, "id": jobs[0]["id"], "job": after[0], "jobs": after}
+    return out
+
+
+def unmarks(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/unmark"]
+
+
+def test_corrected_cells_are_marked_with_tooltip_and_offer_reset():
+    edited_job = job(
+        12,
+        pay="",
+        where="Boston, MA (A)",
+        notes="met at fair",
+        edited=["pay", "locations"],
+    )
+    reset_job = edited_job | {"edited": ["locations"]}
+    shown = run_page(corrected_views([edited_job]))
+    assert shown["correctedCells"] == [
+        {"id": 12, "key": "where", "title": "Boston, MA (A)\nCorrected by you"},
+        {"id": 12, "key": "pay", "title": "Corrected by you"},
+    ]
+    assert shown["cellReset"]["shown"] is False
+
+    # Right-clicking an uncorrected cell leaves the browser menu alone; selecting it hides reset.
+    plain = run_page(
+        corrected_views([edited_job]),
+        actions=[{"select": "notes", "id": 12}, {"rightClickCell": {"id": 12, "key": "notes"}}],
+    )
+    assert plain["cellMenu"] == {"open": False, "items": [], "prevented": False}
+    assert plain["cellReset"]["shown"] is False
+
+    # Right-clicking a corrected cell offers "Let scans update this again" and un-marks it.
+    opened = run_page(
+        corrected_views([edited_job]),
+        actions=[{"rightClickCell": {"id": 12, "key": "pay"}}],
+    )
+    assert opened["cellMenu"] == {
+        "open": True,
+        "items": ["Let scans update this again"],
+        "prevented": True,
+    }
+    done = run_page(
+        corrected_views([edited_job], [reset_job]),
+        actions=[
+            {"rightClickCell": {"id": 12, "key": "pay"}},
+            {"cellItem": "Let scans update this again"},
+        ],
+    )
+    assert unmarks(done) == [{"id": 12, "fields": ["pay"]}]
+    assert done["cellMenu"]["open"] is False
+    assert [c["key"] for c in done["correctedCells"]] == ["where"]
+    assert "Scans can update #12's pay again" in done["text"]
+
+
+def test_selecting_a_corrected_cell_offers_reset_in_the_formula_bar():
+    edited_job = job(12, where="Boston, MA (A)", edited=["locations", "workplace"])
+    reset_job = edited_job | {"edited": []}
+    shown = run_page(
+        corrected_views([edited_job], [reset_job]),
+        actions=[{"select": "where", "id": 12}],
+    )
+    assert shown["cellReset"] == {"shown": True, "text": "Let scans update this again"}
+
+    done = run_page(
+        corrected_views([edited_job], [reset_job]),
+        actions=[{"select": "where", "id": 12}, {"press": "cell-reset"}],
+    )
+    assert unmarks(done) == [{"id": 12, "fields": ["locations", "workplace"]}]
+    assert done["cellReset"]["shown"] is False
+    assert done["correctedCells"] == []
+
+
+def test_cell_menu_closes_on_escape_and_shows_error_when_reset_fails():
+    edited_job = job(12, pay="$120,000/year", edited=["pay"])
+    closed = run_page(
+        corrected_views([edited_job]),
+        actions=[{"rightClickCell": {"id": 12, "key": "pay"}}, {"cellKey": "Escape"}],
+    )
+    assert closed["cellMenu"]["open"] is False
+
+    failed = run_page(
+        corrected_views([edited_job]),
+        failing={"/api/jobs/unmark": "database locked"},
+        actions=[
+            {"rightClickCell": {"id": 12, "key": "pay"}},
+            {"cellItem": "Let scans update this again"},
+        ],
+    )
+    assert failed["banner"] == "Couldn't reset #12's pay: database locked"
+    assert [c["key"] for c in failed["correctedCells"]] == ["pay"]
+
+
 # --- what shows before the profile is set up ---
 
 

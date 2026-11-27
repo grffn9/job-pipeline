@@ -128,11 +128,11 @@ COLUMNS = [
         ("scan_date", "Found"),
     )
 ]
-# Stored properties the page doesn't show: the duplicate-check keys, which fields were corrected
-# by hand, how the row got here, whether it was removed (a shown row never is), the classifier's
-# old reasons, and the places and ways of working that the Location column sums up.
+# Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
+# whether it was removed (a shown row never is), the classifier's old reasons, and the places
+# and ways of working that the Location column sums up.
 _INTERNAL = (
-    "title_key", "company_key", "edited", "entered", "removed", "reason", "variants",
+    "title_key", "company_key", "entered", "removed", "reason", "variants",
     "locations", "countries", "workplace",
 )  # fmt: skip
 
@@ -1067,7 +1067,15 @@ RUN_POSTS = frozenset(
 )
 SET_UP_POSTS = (
     frozenset(
-        {"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add", "/api/jobs/remove"}
+        {
+            "/api/apply",
+            "/api/open",
+            "/api/update",
+            "/api/order",
+            "/api/add",
+            "/api/jobs/remove",
+            "/api/jobs/unmark",
+        }
     )
     | COMPANY_POSTS
     | RUN_POSTS
@@ -1489,6 +1497,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._edit(body))
         elif path == "/api/jobs/remove":
             self._json(self._remove_job(body))
+        elif path == "/api/jobs/unmark":
+            self._json(self._unmark(body))
         elif path == "/api/order":
             self._json(self._order(body))
         elif path == "/api/add":
@@ -2287,18 +2297,50 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
         ws = self._ws()
+        with self._edit_db() as db:
+            db.edit(job_id, date.today().isoformat(), **fields)
+            rows = db.list()
+        table = job_rows(rows, self._prefs(), ws.applications)
+        job = next(r for r in table if r["id"] == job_id)
+        return {"ok": True, "id": job_id, "job": job, "jobs": table}
+
+    @contextmanager
+    def _edit_db(self) -> Iterator[JobDB]:
+        """Open the account's job DB for a write, with daily backup and 404/400 mapping."""
+        ws = self._ws()
         with ws.open_db() as db:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
             try:
-                db.edit(job_id, date.today().isoformat(), **fields)
+                yield db
             except JobNotFound as e:
                 raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
-            except DBError as e:  # a bad date or an empty status: nothing saved
+            except DBError as e:
                 raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _unmark(self, body) -> dict:
+        """Let scans update corrected fields again: {"id": job id, "fields": [field, ...]}."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        fields = body.get("fields") if isinstance(body, dict) else None
+        if (
+            not _is_id(job_id)
+            or not isinstance(fields, list)
+            or not fields
+            or not all(isinstance(f, str) and f for f in fields)
+        ):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, "fields": [field, ...]}')
+        ws = self._ws()
+        with self._edit_db() as db:
+            db.unmark_edited(job_id, *dict.fromkeys(fields))
+            row = db.get(job_id)
             rows = db.list()
-        table = job_rows(rows, self._prefs(), ws.applications)
-        job = next(r for r in table if r["id"] == job_id)
+        off = self._unticked()
+        shown = [r for r in rows if norm(r.get("company")) not in off]
+        prefs = self._prefs()
+        table = job_rows(shown, prefs, ws.applications)
+        job = next((r for r in table if r["id"] == job_id), None)
+        if job is None:
+            job = job_rows([row], prefs, ws.applications)[0]
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     def _remove_job(self, body) -> dict:

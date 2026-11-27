@@ -99,9 +99,12 @@
         <span class="cell-ref" id="cell-ref">—</span>
         <span class="fx">fx</span>
         <span class="cell-value" id="cell-value"></span>
+        <button type="button" id="cell-reset" class="cell-reset" hidden>Let scans update this again</button>
       </div>
       <!-- A column header's right-click menu: hide or move it, show hidden columns (app.js openColumnMenu). -->
       <div class="column-menu" id="column-menu" role="menu" hidden></div>
+      <!-- A corrected cell's right-click menu: let scans update that field again (app.js openCellMenu). -->
+      <div class="column-menu" id="cell-menu" role="menu" hidden></div>
       <div class="grid-wrap" id="grid-wrap" tabindex="0" aria-label="Jobs table">
         <table class="grid" id="grid">
           <thead></thead>

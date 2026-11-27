@@ -356,7 +356,13 @@ async function main() {
   const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
   const columnMenu = node("column-menu");
   columnMenu.hidden = true; // as in index.html
+  const cellMenu = node("cell-menu");
+  cellMenu.hidden = true;
+  const cellReset = node("cell-reset");
+  cellReset.hidden = true;
+  cellReset.textContent = "Let scans update this again";
   let prevented = false;
+  let cellPrevented = false;
   const transfer = () => ({ effectAllowed: "", dropEffect: "", setData() {}, getData: () => "" });
   for (const action of actions) {
     if (action === "apply") {
@@ -520,6 +526,23 @@ async function main() {
     } else if (action.rightClick) {
       const th = head(action.rightClick);
       th.fire("contextmenu", { clientX: 40, clientY: 60, preventDefault: () => (prevented = true) });
+    } else if (action.rightClickCell) {
+      const td = row(action.rightClickCell.id).querySelector(`td.c-${action.rightClickCell.key}`);
+      querySelector("#grid-wrap").fire("contextmenu", {
+        target: td,
+        clientX: 40,
+        clientY: 60,
+        preventDefault: () => (cellPrevented = true),
+      });
+    } else if (action.cellItem) {
+      const item = [...cellMenu.walk()].find(
+        (n) => n.attrs.role === "menuitem" && n.textContent === action.cellItem,
+      );
+      if (!item) throw new Error(`no cell menu item ${action.cellItem}`);
+      item.fire("click");
+      for (const fn of [...(pageListeners.click || [])]) fn({ target: item, preventDefault() {} });
+    } else if (action.cellKey) {
+      cellMenu.fire("keydown", { key: action.cellKey, target: cellMenu });
     } else if (action.columnItem) {
       const item = [...columnMenu.walk()].find(
         (n) => n.attrs.role === "menuitem" && n.textContent === action.columnItem,
@@ -572,6 +595,17 @@ async function main() {
   const label = (n) =>
     [...n.walk()].find((k) => k.tag === "button" && k.className === "sort")?.textContent ?? "";
   const menuItemsShown = [...columnMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
+  const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
+  const correctedCells = [];
+  for (const tr of body.children) {
+    if (tr.dataset.id === undefined) continue;
+    for (const td of tr.children) {
+      const cls = td.className.split(" ");
+      if (!cls.includes("corrected")) continue;
+      const colCls = cls.find((c) => c.startsWith("c-")) || "";
+      correctedCells.push({ id: Number(tr.dataset.id), key: colCls.slice(2), title: td.attrs.title || "" });
+    }
+  }
   process.stdout.write(
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
@@ -602,6 +636,13 @@ async function main() {
         off: menuItemsShown.filter((n) => n.disabled).map((n) => n.textContent),
         prevented,
       },
+      cellMenu: {
+        open: !cellMenu.hidden,
+        items: cellMenuItems.map((n) => n.textContent),
+        prevented: cellPrevented,
+      },
+      cellReset: { shown: !cellReset.hidden, text: cellReset.textContent },
+      correctedCells,
       cellRef: node("cell-ref").textContent,
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,

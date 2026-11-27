@@ -278,7 +278,9 @@ workplace, clearance, deadline, locations, countries, essays and the benefits, c
 mission, balance and job-security scores. Fields with set answers open a dropdown, and Materials
 opens a checklist of documents, each with an "optional" tick. What the table works out from them
 (rank, where, effort, title fit, similar to, filtered out) follows the change, and a later scan
-never undoes a correction, even one you cleared. What identifies the job and what job-pipeline
+never undoes a correction, even one you cleared. Corrected cells are marked with a corner marker
+and a "Corrected by you" tooltip; right-click one (or select it and press **Let scans update
+this again**) to clear that mark so future scans can fill or merge the field again. What identifies the job and what job-pipeline
 records itself stay read-only: its ID, board job ID, source, found date, variants, classifier
 reason, form read, packet and AI rule. Marking a job `applied` fills in today as its submitted date
 when it has none, and a `ready` job has a **Mark applied** button next to **Review** for when you
