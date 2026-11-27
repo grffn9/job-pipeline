@@ -552,3 +552,65 @@ def test_the_sources_line_says_which_source_and_template_a_run_uses(tmp_path):
     survey.save_file("resume", "cv.md", b"# Ada")
     line = apply.sources_line(tmp_path / "resume", survey)
     assert "cv.md (as content)" in line and "cover letter template: Mine.pdf" in line
+
+
+# --- runs the page started: the agent asks through job-pipeline, then runs again ---
+
+
+def test_run_note_for_a_run_that_can_ask_saves_the_questions_and_stops():
+    note = apply.run_note("resume", output="Resume.docx", can_ask=True)
+    assert f"save your questions as exactly `{apply.QUESTIONS_FILE}`" in note
+    assert '{"questions": [' in note and "don't save `Resume.docx` yet" in note
+    assert "don't ask or wait" not in note
+    assert "```json" in note  # the closing summary is still asked for
+
+
+def test_run_note_with_the_applicants_answers_lists_them_and_asks_no_more():
+    qa = [("Did you lead the team?", "Yes, four people"), ("How many users?", "")]
+    note = apply.run_note("letter", output="Letter.docx", answered=qa)
+    assert "The applicant answered your questions" in note and "don't ask again" in note
+    assert "1. Did you lead the team?\n   Answer: Yes, four people\n" in note
+    assert "2. How many users?\n   Answer: (no answer)\n" in note
+    assert "questions.json" not in note
+
+
+def test_run_note_when_the_applicant_skipped_the_questions():
+    note = apply.run_note("resume", output="Resume.docx", answered=[])
+    assert "chose not to answer" in note and "don't ask again" in note
+    assert "conservative choice" in note
+
+
+def test_run_note_for_a_revision_says_what_to_change_and_to_keep_the_rest():
+    note = apply.run_note("resume", output="Resume.docx", request="Lead with the Acme project")
+    assert "Revise mode" in note and "`Resume.docx` is already saved" in note
+    assert "Lead with the Acme project" in note and "Leave the rest of it as it is" in note
+    assert "don't ask or wait" in note
+
+
+def test_run_note_for_revising_the_essay_answers_keeps_their_layout():
+    note = apply.run_note("answers", output="answers.md", request="Shorten the first answer")
+    assert "Shorten the first answer" in note and "## heading" in note
+    assert "job-pipeline counts each answer's length again" in note
+    with pytest.raises(ValueError):
+        apply.run_note("answers", output="answers.md")  # only a revision edits answers.md
+
+
+def test_questions_file_reads_the_agents_questions():
+    assert apply.parse_questions('{"questions": ["A?", " ", 3, "B?"]}') == ["A?", "B?"]
+    assert apply.parse_questions('["A?"]') == ["A?"]
+    assert apply.parse_questions("not json") == []
+    assert apply.parse_questions('{"questions": "A?"}') == []
+
+
+def test_recount_updates_each_answers_length_and_keeps_its_limit():
+    text = (
+        "## 1. Why Acme?\n\nHelp text: In 200 words or fewer.\n\n"
+        "```text\nI like agents a lot.\n```\n\nLength: 99 of 200 words\n\n"
+        "## 2. A story\n\n```text\n12345\n```\n\nLength: 80 of 4 characters: 76 over\n\n"
+        "## 3. No limit\n\n```text\none two\n```\n\nLength: 9 words (no limit stated)\n"
+    )
+    out = apply.recount(text)
+    assert "Length: 5 of 200 words\n" in out
+    assert "Length: 5 of 4 characters: 1 over\n" in out
+    assert "Length: 2 words (no limit stated)\n" in out
+    assert apply.recount("no answers here\n") == "no answers here\n"
