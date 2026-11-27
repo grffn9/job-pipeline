@@ -441,70 +441,48 @@ main {
   cursor: pointer;
 }
 
-.menu {
-  position: relative;
-}
-
-.menu summary {
-  list-style: none;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 4px 10px;
-  cursor: pointer;
-}
-
-.menu summary::-webkit-details-marker {
-  display: none;
-}
-
-.menu summary::after {
-  content: " ▾";
-  color: var(--muted);
-}
-
-.menu-body {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 20;
-  width: 220px;
-  max-height: 60vh;
+/* a column header's right-click menu (app.js openColumnMenu), placed where it was opened */
+.column-menu {
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  max-width: min(320px, 90vw);
+  max-height: 70vh;
   overflow: auto;
-  padding: 8px;
+  padding: 6px;
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 8px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.15);
 }
 
-.menu-body .toggle {
-  display: flex;
-  padding: 3px 4px;
+.column-menu [role="menuitem"] {
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
 }
 
-/* a column in the Columns menu: its show box, then arrows that swap it with its neighbour */
-.column-row {
-  display: flex;
-  align-items: center;
-  gap: 2px;
+.column-menu [role="menuitem"]:hover:not(:disabled),
+.column-menu [role="menuitem"]:focus-visible {
+  background: var(--hover);
+  outline: none;
 }
 
-.column-row .toggle {
-  flex: 1;
-  min-width: 0;
+.column-menu [role="menuitem"]:disabled {
+  color: var(--muted);
+  cursor: default;
 }
 
-.column-move {
-  padding: 0 6px;
-  font-size: 12px;
-}
-
-.menu-actions {
-  display: flex;
-  gap: 6px;
-  padding-bottom: 6px;
-  margin-bottom: 6px;
-  border-bottom: 1px solid var(--line);
+.column-menu-sep {
+  margin: 4px 0;
+  border-top: 1px solid var(--line);
 }
 
 .pull-progress {
@@ -616,6 +594,46 @@ main {
   font-weight: 600;
   color: inherit;
   white-space: nowrap;
+}
+
+.grid th button.col-help {
+  margin-left: 4px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  vertical-align: 1px;
+  cursor: help;
+}
+
+.grid th button.col-help:hover,
+.grid th button.col-help[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.col-help-pop {
+  position: absolute;
+  max-width: 340px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
+  font-size: 13px;
+  line-height: 1.45;
+  z-index: 40;
+}
+
+.col-help-pop p {
+  margin: 4px 0 0;
 }
 
 /* drag a header onto another to swap the two columns */
@@ -730,8 +748,7 @@ main {
 }
 
 .grid td.c-notes,
-.grid td.c-reason,
-.grid td.c-variants {
+.grid td.c-where {
   max-width: 420px;
 }
 
@@ -747,11 +764,6 @@ main {
 }
 
 .grid tr.dim td:not(.sticky-0):not(.sticky-1):not(.sticky-2) {
-  color: var(--muted);
-}
-
-.grid tr.similar td.c-title::before {
-  content: "≈ ";
   color: var(--muted);
 }
 
@@ -778,7 +790,8 @@ main {
 }
 
 .grid td.actions button.mark-applied,
-.grid td.actions button.answer {
+.grid td.actions button.answer,
+.grid td.actions button.add-to-list {
   white-space: nowrap;
 }
 
@@ -1158,6 +1171,98 @@ dialog::backdrop {
 
 .review-preview p.blank {
   min-height: 0.8em;
+}
+
+/* The document as it will be submitted: its PDF pages, in the browser's own viewer. */
+.review-preview.pdf {
+  padding: 0;
+  overflow: hidden;
+}
+
+/* A Word document drawn as its pages (app.js drawPages): white sheets on a grey desk, in
+   the document's own fonts and sizes, scaled down to fit. */
+.review-preview.page {
+  padding: 16px;
+  background: #e6e6e6;
+  font: initial;
+}
+
+.doc-frame {
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.doc-pages {
+  width: max-content;
+  transform-origin: top left;
+}
+
+.doc-sheet {
+  box-sizing: border-box;
+  margin: 0 0 16px;
+  background: #fff;
+  color: #000;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 30%);
+  overflow-wrap: break-word;
+  text-align: left;
+}
+
+.doc-sheet:last-child {
+  margin-bottom: 0;
+}
+
+.doc-body {
+  position: relative; /* the tabs measure from the left margin */
+}
+
+.doc-p {
+  margin: 0;
+}
+
+.doc-text {
+  white-space: pre-wrap;
+}
+
+.doc-marker,
+.doc-tab {
+  display: inline-block;
+}
+
+.doc-tab {
+  width: 0;
+}
+
+.doc-table {
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.doc-table td {
+  padding: 0 5.4pt;
+  vertical-align: top;
+}
+
+.doc-table.ruled td {
+  border: 0.5pt solid #000;
+}
+
+.review-pdf {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 60vh;
+  border: 0;
+}
+
+.review-note {
+  margin: 0;
+  font-size: 13px;
+}
+
+.review-with-pdfs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .review-side {

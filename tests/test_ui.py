@@ -11,7 +11,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import accounts, ai_usage, apply, boards, cli, edits, llm, onboarding, scan, ui
+from job_pipeline import (
+    accounts,
+    ai_usage,
+    apply,
+    boards,
+    cli,
+    edits,
+    llm,
+    onboarding,
+    pages,
+    previews,
+    scan,
+    ui,
+)
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs, load_prefs
@@ -83,9 +96,8 @@ def test_job_rows_are_in_rank_order_with_every_stored_property(jobs):
     assert [r["id"] for r in rows] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml, ids.uk]
     assert [r["rank"] for r in rows] == [1, 2, 3, 4, 5, 6]
     for r in rows:
-        assert set(COLUMNS) - {"edited"} | {"id"} <= set(r)  # every stored field
-        for internal in ("title_key", "company_key", "edited"):  # bookkeeping stays out
-            assert internal not in r
+        assert set(COLUMNS) - set(ui._INTERNAL) | {"id"} <= set(r)  # every stored field shown
+        assert not set(ui._INTERNAL) & set(r)  # internal keys stay out
 
 
 def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
@@ -94,10 +106,26 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert ml["pay"] == "$120,000–$150,000 USD/year + equity"
     assert ml["pay_sort"] == 120000
     assert ml["where"] == "other" and ml["effort"] == 2  # no commute tiers; a letter costs 2
-    assert ml["locations"] == ["Boston, MA"] and ml["notes"] == "met them at a fair"
+    assert ml["notes"] == "met them at a fair"
     assert rows[jobs.ids.fde]["pay"] == "" and rows[jobs.ids.fde]["pay_sort"] is None
-    assert rows[jobs.ids.fde2]["similar_to"] == jobs.ids.fde
-    assert rows[jobs.ids.fde]["similar_to"] is None
+    assert not {"similar_to", "variants", "reason", "countries", "locations"} & set(ml)
+
+
+def test_location_sums_up_the_best_place_how_it_is_worked_and_the_others(tmp_path):
+    prefs = Prefs(commute=(("A", ("Boston, MA",)),))
+    job = Job(
+        "Acme", "AI Engineer", "https://a/1", location="Boston, MA",
+        extra_locations=["New York, NY", "Austin, TX"], workplace="hybrid",
+    )  # fmt: skip
+    remote = Job("Beta", "AI Engineer", "https://b/1", location="Remote", workplace="remote")
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([job, remote], "2026-11-14")
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, prefs, tmp_path)}
+    assert got["Acme"]["where"] == "Boston, MA (A) · Hybrid · +2 more"
+    assert got["Acme"]["where_all"] == ("Boston, MA (A) · Hybrid · also New York, NY; Austin, TX")
+    assert got["Beta"]["where"] == got["Beta"]["where_all"] == "remote"
+    assert ("where", "Location") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
 def test_job_rows_show_job_security_as_a_word_and_sort_stable_first(tmp_path):
@@ -191,8 +219,17 @@ def test_columns_cover_every_property_a_row_has(jobs):
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
     not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
-    assert set(keys) == set(row) - not_shown - sort_only
+    # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials)
+    # and every place the job lists (Location in full).
+    within = {"filtered", "essays", "where_all"}
+    assert set(keys) == set(row) - not_shown - sort_only - within
     assert all(c["label"] for c in ui.COLUMNS)
+
+
+def test_the_scores_that_need_it_explain_themselves():
+    helps = {c["key"]: c.get("help", "") for c in ui.COLUMNS}
+    assert {k for k, v in helps.items() if v} == {"culture", "growth", "balance"}
+    assert "mentorship" in helps["growth"] and "on-call" in helps["balance"]
 
 
 # --- apply runs: one `job-pipeline apply` process at a time ---
@@ -721,8 +758,9 @@ def test_company_rows_count_each_companys_jobs_and_keep_the_lists_order():
         [job_row("acme  ai"), job_row("Acme AI", "applied", "2026-11-20"), job_row("Other")],
         {},
     )
-    assert [r["name"] for r in rows] == ["Zeta", "Acme AI"]
+    assert [r["name"] for r in rows] == ["Zeta", "Acme AI", "Other"]
     acme = by_name(rows)["Acme AI"]
+    assert acme["listed"] is True and by_name(rows)["Other"]["listed"] is False
     assert (acme["jobs"], acme["new_jobs"], acme["last_found"]) == (2, 1, "2026-11-20")
     assert by_name(rows)["Zeta"]["jobs"] == 0 and by_name(rows)["Zeta"]["last_found"] is None
 
@@ -769,6 +807,22 @@ def test_company_rows_carry_the_notes_and_what_the_survey_has():
     assert acme["notes"] == "met them" and acme["why"] == "robots"
     assert (acme["type"], acme["custom"]) == ("startup", True)
     assert acme["careers"] == "https://acme.ai/jobs"
+
+
+def test_company_rows_list_stored_jobs_companies_that_are_not_on_the_list():
+    rows = ui.company_rows(
+        [company("Listed")],
+        {"zed": {"notes": "cold", "scan": None}},
+        [job_row("Zed"), job_row("zed", "applied", "2026-11-20"), job_row("Alpha"), job_row("")],
+        {},
+    )
+    assert [(r["name"], r["listed"]) for r in rows] == [
+        ("Listed", True), ("Alpha", False), ("Zed", False),
+    ]  # fmt: skip
+    zed = by_name(rows)["Zed"]
+    assert (zed["status"], zed["selected"]) == ("unlisted", False)
+    assert (zed["jobs"], zed["new_jobs"]) == (2, 1)
+    assert zed["notes"] == "cold" and zed["last_found"] == "2026-11-20"
 
 
 def clock_at(text: str):
@@ -1137,12 +1191,44 @@ def test_removing_a_company_deletes_its_untouched_jobs_and_its_notes(site):
     post(site, "/api/companies/notes", {"name": "Acme", "notes": "x"})
     status, _, data = post(site, "/api/companies/remove", {"name": "acme"})
     assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
-    assert list(by_name(data["companies"])) == ["Zeta"]
+    assert [(c["name"], c["listed"]) for c in data["companies"]] == [
+        ("Zeta", True),
+        ("Acme", False),
+    ]
     with JobDB(site.db_path) as db:
         acme = [r for r in db.list() if r["company"] == "Acme"]
     assert len(acme) == 3 and all(r["status"] != "new" for r in acme)
     list_companies(site, company("Zeta"), company("Acme"))  # listed again: no old notes
     assert companies_of(site)["Acme"]["notes"] == ""
+
+
+def test_a_company_only_in_stored_jobs_can_take_notes_be_added_or_be_removed(site):
+    with JobDB(site.db_path) as db:
+        insert(db, title="Solo Role", company="Solo")
+    list_companies(site, company("Zeta"))
+    got = companies_of(site)
+    assert (got["Acme"]["listed"], got["Acme"]["status"], got["Acme"]["jobs"]) == (
+        False, "unlisted", 4,
+    )  # fmt: skip
+    assert (got["Solo"]["listed"], got["Solo"]["jobs"]) == (False, 1)
+    status, _, data = post(site, "/api/companies/notes", {"name": "acme", "notes": "ask Sam"})
+    assert status == 200 and by_name(data["companies"])["Acme"]["notes"] == "ask Sam"
+    assert post(site, "/api/companies/select", {"name": "Acme", "selected": False})[0] == 404
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 404
+    status, _, data = post(site, "/api/companies/add", {"name": "Acme"})
+    assert status == 201 and data["added"]
+    acme = by_name(data["companies"])["Acme"]
+    assert (acme["listed"], acme["selected"], acme["notes"]) == (True, True, "ask Sam")
+    list_companies(site, company("Zeta"))  # Acme is unlisted again, and Zeta is the only listed one
+    status, _, data = post(site, "/api/companies/remove", {"name": "Acme"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 3)
+    assert by_name(data["companies"])["Acme"]["notes"] == ""
+    assert by_name(data["companies"])["Acme"]["listed"] is False
+    status, _, data = post(site, "/api/companies/remove", {"name": "Solo"})
+    assert status == 200 and (data["deleted_jobs"], data["kept_jobs"]) == (1, 0)
+    assert "Solo" not in by_name(data["companies"])
+    assert post(site, "/api/companies/notes", {"name": "Nowhere", "notes": "x"})[0] == 404
+    assert post(site, "/api/companies/remove", {"name": "Nowhere"})[0] == 404
 
 
 def test_removing_the_last_checked_company_is_refused_and_keeps_its_jobs(site):
@@ -1241,6 +1327,9 @@ JOB_ROUTES = [
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
     ("GET", "/api/review/4", None),
     ("GET", "/api/review/4/packet.zip", None),
+    ("GET", "/api/review/4/packet-with-pdfs.zip", None),
+    ("GET", "/api/review/4/pdf/resume", None),
+    ("GET", "/api/review/4/resume.pdf", None),
     ("POST", "/api/review/revise", {"id": 4, "piece": "resume", "request": "Shorter"}),
     ("POST", "/api/review/undo", {"id": 4, "piece": "resume"}),
     ("GET", "/api/companies", None),
@@ -1486,7 +1575,7 @@ def test_columns_say_how_each_correctable_field_is_edited():
     assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
     assert spec["culture"]["kind"] == "choice"
     for key in ("rank", "id", "effort", "where", "title_fit", "job_id", "source", "scan_date",
-                "status", "similar_to", "filtered", "packet", "form_read"):  # fmt: skip
+                "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
 
 
@@ -1502,13 +1591,14 @@ def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
     assert job["title"] == "Senior ML Engineer"
     assert job["materials"] == "Resume, Writing Sample, Transcript"
     assert job["effort"] == 3  # worked out again from the new materials
-    assert job["pay"] == "" and job["locations"] == ["Austin, TX"]
+    assert job["pay"] == ""
     assert "edited" not in job and "title_key" not in job
     # The whole table, ranked again, so every row's rank follows the change.
     assert {r["id"] for r in data["jobs"]} == set(vars(site.ids).values())
     assert next(r for r in data["jobs"] if r["id"] == ml) == job
     row = stored(site, ml)
     assert row["pay"] is None and row["edited"] == ["title", "materials", "pay", "locations"]
+    assert row["locations"] == ["Austin, TX"]
 
 
 def test_a_correction_that_cant_be_read_says_why(site):
@@ -1930,16 +2020,30 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
         "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
         "check the dates",
     ]
-    assert data["pieces"] == [
+    assert [{k: v for k, v in p.items() if k != "page"} for p in data["pieces"]] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
-         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False},
+         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "pdf": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
-         "text": "Dear Acme,\nI want to [why].", "undo": False},
+         "text": "Dear Acme,\nI want to [why].", "undo": False, "pdf": ""},
         {"piece": "answers", "label": "Essay answers", "file": "answers.md",
-         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False},
+         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False, "pdf": ""},
     ]  # fmt: skip
+    assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
+
+
+def test_the_review_sends_each_documents_page_layout_to_draw(site):
+    folder = packet(site)
+    (folder / "4_Acme_AI_Cover_Letter.docx").write_text("not a zip", encoding="utf-8")
+    _, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
+    resume, letter, answers = data["pieces"]
+    page = resume["page"]
+    assert page["page"]["width"] == 612 and page["tab"] == 36
+    texts = [r["text"] for b in page["blocks"] for r in b["runs"]]
+    assert texts == ["Jane Doe", "Built agents at Acme."]
+    assert letter["page"] is None  # unreadable: the page shows its text instead
+    assert answers["page"] is None  # not a Word document
 
 
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
@@ -1971,6 +2075,128 @@ def test_the_reviewed_pieces_download_together_as_one_zip(site):
         assert sorted(z.namelist()) == [
             "4_Acme_AI_Cover_Letter.docx", "4_Acme_AI_Resume.docx", "answers.md"
         ]  # fmt: skip
+
+
+# --- the review's PDFs: each .docx rendered outside the agent, cached per version ---
+
+
+def raw_get(site, path: str):
+    """GET path: (status, headers, the body's bytes)."""
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", path, headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+
+
+def with_pdfs(site, exporters=None) -> list:
+    """Give site's account previews rendered by a fake exporter; the list records each render."""
+    from test_pages import write_pdf
+
+    renders = []
+
+    def export(src, out):
+        renders.append(src.read_bytes())
+        return write_pdf(out / "rendered.pdf", 1)
+
+    site.ws.previews = previews.Previews(
+        site.tmp_path / "previews", {"Fake": export} if exporters is None else exporters
+    )
+    return renders
+
+
+def test_the_review_names_each_documents_pdf_where_the_server_can_make_one(site):
+    packet(site)
+    with_pdfs(site)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert data["pdf"] is True
+    assert [p["pdf"] for p in data["pieces"]] == [
+        "4_Acme_AI_Resume.pdf",
+        "4_Acme_AI_Cover_Letter.pdf",
+        "",  # the essay answers are text, not a document
+    ]
+
+
+def test_a_document_renders_to_pdf_once_per_version(site):
+    folder = packet(site)
+    renders = with_pdfs(site)
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
+    assert status == 200 and data == {"pdf": "4_Acme_AI_Resume.pdf"}
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")[0] == 200
+    status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/resume.pdf")
+    assert status == 200 and body.startswith(b"%PDF")
+    assert len(renders) == 1  # reopening and downloading reuse the first render
+    assert sorted(p.name for p in folder.iterdir() if p.suffix == ".pdf") == []
+    from test_apply_build import write_docx
+
+    write_docx(folder / "4_Acme_AI_Resume.docx", ["Jane Doe", "Shorter now."])  # a revision
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")[0] == 200
+    assert len(renders) == 2
+
+
+def test_a_documents_pdf_shows_inline_on_the_review_and_downloads_by_name(site):
+    packet(site)
+    with_pdfs(site)
+    status, headers, _ = raw_get(site, f"/api/review/{site.ids.ready}/letter.pdf")
+    assert status == 200 and headers["content-type"] == "application/pdf"
+    assert headers["content-disposition"] == 'inline; filename="4_Acme_AI_Cover_Letter.pdf"'
+    csp = headers["content-security-policy"]
+    assert "frame-ancestors 'self'" in csp and "frame-ancestors 'none'" not in csp
+    assert headers["x-content-type-options"] == "nosniff"
+    # every other answer still refuses to be framed
+    assert "frame-ancestors 'none'" in call(site, "GET", "/")[1]["content-security-policy"]
+
+
+@pytest.mark.parametrize("rest", ["pdf/answers", "answers.pdf", "pdf/letter", "letter.pdf",
+                                  "pdf/nope", "nope.pdf", "pdf/", "resume.docx"])  # fmt: skip
+def test_only_a_packets_documents_have_a_pdf(site, rest):
+    packet(site, letter=False)
+    with_pdfs(site)
+    assert call(site, "GET", f"/api/review/{site.ids.ready}/{rest}")[0] == 404
+
+
+def test_a_server_without_an_exporter_says_pdfs_are_not_available(site):
+    packet(site)
+    for exporters in (None, {}):
+        if exporters is None:
+            site.ws.previews = None
+        else:
+            with_pdfs(site, exporters)
+        status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
+        assert status == 503 and data == {"error": ui.NO_PDF}
+        assert raw_get(site, f"/api/review/{site.ids.ready}/resume.pdf")[0] == 503
+        assert raw_get(site, f"/api/review/{site.ids.ready}/packet-with-pdfs.zip")[0] == 503
+
+
+def test_a_pdf_that_fails_to_render_says_why_without_server_paths(site):
+    packet(site)
+
+    def broken(src, out):
+        raise pages.ExportError(f"LibreOffice exited with code 1: can't load {src}")
+
+    with_pdfs(site, {"Broken": broken})
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
+    assert status == 503 and data["error"].startswith(ui.PDF_FAILED)
+    assert "exited with code 1" in data["error"]
+    assert server_paths(data, site.tmp_path) == [] and "job-pipeline-p" not in data["error"]
+
+
+def test_the_pieces_download_for_submission_with_their_pdfs(site):
+    import io
+    import zipfile
+
+    packet(site)
+    with_pdfs(site)
+    status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/packet-with-pdfs.zip")
+    assert status == 200 and headers["content-type"] == "application/zip"
+    assert headers["content-disposition"] == 'attachment; filename="4_Acme_AI.zip"'
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        assert sorted(z.namelist()) == [
+            "4_Acme_AI_Cover_Letter.docx", "4_Acme_AI_Cover_Letter.pdf",
+            "4_Acme_AI_Resume.docx", "4_Acme_AI_Resume.pdf", "answers.md",
+        ]  # fmt: skip
+        assert z.read("4_Acme_AI_Resume.pdf").startswith(b"%PDF")
 
 
 def test_the_review_asks_the_ai_to_revise_one_piece(site):
@@ -2151,6 +2377,17 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
     assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
+
+
+def test_the_download_lists_jobs_in_the_order_you_dragged_them(site, tmp_path):
+    by_rank = sheet_titles(export(site)[2]["jobs.xlsx"])
+    with JobDB(tmp_path / "jobs.db") as db:
+        titles = {r["id"]: r["title"] for r in db.list()}
+        # Place two jobs; the remaining four stay unplaced and keep rank order ahead of them.
+        db.set_order([site.ids.uk, site.ids.fde])
+    placed_titles = [titles[site.ids.uk], titles[site.ids.fde]]
+    expected = [t for t in by_rank if t not in placed_titles] + placed_titles
+    assert sheet_titles(export(site)[2]["jobs.xlsx"]) == expected
 
 
 def test_the_data_export_takes_only_a_packets_current_files(site):
@@ -2943,6 +3180,15 @@ def test_ui_gives_each_account_its_company_notes_and_rescans(served):
     assert me.company_scans.usage.account == me.runs.usage.account
 
 
+def test_ui_caches_each_accounts_review_pdfs_in_its_own_runs_folder(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    assert me.previews.folder == folder_of(ME) / "runs" / "previews"  # never in a packet
+    assert friend.previews.folder == folder_of(FRIEND) / "runs" / "previews"
+    assert me.previews.exporters is None  # the installed exporters, read at each render
+
+
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
     server_db = tmp_path / "jobs.db"
     with JobDB(server_db) as db:
@@ -3618,8 +3864,38 @@ def test_remove_account_says_when_there_is_no_such_account(gone, capsys):
 # --- the page in a browser: the tabs before and after the profile is set up ---
 
 
+class TracedBrowser:
+    """A browser whose pages record a Playwright trace (screenshots, DOM snapshots, console
+    messages), kept only when the test fails."""
+
+    def __init__(self, browser):
+        self.browser = browser
+        self.contexts = []
+
+    def new_page(self):
+        context = self.browser.new_context()
+        context.tracing.start(screenshots=True, snapshots=True)
+        self.contexts.append(context)
+        return context.new_page()
+
+    def save(self, folder: Path) -> list[Path]:
+        if not self.contexts:
+            return []
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = []
+        for number, context in enumerate(self.contexts, 1):
+            path = folder / f"page-{number}.zip"
+            try:
+                context.tracing.stop(path=str(path))
+                saved.append(path)
+            except Exception:  # noqa: BLE001 - a dead browser must not hide the test failure
+                pass
+        self.contexts = []
+        return saved
+
+
 @pytest.fixture
-def browser():
+def browser(request):
     """Headless Chrome, Edge or Playwright's Chromium; skipped when none starts."""
     sync_api = pytest.importorskip("playwright.sync_api")
     with sync_api.sync_playwright() as p:
@@ -3632,8 +3908,179 @@ def browser():
                 problems.append(f"{channel or 'chromium'}: {str(e).splitlines()[0]}")
         else:
             pytest.skip("couldn't start a browser (" + "; ".join(problems) + ")")
-        yield found
+        traced = request.node.browser_tracer = TracedBrowser(found)
+        yield traced
         found.close()
+
+
+def test_traced_browser_saves_each_opened_page_and_ignores_broken_contexts(tmp_path):
+    events = []
+
+    class FakeTracing:
+        def __init__(self, index, fail=False):
+            self.index = index
+            self.fail = fail
+
+        def start(self, **kwargs):
+            events.append(("start", self.index, kwargs))
+
+        def stop(self, path=None):
+            if self.fail:
+                raise RuntimeError("browser crashed")
+            Path(path).write_bytes(b"zip")
+            events.append(("stop", self.index, Path(path).name))
+
+    class FakeContext:
+        def __init__(self, index, fail=False):
+            self.tracing = FakeTracing(index, fail=fail)
+            self.index = index
+
+        def new_page(self):
+            return f"page-{self.index}"
+
+    class FakeBrowser:
+        def __init__(self, fail_first=False):
+            self.count = 0
+            self.fail_first = fail_first
+
+        def new_context(self):
+            self.count += 1
+            return FakeContext(self.count, fail=self.fail_first and self.count == 1)
+
+    empty = TracedBrowser(FakeBrowser())
+    assert empty.save(tmp_path / "none") == []
+    assert not (tmp_path / "none").exists()
+
+    traced = TracedBrowser(FakeBrowser(fail_first=True))
+    assert [traced.new_page(), traced.new_page()] == ["page-1", "page-2"]
+    assert events[0] == ("start", 1, {"screenshots": True, "snapshots": True})
+    saved = traced.save(tmp_path / "fail")
+    assert saved == [tmp_path / "fail" / "page-2.zip"]
+    assert saved[0].read_bytes() == b"zip"
+    assert traced.save(tmp_path / "fail-again") == []
+
+
+def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_nothing(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import zipfile
+
+    pytest.importorskip("playwright.sync_api")
+    repo = Path(__file__).resolve().parent.parent
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    traces = tmp_path / "traces"
+    (suite / "conftest.py").write_text(
+        "import importlib.util, os, sys\n"
+        "from pathlib import Path\n"
+        'repo_tests = Path(os.environ["REPO_TESTS"])\n'
+        "sys.path.insert(0, str(repo_tests))\n"
+        "spec = importlib.util.spec_from_file_location(\n"
+        '    "repo_conftest", repo_tests / "conftest.py"\n'
+        ")\n"
+        "repo_conftest = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(repo_conftest)\n"
+        'repo_conftest.TRACE_DIR = Path(os.environ["TRACE_OUT"])\n'
+        "pytest_runtest_makereport = repo_conftest.pytest_runtest_makereport\n"
+        "from test_ui import browser  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (suite / "test_probe.py").write_text(
+        "def test_passing(browser):\n"
+        "    page = browser.new_page()\n"
+        "    page.set_content(\"<p>ok</p><script>console.log('ok-msg')</script>\")\n"
+        '    page.click("p")\n'
+        "\n"
+        "def test_failing(browser):\n"
+        "    page = browser.new_page()\n"
+        "    page.set_content(\"<p>bad</p><script>console.error('trace-boom')</script>\")\n"
+        '    page.click("p")\n'
+        "    assert False, 'boom'\n"
+        "\n"
+        "def test_failing_before_opening_a_page(browser):\n"
+        "    assert False, 'no-page'\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["REPO_TESTS"] = str(repo / "tests")
+    env["TRACE_OUT"] = str(traces)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--rootdir",
+            str(suite),
+            "-c",
+            str(repo / "pyproject.toml"),
+            str(suite),
+        ],
+        cwd=str(suite),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if "1 skipped" in result.stdout or "3 skipped" in result.stdout:
+        pytest.skip("no browser available to run Playwright trace test")
+    assert result.returncode == 1
+    zips = list(traces.rglob("*.zip"))
+    assert len(zips) == 1
+    assert zips[0].name == "page-1.zip"
+    assert "test_failing" in zips[0].parent.name
+    assert str(zips[0]) in result.stdout
+    with zipfile.ZipFile(zips[0]) as archive:
+        names = archive.namelist()
+        assert any(name.startswith("screencast/") and name.endswith(".jpeg") for name in names)
+        trace_data = b"".join(
+            archive.read(name) for name in names if name.endswith(".trace")
+        ).decode("utf-8", errors="replace")
+        assert '"type":"console"' in trace_data and "trace-boom" in trace_data
+        assert '"type":"frame-snapshot"' in trace_data
+    assert [p for p in traces.iterdir() if p.is_dir()] == [zips[0].parent]
+
+
+def test_trace_folder_is_gitignored():
+    gitignore = (Path(__file__).resolve().parent.parent / ".gitignore").read_text(encoding="utf-8")
+    assert "test-traces/" in gitignore.splitlines()
+
+
+def test_unhandled_thread_exception_fails_pytest(tmp_path):
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parent.parent
+    case = tmp_path / "test_thread_error.py"
+    case.write_text(
+        "import threading\n"
+        "\n"
+        "def test_background_boom():\n"
+        "    def boom():\n"
+        "        raise RuntimeError('background boom')\n"
+        "    t = threading.Thread(target=boom)\n"
+        "    t.start()\n"
+        "    t.join()\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--rootdir",
+            str(tmp_path),
+            "-c",
+            str(repo / "pyproject.toml"),
+            str(case),
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "PytestUnhandledThreadExceptionWarning" in result.stdout + result.stderr
 
 
 def set_up_profile(site, *, last: bool = True) -> None:
@@ -3755,7 +4202,7 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     page = open_page(browser, new_site)
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
     note = page.inner_text("#grid tbody")
-    assert "No jobs yet" in note and "Scan selected companies" in note
+    assert "No jobs yet" in note and "Companies tab" in note
     assert "job-pipeline" not in note  # a user-facing page: no commands to run
     assert page.is_hidden("#banner")  # no error
     assert not new_site.missing.exists()
@@ -3892,6 +4339,84 @@ def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):
     assert page.get_attribute(header.format("Position"), "aria-sort") == "none"
 
 
+def header_keys(page) -> list[str]:
+    return page.eval_on_selector_all(
+        "#grid thead th[data-key]", "ths => ths.map(t => t.dataset.key)"
+    )
+
+
+def column_menu(page, key: str) -> list[str]:
+    """Right-click a column's header; the column menu's items."""
+    page.click(f"#grid th[data-key='{key}']", button="right")
+    page.wait_for_selector("#column-menu:not([hidden])")
+    return page.eval_on_selector_all(
+        "#column-menu [role=menuitem]", "items => items.map(i => i.textContent)"
+    )
+
+
+def column_item(page, key: str, text: str) -> None:
+    """Right-click a column's header and press its column menu's item with that text."""
+    column_menu(page, key)
+    page.click(f"#column-menu [role=menuitem]:text-is('{text}')")
+    page.wait_for_selector("#column-menu", state="hidden")
+
+
+def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
+    page = jobs_page(site, browser)
+    shown = header_keys(page)
+    a, b = shown[1], shown[3]
+    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    swapped = [b if k == a else a if k == b else k for k in shown]
+    page.wait_for_function(
+        "keys => [...document.querySelectorAll('#grid thead th[data-key]')]"
+        ".map(t => t.dataset.key).join() === keys.join()",
+        arg=swapped,
+    )
+    assert header_keys(page) == swapped
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert header_keys(page) == swapped
+    column_item(page, a, "Reset columns")
+    assert header_keys(page) == shown
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert header_keys(page) == shown
+
+
+def test_the_column_menus_move_right_swaps_a_column_with_its_neighbour(site, browser):
+    page = jobs_page(site, browser)
+    before = header_keys(page)
+    column_item(page, before[1], "Move right")
+    assert header_keys(page) == [before[0], before[2], before[1], *before[3:]]
+
+
+def test_the_column_menu_opens_from_the_keyboard_and_escape_returns_focus(site, browser):
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    page.focus(f"#grid th[data-key='{key}'] button.sort")
+    page.keyboard.press("Shift+F10")
+    page.wait_for_selector("#column-menu:not([hidden])")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#column-menu")
+    assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
+
+
+def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
+    page = jobs_page(site, browser)
+    shown = header_keys(page)
+    a, b = "id", "status"
+    at_b = shown.index(b)
+    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    page.wait_for_function(
+        "([i, k]) => document.querySelectorAll('#grid thead th[data-key]')[i].dataset.key === k",
+        arg=[at_b, a],
+    )
+    page.click(f"#grid th[data-key='{a}'] button.sort")
+    assert page.get_attribute(f"#grid th[data-key='{a}']", "aria-sort") == "ascending"
+    assert row_ids(page) == sorted(ranked_ids(site))
+
+
 def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
     page = jobs_page(site, browser)
     chips = "#status-chips button"
@@ -3911,16 +4436,16 @@ def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
 def test_hiding_a_column_drops_it_from_the_table_and_is_remembered(site, browser):
     page = jobs_page(site, browser)
     assert len(column(page, "company")) == 6
-    page.click("#columns-menu summary")
-    page.uncheck("#column-toggles label:has-text('Company') input")
+    column_item(page, "company", "Hide Company")
     assert column(page, "company") == []
     assert page.locator("#grid button.sort:text-is('Company')").count() == 0
-    assert page.inner_text("#status-left") == "6 of 6 jobs shown · 1 column hidden"
+    assert page.inner_text("#status-left") == (
+        "6 of 6 jobs shown · 1 column hidden: right-click a header to show it"
+    )
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert column(page, "company") == [] and len(column(page, "title")) == 6
-    page.click("#columns-menu summary")
-    page.click("#columns-all")
+    column_item(page, "title", "Show Company")
     assert len(column(page, "company")) == 6
 
 
@@ -4112,6 +4637,44 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     ]  # fmt: skip
     page.click("#review-done")
     page.wait_for_selector("#review-dialog", state="hidden")
+
+
+def test_the_review_draws_a_word_document_as_pages_with_its_tab_stops(site, browser):
+    """A real browser lays the page out: a right tab stop puts the dates at the stop, and a
+    document longer than a page goes onto a second sheet."""
+    import zipfile
+
+    from test_apply_build import CONTENT_TYPES, RELS, W
+
+    folder = packet(site, letter=False, answers=False)
+    line = (
+        '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr>'
+        "<w:r><w:t>Acme, Boston</w:t><w:tab/><w:t>06/2026 - Present</w:t></w:r></w:p>"
+    )
+    with zipfile.ZipFile(folder / "4_Acme_AI_Resume.docx", "w") as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
+        body = f"<w:body>{line * 80}</w:body>"
+        z.writestr("word/document.xml", f'<?xml version="1.0"?><w:document {W}>{body}</w:document>')
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-preview .doc-sheet")
+    assert page.locator("#review-preview .doc-sheet").count() == 2
+    # where the dates end, from the left margin, in the page's own (unscaled) points
+    end = page.evaluate(
+        """() => {
+            const body = document.querySelector("#review-preview .doc-body");
+            const pages = document.querySelector("#review-preview .doc-pages");
+            const scale = pages.getBoundingClientRect().width / pages.offsetWidth;
+            const dates = body.querySelectorAll(".doc-seg")[1];
+            const px = (dates.getBoundingClientRect().right - body.getBoundingClientRect().left);
+            return px / scale * 3 / 4;
+        }"""
+    )
+    assert abs(end - 468) < 2  # the stop at 9360 twips
+    sheet = "#review-preview .doc-sheet"
+    color = page.eval_on_selector(sheet, "s => getComputedStyle(s).backgroundColor")
+    assert color == "rgb(255, 255, 255)"
 
 
 def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):

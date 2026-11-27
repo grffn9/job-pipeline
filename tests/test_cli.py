@@ -637,6 +637,61 @@ def test_export_follows_rank_order_with_the_new_columns(tmp_path):
     assert ws.cell(2, 2).value == "Forward Deployed Engineer"  # no prefs: FDE first
 
 
+def test_list_and_export_support_rank_and_yours_order(tmp_path, capsys):
+    path, ids = make_ranked_db(tmp_path)
+    prefs = write_prefs(tmp_path, NEAR_HOME)
+    # Rank order with NEAR_HOME: acme/1, zeta/1, acme/2, acme/3
+    expected_rank = [
+        ids["https://acme/1"],
+        ids["https://zeta/1"],
+        ids["https://acme/2"],
+        ids["https://acme/3"],
+    ]
+    base = ["--db", str(path), "--prefs", str(prefs)]
+    capsys.readouterr()
+
+    # Without a dragged order, --order yours matches rank order.
+    assert cli.main(["list", *base, "--order", "yours"]) == 0
+    assert [int(line.split()[0]) for line in listed(capsys.readouterr().out)] == expected_rank
+
+    with JobDB(path) as db:
+        # Place acme/2 first, acme/1 second; leave zeta/1 and acme/3 unplaced so acme/3 prints
+        # ahead of acme/2 while still showing "similar to" the better-ranked acme/2.
+        db.set_order([ids["https://acme/2"], ids["https://acme/1"]])
+
+    assert cli.main(["list", *base]) == 0
+    default_lines = listed(capsys.readouterr().out)
+    assert [int(line.split()[0]) for line in default_lines] == expected_rank
+
+    assert cli.main(["list", *base, "--order", "rank"]) == 0
+    assert listed(capsys.readouterr().out) == default_lines
+
+    assert cli.main(["list", *base, "--order", "yours"]) == 0
+    yours_lines = listed(capsys.readouterr().out)
+    expected_yours = [
+        ids["https://zeta/1"],  # unplaced, best rank
+        ids["https://acme/3"],  # unplaced, next rank
+        ids["https://acme/2"],  # position 1
+        ids["https://acme/1"],  # position 2
+    ]
+    assert [int(line.split()[0]) for line in yours_lines] == expected_yours
+    acme3_line = next(line for line in yours_lines if "https://acme/3" in line)
+    assert acme3_line.endswith(f"· similar to #{ids['https://acme/2']}")
+
+    out_rank = tmp_path / "rank.csv"
+    assert cli.main(["export", str(out_rank), *base]) == 0
+    with open(out_rank, encoding="utf-8-sig", newline="") as f:
+        rank_urls = [r["Link to Application"] for r in csv.DictReader(f)]
+    by_id = {v: k for k, v in ids.items()}
+    assert rank_urls == [by_id[i] for i in expected_rank]
+
+    out_yours = tmp_path / "yours.csv"
+    assert cli.main(["export", str(out_yours), *base, "--order", "yours"]) == 0
+    with open(out_yours, encoding="utf-8-sig", newline="") as f:
+        yours_urls = [r["Link to Application"] for r in csv.DictReader(f)]
+    assert yours_urls == [by_id[i] for i in expected_yours]
+
+
 TIERS = '{"A": ["Arden, ME", "Ashford, ME"], "B": ["Portsmouth, NH"], "C": []}'
 
 

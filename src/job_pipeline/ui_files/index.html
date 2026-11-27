@@ -80,22 +80,11 @@
       <div class="toolbar">
         <input type="search" id="search" placeholder="Filter every column…" aria-label="Filter jobs">
         <div class="chips" id="status-chips" role="group" aria-label="Status"></div>
-        <label class="toggle"><input type="checkbox" id="hide-filtered"> Hide filtered out</label>
+        <label class="toggle" id="show-filtered-toggle" hidden><input type="checkbox" id="show-filtered"> <span id="show-filtered-text">Show jobs your preferences rule out</span></label>
         <span class="spacer"></span>
-        <details class="menu" id="columns-menu">
-          <summary>Columns</summary>
-          <div class="menu-body">
-            <div class="menu-actions">
-              <button type="button" id="columns-all">Show all</button>
-              <button type="button" id="columns-reset">Reset</button>
-            </div>
-            <div id="column-toggles"></div>
-          </div>
-        </details>
         <!-- Shown once rows have been moved into your own order (app.js renderStatus). -->
         <button type="button" id="order-reset" hidden
                 title="Forget the order you moved the rows into and show them best first">Back to rank order</button>
-        <button type="button" id="scan-selected">Scan selected companies</button>
         <button type="button" id="add-job">Add job</button>
         <button type="button" id="refresh">Refresh</button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
@@ -107,6 +96,8 @@
         <span class="fx">fx</span>
         <span class="cell-value" id="cell-value"></span>
       </div>
+      <!-- A column header's right-click menu: hide or move it, show hidden columns (app.js openColumnMenu). -->
+      <div class="column-menu" id="column-menu" role="menu" hidden></div>
       <div class="grid-wrap" id="grid-wrap" tabindex="0" aria-label="Jobs table">
         <table class="grid" id="grid">
           <thead></thead>
@@ -129,6 +120,7 @@
           <button type="submit" class="primary" id="company-add">Add company</button>
         </form>
         <span class="spacer"></span>
+        <button type="button" id="scan-selected">Scan checked companies</button>
         <button type="button" id="companies-refresh">Refresh</button>
       </div>
       <p class="company-help muted small">
@@ -171,6 +163,10 @@
 
   <!-- A popover, so it shows over an open dialog too (app.js toast). -->
   <div class="toast" id="toast" role="status" popover="manual" hidden></div>
+  <div class="col-help-pop" id="col-help" role="dialog" aria-labelledby="col-help-title" hidden>
+    <strong id="col-help-title"></strong>
+    <p id="col-help-text"></p>
+  </div>
 
   <dialog id="add-job-dialog" aria-labelledby="add-job-title">
     <form id="add-job-form" method="dialog">
@@ -179,6 +175,7 @@
       <label>Company <input id="add-company" name="company" required maxlength="200" autocomplete="organization"></label>
       <label>Position <input id="add-title" name="title" required maxlength="300" autocomplete="organization-title"></label>
       <label>Posting link <input id="add-url" name="url" type="url" maxlength="2000" placeholder="https://…"></label>
+      <label>How you learned of it <input id="add-learned-via" name="learned_via" maxlength="200" placeholder="e.g. a referral, LinkedIn, a career fair"></label>
       <label>Notes <textarea id="add-notes" name="notes" maxlength="4000"></textarea></label>
       <p class="survey-error" id="add-job-error" role="alert" hidden></p>
       <div class="dialog-actions">
@@ -219,6 +216,8 @@
         <article class="review-preview" id="review-preview" aria-label="Preview" tabindex="0"></article>
         <aside class="review-side">
           <a id="review-file" class="review-file" hidden>Download</a>
+          <a id="review-pdf" class="review-file" hidden>Download PDF</a>
+          <p class="review-note muted" id="review-pdf-note" role="status" hidden></p>
           <button type="button" id="review-undo" class="review-undo" hidden>Undo last change</button>
           <p class="review-busy" id="review-busy" role="status" hidden></p>
           <form id="review-form" class="review-form">
@@ -233,6 +232,9 @@
       <footer class="dialog-actions review-actions">
         <button type="button" id="review-done">Close</button>
         <button type="button" id="review-applied">Mark applied</button>
+        <label class="review-with-pdfs" id="review-with-pdfs-label" hidden>
+          <input type="checkbox" id="review-with-pdfs" checked> Include PDFs
+        </label>
         <a class="button primary" id="review-zip" download>Download for submission</a>
       </footer>
     </div>

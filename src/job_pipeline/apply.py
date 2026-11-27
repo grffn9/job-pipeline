@@ -451,13 +451,20 @@ def run_note(
         elif can_ask and not request and pages is None:
             shape = json.dumps({"questions": ["..."]})
             points.append(
-                "The applicant can answer questions, though not while you run. Where the prompt "
-                "says to ask them (or brainstorm with them), and only if their answers would "
-                f"clearly make this {_KINDS[kind]} better, save your questions as exactly "
-                f"`{QUESTIONS_FILE}`, JSON shaped like {shape}: one round, no more than the "
-                "prompt allows, each specific, with a likely answer suggested where you can. "
-                f"Then don't save `{output}` yet: end your reply, and job-pipeline runs you "
-                "again with their answers. If you need nothing from them, write it now. " + closing
+                "The applicant is on the page that started this run and answers your questions "
+                "there: job-pipeline pauses the build, shows them your questions and runs you "
+                "again with their answers. Where the prompt says to ask them (or brainstorm "
+                f"with them), save your questions as exactly `{QUESTIONS_FILE}`, JSON shaped "
+                f"like {shape}: one round, no more than the prompt allows, each specific, with "
+                f"a likely answer suggested where you can. Then don't save `{output}` yet: end "
+                "your reply. Every question you have goes in that file: never list them in the "
+                "JSON below instead, and never write the document while you still have one. "
+                "If you need nothing from them, write it now. " + closing
+            )
+        elif pages is not None:
+            points.append(
+                "This run only fits the saved document to one page: ask nothing and leave "
+                "`questions` empty. " + closing
             )
         else:
             points.append(
@@ -1705,7 +1712,8 @@ class _Job:
     ) -> float:
         """Run the agent for kind's document, letting it ask the applicant first when the page
         that started the build can answer (Options.progress): a run that saves questions in
-        QUESTIONS_FILE has them answered on the page and runs again with the answers, once.
+        QUESTIONS_FILE, or writes the document and lists them in its closing JSON anyway, has
+        them answered on the page and runs again with the answers, once.
         When the run that wrote the document began."""
         progress = self.opts.progress
         if progress is None or not progress.can_ask or self.opts.interactive:
@@ -1718,9 +1726,11 @@ class _Job:
         except (OSError, ValueError):  # it asked nothing; UnicodeDecodeError is a ValueError
             questions = []
         path.unlink(missing_ok=True)
+        if not questions:  # one that wrote the document anyway and listed them in its reply
+            questions = parse_summary(self.replies[-1][1] or "").get("questions", [])
         if not questions:
             return start
-        self.replies.pop()  # the round that asked wrote no document: its reply isn't kept
+        self.replies.pop()  # the round that asked: the answered run's reply replaces it
         answers = progress.ask(self.id, kind, questions)
         if answers is None:
             verb = "were" if kind == "questions" else "was"

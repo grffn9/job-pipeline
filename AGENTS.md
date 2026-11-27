@@ -50,12 +50,18 @@ and builds per-job application packets (tailored resume and cover letter) for th
   each run reports its step, each job's result and its agent's questions to a `--progress`
   folder of its own (`progress.py`), the job's row shows them, its Answer questions dialog
   answers them (`ui.Runs.answer`), and a built packet's Review dialog shows its pieces
-  (`ui.review_pieces`), queues `job-pipeline revise` runs and downloads them as one zip.
+  (`ui.review_pieces`), each .docx as its PDF pages where the server has an exporter
+  (`previews.py` renders them with `pages.render`, outside the agent and cached per file
+  version in the account's runs folder; until then, or without an exporter, `docx_page.py` reads
+  the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages, and
+  the text is the last fallback), queues `job-pipeline revise`
+  runs and downloads them as one zip, with or without the PDFs.
 - Companies tab: the list is the survey's companies answer, edited through
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
   notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
-  the server's slots, logged as a scan run). An unticked company's jobs are hidden from
+  the server's slots, logged as a scan run). Companies that only appear in stored jobs follow
+  the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login

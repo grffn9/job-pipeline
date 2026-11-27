@@ -153,6 +153,16 @@ def _postings(rec: dict) -> list[tuple[list[str], str, tuple[str, ...]]]:
     return out
 
 
+def places(rec: dict) -> list[tuple[str, str]]:
+    """(place, workplace) for every place the row's own posting and its folded-in ones list,
+    each place once (the first posting that lists it wins), in that order."""
+    out: dict[str, str] = {}
+    for locs, workplace, _ in _postings(rec):
+        for loc in locs:
+            out.setdefault(loc, workplace)
+    return list(out.items())
+
+
 def verdict(rec: dict, prefs: Prefs) -> location.Verdict:
     """The best location verdict across the row's own posting and its folded-in variants;
     when none keeps the row, the row's own verdict (with its drop reason)."""
@@ -250,6 +260,19 @@ def rank_rows(rows: list[dict], prefs: Prefs, max_per_company: int | None = None
         if seen[company] <= max_per_company:
             kept.append(rec)
     return kept
+
+
+def _position_key(rec: dict) -> tuple[bool, int]:
+    value = rec.get("position")
+    pos = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+    return (pos > 0, pos)
+
+
+def in_your_order(ranked: list[dict]) -> list[dict]:
+    """ranked (best first) in the order the person dragged the jobs into (each row's position,
+    1 first; 0 = not placed yet): unplaced jobs first in rank order, then the placed ones by
+    position. With none placed, that is rank order (matches inYourOrder in app.js)."""
+    return sorted(ranked, key=_position_key)
 
 
 def similar_to(rows: list[dict]) -> dict[int, int]:

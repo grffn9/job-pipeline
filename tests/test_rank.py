@@ -792,3 +792,27 @@ def test_the_company_name_matches_in_any_case_and_spacing():
 def test_without_company_types_the_size_key_leaves_the_order_to_the_next_key():
     rows = [row("Beta", pay=usd(90_000)), row("Acme", pay=usd(150_000))]
     assert order(rows, prefs("size", "comp", employer_types=EMPLOYERS)) == ["Acme", "Beta"]
+
+
+# --- in_your_order: the order the person dragged jobs into (position, 1 first; 0 = unplaced) ---
+
+
+def test_in_your_order_puts_unplaced_in_rank_order_then_placed_by_position():
+    from job_pipeline.rank import in_your_order
+
+    ranked = [
+        {"id": 10, "position": 2},
+        {"id": 20, "position": 0},
+        {"id": 30, "position": 1},
+        {"id": 40, "position": -1},
+        {"id": 50},  # missing position reads as unplaced
+    ]
+    assert [r["id"] for r in in_your_order(ranked)] == [20, 40, 50, 30, 10]
+
+
+def test_in_your_order_with_no_placed_jobs_stays_in_rank_order():
+    from job_pipeline.rank import in_your_order
+
+    ranked = [{"id": 5, "position": 0}, {"id": 3, "position": 0}, {"id": 9, "position": 0}]
+    assert in_your_order(ranked) == ranked
+    assert in_your_order(ranked) is not ranked
