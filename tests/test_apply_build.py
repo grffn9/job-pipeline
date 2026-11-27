@@ -1342,6 +1342,15 @@ def test_a_rebuild_moves_the_last_answers_aside(env):
 # --- the setup survey's templates as the sources ---
 
 TEMPLATE_NOTE = "Follow the applicant's cover letter template `resume/cover_letter_template"
+STYLE_NOTE = "Use the applicant's cover letter `resume/cover_letter_template"
+
+
+def bundled_prompt(name: str) -> str:
+    """A bundled prompt as the agent gets it, before the run note."""
+    from job_pipeline import prompts
+
+    text = prompts.render(prompts.find(name, None), {"name": "1_Acme_MLEngineer"})
+    return text.replace("\r\n", "\n")
 
 
 def survey(env, letter=None, skip=False) -> Onboarding:
@@ -1372,13 +1381,58 @@ def test_the_surveys_resume_is_the_packets_source_and_the_notes_say_so(env):
     assert not (folder / "resume").exists()
 
 
-def test_a_letter_follows_the_surveys_cover_letter_template(env):
+def test_a_survey_letter_reads_its_cover_letter_upload_as_a_style_guide_only(env):
     env.posting = Posting(POSTING, LETTER_FORM, "describe")
     out, runner = env.build(survey=survey(env, letter=("Mine.md", b"Dear [Company],")))
     assert out.status == "built", out.message
     assert len(runner.prompts) == 2
-    assert f"{TEMPLATE_NOTE}.md`" in runner.prompts[1]
-    assert TEMPLATE_NOTE not in runner.prompts[0]
+    assert f"{STYLE_NOTE}.md` as a style guide only" in runner.prompts[1]
+    assert TEMPLATE_NOTE not in runner.prompts[1]
+    assert STYLE_NOTE not in runner.prompts[0]
+
+
+def test_a_survey_packets_letter_is_written_with_the_profile_letter_prompt(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    folder = env.folder()
+    seen = []
+    letter = Run(during=lambda: seen.append(sorted(p.name for p in (folder / "resume").iterdir())))
+    out, runner = env.build(FakeRunner([Run(), letter]), survey=survey(env))
+    assert out.status == "built", out.message
+    profile = bundled_prompt("profile-cover-letter")
+    assert runner.prompts[1].startswith(profile + "\n\n## job-pipeline")
+    assert not runner.prompts[0].startswith(profile)
+    assert seen == [["setup-answers.json", "template.docx"]]  # what the prompt reads
+    assert STYLE_NOTE not in runner.prompts[1]  # nothing uploaded: the standard style
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    assert "profile-cover-letter (bundled" in notes
+
+
+def test_a_resume_folder_packets_letter_keeps_the_cover_letter_prompt(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    assert runner.prompts[1].startswith(bundled_prompt("cover-letter") + "\n\n## job-pipeline")
+
+
+def test_a_configured_letter_prompt_wins_over_the_profile_one(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    prompts_dir = env.tmp / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "my-letter.md").write_text("My own letter prompt", encoding="utf-8")
+    prefs = Prefs(letter_prompt="my-letter")
+    out, runner = env.build(survey=survey(env), prompts_dir=prompts_dir, prefs=prefs)
+    assert out.status == "built", out.message
+    assert runner.prompts[1].startswith("My own letter prompt\n\n## job-pipeline")
+
+
+def test_a_survey_packets_essays_keep_the_cover_letter_prompts_questions_mode(env):
+    env.posting = Posting(POSTING, [*LETTER_FORM, ESSAY, CHANGED], "describe")
+    runs = [Run(), Run(), Run(answers=answers(WHY, STORY))]
+    out, runner = env.build(FakeRunner(runs), survey=survey(env), essays=True)
+    assert out.status == "built", out.message
+    assert runner.prompts[1].startswith(bundled_prompt("profile-cover-letter"))
+    assert runner.prompts[2].startswith(bundled_prompt("cover-letter"))
+    assert "Write in questions mode" in runner.prompts[2]
 
 
 def test_a_skipped_cover_letter_is_drafted_once_into_the_survey_then_followed(env):
@@ -1394,7 +1448,7 @@ def test_a_skipped_cover_letter_is_drafted_once_into_the_survey_then_followed(en
     assert out.status == "built", out.message
     assert len(runner.prompts) == 3  # resume, template, letter
     assert "template mode" in runner.prompts[1] and "template mode" not in runner.prompts[2]
-    assert f"{TEMPLATE_NOTE}.docx`" in runner.prompts[2] and seen == [True]
+    assert f"{STYLE_NOTE}.docx`" in runner.prompts[2] and seen == [True]
     drafted = env.tmp / "survey" / "cover_letter.docx"
     assert apply.docx_text(drafted).startswith("Dear [Company],")
     assert not store.needs_letter_draft() and store.view()["letter_drafted"] is True
@@ -1403,7 +1457,7 @@ def test_a_skipped_cover_letter_is_drafted_once_into_the_survey_then_followed(en
 
     again, runner = env.build(survey=store, rebuild=True)  # used from then on, not redrafted
     assert again.status == "built", again.message
-    assert len(runner.prompts) == 2 and f"{TEMPLATE_NOTE}.docx`" in runner.prompts[1]
+    assert len(runner.prompts) == 2 and f"{STYLE_NOTE}.docx`" in runner.prompts[1]
     assert apply.docx_text(drafted).startswith("Dear [Company],")
 
 
@@ -1419,7 +1473,7 @@ def test_a_template_the_agent_didnt_save_is_flagged_and_the_letter_still_written
     store = survey(env, skip=True)
     out, runner = env.build(FakeRunner([Run(), Run(save=False)]), survey=store)
     assert out.status == "built", out.message
-    assert len(runner.prompts) == 3 and TEMPLATE_NOTE not in runner.prompts[2]
+    assert len(runner.prompts) == 3 and STYLE_NOTE not in runner.prompts[2]
     assert any("cover letter template" in f and "wasn't drafted" in f for f in out.flags)
     assert store.needs_letter_draft()  # tried again with the next letter
 

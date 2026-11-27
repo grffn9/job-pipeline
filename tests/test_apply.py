@@ -8,6 +8,7 @@ import pytest
 from job_pipeline import apply
 from job_pipeline.forms import Field
 from job_pipeline.onboarding import Onboarding
+from job_pipeline.prefs import Prefs
 
 
 def test_packet_name_is_id_company_and_role_before_its_qualifier():
@@ -359,6 +360,26 @@ def test_run_note_for_a_letter_follows_the_applicants_template():
     note = apply.run_note("letter", output="Cover_Letter.docx", letter_template=template)
     assert f"Follow the applicant's cover letter template `{template}`" in note
     assert "cover_letter_template" not in apply.run_note("letter", output="Cover_Letter.docx")
+
+
+def test_run_note_for_a_survey_letter_reads_its_template_as_a_style_guide_only():
+    template = "resume/cover_letter_template.pdf"
+    note = apply.run_note(
+        "letter", output="Cover_Letter.docx", letter_template=template, style_only=True
+    )
+    assert f"Use the applicant's cover letter `{template}` as a style guide only" in note
+    assert "layout, tone and length" in note and "never from its text" in note
+    assert "Follow the applicant's cover letter template" not in note
+    bare = apply.run_note("letter", output="Cover_Letter.docx", style_only=True)
+    assert "cover_letter_template" not in bare and "style guide" not in bare
+
+
+def test_a_survey_packets_letter_uses_the_profile_prompt_unless_another_is_configured(tmp_path):
+    survey = Onboarding(tmp_path / "survey")
+    assert apply.letter_prompt(Prefs(), None) == "cover-letter"
+    assert apply.letter_prompt(Prefs(), survey) == apply.PROFILE_LETTER == "profile-cover-letter"
+    assert apply.letter_prompt(Prefs(letter_prompt="mine"), survey) == "mine"
+    assert apply.letter_prompt(Prefs(letter_prompt="mine"), None) == "mine"
 
 
 def test_run_note_for_a_letter_template_drafts_one_for_any_job():
