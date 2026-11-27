@@ -313,7 +313,8 @@ ANSWERS = {  # a valid answer to every step that isn't an upload
     "titles": ["Financial Analyst"],
     "company_types": ["large", "midsize", "growth", "startup", "small", "public"],
     "companies": [{"name": "Fidelity", "selected": True}],
-    "links": {"linkedin": "https://www.linkedin.com/in/ada"},
+    "experiences": [{"title": "Analyst intern", "description": "Built a risk model."}],
+    "links":{"linkedin": "https://www.linkedin.com/in/ada"},
     "location": {"relocate": None},
     "workplace": ["Hybrid"],
     "experience": "entry",
@@ -359,6 +360,19 @@ def test_the_next_question_is_the_first_one_unanswered_until_all_are(tmp_path):
     assert store.view()["next"] == "personal"
     for step_id, value in ANSWERS.items():
         store.answer(step_id, value)
+    assert store.view()["next"] == "resume"
+    store.save_file("resume", "My CV.docx", DOCX)
+    assert store.view()["next"] == "cover_letter"
+    store.skip("cover_letter")
+    view = store.view()
+    assert view["next"] is None and view["complete"] is True
+
+
+def test_an_unfinished_survey_asks_an_unneeded_question_in_turn(tmp_path):
+    store = Onboarding(tmp_path)
+    for step_id, value in ANSWERS.items():
+        if step_id != "experiences":
+            store.answer(step_id, value)
     # Unfinished, so an unneeded question still comes in turn: a reload doesn't skip it.
     assert store.view()["next"] == "experiences"
     store.save_file("resume", "My CV.docx", DOCX)
