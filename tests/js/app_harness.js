@@ -30,12 +30,14 @@
 // toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
 // order shows).
-// Columns: {drag: key, drop: key} drags one column's header onto another's, {move: key, dir:
-// "left" | "right"} presses that column's move button in the Columns menu, "columns-reset"
-// presses the menu's Reset, and {select: key, id} clicks a cell. setup `storage` seeds
-// localStorage. The output also has `heads` (the table's column labels, in order), `toggles`
-// (the Columns menu's, in order), `moveOff` (the menu's disabled move buttons, "key dir"),
-// `cellRef` (the formula bar's cell reference) and `storage` (localStorage at the end).
+// Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
+// right-clicks that column's header (the column menu opens), {columnItem: text} presses the
+// open column menu's item with that text, {columnKey: key} presses a key in the open column
+// menu, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
+// also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
+// shown items' text, off: the disabled ones' text, prevented: whether the right-click kept
+// the browser's own menu away}), `cellRef` (the formula bar's cell reference) and `storage`
+// (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
 // "companies-load" reloads the list; `companies` in the output is the rows' keys, in order.
@@ -335,7 +337,9 @@ async function main() {
   const body = querySelector("#grid tbody");
   const row = (id) => body.querySelector(`tr[data-id="${id}"]`);
   const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
-  const toggleRow = (key) => node("column-toggles").children.find((c) => c.dataset.key === key);
+  const columnMenu = node("column-menu");
+  columnMenu.hidden = true; // as in index.html
+  let prevented = false;
   const transfer = () => ({ effectAllowed: "", dropEffect: "", setData() {}, getData: () => "" });
   for (const action of actions) {
     if (action === "apply") {
@@ -489,8 +493,18 @@ async function main() {
       node(action.check).fire("change");
     } else if (action.press) {
       node(action.press).fire("click");
-    } else if (action === "columns-reset") {
-      node("columns-reset").fire("click");
+    } else if (action.rightClick) {
+      const th = head(action.rightClick);
+      th.fire("contextmenu", { clientX: 40, clientY: 60, preventDefault: () => (prevented = true) });
+    } else if (action.columnItem) {
+      const item = [...columnMenu.walk()].find(
+        (n) => n.attrs.role === "menuitem" && n.textContent === action.columnItem,
+      );
+      if (!item) throw new Error(`no column menu item ${action.columnItem}`);
+      item.fire("click");
+      for (const fn of [...(pageListeners.click || [])]) fn({ target: item, preventDefault() {} });
+    } else if (action.columnKey) {
+      columnMenu.fire("keydown", { key: action.columnKey, target: columnMenu });
     } else if (action.drag) {
       const from = head(action.drag);
       const to = head(action.drop);
@@ -499,8 +513,6 @@ async function main() {
       to.fire("dragover", { dataTransfer });
       to.fire("drop", { dataTransfer });
       from.fire("dragend", { dataTransfer });
-    } else if (action.move) {
-      toggleRow(action.move).querySelector(`button[data-dir="${action.dir}"]`).fire("click");
     } else if (action.select) {
       querySelector("#grid-wrap").fire("click", { target: row(action.id).querySelector(`td.c-${action.select}`) });
     } else if (action.company) {
@@ -535,8 +547,7 @@ async function main() {
   const heads = [...querySelector("#grid thead").walk()].filter((n) => n.tag === "th" && n.dataset.key);
   const label = (n) =>
     [...n.walk()].find((k) => k.tag === "button" && k.className === "sort")?.textContent ?? "";
-  const toggles = node("column-toggles").children;
-  const toggleText = (r) => [...r.walk()].filter((k) => k.tag === "#text").map((k) => k.textContent.trim());
+  const menuItemsShown = [...columnMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   process.stdout.write(
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
@@ -560,12 +571,12 @@ async function main() {
       noData: !querySelector("#no-data").hidden,
       orderReset: !node("order-reset").hidden,
       heads: heads.map(label),
-      toggles: toggles.map((r) => toggleText(r).filter(Boolean).join(" ")),
-      moveOff: toggles.flatMap((r) =>
-        [...r.walk()]
-          .filter((k) => k.tag === "button" && k.disabled)
-          .map((k) => `${r.dataset.key} ${k.dataset.dir}`),
-      ),
+      columnMenu: {
+        open: !columnMenu.hidden,
+        items: menuItemsShown.map((n) => n.textContent),
+        off: menuItemsShown.filter((n) => n.disabled).map((n) => n.textContent),
+        prevented,
+      },
       cellRef: node("cell-ref").textContent,
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),

@@ -4164,7 +4164,7 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     page = open_page(browser, new_site)
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
     note = page.inner_text("#grid tbody")
-    assert "No jobs yet" in note and "Scan selected companies" in note
+    assert "No jobs yet" in note and "Companies tab" in note
     assert "job-pipeline" not in note  # a user-facing page: no commands to run
     assert page.is_hidden("#banner")  # no error
     assert not new_site.missing.exists()
@@ -4307,15 +4307,24 @@ def header_keys(page) -> list[str]:
     )
 
 
-def menu_keys(page) -> list[str]:
+def column_menu(page, key: str) -> list[str]:
+    """Right-click a column's header; the column menu's items."""
+    page.click(f"#grid th[data-key='{key}']", button="right")
+    page.wait_for_selector("#column-menu:not([hidden])")
     return page.eval_on_selector_all(
-        "#column-toggles .column-row", "rows => rows.map(r => r.dataset.key)"
+        "#column-menu [role=menuitem]", "items => items.map(i => i.textContent)"
     )
+
+
+def column_item(page, key: str, text: str) -> None:
+    """Right-click a column's header and press its column menu's item with that text."""
+    column_menu(page, key)
+    page.click(f"#column-menu [role=menuitem]:text-is('{text}')")
+    page.wait_for_selector("#column-menu", state="hidden")
 
 
 def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
     page = jobs_page(site, browser)
-    server = menu_keys(page)
     shown = header_keys(page)
     a, b = shown[1], shown[3]
     page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
@@ -4326,32 +4335,33 @@ def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
         arg=swapped,
     )
     assert header_keys(page) == swapped
-    assert menu_keys(page) == [b if k == a else a if k == b else k for k in server]
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert header_keys(page) == swapped
-    page.click("#columns-menu summary")
-    page.click("#columns-reset")
+    column_item(page, a, "Reset columns")
     assert header_keys(page) == shown
-    assert menu_keys(page) == server
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert header_keys(page) == shown
 
 
-def test_a_columns_menu_arrow_swaps_with_its_neighbour_and_keeps_focus(site, browser):
+def test_the_column_menus_move_right_swaps_a_column_with_its_neighbour(site, browser):
     page = jobs_page(site, browser)
-    before = menu_keys(page)
-    page.click("#columns-menu summary")
-    page.click(f"#column-toggles .column-row[data-key='{before[1]}'] button[data-dir='right']")
-    after = [before[0], before[2], before[1], *before[3:]]
-    assert menu_keys(page) == after
-    assert [k for k in header_keys(page) if k in before[:3]] == after[:3]
-    focused = page.evaluate(
-        "() => { const e = document.activeElement;"
-        " return [e.dataset.dir, e.closest('.column-row').dataset.key]; }"
-    )
-    assert focused == ["right", before[1]]
+    before = header_keys(page)
+    column_item(page, before[1], "Move right")
+    assert header_keys(page) == [before[0], before[2], before[1], *before[3:]]
+
+
+def test_the_column_menu_opens_from_the_keyboard_and_escape_returns_focus(site, browser):
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    page.focus(f"#grid th[data-key='{key}'] button.sort")
+    page.keyboard.press("Shift+F10")
+    page.wait_for_selector("#column-menu:not([hidden])")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#column-menu")
+    assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
 
 
 def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
@@ -4388,16 +4398,16 @@ def test_status_chips_filter_the_rows_and_all_clears_them(site, browser):
 def test_hiding_a_column_drops_it_from_the_table_and_is_remembered(site, browser):
     page = jobs_page(site, browser)
     assert len(column(page, "company")) == 6
-    page.click("#columns-menu summary")
-    page.uncheck("#column-toggles label:has-text('Company') input")
+    column_item(page, "company", "Hide Company")
     assert column(page, "company") == []
     assert page.locator("#grid button.sort:text-is('Company')").count() == 0
-    assert page.inner_text("#status-left") == "6 of 6 jobs shown · 1 column hidden"
+    assert page.inner_text("#status-left") == (
+        "6 of 6 jobs shown · 1 column hidden: right-click a header to show it"
+    )
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert column(page, "company") == [] and len(column(page, "title")) == 6
-    page.click("#columns-menu summary")
-    page.click("#columns-all")
+    column_item(page, "title", "Show Company")
     assert len(column(page, "company")) == 6
 
 

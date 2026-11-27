@@ -963,7 +963,7 @@ SET_UP_POSTS = (
     | COMPANY_POSTS
     | RUN_POSTS
 )
-NO_RESCAN = "this server can't rescan one company: use Scan selected companies on the Jobs tab"
+NO_RESCAN = "this server can't rescan one company: use Scan checked companies"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
