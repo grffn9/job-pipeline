@@ -5,7 +5,6 @@ import pytest
 
 from job_pipeline.comp import Pay
 from job_pipeline.db import (
-    EDITABLE,
     MANUAL_LABEL,
     SCHEMA_VERSION,
     SOURCE_LABEL,
@@ -489,7 +488,7 @@ def test_repost_after_applying_keeps_hand_fields_and_adds_a_variant(tmp_path):
         res = db.add([repost], "2026-11-21")
         assert (res.added, res.updated) == (0, [row["id"]])
         (after,) = db.list()
-        assert {k: after[k] for k in EDITABLE} == hand
+        assert {k: after[k] for k in hand} == hand
         for k in ("title", "company", "url", "category", "level", "reason", "learned_via"):
             assert after[k] == row[k]
         assert after["variants"] == [
@@ -1441,3 +1440,102 @@ def test_hand_typed_stability_reads_as_its_sign(tmp_path, typed, read):
     conn.close()
     with JobDB(path) as db:
         assert db.list()[0]["stability"] == read
+
+
+# --- correcting a job a scan got wrong ---
+
+
+def test_update_corrects_scanned_fields_and_their_duplicate_keys(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Enginer", company="Acme")], "2026-11-14")
+        (row,) = db.list()
+        db.update(
+            row["id"],
+            title=" ML Engineer ",
+            company="Acme AI",
+            pay="$120,000 - $150,000/year",
+            materials=["Resume", "Cover Letter (optional)"],
+            locations="Boston, MA; Remote",
+            workplace="hybrid",
+            culture="good signs",
+            deadline="12/01/2026",
+        )
+        row = db.get(row["id"])
+        assert (row["title"], row["company"]) == ("ML Engineer", "Acme AI")
+        assert (row["title_key"], row["company_key"]) == ("ml engineer", "acme ai")
+        assert (row["pay"]["min"], row["pay"]["max"]) == (120000.0, 150000.0)
+        assert row["materials"] == "Resume, Cover Letter (optional)"
+        assert row["locations"] == ["Boston, MA", "Remote"]
+        assert (row["workplace"], row["culture"], row["deadline"]) == ("hybrid", 3, "2026-12-01")
+        # The corrected title is what a rescan of the posting now finds.
+        assert db.find(make("ml engineer", company="ACME AI", url="https://other")) is not None
+        with pytest.raises(DBError, match="blank"):
+            db.update(row["id"], title=" ", notes="kept?")
+        assert db.get(row["id"])["notes"] is None  # a refused edit saves nothing
+        for bad in (
+            {"scan_date": "2026-01-01"},
+            {"source": "lever"},
+            {"packet": "x"},
+            {"form_read": "1"},
+        ):
+            with pytest.raises(DBError, match="Can't edit"):
+                db.update(row["id"], **bad)
+
+
+def test_a_rescan_never_undoes_a_correction(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        wrong = Pay(10.0, 20.0, interval="hour")
+        db.add([make("ML Engineer", url="https://acme/1", pay=wrong, benefits=1)], "2026-11-14")
+        (row,) = db.list()
+        db.update(row["id"], pay="", benefits="3", locations="Boston, MA", clearance="none")
+        again = make(
+            "ML Engineer", url="https://acme/1", pay=wrong, benefits=2, location="Austin, TX",
+            clearance="active",
+        )  # fmt: skip
+        db.add([again], "2026-11-15")
+        row = db.get(row["id"])
+        assert row["pay"] is None  # cleared by hand: the scan doesn't fill it back in
+        assert (row["benefits"], row["locations"], row["clearance"]) == (3, ["Boston, MA"], "none")
+        assert row["edited"] == ["pay", "benefits", "locations", "clearance"]
+
+
+def test_a_form_read_later_never_replaces_materials_picked_by_hand(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", job_id="1")], "2026-11-14")
+        (row,) = db.list()
+        db.update(row["id"], materials=["Resume", "Transcript"], essays="1")
+        form = make("ML Engineer", url="https://acme/1", job_id="1", form_read=True, essays=3,
+                    materials=["Resume", "Cover Letter"])  # fmt: skip
+        db.add([form], "2026-11-15")
+        row = db.get(row["id"])
+        assert (row["materials"], row["essays"], row["form_read"]) == (
+            "Resume, Transcript",
+            1,
+            True,
+        )
+
+
+def test_a_v11_database_gains_the_edited_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    conn = sqlite3.connect(path)  # back to version 11: before corrections were recorded
+    conn.execute("ALTER TABLE jobs DROP COLUMN edited")
+    conn.execute("UPDATE schema_version SET version = 11")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        (row,) = db.list()
+        assert row["edited"] == []
+        db.update(row["id"], level="entry")
+        assert db.get(row["id"])["edited"] == ["level"]
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert list(tmp_path.glob("jobs-*-v11.db"))
+
+
+def test_tracking_your_progress_is_not_a_correction(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        db.update(row["id"], status="applied", notes="sent", submitted="2026-11-20")
+        assert db.get(row["id"])["edited"] == []
