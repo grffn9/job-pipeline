@@ -166,7 +166,15 @@ class Env:
     reads: list = field(default_factory=list)
 
     def build(
-        self, runner=None, job_id=1, prompts_dir=None, prefs=None, row=None, survey=None, **opts
+        self,
+        runner=None,
+        job_id=1,
+        prompts_dir=None,
+        prefs=None,
+        row=None,
+        survey=None,
+        person="",
+        **opts,
     ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
         runner = FakeRunner() if runner is None else runner
@@ -179,6 +187,7 @@ class Env:
                 applications=self.apps,
                 resume_dir=self.resume,
                 survey=survey,
+                person=person,
                 prompts_dir=prompts_dir,
                 opts=apply.Options(AgentSpec("claude"), **opts),
                 runner=runner,
@@ -1442,6 +1451,35 @@ def test_a_survey_built_resume_is_written_from_the_profile_experiences(env):
     assert checked["documents"][0]["prompt"].startswith("profile-resume (bundled")
 
 
+BULLETS_SECTION = "## The resume-bullets prompt"
+
+
+def test_a_survey_built_resume_writes_its_bullets_with_the_resume_bullets_prompt(env):
+    # the agent can't reach the prompt library, so the build adds the prompt it uses
+    out, runner = env.build(survey=survey(env))
+    assert out.status == "built", out.message
+    first = runner.prompts[0]
+    body, rest = first.split(f"\n\n{BULLETS_SECTION}\n\n", 1)
+    assert body == bundled_prompt("profile-resume")
+    bullets, note = rest.split("\n</resume-bullets_prompt>\n\n", 1)
+    assert "<job_description>\njob_description.md" in bullets
+    assert note.startswith("## job-pipeline")  # the run note still comes last
+    notes = notes_of(env)
+    assert "profile-resume (bundled" in notes and "+ resume-bullets (bundled" in notes
+    checked = json.loads((env.folder() / ".checked.json").read_text(encoding="utf-8"))
+    assert "+ resume-bullets (bundled" in checked["documents"][0]["prompt"]
+
+
+def test_your_own_resume_bullets_prompt_wins_over_the_bundled_one(env):
+    prompts_dir = env.tmp / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "resume-bullets.md").write_text("My bullets for {{job_description}}", "utf-8")
+    out, runner = env.build(survey=survey(env), prompts_dir=prompts_dir)
+    assert out.status == "built", out.message
+    assert "<resume-bullets_prompt>\nMy bullets for job_description.md" in runner.prompts[0]
+    assert f"+ resume-bullets ({prompts_dir / 'resume-bullets.md'})" in notes_of(env)
+
+
 def test_your_own_resume_folder_keeps_the_tailor_resume_prompt(env):
     out, runner = env.build()
     assert out.status == "built", out.message
@@ -2273,6 +2311,48 @@ def revise(env, piece, request, runner=None, progress=None, survey=None):
     return out, runner
 
 
+def test_a_build_names_the_documents_after_the_applicant(env):
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, runner = env.build(person="Alex Rivera")
+    assert out.status == "built", out.message
+    assert out.packet == "1_Acme_MLEngineer"  # the folder keeps the job's name
+    assert out.files == ["Alex_Rivera_Resume.docx", "Alex_Rivera_Cover_Letter.docx"]
+    assert "Save the result as exactly `Alex_Rivera_Resume.docx`" in runner.prompts[0]
+    assert "The resume being sent is `Alex_Rivera_Resume.docx`" in runner.prompts[1]
+    assert sorted(p.name for p in env.folder().glob("*.docx")) == [
+        "Alex_Rivera_Cover_Letter.docx",
+        "Alex_Rivera_Resume.docx",
+    ]
+
+
+def test_a_rebuild_of_an_old_packet_renames_its_documents_after_the_applicant(env):
+    built(env)  # built before the applicant's name was known: 1_Acme_MLEngineer_Resume.docx
+    out, _ = env.build(person="Jane Doe", rebuild=True)
+    assert out.status == "built", out.message
+    assert out.files == ["Jane_Doe_Resume.docx", "Jane_Doe_Cover_Letter.docx"]
+    assert not (env.folder() / RESUME).exists()
+    assert (env.folder() / "old-1" / RESUME).is_file()
+
+
+def test_essays_only_reuses_an_old_packets_documents_by_their_names(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    env.build()
+    out, runner = env.build(
+        FakeRunner([Run(answers=answers(WHY, STORY))]), essays_only=True, person="Jane Doe"
+    )
+    assert out.status == "built", out.message
+    assert out.files[0] == RESUME
+    assert f"The resume being sent is `{RESUME}`" in runner.prompts[0]
+
+
+def test_revising_a_packet_named_after_the_applicant(env):
+    built(env, person="Jane Doe")
+    out, runner = revise(env, "letter", "Warmer")
+    assert out.status == "revised", out.message
+    assert out.files == ["Jane_Doe_Cover_Letter.docx"]
+    assert "The resume being sent is `Jane_Doe_Resume.docx`" in runner.prompts[0]
+
+
 def test_revising_the_resume_runs_the_resume_prompt_on_the_saved_file(env):
     built(env)
     seen = FakeProgress()
@@ -2370,6 +2450,136 @@ def test_a_packet_without_that_piece_cant_be_revised(env):
 
 def test_a_job_without_a_packet_cant_be_revised(env):
     out, runner = revise(env, "resume", "Shorter")
+    assert out.status == "failed" and "no packet" in out.message
+    assert runner.prompts == []
+
+
+# --- adding a piece the application form also asks for, from the review ---
+
+
+def add(env, piece, details="", runner=None, progress=None, survey=None):
+    runner = FakeRunner() if runner is None else runner
+    with JobDB(env.db_path, create=False) as db:
+        out = apply.add(
+            db,
+            db.get(1),
+            piece,
+            details,
+            prefs=Prefs(),
+            applications=env.apps,
+            resume_dir=env.resume,
+            prompts_dir=None,
+            opts=apply.Options(AgentSpec("claude"), progress=progress),
+            runner=runner,
+            today=date(2026, 11, 21),
+            survey=survey,
+        )
+    return out, runner
+
+
+def test_a_cover_letter_the_form_also_asks_for_is_written_into_the_packet(env):
+    built(env, form=RESUME_FORM)
+    assert not (env.folder() / LETTER).exists()
+    seen = FakeProgress(can_ask=False)
+    runner = FakeRunner([Run(("Dear Dana Lee",))])
+    out, runner = add(env, "letter", "Address it to Dana Lee", runner, progress=seen)
+    assert (out.status, out.message, out.files) == ("added", "", [LETTER])
+    folder = env.folder()
+    assert apply.docx_text(folder / LETTER) == "Dear Dana Lee"
+    assert "Write in letter mode" in runner.prompts[0]
+    assert f"The resume being sent is `{RESUME}`" in runner.prompts[0]
+    assert "Address it to Dana Lee" in runner.prompts[0]
+    assert f"`{LETTER}` is already saved" not in runner.prompts[0]  # written new, not revised
+    assert seen.steps == [(1, "Writing your cover letter")]
+    assert not (folder / "resume").exists() and not (folder / ".work").exists()
+    assert not (folder / ".lock").exists()
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    assert "## Revisions\n\n- 2026-11-21 added the cover letter: Address it to Dana Lee\n" in notes
+    assert env.row()["status"] == "ready"
+    assert apply.earlier_version(folder, "letter") is None  # nothing to undo back to
+
+
+def test_an_added_letter_can_ask_the_applicant_first(env):
+    built(env, form=RESUME_FORM)
+    first = Run(save=False, during=asks(env.folder(), "Who is the hiring manager?"))
+    seen = FakeProgress(answers=[["Dana Lee"]])
+    out, runner = add(env, "letter", "", FakeRunner([first, Run()]), progress=seen)
+    assert out.status == "added", out.message
+    assert seen.asked == [(1, "letter", ["Who is the hiring manager?"])]
+    assert "Answer: Dana Lee" in runner.prompts[1]
+
+
+def test_an_added_letter_is_kept_for_a_later_essays_only_run(env):
+    built(env, form=RESUME_FORM)
+    out, _ = add(env, "letter")
+    assert out.status == "added", out.message
+    record = json.loads((env.folder() / ".checked.json").read_text(encoding="utf-8"))
+    assert [d["kind"] for d in record["documents"]] == ["resume", "letter"]
+
+
+def test_essays_the_form_also_asks_are_drafted_into_answers_md(env):
+    built(env, form=RESUME_FORM)
+    pasted = (
+        "Why do you want to work at Acme?\nIn 200 words or fewer.\n\n"
+        "Tell us about a time you changed your mind.\nMax 60 chars."
+    )
+    runner = FakeRunner([Run(answers=answers(WHY, STORY))])
+    seen = FakeProgress(can_ask=False)
+    out, runner = add(env, "answers", pasted, runner, progress=seen)
+    assert (out.status, out.message, out.files) == ("added", "", ["answers.md"])
+    assert out.drafted == 2
+    prompt = runner.prompts[0]
+    assert "Write in questions mode" in prompt
+    assert "1. Why do you want to work at Acme?\n   In 200 words or fewer." in prompt
+    assert f"The resume being sent is `{RESUME}`" in prompt
+    assert seen.steps == [(1, "Drafting your essay answers")]
+    text = (env.folder() / "answers.md").read_text(encoding="utf-8")
+    assert "## 1. Why do you want to work at Acme?" in text
+    assert "Help text: In 200 words or fewer." in text and "Length: 8 of 200 words" in text
+    assert "Length: 59 of 60 characters" in text
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "- 2026-11-21 added the essay answers: 2 questions\n" in notes
+    assert "  - answers.md has blanks to fill: [product]\n" in notes
+
+
+def test_adding_essays_needs_the_questions(env):
+    built(env, form=RESUME_FORM)
+    out, runner = add(env, "answers", " \n ")
+    assert out.status == "failed" and "paste the essay questions" in out.message
+    assert runner.prompts == []
+
+
+def test_essays_are_never_added_under_a_rule_on_using_ai(env):
+    built(env, form=RESUME_FORM)
+    with JobDB(env.db_path, create=False) as db:
+        db.set_ai_rule(1, BAN)
+    out, runner = add(env, "answers", "Why Acme?")
+    assert out.status == "failed" and "rule on applicants using AI" in out.message
+    assert runner.prompts == []
+
+
+def test_a_piece_the_packet_has_is_revised_not_added(env):
+    built(env)
+    out, runner = add(env, "letter")
+    assert out.status == "failed" and "already has a cover letter" in out.message
+    assert runner.prompts == []
+    out, _ = add(env, "photo")
+    assert out.status == "failed" and "resume, letter or answers" in out.message
+
+
+def test_a_failed_add_leaves_the_packet_as_it_was(env):
+    built(env, form=RESUME_FORM)
+    before = tree(env.folder())
+    out, _ = add(env, "letter", "", FakeRunner([Run(broken=True)]))
+    assert out.status == "failed" and "isn't a readable Word file" in out.message
+    assert tree(env.folder()) == before
+    out, _ = add(env, "answers", "Why Acme?", FakeRunner([Run(answers="not json")]))
+    assert out.status == "failed" and "aren't readable" in out.message
+    assert tree(env.folder()) == before
+
+
+def test_a_job_without_a_packet_has_nothing_to_add_to(env):
+    out, runner = add(env, "letter")
     assert out.status == "failed" and "no packet" in out.message
     assert runner.prompts == []
 

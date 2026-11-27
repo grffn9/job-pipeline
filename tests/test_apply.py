@@ -71,6 +71,77 @@ def test_packet_name_never_cuts_the_id():
 
 
 @pytest.mark.parametrize(
+    ("name", "stem"),
+    [
+        ("Alex Rivera", "Alex_Rivera"),
+        ("  Zoë   O'Neil-Smith ", "Zoe_ONeil-Smith"),  # accents folded, apostrophe dropped
+        ("Mary Ann de la Cruz", "Mary_Ann_de_la_Cruz"),
+        ("", ""),
+        ("?! ..", ""),
+    ],
+)
+def test_file_stem_is_the_applicants_name_safe_for_a_file_name(name, stem):
+    assert apply.file_stem(name) == stem
+
+
+def test_piece_file_names_a_new_packets_documents_after_the_applicant(tmp_path):
+    assert apply.piece_file(tmp_path, "resume", "Jane Doe") == "Jane_Doe_Resume.docx"
+    assert apply.piece_file(tmp_path, "letter", "Jane Doe") == "Jane_Doe_Cover_Letter.docx"
+    assert apply.piece_file(tmp_path, "answers", "Jane Doe") == apply.ANSWERS
+
+
+def test_piece_file_falls_back_to_the_packet_name_without_an_applicant_name(tmp_path):
+    folder = tmp_path / "3_Google_SoftwareEngineerII"
+    folder.mkdir()
+    assert apply.piece_file(folder, "resume") == "3_Google_SoftwareEngineerII_Resume.docx"
+    assert apply.piece_file(folder, "letter", " ") == (
+        "3_Google_SoftwareEngineerII_Cover_Letter.docx"
+    )
+
+
+def test_piece_file_keeps_the_name_a_built_packet_already_uses(tmp_path):
+    folder = tmp_path / "3_Google_SoftwareEngineerII"
+    folder.mkdir()
+    (folder / "3_Google_SoftwareEngineerII_Resume.docx").write_bytes(b"PK")
+    (folder / "~$Google_SoftwareEngineerII_Resume.docx").write_bytes(b"lock")  # Word's lock
+    (folder / "Jane_Doe_Cover_Letter.docx").write_bytes(b"PK")
+    assert apply.piece_file(folder, "resume", "Jane Doe") == (
+        "3_Google_SoftwareEngineerII_Resume.docx"
+    )
+    assert apply.piece_file(folder, "letter") == "Jane_Doe_Cover_Letter.docx"
+
+
+def write_applicant(path, first="Jane", last="Doe"):
+    path.write_text(
+        f"first_name: {first}\nlast_name: {last}\nemail: jane@example.com\n", encoding="utf-8"
+    )
+
+
+def test_applicant_name_comes_from_the_applicant_profile(tmp_path):
+    write_applicant(tmp_path / "applicant.yaml", "Alex", "Rivera")
+    assert apply.applicant_name(tmp_path, {}) == "Alex Rivera"
+    write_applicant(tmp_path / "me.yaml", "Ada", "Lovelace")
+    assert apply.applicant_name(tmp_path, {"JOB_PIPELINE_APPLICANT": "me.yaml"}) == "Ada Lovelace"
+
+
+def test_applicant_name_falls_back_to_the_surveys_basics(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.answer(
+        "personal", {"name": "Ada Lovelace", "email": "a@example.com", "city": "Boston",
+                     "state": "MA"},
+    )  # fmt: skip
+    environ = {apply.SURVEY_VAR: str(tmp_path / "survey")}
+    assert apply.applicant_name(tmp_path, environ) == "Ada Lovelace"
+    (tmp_path / "applicant.yaml").write_text("not: [a profile", encoding="utf-8")  # unreadable
+    assert apply.applicant_name(tmp_path, environ) == "Ada Lovelace"
+
+
+def test_applicant_name_is_blank_with_no_profile_or_survey(tmp_path):
+    assert apply.applicant_name(tmp_path, {}) == ""
+    assert apply.applicant_name(tmp_path, {apply.SURVEY_VAR: str(tmp_path / "none")}) == ""
+
+
+@pytest.mark.parametrize(
     ("materials", "need"),
     [
         ("Resume, Cover Letter (optional)", "optional"),
@@ -648,6 +719,40 @@ def test_run_note_for_revising_the_essay_answers_keeps_their_layout():
     assert "job-pipeline counts each answer's length again" in note
     with pytest.raises(ValueError):
         apply.run_note("answers", output="answers.md")  # only a revision edits answers.md
+
+
+def test_run_note_for_a_document_the_form_also_asked_for_passes_on_what_it_asks():
+    note = apply.run_note("letter", output="Letter.docx", found="Address it to Dana Lee")
+    assert "the application form asks for this cover letter too" in note
+    assert "### What the application form asks for (from the applicant)" in note
+    assert note.rstrip().endswith("Address it to Dana Lee")
+    note = apply.run_note("letter", output="Letter.docx", found="")
+    assert "asks for this cover letter too" in note and "### What the" not in note
+
+
+def test_essay_questions_pasted_one_per_line_are_one_question_each():
+    fields = apply.essay_fields("  Why Acme?\n\nWhat would you build first?  \n")
+    assert [(f.label, f.description) for f in fields] == [
+        ("Why Acme?", ""),
+        ("What would you build first?", ""),
+    ]
+    fields = apply.essay_fields("Why Acme?\nWhat would you build first?")
+    assert [f.label for f in fields] == ["Why Acme?", "What would you build first?"]
+    assert all(f.required and forms_is_long(f) for f in fields)
+
+
+def test_essay_questions_in_blocks_keep_the_help_text_under_each():
+    text = "Why Acme?\nIn 200 words or fewer.\n\nA time you changed your mind\nMax 60 chars."
+    fields = apply.essay_fields(text)
+    assert [(f.label, f.description) for f in fields] == [
+        ("Why Acme?", "In 200 words or fewer."),
+        ("A time you changed your mind", "Max 60 chars."),
+    ]
+    assert apply.essay_fields(" \n ") == []
+
+
+def forms_is_long(f) -> bool:
+    return f.kind == "long"
 
 
 def test_questions_file_reads_the_agents_questions():

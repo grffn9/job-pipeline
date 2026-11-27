@@ -1032,6 +1032,42 @@ def test_a_revision_request_that_looks_like_a_flag_is_still_the_request(revising
     assert revising.revised[0].request == "--db other.db, and shorter"
 
 
+@pytest.fixture
+def adding(revising, monkeypatch):
+    """revising's setup with apply.add faked too, recording what it was given."""
+    from job_pipeline import apply
+
+    revising.added = []
+
+    def fake_add(db, row, piece, details, **kw):
+        revising.added.append(SimpleNamespace(row=row, piece=piece, details=details, **kw))
+        return revising.results.get(row["id"]) or apply.Outcome(row["id"], "added", "p")
+
+    monkeypatch.setattr(apply, "add", fake_add)
+    return revising
+
+
+def test_revise_add_writes_a_piece_the_form_also_asks_for(adding, capsys):
+    from job_pipeline import progress
+
+    folder = adding.tmp / "run3"
+    argv = ["1", "letter", "--add", "--request=To Dana Lee", "--progress", str(folder)]
+    assert run_revise(adding, *argv) == 0
+    (call,) = adding.added
+    assert (call.row["id"], call.piece, call.details) == (1, "letter", "To Dana Lee")
+    assert adding.revised == []
+    assert "Added the cover letter to #1" in capsys.readouterr().out
+    assert progress.read(folder)["results"] == {"1": {"state": "added", "message": ""}}
+
+
+def test_revise_add_needs_no_request_but_a_revision_does(adding, capsys):
+    assert run_revise(adding, "1", "letter", "--add") == 0
+    assert adding.added[0].details == ""
+    assert run_revise(adding, "1", "letter") == 2
+    assert "--request" in capsys.readouterr().out
+    assert adding.revised == []
+
+
 def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
     path, ids = make_ranked_db(applying.tmp)
     with JobDB(path) as db:
@@ -1230,6 +1266,7 @@ def test_apply_builds_from_the_setup_survey_when_there_is_no_resume_folder(
     assert apply.sources_line(applying.tmp / "nope", store) + "\n" in out
     assert "Resume sources: your Setup resume, My CV.docx (as the layout)" in out
     assert "Resume prompt: profile-resume — bundled (" in out  # written from the experiences
+    assert "  uses resume-bullets — bundled (" in out  # for the bullets
     assert applying.built[0].survey.folder == store.folder
 
     assert run_apply(applying, "2", "--dry-run") == 0
@@ -1400,6 +1437,28 @@ def test_apply_checks_the_prompts_before_reading_any_posting(
         assert {r["status"] for r in db.list()} == {"new"}
     if dry_run:  # the plan is still shown, so the run says what it would have done
         assert "  #1 Acme — ML Engineer -> 1_Acme_MLEngineer (cover letter: none)" in out
+
+
+def test_apply_checks_the_prompts_a_prompt_uses_before_reading_any_posting(
+    applying, monkeypatch, capsys
+):
+    from job_pipeline import posting
+
+    def no(*a, **kw):
+        raise AssertionError("no posting may be read once a prompt is known to be unusable")
+
+    monkeypatch.setattr(posting, "read", no)
+    monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(applying.tmp / "nope"))
+    store = setup_survey(applying.tmp / "survey")
+    monkeypatch.setenv("JOB_PIPELINE_ONBOARDING", str(store.folder))
+    folder = applying.tmp / "prompts"
+    folder.mkdir()
+    (folder / "resume-bullets.md").write_text("---\nname: [unclosed\n---\nBody", "utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_PROMPTS_DIR", str(folder))
+    assert run_apply(applying, "1") == 2
+    out = capsys.readouterr().out
+    assert "error: Prompt 'resume-bullets' in" in out and "can't be loaded" in out
+    assert applying.built == [] and "Building" not in out
 
 
 @pytest.mark.parametrize("extra", [[], ["--interactive"], ["--dry-run"]])
@@ -1730,6 +1789,25 @@ def test_apply_fill_names_boards_it_cannot_fill(filling, capsys):
     out = capsys.readouterr().out
     assert "--fill works on Greenhouse, Lever, Ashby and Workable forms" in out
     assert "--open" in out
+
+
+def test_apply_names_the_packets_documents_after_the_applicant(filling):
+    assert run_apply(filling, "1") == 0
+    assert filling.built[0].person == "Ada Lovelace"  # from applicant.yaml
+
+
+def test_apply_fill_uploads_documents_named_after_the_applicant(filling):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    folder = cli.ROOT / "applications" / "3_Acme_AIEngineer"
+    folder.mkdir(parents=True)
+    (folder / "Ada_Lovelace_Resume.docx").write_bytes(b"docx")
+    (folder / "Ada_Lovelace_Cover_Letter.docx").write_bytes(b"docx")
+    assert run_apply(filling, "3", "--fill") == 0
+    [call] = filling.fills
+    steps = {s.key: s.value for s in call.plan.steps}
+    assert steps["resume"] == str(folder / "Ada_Lovelace_Resume.docx")
+    assert steps["cover_letter"] == str(folder / "Ada_Lovelace_Cover_Letter.docx")
 
 
 def test_apply_fill_needs_the_packets_resume(filling, capsys):
@@ -2117,3 +2195,40 @@ def test_update_help_lists_the_correction_flags(capsys):
     help_text = capsys.readouterr().out
     for key in edits.FIELDS:
         assert "--" + key.replace("_", "-") in help_text
+
+
+def test_remove_hides_jobs_and_restore_brings_them_back(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert cli.main(["remove", "1", "2", "--db", str(path)]) == 0
+    assert "Removed #1, #2: a scan won't add them again" in capsys.readouterr().out
+    assert cli.main(["list", "--db", str(path)]) == 0
+    assert "0 jobs" in capsys.readouterr().out
+    assert cli.main(["list", "--removed", "--db", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "ML Engineer" in out and f"removed {date.today().isoformat()}" in out
+    assert cli.main(["restore", "1", "--db", str(path)]) == 0
+    assert "Restored #1" in capsys.readouterr().out
+    with JobDB(path) as db:
+        assert [r["id"] for r in db.list()] == [1]
+
+
+def test_remove_reports_a_missing_job_and_changes_nothing(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert cli.main(["remove", "1", "99", "--db", str(path)]) == 1
+    assert "No job with id 99" in capsys.readouterr().out
+    with JobDB(path) as db:
+        assert len(db.list()) == 2
+
+
+def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, capsys):
+    db_path = project / "jobs.db"
+    assert run(project, "scan", "--db", str(db_path)) == 0
+    with JobDB(db_path) as db:
+        acme_id = next(r["id"] for r in db.list() if r["company"] == "Acme")
+        db.remove(acme_id, "2026-11-20")
+    capsys.readouterr()
+    assert run(project, "scan", "--db", str(db_path), "--rescan") == 0
+    out = capsys.readouterr().out
+    assert "0 new jobs, 1 removed job left out" in out
+    with JobDB(db_path) as db:
+        assert all(r["company"] != "Acme" for r in db.list())

@@ -96,9 +96,8 @@ def test_job_rows_are_in_rank_order_with_every_stored_property(jobs):
     assert [r["id"] for r in rows] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml, ids.uk]
     assert [r["rank"] for r in rows] == [1, 2, 3, 4, 5, 6]
     for r in rows:
-        assert set(COLUMNS) - {"edited"} | {"id"} <= set(r)  # every stored field
-        for internal in ("title_key", "company_key", "edited"):  # bookkeeping stays out
-            assert internal not in r
+        assert set(COLUMNS) - set(ui._INTERNAL) | {"id"} <= set(r)  # every stored field shown
+        assert not set(ui._INTERNAL) & set(r)  # internal keys stay out
 
 
 def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
@@ -107,10 +106,26 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert ml["pay"] == "$120,000–$150,000 USD/year + equity"
     assert ml["pay_sort"] == 120000
     assert ml["where"] == "other" and ml["effort"] == 2  # no commute tiers; a letter costs 2
-    assert ml["locations"] == ["Boston, MA"] and ml["notes"] == "met them at a fair"
+    assert ml["notes"] == "met them at a fair"
     assert rows[jobs.ids.fde]["pay"] == "" and rows[jobs.ids.fde]["pay_sort"] is None
-    assert rows[jobs.ids.fde2]["similar_to"] == jobs.ids.fde
-    assert rows[jobs.ids.fde]["similar_to"] is None
+    assert not {"similar_to", "variants", "reason", "countries", "locations"} & set(ml)
+
+
+def test_location_sums_up_the_best_place_how_it_is_worked_and_the_others(tmp_path):
+    prefs = Prefs(commute=(("A", ("Boston, MA",)),))
+    job = Job(
+        "Acme", "AI Engineer", "https://a/1", location="Boston, MA",
+        extra_locations=["New York, NY", "Austin, TX"], workplace="hybrid",
+    )  # fmt: skip
+    remote = Job("Beta", "AI Engineer", "https://b/1", location="Remote", workplace="remote")
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([job, remote], "2026-11-14")
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, prefs, tmp_path)}
+    assert got["Acme"]["where"] == "Boston, MA (A) · Hybrid · +2 more"
+    assert got["Acme"]["where_all"] == ("Boston, MA (A) · Hybrid · also New York, NY; Austin, TX")
+    assert got["Beta"]["where"] == got["Beta"]["where_all"] == "remote"
+    assert ("where", "Location") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
 def test_job_rows_show_job_security_as_a_word_and_sort_stable_first(tmp_path):
@@ -204,8 +219,17 @@ def test_columns_cover_every_property_a_row_has(jobs):
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
     not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
-    assert set(keys) == set(row) - not_shown - sort_only
+    # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials)
+    # and every place the job lists (Location in full).
+    within = {"filtered", "essays", "where_all"}
+    assert set(keys) == set(row) - not_shown - sort_only - within
     assert all(c["label"] for c in ui.COLUMNS)
+
+
+def test_the_scores_that_need_it_explain_themselves():
+    helps = {c["key"]: c.get("help", "") for c in ui.COLUMNS}
+    assert {k for k, v in helps.items() if v} == {"culture", "growth", "balance"}
+    assert "mentorship" in helps["growth"] and "on-call" in helps["balance"]
 
 
 # --- apply runs: one `job-pipeline apply` process at a time ---
@@ -1298,6 +1322,7 @@ JOB_ROUTES = [
     ("POST", "/api/open", {"id": 1}),
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
     ("POST", "/api/order", {"ids": [1]}),
+    ("POST", "/api/jobs/remove", {"id": 1}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
@@ -1551,7 +1576,7 @@ def test_columns_say_how_each_correctable_field_is_edited():
     assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
     assert spec["culture"]["kind"] == "choice"
     for key in ("rank", "id", "effort", "where", "title_fit", "job_id", "source", "scan_date",
-                "status", "similar_to", "filtered", "packet", "form_read"):  # fmt: skip
+                "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
 
 
@@ -1567,13 +1592,14 @@ def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
     assert job["title"] == "Senior ML Engineer"
     assert job["materials"] == "Resume, Writing Sample, Transcript"
     assert job["effort"] == 3  # worked out again from the new materials
-    assert job["pay"] == "" and job["locations"] == ["Austin, TX"]
+    assert job["pay"] == ""
     assert "edited" not in job and "title_key" not in job
     # The whole table, ranked again, so every row's rank follows the change.
     assert {r["id"] for r in data["jobs"]} == set(vars(site.ids).values())
     assert next(r for r in data["jobs"] if r["id"] == ml) == job
     row = stored(site, ml)
     assert row["pay"] is None and row["edited"] == ["title", "materials", "pay", "locations"]
+    assert row["locations"] == ["Austin, TX"]
 
 
 def test_a_correction_that_cant_be_read_says_why(site):
@@ -1995,7 +2021,7 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
         "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
         "check the dates",
     ]
-    assert data["pieces"] == [
+    assert [{k: v for k, v in p.items() if k != "page"} for p in data["pieces"]] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
          "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "pdf": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
@@ -2006,6 +2032,33 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
+
+
+def test_the_review_sends_each_documents_page_layout_to_draw(site):
+    folder = packet(site)
+    (folder / "4_Acme_AI_Cover_Letter.docx").write_text("not a zip", encoding="utf-8")
+    _, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
+    resume, letter, answers = data["pieces"]
+    page = resume["page"]
+    assert page["page"]["width"] == 612 and page["tab"] == 36
+    texts = [r["text"] for b in page["blocks"] for r in b["runs"]]
+    assert texts == ["Jane Doe", "Built agents at Acme."]
+    assert letter["page"] is None  # unreadable: the page shows its text instead
+    assert answers["page"] is None  # not a Word document
+
+
+def test_the_review_finds_documents_named_after_the_applicant(site):
+    from test_apply_build import write_docx
+
+    folder = packet(site, letter=False, answers=False)
+    (folder / "4_Acme_AI_Resume.docx").unlink()
+    write_docx(folder / "Jane_Doe_Resume.docx", ["Jane Doe"])
+    write_docx(folder / "Jane_Doe_Cover_Letter.docx", ["Dear Acme,"])
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["file"]) for p in data["pieces"]] == [
+        ("resume", "Jane_Doe_Resume.docx"),
+        ("letter", "Jane_Doe_Cover_Letter.docx"),
+    ]
 
 
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
@@ -2313,6 +2366,83 @@ def test_only_a_piece_the_packet_has_can_be_revised(site):
                 {"id": site.ids.ready, "piece": "resume", "request": "x"})[0] == 403  # fmt: skip
 
 
+def set_ai_rule(site, job_id, rule):
+    with site.ws.open_db() as db:
+        db.set_ai_rule(job_id, rule)
+
+
+def test_the_review_offers_to_add_what_the_packet_lacks(site):
+    packet(site, letter=False, answers=False)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert data["addable"] == [
+        {"piece": "letter", "label": "Cover letter"},
+        {"piece": "answers", "label": "Essay answers"},
+    ]
+    packet(site)
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == []
+
+
+def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
+    packet(site, letter=False, answers=False)
+    set_ai_rule(site, site.ids.ready, "Do not use AI to write your answers.")
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in data["addable"]] == ["letter"]
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 409 and "rule on applicants using AI" in data["error"]
+    assert site.launch.calls == []
+
+
+def test_the_review_asks_the_ai_to_add_a_piece_the_form_asks_for(site):
+    packet(site, letter=False)
+    body = {"id": site.ids.ready, "piece": "letter", "details": "  To Dana Lee  "}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 202 and data["run"]["what"] == "revise"
+    assert data["run"]["ids"] == [site.ids.ready]
+    assert site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1] == [
+        "revise", str(site.ids.ready), "letter", "--add", "--request=To Dana Lee",
+        "--db", str(site.db_path), "--llm", "claude",
+    ]  # fmt: skip
+
+
+def test_a_letter_can_be_added_without_saying_what_the_form_asks(site):
+    packet(site, letter=False)
+    status, _, _ = post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})
+    assert status == 202 and site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1][:4] == ["revise", str(site.ids.ready), "letter", "--add"]
+    assert not [a for a in site.launch.calls[-1] if a.startswith("--request")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"id": 4, "piece": "photo"},
+        {"id": 4, "piece": "answers", "details": "  \n "},
+        {"id": 4, "piece": "answers"},
+        {"id": 4, "piece": "letter", "details": "x" * 3000},
+        {"id": 4, "piece": "letter", "details": 7},
+        {"piece": "letter"},
+    ],
+)
+def test_adding_a_piece_needs_the_piece_and_for_essays_the_questions(site, body):
+    packet(site, letter=False, answers=False)
+    body = {**body, "id": site.ids.ready} if "id" in body else body
+    assert post(site, "/api/review/add", body)[0] == 400
+    assert site.launch.calls == []
+
+
+def test_only_a_piece_the_packet_lacks_can_be_added(site):
+    packet(site)
+    status, _, data = post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})
+    assert status == 409 and "already has a cover letter" in data["error"]
+    assert post(site, "/api/review/add", {"id": site.ids.ml, "piece": "letter"})[0] == 409
+    assert (
+        call(site, "POST", "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 403
+    )
+    assert site.launch.calls == []
+
+
 def revised(site, piece="resume"):
     """The ready job's packet after one revision of piece: the version it replaced is kept."""
     from test_apply_build import write_docx
@@ -2320,7 +2450,7 @@ def revised(site, piece="resume"):
     folder = packet(site)
     kept = folder / apply.REVISIONS
     kept.mkdir()
-    write_docx(kept / f"1-{apply.piece_file(folder.name, piece)}", ["Jane Doe", "Before."])
+    write_docx(kept / f"1-{apply.piece_file(folder, piece)}", ["Jane Doe", "Before."])
     return folder
 
 
@@ -4705,6 +4835,64 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     page.wait_for_selector("#review-dialog", state="hidden")
 
 
+def test_a_requirement_the_build_missed_is_added_from_the_review(site, browser):
+    packet(site, letter=False, answers=False)
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-add", state="visible")
+    assert "Found another application requirement?" in page.inner_text("#review-add")
+    assert page.locator("#review-add-piece option").all_inner_texts() == [
+        "Cover letter", "Essay answers"
+    ]  # fmt: skip
+    page.select_option("#review-add-piece", "answers")
+    assert page.inner_text("#review-add-details-label") == "Paste the form's essay questions"
+    page.fill("#review-add-details", "Why Acme?\n\nWhat would you build first?")
+    page.click("#review-add-submit")
+    wait_for(lambda: site.launch.calls)
+    assert site.launch.calls[-1][:5] == [
+        "revise", str(site.ids.ready), "answers", "--add",
+        "--request=Why Acme?\n\nWhat would you build first?",
+    ]  # fmt: skip
+
+
+def test_the_review_draws_a_word_document_as_pages_with_its_tab_stops(site, browser):
+    """A real browser lays the page out: a right tab stop puts the dates at the stop, and a
+    document longer than a page goes onto a second sheet."""
+    import zipfile
+
+    from test_apply_build import CONTENT_TYPES, RELS, W
+
+    folder = packet(site, letter=False, answers=False)
+    line = (
+        '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr>'
+        "<w:r><w:t>Acme, Boston</w:t><w:tab/><w:t>06/2026 - Present</w:t></w:r></w:p>"
+    )
+    with zipfile.ZipFile(folder / "4_Acme_AI_Resume.docx", "w") as z:
+        z.writestr("[Content_Types].xml", CONTENT_TYPES)
+        z.writestr("_rels/.rels", RELS)
+        body = f"<w:body>{line * 80}</w:body>"
+        z.writestr("word/document.xml", f'<?xml version="1.0"?><w:document {W}>{body}</w:document>')
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-preview .doc-sheet")
+    assert page.locator("#review-preview .doc-sheet").count() == 2
+    # where the dates end, from the left margin, in the page's own (unscaled) points
+    end = page.evaluate(
+        """() => {
+            const body = document.querySelector("#review-preview .doc-body");
+            const pages = document.querySelector("#review-preview .doc-pages");
+            const scale = pages.getBoundingClientRect().width / pages.offsetWidth;
+            const dates = body.querySelectorAll(".doc-seg")[1];
+            const px = (dates.getBoundingClientRect().right - body.getBoundingClientRect().left);
+            return px / scale * 3 / 4;
+        }"""
+    )
+    assert abs(end - 468) < 2  # the stop at 9360 twips
+    sheet = "#review-preview .doc-sheet"
+    color = page.eval_on_selector(sheet, "s => getComputedStyle(s).backgroundColor")
+    assert color == "rgb(255, 255, 255)"
+
+
 def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
     title = '<img src=x onerror="window.injected = 1"><b>Bold</b> Engineer'
     with JobDB(site.db_path) as db:
@@ -4852,3 +5040,47 @@ def test_commute_tiers_drafted_after_the_survey_reach_the_prefs_file(site):
     set_up_profile(site)
     post(site, "/api/onboarding/answer", {"step": "personal", "value": BASICS})  # drafts tiers
     assert load_prefs(site.ws.prefs_path).tier_of("Lowell, MA") == "B"
+
+
+# --- removing a job (/api/jobs/remove) ---
+
+
+def test_removing_a_job_takes_it_off_the_table_for_good(site):
+    status, _, data = post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    assert status == 200 and data["ok"] is True and data["id"] == site.ids.fde
+    assert site.ids.fde not in [j["id"] for j in data["jobs"]]
+    assert site.ids.fde not in [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.fde)["removed"] == date.today().isoformat()
+        # a scan that finds it again leaves it out
+        found = Job("Zeta", "Forward Deployed Engineer", "", category="FDE")
+        assert db.add([found], "2026-11-30").removed == 1
+
+
+def test_removing_a_job_you_have_applied_to_is_allowed_too(site):
+    assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200
+    assert site.ids.uk not in [j["id"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+@pytest.mark.parametrize("body", [{}, {"id": "3"}, {"id": True}, {"id": 0}, [1]])
+def test_removing_needs_a_job_id(site, body):
+    status, _, data = post(site, "/api/jobs/remove", body)
+    assert status == 400 and "id" in data["error"]
+
+
+def test_removing_a_job_that_is_not_there_is_not_found(site):
+    status, _, data = post(site, "/api/jobs/remove", {"id": 999})
+    assert status == 404 and "job-pipeline" not in data["error"]
+
+
+def test_removing_a_job_without_a_database_is_not_found_and_creates_nothing(new_site):
+    assert post(new_site, "/api/jobs/remove", {"id": 1})[0] == 404
+    assert not new_site.missing.exists()
+
+
+def test_the_days_first_removal_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    assert post(site, "/api/jobs/remove", {"id": site.ids.ml})[0] == 200
+    (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.ml)["removed"] == ""

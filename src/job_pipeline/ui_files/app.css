@@ -596,6 +596,46 @@ main {
   white-space: nowrap;
 }
 
+.grid th button.col-help {
+  margin-left: 4px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  vertical-align: 1px;
+  cursor: help;
+}
+
+.grid th button.col-help:hover,
+.grid th button.col-help[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.col-help-pop {
+  position: absolute;
+  max-width: 340px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
+  font-size: 13px;
+  line-height: 1.45;
+  z-index: 40;
+}
+
+.col-help-pop p {
+  margin: 4px 0 0;
+}
+
 /* drag a header onto another to swap the two columns */
 .grid tr.heads th[draggable] {
   cursor: grab;
@@ -647,8 +687,9 @@ main {
 
 .sticky-2 {
   left: 76px;
-  width: 236px; /* a run's step ("Writing your cover letter…"), or Apply, Review and Mark applied */
-  min-width: 236px;
+  /* a run's step ("Writing your cover letter…"), or Apply, Review and Mark applied; then Remove */
+  width: 264px;
+  min-width: 264px;
   box-shadow: 2px 0 0 var(--line);
 }
 
@@ -708,8 +749,7 @@ main {
 }
 
 .grid td.c-notes,
-.grid td.c-reason,
-.grid td.c-variants {
+.grid td.c-where {
   max-width: 420px;
 }
 
@@ -725,11 +765,6 @@ main {
 }
 
 .grid tr.dim td:not(.sticky-0):not(.sticky-1):not(.sticky-2) {
-  color: var(--muted);
-}
-
-.grid tr.similar td.c-title::before {
-  content: "≈ ";
   color: var(--muted);
 }
 
@@ -759,6 +794,22 @@ main {
 .grid td.actions button.answer,
 .grid td.actions button.add-to-list {
   white-space: nowrap;
+}
+
+/* Remove: quiet and last, so it is never mistaken for the row's call to action. */
+.grid td.actions button.remove-job {
+  margin-left: auto;
+  padding: 1px 7px;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+.grid td.actions button.remove-job:hover,
+.grid td.actions button.remove-job:focus-visible {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger);
 }
 
 /* A run that stopped for your answers: the row's one call to action. */
@@ -1145,6 +1196,73 @@ dialog::backdrop {
   overflow: hidden;
 }
 
+/* A Word document drawn as its pages (app.js drawPages): white sheets on a grey desk, in
+   the document's own fonts and sizes, scaled down to fit. */
+.review-preview.page {
+  padding: 16px;
+  background: #e6e6e6;
+  font: initial;
+}
+
+.doc-frame {
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.doc-pages {
+  width: max-content;
+  transform-origin: top left;
+}
+
+.doc-sheet {
+  box-sizing: border-box;
+  margin: 0 0 16px;
+  background: #fff;
+  color: #000;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 30%);
+  overflow-wrap: break-word;
+  text-align: left;
+}
+
+.doc-sheet:last-child {
+  margin-bottom: 0;
+}
+
+.doc-body {
+  position: relative; /* the tabs measure from the left margin */
+}
+
+.doc-p {
+  margin: 0;
+}
+
+.doc-text {
+  white-space: pre-wrap;
+}
+
+.doc-marker,
+.doc-tab {
+  display: inline-block;
+}
+
+.doc-tab {
+  width: 0;
+}
+
+.doc-table {
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.doc-table td {
+  padding: 0 5.4pt;
+  vertical-align: top;
+}
+
+.doc-table.ruled td {
+  border: 0.5pt solid #000;
+}
+
 .review-pdf {
   display: block;
   width: 100%;
@@ -1201,6 +1319,22 @@ dialog::backdrop {
 }
 
 .review-form button {
+  justify-self: start;
+}
+
+.review-add {
+  display: grid;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.review-add h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.review-add select {
   justify-self: start;
 }
 
