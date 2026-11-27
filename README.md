@@ -166,6 +166,7 @@ uv run job-pipeline apply 12 --open            # open job 12's apply page and pa
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
+uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
@@ -325,12 +326,18 @@ alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks
 does, and the review shows the new version. Each revision keeps the version it replaced in the
 packet's `old-revisions/` folder: **Undo last change** puts it back (and notes the undo in
 notes.md), one change at a time; a rebuild moves those versions aside with the last packet, and
-the review's zip and Download my data leave them out. **Download for submission** downloads the pieces in
-one zip, and each piece and the packet's other files (notes, posting) download on their own. The
-review links the job's apply page; nothing opens on the computer running the server. Only `new`
-jobs can be built from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`.
-Each run's output is saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any
-packet it is building.
+the review's zip and Download my data leave them out. If you open the application and find it
+asks for something the packet doesn't have (the build couldn't read the form, say, and wrote
+only a resume), **Found another application requirement?** in the review has the AI write it:
+pick the cover letter (optionally saying what the form asks of it), the essay answers (paste the
+form's questions, one per line, or with each one's help text under it and a blank line between
+them) or the resume, and the review shows it once it's written and checked as a build would
+(`job-pipeline revise <id> letter --add`). Essays are never drafted for a posting with a rule on
+applicants using AI. **Download for submission** downloads the pieces in one zip, and each piece
+and the packet's other files (notes, posting) download on their own. The review links the job's
+apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
+the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
+saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
 
 Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
 only to `APP_HOSTNAME`), and only the page

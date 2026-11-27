@@ -661,8 +661,12 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
 
 
 def cmd_revise(args) -> int:
-    """Change one piece of a built packet (resume, cover letter or essay answers) as asked:
-    what the page's review starts."""
+    """Change one piece of a built packet (resume, cover letter or essay answers) as asked, or
+    with --add write one it lacks that the application form asks for: what the page's review
+    starts."""
+    if not args.add and not (args.request or "").strip():
+        _print("Say what to change with --request, or write a missing piece with --add")
+        return 2
     spec = agent.parse(args.llm, args.model)
     setup = _apply_setup(args, _prefs(args), spec)
     if setup["survey"] is None and not setup["resume_dir"].is_dir():
@@ -676,17 +680,25 @@ def cmd_revise(args) -> int:
             return 1
         try:
             with agent.hangup_interrupts():
-                out = apply.revise(db, row, args.piece, args.request, **setup)
+                if args.add:
+                    out = apply.add(db, row, args.piece, args.request or "", **setup)
+                else:
+                    out = apply.revise(db, row, args.piece, args.request, **setup)
         except KeyboardInterrupt:
             _print("Stopped.")
             return 130
     reporter = setup["opts"].progress
     if reporter is not None:
         reporter.finished(row["id"], out.status, out.message)
-    if out.status != "revised":
+    if out.status not in ("revised", "added"):
         _print(f"  ✗ {_label(row)}: {out.message}")
         return 1
-    _print(f"Revised the {apply.REVISABLE[args.piece]} of {_label(row)}")
+    label = apply.REVISABLE[args.piece]
+    _print(
+        f"Added the {label} to {_label(row)}"
+        if args.add
+        else f"Revised the {label} of {_label(row)}"
+    )
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
@@ -2007,7 +2019,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument("id", type=int, metavar="ID", help="a job id with a built packet")
     rv.add_argument("piece", choices=sorted(apply.REVISABLE), help="what to change")
-    rv.add_argument("--request", required=True, help="what to change, in your words")
+    rv.add_argument(
+        "--request",
+        help="what to change, in your words; with --add, what the form asks for it (for the "
+        "essay answers, the questions, separated by blank lines)",
+    )
+    rv.add_argument(
+        "--add", action="store_true",
+        help="write a piece the packet doesn't have yet, because the application form asks for it",
+    )  # fmt: skip
     rv.add_argument("--llm", default="claude", help="the agent: claude (default) or copilot")
     rv.add_argument("--model", help="model for the agent")
     rv.add_argument(

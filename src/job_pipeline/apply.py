@@ -346,6 +346,7 @@ def run_note(
     can_ask: bool = False,
     answered: Sequence[tuple[str, str]] | None = None,
     request: str | None = None,
+    found: str | None = None,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
@@ -360,7 +361,9 @@ def run_note(
     A headless run that can_ask saves the questions its prompt would ask in QUESTIONS_FILE
     instead of the document; the run after it gets the applicant's answers (answered: each
     question and its answer, or [] when they skipped them). `request` makes it a revision of
-    the saved document, as the applicant asks; only a revision edits answers.md ("answers")."""
+    the saved document, as the applicant asks; only a revision edits answers.md ("answers").
+    `found` (text, maybe "") makes it a document added to a built packet: the applicant found
+    the application form asks for it too, and `found` is what they noted it asks for."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
@@ -417,6 +420,17 @@ def run_note(
                     "it. Change only the drafts the request is about, and keep the headings, "
                     "help text and fences; job-pipeline counts each answer's length again."
                 )
+        elif found is not None:
+            points.append(
+                "This packet was built without this document: the applicant opened the "
+                f"application and found the application form asks for this {_KINDS[kind]} "
+                "too. Write it now"
+                + (
+                    ", following what they noted the form asks for (below)."
+                    if found.strip()
+                    else "."
+                )
+            )
         if kind == "resume" and standard_layout and pages is None and not request:
             points.append(
                 "No resume was uploaded to copy a style from: use a standard layout (the "
@@ -506,6 +520,12 @@ def run_note(
     note = "\n".join([heading, "", *(f"- {p}" for p in points)]) + "\n"
     if request:
         note += "\n### The applicant's request\n\n" + request.strip() + "\n"
+    if found and found.strip() and kind != "questions" and pages is None and not request:
+        note += (
+            "\n### What the application form asks for (from the applicant)\n\n"
+            + found.strip()
+            + "\n"
+        )
     if answered and not request and pages is None and not interactive:
         listed = []
         for i, (question, reply) in enumerate(answered, 1):
@@ -547,6 +567,24 @@ def parse_answers(text: str, count: int) -> list[str]:
         if isinstance(answer, str) and answer.strip() and number <= count:
             drafts.setdefault(number, answer.strip())
     return [drafts.get(n, "") for n in range(1, count + 1)]
+
+
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+
+
+def essay_fields(text: str) -> list[forms.Field]:
+    """The essay questions an applicant pasted from an application form, as required long
+    answers: separated by blank lines, each block's first line is the question and the rest
+    its help text ("In 200 words or fewer."); with no blank line, each line is a question."""
+    text = _tidy(text).strip()
+    blocks = _BLANK_LINE_RE.split(text) if _BLANK_LINE_RE.search(text) else text.split("\n")
+    fields = []
+    for block in blocks:
+        lines = [line.strip() for line in block.split("\n") if line.strip()]
+        if lines:
+            label, about = lines[0], " ".join(lines[1:])
+            fields.append(forms.Field(label, "long", True, f"added-{len(fields) + 1}", about))
+    return fields
 
 
 def parse_questions(text: str) -> list[str]:
@@ -1210,6 +1248,79 @@ def revise(
     return out
 
 
+def add(
+    db: JobDB,
+    row: dict,
+    piece: str,
+    details: str,
+    *,
+    prefs: Prefs,
+    applications: Path,
+    resume_dir: Path,
+    prompts_dir: Path | None,
+    opts: Options,
+    runner: Runner | None = None,
+    today: date | None = None,
+    survey: onboarding.Onboarding | None = None,
+) -> Outcome:
+    """Write a piece a job's built packet lacks (its resume, cover letter or essay answers)
+    because the applicant found the application form asks for it too, from the page's review.
+    details is what they noted the form asks for it (may be ""); for the essay answers, the
+    questions themselves (essay_fields). It is written and checked as a build writes it, and
+    the packet keeps its status. Outcome "added", or "failed" with why (the packet is then as
+    it was)."""
+    out = Outcome(row["id"], "failed")
+    details = (details or "").strip()
+    if piece not in REVISABLE:
+        out.message = "pick the resume, letter or answers to add"
+        return out
+    label = REVISABLE[piece]
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to add a {label} to: build it first"
+        return out
+    name = out.packet = folder.name
+    file = piece_file(name, piece)
+    if (folder / file).exists():
+        out.message = f"the packet already has a {label}: ask the AI to change it instead"
+        return out
+    essays = essay_fields(details) if piece == "answers" else []
+    if piece == "answers" and not essays:
+        out.message = "paste the essay questions the application form asks"
+        return out
+    if piece == "answers" and (rule := row.get("ai_rule")):
+        out.message = (
+            f'the posting has a rule on applicants using AI ("{rule}"), so job-pipeline '
+            "doesn't draft its essays"
+        )
+        return out
+    job = _Job(
+        db=db,
+        row=row,
+        name=name,
+        applications=applications,
+        prefs=prefs,
+        resume_dir=resume_dir,
+        prompts_dir=prompts_dir,
+        opts=opts,
+        runner=runner or Runner(),
+        today=today or date.today(),
+        survey=survey,
+        essays=essays,
+    )
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.message = why
+        return out
+    try:
+        out = job.add(piece, file, details)
+    except (_Failed, OSError, prompts.PromptError, LLMError) as e:
+        out.message = str(e)
+    finally:
+        lock.unlink(missing_ok=True)
+    return out
+
+
 _OLD_RE = re.compile(r"old-(\d+)")
 
 
@@ -1239,6 +1350,7 @@ class _Job:
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
     checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
+    found: str | None = None  # adding a document the form also asks for: what it asks (add)
 
     @property
     def id(self) -> int:
@@ -1728,6 +1840,7 @@ class _Job:
             can_ask=can_ask,
             answered=answered,
             request=request,
+            found=self.found,
         )
         text = _LINE_END_RE.sub("\n", composed + "\n\n" + note)
         work = self.folder / WORK
@@ -1848,6 +1961,50 @@ class _Job:
         finally:
             self._clean_up()
         return Outcome(self.id, "revised", self.name, flags=self.flags, files=[file])
+
+    def add(self, piece: str, file: str, details: str) -> Outcome:
+        """Write file, the piece the packet lacks, as a build writes it (the essay answers
+        from self.essays), check it the same way and note it in notes.md's Revisions list. An
+        add that fails leaves the packet as it was."""
+        resume = f"{self.name}_Resume.docx"
+        sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
+        record = self.folder / CHECKED
+        try:
+            kept = record.read_bytes()
+        except OSError:
+            kept = None
+        try:
+            self._copy_resume()
+            if piece == "answers":
+                self._draft_answers(sent)
+                docs = [("questions", ANSWERS, "\n\n".join(self.drafts or []))]
+                what = f"{len(self.essays)} question{'s' if len(self.essays) > 1 else ''}"
+            else:
+                self.found = details
+                # the documents the last build checked stay in the record, with this one added
+                self.checked = [e for k, e in self._read_checked().items() if k != piece]
+                prompt = resume_prompt if piece == "resume" else letter_prompt
+                self._make(piece, prompt(self.prefs, self.survey), file, resume=sent)
+                docs = [(piece, file, self._final_text(file))]
+                what = _line(details)
+            self._review(docs)
+            lines = [f"- {self.today.isoformat()} added the {REVISABLE[piece]}"]
+            lines[0] += f": {what}" if what else ""
+            _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
+        except BaseException:
+            (self.folder / file).unlink(missing_ok=True)
+            try:
+                if kept is None:
+                    record.unlink(missing_ok=True)
+                else:
+                    record.write_bytes(kept)
+            except OSError:
+                pass  # the record of what the last build checked is only for --essays-only
+            raise
+        finally:
+            self._clean_up()
+        drafted = sum(1 for d in self.drafts or [] if d)
+        return Outcome(self.id, "added", self.name, flags=self.flags, files=[file], drafted=drafted)
 
     def _note_revision(self, piece: str, request: str) -> None:
         """Add the revision, and what it flagged, to notes.md's Revisions list."""

@@ -721,6 +721,40 @@ def test_run_note_for_revising_the_essay_answers_keeps_their_layout():
         apply.run_note("answers", output="answers.md")  # only a revision edits answers.md
 
 
+def test_run_note_for_a_document_the_form_also_asked_for_passes_on_what_it_asks():
+    note = apply.run_note("letter", output="Letter.docx", found="Address it to Dana Lee")
+    assert "the application form asks for this cover letter too" in note
+    assert "### What the application form asks for (from the applicant)" in note
+    assert note.rstrip().endswith("Address it to Dana Lee")
+    note = apply.run_note("letter", output="Letter.docx", found="")
+    assert "asks for this cover letter too" in note and "### What the" not in note
+
+
+def test_essay_questions_pasted_one_per_line_are_one_question_each():
+    fields = apply.essay_fields("  Why Acme?\n\nWhat would you build first?  \n")
+    assert [(f.label, f.description) for f in fields] == [
+        ("Why Acme?", ""),
+        ("What would you build first?", ""),
+    ]
+    fields = apply.essay_fields("Why Acme?\nWhat would you build first?")
+    assert [f.label for f in fields] == ["Why Acme?", "What would you build first?"]
+    assert all(f.required and forms_is_long(f) for f in fields)
+
+
+def test_essay_questions_in_blocks_keep_the_help_text_under_each():
+    text = "Why Acme?\nIn 200 words or fewer.\n\nA time you changed your mind\nMax 60 chars."
+    fields = apply.essay_fields(text)
+    assert [(f.label, f.description) for f in fields] == [
+        ("Why Acme?", "In 200 words or fewer."),
+        ("A time you changed your mind", "Max 60 chars."),
+    ]
+    assert apply.essay_fields(" \n ") == []
+
+
+def forms_is_long(f) -> bool:
+    return f.kind == "long"
+
+
 def test_questions_file_reads_the_agents_questions():
     assert apply.parse_questions('{"questions": ["A?", " ", 3, "B?"]}') == ["A?", "B?"]
     assert apply.parse_questions('["A?"]') == ["A?"]
