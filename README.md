@@ -152,6 +152,8 @@ uv run job-pipeline list --max-per-company 3   # only each company's best 3
 uv run job-pipeline list --order yours         # in the order you dragged them into in the ui
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
 uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
+uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
+uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -164,6 +166,7 @@ uv run job-pipeline apply 12 --open            # open job 12's apply page and pa
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
+uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
@@ -282,6 +285,18 @@ when it has none, and a `ready` job has a **Mark applied** button next to **Revi
 have submitted it. The day's first edit backs up the account's database to
 `runs/<date>/backup/` first.
 
+Every row ends with a **×** (Remove) button for a job you don't want. It asks first, then takes
+the job off the table, and no scan adds it again: the job stays in the database marked removed,
+so a rescan that finds the same posting, a repost at a new link or a level variant of it leaves
+it out (`job-pipeline list --removed` shows them, and `job-pipeline restore <id>` puts one back;
+adding it again with **Add job** does too). A job you have started on can be removed as well,
+and the dialog says so; its packet's files stay.
+
+A rescan never replaces anything on a job you have started on (one whose status is no longer
+`new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
+materials its packet was built for. It may still add a new posting or place for the role, or
+fill in a field the row has no value for.
+
 `job-pipeline update` takes the same corrections as flags, one per field the table lets you
 fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workplace`,
 `--clearance`, `--deadline`, `--materials` (`"Resume, Cover Letter (optional)"`), `--essays`,
@@ -311,12 +326,18 @@ alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks
 does, and the review shows the new version. Each revision keeps the version it replaced in the
 packet's `old-revisions/` folder: **Undo last change** puts it back (and notes the undo in
 notes.md), one change at a time; a rebuild moves those versions aside with the last packet, and
-the review's zip and Download my data leave them out. **Download for submission** downloads the pieces in
-one zip, and each piece and the packet's other files (notes, posting) download on their own. The
-review links the job's apply page; nothing opens on the computer running the server. Only `new`
-jobs can be built from the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`.
-Each run's output is saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any
-packet it is building.
+the review's zip and Download my data leave them out. If you open the application and find it
+asks for something the packet doesn't have (the build couldn't read the form, say, and wrote
+only a resume), **Found another application requirement?** in the review has the AI write it:
+pick the cover letter (optionally saying what the form asks of it), the essay answers (paste the
+form's questions, one per line, or with each one's help text under it and a blank line between
+them) or the resume, and the review shows it once it's written and checked as a build would
+(`job-pipeline revise <id> letter --add`). Essays are never drafted for a posting with a rule on
+applicants using AI. **Download for submission** downloads the pieces in one zip, and each piece
+and the packet's other files (notes, posting) download on their own. The review links the job's
+apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
+the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
+saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
 
 Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
 only to `APP_HOSTNAME`), and only the page
@@ -466,7 +487,8 @@ priorities
 determine the supported ranking keys. Packets started from the page are built from your
 Profile, with your other answers as prompt context. Each resume is written from your experiences
 (the bundled `profile-resume` prompt): the ones that fit the posting are picked and rewritten,
-with their links and attached files as evidence. The uploaded resume is used only for style
+with their links and attached files as evidence, and each one's bullets are written with the
+`resume-bullets` prompt, aimed at the posting. The uploaded resume is used only for style
 (layout, fonts, section order, tone and length): a `.docx` is the layout each resume keeps, and
 another format is styled after in a standard layout. A survey finished before experiences were
 asked has none, so its resumes are tailored from the uploaded resume's content instead. With the
@@ -611,8 +633,9 @@ an AI rule are passed over). For each job, one at a time:
    each .docx (and, with `--essays`, the answers) was written in this run and opens as a Word
    file. Otherwise the job stays `new` and its folder is kept, with the agent's logs in `.work/`.
 
-A packet holds the resume (`<name>_Resume.docx`), the cover letter
-(`<name>_Cover_Letter.docx`) when one was written, `answers.md` with `--essays`,
+A packet holds the resume (`First_Last_Resume.docx`, named after you from `applicant.yaml`, else
+your Profile's name), the cover letter (`First_Last_Cover_Letter.docx`) when one was written,
+`answers.md` with `--essays`,
 `job_description.md`, and `notes.md`: the apply link, what to upload, the form's essay
 questions, and what to review first, such as `[placeholders]` left in the letter or answers,
 answers over their limit, questions the agent would have asked and requirements the documents
@@ -637,7 +660,10 @@ way a prompt-library MCP server finds them (Markdown files, by frontmatter `name
 spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
-and the run says which file it used. Both prompts and the agent's CLI are checked before any
+and the run says which file it used. A prompt can name others it draws on in its frontmatter
+(`uses:`, each with the arguments to fill it in with, as `profile-resume` uses `resume-bullets`):
+the agent can't reach a prompt library, so each is found the same way and added after the
+prompt, and the prompt it is added to wins where the two differ. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
 experiences or an uploaded resume, its uploads and answers are used instead (see the setup
@@ -951,6 +977,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
+| `removed` | the day you removed the job (`remove`, or the ui's Remove button); empty while it shows. Scans leave removed jobs out |
 | `submitted`, `network`, `interview`, `notes` | yours to fill in (`--status applied` sets `submitted` to today when it's empty) |
 
 A database from an older job-pipeline is upgraded the first time a command writes to it: it
@@ -958,7 +985,8 @@ gains the columns added since, blank or 0 until a scan or `apply` fills them (`s
 fills the scores of older rows). The old file is copied first to `runs/<date>/backup/` as
 `jobs-<hash>-v<N>.db`: the database's name, a short hash of its path, and the version it had.
 Rescanning a job whose form wasn't read before fills
-`form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added.
+`form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added, unless
+you have started on the job.
 
 ### Moving from the Excel log
 

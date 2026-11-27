@@ -162,7 +162,7 @@ def cmd_scan(args) -> int:
 
     db = None if args.dry_run else _open_db(args, backup=True)
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
-    totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0}
+    totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0, "removed": 0}
     updated: list[int] = []
     filtered: Counter[str] = Counter()
     all_results: list[Result] = []
@@ -198,6 +198,7 @@ def cmd_scan(args) -> int:
                 try:
                     added = db.add(res.matches, today)
                     totals["added"] += added.added
+                    totals["removed"] += added.removed
                     updated.extend(added.updated)
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
@@ -214,6 +215,9 @@ def cmd_scan(args) -> int:
         if updated
         else ""
     )
+    if totals["removed"]:  # postings of jobs you removed: a scan never adds them again
+        n = totals["removed"]
+        changed += f", {n} removed job{'' if n == 1 else 's'} left out"
     _print(
         f"\nDone: {totals['companies']} companies, {totals['matches']} matches, "
         f"{totals['added']} new jobs{changed}, {totals['errors']} errors. Reports: {run_dir}"
@@ -438,13 +442,20 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · packet {r['packet']}"
     if r.get("ai_rule"):  # apply found a rule on applicants using AI; --top passes over it
         line += " · AI rule"
+    if r.get("removed"):  # you removed it (list --removed): scans leave it out
+        line += f" · removed {r['removed']}"
     return line
 
 
 def _ranked(args, prefs: Prefs) -> list[dict]:
     """The matching rows best first, at most --max-per-company per company."""
     with _open_db(args, create=False) as db:
-        rows = db.list(company=args.company, category=args.category, status=args.status)
+        rows = db.list(
+            company=args.company,
+            category=args.category,
+            status=args.status,
+            removed=getattr(args, "removed", False),
+        )
     return rank.rank_rows(rows, prefs, args.max_per_company)
 
 
@@ -478,6 +489,40 @@ def cmd_update(args) -> int:
             return 1
         row = db.get(args.id)
     _print(_fmt(row))
+    return 0
+
+
+def cmd_remove(args) -> int:
+    """Remove jobs: they leave list, export and the ui, and a scan never adds them again."""
+    return _remove_or_restore(args, restore=False)
+
+
+def cmd_restore(args) -> int:
+    """Put removed jobs back (see `list --removed`)."""
+    return _remove_or_restore(args, restore=True)
+
+
+def _remove_or_restore(args, restore: bool) -> int:
+    ids = list(dict.fromkeys(args.ids))
+    with _open_db(args, backup=True, create=False) as db:
+        try:
+            for job_id in ids:  # every id is checked first: a missing one changes nothing
+                db.get(job_id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        today = date.today().isoformat()
+        for job_id in ids:
+            if restore:
+                db.restore(job_id)
+            else:
+                db.remove(job_id, today)
+    which = ", ".join(f"#{i}" for i in ids)
+    if restore:
+        _print(f"Restored {which}")
+    else:
+        them = "it" if len(ids) == 1 else "them"
+        _print(f"Removed {which}: a scan won't add {them} again (`restore` puts {them} back)")
     return 0
 
 
@@ -597,6 +642,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "applications": apply.applications_root(ROOT),
         "resume_dir": resume_dir,
         "survey": apply.survey_source(resume_dir),
+        "person": apply.applicant_name(ROOT),
         "prompts_dir": prompts.prompts_dir(ROOT),
         "runner": apply.Runner(apply.private_roots(ROOT)),
         "opts": apply.Options(
@@ -615,8 +661,12 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
 
 
 def cmd_revise(args) -> int:
-    """Change one piece of a built packet (resume, cover letter or essay answers) as asked:
-    what the page's review starts."""
+    """Change one piece of a built packet (resume, cover letter or essay answers) as asked, or
+    with --add write one it lacks that the application form asks for: what the page's review
+    starts."""
+    if not args.add and not (args.request or "").strip():
+        _print("Say what to change with --request, or write a missing piece with --add")
+        return 2
     spec = agent.parse(args.llm, args.model)
     setup = _apply_setup(args, _prefs(args), spec)
     if setup["survey"] is None and not setup["resume_dir"].is_dir():
@@ -630,17 +680,25 @@ def cmd_revise(args) -> int:
             return 1
         try:
             with agent.hangup_interrupts():
-                out = apply.revise(db, row, args.piece, args.request, **setup)
+                if args.add:
+                    out = apply.add(db, row, args.piece, args.request or "", **setup)
+                else:
+                    out = apply.revise(db, row, args.piece, args.request, **setup)
         except KeyboardInterrupt:
             _print("Stopped.")
             return 130
     reporter = setup["opts"].progress
     if reporter is not None:
         reporter.finished(row["id"], out.status, out.message)
-    if out.status != "revised":
+    if out.status not in ("revised", "added"):
         _print(f"  ✗ {_label(row)}: {out.message}")
         return 1
-    _print(f"Revised the {apply.REVISABLE[args.piece]} of {_label(row)}")
+    label = apply.REVISABLE[args.piece]
+    _print(
+        f"Added the {label} to {_label(row)}"
+        if args.add
+        else f"Revised the {label} of {_label(row)}"
+    )
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
@@ -789,6 +847,11 @@ def _agent_line(opts: apply.Options) -> str:
     return f"{name} (headless, {(opts.timeout or 0) / 60:g} min timeout)"
 
 
+def _where(prompt: prompts.Prompt) -> str:
+    """Where a prompt came from, as apply's opening lines say it."""
+    return f"bundled ({prompt.path})" if prompt.bundled else str(prompt.path)
+
+
 def _preflight(setup: dict) -> tuple[list[str], str]:
     """Find and fill in both prompts and find the agent's CLI once, before any posting is read
     or agent run, so a mistake stops the run up front instead of failing every job after its
@@ -800,14 +863,16 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
         letter = apply.letter_prompt(prefs, setup["survey"])
         for kind, name in (("Resume", resume), ("Letter", letter)):
             found = prompts.find(name, setup["prompts_dir"])
-            where = f"bundled ({found.path})" if found.bundled else str(found.path)
-            lines.append(f"{kind} prompt: {found.name} — {where}")
+            lines.append(f"{kind} prompt: {found.name} — {_where(found)}")
             try:
                 prompts.render(found, {"name": "x"})  # what apply.build gives it
             except prompts.PromptError as e:
                 raise prompts.PromptError(
                     f"{found.path}: {e} (apply fills in only {{{{name}}}})"
                 ) from e
+            # and the prompts it uses, found and filled in as the build does
+            _, used = prompts.compose(found, {"name": "x"}, setup["prompts_dir"])
+            lines += [f"  uses {p.name} — {_where(p)}" for p in used]
         if opts.interactive:
             agent.interactive_argv(opts.agent, apply.INTERACTIVE_LINE)
         else:
@@ -934,11 +999,11 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
             f"this job is on {on}: use --open to open its apply page"
         )
         return 1
-    resume = folder / f"{folder.name}_Resume.docx"
+    resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return 1
-    letter = folder / f"{folder.name}_Cover_Letter.docx"
+    letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
     plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
     url = b.source.apply_page(b.params, b.job.job_id)
@@ -972,11 +1037,11 @@ def _agent_fill(
 ) -> int:
     """Fill the job's application form using a locked-down browser agent."""
     label = _label(row)
-    resume = folder / f"{folder.name}_Resume.docx"
+    resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return 1
-    letter = folder / f"{folder.name}_Cover_Letter.docx"
+    letter = folder / apply.piece_file(folder, "letter")
     answers_file = folder / apply.ANSWERS
     answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
 
@@ -1844,9 +1909,30 @@ def build_parser() -> argparse.ArgumentParser:
     ls = sub.add_parser("list", help="show jobs in the database, best first (see prefs.yaml)")
     _filters(ls)
     _order_flag(ls)
+    ls.add_argument(
+        "--removed", action="store_true", help="only the jobs you removed (`restore` puts one back)"
+    )
     ls.add_argument("--db", help=DB_HELP)
     _account_flag(ls)
     ls.set_defaults(func=cmd_list)
+
+    rm = sub.add_parser(
+        "remove", help="remove jobs you don't want, e.g. remove 12: scans never add them again"
+    )
+    rm.add_argument(
+        "ids", type=int, nargs="+", metavar="id", help="job id from `job-pipeline list`"
+    )
+    rm.add_argument("--db", help=DB_HELP)
+    _account_flag(rm)
+    rm.set_defaults(func=cmd_remove)
+
+    rs = sub.add_parser("restore", help="put removed jobs back, e.g. restore 12")
+    rs.add_argument(
+        "ids", type=int, nargs="+", metavar="id", help="job id from `job-pipeline list --removed`"
+    )
+    rs.add_argument("--db", help=DB_HELP)
+    _account_flag(rs)
+    rs.set_defaults(func=cmd_restore)
 
     u = sub.add_parser("update", help="record progress on one job, e.g. update 12 --status applied")
     u.add_argument("id", type=int, help="job id from `job-pipeline list`")
@@ -1933,7 +2019,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument("id", type=int, metavar="ID", help="a job id with a built packet")
     rv.add_argument("piece", choices=sorted(apply.REVISABLE), help="what to change")
-    rv.add_argument("--request", required=True, help="what to change, in your words")
+    rv.add_argument(
+        "--request",
+        help="what to change, in your words; with --add, what the form asks for it (for the "
+        "essay answers, the questions, separated by blank lines)",
+    )
+    rv.add_argument(
+        "--add", action="store_true",
+        help="write a piece the packet doesn't have yet, because the application form asks for it",
+    )  # fmt: skip
     rv.add_argument("--llm", default="claude", help="the agent: claude (default) or copilot")
     rv.add_argument("--model", help="model for the agent")
     rv.add_argument(
