@@ -364,6 +364,58 @@ def test_the_review_says_while_the_ai_revises_a_piece():
     assert "Revising your resume…" in shown["text"]
 
 
+def undo_views(runs=None, failing=False):
+    """The review of #12, whose resume a revision changed (an earlier version to put back)."""
+    out = review_views(runs=runs)
+    resume, letter = REVIEW["pieces"]
+    changed = {**REVIEW, "pieces": [{**resume, "undo": True}, {**letter, "undo": False}]}
+    undone = {**REVIEW, "pieces": [{**resume, "undo": False}, {**letter, "undo": False}]}
+    out["/api/review/12"] = [changed, undone]
+    out["/api/review/undo"] = {"undone": "resume", "flags": []}
+    return out
+
+
+def test_the_review_offers_undo_only_for_a_piece_a_revision_changed():
+    shown = run_page(undo_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewUndo"] == {"shown": True, "disabled": False}
+    shown = run_page(undo_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["reviewUndo"]["shown"] is False
+
+
+def test_undo_asks_first_then_puts_the_last_version_back():
+    shown = run_page(undo_views(), actions=[{"click": "review", "id": 12}, "undo"], confirm=True)
+    assert shown["confirms"] == [
+        "Put back your resume as it was before its last change? That change is discarded."
+    ]
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/undo"]
+    assert sent == [{"id": 12, "piece": "resume"}]
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/12"]) == 2  # reloaded
+    assert shown["reviewUndo"]["shown"] is False and shown["banner"] == ""
+    assert "Put back your resume as it was before its last change" in shown["text"]
+
+
+def test_undo_does_nothing_when_the_person_cancels():
+    shown = run_page(undo_views(), actions=[{"click": "review", "id": 12}, "undo"])
+    assert len(shown["confirms"]) == 1
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/undo"]
+
+
+def test_undo_says_why_it_could_not_put_the_version_back():
+    shown = run_page(
+        undo_views(),
+        failing={"/api/review/undo": "a run is working on #12's packet"},
+        actions=[{"click": "review", "id": 12}, "undo"],
+        confirm=True,
+    )
+    assert "Couldn't undo that change: a run is working on #12's packet" in shown["text"]
+
+
+def test_undo_waits_while_a_run_works_on_the_packet():
+    revising = run(2, [12], "running", what="revise", job=12, step="Revising your letter")
+    shown = run_page(undo_views(runs=[revising]), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewUndo"] == {"shown": True, "disabled": True}
+
+
 def revision_views(after_results: dict, state: str = "done") -> dict:
     """The review's job with a revision running, then ended with after_results by the poll."""
     out = review_views()

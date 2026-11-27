@@ -1209,6 +1209,7 @@ function renderReview() {
     file.setAttribute("download", piece.file);
     file.textContent = `Download ${piece.file}`;
   }
+  $("#review-undo").hidden = !(piece && piece.undo);
   $("#review-zip").setAttribute("href", `/api/review/${data.id}/packet.zip`);
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
@@ -1229,6 +1230,7 @@ function renderReviewBusy() {
   $("#review-revise").disabled = Boolean(a) || !state.ai;
   $("#review-revise").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a);
+  $("#review-undo").disabled = Boolean(a);
 }
 
 function closeReview() {
@@ -1257,6 +1259,28 @@ async function revisePiece(event) {
     schedulePoll();
   } catch (e) {
     error.textContent = `Couldn't ask for that change: ${e.message}`;
+    error.hidden = false;
+  }
+}
+
+// Undo last change: put back the version of the piece shown that its last revision replaced.
+async function undoPiece() {
+  const r = state.review;
+  const piece = r && r.data.pieces.find((p) => p.piece === r.piece);
+  if (!piece || !piece.undo) return;
+  const what = piece.label.toLowerCase();
+  if (!window.confirm(`Put back your ${what} as it was before its last change? That change is discarded.`)) return;
+  const error = $("#review-error");
+  error.hidden = true;
+  r.done = null;
+  try {
+    await api("/api/review/undo", { id: r.id, piece: piece.piece });
+    // said inside the review, in place of an earlier "Made your change"
+    r.done = `Put back your ${what} as it was before its last change`;
+    await reloadReview();
+  } catch (e) {
+    renderReviewBusy();
+    error.textContent = `Couldn't undo that change: ${e.message}`;
     error.hidden = false;
   }
 }
@@ -1879,6 +1903,7 @@ function wire() {
   $("#questions-later").addEventListener("click", closeQuestions);
   $("#questions-dialog").addEventListener("close", () => (state.questions = null));
   $("#review-form").addEventListener("submit", revisePiece);
+  $("#review-undo").addEventListener("click", undoPiece);
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);

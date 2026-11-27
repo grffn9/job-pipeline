@@ -215,7 +215,8 @@ UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 def review_pieces(folder: Path) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text}, text being what it says."""
+    answers), each one the folder has: {piece, label, file, text, undo}, text being what it
+    says and undo whether a revision kept the version it replaced, to put back."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -229,7 +230,8 @@ def review_pieces(folder: Path) -> list[dict]:
                 text = apply.docx_text(folder / file)
         except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
             text = UNREADABLE
-        found.append({"piece": piece, "label": label, "file": file, "text": text})
+        undo = apply.earlier_version(folder, piece) is not None
+        found.append({"piece": piece, "label": label, "file": file, "text": text, "undo": undo})
     return found
 
 
@@ -901,7 +903,8 @@ COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise"})  # a run's answers, revisions
+# a run's answers, and the review's revisions and undos
+RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise", "/api/review/undo"})
 SET_UP_POSTS = (
     frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
     | COMPANY_POSTS
@@ -1264,6 +1267,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": self._answer(body)})
         elif path == "/api/review/revise":
             self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
+        elif path == "/api/review/undo":
+            self._json(self._undo(body))
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
@@ -1839,6 +1844,31 @@ class Handler(BaseHTTPRequestHandler):
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _undo(self, body) -> dict:
+        """POST /api/review/undo {"id", "piece": resume|letter|answers}: put back the version
+        of that piece of the job's packet that its last revision replaced, on the spot (no run
+        and no AI): {"undone": piece, "flags"}. Refused while a run is queued for or working
+        on the packet, which would build on the version undo replaces."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        if not _is_id(job_id) or piece not in apply.REVISABLE:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers"}',
+            )
+        row, _ = self._packet(job_id)
+        ws = self._ws()
+        if job_id in ws.runs.active_ids():
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                f"a run is working on #{job_id}'s packet: try again once it's done",
+            )
+        out = apply.undo(row, piece, applications=ws.applications)
+        if out.status != "undone":
+            logging.getLogger(__name__).warning("undo of #%s %s: %s", job_id, piece, out.message)
+            raise _Refused(HTTPStatus.CONFLICT, redact.paths(out.message))
+        return {"undone": piece, "flags": [redact.paths(f) for f in out.flags]}
 
     def _open(self, body) -> dict:
         """What the person's own browser opens for a job: its apply page (a web link only) and
