@@ -377,6 +377,14 @@ a.button.primary {
   flex: none;
 }
 
+/* In an open dialog (app.js showError) it floats over the top without moving the dialog's content. */
+dialog > .banner {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  border-radius: 12px 12px 0 0;
+}
+
 .banner button {
   margin-left: auto;
   border: 0;
