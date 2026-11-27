@@ -106,6 +106,23 @@ def test_the_summary_says_when_the_skipped_cover_letter_was_written(drafted, sho
     assert summary["Resume style"].startswith("General_ML_Resume.docx")
 
 
+def test_the_resume_style_question_can_be_skipped_and_says_so_once_skipped():
+    before = {i: ["x"] for i in IDS[: IDS.index("resume")]}
+    shown = run_survey(
+        {"*": survey_view(before, at="resume")}, ["click:Skip: use a standard style"]
+    )
+    assert [p["path"] for p in shown["posted"]] == ["/api/onboarding/skip"]
+    skipped = run_survey({"*": survey_view(before | {"resume": None}, at="resume")}, [])
+    assert "Skipped: we'll use a standard style. Upload a resume here" in skipped["text"]
+    assert "Upload a letter" not in skipped["text"]
+
+
+def test_the_summary_says_a_skipped_resume_uses_a_standard_style():
+    view = survey_view({"resume": None, "cover_letter": None}, at=None)
+    summary = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])["summary"]
+    assert summary["Resume style"] == "Skipped: we'll use a standard style"
+
+
 IDLE_PULL = {"state": "idle", "companies": []}
 
 
