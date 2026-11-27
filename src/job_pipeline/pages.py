@@ -1,4 +1,5 @@
-"""Render a packet's .docx to PDF and count its pages, for apply's one-page check.
+"""Render a packet's .docx to PDF and count its pages, for apply's one-page check and the
+ui review's PDF previews (previews.py keeps those).
 
 job-pipeline does this itself, after the agent's run, rather than leaving it to the agent: the
 agent's shell then needs no PowerShell or LibreOffice (both run anything), and LibreOffice
@@ -50,12 +51,19 @@ def _last_line(text: str) -> str:
     return lines[-1] if lines else ""
 
 
-def _run(argv: list[str], what: str, env: Mapping[str, str] | None = None) -> None:
+def _run(
+    argv: list[str],
+    what: str,
+    env: Mapping[str, str] | None = None,
+    on_timeout: Callable[[], None] | None = None,
+) -> None:
     try:
         done = subprocess.run(
             argv, capture_output=True, text=True, errors="replace", timeout=EXPORT_WAIT, env=env
         )
     except subprocess.TimeoutExpired:
+        if on_timeout:
+            on_timeout()
         raise ExportError(f"{what} didn't finish within {EXPORT_WAIT} s") from None
     except OSError as e:
         raise ExportError(f"{what} couldn't start: {e}") from None
@@ -95,13 +103,24 @@ def libreoffice(docx: Path, out: Path) -> Path:
 # the file opened read-only and saved as PDF (wdFormatPDF = 17), then Word quit without saving
 # (the [ref] arguments are how PowerShell passes Close's and Quit's by-reference options). An
 # error comes back as one plain line. The paths come from the environment, so the script never
-# changes and no file name is ever parsed as PowerShell.
+# changes and no file name is ever parsed as PowerShell. The PID of the Word it started (the one
+# WINWORD process that wasn't running before; Word's Hwnd is empty while hidden) goes to a file
+# as soon as Word is up, so a timeout can end that Word and never one the person had open. Best
+# effort: if it can't be told apart, nothing is recorded and the export carries on.
 WORD_SCRIPT = """\
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try {
+    $open = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
     $word = New-Object -ComObject Word.Application
     try {
+        try {
+            $started = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.Id } | Where-Object { $open -notcontains $_ })
+            if ($started.Count -eq 1) {
+                [System.IO.File]::WriteAllText($env:JOB_PIPELINE_PIDFILE, [string]$started[0])
+            }
+        } catch {}
         $word.Visible = $false
         $word.DisplayAlerts = 0
         $word.AutomationSecurity = 3
@@ -123,17 +142,46 @@ try {
 """
 
 
+def _end_word(pidfile: Path) -> None:
+    """End the Word a timed-out export started, by the PID its script wrote. taskkill's filter
+    ends only a process still named WINWORD.EXE, so a reused PID is safe."""
+    try:
+        wordpid = int(pidfile.read_text().strip())
+    except (OSError, ValueError):
+        return
+    if wordpid <= 0:
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(wordpid), "/F", "/FI", "IMAGENAME eq WINWORD.EXE"],
+            capture_output=True, timeout=30,
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _word_shell() -> str | None:
+    """The PowerShell Word's export runs in: on Windows only."""
+    return (shutil.which("powershell") or shutil.which("pwsh")) if WINDOWS else None
+
+
 def word(docx: Path, out: Path) -> Path:
-    """Export with Microsoft Word on Windows. A Word that hangs past EXPORT_WAIT is left
-    running hidden: it isn't in PowerShell's process tree, so ending PowerShell can't end it."""
-    shell = (shutil.which("powershell") or shutil.which("pwsh")) if WINDOWS else None
+    """Export with Microsoft Word on Windows. A Word that hangs past EXPORT_WAIT is ended by
+    PID: it isn't in PowerShell's process tree, so ending PowerShell can't end it."""
+    shell = _word_shell()
     if not shell:
         raise Unavailable("Word export runs only on Windows")
     pdf = out / f"{docx.stem}.pdf"
-    env = {**os.environ, "JOB_PIPELINE_DOCX": str(docx), "JOB_PIPELINE_PDF": str(pdf)}
+    pidfile = out / "word.pid"
+    env = {
+        **os.environ,
+        "JOB_PIPELINE_DOCX": str(docx),
+        "JOB_PIPELINE_PDF": str(pdf),
+        "JOB_PIPELINE_PIDFILE": str(pidfile),
+    }
     script = base64.b64encode(WORD_SCRIPT.encode("utf-16-le")).decode("ascii")
     _run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-          "-EncodedCommand", script], "Word", env)  # fmt: skip
+          "-EncodedCommand", script], "Word", env, lambda: _end_word(pidfile))  # fmt: skip
     if not pdf.is_file():
         raise ExportError("Word wrote no PDF (is it installed?)")
     return pdf
@@ -141,6 +189,18 @@ def word(docx: Path, out: Path) -> Path:
 
 # Tried in order; tests replace it (see tests/conftest.py) so none ever runs.
 EXPORTERS: dict[str, Exporter] = {"LibreOffice": libreoffice, "Word": word}
+# How each real exporter says, without rendering anything, whether it could run here. Word
+# may still turn out not to be installed: its export then fails with an ExportError.
+INSTALLED: dict[Exporter, Callable[[], bool]] = {
+    libreoffice: lambda: _soffice() is not None,
+    word: lambda: _word_shell() is not None,
+}
+
+
+def available(exporters: Mapping[str, Exporter] | None = None) -> bool:
+    """Whether any exporter could render here (an exporter with no check, a stand-in, can)."""
+    exporters = EXPORTERS if exporters is None else exporters
+    return any(INSTALLED.get(export, lambda: True)() for export in exporters.values())
 
 
 def pdf_pages(pdf: Path) -> int:
@@ -153,6 +213,15 @@ def pdf_pages(pdf: Path) -> int:
 def count(docx: Path, exporters: Mapping[str, Exporter] | None = None) -> Rendered:
     """docx's page count, from the first exporter that renders a copy of it. Unavailable when
     none is installed; ExportError, with each one's reason, when every installed one fails."""
+    return render(docx, None, exporters)
+
+
+def render(
+    docx: Path, keep: Path | None, exporters: Mapping[str, Exporter] | None = None
+) -> Rendered:
+    """Render a copy of docx with the first exporter that can, as count does, and copy its
+    PDF to keep (when given) before its temp folder goes. Nothing is written to keep when
+    no exporter renders it."""
     exporters = EXPORTERS if exporters is None else exporters
     failed = []
     for name, export in exporters.items():
@@ -165,7 +234,11 @@ def count(docx: Path, exporters: Mapping[str, Exporter] | None = None) -> Render
             out = work / "out"
             out.mkdir()
             try:
-                return Rendered(pdf_pages(export(copy, out)), name)
+                pdf = export(copy, out)
+                rendered = Rendered(pdf_pages(pdf), name)
+                if keep is not None:
+                    shutil.copyfile(pdf, keep)
+                return rendered
             except Unavailable:
                 continue
             except ExportError as e:

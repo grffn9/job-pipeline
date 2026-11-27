@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 import pytest
 
 from job_pipeline import ai_adapters, cli, llm, pages
@@ -78,3 +81,18 @@ def no_real_exporters(monkeypatch):
     """Keep every test from starting LibreOffice or Word: with no exporter the one-page check
     is skipped, as on a machine without one. A test that wants the check fakes pages.EXPORTERS."""
     monkeypatch.setattr(pages, "EXPORTERS", {})
+
+
+TRACE_DIR = Path(__file__).resolve().parent.parent / "test-traces"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """When a browser test fails, save its Playwright trace and print where it went."""
+    outcome = yield
+    report = outcome.get_result()
+    tracer = getattr(item, "browser_tracer", None)
+    if call.when in ("setup", "call") and report.failed and tracer is not None:
+        name = re.sub(r"[^\w.-]+", "_", item.nodeid)
+        for path in tracer.save(TRACE_DIR / name):
+            report.sections.append(("Playwright trace", f"{path}  (view: playwright show-trace)"))

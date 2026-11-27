@@ -608,6 +608,18 @@ def test_run_note_for_a_run_that_can_ask_saves_the_questions_and_stops():
     assert "```json" in note  # the closing summary is still asked for
 
 
+def test_run_note_for_a_run_that_can_ask_keeps_questions_out_of_the_closing_json():
+    note = apply.run_note("resume", output="Resume.docx", can_ask=True)
+    assert "not while you run" not in note  # read as "can't answer", so the agent never asked
+    assert "never list them in the JSON" in note
+
+
+def test_run_note_for_a_fitting_run_asks_nothing():
+    note = apply.run_note("resume", output="Resume.docx", pages=2)
+    assert "ask nothing and leave `questions` empty" in note
+    assert "list the question" not in note
+
+
 def test_run_note_with_the_applicants_answers_lists_them_and_asks_no_more():
     qa = [("Did you lead the team?", "Yes, four people"), ("How many users?", "")]
     note = apply.run_note("letter", output="Letter.docx", answered=qa)

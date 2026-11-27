@@ -8,7 +8,7 @@ const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttri
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order you put them
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
-const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance", "essays", "similar_to"]);
+const NUMERIC = new Set(["rank", "id", "effort", "benefits", "growth", "mission", "balance"]);
 const WEB_LINK = /^https?:\/\/\S+$/i;
 // A column the person edits in place has an edit spec from the server ({kind: text | date |
 // int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
@@ -22,7 +22,7 @@ const POLL_IDLE = 10000;
 
 const state = {
   columns: [], // in the order shown: the server's, rearranged as you saved (orderColumns)
-  serverColumns: [], // in the server's order, for the Columns menu's Reset
+  serverColumns: [], // in the server's order, for the column menu's Reset columns
   jobs: [],
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
@@ -30,7 +30,7 @@ const state = {
   sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
   query: "",
   statusFilter: new Set(),
-  hideFiltered: false,
+  showFiltered: false, // jobs your prefs rule out stay hidden unless you ask for them
   hidden: loadHidden(),
   dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
@@ -127,7 +127,7 @@ function orderColumns(columns) {
   return columns.map((c) => (placed.has(c.key) ? byKey.get(saved[next++]) : c));
 }
 
-// Swap two columns (shown or hidden), save the order and redraw the table and the menu.
+// Swap two columns (shown or hidden), save the order and redraw the table.
 function swapColumns(a, b) {
   const i = state.columns.findIndex((c) => c.key === a);
   const j = state.columns.findIndex((c) => c.key === b);
@@ -136,7 +136,6 @@ function swapColumns(a, b) {
   [cols[i], cols[j]] = [cols[j], cols[i]];
   state.columns = cols;
   localStorage.setItem(ORDER_KEY, JSON.stringify(cols.map((c) => c.key)));
-  renderColumnToggles();
   renderGrid();
 }
 
@@ -207,32 +206,21 @@ function plural(n, one, many = one + "s") {
 
 // --- cell values ---
 
-function variantText(v, withLink) {
-  const parts = [v.title, v.location];
-  if (withLink) parts.push(v.url);
-  return parts.filter(Boolean).join(" — ") || v.url || "";
-}
-
 function display(job, key, full = false) {
   const v = job[key];
   switch (key) {
-    case "locations":
-    case "countries":
-      return (v || []).join("; ");
-    case "variants":
-      return (v || []).map((x) => variantText(x, full)).join("; ");
+    case "where": // full: every other place it lists, not just how many
+      return (full && job.where_all) || v || "";
+    case "materials": // the required essays too, counted from the form or typed in by hand
+      return job.essays > 0 ? `${v}, ${plural(job.essays, "essay")}` : v || "";
     case "form_read":
       return v ? "Yes" : "No";
-    case "essays": // counted from the form, or typed in by hand
-      return job.form_read || v ? String(v ?? "") : "";
     case "benefits": // kinds of benefit the posting lists; blank when it lists none
     case "growth": // kinds of career-growth signal it lists; blank when it lists none
     case "mission": // fit with the person's causes, 1-5; blank when there is no signal
       return v ? String(v) : "";
     case "balance": // signals for minus against work-life balance; blank when there are none
       return v > 0 ? `+${v}` : v ? String(v) : "";
-    case "similar_to":
-      return v ? `#${v}` : "";
   }
   if (v === null || v === undefined) return "";
   if (typeof v === "object") return JSON.stringify(v);
@@ -242,7 +230,6 @@ function display(job, key, full = false) {
 function sortValue(job, key) {
   if (key === "pay") return job.pay_sort ?? null; // annual USD minimum; other pay sorts last
   if (key === "where") return job.where_sort ?? null; // best place first, as the location rank key
-  if (key === "essays") return job.form_read || job.essays ? job.essays : null;
   if (["benefits", "growth", "mission"].includes(key)) return job[key] || null; // no signal sorts last
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
@@ -404,7 +391,7 @@ function visibleJobs() {
   let rows = state.jobs.filter(
     (j) =>
       (state.statusFilter.size === 0 || state.statusFilter.has(j.status)) &&
-      (!state.hideFiltered || !j.filtered) &&
+      (state.showFiltered || !j.filtered) &&
       (!q || state.columns.some((c) => display(j, c.key, true).toLowerCase().includes(q))),
   );
   return state.sort ? [...rows].sort(compare) : inYourOrder(rows);
@@ -443,7 +430,7 @@ function renderGrid() {
         ? `No jobs to show: ${plural(state.hiddenJobs, "job is", "jobs are")} hidden with the companies you unticked on the Companies tab.`
         : state.pull
         ? "No jobs yet: they'll show up here as your companies are checked."
-        : "No jobs yet: press Scan selected companies to find some, or Add job to enter one.";
+        : "No jobs yet: scan your companies on the Companies tab to find some, or press Add job to enter one.";
     body.push(el("tr", {}, el("td", { class: "empty", colspan: cols.length + 3, text })));
   }
   const open = editing;
@@ -456,8 +443,17 @@ function renderGrid() {
   }
   if (open) keepEditor(open, caret);
   renderChips();
+  renderFilteredToggle();
   renderStatus();
   showCell();
+}
+
+// Jobs your prefs rule out (prefs changed since they were found, or added by hand) are kept,
+// so changing the prefs back brings them back, but they stay hidden unless you ask for them.
+function renderFilteredToggle() {
+  const n = state.jobs.filter((j) => j.filtered).length;
+  $("#show-filtered-toggle").hidden = n === 0;
+  $("#show-filtered-text").textContent = `Show ${plural(n, "job")} your preferences rule out`;
 }
 
 // A redraw (a finished scan, run or pull reloads the table at any time) puts the open cell
@@ -499,8 +495,8 @@ function selectAllBox() {
   return box;
 }
 
-// A column's header: press it to sort, or drag it onto another header to swap the two (the
-// Columns menu's arrows do the same from the keyboard).
+// A column's header: press it to sort, drag it onto another header to swap the two, or
+// right-click it for its column menu (hide or move it, show hidden columns).
 function headerCell(col) {
   const on = state.sort && state.sort.key === col.key;
   const arrow = on ? (state.sort.dir === 1 ? " ▲" : " ▼") : "";
@@ -511,6 +507,7 @@ function headerCell(col) {
       "aria-sort": on ? (state.sort.dir === 1 ? "ascending" : "descending") : "none",
       "data-key": col.key,
       draggable: "true",
+      oncontextmenu: (e) => openColumnMenu(col.key, e),
       ondragstart: (e) => {
         state.dragging = col.key;
         th.classList.add("dragging");
@@ -540,12 +537,54 @@ function headerCell(col) {
     el("button", {
       type: "button",
       class: "sort",
-      title: `Sort by ${col.label} (again: reverse, then ${back})`,
+      title: `Sort by ${col.label} (again: reverse, then ${back}). Right-click to hide or move it`,
       text: col.label + arrow,
       onclick: () => cycleSort(col.key),
     }),
+    col.help ? helpButton(col) : null,
   );
   return th;
+}
+
+// A column's "?": its explanation in a popup under it (and as its tooltip).
+function helpButton(col) {
+  return el("button", {
+    type: "button",
+    class: "col-help",
+    "aria-label": `What ${col.label} means`,
+    "aria-expanded": "false",
+    title: col.help,
+    text: "?",
+    onclick: (e) => {
+      e.stopPropagation();
+      toggleHelp(e.currentTarget, col);
+    },
+  });
+}
+
+function toggleHelp(button, col) {
+  const pop = $("#col-help");
+  const open = !pop.hidden && pop.dataset.key === col.key;
+  closeHelp();
+  if (open) return;
+  $("#col-help-title").textContent = col.label;
+  $("#col-help-text").textContent = col.help;
+  pop.dataset.key = col.key;
+  pop.hidden = false;
+  const box = button.getBoundingClientRect();
+  const left = Math.max(8, Math.min(box.left, window.innerWidth - pop.offsetWidth - 8));
+  pop.style.left = `${left + window.scrollX}px`;
+  pop.style.top = `${box.bottom + window.scrollY + 4}px`;
+  button.setAttribute("aria-expanded", "true");
+}
+
+function closeHelp() {
+  const pop = $("#col-help");
+  if (pop.hidden) return;
+  pop.hidden = true;
+  for (const b of document.querySelectorAll(".col-help[aria-expanded=true]")) {
+    b.setAttribute("aria-expanded", "false");
+  }
 }
 
 function cycleSort(key) {
@@ -556,9 +595,8 @@ function cycleSort(key) {
 }
 
 function rowFor(job, i, cols) {
-  const classes = [job.filtered ? "dim" : "", job.similar_to ? "similar" : ""].filter(Boolean);
-  const tr = el("tr", { class: classes.join(" ") || undefined, "data-id": job.id });
-  if (job.filtered) tr.title = `Filtered out by your prefs: ${job.filtered}`;
+  const tr = el("tr", { class: job.filtered ? "dim" : undefined, "data-id": job.id });
+  if (job.filtered) tr.title = `Ruled out by your preferences: ${job.filtered}`;
   const box = el("input", {
     type: "checkbox",
     "data-id": job.id,
@@ -732,7 +770,7 @@ function editCell(cell, td = cellElement(cell)) {
   if (!job || !col || !td || !col.edit) return;
   if (editing && editing.id === job.id && editing.key === col.key) return;
   if (editing && editing.multi) {
-    editing.finish(false); // a checklist has no blur to close it: leave it unsaved
+    editing.finish(true);
     td = cellElement(cell);
   }
   const editor = { choice: choiceEditor, multi: materialsEditor }[col.edit.kind] || textEditor;
@@ -740,12 +778,14 @@ function editCell(cell, td = cellElement(cell)) {
 }
 
 // Puts node in td as its cell's editor. finish(save) closes it, saving value() unless that is
-// undefined (nothing changed), and moves the arrow keys back to the table.
-function openEditor(job, col, td, node, value) {
+// undefined (nothing changed), and moves the arrow keys back to the table unless focus already
+// moved elsewhere.
+function openEditor(job, col, td, node, value, onClose) {
   let finished = false;
   const close = () => {
     finished = true;
     if (editing && editing.node === node) editing = null;
+    if (onClose) onClose();
   };
   const finish = async (save) => {
     if (finished) return;
@@ -758,7 +798,14 @@ function openEditor(job, col, td, node, value) {
     } else {
       renderGrid();
     }
-    $("#grid-wrap").focus(); // the arrow keys move from this cell again
+    if (
+      !editing &&
+      (!document.activeElement ||
+        document.activeElement === document.body ||
+        node.contains(document.activeElement))
+    ) {
+      $("#grid-wrap").focus(); // the arrow keys move from this cell again
+    }
   };
   editing = { id: job.id, key: col.key, node, close, finish };
   td.replaceChildren(node);
@@ -871,20 +918,51 @@ function materialsEditor(job, col, td) {
     rows.map((r) => r.line),
     el("div", { class: "multi-actions" }, save, cancel),
   );
-  const finish = openEditor(job, col, td, node, () => {
-    const now = value();
-    return JSON.stringify(now) === before ? undefined : now;
-  });
+  let pointerInside = false;
+  const onMousedown = () => {
+    pointerInside = true;
+  };
+  const onMouseup = () => {
+    pointerInside = false;
+  };
+  const onOutsideClick = (e) => {
+    if (!node.contains(e.target)) finish(true);
+  };
+  const finish = openEditor(
+    job,
+    col,
+    td,
+    node,
+    () => {
+      const now = value();
+      return JSON.stringify(now) === before ? undefined : now;
+    },
+    () => {
+      document.removeEventListener("click", onOutsideClick);
+      document.removeEventListener("mouseup", onMouseup);
+    },
+  );
   editing.multi = true;
   td.classList.add("multi-open"); // the cell grows to show the list
   save.addEventListener("click", () => finish(true));
   cancel.addEventListener("click", () => finish(false));
+  node.addEventListener("mousedown", onMousedown);
   node.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       finish(false);
+    } else if (e.key === "Enter" && e.target.getAttribute("type") === "checkbox") {
+      e.preventDefault();
+      finish(true);
     }
   });
+  // Moving focus within the checklist (Tab between boxes/buttons, or a click inside) keeps it
+  // open; tabbing out or clicking elsewhere closes and saves, as text cells do on blur.
+  node.addEventListener("focusout", (e) => {
+    if (!redrawing && !pointerInside && !node.contains(e.relatedTarget)) finish(true);
+  });
+  document.addEventListener("mouseup", onMouseup);
+  document.addEventListener("click", onOutsideClick);
   if (rows.length) rows[0].box.focus();
 }
 
@@ -929,63 +1007,128 @@ function renderStatus() {
     `${state.visible.length} of ${plural(state.jobs.length, "job")} shown` +
     (yours && !state.sort ? " in your order" : "") +
     (picked.length ? ` · ${picked.length} selected` : "") +
-    (hiddenCols ? ` · ${plural(hiddenCols, "column")} hidden` : "") +
+    (hiddenCols
+      ? ` · ${plural(hiddenCols, "column")} hidden: right-click a header to show ${hiddenCols === 1 ? "it" : "them"}`
+      : "") +
     (state.hiddenJobs ? ` · ${plural(state.hiddenJobs, "job")} from unchecked companies hidden` : "");
   $("#jobs-count").textContent = state.jobs.length ? String(state.jobs.length) : "";
 }
 
-// The Columns menu: each column, in the table's order, with a box to show it and arrows that
-// swap it with its neighbour (the keyboard's way to move columns; dragging headers is the other).
-function renderColumnToggles(focus) {
-  const last = state.columns.length - 1;
-  const rows = state.columns.map((col, i) => {
-    const move = (dir, to, text) =>
-      el("button", {
-        type: "button",
-        class: "column-move",
-        "data-dir": dir,
-        "aria-label": `Move ${col.label} ${dir}`,
-        title: `Move ${col.label} ${dir}`,
-        disabled: to < 0 || to > last,
-        text,
-        onclick: () => {
-          swapColumns(col.key, state.columns[to].key);
-          focusMove(col.key, dir);
-        },
-      });
-    return el(
-      "div",
-      { class: "column-row", "data-key": col.key },
-      el(
-        "label",
-        { class: "toggle" },
-        el("input", {
-          type: "checkbox",
-          checked: !state.hidden.has(col.key),
-          onchange: (e) => {
-            if (e.target.checked) state.hidden.delete(col.key);
-            else state.hidden.add(col.key);
-            saveHidden();
-            renderGrid();
-          },
-        }),
-        ` ${col.label}`,
-      ),
-      move("left", i - 1, "←"),
-      move("right", i + 1, "→"),
-    );
-  });
-  $("#column-toggles").replaceChildren(...rows);
+// The column menu: right-click a header (or press the menu key or Shift+F10 on it) to hide
+// that column or move it past its shown neighbour (dragging headers is the other way to move
+// them), and to show again the columns hidden before. Reset puts back every column in the
+// server's order.
+let columnMenuFor = null; // the key of the column whose menu is open
+
+function columnsChanged() {
+  return state.hidden.size > 0 || loadOrder().length > 0;
 }
 
-// After a move redraws the menu, keep focus on the moved column's arrow (or its other arrow,
-// once it has reached the end), so it can be pressed again.
-function focusMove(key, dir) {
-  const row = $("#column-toggles").querySelector(`div[data-key="${key}"]`);
-  if (!row) return;
-  const button = row.querySelector(`button[data-dir="${dir}"]`);
-  const other = row.querySelector(`button[data-dir="${dir === "left" ? "right" : "left"}"]`);
-  (button && !button.disabled ? button : other)?.focus();
+function openColumnMenu(key, e) {
+  const col = columnOf(key);
+  if (!col) return;
+  e.preventDefault(); // not the browser's own menu
+  const shown = state.shown;
+  const at = shown.findIndex((c) => c.key === key);
+  const hidden = state.columns.filter((c) => state.hidden.has(c.key));
+  const item = (text, disabled, act) =>
+    el("button", {
+      type: "button",
+      role: "menuitem",
+      tabindex: "-1",
+      disabled,
+      text,
+      onclick: () => {
+        closeColumnMenu();
+        act();
+      },
+    });
+  const sep = () => el("div", { class: "column-menu-sep", role: "separator" });
+  const items = [
+    item(`Hide ${col.label}`, shown.length <= 1, () => setHidden([key], true)),
+    item("Move left", at <= 0, () => swapColumns(key, shown[at - 1].key)),
+    item("Move right", at < 0 || at >= shown.length - 1, () => swapColumns(key, shown[at + 1].key)),
+  ];
+  if (hidden.length) {
+    items.push(sep(), ...hidden.map((c) => item(`Show ${c.label}`, false, () => setHidden([c.key], false))));
+    if (hidden.length > 1) {
+      items.push(item("Show all columns", false, () => setHidden(hidden.map((c) => c.key), false)));
+    }
+  }
+  if (columnsChanged()) items.push(sep(), item("Reset columns", false, resetColumns));
+  const menu = $("#column-menu");
+  menu.replaceChildren(...items);
+  menu.setAttribute("aria-label", `${col.label} column`);
+  menu.hidden = false;
+  columnMenuFor = key;
+  // At the pointer; one opened from the keyboard has no pointer, so under the header.
+  let x = e.clientX;
+  let y = e.clientY;
+  if (!x && !y && e.currentTarget && e.currentTarget.getBoundingClientRect) {
+    const box = e.currentTarget.getBoundingClientRect();
+    x = box.left;
+    y = box.bottom;
+  }
+  const size = menu.getBoundingClientRect();
+  const w = typeof window.innerWidth === "number" ? window.innerWidth : Infinity;
+  const h = typeof window.innerHeight === "number" ? window.innerHeight : Infinity;
+  menu.style.left = `${Math.max(0, Math.min(x || 0, w - size.width - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(y || 0, h - size.height - 4))}px`;
+  const first = items.find((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+  if (first) first.focus();
+}
+
+// Close the column menu; back: put the keyboard back on its column's header.
+function closeColumnMenu(back = false) {
+  const menu = $("#column-menu");
+  if (menu.hidden) return;
+  menu.hidden = true;
+  const key = columnMenuFor;
+  columnMenuFor = null;
+  if (back && key !== null) {
+    const th = $("#grid thead").querySelector(`th[data-key="${key}"]`);
+    const sort = th && th.querySelector("button.sort");
+    if (sort) sort.focus();
+  }
+}
+
+function setHidden(keys, hide) {
+  for (const k of keys) {
+    if (hide) state.hidden.add(k);
+    else state.hidden.delete(k);
+  }
+  saveHidden();
+  renderGrid();
+}
+
+function resetColumns() {
+  state.hidden.clear();
+  state.sort = null;
+  saveHidden();
+  localStorage.removeItem(ORDER_KEY);
+  state.columns = [...state.serverColumns];
+  renderGrid();
+}
+
+function wireColumnMenu() {
+  const menu = $("#column-menu");
+  menu.addEventListener("keydown", (e) => {
+    const items = [...menu.children].filter((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+    const at = items.indexOf(document.activeElement);
+    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      closeColumnMenu(true);
+    } else if (e.key in moves && items.length) {
+      e.preventDefault();
+      items[(moves[e.key] + items.length) % items.length].focus();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!menu.contains(e.target)) closeColumnMenu();
+  });
+  // The menu stays where it opened: scrolling the table or the page would leave it behind.
+  document.addEventListener("scroll", () => closeColumnMenu(), true);
 }
 
 // --- the selected cell, Excel's formula bar ---
@@ -1145,11 +1288,14 @@ async function sendAnswers(skip) {
 async function openReview(job) {
   try {
     const data = await api(`/api/review/${job.id}`);
-    state.review = { id: job.id, data, piece: data.pieces.length ? data.pieces[0].piece : null };
+    // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed});
+    // withPdfs: whether Download for submission includes them
+    const piece = data.pieces.length ? data.pieces[0].piece : null;
+    state.review = { id: job.id, data, piece, pdfs: {}, withPdfs: true };
     $("#review-request").value = "";
     $("#review-error").hidden = true;
+    openDialog($("#review-dialog")); // open first: a Word page is laid out by measuring it
     renderReview();
-    openDialog($("#review-dialog"));
   } catch (e) {
     showError(`Couldn't open #${job.id}'s packet: ${e.message}`);
   }
@@ -1162,6 +1308,7 @@ async function reloadReview() {
     const data = await api(`/api/review/${r.id}`);
     if (state.review !== r) return; // closed or another opened meanwhile
     r.data = data;
+    r.pdfs = {}; // a revision may have changed a document: its PDF is made again
     if (!data.pieces.some((p) => p.piece === r.piece)) r.piece = data.pieces.length ? data.pieces[0].piece : null;
     renderReview();
   } catch (e) {
@@ -1197,11 +1344,24 @@ function renderReview() {
     ),
   );
   const piece = data.pieces.find((p) => p.piece === r.piece);
-  $("#review-preview").replaceChildren(
-    ...(piece
-      ? piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))
-      : [el("p", { class: "muted", text: "This packet has no documents to review yet." })]),
+  const pdf = reviewPdf(r, piece);
+  const preview = $("#review-preview");
+  const showPdf = pdf && pdf.state === "ready";
+  const showPage = !showPdf && piece && piece.page;
+  preview.className = showPdf ? "review-preview pdf" : showPage ? "review-preview page" : "review-preview";
+  preview.replaceChildren(
+    ...(!piece
+      ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
+      : showPdf
+        ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece), title: `${piece.label} (PDF)` })]
+        : showPage
+          ? []
+          : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
   );
+  if (showPage) drawPages(preview, piece.page);
+  const note = $("#review-pdf-note");
+  note.textContent = pdfNote(data, piece, pdf);
+  note.hidden = !note.textContent;
   const file = $("#review-file");
   file.hidden = !piece;
   if (piece) {
@@ -1209,12 +1369,276 @@ function renderReview() {
     file.setAttribute("download", piece.file);
     file.textContent = `Download ${piece.file}`;
   }
+  const pdfLink = $("#review-pdf");
+  pdfLink.hidden = !pdf || pdf.state === "failed";
+  if (!pdfLink.hidden) {
+    pdfLink.setAttribute("href", pdfPath(data.id, piece));
+    pdfLink.setAttribute("download", piece.pdf);
+    pdfLink.textContent = `Download ${piece.pdf}`;
+  }
+  const withPdfs = $("#review-with-pdfs");
+  withPdfs.checked = r.withPdfs;
+  $("#review-with-pdfs-label").hidden = !data.pdf;
+  const zip = data.pdf && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
+  $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
   $("#review-undo").hidden = !(piece && piece.undo);
-  $("#review-zip").setAttribute("href", `/api/review/${data.id}/packet.zip`);
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
   renderReviewBusy();
+}
+
+// A document's PDF, where the server makes them: the server renders it (outside the agent,
+// once per version of the file) the first time it is shown, and the review shows the pages
+// once it's ready, its text until then or if it can't be made. null for a piece with no PDF.
+function reviewPdf(r, piece) {
+  if (!r.data.pdf || !piece || !piece.pdf) return null;
+  if (!r.pdfs[piece.piece]) {
+    r.pdfs[piece.piece] = { state: "rendering" };
+    renderPdf(r, piece.piece);
+  }
+  return r.pdfs[piece.piece];
+}
+
+async function renderPdf(r, piece) {
+  const pdfs = r.pdfs;
+  let done;
+  try {
+    await api(`/api/review/${r.id}/pdf/${piece}`);
+    done = { state: "ready" };
+  } catch (e) {
+    done = { state: "failed", message: e.message };
+  }
+  if (r.pdfs !== pdfs) return; // reloaded meanwhile: the new version renders on its own
+  pdfs[piece] = done;
+  if (state.review === r && r.piece === piece) renderReview();
+}
+
+function pdfPath(id, piece) {
+  return `/api/review/${id}/${piece.piece}.pdf`;
+}
+
+function pdfNote(data, piece, pdf) {
+  if (!piece || !piece.file.endsWith(".docx")) return "";
+  const shown = piece.page
+    ? "this is the page drawn from the document, and Word may break a line or page a little differently"
+    : "this is the document's text";
+  if (!data.pdf) return `A PDF preview isn't available on this server, so ${shown}.`;
+  if (pdf.state === "rendering") return `Making the PDF… until it's ready, ${shown}.`;
+  if (pdf.state === "failed") return `${pdf.message}. So ${shown}.`;
+  return "";
+}
+
+// --- a Word document drawn as white pages, from the layout the server reads (docx_page.py) ---
+// Lines break where the browser breaks them, so it is close to Word, not exact. Every value
+// from the document is set as text or as a style property, never as markup.
+
+const PX = 4 / 3; // CSS pixels in a point
+const pt = (n) => `${Number(n) || 0}pt`;
+// The height of a single-spaced line in Word, as a multiple of the font size, by font.
+const SINGLE_LINE = { calibri: 1.22, aptos: 1.2, arial: 1.15, garamond: 1.12, georgia: 1.14, cambria: 1.17 };
+// Fonts with the same metrics, for a viewer who hasn't the document's own.
+const SAME_METRICS = {
+  calibri: "Carlito",
+  cambria: "Caladea",
+  "times new roman": "Liberation Serif",
+  arial: "Liberation Sans",
+  "courier new": "Liberation Mono",
+  garamond: "EB Garamond",
+};
+const SERIF = /times|garamond|georgia|cambria|book|palatino|baskerville|caslon|minion|serif/i;
+
+function fontStack(name) {
+  const font = String(name || "").replace(/[^\w \-]/g, "");
+  const twin = SAME_METRICS[font.toLowerCase()];
+  const generic = /mono|courier|consol/i.test(font) ? "monospace" : SERIF.test(font) && !/sans/i.test(font) ? "serif" : "sans-serif";
+  return [font && `"${font}"`, twin && `"${twin}"`, generic].filter(Boolean).join(", ");
+}
+
+function lineHeight(p) {
+  const single = SINGLE_LINE[String(p.font || "").toLowerCase()] || 1.15;
+  if (p.rule === "exact") return pt(p.line);
+  if (p.rule === "atLeast") return `max(${single}em, ${pt(p.line)})`;
+  return String(Math.round(single * (Number(p.line) || 1) * 1000) / 1000);
+}
+
+// One line of the paragraph mark's size, in points: an empty paragraph is still a line in Word.
+function lineMinimum(p) {
+  const single = (SINGLE_LINE[String(p.font || "").toLowerCase()] || 1.15) * (Number(p.size) || 10);
+  if (p.rule === "exact") return Number(p.line) || 0;
+  if (p.rule === "atLeast") return Math.max(single, Number(p.line) || 0);
+  return single * (Number(p.line) || 1);
+}
+
+function drawRun(run) {
+  const span = el("span", { text: run.text });
+  const s = span.style;
+  s.fontFamily = fontStack(run.font);
+  s.fontSize = pt(run.valign ? run.size * 0.65 : run.size);
+  if (run.bold) s.fontWeight = "bold";
+  if (run.italic) s.fontStyle = "italic";
+  const lines = [run.underline && "underline", run.strike && "line-through"].filter(Boolean);
+  if (lines.length) s.textDecorationLine = lines.join(" ");
+  if (run.caps) s.textTransform = "uppercase";
+  if (run.small_caps) s.fontVariant = "small-caps";
+  if (/^[0-9A-Fa-f]{6}$/.test(run.color || "")) s.color = `#${run.color}`;
+  if (run.valign === "super" || run.valign === "sub") s.verticalAlign = run.valign;
+  return span;
+}
+
+// A paragraph: an outer box for the space before and after (paddings, so they add up as in
+// Word rather than collapse) around the text box with its indents, border and runs. A tab is
+// an empty inline box sized once the paragraph is on the page (placeTabs).
+function drawParagraph(p) {
+  const text = el("div", { class: "doc-text" });
+  const s = text.style;
+  s.textAlign = p.align;
+  s.marginLeft = pt(p.left);
+  s.marginRight = pt(p.right);
+  s.textIndent = pt(p.first);
+  s.fontFamily = fontStack(p.font);
+  s.fontSize = pt(p.size);
+  s.lineHeight = lineHeight(p);
+  s.minHeight = pt(lineMinimum(p));
+  for (const [side, Side] of [["top", "Top"], ["bottom", "Bottom"]]) {
+    const edge = p.border && p.border[side];
+    if (!edge) continue;
+    const color = /^[0-9A-Fa-f]{6}$/.test(edge.color || "") ? `#${edge.color}` : "#000";
+    s[`border${Side}`] = `${pt(edge.width)} solid ${color}`;
+    s[`padding${Side}`] = pt(edge.space);
+  }
+  const tab = () => el("span", { class: "doc-tab" });
+  if (p.marker) {
+    const marker = drawRun(p.marker);
+    marker.className = "doc-marker";
+    marker.style.textIndent = "0"; // an inline box would indent its own first line again
+    if (p.marker.suffix === "tab" && p.first < 0) marker.style.minWidth = pt(-p.first);
+    text.append(marker);
+    if (p.marker.suffix === "tab" && !(p.first < 0)) text.append(tab());
+    else if (p.marker.suffix === "space") text.append(" ");
+  }
+  let seg = el("span", { class: "doc-seg" });
+  text.append(seg);
+  for (const run of p.runs) {
+    if (run.tab) {
+      seg = el("span", { class: "doc-seg" });
+      text.append(tab(), seg);
+    } else if (run.br) seg.append(el("br"));
+    else seg.append(drawRun(run));
+  }
+  const box = el("div", { class: "doc-p" }, text);
+  box.style.paddingTop = pt(p.before);
+  box.style.paddingBottom = pt(p.after);
+  box.docText = text;
+  box.docBlock = p;
+  return box;
+}
+
+function drawTable(t) {
+  const table = el("table", { class: t.borders ? "doc-table ruled" : "doc-table" });
+  table.append(el("colgroup", {}, ...t.cols.map((w) => {
+    const col = el("col");
+    col.style.width = pt(w);
+    return col;
+  })));
+  const body = el("tbody");
+  for (const row of t.rows) {
+    body.append(el("tr", {}, ...row.map((cell) => {
+      const td = el("td", cell.span > 1 ? { colspan: cell.span } : {});
+      for (const block of cell.blocks) td.append(drawBlock(block));
+      return td;
+    })));
+  }
+  table.append(body);
+  return table;
+}
+
+function drawBlock(block) {
+  return block.kind === "table" ? drawTable(block) : block.kind === "p" ? drawParagraph(block) : el("div");
+}
+
+// Size each tab of a paragraph on the page so the text after it starts at (or, for a right
+// or centered stop, ends at or centers on) the next tab stop, measured from the left margin
+// as Word does: the paragraph's stops, the hanging indent, then the document's default stops.
+function placeTabs(box, layout) {
+  const text = box.docText;
+  const p = box.docBlock;
+  if (!text || !p) return;
+  const tabs = [...text.children].filter((k) => k.className === "doc-tab");
+  const stops = p.tabs.map((s) => ({ pos: s.pos * PX, align: s.align }));
+  if (p.first < 0) stops.push({ pos: p.left * PX, align: "left" });
+  stops.sort((a, b) => a.pos - b.pos);
+  const step = (Number(layout.tab) || 36) * PX;
+  const body = box.parentNode; // the sheet's text area, not yet scaled
+  if (!body || !tabs.length) return;
+  const margin = body.getBoundingClientRect().left;
+  for (const tab of tabs) {
+    const x = tab.getBoundingClientRect().left - margin;
+    const stop = stops.find((s) => s.pos > x + 0.5) || { pos: (Math.floor(x / step) + 1) * step, align: "left" };
+    const after = tab.nextElementSibling ? tab.nextElementSibling.getBoundingClientRect().width : 0;
+    let width = stop.pos - x;
+    if (stop.align === "right" || stop.align === "decimal") width -= after;
+    else if (stop.align === "center") width -= after / 2;
+    // a hair short, so text ending right at the margin doesn't wrap on a rounding error
+    tab.style.width = `${Math.max(0, width - 0.05)}px`;
+  }
+}
+
+function newSheet(pages, page) {
+  const body = el("div", { class: "doc-body" });
+  const sheet = el("div", { class: "doc-sheet" }, body);
+  const s = sheet.style;
+  s.width = pt(page.width);
+  s.minHeight = pt(page.height);
+  s.padding = [page.top, page.right, page.bottom, page.left].map(pt).join(" ");
+  pages.append(sheet);
+  return body;
+}
+
+// The document's blocks laid onto sheets the size of its pages: a block that runs past the
+// bottom margin starts the next sheet, as does a page break. Then the sheets are scaled to fit.
+function drawPages(preview, layout) {
+  const { page } = layout;
+  const pages = el("div", { class: "doc-pages" });
+  const frame = el("div", { class: "doc-frame" }, pages);
+  preview.append(frame);
+  const room = (page.height - page.top - page.bottom) * PX;
+  let body = newSheet(pages, page);
+  for (const block of layout.blocks) {
+    if (block.kind === "break") {
+      body = newSheet(pages, page);
+      continue;
+    }
+    const box = drawBlock(block);
+    body.append(box);
+    placeTabs(box, layout);
+    const measured = box.docText || box;
+    const bottom = (measured.offsetTop || 0) + (measured.offsetHeight || 0);
+    if (bottom > room + 1 && body.children.length > 1) {
+      body = newSheet(pages, page);
+      body.append(box); // moves it
+    }
+  }
+  fitPages(frame);
+}
+
+// Scale the sheets down to the preview's width (never up), keeping their own proportions.
+function fitPages(frame) {
+  const pages = frame.firstChild;
+  const sheet = pages && pages.firstChild;
+  const room = frame.parentNode ? frame.parentNode.clientWidth - 32 : 0;
+  if (!sheet || !room || !sheet.offsetWidth) return;
+  const scale = Math.min(1, room / sheet.offsetWidth);
+  pages.style.transform = `scale(${scale})`;
+  frame.style.width = `${sheet.offsetWidth * scale}px`;
+  frame.style.height = `${pages.offsetHeight * scale}px`;
+}
+
+if (typeof window.addEventListener === "function") {
+  window.addEventListener("resize", () => {
+    const frame = document.querySelector("#review-preview .doc-frame");
+    if (frame) fitPages(frame);
+  });
 }
 
 // While a run is working on the packet open for review (a revision, say), the review says
@@ -1298,7 +1722,7 @@ async function scanSelected() {
     state.scan = await api("/api/scan", {});
     renderScanButton();
     schedulePoll();
-    toast("Scanning your selected companies in the background");
+    toast("Scanning your checked companies in the background");
     return state.scan;
   } catch (e) {
     showError(`Couldn't start scan: ${e.message}`);
@@ -1317,10 +1741,10 @@ function renderScanButton() {
     ? `Scanning ${plural((scan.companies || []).length, "company")}…`
     : queued
       ? "Scan queued: waiting for a free slot…"
-      : "Scan selected companies";
+      : "Scan checked companies";
   if (scan && scan.state === "unavailable") button.title = "Scanning is not configured for this server";
   else if (scan && scan.companies) button.title = scan.companies.join(", ");
-  else button.title = "Scan the companies selected in Setup";
+  else button.title = "Scan every company ticked on this tab";
 }
 
 async function refreshScan() {
@@ -1358,10 +1782,12 @@ async function addJob(event) {
       company: $("#add-company").value,
       title: $("#add-title").value,
       url: $("#add-url").value,
+      learned_via: $("#add-learned-via").value,
       notes: $("#add-notes").value,
     });
     closeAddJobDialog();
     await loadJobs();
+    loadCompanies();
     toast(job.added ? `Added #${job.job.id}` : `#${job.job.id} was already in your jobs`);
   } catch (e) {
     error.textContent = `Couldn't add this job: ${e.message}`;
@@ -1381,7 +1807,6 @@ async function loadJobs() {
   if (state.locked) return;
   try {
     const data = await api("/api/jobs");
-    const first = !state.columns.length;
     Object.assign(state, {
       columns: orderColumns(data.columns),
       serverColumns: data.columns,
@@ -1392,7 +1817,6 @@ async function loadJobs() {
       hiddenJobs: Number(data.hidden) || 0,
     });
     showDownload();
-    if (first) renderColumnToggles();
     $("#banner").hidden = true;
     renderGrid();
   } catch (e) {
@@ -1551,6 +1975,7 @@ const COMPANY_STATUS = {
   no_board: ["No job board", "skipped"],
   failed: ["Scan failed", "failed"],
   not_scanned: ["Not scanned yet", "idle"],
+  unlisted: ["Not on your list", "idle"],
 };
 const COMPANY_BUSY = new Set(["queued", "scanning"]);
 
@@ -1568,6 +1993,7 @@ function companyDetail(c) {
   const what =
     c.message ||
     (c.status === "unchecked" ? "skipped in scans; its jobs are hidden from Jobs" : "") ||
+    (c.status === "unlisted" ? "found in your jobs; add it to scan it" : "") ||
     (c.status === "scanned" && !c.scanned_at && c.last_found ? `jobs found ${c.last_found}` : "");
   return [what, when].filter(Boolean).join(" · ");
 }
@@ -1616,6 +2042,22 @@ function companyRow(c) {
   });
   notes.value = c.notes || "";
   const buttons = [];
+  if (c.listed === false) {
+    buttons.push(
+      el("button", {
+        type: "button",
+        class: "add-to-list",
+        title: "Add it to your companies, checked, and scan it",
+        text: "Add to list",
+        onclick: () =>
+          companyChange("/api/companies/add", { name: c.name }, (d) =>
+            d.added
+              ? `Added ${c.name}` + (d.queued && d.queued.length ? ": scanning it for jobs now" : "")
+              : `${c.name} was already listed: it is checked now`,
+          ),
+      }),
+    );
+  }
   if (c.selected && state.canRescan) {
     buttons.push(
       el("button", {
@@ -1632,28 +2074,30 @@ function companyRow(c) {
     el("button", {
       type: "button",
       class: "remove",
-      title: "Take it off your companies for good",
+      title: c.listed === false ? "Delete its untouched jobs and notes" : "Take it off your companies for good",
       text: "Remove",
       onclick: () => removeCompany(c),
     }),
   );
   return el(
     "tr",
-    { "data-company": companyKey(c.name), class: c.selected ? undefined : "dim" },
+    { "data-company": companyKey(c.name), class: c.selected || c.listed === false ? undefined : "dim" },
     el(
       "td",
       { class: "center" },
-      el("input", {
-        type: "checkbox",
-        checked: c.selected,
-        "aria-label": `Scan ${c.name} and show its jobs`,
-        title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
-        onchange: (e) => {
-          const on = e.target.checked;
-          const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
-          companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
-        },
-      }),
+      c.listed === false
+        ? null
+        : el("input", {
+            type: "checkbox",
+            checked: c.selected,
+            "aria-label": `Scan ${c.name} and show its jobs`,
+            title: c.selected ? "Untick to skip it in scans and hide its jobs" : "Tick to scan it and show its jobs",
+            onchange: (e) => {
+              const on = e.target.checked;
+              const what = on ? "checked: its jobs show on Jobs again" : "unchecked: its jobs are hidden from Jobs";
+              companyChange("/api/companies/select", { name: c.name, selected: on }, `${c.name} ${what}`);
+            },
+          }),
     ),
     el("td", { class: "c-title" }, name, c.custom ? el("span", { class: "muted small", text: " (added by you)" }) : null),
     el(
@@ -1695,7 +2139,7 @@ function rescanCompany(c) {
 function removeCompany(c) {
   const jobs = c.new_jobs ? ` Its ${plural(c.new_jobs, "new job")} will be deleted;` : "";
   const ok = window.confirm(
-    `Remove ${c.name} from your companies?${jobs} jobs you've built, applied to or moved on stay. ` +
+    `Remove ${c.name}${c.listed === false ? "" : " from your companies"}?${jobs} jobs you've built, applied to or moved on stay. ` +
       "This can't be undone, but you can add the company again.",
   );
   if (!ok) return;
@@ -1754,6 +2198,7 @@ function showTab(name) {
   for (const section of document.querySelectorAll(".tab")) {
     section.hidden = section.id !== `tab-${name}`;
   }
+  if (name === "companies" && state.opened) loadCompanies();
 }
 
 // Hide every view but Profile (back to it), or show them all. onboarding.js calls this with
@@ -1873,10 +2318,17 @@ function wire() {
       renderGrid();
     }, 120);
   });
-  $("#hide-filtered").addEventListener("change", (e) => {
-    state.hideFiltered = e.target.checked;
+  $("#show-filtered").addEventListener("change", (e) => {
+    state.showFiltered = e.target.checked;
     renderGrid();
   });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#col-help")) closeHelp();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeHelp();
+  });
+  $("#grid-wrap").addEventListener("scroll", closeHelp);
   $("#refresh").addEventListener("click", () => {
     loadJobs();
     refreshRuns().catch(() => {});
@@ -1907,6 +2359,11 @@ function wire() {
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
+  $("#review-with-pdfs").addEventListener("change", (e) => {
+    if (!state.review) return;
+    state.review.withPdfs = e.target.checked;
+    renderReview();
+  });
   $("#review-dialog").addEventListener("close", () => (state.review = null));
   $("#add-job-form").addEventListener("submit", addJob);
   $("#ai-key-form").addEventListener("submit", saveAiKey);
@@ -1914,22 +2371,8 @@ function wire() {
   $("#apply-selected").addEventListener("click", () => {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
   });
-  $("#columns-all").addEventListener("click", () => {
-    state.hidden.clear();
-    saveHidden();
-    renderColumnToggles();
-    renderGrid();
-  });
   $("#order-reset").addEventListener("click", resetOrder);
-  $("#columns-reset").addEventListener("click", () => {
-    state.hidden.clear();
-    state.sort = null;
-    saveHidden();
-    localStorage.removeItem(ORDER_KEY);
-    state.columns = [...state.serverColumns];
-    renderColumnToggles();
-    renderGrid();
-  });
+  wireColumnMenu();
   const grid = $("#grid-wrap");
   wireDrag(grid);
   grid.addEventListener("click", (e) => {

@@ -391,10 +391,9 @@ _AI_SCREEN = (
     "analyst, not hardware unless ML-focused.\n"
     "- level: 'entry' (new grad / 0-2 yrs / I / Associate), 'mid' (II / 2-4 yrs, or "
     "unlabelled), 'senior' (5+ yrs, senior/staff/lead), 'intern'.\n"
-    f"- category: one of {list(CATEGORIES)}.\n"
-    "- reason: under 12 words.\n\n"
+    f"- category: one of {list(CATEGORIES)}.\n\n"
     'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
-    '"category": "FDE", "reason": "..."}]\n\n'
+    '"category": "FDE"}]\n\n'
 )
 
 
@@ -418,10 +417,9 @@ def _target_screen(target: match.Target) -> str:
         "Associate), 'mid' (II / 2-5 yrs, or unlabelled), 'senior' (5+ yrs, senior/staff/"
         "principal), 'lead' (lead, people manager, director or above).\n"
         "- category: the target role it fits best, written exactly as listed above, or "
-        "'Similar'.\n"
-        "- reason: under 12 words.\n\n"
+        "'Similar'.\n\n"
         'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
-        f'"category": "{one_line(target.titles[0])}", "reason": "..."}}]\n\n'
+        f'"category": "{one_line(target.titles[0])}"}}]\n\n'
     )
 
 
@@ -431,7 +429,7 @@ def classify(
     batch: int = 40,
     target: match.Target | None = None,
 ) -> list[Job]:
-    """Return the jobs the model accepts, with category/level/reason filled in. Without a
+    """Return the jobs the model accepts, with category and level filled in. Without a
     target it looks for today's AI/ML roles at entry or mid level; with one, for the setup
     survey's job titles at its level (a match's category is the survey title it fits)."""
     screen = _AI_SCREEN if target is None else _target_screen(target)
@@ -462,7 +460,6 @@ def classify(
                 job.category = category if category in CATEGORIES else "Similar"
             else:
                 job.category = titles.get(one_line(str(category or "")).lower(), "Similar")
-            job.reason = str(v.get("reason", ""))
             if v.get("match") and job.level in wanted:
                 kept.append(job)
     return kept

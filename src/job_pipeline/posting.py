@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from . import forms
-from .db import MANUAL_LABEL
+from .db import ENTERED_MANUAL
 from .http import get_text, html_to_text
 from .models import Job
 from .sources import Link, Source, parse_link, registry
@@ -151,7 +151,7 @@ def _entered_link(row: dict, entry: dict | None) -> Link | None:
     """The board of a job entered by hand. A link that names its board decides, since the
     company name typed in may match an entry for a different board; entry only fills in the
     board for a link on the company's own site."""
-    if row.get("learned_via") != MANUAL_LABEL:
+    if row.get("entered") != ENTERED_MANUAL:
         return None
     return parse_link(row.get("url") or "", entry)
 
@@ -178,5 +178,5 @@ def read(
 def from_link(url: str, listings: Listings | None = None) -> Posting:
     """The posting at a link being entered: from its board when the link names one (many
     hosted pages need JavaScript), else from its page."""
-    row = {"url": url, "learned_via": MANUAL_LABEL}
+    row = {"url": url, "entered": ENTERED_MANUAL}
     return read(row, None, form=False, listings=listings)
