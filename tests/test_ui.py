@@ -4863,18 +4863,20 @@ def test_a_note_typed_on_a_company_is_still_there_after_a_reload(site, browser):
 
 def test_the_companies_header_does_not_cover_the_first_row(site, browser):
     page = companies_page(site, browser)
-    head = page.locator("#company-grid thead tr.heads").bounding_box()
-    first = page.locator("#company-list tr").first.bounding_box()
-    assert head["y"] + head["height"] <= first["y"] + 1  # the row starts under the header
-    covered_by = page.evaluate(
+    # Waited for, not read once: the list can still be laying out (or redrawing on a poll) on
+    # a busy machine. A header that covers the row for good still fails at the timeout.
+    page.wait_for_function(
         """() => {
+            const head = document.querySelector('#company-grid thead tr.heads');
             const cell = document.querySelector('#company-list tr td.c-title');
+            if (!head || !cell) return false;
             const box = cell.getBoundingClientRect();
+            if (head.getBoundingClientRect().bottom > box.top + 1) return false;
             const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-            return top.closest('thead') ? top.textContent : null;
-        }"""
+            return !!top && !top.closest('thead');
+        }""",
+        timeout=10_000,
     )
-    assert covered_by is None
 
 
 # --- finishing the survey fills the account's prefs and applicant profile ---
