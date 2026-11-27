@@ -1032,6 +1032,42 @@ def test_a_revision_request_that_looks_like_a_flag_is_still_the_request(revising
     assert revising.revised[0].request == "--db other.db, and shorter"
 
 
+@pytest.fixture
+def adding(revising, monkeypatch):
+    """revising's setup with apply.add faked too, recording what it was given."""
+    from job_pipeline import apply
+
+    revising.added = []
+
+    def fake_add(db, row, piece, details, **kw):
+        revising.added.append(SimpleNamespace(row=row, piece=piece, details=details, **kw))
+        return revising.results.get(row["id"]) or apply.Outcome(row["id"], "added", "p")
+
+    monkeypatch.setattr(apply, "add", fake_add)
+    return revising
+
+
+def test_revise_add_writes_a_piece_the_form_also_asks_for(adding, capsys):
+    from job_pipeline import progress
+
+    folder = adding.tmp / "run3"
+    argv = ["1", "letter", "--add", "--request=To Dana Lee", "--progress", str(folder)]
+    assert run_revise(adding, *argv) == 0
+    (call,) = adding.added
+    assert (call.row["id"], call.piece, call.details) == (1, "letter", "To Dana Lee")
+    assert adding.revised == []
+    assert "Added the cover letter to #1" in capsys.readouterr().out
+    assert progress.read(folder)["results"] == {"1": {"state": "added", "message": ""}}
+
+
+def test_revise_add_needs_no_request_but_a_revision_does(adding, capsys):
+    assert run_revise(adding, "1", "letter", "--add") == 0
+    assert adding.added[0].details == ""
+    assert run_revise(adding, "1", "letter") == 2
+    assert "--request" in capsys.readouterr().out
+    assert adding.revised == []
+
+
 def test_apply_top_takes_the_best_new_jobs_the_prefs_keep(applying, capsys):
     path, ids = make_ranked_db(applying.tmp)
     with JobDB(path) as db:
