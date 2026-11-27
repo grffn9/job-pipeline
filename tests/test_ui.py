@@ -189,7 +189,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
-    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
+    not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
+    assert set(keys) == set(row) - not_shown - sort_only
     assert all(c["label"] for c in ui.COLUMNS)
 
 
@@ -1037,6 +1038,7 @@ JOB_ROUTES = [
     ("POST", "/api/apply", {"ids": [1]}),
     ("POST", "/api/open", {"id": 1}),
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
+    ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("GET", "/api/companies", None),
@@ -1108,10 +1110,13 @@ def tab_button(page: str, tab: str) -> str:
 
 def test_page_opens_on_the_profile_with_the_other_tabs_hidden_and_no_commands_tab(site):
     # A user-facing app: no command reference, and nothing to look at until the profile is set
-    # up, so the page starts on Profile with Jobs and Runs hidden until the survey shows them.
+    # up, so the page starts on Profile (in the account menu) with Jobs, Runs and Data hidden
+    # until the survey shows them.
     page = call(site, "GET", "/")[2]
-    assert 'aria-selected="true"' in tab_button(page, "setup")
+    assert 'aria-current="page"' in tab_button(page, "setup")
+    assert 'role="menuitem"' in tab_button(page, "setup")
     assert "hidden" in tab_button(page, "jobs") and "hidden" in tab_button(page, "runs")
+    assert "hidden" in tab_button(page, "data")
     assert tab_button(page, "commands") == "" and 'id="tab-commands"' not in page
     assert call(site, "GET", "/api/commands")[0] == 404
 
@@ -1293,6 +1298,74 @@ def test_the_days_first_edit_backs_up_the_database(site):
     (backup,) = folder.glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
+
+
+# --- the order the person drags the rows into (/api/order) ---
+
+
+def shown_positions(site) -> dict[int, int]:
+    return {j["id"]: j["position"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]}
+
+
+def test_jobs_have_no_position_until_the_rows_are_dragged(site):
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_the_order_the_rows_are_dragged_into_is_saved(site):
+    ids = site.ids
+    ranked = ranked_ids(site)
+    status, _, data = post(site, "/api/order", {"ids": [ids.uk, ids.ml, ids.fde]})
+    assert status == 200 and data == {"ok": True}
+    shown = shown_positions(site)
+    assert (shown[ids.uk], shown[ids.ml], shown[ids.fde]) == (1, 2, 3)
+    assert shown[ids.ready] == 0  # not listed: back in rank order
+    assert ranked_ids(site) == ranked  # the view stays in rank order: the page orders the rows
+
+
+def test_an_empty_order_goes_back_to_rank_order(site):
+    post(site, "/api/order", {"ids": [site.ids.uk, site.ids.ml]})
+    assert post(site, "/api/order", {"ids": []})[0] == 200
+    assert set(shown_positions(site).values()) == {0}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {},
+        {"ids": "1,2"},
+        {"ids": [1, "2"]},
+        {"ids": [1, True]},
+        {"ids": [0]},
+        {"ids": [1, 1]},
+    ],
+)
+def test_an_order_must_list_each_job_once_by_id(site, body):
+    status, _, data = post(site, "/api/order", body)
+    assert status == 400 and data["error"]
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_an_order_naming_a_job_that_is_not_there_saves_nothing(site):
+    status, _, data = post(site, "/api/order", {"ids": [site.ids.ml, 999]})
+    assert status == 404 and "999" in data["error"]
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_saving_an_order_needs_the_pages_token_and_origin(site):
+    body = {"ids": [site.ids.ml]}
+    assert call(site, "POST", "/api/order", body)[0] == 403
+    assert post(site, "/api/order", body, Origin="https://evil.example")[0] == 403
+    assert set(shown_positions(site).values()) == {0}
+
+
+def test_the_days_first_order_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    assert post(site, "/api/order", {"ids": [site.ids.uk]})[0] == 200
+    (backup,) = folder.glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.uk)["position"] == 0  # the database as it was before
 
 
 def test_manual_job_can_be_added_from_the_page(site):
@@ -2956,10 +3029,43 @@ def test_only_the_profile_shows_until_it_is_set_up(unfinished, browser):
     page = open_page(browser, unfinished)
     assert shown_tabs(page) == ["tab-setup"]
     assert page.is_hidden("#tab-btn-jobs") and page.is_hidden("#tab-btn-runs")
-    assert page.is_hidden("#download-data")
-    assert page.is_visible("#signed-in-email") and page.is_visible("text=Sign out")
+    assert page.is_hidden("#account-menu")
+    page.click("#account-button")
+    assert page.is_visible("#signed-in-email") and page.is_visible("#menu-profile")
+    assert page.is_visible("#menu-sign-out") and page.is_hidden("#menu-data")
     page.evaluate("() => window.showTab('jobs')")
+    page.evaluate("() => window.showTab('data')")
     assert shown_tabs(page) == ["tab-setup"]
+
+
+def test_the_profile_picture_menu_opens_profile_data_and_signs_out(site, browser):
+    set_up_profile(site)
+    page = open_page(browser, site)
+    page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
+    box = page.locator("#account-button").bounding_box()
+    width = page.evaluate("() => document.documentElement.clientWidth")
+    assert box["x"] + box["width"] > width - 40 and box["y"] < 40  # the top right corner
+    assert page.is_hidden("#account-menu")
+    page.click("#account-button")
+    assert page.get_attribute("#account-button", "aria-expanded") == "true"
+    assert page.evaluate("() => document.activeElement.id") == "menu-profile"
+    assert page.get_attribute("#menu-sign-out", "href") == "/cdn-cgi/access/logout"
+    page.keyboard.press("ArrowDown")
+    assert page.evaluate("() => document.activeElement.id") == "menu-data"
+    page.keyboard.press("Enter")
+    assert shown_tabs(page) == ["tab-data"] and page.is_hidden("#account-menu")
+    assert page.get_attribute("#download-data", "href") == "/api/export"
+    page.wait_for_selector("#download-data", state="visible")  # its answers are data
+    page.click("#account-button")
+    page.click("#menu-profile")
+    assert shown_tabs(page) == ["tab-setup"] and page.is_hidden("#account-menu")
+    page.click("#account-button")
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#account-menu")
+    assert page.evaluate("() => document.activeElement.id") == "account-button"
+    page.click("#account-button")
+    page.click("#tab-btn-runs")  # clicking elsewhere closes the menu
+    assert page.is_hidden("#account-menu") and shown_tabs(page) == ["tab-runs"]
 
 
 def test_the_page_asks_for_no_jobs_or_runs_until_the_profile_is_set_up(unfinished, browser):
@@ -2986,7 +3092,9 @@ def test_finishing_the_profile_unlocks_the_other_tabs(unfinished, browser):
     page.click("#survey-next")  # the last question: Finish
     page.wait_for_selector("text=Your profile")
     assert page.is_visible("#tab-btn-jobs") and page.is_visible("#tab-btn-runs")
-    page.wait_for_selector("#download-data", state="visible")  # its answers are data
+    page.click("#account-button")
+    assert page.is_visible("#menu-data")
+    page.keyboard.press("Escape")
     assert shown_tabs(page) == ["tab-setup"]  # the profile page stays up to review
     assert page.is_hidden("#survey-back") and page.is_hidden("#survey-progress")
     page.click("text=Go to Jobs")
@@ -3074,6 +3182,64 @@ def test_the_table_shows_every_job_in_rank_order(site, browser):
     assert row_ids(page) == ranked_ids(site)
     assert column(page, "rank") == [str(n) for n in range(1, len(ranked_ids(site)) + 1)]
     assert page.inner_text("#status-left") == "6 of 6 jobs shown"
+
+
+def stored_order(site) -> list[int]:
+    with JobDB(site.db_path) as db:
+        rows = [r for r in db.list() if r["position"]]
+    return [r["id"] for r in sorted(rows, key=lambda r: r["position"])]
+
+
+def drag_row(page, job_id: int, onto: int, *, top: bool) -> None:
+    """Drag a row by its number onto near the top or bottom edge of another row."""
+    target = page.locator(f"#grid tr[data-id='{onto}'] td.c-company")
+    height = target.bounding_box()["height"]
+    page.drag_and_drop(
+        f"#grid tr[data-id='{job_id}'] td.rownum",
+        f"#grid tr[data-id='{onto}'] td.c-company",
+        target_position={"x": 5, "y": 2 if top else height - 2},
+    )
+
+
+def test_a_row_dragged_by_its_number_moves_and_stays_moved(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    last, first = ranked[-1], ranked[0]
+    drag_row(page, last, first, top=True)
+    moved = [last, *ranked[:-1]]
+    page.wait_for_function(f"() => document.querySelector('#grid tbody tr').dataset.id == {last}")
+    assert row_ids(page) == moved
+    assert column(page, "rank")[0] == str(len(ranked))  # still its rank: only the order changed
+    wait_for(lambda: stored_order(site) == moved)
+    assert page.inner_text("#status-left") == "6 of 6 jobs shown in your order"
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert row_ids(page) == moved
+    assert page.is_visible("#order-reset")
+
+
+def test_alt_and_the_down_arrow_swap_the_selected_row_with_the_next(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    page.click(f"#grid tr[data-id='{ranked[0]}'] td.c-company")
+    page.keyboard.press("Alt+ArrowDown")
+    swapped = [ranked[1], ranked[0], *ranked[2:]]
+    wait_for(lambda: stored_order(site) == swapped)
+    assert row_ids(page) == swapped
+    assert page.locator("#grid td.sel").count() == 1  # the cell stays selected, in its new row
+
+
+def test_back_to_rank_order_forgets_the_order_after_asking(site, browser):
+    page = jobs_page(site, browser)
+    ranked = row_ids(page)
+    assert page.is_hidden("#order-reset")
+    drag_row(page, ranked[0], ranked[2], top=False)
+    wait_for(lambda: stored_order(site) != [])
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.click("#order-reset")
+    wait_for(lambda: stored_order(site) == [])
+    assert row_ids(page) == ranked
+    assert page.is_hidden("#order-reset")
 
 
 def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):

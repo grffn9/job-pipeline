@@ -19,7 +19,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, STATUSES, Job
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 SOURCE_LABEL = "Company careers site"
 MANUAL_LABEL = "Manual entry"  # learned_via of a job added with `job-pipeline add`
 MANUAL_SOURCE = "manual"  # its source unless its link names a job board: `apply` reads its page
@@ -92,6 +92,9 @@ V10_COLUMNS = {"balance": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 11: whether the posting looks stable (1) or temporary (-1), 0 = no
 # signal (stability.score). Scans set it, and `scan --rescan` fills it for older rows.
 V11_COLUMNS = {"stability": "INTEGER NOT NULL DEFAULT 0"}
+# Column added in version 12: where the person dragged the job in the ui's table, 1 first (0 = not
+# placed: it shows in rank order, ahead of the placed ones). Only set_order sets it.
+V12_COLUMNS = {"position": "INTEGER NOT NULL DEFAULT 0"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -103,6 +106,7 @@ ADDED_COLUMNS = {  # in the order added
     **V9_COLUMNS,
     **V10_COLUMNS,
     **V11_COLUMNS,
+    **V12_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay"}  # stored as JSON text
 
@@ -198,6 +202,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["mission"] = _count(rec.get("mission"))
     rec["balance"] = _signed(rec.get("balance"))
     rec["stability"] = stability.read(rec.get("stability"))
+    rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
@@ -709,6 +714,23 @@ class JobDB:
         """
         with self.write():
             self.set_fields(job_id, ai_rule=" ".join(str(rule or "").split()))
+
+    def set_order(self, ids: list[int]) -> None:
+        """Put the jobs in the order the person dragged them into: ids get positions 1, 2, …
+        and every other job none (0), so [] goes back to rank order. One write: a job listed
+        twice (DBError) or not there (JobNotFound) changes nothing."""
+        ids = list(ids)
+        if len(set(ids)) != len(ids):
+            raise DBError("A job is listed more than once in the order")
+        with self.write():
+            have = {r[0] for r in self.conn.execute("SELECT id FROM jobs")}
+            missing = [i for i in ids if i not in have]
+            if missing:
+                raise JobNotFound(f"No job with id {missing[0]}")
+            self.conn.execute("UPDATE jobs SET position = 0 WHERE position != 0")
+            self.conn.executemany(
+                "UPDATE jobs SET position = ? WHERE id = ?", [(n, i) for n, i in enumerate(ids, 1)]
+            )
 
     def get(self, job_id: int) -> dict:
         """One job's row, decoded as list() gives it. JobNotFound if there is none."""

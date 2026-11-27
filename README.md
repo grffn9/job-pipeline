@@ -238,7 +238,12 @@ The page has four tabs:
   browser until the menu's Reset puts it back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
-  similar to a better one start with ≈.
+  similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
+  number: drop it on the top or bottom half of another row to go above or below it, or hold
+  Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
+  above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
+  sort as your order), jobs found later show above the ones you placed, and **Back to rank
+  order** forgets it.
 - **Companies**: the companies your profile picked, each with how it stands (scanned, with
   the jobs its last scan found; no job board found; scan failed; scanning; unchecked), its
   jobs, type and why it was suggested. Untick a company to skip it in scans and hide its jobs
@@ -293,8 +298,8 @@ already have, copy them in once with `job-pipeline import-account EMAIL` (it rea
 `JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
 already has jobs or packets; the originals are left as they are).
 
-**Download my data**, at the top of the page once the profile is set up and the account has
-anything to download, gives the signed-in account a zip of its own data:
+**Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
+the profile is set up), gives the signed-in account a zip of its own data:
 `jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers, uploads and company
 notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their

@@ -714,7 +714,9 @@ COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-SET_UP_POSTS = frozenset({"/api/apply", "/api/open", "/api/update", "/api/add"}) | COMPANY_POSTS
+SET_UP_POSTS = (
+    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"}) | COMPANY_POSTS
+)
 NO_RESCAN = "this server can't rescan one company: use Scan selected companies on the Jobs tab"
 STATIC = {  # path -> (file in ui_files, content type)
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -1080,6 +1082,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._scan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/update":
             self._json(self._edit(body))
+        elif path == "/api/order":
+            self._json(self._order(body))
         elif path == "/api/add":
             self._json(self._add_manual(body), HTTPStatus.CREATED)
         elif path == "/api/companies/add":
@@ -1648,6 +1652,25 @@ class Handler(BaseHTTPRequestHandler):
             row = db.get(job_id)
         job = {k: row[k] for k in sorted(EDITABLE)} | {"can_apply": row["status"] == "new"}
         return {"ok": True, "id": job_id, "job": job}
+
+    def _order(self, body) -> dict:
+        """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
+        first to last; jobs left out show first, in rank order, and [] goes back to rank order
+        (JobDB.set_order). The day's first change backs up the database, as an edit does."""
+        ids = body.get("ids") if isinstance(body, dict) else None
+        if not isinstance(ids, list) or not all(_is_id(i) for i in ids):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids, first to last]}')
+        ws = self._ws()
+        with ws.open_db() as db:
+            if ws.backups is not None:
+                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            try:
+                db.set_order(ids)
+            except JobNotFound as e:
+                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+            except DBError as e:  # a job listed twice: nothing saved
+                raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return {"ok": True}
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url and notes optional."""

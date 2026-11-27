@@ -46,6 +46,8 @@ LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a pack
 CONTEXT_KEYS = ("fields", "titles", "links", "location", "workplace", "experience",
                 "authorization", "extra", "causes", "priorities")  # fmt: skip
 DOCUMENTS = (".docx", ".pdf", ".doc", ".odt", ".rtf", ".md", ".txt")
+# What a one-word full name is told, on the page and from validate.
+LAST_NAME_HINT = "Add your last name too, like Ada Lovelace. Applications ask for both."
 
 FIELDS = (
     "Software Engineering",
@@ -220,9 +222,10 @@ STEPS: list[dict] = [
             {
                 "key": "name",
                 "label": "Full name",
-                "type": "text",
+                "type": "name",  # a first and a last name: applications ask for both
                 "required": True,
                 "placeholder": "Ada Lovelace",
+                "problem": LAST_NAME_HINT,
             },
             {
                 "key": "email",
@@ -599,6 +602,8 @@ def _fields(spec: dict, value) -> dict:
             raise SurveyError(f"{field['label']} must be a 5-digit ZIP like 02108 or 02108-1234")
         if field.get("required") and not text:
             raise SurveyError(f"{field['label']} is needed")
+        if field["type"] == "name" and text and len(text.split()) < 2:
+            raise SurveyError(f"{field['label']}: {LAST_NAME_HINT}")
         out[key] = text
     return out
 
@@ -670,6 +675,15 @@ def home(answers: Mapping[str, object], with_zip: bool = False) -> str:
         return f"{place} {basics['zip']}" if with_zip and basics.get("zip") else place
     older = answers.get("location")
     return str(older.get("home") or "").strip() if isinstance(older, dict) else ""
+
+
+def needs_last_name(answers: Mapping[str, object]) -> bool:
+    """Whether the saved basics give a name with no last name: one saved before the survey
+    asked for both, which can't fill the applicant profile. False before the basics are
+    answered (the survey asks for both then)."""
+    basics = answers.get("personal")
+    name = basics.get("name") if isinstance(basics, dict) else None
+    return bool(str(name or "").strip()) and len(str(name).split()) < 2
 
 
 def company_mix(order: list[str], total: int = SUGGEST_TOTAL) -> list[tuple[str, int]]:
@@ -888,6 +902,7 @@ class Onboarding:
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
             "unused_priorities": unused_priorities(data["answers"]),
+            "needs_last_name": needs_last_name(data["answers"]),
             "next": upcoming,
             "complete": upcoming is None,
         }

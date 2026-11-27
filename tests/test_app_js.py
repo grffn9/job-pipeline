@@ -30,20 +30,20 @@ def run_page(
     actions: list[str] | None = None,
     *,
     locked: bool = False,
-    storage: dict | None = None,
     confirm: bool = False,
+    storage: dict | None = None,
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
-    what localStorage holds when the page loads."""
+    what localStorage holds when the page loads; confirm: answer every window.confirm OK."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "failing": failing or {},
         "actions": actions or [],
         "locked": locked,
-        "storage": storage or {},
         "confirm": confirm,
+        "storage": storage or {},
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -310,22 +310,90 @@ def test_only_the_tracking_columns_open_an_editor():
 # --- what shows before the profile is set up ---
 
 
-def test_only_the_profile_tab_shows_until_the_profile_is_set_up():
+def test_only_the_profile_shows_until_the_profile_is_set_up():
     shown = run_page(views([job(1)]), actions=["lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "runs": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "runs": False,
+                             "data": False}  # fmt: skip
     assert shown["download"] is False
 
 
-def test_jobs_runs_and_the_download_show_once_the_profile_is_set_up():
+def test_jobs_runs_and_data_show_once_the_profile_is_set_up():
     shown = run_page(views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)},
                      actions=["unlock"])  # fmt: skip
-    assert shown["tabs"] == {"setup": True, "jobs": True, "companies": True, "runs": True}
-    assert shown["download"] is True
+    assert shown["tabs"] == {"setup": True, "jobs": True, "companies": True, "runs": True,
+                             "data": True}  # fmt: skip
+    assert shown["download"] is True and shown["noData"] is False
 
 
-def test_the_download_stays_hidden_while_there_is_no_data_to_download():
+def test_the_data_page_says_there_is_nothing_to_download_while_there_is_no_data():
     shown = run_page(views([]) | {"/api/jobs": jobs_view([], has_data=False)}, actions=["unlock"])
-    assert shown["tabs"]["jobs"] is True and shown["download"] is False
+    assert shown["tabs"]["data"] is True
+    assert shown["download"] is False and shown["noData"] is True
+
+
+# --- the account menu: the profile picture at the top right ---
+
+
+def test_the_account_menu_starts_closed_and_opens_from_the_profile_picture():
+    assert run_page(views([]))["menu"]["open"] is False
+    shown = run_page(views([]), actions=["menu"])
+    assert shown["menu"]["open"] is True and shown["menu"]["expanded"] is True
+    assert shown["menu"]["focused"] == "menu-profile"  # the first item, for the keyboard
+
+
+def test_the_account_menu_names_the_signed_in_account():
+    shown = run_page(views([]), actions=["menu"])
+    assert shown["menu"]["email"] == "a@example.com"
+
+
+def test_pressing_the_profile_picture_again_closes_the_menu():
+    shown = run_page(views([]), actions=["menu", "menu"])
+    assert shown["menu"]["open"] is False and shown["menu"]["expanded"] is False
+
+
+def test_profile_in_the_menu_opens_the_profile_page_and_closes_the_menu():
+    shown = run_page(views([job(1)]), actions=["menu", {"menu": "setup"}])
+    assert shown["views"] == ["tab-setup"]
+    assert shown["menu"]["open"] is False
+
+
+def test_data_in_the_menu_opens_the_data_page():
+    view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
+    shown = run_page(view, actions=["menu", {"menu": "data"}])
+    assert shown["views"] == ["tab-data"]
+    assert shown["menu"]["open"] is False and shown["download"] is True
+
+
+def test_the_data_page_cannot_open_before_the_profile_is_set_up():
+    shown = run_page(views([job(1)]), actions=["menu", {"menu": "data"}], locked=True)
+    assert shown["views"] == ["tab-setup"]
+
+
+def test_locking_again_leaves_the_data_page_for_the_profile():
+    shown = run_page(views([job(1)]), actions=["menu", {"menu": "data"}, "lock"])
+    assert shown["views"] == ["tab-setup"] and shown["tabs"]["data"] is False
+
+
+def test_escape_closes_the_menu_and_returns_to_the_profile_picture():
+    shown = run_page(views([]), actions=["menu", {"menuKey": "Escape"}])
+    assert shown["menu"]["open"] is False and shown["menu"]["focused"] == "account-button"
+
+
+def test_clicking_elsewhere_closes_the_menu():
+    shown = run_page(views([]), actions=["menu", "outside-click"])
+    assert shown["menu"]["open"] is False
+
+
+def test_index_html_puts_profile_data_and_sign_out_in_the_account_menu():
+    page = INDEX.read_text(encoding="utf-8")
+    header = page[page.index('<header class="top">') : page.index("</header>")]
+    menu = header[header.index('id="account-menu"') :]
+    assert 'id="account-button"' in header and 'aria-haspopup="menu"' in header
+    for item in ('id="menu-profile"', 'id="menu-data"', 'href="/cdn-cgi/access/logout"'):
+        assert item in menu, item
+    assert 'data-tab="setup"' not in header[: header.index('id="account-menu"')]  # no Profile tab
+    assert "Download my data" not in header  # the download is on the Data page
+    assert 'id="tab-data"' in page and 'id="download-data"' in page
 
 
 def requested(shown: dict, path: str) -> int:
@@ -365,7 +433,8 @@ def test_unlocking_again_does_not_load_everything_again():
 def test_locking_again_hides_jobs_runs_and_the_download():
     view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
     shown = run_page(view, actions=["unlock", "lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "runs": False}
+    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "runs": False,
+                             "data": False}  # fmt: skip
     assert shown["download"] is False
 
 
@@ -618,3 +687,120 @@ def test_an_empty_jobs_table_says_when_unticked_companies_hide_its_jobs():
     page = views([]) | {"/api/jobs": jobs_view([], hidden=3)}
     empty = [s for s in run_page(page)["text"] if s.startswith("No jobs to show")]
     assert len(empty) == 1 and "Companies tab" in empty[0]
+
+
+# --- moving rows: drag a row's number, Shift to swap, Alt+arrows, back to rank order ---
+
+
+def four_jobs() -> list[dict]:
+    return [job(1), job(2), job(3), job(4)]  # in rank order, as the server sends them
+
+
+def orders(shown: dict) -> list[list[int]]:
+    return [c["body"]["ids"] for c in shown["calls"] if c["path"] == "/api/order"]
+
+
+def test_the_rows_show_in_rank_order_until_they_are_moved():
+    shown = run_page(views(four_jobs()))
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert shown["orderReset"] is False
+    assert orders(shown) == []
+
+
+def test_each_rows_number_says_how_to_move_it():
+    shown = run_page(views(four_jobs()))
+    hint = "Drag to move this row; hold Shift as you drop to swap it with that row"
+    assert any(s.startswith(hint) for s in shown["text"])
+
+
+def test_dropping_a_row_on_the_top_half_of_another_puts_it_above():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 4, "onto": 2, "half": "top"}])
+    assert shown["rows"] == [1, 4, 2, 3]
+    assert orders(shown) == [[1, 4, 2, 3]]
+    assert shown["orderReset"] is True
+    assert shown["banner"] == ""
+
+
+def test_dropping_a_row_on_the_bottom_half_of_another_puts_it_below():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 1, "onto": 3, "half": "bottom"}])
+    assert shown["rows"] == [2, 3, 1, 4]
+    assert orders(shown) == [[2, 3, 1, 4]]
+
+
+def test_holding_shift_as_a_row_drops_swaps_the_two_rows():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 1, "onto": 4, "shift": True}])
+    assert shown["rows"] == [4, 2, 3, 1]
+    assert orders(shown) == [[4, 2, 3, 1]]
+
+
+def test_dropping_a_row_on_itself_moves_nothing():
+    shown = run_page(views(four_jobs()), actions=[{"dragRow": 2, "onto": 2, "half": "bottom"}])
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert orders(shown) == []
+
+
+def test_saved_positions_show_and_jobs_not_yet_placed_come_first_in_rank_order():
+    placed = [job(1, position=2), job(2), job(3, position=1), job(4)]
+    shown = run_page(views(placed))
+    assert shown["rows"] == [2, 4, 3, 1]
+    assert shown["orderReset"] is True
+    assert any("in your order" in s for s in shown["text"])
+
+
+def test_moving_a_row_while_sorted_keeps_the_sorted_order_as_yours():
+    companies = ["Delta", "Alpha", "Charlie", "Bravo"]
+    jobs = [job(i, company=c) for i, c in enumerate(companies, start=1)]
+    shown = run_page(
+        views(jobs), actions=[{"sort": "Company"}, {"dragRow": 1, "onto": 2, "half": "top"}]
+    )
+    assert orders(shown) == [[1, 2, 4, 3]]  # A, B, C sorted, with Delta moved to the top
+    assert shown["rows"] == [1, 2, 4, 3]
+    assert "Company ▲" not in shown["text"]  # the sort gives way to your order
+
+
+def test_moving_a_row_among_the_shown_ones_keeps_the_hidden_ones_in_place():
+    jobs = [job(1), job(2, filtered="outside your countries"), job(3), job(4)]
+    shown = run_page(
+        views(jobs), actions=[{"check": "hide-filtered"}, {"dragRow": 4, "onto": 1, "half": "top"}]
+    )
+    assert shown["rows"] == [4, 1, 3]
+    assert orders(shown) == [[4, 1, 2, 3]]
+
+
+def test_alt_and_an_arrow_key_swap_the_selected_row_with_its_neighbour():
+    shown = run_page(views(four_jobs()), actions=[{"key": "ArrowDown", "alt": True, "id": 1}])
+    assert shown["rows"] == [2, 1, 3, 4]
+    assert orders(shown) == [[2, 1, 3, 4]]
+    shown = run_page(views(four_jobs()), actions=[{"key": "ArrowUp", "alt": True, "id": 3}])
+    assert shown["rows"] == [1, 3, 2, 4]
+
+
+def test_alt_and_an_arrow_key_past_the_end_moves_nothing():
+    shown = run_page(views(four_jobs()), actions=[{"key": "ArrowUp", "alt": True, "id": 1}])
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert orders(shown) == []
+
+
+def test_back_to_rank_order_asks_then_forgets_your_order():
+    placed = [job(1, position=2), job(2, position=1), job(3), job(4)]
+    shown = run_page(views(placed), actions=[{"press": "order-reset"}], confirm=True)
+    assert len(shown["confirms"]) == 1
+    assert orders(shown) == [[]]
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert shown["orderReset"] is False
+
+
+def test_back_to_rank_order_cancelled_keeps_your_order():
+    placed = [job(1, position=2), job(2, position=1), job(3), job(4)]
+    shown = run_page(views(placed), actions=[{"press": "order-reset"}])
+    assert orders(shown) == []
+    assert shown["rows"] == [3, 4, 2, 1]
+
+
+def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
+    failing = {"/api/order": "database is locked"}
+    drag = {"dragRow": 4, "onto": 1, "half": "top"}
+    shown = run_page(views(four_jobs()), failing, actions=[drag])
+    assert shown["banner"] == "Couldn't save the order: database is locked"
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert shown["orderReset"] is False
