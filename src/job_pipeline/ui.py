@@ -42,6 +42,7 @@ from . import (
     culture,
     edits,
     from_survey,
+    pages,
     progress,
     rank,
     redact,
@@ -56,6 +57,7 @@ from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError
+from .previews import Previews
 
 # --- the job table: every stored property of each job, best first, plus what list shows ---
 
@@ -213,9 +215,10 @@ PIECE_LABELS = {"resume": "Resume", "letter": "Cover letter", "answers": "Essay 
 UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 
-def review_pieces(folder: Path) -> list[dict]:
+def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text}, text being what it says."""
+    answers), each one the folder has: {piece, label, file, text, pdf}, text being what it
+    says and pdf the name its PDF downloads as, for a .docx when pdf is set ("" otherwise)."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -229,8 +232,14 @@ def review_pieces(folder: Path) -> list[dict]:
                 text = apply.docx_text(folder / file)
         except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
             text = UNREADABLE
-        found.append({"piece": piece, "label": label, "file": file, "text": text})
+        pdf_name = pdf_file(file) if pdf and file.endswith(".docx") else ""
+        found.append({"piece": piece, "label": label, "file": file, "text": text, "pdf": pdf_name})
     return found
+
+
+def pdf_file(docx: str) -> str:
+    """The name a packet .docx's PDF downloads as."""
+    return f"{Path(docx).stem}.pdf"
 
 
 def review_checks(folder: Path) -> list[str]:
@@ -815,6 +824,11 @@ NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
 REVIEW_ZIP = "packet.zip"
+REVIEW_PDF_ZIP = "packet-with-pdfs.zip"  # its pieces and each .docx's PDF
+# + job id + "/" + RENDER + piece: render that .docx's PDF (cached); + "/" + piece + ".pdf": it
+RENDER = "pdf/"
+NO_PDF = "This server can't make PDFs, so the review shows each document's text"
+PDF_FAILED = "Couldn't make the PDF"
 MAX_REQUEST = 2000  # characters of what the person asks a revision to change
 EXPORT_PATH = "/api/export"  # the account's own data as one zip (account_archive)
 SEND_CHUNK = 64 * 1024  # bytes of a file written to the browser at a time (_send_file)
@@ -846,6 +860,8 @@ CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
+# A review's PDF, which the page shows in a frame of its own: only this site may frame it.
+PDF_CSP = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 
 
 def _in_thread(work: Callable[[], None]) -> None:
@@ -885,6 +901,8 @@ class Workspace:
     book: CompanyBook | None = None
     # Rescans of one company at a time from the Companies tab; None: this server can't.
     company_scans: CompanyScans | None = None
+    # The review's PDF of each packet .docx, cached outside its packets; None: no PDFs.
+    previews: Previews | None = None
 
     def __post_init__(self) -> None:
         if self.book is None:
@@ -1704,22 +1722,50 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
     def _review(self, rest: str) -> None:
-        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text, the
-        checks notes.md lists, its files); REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one
-        zip, to submit."""
+        """GET REVIEW_PATH<job id>: its packet to review on the page (each piece's text and
+        PDF name, whether this server makes PDFs, the checks notes.md lists, its files);
+        REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one zip, to submit (REVIEW_PDF_ZIP: with
+        each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF;
+        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download."""
         job_id, _, what = rest.partition("/")
-        if not job_id.isdigit() or not _is_id(int(job_id)) or what not in ("", REVIEW_ZIP):
+        piece_pdf = what.removeprefix(RENDER) if what.startswith(RENDER) else ""
+        piece_pdf = piece_pdf or (what.removesuffix(".pdf") if what.endswith(".pdf") else "")
+        known = what in ("", REVIEW_ZIP, REVIEW_PDF_ZIP) or piece_pdf in PIECE_LABELS
+        if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
         row, folder = self._packet(int(job_id))
-        pieces = review_pieces(folder)
-        if what == REVIEW_ZIP:
+        previews = self._ws().previews
+        can_pdf = previews is not None and previews.available()
+        pieces = review_pieces(folder, pdf=can_pdf)
+        if what in (REVIEW_ZIP, REVIEW_PDF_ZIP):
+            if what == REVIEW_PDF_ZIP and not can_pdf:
+                raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
+            pdfs = [p for p in pieces if p["pdf"]] if what == REVIEW_PDF_ZIP else []
             with tempfile.TemporaryFile() as archive:
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
                     for piece in pieces:
                         zf.write(folder / piece["file"], piece["file"])
+                    for piece in pdfs:
+                        zf.write(self._pdf(folder, piece), piece["pdf"])
                 self._send_file(
                     archive, "application/zip",
                     disposition=f'attachment; filename="{quote(folder.name)}.zip"',
+                )  # fmt: skip
+            return
+        if piece_pdf:
+            piece = next((p for p in pieces if p["piece"] == piece_pdf), None)
+            if piece is None or not piece["file"].endswith(".docx"):
+                raise _Refused(HTTPStatus.NOT_FOUND, "this packet has no such document")
+            if not piece["pdf"]:
+                raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
+            pdf = self._pdf(folder, piece)
+            if what.startswith(RENDER):
+                self._json({"pdf": piece["pdf"]})
+                return
+            with pdf.open("rb") as body:
+                self._send_file(
+                    body, "application/pdf",
+                    disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
         url = str(row.get("url") or "").strip()
@@ -1731,10 +1777,28 @@ class Handler(BaseHTTPRequestHandler):
                 "status": row.get("status") or "",
                 "url": url if apply.is_web_link(url) else "",
                 "checks": review_checks(folder),
+                "pdf": can_pdf,
                 "pieces": pieces,
                 "files": packet_files(folder),
             }
         )
+
+    def _pdf(self, folder: Path, piece: dict) -> Path:
+        """The cached PDF of one of folder's review pieces, rendered first if this version of
+        it has none yet. Refused (503) when no exporter renders it; the page then keeps the
+        text preview and says why, its reason cut of server paths (the log has it whole)."""
+        previews = self._ws().previews
+        if previews is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
+        try:
+            return previews.pdf(folder / piece["file"])
+        except pages.Unavailable:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF) from None
+        except pages.ExportError as e:
+            logging.getLogger(__name__).warning("%s: %s", piece["file"], e)
+            raise _Refused(
+                HTTPStatus.SERVICE_UNAVAILABLE, f"{PDF_FAILED}: {redact.paths(str(e))}"
+            ) from None
 
     def _revise(self, body) -> dict:
         """POST /api/review/revise {"id", "piece": resume|letter|answers, "request"}: queue a
@@ -1942,19 +2006,21 @@ class Handler(BaseHTTPRequestHandler):
         self._start(status, kind, len(body), disposition)
         self.wfile.write(body)
 
-    def _send_file(self, body: BinaryIO, kind: str, disposition: str = "") -> None:
+    def _send_file(self, body: BinaryIO, kind: str, disposition: str = "", csp: str = CSP) -> None:
         """Send the whole of an open file, a chunk at a time, from its start. A browser that
         hangs up partway (or a failed read) only ends this connection: the headers have gone,
         so no error answer can follow them."""
         size = body.seek(0, os.SEEK_END)
         body.seek(0)
-        self._start(HTTPStatus.OK, kind, size, disposition)
+        self._start(HTTPStatus.OK, kind, size, disposition, csp)
         try:
             shutil.copyfileobj(body, self.wfile, SEND_CHUNK)
         except OSError:  # ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ...
             self.close_connection = True
 
-    def _start(self, status: HTTPStatus, kind: str, length: int, disposition: str) -> None:
+    def _start(
+        self, status: HTTPStatus, kind: str, length: int, disposition: str, csp: str = CSP
+    ) -> None:
         """The status line and headers of an answer of length bytes."""
         self.send_response(status)
         self.send_header("Content-Type", kind)
@@ -1962,7 +2028,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", disposition)
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         cookie = getattr(self, "_set_cookie", None)

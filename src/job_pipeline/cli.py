@@ -30,6 +30,7 @@ from . import (
     manual,
     onboarding,
     posting,
+    previews,
     progress,
     prompts,
     rank,
@@ -1432,6 +1433,7 @@ def _ui_workspace(
         applicant_path=paths.applicant,
         book=book,
         company_scans=rescans,
+        previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
     )
 
 
