@@ -83,8 +83,8 @@ def test_job_rows_are_in_rank_order_with_every_stored_property(jobs):
     assert [r["id"] for r in rows] == [ids.fde, ids.fde2, ids.gone, ids.ready, ids.ml, ids.uk]
     assert [r["rank"] for r in rows] == [1, 2, 3, 4, 5, 6]
     for r in rows:
-        assert set(COLUMNS) | {"id"} <= set(r)  # every stored field
-        assert "title_key" not in r and "company_key" not in r  # internal keys stay out
+        assert set(COLUMNS) - set(ui._INTERNAL) | {"id"} <= set(r)  # every stored field shown
+        assert not set(ui._INTERNAL) & set(r)  # internal keys stay out
 
 
 def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
@@ -93,10 +93,26 @@ def test_job_rows_show_where_pay_effort_and_similar_jobs(jobs):
     assert ml["pay"] == "$120,000–$150,000 USD/year + equity"
     assert ml["pay_sort"] == 120000
     assert ml["where"] == "other" and ml["effort"] == 2  # no commute tiers; a letter costs 2
-    assert ml["locations"] == ["Boston, MA"] and ml["notes"] == "met them at a fair"
+    assert ml["notes"] == "met them at a fair"
     assert rows[jobs.ids.fde]["pay"] == "" and rows[jobs.ids.fde]["pay_sort"] is None
-    assert rows[jobs.ids.fde2]["similar_to"] == jobs.ids.fde
-    assert rows[jobs.ids.fde]["similar_to"] is None
+    assert not {"similar_to", "variants", "reason", "countries", "locations"} & set(ml)
+
+
+def test_location_sums_up_the_best_place_how_it_is_worked_and_the_others(tmp_path):
+    prefs = Prefs(commute=(("A", ("Boston, MA",)),))
+    job = Job(
+        "Acme", "AI Engineer", "https://a/1", location="Boston, MA",
+        extra_locations=["New York, NY", "Austin, TX"], workplace="hybrid",
+    )  # fmt: skip
+    remote = Job("Beta", "AI Engineer", "https://b/1", location="Remote", workplace="remote")
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([job, remote], "2026-11-14")
+        rows = db.list()
+    got = {r["company"]: r for r in ui.job_rows(rows, prefs, tmp_path)}
+    assert got["Acme"]["where"] == "Boston, MA (A) · Hybrid · +2 more"
+    assert got["Acme"]["where_all"] == ("Boston, MA (A) · Hybrid · also New York, NY; Austin, TX")
+    assert got["Beta"]["where"] == got["Beta"]["where_all"] == "remote"
+    assert ("where", "Location") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
 def test_job_rows_show_job_security_as_a_word_and_sort_stable_first(tmp_path):
@@ -189,8 +205,17 @@ def test_columns_cover_every_property_a_row_has(jobs):
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
     sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
-    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only
+    # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials)
+    # and every place the job lists (Location in full).
+    within = {"filtered", "essays", "where_all"}
+    assert set(keys) == set(row) - {"can_apply", "can_open"} - sort_only - within
     assert all(c["label"] for c in ui.COLUMNS)
+
+
+def test_the_scores_that_need_it_explain_themselves():
+    helps = {c["key"]: c.get("help", "") for c in ui.COLUMNS}
+    assert {k for k, v in helps.items() if v} == {"culture", "growth", "balance"}
+    assert "mentorship" in helps["growth"] and "on-call" in helps["balance"]
 
 
 # --- apply runs: one `job-pipeline apply` process at a time ---
@@ -841,7 +866,7 @@ def test_marking_a_job_applied_records_today_as_submitted(site):
     assert status == 200
     assert data["job"] == {
         "status": "applied", "submitted": today, "network": None, "interview": None,
-        "notes": None, "can_apply": False,
+        "notes": None, "learned_via": "", "can_apply": False,
     }  # fmt: skip
     assert stored(site, site.ids.ready)["submitted"] == today
     # A date already recorded is kept; one given wins.

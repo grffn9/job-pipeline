@@ -287,7 +287,7 @@ def test_board_follows_the_link_of_a_job_entered_by_hand():
         source="manual",
         job_id="",
         url="https://jobs.lever.co/acme/c8e7cb17-1934-499d-8f0b-7a5976a8ffd2",
-        learned_via="Manual entry",
+        entered="manual",
     )
     b = posting.board(row, None)
     assert (b.source.name, b.params) == ("lever", {"site": "acme"})

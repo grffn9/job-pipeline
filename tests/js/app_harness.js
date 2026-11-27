@@ -157,6 +157,7 @@ function document_() {
     querySelector,
     querySelectorAll,
     createElement: (tag) => new Node(tag),
+    addEventListener() {}, // the column help's close-on-click-away: never fired here
   };
 }
 

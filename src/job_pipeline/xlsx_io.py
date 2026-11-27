@@ -26,7 +26,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from . import culture, rank, stability
-from .db import DBError, JobDB, norm, parse_date
+from .db import SOURCE_LABEL, DBError, JobDB, norm, parse_date
 from .models import CATEGORIES
 from .prefs import Prefs
 
@@ -340,11 +340,18 @@ def _present(rec: dict, cur: dict) -> list[str]:
     missing = []
     for f in MERGE_FIELDS:
         v = rec.get(f)
-        if v and cur.get(f) != v and not _in_notes(f"{LABELS[f]}: {v}", have):
+        if v and _held(cur, f) != v and not _in_notes(f"{LABELS[f]}: {v}", have):
             missing.append(f)
     if rec.get("notes") and not _in_notes(rec["notes"], have):
         missing.append("notes")
     return missing
+
+
+def _held(cur: dict, f: str) -> str:
+    """A database row's own value of a MERGE_FIELDS field: a scan's default learned_via (the
+    AI job search found it) is not one, so the workbook's answer replaces it."""
+    v = cur.get(f)
+    return "" if f == "learned_via" and v == SOURCE_LABEL else v
 
 
 def _merge(rec: dict, cur: dict) -> dict:
@@ -364,9 +371,9 @@ def _merge(rec: dict, cur: dict) -> dict:
         keep(rec["notes"])
     for f in MERGE_FIELDS:
         v = rec.get(f)
-        if not v or cur.get(f) == v:
+        if not v or _held(cur, f) == v:
             continue
-        if not cur.get(f):
+        if not _held(cur, f):
             changes[f] = v
         else:
             keep(f"{LABELS[f]}: {v}")  # both have a value: keep the workbook's in notes

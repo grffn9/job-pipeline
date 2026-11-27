@@ -485,6 +485,46 @@ main {
   white-space: nowrap;
 }
 
+.grid th button.col-help {
+  margin-left: 4px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 14px;
+  vertical-align: 1px;
+  cursor: help;
+}
+
+.grid th button.col-help:hover,
+.grid th button.col-help[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.col-help-pop {
+  position: absolute;
+  max-width: 340px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
+  font-size: 13px;
+  line-height: 1.45;
+  z-index: 40;
+}
+
+.col-help-pop p {
+  margin: 4px 0 0;
+}
+
 .grid th[aria-sort="ascending"],
 .grid th[aria-sort="descending"] {
   color: var(--accent);
@@ -556,8 +596,7 @@ main {
 }
 
 .grid td.c-notes,
-.grid td.c-reason,
-.grid td.c-variants {
+.grid td.c-where {
   max-width: 420px;
 }
 
@@ -573,11 +612,6 @@ main {
 }
 
 .grid tr.dim td:not(.sticky-0):not(.sticky-1):not(.sticky-2) {
-  color: var(--muted);
-}
-
-.grid tr.similar td.c-title::before {
-  content: "≈ ";
   color: var(--muted);
 }
 

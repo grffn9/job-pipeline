@@ -457,11 +457,14 @@ def cmd_list(args) -> int:
 def cmd_update(args) -> int:
     fields = {
         k: getattr(args, k)
-        for k in ("status", "submitted", "network", "interview", "notes")
+        for k in ("status", "submitted", "network", "interview", "notes", "learned_via")
         if getattr(args, k) is not None
     }
     if not fields:
-        _print("Nothing to change: pass --status, --submitted, --network, --interview or --notes")
+        _print(
+            "Nothing to change: pass --status, --submitted, --network, --interview, --notes "
+            "or --learned-via"
+        )
         return 2
     with _open_db(args, backup=True, create=False) as db:
         try:
@@ -1755,6 +1758,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--network", help="who you know there, or Yes/No")
     u.add_argument("--interview", metavar="DATE", help="interview date (YYYY-MM-DD); '' clears")
     u.add_argument("--notes", help="your notes on the job (replaces them)")
+    u.add_argument("--learned-via", help="how you learned of the job, e.g. a referral")
     u.add_argument("--db", help=DB_HELP)
     _account_flag(u)
     u.set_defaults(func=cmd_update)

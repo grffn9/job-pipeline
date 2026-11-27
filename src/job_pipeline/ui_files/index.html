@@ -67,7 +67,7 @@
       <div class="toolbar">
         <input type="search" id="search" placeholder="Filter every column…" aria-label="Filter jobs">
         <div class="chips" id="status-chips" role="group" aria-label="Status"></div>
-        <label class="toggle"><input type="checkbox" id="hide-filtered"> Hide filtered out</label>
+        <label class="toggle" id="show-filtered-toggle" hidden><input type="checkbox" id="show-filtered"> <span id="show-filtered-text">Show jobs your preferences rule out</span></label>
         <span class="spacer"></span>
         <details class="menu" id="columns-menu">
           <summary>Columns</summary>
@@ -108,6 +108,10 @@
   </main>
 
   <div class="toast" id="toast" role="status" hidden></div>
+  <div class="col-help-pop" id="col-help" role="dialog" aria-labelledby="col-help-title" hidden>
+    <strong id="col-help-title"></strong>
+    <p id="col-help-text"></p>
+  </div>
 
   <dialog id="add-job-dialog" aria-labelledby="add-job-title">
     <form id="add-job-form" method="dialog">
@@ -116,6 +120,7 @@
       <label>Company <input id="add-company" name="company" required maxlength="200" autocomplete="organization"></label>
       <label>Position <input id="add-title" name="title" required maxlength="300" autocomplete="organization-title"></label>
       <label>Posting link <input id="add-url" name="url" type="url" maxlength="2000" placeholder="https://…"></label>
+      <label>How you learned of it <input id="add-learned-via" name="learned_via" maxlength="200" placeholder="e.g. a referral, LinkedIn, a career fair"></label>
       <label>Notes <textarea id="add-notes" name="notes" maxlength="4000"></textarea></label>
       <p class="survey-error" id="add-job-error" role="alert" hidden></p>
       <div class="dialog-actions">
