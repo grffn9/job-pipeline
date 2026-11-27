@@ -13,6 +13,7 @@ The agent never sees DIR: it runs in the job's packet folder.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import time
@@ -25,6 +26,8 @@ ANSWER_WAIT = 30 * 60.0  # seconds a run waits for answers before it goes on wit
 MAX_QUESTIONS = 12  # the prompts ask at most 4 per document; essays ask a few per question
 MAX_QUESTION = 600  # characters of one question shown
 MAX_ANSWER = 4000  # characters of one answer kept
+RETRIES = 40  # tries to replace a file another process is reading (Windows refuses meanwhile)
+RETRY_WAIT = 0.05  # seconds between them
 
 
 class Progress:
@@ -45,13 +48,22 @@ class Progress:
 
 
 def _write(path: Path, data: dict) -> None:
-    """Write JSON whole or not at all, so a reader never sees half of it."""
+    """Write JSON whole or not at all, so a reader never sees half of it. On Windows a file
+    can't be replaced while the other side has it open to read, for a moment: that is tried
+    again, RETRIES times; OSError if it never frees."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             json.dump(data, out)
-        os.replace(tmp, path)
+        for tries_left in range(RETRIES, 0, -1):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if tries_left == 1:
+                    raise
+                time.sleep(RETRY_WAIT)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -101,8 +113,13 @@ class FileProgress(Progress):
                              "kind": "", "questions": [], "results": {}}  # fmt: skip
 
     def _save(self, **changes) -> None:
+        """Write the status for the page; one that can't be written is only missed there,
+        never a reason to stop the build."""
         self.status |= changes
-        _write(self.folder / STATUS, self.status)
+        try:
+            _write(self.folder / STATUS, self.status)
+        except OSError as e:
+            logging.getLogger(__name__).warning("couldn't write the run's status: %s", e)
 
     def step(self, job_id: int, text: str) -> None:
         self._save(job=job_id, step=text, state="running", kind="", questions=[])

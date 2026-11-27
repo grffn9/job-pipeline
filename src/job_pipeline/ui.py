@@ -537,10 +537,15 @@ class Runs:
 
     @staticmethod
     def _status(run: dict) -> dict:
-        """What a running run last reported (progress.read); {} for one not running."""
+        """What a running run last reported (progress.read); {} for one not running. A read
+        that finds nothing (on Windows, the moment the run replaces the file) keeps the last
+        one, so a run waiting for answers doesn't flicker to running."""
         if run["state"] != "running" or run["progress"] is None:
             return {}
-        return progress.read(run["progress"])
+        found = progress.read(run["progress"])
+        if found:
+            run["status"] = found
+        return run.get("status") or {}
 
     def _view(self, run: dict) -> dict:
         """The run as the page sees it: never its command line, log or folders. A running run
@@ -549,6 +554,7 @@ class Runs:
         view = {k: run[k] for k in RUN_FIELDS}
         status = self._status(run)
         found = progress.read(run["progress"]) if run["progress"] is not None else {}
+        found = found or run.get("status") or {}
         waiting = status.get("state") == "waiting"
         if waiting:
             view["state"] = "waiting"

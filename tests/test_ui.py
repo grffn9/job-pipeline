@@ -392,6 +392,23 @@ def test_a_run_waiting_for_answers_shows_its_questions_and_takes_the_answers(tmp
     assert runs.snapshot()[0]["state"] == "done"
 
 
+def test_a_status_read_that_fails_for_a_moment_shows_the_last_one(tmp_path, monkeypatch):
+    """Windows refuses a read while the run replaces its status: the run still shows waiting."""
+    from job_pipeline import progress
+
+    seen = []
+    runs = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "logs")
+    run = runs.submit([3], ["apply", "3"])
+    wait_for(lambda: runs.snapshot()[0]["state"] == "waiting")
+    with monkeypatch.context() as m:
+        m.setattr(progress, "read", lambda folder: {})
+        view = runs.snapshot()[0]
+    assert view["state"] == "waiting"
+    assert view["questions"] == ["Did you lead it?", "How many users?"]
+    runs.answer(run["id"], 1, None)
+    assert runs.wait_idle(10)
+
+
 def test_skipping_the_questions_lets_the_run_go_on_without_them(tmp_path):
     seen = []
     runs = ui.Runs(FakeLaunch(during=asking(seen)), tmp_path / "logs")

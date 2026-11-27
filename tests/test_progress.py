@@ -130,3 +130,35 @@ def test_the_questions_asked_are_kept_to_a_readable_number_and_length(tmp_path):
     asked = seen[0]["questions"]  # as the page saw them while the run waited
     assert len(asked) == progress.MAX_QUESTIONS
     assert len(asked[0]) == progress.MAX_QUESTION
+
+
+def failing_replace(monkeypatch, times: int):
+    """os.replace refused times times first, as Windows refuses to replace a file the page is
+    reading at that moment."""
+    real = progress.os.replace
+    left = [times]
+
+    def replace(src, dst):
+        if left[0]:
+            left[0] -= 1
+            raise PermissionError("in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(progress.os, "replace", replace)
+    monkeypatch.setattr(progress, "RETRY_WAIT", 0)
+
+
+def test_a_status_file_being_read_is_written_once_it_is_free(tmp_path, monkeypatch):
+    failing_replace(monkeypatch, 3)
+    progress.FileProgress(tmp_path).step(12, "Tailoring your resume")
+    assert progress.read(tmp_path)["step"] == "Tailoring your resume"
+    assert [p.name for p in tmp_path.iterdir()] == [progress.STATUS]  # no temp file left
+
+
+def test_a_status_that_cant_be_written_never_stops_the_build(tmp_path, monkeypatch):
+    failing_replace(monkeypatch, 10_000)
+    files = progress.FileProgress(tmp_path)
+    files.step(12, "Tailoring your resume")  # no error: the page just misses this step
+    files.finished(12, "built")
+    assert progress.read(tmp_path) == {}
+    assert list(tmp_path.iterdir()) == []
