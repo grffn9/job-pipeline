@@ -1377,20 +1377,18 @@
     render();
   }
 
-  // What a finished survey put into the preferences jobs are ranked by, and what it couldn't:
-  // values the person set themselves (kept, with a button to use the answers instead),
-  // anything that couldn't be filled in, and priorities no ranking uses yet. Nothing when every
-  // answer was used and no file changed.
+  // What a finished survey couldn't put into the preferences jobs are ranked by: an error,
+  // values the person set themselves (kept, with a button to use the answers instead), and
+  // priorities no ranking uses yet. Nothing otherwise: which server files the answers filled
+  // in, and the file notes (from_survey's), are the CLI's to print, not the page's.
   function profileNote() {
     const sync = survey.profileSync || {};
     const held = sync.held || [];
     const lines = [];
     if (sync.error) lines.push(sync.error);
-    if ((sync.written || []).length) lines.push(`Updated ${sync.written.join(", ")} from your answers.`);
     const kept = (sync.changes || []).filter((c) => c.conflict && held.includes(c.file));
     const what = kept.map((c) => `${c.key} (${c.old} → ${c.new})`).join(", ");
     if (kept.length) lines.push(`Your own settings were kept, so these answers aren't used there yet: ${what}.`);
-    lines.push(...(sync.notes || []));
     if (survey.unusedPriorities.length) {
       lines.push(`${survey.unusedPriorities.join(", ")}: saved, but jobs aren't ranked by them yet.`);
     }
