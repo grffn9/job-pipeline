@@ -691,8 +691,8 @@ limits back it up:
   `--interactive` sessions (you approve what runs) or for Copilot.
 
 Review each packet before you send it. Word's PDF export can hang when run unattended: the
-check gives up after 2 minutes, but a hidden `WINWORD.EXE` it leaves isn't ended with it, so end
-it in Task Manager. Each packet takes minutes and uses your Claude (or Copilot) plan.
+check gives up after 2 minutes and ends the hidden Word it started (a Word you already had open
+is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan.
 
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
