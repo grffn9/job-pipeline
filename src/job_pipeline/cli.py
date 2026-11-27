@@ -903,6 +903,9 @@ def _run_plan(
         counts[out.status] += 1
         reporter.finished(row["id"], out.status, out.message)
         _print(_outcome_line(row, out))
+        if reporter.server_gone:
+            _print("  The ui server that started this run stopped: not building the rest.")
+            break
         if out.status == "built" and args.open:
             _open_packet(row, applications / out.packet)
         if out.status == "built" and person is not None:

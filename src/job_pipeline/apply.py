@@ -1731,7 +1731,12 @@ class _Job:
         if not questions:
             return start
         self.replies.pop()  # the round that asked: the answered run's reply replaces it
-        answers = progress.ask(self.id, kind, questions)
+        try:
+            answers = progress.ask(self.id, kind, questions)
+        except progress_.ServerGone:
+            raise _Failed(
+                "the ui server stopped while this run waited to go on, so the build ended"
+            ) from None
         if answers is None:
             verb = "were" if kind == "questions" else "was"
             self.flags.append(

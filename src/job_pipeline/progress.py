@@ -15,6 +15,10 @@ round in "ask") and goes on only when the server grants that round in SLOT, as i
 turn behind the runs already waiting for one. A run with no SLOT file in DIR has nobody
 lending its slot and goes straight on.
 
+The server also counts up "beat" in SLOT every few seconds while it lends the run's slot. A
+run waiting for its grant that sees no change for BEAT_WAIT knows the server stopped and
+nobody is watching: it raises ServerGone, which ends that job, instead of waiting out SLOT_WAIT.
+
 The agent never sees DIR: it runs in the job's packet folder.
 """
 
@@ -36,15 +40,22 @@ ANSWER_WAIT = 30 * 60.0  # seconds a run waits for answers before it goes on wit
 MAX_QUESTIONS = 12  # the prompts ask at most 4 per document; essays ask a few per question
 MAX_QUESTION = 600  # characters of one question shown
 MAX_ANSWER = 4000  # characters of one answer kept
-SLOT_WAIT = 4 * 60 * 60.0  # seconds a run waits for its grant: a server that stopped never sends it
+SLOT_WAIT = 4 * 60 * 60.0  # seconds a run waits for its grant while the server is there
+BEAT_EVERY = 15.0  # seconds between the server's beats in SLOT
+BEAT_WAIT = 90.0  # seconds without a new beat before a waiting run takes the server as stopped
 RETRIES = 40  # tries to replace a file another process is reading (Windows refuses meanwhile)
 RETRY_WAIT = 0.05  # seconds between them
+
+
+class ServerGone(Exception):
+    """The server that lent the run its slot stopped beating, so no grant will come."""
 
 
 class Progress:
     """Reports nothing and never asks: a run with nobody to answer."""
 
     can_ask = False
+    server_gone = False  # set once the server that started the run has stopped
 
     def step(self, job_id: int, text: str) -> None:
         """job_id's build has moved on to text ("Tailoring your resume")."""
@@ -104,12 +115,13 @@ def answer(folder: Path, ask: int, answers: list[str] | None) -> None:
 def lend(folder: Path) -> None:
     """The server's word, before the run starts, that it frees the run's slot while the run
     waits for answers and grants one back (grant) before the run goes on."""
-    _write(Path(folder) / SLOT, {"grant": 0})
+    _write(Path(folder) / SLOT, {"grant": 0, "beat": 0})
 
 
-def grant(folder: Path, ask: int) -> None:
-    """The run may go on after question round ask: the server holds a slot for it again."""
-    _write(Path(folder) / SLOT, {"grant": ask})
+def grant(folder: Path, ask: int, beat: int = 0) -> None:
+    """The run may go on after question round ask (0: not yet): the server holds a slot for it
+    again. beat is the server's count of beats so far, which each write must carry on from."""
+    _write(Path(folder) / SLOT, {"grant": ask, "beat": beat})
 
 
 class FileProgress(Progress):
@@ -124,6 +136,7 @@ class FileProgress(Progress):
         wait: float = ANSWER_WAIT,
         poll: float = 1.0,
         slot_wait: float = SLOT_WAIT,
+        beat_wait: float = BEAT_WAIT,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ):
@@ -131,6 +144,8 @@ class FileProgress(Progress):
         self.wait = wait
         self.poll = poll
         self.slot_wait = slot_wait
+        self.beat_wait = beat_wait
+        self.server_gone = False
         self.clock = clock
         self.sleep = sleep
         self.status: dict = {"job": None, "step": "", "state": "running", "ask": 0,
@@ -158,6 +173,8 @@ class FileProgress(Progress):
         asked = asked[:MAX_QUESTIONS]
         if not asked:
             return []
+        if self.server_gone:
+            raise ServerGone("the server stopped")
         round_ = self.status["ask"] + 1
         (self.folder / ANSWERS).unlink(missing_ok=True)  # an earlier round's
         before = self.status["step"]
@@ -174,20 +191,31 @@ class FileProgress(Progress):
                     got += [""] * (len(asked) - len(got))
                 break
             self.sleep(self.poll)
-        self._take_slot(job_id, round_)
-        self._save(job=job_id, step=before, state="running", kind="", questions=[])
+        try:
+            self._take_slot(job_id, round_)
+        finally:
+            self._save(job=job_id, step=before, state="running", kind="", questions=[])
         return got
 
     def _take_slot(self, job_id: int, round_: int) -> None:
         """Wait for the server to grant a slot after question round round_, when it lent this
-        run's slot out (lend); at most slot_wait, then go on without it."""
+        run's slot out (lend); at most slot_wait, then go on without it. ServerGone when the
+        server's beat doesn't change for beat_wait."""
         if not (self.folder / SLOT).exists():
             return
         self._save(job=job_id, step=SLOT_STEP, state="slot", kind="", questions=[])
-        deadline = self.clock() + self.slot_wait
-        while self.clock() < deadline:
-            granted = _load(self.folder / SLOT).get("grant")
+        start = self.clock()
+        deadline = start + self.slot_wait
+        last_beat, beat_seen = _load(self.folder / SLOT).get("beat"), start
+        while (now := self.clock()) < deadline:
+            slot = _load(self.folder / SLOT)
+            granted = slot.get("grant")
             if isinstance(granted, int) and not isinstance(granted, bool) and granted >= round_:
                 return
+            if slot.get("beat") != last_beat:
+                last_beat, beat_seen = slot.get("beat"), now
+            elif now - beat_seen >= self.beat_wait:
+                self.server_gone = True
+                raise ServerGone("the server stopped")
             self.sleep(self.poll)
         logging.getLogger(__name__).warning("no slot was granted after questions; going on")

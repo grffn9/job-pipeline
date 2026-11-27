@@ -976,6 +976,24 @@ def test_apply_with_progress_reports_each_jobs_result_into_that_folder(applying)
     }
 
 
+def test_apply_stops_building_once_its_server_is_gone(applying, monkeypatch, capsys):
+    from job_pipeline import apply
+
+    with JobDB(applying.db) as db:
+        ids = sorted(r["id"] for r in db.list())
+    first = ids[0]
+
+    def build_then_lose_the_server(db, row, entry, **kw):
+        applying.built.append(SimpleNamespace(row=row, entry=entry, **kw))
+        kw["opts"].progress.server_gone = True
+        return apply.Outcome(row["id"], "failed", message="the ui server stopped")
+
+    monkeypatch.setattr(apply, "build", build_then_lose_the_server)
+    assert run_apply(applying, *map(str, ids), "--progress", str(applying.tmp / "run1")) == 1
+    assert [b.row["id"] for b in applying.built] == [first]  # no agent runs unwatched
+    assert "server stopped" in capsys.readouterr().out
+
+
 def test_apply_from_the_terminal_reports_no_progress(applying):
     assert run_apply(applying, "1") == 0
     assert applying.built[0].opts.progress is None
