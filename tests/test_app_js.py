@@ -1483,3 +1483,66 @@ def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
     assert shown["banner"] == "Couldn't save the order: database is locked"
     assert shown["rows"] == [1, 2, 3, 4]
     assert shown["orderReset"] is False
+
+
+# --- removing a job: the row's Remove button ---
+
+
+def removes(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/remove"]
+
+
+def remove_views(jobs: list[dict], left: list[dict]) -> dict:
+    out = views(jobs)
+    out["/api/jobs/remove"] = {"ok": True, "id": jobs[0]["id"], "jobs": left}
+    return out
+
+
+def test_every_row_has_a_remove_button():
+    shown = run_page(views([job(12), job(14, status="applied", can_apply=False)]))
+    assert sum(t.startswith("Remove this job") for t in shown["text"]) == 2
+
+
+def test_removing_a_job_asks_first_then_takes_its_row_away():
+    shown = run_page(
+        remove_views([job(12), job(14)], [job(14)]),
+        actions=[{"click": "remove-job", "id": 12}],
+        confirm=True,
+    )
+    assert removes(shown) == [{"id": 12}]
+    (asked,) = shown["confirms"]
+    assert "#12 Acme — ML Engineer 12" in asked and "won't add it again" in asked
+    assert_no_cli_details(shown["confirms"])
+    assert shown["rows"] == [14]
+    assert any(t.startswith("Removed #12") for t in shown["text"])
+    assert shown["banner"] == ""
+
+
+def test_cancelling_the_removal_keeps_the_job():
+    shown = run_page(
+        remove_views([job(12), job(14)], [job(14)]),
+        actions=[{"click": "remove-job", "id": 12}],
+    )
+    assert removes(shown) == []
+    assert shown["rows"] == [12, 14]
+
+
+def test_removing_a_job_you_started_on_says_its_record_goes_too():
+    started = job(12, status="applied", can_apply=False)
+    shown = run_page(
+        remove_views([started], []), actions=[{"click": "remove-job", "id": 12}], confirm=True
+    )
+    (asked,) = shown["confirms"]
+    assert "You've marked it applied" in asked
+
+
+def test_a_failed_removal_shows_why_and_keeps_the_row():
+    out = views([job(12)])
+    shown = run_page(
+        out | {},
+        failing={"/api/jobs/remove": "No job with id 12"},
+        actions=[{"click": "remove-job", "id": 12}],
+        confirm=True,
+    )
+    assert shown["banner"] == "Couldn't remove #12: No job with id 12"
+    assert shown["rows"] == [12]
