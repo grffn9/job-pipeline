@@ -2086,7 +2086,7 @@ def built(env, form=LETTER_FORM, **opts):
     return env.row()
 
 
-def revise(env, piece, request, runner=None, progress=None):
+def revise(env, piece, request, runner=None, progress=None, survey=None):
     runner = FakeRunner() if runner is None else runner
     with JobDB(env.db_path, create=False) as db:
         out = apply.revise(
@@ -2101,6 +2101,7 @@ def revise(env, piece, request, runner=None, progress=None):
             opts=apply.Options(AgentSpec("claude"), progress=progress),
             runner=runner,
             today=date(2026, 11, 21),
+            survey=survey,
         )
     return out, runner
 
@@ -2122,6 +2123,14 @@ def test_revising_the_resume_runs_the_resume_prompt_on_the_saved_file(env):
     notes = (folder / "notes.md").read_text(encoding="utf-8")
     assert "## Revisions\n\n- 2026-11-21 resume: Lead with the Acme project\n" in notes
     assert env.row()["status"] == "ready"
+
+
+def test_revising_a_survey_packets_resume_uses_the_prompt_that_wrote_it(env):
+    store = survey(env)
+    built(env, survey=store)
+    out, runner = revise(env, "resume", "Shorter", survey=store)
+    assert out.status == "revised", out.message
+    assert PROFILE_PROMPT in runner.prompts[0]
 
 
 def test_revising_the_cover_letter_uses_the_letter_prompt(env):

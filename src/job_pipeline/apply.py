@@ -1640,7 +1640,11 @@ class _Job:
         before = work / f"before-{file}"
         shutil.copyfile(path, before)
         kind = piece
-        prompt = self.prefs.resume_prompt if piece == "resume" else self.prefs.letter_prompt
+        # the prompt that wrote it: a survey packet's resume comes from profile-resume
+        if piece == "resume":
+            prompt = resume_prompt(self.prefs, self.survey)
+        else:
+            prompt = self.prefs.letter_prompt
         resume = f"{self.name}_Resume.docx"
         sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
         try:
