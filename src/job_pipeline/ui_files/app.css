@@ -2267,6 +2267,7 @@ button.link:hover:not(:disabled) {
 
 .summary-file {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 8px;
 }

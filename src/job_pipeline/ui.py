@@ -1138,6 +1138,8 @@ DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before clos
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
+# GET: the cover letter style drafted for a skipped letter; + "/remove" (POST): discard it
+LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
@@ -1504,6 +1506,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._commute(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
+        elif path == LETTER_DRAFT_PATH:
+            self._letter_draft()
         elif path == "/api/ai-key":
             self._json(self._ai_key())
         elif path == "/api/scan":
@@ -1612,6 +1616,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
         elif path == "/api/onboarding/use-answers":
             self._json(self._use_answers())
+        elif path == f"{LETTER_DRAFT_PATH}/remove":
+            self._json(self._onboarding().drop_letter_draft())
         elif path == "/api/onboarding/companies":
             self._json(self._suggest(body), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/company-count":
@@ -2410,6 +2416,16 @@ class Handler(BaseHTTPRequestHandler):
         data = (folder / name).read_bytes()
         kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         self._send(data, kind, disposition=f"attachment; filename*=UTF-8''{quote(name)}")
+
+    def _letter_draft(self) -> None:
+        """GET LETTER_DRAFT_PATH: the cover letter style drafted for the signed-in account's
+        skipped letter, from its own survey folder, as an attachment."""
+        path = self._onboarding().letter_draft()
+        if path is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, "no cover letter style was drafted for you")
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as body:
+            self._send_file(body, kind, f"attachment; filename*=UTF-8''{quote(path.name)}")
 
     def _export(self) -> None:
         """GET EXPORT_PATH: the signed-in account's jobs, survey, uploads and packets as one
