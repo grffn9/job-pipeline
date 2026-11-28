@@ -79,7 +79,7 @@ The same steps work on Windows, macOS and Linux.
      terminal to sign in.
 
    `apply` and `apply --agent-fill` run an agent, so they need Claude Code (or, experimentally
-   for `apply`, Copilot) whatever keys are set. `uv run job-pipeline models` lists which models
+   for `apply`, Copilot, which runs without an OS sandbox) whatever keys are set. `uv run job-pipeline models` lists which models
    can run here and why the others can't. With none at all, scan with `--llm none` (regex only).
 5. **PDF export,** for `apply`'s one-page check, which job-pipeline runs itself: LibreOffice
    (`soffice`) anywhere, or Microsoft Word on Windows. Without either the check is skipped, and
@@ -171,7 +171,7 @@ uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks 
 uv run job-pipeline revise 12 answers --add --request "Why now?"   # draft more essay questions after the answers
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
-uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
+uv run job-pipeline prefs from-survey --account you@example.com   # prefs + applicant from the survey
 
 uv run job-pipeline ui                         # every job and command in a web page, Apply buttons
 ```
@@ -292,10 +292,13 @@ have submitted it. The day's first edit backs up the account's database to
 Every row ends with a **×** (Remove) button for a job you don't want. It asks first, then takes
 the job off the table, and no scan adds it again: the job stays in the database marked removed,
 so a rescan that finds the same posting, a repost at a new link or a level variant of it leaves
-it out (`job-pipeline list --removed` shows them, and `job-pipeline restore <id>` puts one back;
-adding it again with **Add job** does too). A job you have started on can be removed as well,
-and the dialog says so; its packet's files stay, but `apply` won't build it again until you
-restore it.
+it out. A job you have started on can be removed as well, and the dialog says so; its packet's
+files stay, but `apply` won't build it again until you restore it. To remove several at once,
+tick their rows and press **Remove selected**: one confirm lists them all. After a removal the
+toast offers **Undo**, and **Removed jobs (N)** in the toolbar lists every job you removed with a
+**Restore** button that puts it back as it was. Outside the page, `job-pipeline list --removed`
+shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
+too.
 
 A rescan never replaces anything on a job you have started on (one whose status is no longer
 `new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
@@ -317,8 +320,8 @@ other flags in one command, though not with a flag that sets the same field, and
 un-mark (such as `notes` or `status`, which scans never change) prints the fields it can and
 saves nothing.
 
-Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
-run. A `ready` job has **Rebuild** instead, which builds its packet again
+Each `new` job has an **Apply** button; tick several and **Apply to selected** builds the ticked
+jobs that can be built in one run. A `ready` job has **Rebuild** instead, which builds its packet again
 (`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder).
 Either asks first in a dialog that names the jobs and lets you tick, for that run alone, whether
 to write cover letters the posting marks optional (`--optional-letters`) and draft the form's
@@ -399,7 +402,8 @@ email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (loca
 `DEV_AUTH_EMAIL`'s).
 
 To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
-`list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx` and `prefs build-commute` then
+`list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx`, `prefs build-commute` and
+`prefs from-survey` then
 work on that account's database, prefs, packets, applicant and browser profile and run logs
 instead of the command line's own, and `apply` builds from its own `resume/`, else its Setup uploads. It
 can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
@@ -527,7 +531,8 @@ picking the two or three that best fit the job (from your resume when no experie
 and takes only its style from your cover letter upload: its layout, tone and length, never what
 it says. If you skipped the upload, no style is drafted and no extra run is made: each letter
 uses the prompt's standard style (a `cover_letter.docx` an earlier version drafted for you is
-still followed as your style guide until you upload your own). An
+still followed as your style guide until you upload your own: the Profile page downloads it,
+skipping the question again keeps it, and "Use a standard style instead" discards it). An
 account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
@@ -564,12 +569,14 @@ Jobs table. Values the survey wrote earlier are updated freely. To do the same f
 line:
 
 ```sh
-uv run job-pipeline prefs from-survey --email you@example.com --dry-run   # what would change
-uv run job-pipeline prefs from-survey --email you@example.com --force     # replace your values too
+uv run job-pipeline prefs from-survey --account you@example.com --dry-run   # what would change
+uv run job-pipeline prefs from-survey --account you@example.com --force     # replace your values too
 uv run job-pipeline prefs from-survey --survey path/to/onboarding --prefs prefs.yaml
 ```
 
-`--email` uses that account's own files; `--survey` reads a survey folder into the prefs file and
+`--account` uses that account's own survey, prefs and applicant profile (`--email` still works
+as its older spelling) and, like the other commands' `--account`, refuses an account that hasn't
+signed in yet and can't be combined with `--prefs` or `--applicant`; `--survey` reads a survey folder into the prefs file and
 applicant profile you name (by default `JOB_PIPELINE_PREFS` / `prefs.yaml` and
 `JOB_PIPELINE_APPLICANT` / `applicant.yaml`). It exits 1 when a file was held.
 
@@ -695,7 +702,11 @@ one of the prompts, or no folder at all, falls back to the generic one shipped w
 and the run says which file it used. A prompt can name others it draws on in its frontmatter
 (`uses:`, each with the arguments to fill it in with, as `tailor-resume` and `profile-resume` use `resume-bullets` for each entry's bullets):
 the agent can't reach a prompt library, so each is found the same way and added after the
-prompt, and the prompt it is added to wins where the two differ. Both prompts and the agent's CLI are checked before any
+prompt, and the prompt it is added to wins where the two differ. `uv run job-pipeline
+check-prompts` compares each bundled prompt with the same-named one in your prompts folder (or
+`--prompts-dir`) and lists which differ (`--diff` shows how): most are copies of the prompt
+library's and must match, while `cover-letter` and `tailor-resume` are adapted to job-pipeline,
+so for those it checks the library's file is unchanged since the adaptation was ported. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
 experiences or an uploaded resume, its uploads and answers are used instead (see the setup
@@ -748,13 +759,30 @@ limits back it up:
   `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
   `--interactive` sessions (you approve what runs) or for Copilot.
 
+**Copilot runs without an OS sandbox, on every platform.** Its file and shell rules and the
+environment allowlist are all that confine it: no web tool, a shell limited to the same command
+names, and only its GitHub token. Copilot's shell rules match a command's first word, so its
+`uv` rule allows any `uv` command, and a `uv run` script can read any file you can (the
+profiles folder, other packets, `~/.ssh`) and reach any site. That is why it stays experimental:
+build with Copilot only from postings you trust, or use claude. Its confinement hasn't been
+checked yet by the live spikes in
+[tests/test_live_agent_confinement.py](tests/test_live_agent_confinement.py), which start
+claude or copilot just as `apply` does and try reading a private file and fetching a URL every
+way they can:
+
+```bash
+JOB_PIPELINE_LIVE_AGENT=1 uv run python -m pytest tests/test_live_agent_confinement.py -s -k copilot
+```
+
 Review each packet before you send it. Word's PDF export can hang when run unattended: the
 check gives up after 2 minutes and ends the hidden Word it started (a Word you already had open
 is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan.
 
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
-real run would stop on. `--open` opens a job's apply page and packet folder, after building it
+real run would stop on. A job an earlier build or `--agent-fill` found a rule on applicants
+using AI for shows as skipped unless `--force` (the real run reads the posting again, so a rule
+taken down since doesn't stop it). `--open` opens a job's apply page and packet folder, after building it
 or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
@@ -786,6 +814,8 @@ phone: "+1 802 555 0100"     # quoted
 links:                       # any of linkedin, github, website, portfolio, twitter
   linkedin: https://www.linkedin.com/in/your-name
   github: https://github.com/your-name
+location: Burlington, VT     # optional: where you live now, as you'd type it on a form
+current_company: Acme        # optional
 work_authorization:          # optional: leave one out to answer it yourself on each form
   authorized: yes            # legally authorized to work in the job's country
   sponsorship: no            # will need visa sponsorship, now or later
@@ -797,10 +827,17 @@ What it fills:
 - Name, email, phone and links, by the board's own field keys (Greenhouse `first_name`, Lever
   `name` and `urls[LinkedIn]`, Ashby `_systemfield_name`, Workable `firstname`, ...) and, for a
   board's custom questions, by label ("LinkedIn Profile", "Phone Number").
+- Your `location` in Lever's and Ashby's location fields and in questions about where you live
+  now ("Where are you currently located?", "What is the address from which you plan on
+  working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
+  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
+  the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
-  states, and never one that asks both at once. The answers are for the job's country: check
-  them on each form.
+  states. One that asks "authorized to work without the need for sponsorship?" is answered yes
+  only when you are authorized and won't need sponsorship, and left when either answer is
+  missing; other questions that ask both at once are left. The answers are for the job's
+  country: check them on each form.
 - A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
   about relocation assistance or where you live now are left for you.
 
@@ -843,7 +880,9 @@ How it works:
 1. **Reads the form first**: The agent opens the job's application page in a visible browser and
    extracts the form questions, fields, and page text. This allows the AI-rule check to run on the
    form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
-   answers into `answers.md`.
+   answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
+   now stops the fill and is recorded on the job, so `list`, the ui and `export` show
+   `AI rule`.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, uploads the packet's
@@ -917,6 +956,8 @@ kept.
   when the job is hybrid; onsite it comes after unknown places), then unknown places, then
   anywhere else. A job's best place counts, its variants' places included.
 - `fde`: category order (FDE, Applied AI/ML, AI Engineer, ML Engineer, AI Automation, Similar).
+  With `titles` (the setup survey's job titles), jobs classified as one of them come first, in
+  the titles' order, ahead of those categories.
 - `comp`: higher base pay first, compared in `comp_band` steps; unknown or non-USD pay last.
   When a posting lists several ranges, the one for its best place counts, else the lowest.
 - `effort`: less work to apply first. A cover letter or writing sample costs 2; a transcript,

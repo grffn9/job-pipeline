@@ -12,7 +12,7 @@ import webbrowser
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
 
@@ -106,6 +106,10 @@ def cmd_scan(args) -> int:
     except onboarding.OnboardingError as e:
         _print(f"error: {e}")
         return 2
+    if target is not None:  # its matches rank by the survey's titles, in its order
+        prefs = replace(prefs, titles=target.titles)
+    # The role the summary calls out: the survey's first title, else forward-deployed (FDE).
+    lead = target.titles[0] if target is not None else "FDE"
     if args.survey_companies:
         if not args.survey:
             _print("error: --survey-companies needs --survey (the survey's folder)")
@@ -183,11 +187,11 @@ def cmd_scan(args) -> int:
                     continue
                 totals["matches"] += len(res.matches)
                 filtered.update(reason for _, reason in res.filtered)
-                fde = sum(1 for j in res.matches if j.category == "FDE")
+                leads = sum(1 for j in res.matches if _is_lead(j, lead))
                 _print(
                     f"  ✓ {c.name}: {res.fetched} postings, {len(res.candidates)} candidates, "
                     f"{len(res.matches)} matches"
-                    + (f" ({fde} FDE)" if fde else "")
+                    + (f" ({leads} {lead})" if leads else "")
                     + (f", {len(res.filtered)} filtered" if res.filtered else "")
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
@@ -227,12 +231,17 @@ def cmd_scan(args) -> int:
         _print(f"Filtered out {filtered.total()}: {reasons}")
     if backend is not None:
         _print(f"LLM usage: {backend.usage()}")
-    fdes = [j for r in all_results for j in r.matches if j.category == "FDE"]
-    if fdes:
-        _print("\nForward-deployed roles:")
-        for j in fdes:
+    leads = [j for r in all_results for j in r.matches if _is_lead(j, lead)]
+    if leads:
+        _print(f"\n{'Forward-deployed' if target is None else lead} roles:")
+        for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
+
+
+def _is_lead(job, lead: str) -> bool:
+    """Whether a match is of the role the scan summary calls out (any case)."""
+    return " ".join(job.category.split()).lower() == " ".join(lead.split()).lower()
 
 
 def _write_report(run_dir: Path, res: Result) -> None:
@@ -331,6 +340,32 @@ def cmd_check(args) -> int:
     for c in companies:
         by_src[c.source or "?"] = by_src.get(c.source or "?", 0) + 1
     _print(f"{len(companies)} companies; sources: {by_src}; problems: {bad}")
+    return 1 if bad else 0
+
+
+def cmd_check_prompts(args) -> int:
+    """Compare each bundled prompt with the same-named one in your prompts folder, so the
+    bundled fallbacks don't fall out of step with your prompt library (or the reverse)."""
+    folder = Path(args.prompts_dir).expanduser() if args.prompts_dir else prompts.prompts_dir(ROOT)
+    if folder is None:
+        _print("error: no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)")
+        return 2
+    try:
+        results = prompts.compare_bundled(folder)
+    except prompts.PromptError as e:
+        _print(f"error: {e}")
+        return 2
+    for r in results:
+        _print(f"  {r.state:<15} {r.name}" + (f": {r.detail}" if r.detail else ""))
+        if args.diff and r.state == "differs":
+            _print(prompts.bundled_diff(r).rstrip("\n"))
+    same = sum(r.state == "same" for r in results)
+    adapted = sum(r.state == "adapted" for r in results)
+    bad = sum(not r.ok for r in results)
+    counts = [f"{same} the same"] + ([f"{adapted} adapted"] if adapted else [])
+    _print(
+        f"{len(results)} bundled prompts against {folder}: {', '.join(counts)}, {bad} out of step"
+    )
     return 1 if bad else 0
 
 
@@ -603,18 +638,14 @@ def cmd_build_commute(args) -> int:
 
 def _survey_files(args) -> tuple[Path, Path, Path]:
     """The survey folder, prefs file and applicant profile `prefs from-survey` works on: an
-    account's own (--email), else --survey with the usual prefs file and applicant profile;
-    --prefs and --applicant pick others."""
-    if args.email:
-        email = args.email.strip().lower()
-        if "@" not in email:
-            raise ValueError(f"{args.email!r} isn't an email: give the account's sign-in email")
-        paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
-        folder, prefs, person = paths.onboarding, paths.prefs, paths.applicant
-    else:
-        folder = Path(args.survey).expanduser()
-        prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
-        person = applicant.profile_path(ROOT)
+    existing account's own (--account, which main has already checked), else --survey with
+    the usual prefs file and applicant profile, or the --prefs and --applicant given."""
+    if args.account:
+        paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
+        return paths.onboarding, paths.prefs, paths.applicant
+    folder = Path(args.survey).expanduser()
+    prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
+    person = applicant.profile_path(ROOT)
     if args.prefs:
         prefs = Path(args.prefs).expanduser()
     if args.applicant:
@@ -935,7 +966,9 @@ def _build_packets(
     packets = "packet" if todo == 1 else "packets"
     where = f"with {_agent_line(setup['opts'])} in {applications}"
     if args.dry_run:
-        _print(f"Dry run: would build {todo} {packets} {where}")
+        would = sum(1 for r, a, _ in plan if a == "build" and not _dry_rule(r, setup["opts"]))
+        packets = "packet" if would == 1 else "packets"
+        _print(f"Dry run: would build {would} {packets} {where}")
         return _dry_run(plan, todo, setup)
     sources: dict[str, dict] = {}
     if todo:
@@ -993,7 +1026,7 @@ def _run_plan(
             continue
         if action == "agent_fill" and person is not None:
             filled = _agent_fill(
-                row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
+                db, row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
             )
             continue
         out = apply.build(db, row, entry, **setup)
@@ -1008,7 +1041,7 @@ def _run_plan(
         if out.status == "built" and person is not None:
             if getattr(args, "agent_fill", False):
                 filled = _agent_fill(
-                    row, applications / out.packet, entry, person, setup["opts"].agent
+                    db, row, applications / out.packet, entry, person, setup["opts"].agent
                 )
             else:
                 filled = _fill(row, applications / out.packet, entry, person)
@@ -1064,13 +1097,16 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
 
 
 def _agent_fill(
+    db: JobDB,
     row: dict,
     folder: Path,
     entry: dict | None,
     person: applicant.Applicant,
     spec: agent.AgentSpec,
 ) -> int:
-    """Fill the job's application form using a locked-down browser agent."""
+    """Fill the job's application form using a locked-down browser agent. A form the build
+    couldn't read is read first, and a rule on applicants using AI found there stops the fill
+    and is recorded on the job, so `list`, the ui and `export` show why."""
     label = _label(row)
     resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
@@ -1112,7 +1148,14 @@ def _agent_fill(
             return 1
         rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields])
         if rule:
-            _print(f'  - {label}: the posting has a rule on applicants using AI: "{rule}"')
+            try:
+                db.set_ai_rule(row["id"], rule)
+                saved = "recorded on the job, so `list` and the ui show it"
+            except DBError as e:
+                saved = f"couldn't record it: {e}"
+            _print(
+                f'  - {label}: the posting has a rule on applicants using AI: "{rule}" ({saved})'
+            )
             return 1
 
     res = agent_fill.run_agent_fill(
@@ -1175,6 +1218,18 @@ def _dry_letter(materials: str, optional_letters: bool) -> str:
     return "optional, not written (add --optional-letters)"
 
 
+def _dry_rule(row: dict, opts: apply.Options) -> str:
+    """Why the dry run expects a build to skip a job for the AI rule apply recorded on it last
+    time ("" when it builds). The build reads the posting again, so a rule taken down since
+    doesn't stop it."""
+    if not (rule := row.get("ai_rule")):
+        return ""
+    had = f'last checked, the posting had a rule on applicants using AI ("{rule}")'
+    if opts.essays_only:
+        return f"skipped: {had}, and essays are never drafted under one"
+    return "" if opts.force else f"skipped unless --force: {had}"
+
+
 def _dry_run(plan: list, todo: int, setup: dict) -> int:
     """Say what apply would do, from the database alone: no posting is read, no agent run,
     nothing written or opened. A problem the real run would stop on is still exit 2 (only
@@ -1191,12 +1246,17 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
     optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
-        if action == "build" and setup["opts"].essays_only:
+        if action == "build" and (ruled := _dry_rule(row, setup["opts"])):
+            _print(f"  - {_label(row)}: {ruled}")
+        elif action == "build" and setup["opts"].essays_only:
             packet = apply.packet_for(row)
             _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents)")
         elif action == "build":
             letter = _dry_letter(row["materials"], optional_letters)
-            _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
+            line = f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})"
+            if rule := row.get("ai_rule"):  # only with --force: _dry_rule skips it otherwise
+                line += f' · --force builds it despite its rule on applicants using AI ("{rule}")'
+            _print(line)
         elif action == "open":
             _print(f"  {_label(row)}: would open its packet {apply.packet_for(row)}")
         else:
@@ -1766,6 +1826,10 @@ def _account_environ(args) -> dict[str, str]:
         raise accounts.AccountError(
             "--account uses the account's own database and prefs: drop --db and --prefs"
         )
+    if getattr(args, "applicant", None):  # prefs from-survey
+        raise accounts.AccountError(
+            "--account uses the account's own applicant profile: drop --applicant"
+        )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
     if args.cmd == "scan":  # as the ui scans for it
@@ -2180,12 +2244,18 @@ def build_parser() -> argparse.ArgumentParser:
         "keys and comments stay; a file whose own values differ is left alone unless --force.",
     )
     where = fs.add_mutually_exclusive_group(required=True)
-    where.add_argument("--email", help="a ui account's sign-in email: use its own files")
+    where.add_argument(
+        "--account", "--email", dest="account", metavar="EMAIL",
+        help=ACCOUNT_HELP + " (--email is its older spelling)",
+    )  # fmt: skip
     where.add_argument("--survey", help="the survey's folder (the one holding answers.json)")
-    fs.add_argument("--prefs", help="prefs file to fill (default: the account's, else the usual)")
+    fs.add_argument(
+        "--prefs",
+        help="with --survey: prefs file to fill (default: JOB_PIPELINE_PREFS or prefs.yaml)",
+    )
     fs.add_argument(
         "--applicant",
-        help="applicant profile to fill (default: the account's, else JOB_PIPELINE_APPLICANT "
+        help="with --survey: applicant profile to fill (default: JOB_PIPELINE_APPLICANT "
         "or applicant.yaml)",
     )
     fs.add_argument("--force", action="store_true", help="replace values that differ")
@@ -2278,6 +2348,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
     c.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     c.set_defaults(func=cmd_check)
+
+    cp = sub.add_parser(
+        "check-prompts",
+        help="check the bundled prompts match your prompt library's copies",
+        description="Compare each prompt shipped with job-pipeline with the same-named one in "
+        "your prompts folder: copies must match, and an adapted prompt's library file must be "
+        "unchanged since it was ported. Changes nothing.",
+    )
+    cp.add_argument(
+        "--prompts-dir",
+        help="your prompts folder (default: JOB_PIPELINE_PROMPTS_DIR, else PROMPTS_DIR)",
+    )
+    cp.add_argument("--diff", action="store_true", help="show how each differing copy differs")
+    cp.set_defaults(func=cmd_check_prompts)
     return p
 
 

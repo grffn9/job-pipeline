@@ -6,7 +6,7 @@
 // a path in `pending` (a list) is never answered. The output's `withPdfs` is the review's Include
 // PDFs box: {shown, checked, disabled}.
 // An action is "apply" (press the first row's Apply button), "apply-selected" (tick every row
-// and press Apply to selected), {click: class, id} (press that row's button of that class),
+// and press Apply to selected), "apply-go" (press Build in the Apply dialog), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
 // selecting it and pressing Enter, type value, press the key), {choose: column key, id, value,
@@ -29,16 +29,21 @@
 // the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
-// toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
-// also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
-// order shows).
+// toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list. setup
+// `confirm: true` answers every window.confirm OK, else Cancel. The output
+// also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
+// key: {id: {key: text}}) and `orderReset` (whether Back to rank order shows).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
 // right-clicks that column's header (the column menu opens), {columnItem: text} presses the
 // open column menu's item with that text, {columnKey: key} presses a key in the open column
-// menu, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
+// menu, {headerKey: key, hit, shift} presses the key hit (with Shift) on that column's focused sort
+// button, "focused-contextmenu" fires the contextmenu a browser sends the focused element for
+// those keys, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
 // also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
-// shown items' text, off: the disabled ones' text, prevented: whether the right-click kept
-// the browser's own menu away}), `cellRef` (the formula bar's cell reference) and `storage`
+// shown items' text, off: the disabled ones' text, prevented: whether the right-click or key
+// kept the browser's own menu away, focused: the focused element's role, opens: how many
+// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference) and `storage`
 // (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
@@ -368,6 +373,12 @@ async function main() {
   const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
   const columnMenu = node("column-menu");
   columnMenu.hidden = true; // as in index.html
+  let columnMenuOpens = 0;
+  const fillColumnMenu = columnMenu.replaceChildren.bind(columnMenu);
+  columnMenu.replaceChildren = (...kids) => {
+    columnMenuOpens++;
+    fillColumnMenu(...kids);
+  };
   const cellMenu = node("cell-menu");
   cellMenu.hidden = true;
   const cellReset = node("cell-reset");
@@ -386,6 +397,9 @@ async function main() {
         box.fire("change");
       }
       querySelector("#apply-selected").fire("click");
+    } else if (action === "apply-go") {
+      node("apply-form").fire("submit"); // Build in the Apply dialog
+      for (let i = 0; i < 10; i++) await tick();
     } else if (typeof action === "string" && action.startsWith("pull:")) {
       window.showPullProgress(JSON.parse(action.slice("pull:".length)));
     } else if (action === "lock" || action === "unlock") {
@@ -575,6 +589,21 @@ async function main() {
       if (!item) throw new Error(`no column menu item ${action.columnItem}`);
       item.fire("click");
       for (const fn of [...(pageListeners.click || [])]) fn({ target: item, preventDefault() {} });
+    } else if (action.headerKey) {
+      const th = head(action.headerKey);
+      const sort = th.querySelector("button.sort");
+      sort.focus();
+      th.fire("keydown", {
+        target: sort,
+        currentTarget: th,
+        key: action.hit,
+        shiftKey: !!action.shift,
+        preventDefault: () => (prevented = true),
+      });
+    } else if (action === "focused-contextmenu") {
+      // bubbles from the focused element up, as a browser's keyboard contextmenu does
+      const event = { target: focused, clientX: 0, clientY: 0, preventDefault: () => (prevented = true) };
+      for (let n = focused; n; n = n.parent) n.fire("contextmenu", { ...event, currentTarget: n });
     } else if (action.columnKey) {
       columnMenu.fire("keydown", { key: action.columnKey, target: columnMenu });
     } else if (action.drag) {
@@ -606,6 +635,12 @@ async function main() {
       node("company-add-form").fire("submit");
     } else if (action === "companies-load") {
       await window.jobPipeline.loadCompanies();
+    } else if (action.tick) {
+      const box = row(action.tick).querySelector("input[type]");
+      box.checked = true;
+      box.fire("change");
+    } else if (action.restoreRemoved) {
+      node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -622,10 +657,14 @@ async function main() {
   const menuItemsShown = [...columnMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const correctedCells = [];
+  const cells = {};
   for (const tr of body.children) {
     if (tr.dataset.id === undefined) continue;
+    const texts = (cells[tr.dataset.id] = {});
     for (const td of tr.children) {
       const cls = td.className.split(" ");
+      const key = cls.find((c) => c.startsWith("c-"));
+      if (key) texts[key.slice(2)] = [...td.walk()].map((n) => n.textContent).join("");
       if (!cls.includes("corrected")) continue;
       const colCls = cls.find((c) => c.startsWith("c-")) || "";
       correctedCells.push({ id: Number(tr.dataset.id), key: colCls.slice(2), title: td.attrs.title || "" });
@@ -660,7 +699,10 @@ async function main() {
         items: menuItemsShown.map((n) => n.textContent),
         off: menuItemsShown.filter((n) => n.disabled).map((n) => n.textContent),
         prevented,
+        focused: focused ? focused.attrs.role || "" : "",
+        opens: columnMenuOpens,
       },
+      focusedSort: focused && focused.className === "sort" ? focused.closest("th").dataset.key : "",
       cellMenu: {
         open: !cellMenu.hidden,
         items: cellMenuItems.map((n) => n.textContent),
@@ -668,6 +710,7 @@ async function main() {
       },
       cellReset: { shown: !cellReset.hidden, text: cellReset.textContent },
       correctedCells,
+      cells,
       cellRef: node("cell-ref").textContent,
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
