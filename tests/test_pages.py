@@ -211,6 +211,25 @@ def test_libreoffice_that_times_out_or_fails_is_an_export_error(tmp_path, monkey
         pages.libreoffice(tmp_path / "doc.docx", tmp_path)
 
 
+def test_libreoffice_failure_is_reported_by_its_last_stderr_line(tmp_path, monkeypatch):
+    """LibreOffice's warnings come first and its error last, so only the last line is kept."""
+    monkeypatch.setattr(pages, "_soffice", lambda: "soffice")
+    stderr = (
+        "Warning: failed to launch javaldx - java may not function correctly\n"
+        "Error: source file could not be loaded\n"
+    )
+
+    def broken(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, "", stderr)
+
+    monkeypatch.setattr(pages.subprocess, "run", broken)
+    with pytest.raises(pages.ExportError) as caught:
+        pages.libreoffice(tmp_path / "doc.docx", tmp_path)
+    assert str(caught.value) == (
+        "LibreOffice exited with code 1: Error: source file could not be loaded"
+    )
+
+
 def test_word_is_unavailable_off_windows(tmp_path, monkeypatch):
     monkeypatch.setattr(pages, "WINDOWS", False)
     with pytest.raises(pages.Unavailable):
@@ -315,6 +334,74 @@ def test_word_timeout_still_reports_when_taskkill_fails(tmp_path, word_run, fail
     word_run(pid="4242", taskkill=failure)
     with pytest.raises(pages.ExportError, match="didn't finish"):
         pages.word(tmp_path / "doc.docx", tmp_path)
+
+
+WORD_PATH = r"(C:\Users\me\AppData\Local\Temp\job-pipeline-pdf-x\document.docx)"
+
+
+@pytest.mark.parametrize(
+    "message, reported",
+    [
+        (  # a corrupt .docx: the reason, then suggestions, then the path
+            "Word experienced an error trying to open the file.\r\n"
+            "Try these suggestions.\r\n"
+            "* Check the file permissions for the document or drive.\r\n"
+            "* Make sure there is sufficient free memory and disk space.\r\n"
+            "* Open the file with the Text Recovery converter.\r\n"
+            f"{WORD_PATH}\r\n",
+            "Word experienced an error trying to open the file. Try these suggestions."
+            " * Check the file permissions for the document or drive."
+            " * Make sure there is sufficient free memory and disk space."
+            f" * Open the file with the Text Recovery converter. {WORD_PATH}",
+        ),
+        (  # a missing file: the reason, then the path
+            "Sorry, we couldn't find your file. Was it moved, renamed, or deleted?\r\n"
+            f"{WORD_PATH}\r\n",
+            f"Sorry, we couldn't find your file. Was it moved, renamed, or deleted? {WORD_PATH}",
+        ),
+    ],
+)
+def test_word_failure_reports_its_whole_multi_line_message(
+    tmp_path, monkeypatch, message, reported
+):
+    """Word's COM errors run over several lines and end with the file's path, so the last
+    line alone told the person nothing (#277): every line is kept, joined by spaces."""
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+
+    def broken(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, message, "")
+
+    monkeypatch.setattr(pages.subprocess, "run", broken)
+    with pytest.raises(pages.ExportError) as caught:
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert str(caught.value) == f"Word exited with code 1: {reported}"
+
+
+def test_word_failure_prefers_its_scripts_message_over_stderr(tmp_path, monkeypatch):
+    """The script writes Word's error to stdout; anything PowerShell put on stderr (such as
+    its serialized progress records) isn't the reason."""
+    monkeypatch.setattr(pages, "WINDOWS", True)
+    monkeypatch.setattr(pages.shutil, "which", lambda name: f"C:/Windows/{name}.exe")
+
+    def broken(argv, **kw):
+        return subprocess.CompletedProcess(
+            argv, 1, "Word experienced an error trying to open the file.\r\n", "#< CLIXML\r\n"
+        )
+
+    monkeypatch.setattr(pages.subprocess, "run", broken)
+    with pytest.raises(pages.ExportError) as caught:
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert str(caught.value) == (
+        "Word exited with code 1: Word experienced an error trying to open the file."
+    )
+
+
+def test_word_failure_with_only_stderr_reports_stderr(tmp_path, word_run):
+    word_run(outcome=1)  # the fake writes "boom" to stderr and nothing to stdout
+    with pytest.raises(pages.ExportError) as caught:
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert str(caught.value) == "Word exited with code 1: boom"
 
 
 def test_word_that_fails_without_timing_out_ends_nothing(tmp_path, word_run):
