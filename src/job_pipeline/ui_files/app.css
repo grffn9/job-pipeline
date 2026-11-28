@@ -1379,6 +1379,20 @@ dialog::backdrop {
   justify-self: start;
 }
 
+.review-add-check {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+
+.review-add-check .review-note {
+  margin: 0;
+}
+
+.review-add option[data-suggested] {
+  font-weight: 600;
+}
+
 .review-actions {
   align-items: center;
 }
