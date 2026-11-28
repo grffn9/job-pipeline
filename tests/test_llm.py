@@ -1349,3 +1349,20 @@ def test_rate_company_stability_asks_nothing_without_a_company_name():
     backend = FakeBackend({"stability": "stable"})
     assert llm.rate_company_stability("  ", backend) == 0
     assert backend.prompts == []
+
+
+def test_a_cli_on_an_accounts_own_login_gets_it_and_none_of_the_servers(monkeypatch):
+    seen = {}
+
+    def fake_run(command, **kw):
+        seen.update(env=kw["env"])
+        return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
+
+    monkeypatch.setattr(llm.subprocess, "run", fake_run)
+    monkeypatch.setattr(llm.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the server's sign-in")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/owner/.claude")
+    login = {"CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login", "CLAUDE_CODE_OAUTH_TOKEN": ""}
+    llm.Backend("claude", env=login).run("p")
+    assert seen["env"]["CLAUDE_CONFIG_DIR"] == "/profiles/pat/claude-login"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen["env"]  # "" removes it

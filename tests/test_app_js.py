@@ -34,6 +34,7 @@ def run_page(
     confirm: bool = False,
     storage: dict | None = None,
     call: list | None = None,
+    search: str = "",
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
@@ -49,6 +50,7 @@ def run_page(
         "confirm": confirm,
         "storage": storage or {},
         "call": call,
+        "search": search,
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -2683,3 +2685,169 @@ def test_the_jobs_toolbar_has_remove_selected_and_removed_jobs():
     assert 'id="remove-selected"' in html and 'id="removed-jobs"' in html
     page = INDEX.read_text(encoding="utf-8")
     assert 'id="removed-dialog"' in page and 'id="toast-action"' in page
+
+
+# --- connecting the account's own AI on the Profile ---
+
+
+def provider(id_, label, connected=False, oauth=False, packets=False, web=False):
+    return {"id": id_, "label": label, "connected": connected,
+            "methods": ["oauth", "key"] if oauth else ["key"],
+            "key_url": f"https://{id_}.example/keys", "placeholder": "", "packets": packets,
+            "web": web, "note": f"{label} models."}  # fmt: skip
+
+
+def ai_view(*connected, ai=None, agent=None):
+    providers = [
+        provider("anthropic", "Anthropic", packets=True, web=True),
+        provider("openrouter", "OpenRouter", oauth=True, packets=True, web=True),
+        provider("openai", "OpenAI"),
+    ]
+    for p in providers:
+        p["connected"] = p["id"] in connected
+    has = bool(connected)
+    return {"available": True, "saved": has, "error": "", "providers": providers,
+            "ai": has if ai is None else ai,
+            "agent": bool(set(connected) & {"anthropic", "openrouter"}) if agent is None else agent,
+            "cap": {"monthly_usd": None, "own": False, "default": 20}}  # fmt: skip
+
+
+def no_ai_views(ai_key=None):
+    return views([]) | {
+        "/api/auth/me": {"user": {"email": "b@example.com"}, "ai": False, "agent": False},
+        "/api/ai-key": ai_key or ai_view(),
+    }
+
+
+def test_with_no_ai_the_profile_starts_by_asking_to_connect_one():
+    shown = run_page(no_ai_views(), locked=True)
+    assert shown["aiKey"]["shown"] and "first" in shown["aiKey"]["className"].split()
+    assert shown["aiKey"]["title"] == "Connect your AI to get started"
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards == {"anthropic": ["Save key"], "openai": ["Save key"],
+                     "openrouter": ["Connect with OpenRouter", "Save key"]}  # fmt: skip
+    assert "https://openai.example/keys" in shown["links"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_once_connected_the_ai_panel_moves_under_the_questions_and_can_disconnect():
+    shown = run_page(no_ai_views(ai_view("openai")) | {"/api/auth/me": {"user": {}, "ai": True}})
+    assert shown["aiKey"]["className"] == "ai-key" and shown["aiKey"]["title"] == "Your AI"
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["openai"] == ["Disconnect", "Replace key"]
+    assert any("Claude, Anthropic, OpenRouter or GitHub Copilot" in t for t in shown["text"])
+
+
+def test_a_pasted_key_is_saved_for_its_provider_and_never_kept_on_the_page():
+    key = "sk-proj-" + "o" * 40
+    saved = no_ai_views() | {"/api/ai-key": [ai_view(), ai_view("openai")]}
+    shown = run_page(saved, locked=True, actions=[{"aiKey": "openai", "text": key}])
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key" and c["method"] == "POST"]
+    assert sent["body"] == {"key": key, "provider": "openai"}
+    assert shown["toast"] == "Connected OpenAI"
+    assert key not in json.dumps(shown["text"])
+
+
+def test_connect_with_openrouter_sends_the_browser_to_its_sign_in():
+    url = "https://openrouter.ai/auth?callback_url=x&code_challenge=y"
+    page = no_ai_views() | {"/api/ai-key/oauth": {"url": url}}
+    shown = run_page(
+        page, locked=True, actions=[{"aiButton": "openrouter", "text": "Connect with OpenRouter"}]
+    )
+    assert shown["assigned"] == [url]
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/oauth"]
+    assert sent["body"] == {"provider": "openrouter"}
+
+
+def test_coming_back_from_a_sign_in_finishes_it_and_tidies_the_link():
+    page = no_ai_views() | {"/api/ai-key/oauth/finish": ai_view("openrouter")}
+    shown = run_page(page, locked=True, search="?ai_connect=openrouter&code=abc&state=s1")
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/oauth/finish"]
+    assert sent["body"] == {"code": "abc", "state": "s1"}
+    assert shown["replaced"] == ["/"] and shown["toast"] == "Connected OpenRouter"
+    assert shown["aiKey"]["title"] == "Your AI"
+
+
+def test_a_cancelled_or_failed_sign_in_says_so_on_the_profile():
+    shown = run_page(no_ai_views(), locked=True, search="?ai_connect=openrouter")
+    assert "cancelled" in shown["aiKey"]["error"]
+    failing = {"/api/ai-key/oauth/finish": "that sign-in has expired: connect again"}
+    shown = run_page(no_ai_views(), failing=failing, locked=True,
+                     search="?ai_connect=openrouter&code=abc&state=s1")  # fmt: skip
+    assert "connect again" in shown["aiKey"]["error"]
+
+
+def test_without_claude_the_apply_button_says_what_to_connect():
+    page = views([job(1)]) | {"/api/auth/me": {"user": {}, "ai": True, "agent": False},
+                              "/api/jobs": jobs_view([job(1)], agent=False),
+                              "/api/ai-key": ai_view("openai")}  # fmt: skip
+    shown = run_page(page)
+    assert any("Claude, Anthropic, OpenRouter or GitHub Copilot" in t for t in shown["text"])
+
+
+def plan_view(claude_methods=("terminal",), copilot_methods=("device", "key"), unavailable=""):
+    view = ai_view()
+    claude = provider("claude", "Claude Pro or Max", packets=True, web=True)
+    claude |= {"methods": list(claude_methods), "unavailable": unavailable}
+    copilot = provider("copilot", "GitHub Copilot", packets=True, web=True)
+    copilot["methods"] = list(copilot_methods)
+    view["providers"] = [claude, *view["providers"], copilot]
+    return view
+
+
+TERMINAL = {"state": "running", "error": "", "connected": False,
+            "lines": ["Browser didn't open? Use the url below to sign in:",
+                      "https://claude.ai/oauth/authorize?code=true&state=s",
+                      "Paste code here if prompted >"]}  # fmt: skip
+
+
+def test_claude_signs_in_only_through_claude_codes_own_sign_in():
+    shown = run_page(no_ai_views(plan_view()), locked=True)
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["claude"] == ["Sign in to Claude"]  # no key field
+    assert cards["copilot"] == ["Sign in with GitHub", "Save key"]
+
+
+def test_sign_in_to_claude_shows_claude_codes_link_and_types_the_code_into_it():
+    page = no_ai_views(plan_view()) | {"/api/ai-key/claude": TERMINAL,
+                                       "/api/ai-key/claude/type": TERMINAL}  # fmt: skip
+    click = {"aiButton": "claude", "text": "Sign in to Claude"}
+    shown = run_page(page, locked=True, actions=[click, {"aiKey": "claude", "text": " the-code "}])
+    assert "https://claude.ai/oauth/authorize?code=true&state=s" in shown["links"]
+    assert "Paste code here if prompted >" in shown["text"]
+    (typed,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/claude/type"]
+    assert typed["body"] == {"text": "the-code"}
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["claude"] == ["Send", "Cancel"]
+
+
+def test_claude_signed_in_reloads_the_cards_and_says_so():
+    done = TERMINAL | {"state": "signed-in", "connected": True}
+    after = plan_view()
+    after["providers"][0]["connected"] = True
+    page = no_ai_views([plan_view(), after]) | {"/api/ai-key/claude": TERMINAL,
+                                                "/api/ai-key/claude/type": done}  # fmt: skip
+    page["/api/ai-key"] = [plan_view(), after]
+    actions = [{"aiButton": "claude", "text": "Sign in to Claude"},
+               {"aiKey": "claude", "text": "the-code"}]  # fmt: skip
+    shown = run_page(page, locked=True, actions=actions)
+    assert shown["toast"] == "Connected your Claude plan"
+    assert {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}["claude"] == ["Disconnect"]
+
+
+def test_a_server_that_cant_sign_in_to_claude_says_why():
+    view = plan_view(claude_methods=(), unavailable="Claude Code isn't installed on this server")
+    shown = run_page(no_ai_views(view), locked=True)
+    assert "Claude Code isn't installed on this server" in shown["text"]
+    assert {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}["claude"] == []
+
+
+def test_sign_in_with_github_shows_the_code_to_type_at_github():
+    device = {"user_code": "WXYZ-0000", "verification_uri": "https://github.com/login/device",
+              "interval": 5}  # fmt: skip
+    page = no_ai_views(plan_view()) | {"/api/ai-key/device": device}
+    click = {"aiButton": "copilot", "text": "Sign in with GitHub"}
+    shown = run_page(page, locked=True, actions=[click])
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/device"]
+    assert sent["body"] == {"provider": "copilot"}
+    assert "WXYZ-0000" in shown["text"] and "https://github.com/login/device" in shown["links"]

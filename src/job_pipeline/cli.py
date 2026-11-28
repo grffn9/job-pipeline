@@ -1822,15 +1822,17 @@ def _with_flag(argv: list[str], flag: str, value: str) -> list[str]:
     return out
 
 
-def _on_own_key(run_args: list[str]) -> list[str]:
-    """A ui run's arguments on the account's own key: its apply agent is claude, which signs in
-    with that key (copilot would sign in as the server)."""
+def _on_own_key(run_args: list[str], signed_in: str = "") -> list[str]:
+    """A ui run's arguments on the account's own AI: its apply agent is the one that AI signs
+    in (signed_in, accounts.Credential.agent_provider): copilot on a Copilot plan, else claude
+    (the server's copilot would sign in as the server)."""
     if not run_args or run_args[0] not in ("apply", "revise") or "--llm" not in run_args:
         return run_args
+    target = "copilot" if signed_in == "copilot" else "claude"
     spec = run_args[run_args.index("--llm") + 1]
-    if agent.parse(spec).name == "claude":
+    if agent.parse(spec).name == target:
         return run_args
-    argv = _with_flag(run_args, "--llm", "claude")
+    argv = _with_flag(run_args, "--llm", target)
     if "--model" in argv:  # the model was for the other agent
         at = argv.index("--model")
         del argv[at : at + 2]
@@ -1876,7 +1878,7 @@ def _ui_workspace(
         environ = dict(env)
         if credential.saved():  # read at each launch: the key may be saved or removed since
             environ |= credential.environ() | {AI_LEDGER_VAR: str(own_ledger)}
-            run_args = _on_own_key(run_args)
+            run_args = _on_own_key(run_args, credential.agent_provider() or "")
         elif not ai and run_args and run_args[0] == "scan":
             run_args = _with_flag(run_args, "--llm", "none")
         return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
@@ -1887,7 +1889,10 @@ def _ui_workspace(
         if not credential.saved():
             return None
         return router.Router.load(
-            ledger=own_ledger, own={accounts.KEY_VAR: credential.key()}, own_cap=credential.cap()
+            ledger=own_ledger,
+            own=credential.own_env(),
+            own_cap=credential.cap(),
+            own_logins=credential.logins(),
         )
 
     scan_args = ["scan", "--db", str(paths.db), "--sources", str(Path(args.sources).resolve()),
@@ -2041,8 +2046,9 @@ def _ai_line(policy: accounts.Policy) -> str:
 def _own_keys_line(secret: bool) -> str:
     """What the server says at start about accounts' own AI keys."""
     if secret:
-        return "Own AI keys: every account may save their own Anthropic API key in its Profile"
-    return f"Own AI keys: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
+        names = ", ".join(p.label for p in accounts.PROVIDERS.values())
+        return f"Own AI: every account may connect their own AI in its Profile ({names})"
+    return f"Own AI: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
 
 
 def cmd_ui(args) -> int:

@@ -1,5 +1,6 @@
 import contextlib
 import http.client
+import io
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import shutil
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -3804,10 +3806,10 @@ def test_an_account_without_ai_cannot_start_an_apply_run(accounts_site):
     b_job = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["jobs"][0]["id"]
     status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/apply",
                               {"ids": [b_job]})  # fmt: skip
-    assert status == 403 and "AI_ALLOWED_EMAILS" in data["error"]
+    assert status == 403 and "connect your own" in data["error"]
     status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/review/revise",
                               {"id": b_job, "piece": "resume", "request": "x"})  # fmt: skip
-    assert status == 403 and "AI_ALLOWED_EMAILS" in data["error"]
+    assert status == 403 and "connect your own" in data["error"]
     assert accounts_site.launch.calls == []
 
 
@@ -3818,7 +3820,7 @@ def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
     as_user(accounts_site, b, "POST", "/api/onboarding/answer",
             {"step": "titles", "value": ["Engineer"]})  # fmt: skip
     status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/companies", {})
-    assert status == 403 and "AI_ALLOWED_EMAILS" in data["error"]
+    assert status == 403 and "connect your own" in data["error"]
     status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/titles", {})
     assert status == 200 and data["titles_suggested"] == {}
     as_user(accounts_site, b, "POST", "/api/onboarding/answer",
@@ -3826,7 +3828,7 @@ def test_an_account_without_ai_gets_no_ai_drafts(accounts_site):
     assert (accounts_site.suggest.calls, accounts_site.titles.calls,
             accounts_site.commute.calls) == ([], [], [])  # fmt: skip
     status, _, data = as_user(accounts_site, b, "GET", "/api/onboarding/commute")
-    assert status == 200 and data["state"] == "unavailable" and "AI_ALLOWED_EMAILS" in data["error"]
+    assert status == 200 and data["state"] == "unavailable" and "connect your own" in data["error"]
     status, _, data = as_user(accounts_site, b, "POST", "/api/onboarding/commute", {})
     assert status == 403 and accounts_site.commute.calls == []
 
@@ -3852,11 +3854,13 @@ def test_apply_past_the_daily_cap_is_refused_with_why(accounts_site):
 def test_an_account_saves_its_own_ai_key_and_the_page_never_gets_it_back(accounts_site):
     b = "b@example.com"
     no_cap_set = {"monthly_usd": None, "own": False, "default": 20}
-    assert as_user(accounts_site, b, "GET", "/api/ai-key")[2] == {
-        "available": True, "saved": False, "error": "", "cap": no_cap_set}  # fmt: skip
+    view = as_user(accounts_site, b, "GET", "/api/ai-key")[2]
+    assert {k: view[k] for k in ("available", "saved", "error", "cap", "ai", "agent")} == {
+        "available": True, "saved": False, "error": "", "cap": no_cap_set, "ai": False,
+        "agent": False}  # fmt: skip
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
-    assert status == 200 and data == {"available": True, "saved": True, "error": "",
-                                      "cap": no_cap_set, "checked": True}  # fmt: skip
+    assert status == 200 and {k: data[k] for k in ("saved", "error", "checked", "agent")} == {
+        "saved": True, "error": "", "checked": True, "agent": True}  # fmt: skip
     for path in ("/api/ai-key", "/api/auth/me", "/api/jobs", "/api/onboarding"):
         assert API_KEY not in json.dumps(as_user(accounts_site, b, "GET", path)[2])
     stored = accounts_site.spaces[b].credential.path
@@ -3967,6 +3971,257 @@ def test_with_its_own_key_an_account_may_apply_and_gets_its_own_drafts(accounts_
     assert accounts_site.titles.backends == [own]
     assert accounts_site.suggest.backends == [own]
     assert accounts_site.commute.backends == [own]
+
+
+# --- connecting an account's own AI: several providers, OpenRouter by signing in ---
+
+OPENAI_KEY = "sk-proj-" + "o" * 40
+OPENROUTER_KEY = "sk-or-v1-" + "r" * 64
+
+
+def providers(site, email):
+    view = as_user(site, email, "GET", "/api/ai-key")[2]
+    return {p["id"]: p for p in view["providers"]}
+
+
+def test_the_ai_view_lists_every_provider_how_it_connects_and_which_are_connected(
+    accounts_site,
+):
+    b = "b@example.com"
+    shown = providers(accounts_site, b)
+    assert list(shown) == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini"]
+    assert not any(p["connected"] for p in shown.values())
+    assert shown["openrouter"]["methods"] == ["oauth", "key"]
+    assert shown["openai"]["methods"] == ["key"]
+    assert shown["openai"]["key_url"].startswith("https://platform.openai.com/")
+    assert shown["anthropic"]["packets"] and shown["openrouter"]["packets"]
+    assert not shown["openai"]["packets"] and not shown["openai"]["web"]
+    body = {"key": OPENAI_KEY, "provider": "openai"}
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", body)
+    assert status == 200 and data["saved"] is True and data["checked"] is True
+    assert {p["id"]: p["connected"] for p in data["providers"]}["openai"] is True
+    assert data["ai"] is True and data["agent"] is False
+    assert OPENAI_KEY not in json.dumps(as_user(accounts_site, b, "GET", "/api/ai-key")[2])
+
+
+def test_an_account_on_openai_alone_drafts_but_cannot_build_packets(accounts_site):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": OPENAI_KEY, "provider": "openai"})
+    me = as_user(accounts_site, b, "GET", "/api/auth/me")[2]
+    assert me["ai"] is True and me["agent"] is False
+    jobs = as_user(accounts_site, b, "GET", "/api/jobs")[2]
+    assert jobs["ai"] is True and jobs["agent"] is False
+    status, _, data = as_user(
+        accounts_site, b, "POST", "/api/apply", {"ids": [jobs["jobs"][0]["id"]]}
+    )
+    assert status == 403 and "Claude, Anthropic, OpenRouter or GitHub Copilot" in data["error"]
+    assert accounts_site.launch.calls == []
+    as_user(accounts_site, b, "POST", "/api/onboarding/answer",
+            {"step": "fields", "value": ["Space Tech"]})  # fmt: skip
+    assert as_user(accounts_site, b, "POST", "/api/onboarding/titles", {})[0] == 200
+    assert accounts_site.titles.backends == [f"{b}'s own"]
+
+
+def test_the_servers_ai_account_still_builds_packets_without_its_own_keys(accounts_site):
+    a = "a@example.com"
+    me = as_user(accounts_site, a, "GET", "/api/auth/me")[2]
+    assert me["ai"] is True and me["agent"] is True
+
+
+def test_disconnecting_one_provider_keeps_the_others(accounts_site):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": OPENAI_KEY, "provider": "openai"})
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/remove",
+                              {"provider": "anthropic"})  # fmt: skip
+    assert status == 200 and data["saved"] is True and data["agent"] is False
+    assert accounts_site.spaces[b].credential.providers() == ["openai"]
+
+
+@pytest.mark.parametrize(
+    "body", [{"key": API_KEY, "provider": "copilot"}, {"key": API_KEY, "provider": 3},
+             {"key": API_KEY, "provider": "openai"}],
+)  # fmt: skip
+def test_a_key_for_an_unknown_or_the_wrong_provider_is_refused(accounts_site, body):
+    b = "b@example.com"
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", body)
+    assert status == 400 and data["error"] and API_KEY not in data["error"]
+    assert not accounts_site.spaces[b].credential.saved()
+
+
+class OpenRouterSignIn:
+    """OpenRouter's side of a sign-in: exchanges any code for OPENROUTER_KEY."""
+
+    def __init__(self):
+        self.codes = []
+
+    def __call__(self, request, timeout=None):
+        if request.get_method() == "POST":
+            self.codes.append(json.loads(request.data)["code"])
+            return io.BytesIO(json.dumps({"key": OPENROUTER_KEY}).encode())
+        return io.BytesIO(b"{}")  # the key's check
+
+
+def test_an_account_connects_openrouter_by_signing_in(accounts_site, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", sign_in := OpenRouterSignIn())
+    b = "b@example.com"
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/oauth",
+                              {"provider": "openrouter"})  # fmt: skip
+    assert status == 200 and data["url"].startswith("https://openrouter.ai/auth?")
+    query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(data["url"]).query))
+    # back to this page, through the same sign-in check as every other request
+    assert query["callback_url"] == f"http://localhost:{accounts_site.port}/?ai_connect=openrouter"
+    body = {"code": "the-code", "state": query["state"]}
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/oauth/finish", body)
+    assert status == 200 and sign_in.codes == ["the-code"]
+    assert {p["id"]: p["connected"] for p in data["providers"]}["openrouter"] is True
+    assert data["agent"] is True and OPENROUTER_KEY not in json.dumps(data)
+    again = as_user(accounts_site, b, "POST", "/api/ai-key/oauth/finish", body)
+    assert again[0] == 400 and "connect again" in again[2]["error"]
+
+
+def test_a_sign_in_only_starts_for_a_provider_that_has_one(accounts_site):
+    for body in ({"provider": "openai"}, {"provider": "nope"}, {}):
+        status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/ai-key/oauth", body)
+        assert status == 400 and data["error"]
+
+
+def test_only_the_page_may_finish_a_sign_in(accounts_site):
+    sent = {ui.cloudflare_access.HEADER: "b@example.com"}
+    status, _, _ = call(accounts_site, "POST", "/api/ai-key/oauth/finish",
+                        {"code": "c", "state": "s"}, sent)  # fmt: skip
+    assert status == 403
+
+
+# --- connecting a Claude plan (Claude Code's own sign-in) and a Copilot plan (GitHub) ---
+
+
+class FakeClaudeLogin:
+    """claude_login.ClaudeLogin's face: a terminal that signs in when typed "good-code"."""
+
+    def __init__(self, folder, unavailable=""):
+        self.folder, self.reason = folder / "claude-login", unavailable
+        self.state, self.typed, self.on = "idle", [], False
+
+    def unavailable(self):
+        return self.reason
+
+    def connected(self):
+        return self.on
+
+    def environ(self):
+        return {"CLAUDE_CONFIG_DIR": str(self.folder)}
+
+    def start(self):
+        self.state = "running"
+        return self.snapshot()
+
+    def send(self, text):
+        if self.state != "running":
+            raise RuntimeError("no Claude sign-in is open: start one")
+        self.typed.append(text)
+        self.on = text == "good-code"
+        self.state = "signed-in" if self.on else "failed"
+        return self.snapshot()
+
+    def snapshot(self):
+        lines = [
+            "Browser didn't open? Use the url below to sign in:",
+            "https://claude.ai/oauth/authorize?code=true",
+            "Paste code here if prompted >",
+        ]
+        return {"state": self.state, "lines": lines, "error": "", "connected": self.on}
+
+    def cancel(self):
+        self.state = "idle"
+
+    def sign_out(self):
+        self.on = False
+
+
+@pytest.fixture
+def plans_site(accounts_site, monkeypatch):
+    """accounts_site with b's Credential able to sign in to Claude and to GitHub."""
+    b = accounts_site.spaces["b@example.com"]
+    folder = b.credential.path.parent
+    b.credential = accounts.Credential(folder, SECRET, claude=FakeClaudeLogin(folder),
+                                       github=accounts.GitHubApp("Iv1.app"))  # fmt: skip
+    return accounts_site
+
+
+def test_the_ai_view_offers_claude_and_copilot_sign_ins(plans_site):
+    shown = providers(plans_site, "b@example.com")
+    assert list(shown)[:2] == ["claude", "anthropic"] and "copilot" in shown
+    assert shown["claude"]["methods"] == ["terminal"]  # never a pasted token
+    assert shown["copilot"]["methods"] == ["device", "key"]
+    assert shown["claude"]["packets"] and shown["copilot"]["packets"]
+
+
+def test_without_a_github_app_or_claude_code_only_what_works_is_offered(accounts_site):
+    b = accounts_site.spaces["b@example.com"]
+    folder = b.credential.path.parent
+    b.credential = accounts.Credential(
+        folder, SECRET, claude=FakeClaudeLogin(folder, "Claude Code isn't installed on this server")
+    )
+    shown = providers(accounts_site, "b@example.com")
+    assert shown["copilot"]["methods"] == ["key"]
+    assert shown["claude"]["methods"] == []
+    assert shown["claude"]["unavailable"] == "Claude Code isn't installed on this server"
+
+
+def test_an_account_signs_in_to_its_claude_plan_in_the_page_terminal(plans_site):
+    b = "b@example.com"
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/claude", {})
+    assert status == 200 and data["state"] == "running"
+    assert "https://claude.ai/oauth/authorize?code=true" in data["lines"]
+    assert as_user(plans_site, b, "GET", "/api/ai-key/claude")[2]["state"] == "running"
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/claude/type",
+                              {"text": "good-code"})  # fmt: skip
+    assert status == 200 and data["state"] == "signed-in"
+    view = as_user(plans_site, b, "GET", "/api/ai-key")[2]
+    assert {p["id"]: p["connected"] for p in view["providers"]}["claude"] is True
+    assert view["agent"] is True and view["ai"] is True
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/remove", {"provider": "claude"})
+    assert status == 200 and not plans_site.spaces[b].credential.claude.on
+
+
+@pytest.mark.parametrize("body", [{"text": "a\nb"}, {"text": "x" * 3000}, {}, {"text": 5}])
+def test_only_one_line_of_text_is_typed_into_the_claude_terminal(plans_site, body):
+    b = "b@example.com"
+    as_user(plans_site, b, "POST", "/api/ai-key/claude", {})
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/claude/type", body)
+    assert status == 400 and data["error"]
+    assert plans_site.spaces[b].credential.claude.typed == []
+
+
+def test_typing_with_no_claude_sign_in_open_is_refused(plans_site):
+    status, _, data = as_user(plans_site, "b@example.com", "POST", "/api/ai-key/claude/type",
+                              {"text": "x"})  # fmt: skip
+    assert status == 409 and "start one" in data["error"]
+
+
+def test_an_account_signs_in_to_copilot_with_a_github_device_code(plans_site, monkeypatch):
+    token = "gho_" + "c" * 36
+
+    def github(request, timeout=None):
+        if request.full_url == accounts.GITHUB_DEVICE_URL:
+            return io.BytesIO(json.dumps({"device_code": "d", "user_code": "WXYZ-0000",
+                                          "verification_uri": "https://github.com/login/device",
+                                          "interval": 5, "expires_in": 900}).encode())  # fmt: skip
+        if request.full_url == accounts.GITHUB_TOKEN_URL:
+            return io.BytesIO(json.dumps({"access_token": token}).encode())
+        return io.BytesIO(b"{}")  # the token's check
+
+    monkeypatch.setattr(accounts, "urlopen", github)
+    b = "b@example.com"
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/device", {"provider": "copilot"})
+    device = "https://github.com/login/device"
+    assert status == 200
+    assert data == {"user_code": "WXYZ-0000", "interval": 5, "verification_uri": device}
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/device/poll", {})
+    assert status == 200 and data["state"] == "connected" and token not in json.dumps(data)
+    assert {p["id"]: p["connected"] for p in data["providers"]}["copilot"] is True
+    assert data["agent"] is True
 
 
 def test_an_account_on_the_servers_ai_drafts_with_the_servers_backend(accounts_site):
@@ -4769,6 +5024,35 @@ def test_an_accounts_drafts_on_its_own_key_use_only_its_key(served, monkeypatch)
     assert backend.ledger.path == folder_of(FRIEND) / "runs" / "ai-usage.jsonl"
 
 
+def test_an_account_on_openrouter_alone_builds_packets_and_drafts_through_it(served, monkeypatch):
+    app, launched = own_key_server(served, monkeypatch, "--llm", "copilot")
+    friend = app.workspace_for(FRIEND)
+    friend.credential.save(OPENROUTER_KEY, "openrouter")
+    assert friend.may_run_agent()
+    backend = friend.own_ai()
+    assert {b.account for b in backend.backends} == {"openrouter"}
+    assert all(b.key == OPENROUTER_KEY for b in backend.backends)
+    friend.runs.submit([1], ["apply", "1", *friend.apply_args])
+    assert friend.runs.wait_idle(10)
+    args, environ = launched[-1]
+    assert args[args.index("--llm") + 1] == "claude"
+    assert environ["OPENROUTER_API_KEY"] == OPENROUTER_KEY == environ["ANTHROPIC_AUTH_TOKEN"]
+    assert environ["ANTHROPIC_BASE_URL"] == llm.OPENROUTER_ANTHROPIC_URL
+    assert environ["ANTHROPIC_API_KEY"] == "" and environ["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+
+def test_an_account_on_openai_alone_scans_and_drafts_on_it(served, monkeypatch):
+    app, launched = own_key_server(served, monkeypatch)
+    friend = app.workspace_for(FRIEND)
+    friend.credential.save(OPENAI_KEY, "openai")
+    assert friend.may_use_ai() and not friend.may_run_agent()
+    assert {b.account for b in friend.own_ai().backends} == {"openai-api"}
+    friend.scan_run.start(["Fidelity"])
+    assert friend.scan_run.wait_idle(10)
+    args, environ = launched[-1]
+    assert args[args.index("--llm") + 1] == "auto" and environ["OPENAI_API_KEY"] == OPENAI_KEY
+
+
 def test_an_accounts_runs_and_drafts_on_its_own_key_keep_its_own_cap(served, monkeypatch):
     app, launched = own_key_server(served, monkeypatch)
     friend = app.workspace_for(FRIEND)
@@ -4798,7 +5082,7 @@ def test_ui_says_whether_accounts_may_keep_their_own_keys(served, monkeypatch, c
     assert f"set {accounts.SECRET_VAR}" in capsys.readouterr().out
     monkeypatch.setenv(accounts.SECRET_VAR, SECRET)
     assert cli.main(["ui", "--no-browser"]) == 0
-    assert "may save their own Anthropic API key" in capsys.readouterr().out
+    assert "may connect their own AI" in capsys.readouterr().out
 
 
 def test_ui_logs_each_accounts_runs_in_its_own_folder(served, monkeypatch):
@@ -5078,7 +5362,7 @@ def ai_seams(monkeypatch) -> tuple[list, list]:
     calls, loaded = [], []
     monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier("server", calls))
 
-    def load(path=None, ledger=None, own=None, own_cap=None):
+    def load(path=None, ledger=None, own=None, own_cap=None, own_logins=None):
         loaded.append((ledger, own))
         return Classifier("own", calls)
 
@@ -6804,22 +7088,39 @@ def test_the_ai_key_panel_stays_hidden_without_the_servers_secret(site, browser,
     assert "isn't allowed" in title and "Profile" not in title  # no key to offer
 
 
+ANTHROPIC_CARD = "#ai-providers li[data-provider='anthropic']"
+KEY_INPUT = f"{ANTHROPIC_CARD} input[type='password']"
+KEY_SAVE = f"{ANTHROPIC_CARD} button[type='submit']"
+DISCONNECT = f"{ANTHROPIC_CARD} .ai-disconnect"
+
+
+def test_with_no_ai_the_connect_panel_comes_before_the_questions(site, browser):
+    page = ai_key_page(site, browser)
+    assert page.inner_text("#ai-key-title") == "Connect your AI to get started"
+    panel = page.locator("#ai-key").bounding_box()
+    stage = page.locator("#survey-stage").bounding_box()
+    assert panel["y"] < stage["y"]
+    cards = page.eval_on_selector_all("#ai-providers li", "els => els.map(e => e.dataset.provider)")
+    assert cards == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini"]
+    assert page.is_visible("#ai-providers li[data-provider='openrouter'] .ai-sign-in")
+
+
 def test_saving_an_ai_key_says_it_is_saved_and_never_shows_it_again(site, browser):
     page = ai_key_page(site, browser)
-    assert page.inner_text("#ai-key-save") == "Save key" and page.is_hidden("#ai-key-remove")
-    page.fill("#ai-key-input", API_KEY)
-    page.click("#ai-key-save")
-    page.wait_for_selector("#ai-key-remove", state="visible")
-    assert page.inner_text("#ai-key-save") == "Replace key"
-    assert "key is saved" in page.inner_text("#ai-key-status")
-    assert page.input_value("#ai-key-input") == ""
+    assert page.inner_text(KEY_SAVE) == "Save key" and page.locator(DISCONNECT).count() == 0
+    page.fill(KEY_INPUT, API_KEY)
+    page.click(KEY_SAVE)
+    page.wait_for_selector(DISCONNECT, state="visible")
+    assert page.inner_text(KEY_SAVE) == "Replace key"
+    assert "Connected: Anthropic" in page.inner_text("#ai-key-status")
+    assert page.input_value(KEY_INPUT) == ""
     assert page.is_hidden("#ai-key-error") and site.ws.credential.saved()
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     open_profile(page)
-    page.wait_for_selector("#ai-key-remove", state="visible")
-    assert page.inner_text("#ai-key-save") == "Replace key"
-    assert page.input_value("#ai-key-input") == ""
+    page.wait_for_selector(DISCONNECT, state="visible")
+    assert page.inner_text(KEY_SAVE) == "Replace key"
+    assert page.input_value(KEY_INPUT) == ""
     kept = page.evaluate(
         "() => document.documentElement.outerHTML"
         " + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"
@@ -6829,14 +7130,14 @@ def test_saving_an_ai_key_says_it_is_saved_and_never_shows_it_again(site, browse
 
 def test_a_refused_ai_key_shows_the_servers_error_and_saves_nothing(site, browser):
     page = ai_key_page(site, browser)
-    page.fill("#ai-key-input", "hello")
-    page.click("#ai-key-save")
+    page.fill(KEY_INPUT, "hello")
+    page.click(KEY_SAVE)
     page.wait_for_selector("#ai-key-error", state="visible")
-    refused = post(site, "/api/ai-key", {"key": "hello"})[2]["error"]
+    refused = post(site, "/api/ai-key", {"key": "hello", "provider": "anthropic"})[2]["error"]
     assert page.inner_text("#ai-key-error") == refused
     assert "isn't an Anthropic API key" in refused
     assert not site.ws.credential.saved()
-    assert page.is_hidden("#ai-key-remove") and page.inner_text("#ai-key-save") == "Save key"
+    assert page.locator(DISCONNECT).count() == 0 and page.inner_text(KEY_SAVE) == "Save key"
 
 
 def test_saving_an_ai_key_turns_apply_on_and_removing_it_turns_apply_off(site, browser):
@@ -6845,15 +7146,15 @@ def test_saving_an_ai_key_turns_apply_on_and_removing_it_turns_apply_off(site, b
     page.click("#tab-btn-jobs")
     assert page.is_disabled(button)
     open_profile(page)
-    page.fill("#ai-key-input", API_KEY)
-    page.click("#ai-key-save")
+    page.fill(KEY_INPUT, API_KEY)
+    page.click(KEY_SAVE)
     page.click("#tab-btn-jobs")
     page.wait_for_selector(f"{button}:not([disabled])")  # no reload
     assert page.get_attribute(button, "title") == "Build this job's application packet"
     open_profile(page)
-    page.click("#ai-key-remove")
-    page.wait_for_selector("#ai-key-remove", state="hidden")
-    assert page.inner_text("#ai-key-save") == "Save key" and not site.ws.credential.saved()
+    page.click(DISCONNECT)
+    page.wait_for_selector(DISCONNECT, state="detached")
+    assert page.inner_text(KEY_SAVE) == "Save key" and not site.ws.credential.saved()
     page.click("#tab-btn-jobs")
     page.wait_for_selector(f"{button}[disabled]")
     assert page.get_attribute(button, "title").startswith("Apply needs AI:")

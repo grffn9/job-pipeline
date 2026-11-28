@@ -315,8 +315,10 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const {
     script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
-    call = null,
+    call = null, search = "",
   } = JSON.parse(input);
+  const assigned = []; // where the page sent the browser (window.location.assign)
+  const replaced = []; // what it tidied the link to (history.replaceState)
   const calls = [];
   const confirms = [];
   const noEditor = [];
@@ -348,6 +350,8 @@ async function main() {
     },
     prompt: () => "",
     open() {},
+    location: { search, pathname: "/", assign: (url) => assigned.push(url) },
+    history: { replaceState: (_state, _title, url) => replaced.push(url) },
   };
   const context = {
     window,
@@ -361,6 +365,7 @@ async function main() {
     setTimeout: () => 0, // polls and toasts never come back: the page is read once it settles
     clearTimeout() {},
     setImmediate,
+    URLSearchParams,
     console,
   };
   vm.runInNewContext(script, context);
@@ -456,6 +461,17 @@ async function main() {
       select.fire("change");
       if (action.details !== undefined || !action.keep) node("review-add-details").value = action.details ?? "";
       node("review-add-form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.aiKey) {
+      // paste a key into a provider's card on the Profile and save it
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiKey);
+      [...card.walk()].find((n) => n.tag === "input").value = action.text;
+      [...card.walk()].find((n) => n.tag === "form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.aiButton) {
+      // a button on a provider's card: its sign-in, or Disconnect
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiButton);
+      [...card.walk()].find((n) => n.tag === "button" && n.textContent === action.text).fire("click");
       for (let i = 0; i < 10; i++) await tick();
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
@@ -760,6 +776,20 @@ async function main() {
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),
       storage: Object.fromEntries(store),
+      assigned,
+      replaced,
+      aiKey: {
+        shown: !node("ai-key").hidden,
+        className: node("ai-key").className,
+        title: node("ai-key-title").textContent,
+        error: node("ai-key-error").hidden ? "" : node("ai-key-error").textContent,
+        cards: [...node("ai-providers").walk()]
+          .filter((n) => n.tag === "li")
+          .map((n) => ({
+            id: n.dataset.provider,
+            buttons: [...n.walk()].filter((k) => k.tag === "button").map((k) => k.textContent),
+          })),
+      },
       called: call ? context[call[0]](...call.slice(1)) : null,
     }),
   );

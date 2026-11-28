@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 from . import (
     accounts,
@@ -580,6 +580,38 @@ def account_archive(
         for folder in _packet_folders(applications):
             for path in own_files(folder):
                 zf.write(path, f"packets/{folder.name}/{path.name}")
+
+
+# --- the account's own AI, as its Profile shows it ---
+
+AI_CONNECT_PARAM = "ai_connect"  # on the page's link a provider's sign-in comes back to
+
+
+CLAUDE_TYPED = 2000  # characters of one line typed into the Claude sign-in terminal
+
+
+def ai_provider(provider: accounts.Provider, connected: bool, cred: accounts.Credential) -> dict:
+    """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
+    code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
+    get a key, what it opens here, and whether it is connected. Never its key."""
+    methods = [provider.signin] if provider.signin and cred.can_sign_in(provider.id) else []
+    unavailable = ""
+    if provider.signin == "terminal" and cred.claude is not None:
+        unavailable = cred.claude.unavailable()
+    elif provider.signin == "terminal":
+        unavailable = "This server can't sign in to Claude"
+    return {
+        "id": provider.id,
+        "label": provider.label,
+        "connected": connected,
+        "methods": methods + (["key"] if provider.pasted else []),
+        "unavailable": unavailable,
+        "key_url": provider.key_url,
+        "placeholder": provider.placeholder,
+        "packets": provider.agent,  # signs in the agent that builds packets
+        "web": provider.web,  # searches the web: company suggestions and site scans
+        "note": provider.note,
+    }
 
 
 # --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
@@ -1507,12 +1539,20 @@ class Workspace:
                     logging.getLogger(__name__).warning("%s: %s", piece["file"], e)
 
     def own_key(self) -> bool:
-        """Whether it has its own AI key saved, which its runs and drafts then use."""
+        """Whether it has its own AI connected (a key saved for any provider), which its runs
+        and drafts then use instead of the server's AI."""
         return self.credential is not None and self.credential.saved()
 
     def may_use_ai(self) -> bool:
-        """Whether it may use AI at all: on its own key, or on the server's AI account."""
+        """Whether it may use AI at all: on its own keys, or on the server's AI account."""
         return self.ai or self.own_key()
+
+    def may_run_agent(self) -> bool:
+        """Whether it may build packets, which runs an agent: on its own AI only when that signs
+        one in (a Claude plan, Anthropic, OpenRouter or a Copilot plan), else on the server's."""
+        if self.own_key():
+            return self.credential.can_run_agent()
+        return self.ai
 
     def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
@@ -1745,9 +1785,17 @@ class Handler(BaseHTTPRequestHandler):
         if path in public:
             return True
         if self.command == "GET" and path in ("/", ACCOUNT_PAGE):
-            self._redirect(SIGN_IN_PAGE)
+            # An AI provider's sign-in coming back (?ai_connect=) arrives without the
+            # SameSite=Strict cookie: the sign-in page carries its code on to the app.
+            self._redirect(SIGN_IN_PAGE + (self._ai_return() if path == "/" else ""))
             return False
         raise _Refused(HTTPStatus.UNAUTHORIZED, SIGN_IN_FIRST)
+
+    def _ai_return(self) -> str:
+        """The request's query when it is an AI provider's sign-in coming back (?ai_connect=),
+        to carry on to the app, which finishes it; else ""."""
+        query = self.path.partition("?")[2]
+        return f"?{query}" if AI_CONNECT_PARAM in parse_qs(query) else ""
 
     def _cookie_token(self) -> str:
         jar = SimpleCookie()
@@ -1788,7 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
         """The sign-in or Account page: the first sends a signed-in visitor to the app, and a
         server without its own sign-in has neither."""
         if self.app.users is None or (path == SIGN_IN_PAGE and self._user()):
-            self._redirect("/")
+            self._redirect("/" + self._ai_return())
             return
         text = (resources.files("job_pipeline") / "ui_files" / PAGES[path]).read_text(
             encoding="utf-8"
@@ -1810,6 +1858,7 @@ class Handler(BaseHTTPRequestHandler):
             "user": self._user(),
             "authenticated": True,
             "ai": self._ws().may_use_ai(),
+            "agent": self._ws().may_run_agent(),  # may build packets (runs Claude)
             "provider": provider,
             "owner": self._is_owner(),
         }
@@ -1916,6 +1965,8 @@ class Handler(BaseHTTPRequestHandler):
             self._letter_draft()
         elif path == "/api/ai-key":
             self._json(self._ai_key())
+        elif path == "/api/ai-key/claude":
+            self._json(self._claude_login())
         elif path == "/api/scan":
             scan = self._ws().scan_run
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
@@ -1992,6 +2043,7 @@ class Handler(BaseHTTPRequestHandler):
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
+            "agent": ws.may_run_agent(),  # may build packets (the Apply and review buttons)
             # Which apply switches a run gets unless the person picks (the Apply dialog's ticks).
             "apply_options": {k: f in ws.apply_args for k, f in APPLY_SWITCHES.items()},
             "has_data": has_account_data(rows, ws.onboarding.folder, ws.applications),
@@ -2080,7 +2132,22 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/remove":
-            self._json(self._remove_ai_key())
+            self._json(self._remove_ai_key(body))
+        elif path == "/api/ai-key/device":
+            self._json(self._start_device(body))
+        elif path == "/api/ai-key/device/poll":
+            self._json(self._poll_device())
+        elif path == "/api/ai-key/claude":
+            self._json(self._claude_login(start=True))
+        elif path == "/api/ai-key/claude/type":
+            self._json(self._type_into_claude(body))
+        elif path == "/api/ai-key/claude/cancel":
+            self._claude().cancel()
+            self._json(self._claude_login())
+        elif path == "/api/ai-key/oauth":
+            self._json(self._start_ai_sign_in(body))
+        elif path == "/api/ai-key/oauth/finish":
+            self._json(self._finish_ai_sign_in(body))
         elif path == "/api/ai-key/cap":
             self._json(self._set_ai_cap(body))
         else:
@@ -2123,14 +2190,18 @@ class Handler(BaseHTTPRequestHandler):
     def _no_ai(self, what: str) -> str:
         """Why this account can't do what (it would spend the server's AI account), or ""."""
         ws = self._ws()
-        if ws.may_use_ai():  # on the server's AI account, or its own key
+        if ws.may_use_ai():  # on the server's AI account, or its own keys
             return ""
         who = accounts.identity(self._user() or {})
         own = ws.credential is not None and ws.credential.available()
+        if own:
+            return (
+                f"{what} needs AI: connect your own (Anthropic, OpenRouter, OpenAI or Gemini) "
+                "in your Profile, or ask whoever runs this server to let you use theirs"
+            )
         return (
             f"{what} uses the server's AI account, which {who} isn't allowed to use: "
             f"ask whoever runs this server to add you to {accounts.AI_VAR}"
-            + (", or save your own Anthropic API key in your Profile" if own else "")
         )
 
     def _need_ai(self, what: str) -> None:
@@ -2138,27 +2209,43 @@ class Handler(BaseHTTPRequestHandler):
         if reason := self._no_ai(what):
             raise _Refused(HTTPStatus.FORBIDDEN, reason)
 
-    # --- the account's own AI key: saved and removed here, never sent back ---
+    def _need_agent(self, what: str) -> None:
+        """Refuse what runs the Claude Code agent (a packet build, revision or browser read) for
+        an account whose AI can't sign it in."""
+        self._need_ai(what)
+        if not self._ws().may_run_agent():
+            raise _Refused(
+                HTTPStatus.FORBIDDEN,
+                f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
+                "your Profile",
+            )
+
+    # --- the account's own AI: keys saved and removed here, never sent back ---
 
     def _ai_key(self) -> dict:
-        cred = self._ws().credential
+        ws = self._ws()
+        cred = ws.credential
         if cred is None or not cred.available():
             return {"available": False, "saved": False, "error": ""}
-        error = ""
-        if cred.saved():
-            try:
-                cred.key()
-            except accounts.CredentialError as e:
-                error = str(e)
+        error, connected = "", []
+        try:
+            connected = cred.providers()
+        except accounts.CredentialError as e:
+            error = str(e)
         cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
         return {
             "available": True,
             "saved": cred.saved(),
             "error": error,
+            "providers": [
+                ai_provider(p, p.id in connected, cred) for p in accounts.PROVIDERS.values()
+            ],
+            "ai": ws.may_use_ai(),
+            "agent": ws.may_run_agent(),
             "cap": {
                 "monthly_usd": None if cap is None or cap == math.inf else cap,
                 "own": cap is not None,
-                "default": self._ws().own_cap_default,
+                "default": ws.own_cap_default,
             },
         }
 
@@ -2173,12 +2260,14 @@ class Handler(BaseHTTPRequestHandler):
         return cred
 
     def _save_ai_key(self, body) -> dict:
+        """{"key": a key, "provider": whose (default Anthropic)}: checked with that provider,
+        then saved."""
         cred = self._credential()
         key = body.get("key") if isinstance(body, dict) else None
         if not isinstance(key, str):
-            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"key": your Anthropic API key}')
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"key": your API key, "provider": whose}')
         try:
-            checked = cred.save(key)  # one request to Anthropic: a refused key isn't saved
+            checked = cred.save(key, body.get("provider", accounts.ANTHROPIC))
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
         return self._ai_key() | {"checked": checked}
@@ -2196,9 +2285,88 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
         return self._ai_key()
 
-    def _remove_ai_key(self) -> dict:
-        self._credential().remove()
+    def _remove_ai_key(self, body=None) -> dict:
+        """{"provider": whose key to delete}; with none, every saved key."""
+        provider = body.get("provider") if isinstance(body, dict) else None
+        try:
+            self._credential().remove(provider)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
         return self._ai_key()
+
+    def _start_ai_sign_in(self, body) -> dict:
+        """{"provider": one that connects by signing in}: the link to send the person to. It
+        comes back to this page (through the same sign-in check as every request), whose
+        script then finishes it."""
+        cred = self._credential()
+        provider = body.get("provider") if isinstance(body, dict) else None
+        host = (self.headers.get("Host") or "").strip().lower()  # one of _origins: checked
+        scheme = "https" if self.app.hostname else "http"
+        if not self.app.hostname and host.startswith(f"{HOST}:"):
+            host = "localhost:" + host.rsplit(":", 1)[1]  # sign-ins come back to localhost
+        callback = f"{scheme}://{host}/?{AI_CONNECT_PARAM}={provider}"
+        try:
+            return {"url": cred.start_oauth(provider, callback)}
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _start_device(self, body) -> dict:
+        """{"provider": one that signs in with a device code}: the code to type, and where."""
+        provider = body.get("provider") if isinstance(body, dict) else None
+        try:
+            return self._credential().start_device(provider)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _poll_device(self) -> dict:
+        """Whether the person finished the device sign-in: {"state": "pending", "interval"},
+        or "connected" with the AI view."""
+        try:
+            done = self._credential().poll_device()
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | done if done["state"] == "connected" else done
+
+    def _claude(self):
+        """The account's Claude Code sign-in (claude_login.ClaudeLogin)."""
+        cred = self._credential()
+        if cred.claude is None or (reason := cred.claude.unavailable()):
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                (reason if cred.claude is not None else "")
+                or "this server can't sign in to Claude",
+            )
+        return cred.claude
+
+    def _claude_login(self, start: bool = False) -> dict:
+        """The Claude sign-in terminal: what Claude Code shows, and whether it has signed in."""
+        claude = self._claude()
+        try:
+            return claude.start() if start else claude.snapshot()
+        except (OSError, RuntimeError) as e:
+            logging.getLogger(__name__).warning("claude auth login: %s", e)
+            raise _Refused(HTTPStatus.CONFLICT, "couldn't start Claude Code's sign-in") from None
+
+    def _type_into_claude(self, body) -> dict:
+        """{"text": one line}: typed into Claude Code's sign-in, as into a terminal."""
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str) or "\n" in text or "\r" in text or len(text) > CLAUDE_TYPED:
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"text": one line to type}')
+        try:
+            return self._claude().send(text)
+        except RuntimeError as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _finish_ai_sign_in(self, body) -> dict:
+        """{"code", "state"}: what the provider's sign-in came back with, exchanged for its key."""
+        cred = self._credential()
+        code = body.get("code") if isinstance(body, dict) else None
+        state = body.get("state") if isinstance(body, dict) else None
+        try:
+            checked = cred.finish_oauth(code, state)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | {"checked": checked}
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -2584,7 +2752,7 @@ class Handler(BaseHTTPRequestHandler):
         only = "only ready packets are rebuilt" if rebuild else "only new jobs are built"
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
-        self._need_ai("Building an application packet")
+        self._need_agent("Building an application packet")
         with ws.open_db() as db:
             for job_id in ids:
                 row = self._row(db, job_id)
@@ -2747,7 +2915,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.BAD_REQUEST, f"say what to change in at most {MAX_REQUEST} characters"
             )
-        self._need_ai("Revising your documents")
+        self._need_agent("Revising your documents")
         _, folder = self._packet(job_id)
         if not (folder / apply.piece_file(folder, piece)).is_file():
             raise _Refused(
@@ -2788,7 +2956,7 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST,
                 f"say what the form asks in at most {MAX_REQUEST} characters",
             )
-        self._need_ai("Adding to your documents")
+        self._need_agent("Adding to your documents")
         row, folder = self._packet(job_id)
         label = apply.REVISABLE[piece]
         if piece != "answers" and (folder / apply.piece_file(folder, piece)).exists():
@@ -2835,7 +3003,7 @@ class Handler(BaseHTTPRequestHandler):
         if fields is None and ws.browser_forms is not None:
             fields = ws.browser_forms.fields(job_id)
             source = "browser" if fields is not None else ""
-        browser = source != "board" and ws.browser_forms is not None and ws.may_use_ai()
+        browser = source != "board" and ws.browser_forms is not None and ws.may_run_agent()
         check = form_check(fields, pieces, row.get("ai_rule"))
         if fields is None:
             if browser:
@@ -2862,7 +3030,7 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         if ws.browser_forms is None:
             raise _Refused(HTTPStatus.CONFLICT, "This server can't read forms in a browser")
-        self._need_ai("Reading the form in a browser")
+        self._need_agent("Reading the form in a browser")
         self._packet(job_id)
         out = ws.browser_forms.path(job_id)
         args = ["read-form", str(job_id), "--out", str(out), "--headless", *ws.browser_forms.args]

@@ -121,3 +121,35 @@ def test_sign_up_sign_out_sign_in_and_invite_in_a_browser(server, browser):
     expect(row).to_contain_text("Turned off")
     other.goto(server + "/")
     expect(other).to_have_url(re.compile(r"/signin$"))  # Pat is signed out at once
+
+
+FINISH = "/api/ai-key/oauth/finish"
+
+
+def test_an_ai_sign_in_that_lands_on_the_sign_in_page_carries_on_to_the_app(server, browser):
+    page = browser.new_page()
+    page.goto(server + "/signin#signup")
+    sign_up(page, "Owner", OWNER)
+    expect(page).to_have_url(server + "/")
+    # as the browser lands when the provider's redirect came without the Strict cookie
+    with page.expect_request(lambda r: r.url.endswith(FINISH)) as finish:
+        page.goto(server + "/signin?ai_connect=openrouter&code=c1&state=s1")
+    expect(page).to_have_url(server + "/")  # signed in: on to the app, which finishes it
+    assert finish.value.post_data_json == {"code": "c1", "state": "s1"}
+
+
+def test_signing_in_after_an_ai_sign_in_carries_on_to_finish_it(server, browser):
+    page = browser.new_page()
+    page.goto(server + "/signin#signup")
+    sign_up(page, "Owner", OWNER)
+    expect(page).to_have_url(server + "/")
+    page.context.clear_cookies()  # signed out meanwhile
+    page.goto(server + "/?ai_connect=openrouter&code=c1&state=s1")
+    expect(page).to_have_url(server + "/signin?ai_connect=openrouter&code=c1&state=s1")
+    form = page.locator("#form-signin")
+    form.get_by_label("Email").fill(OWNER)
+    form.get_by_label("Password").fill(PASSWORD)
+    with page.expect_request(lambda r: r.url.endswith(FINISH)) as finish:
+        form.get_by_role("button", name="Sign in").click()
+    expect(page).to_have_url(server + "/")
+    assert finish.value.post_data_json == {"code": "c1", "state": "s1"}
