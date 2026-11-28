@@ -440,6 +440,13 @@ class UserStore:
             "open_sign_up": self.open_sign_up,
         }
 
+    def signs_in(self, email) -> bool | None:
+        """Whether email's account may sign in now (True), is turned off (False), or has no
+        sign-in here (None)."""
+        email = normal_email(email)
+        row = self._run(lambda db: self._user(db, email))
+        return None if not row else not row["disabled"]
+
     def _not_owner(self, email: str, what: str) -> str:
         email = normal_email(email)
         if email == self.owner:

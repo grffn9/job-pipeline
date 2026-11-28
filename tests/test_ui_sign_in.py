@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from test_ui import FakeFetch, FakeLaunch
 
-from job_pipeline import cli, onboarding, ui
+from job_pipeline import accounts, cli, onboarding, ui
 from job_pipeline.auth import users
 from job_pipeline.auth.users import UserStore
 from job_pipeline.db import JobDB
@@ -421,3 +421,16 @@ def test_users_command_invites_resets_and_lists(capsys):
     out = capsys.readouterr().out
     assert "pat@example.com" in out and "Pat" in out and "1 account" in out
     assert cli.main(["users", "reset", "nobody@example.com"]) == 2
+
+
+def test_remove_account_waits_until_the_sign_in_is_off_then_removes_it_too(monkeypatch, capsys):
+    store = UserStore(cli.ROOT / "profiles" / users.FILE, owner="test@example.com")
+    store.sign_up("pat@example.com", "Pat", PASSWORD, code=store.invite("pat@example.com"))
+    paths = accounts.own_paths(cli.ROOT / "profiles", {"email": "pat@example.com"})
+    paths.prepare()
+    assert cli.main(["remove-account", "pat@example.com", "--yes"]) == 1
+    assert "Turn sign-in off" in capsys.readouterr().out and paths.folder.is_dir()
+    store.set_disabled("pat@example.com", True)
+    assert cli.main(["remove-account", "pat@example.com", "--yes"]) == 0
+    assert not paths.folder.exists()
+    assert store.listing()["users"] == []  # it can't be turned back on into an empty folder

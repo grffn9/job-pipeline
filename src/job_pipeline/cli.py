@@ -2284,6 +2284,16 @@ def cmd_remove_account(args) -> int:
             "policy, restart the app, then remove the account"
         )
         return 1
+    profiles = onboarding.profiles_folder(ROOT)
+    store = None
+    if "email" in user and (Path(profiles) / app_users.FILE).is_file():
+        store = app_users.UserStore(Path(profiles) / app_users.FILE, accounts.owner() or "")
+        if store.signs_in(name):
+            _print(
+                f"error: {name} can still sign in to the page: Turn sign-in off (or Remove "
+                "sign-in) in People on the Account page first"
+            )
+            return 1
     if not paths.folder.is_dir():
         _print(f"error: {name} has no account folder at {paths.folder}")
         return 1
@@ -2304,6 +2314,8 @@ def cmd_remove_account(args) -> int:
     except accounts.AccountError as e:
         _print(f"error: {e}")
         return 1
+    if store is not None and store.signs_in(name) is not None:
+        store.remove(name)  # turned off: so it can't be turned back on into an empty folder
     _print(f"Deleted {name}'s account and all of its files.")
     return 0
 
