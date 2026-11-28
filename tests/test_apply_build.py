@@ -2806,6 +2806,81 @@ def test_remove_needs_a_packet_and_a_piece(env):
     assert out.status == "failed" and "resume, letter or answers" in out.message
 
 
+# --- a packet's documents renamed just before a review run claims its lock ---
+
+NAMED_RESUME, NAMED_LETTER = "Jane_Doe_Resume.docx", "Jane_Doe_Cover_Letter.docx"
+
+
+def before_the_claim(monkeypatch, change):
+    """apply._claim faked: change(folder) runs just before the packet's .lock is claimed, as
+    another run that finished in the moment between a review run's start and its claim."""
+    claim = apply._claim
+
+    def changed_first(lock):
+        change(lock.parent)
+        return claim(lock)
+
+    monkeypatch.setattr(apply, "_claim", changed_first)
+
+
+def renamed(old, new):
+    """A change that renames document old to new, with the versions its revisions kept, as
+    rename_documents does."""
+
+    def rename(folder):
+        (folder / old).rename(folder / new)
+        kept = folder / "old-revisions"
+        for path in sorted(kept.glob(f"*-{old}")) if kept.is_dir() else []:
+            path.rename(kept / path.name.replace(old, new))
+
+    return rename
+
+
+def test_a_revision_works_on_the_document_renamed_before_its_claim(env, monkeypatch):
+    built(env)
+    before_the_claim(monkeypatch, renamed(RESUME, NAMED_RESUME))
+    out, _ = revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    assert (out.status, out.message, out.files) == ("revised", "", [NAMED_RESUME])
+    assert apply.docx_text(env.folder() / NAMED_RESUME) == "Jane Doe\nShorter."
+    assert not (env.folder() / RESUME).exists()
+    assert (env.folder() / "old-revisions" / f"1-{NAMED_RESUME}").is_file()
+
+
+def test_an_undo_puts_back_the_document_renamed_before_its_claim(env, monkeypatch):
+    built(env)
+    first = (env.folder() / RESUME).read_bytes()
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    before_the_claim(monkeypatch, renamed(RESUME, NAMED_RESUME))
+    out = undo(env, "resume")
+    assert (out.status, out.message, out.files) == ("undone", "", [NAMED_RESUME])
+    assert (env.folder() / NAMED_RESUME).read_bytes() == first
+    assert not (env.folder() / RESUME).exists()  # never a second resume under the old name
+
+
+def test_a_removal_deletes_the_document_renamed_before_its_claim(env, monkeypatch):
+    built(env, form=RESUME_FORM)
+    add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))
+    before_the_claim(monkeypatch, renamed(LETTER, NAMED_LETTER))
+    out = remove(env, "letter")
+    assert (out.status, out.message, out.files) == ("removed", "", [NAMED_LETTER])
+    assert not (env.folder() / NAMED_LETTER).exists()
+
+
+def test_an_add_sees_the_document_another_run_wrote_before_its_claim(env, monkeypatch):
+    built(env, form=RESUME_FORM)
+    written = env.folder() / NAMED_LETTER
+
+    def write_letter(folder):
+        written.write_bytes((folder / RESUME).read_bytes())
+
+    before_the_claim(monkeypatch, write_letter)
+    out, runner = add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))
+    assert out.status == "failed" and "already has a cover letter" in out.message
+    assert runner.prompts == []
+    assert not (env.folder() / LETTER).exists()  # never a second letter beside it
+    assert not (env.folder() / ".lock").exists()
+
+
 def essays_built(env):
     """A packet built with ESSAY_FORM's two essays drafted into answers.md."""
     env.posting = Posting(POSTING, ESSAY_FORM, "describe")

@@ -219,9 +219,9 @@ def test_find_root_walks_up_to_the_project(tmp_path):
 def test_sources_and_companies_come_from_env_relative_to_the_project(project, monkeypatch):
     data = project / "data"
     data.mkdir()
-    (data / "companies.md").write_text("## AI\n- [ ] Zeta\n", encoding="utf-8")
+    (data / "companies.md").write_text("## AI\n- [x] Acme\n- [ ] Zeta\n", encoding="utf-8")
     (data / "sources.yaml").write_text(
-        "Zeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
+        "Acme:\n  source: none\nZeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
     )
     monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(data / "companies.md"))  # absolute
     monkeypatch.setenv("JOB_PIPELINE_SOURCES", "data/sources.yaml")  # relative to the project
@@ -254,6 +254,54 @@ def test_an_existing_env_copy_is_never_overwritten(project, monkeypatch):
     assert cli.main(["check"]) == 0
     assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
     assert (volume / "companies.md").exists()
+
+
+def test_new_project_entries_are_merged_into_an_existing_env_copy(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = (
+        "# My notes\nAcme:\n  source: greenhouse\n  board: acme\n\n"
+        "# Found in Setup\nOrbit:\n  source: none\n"
+    )
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    (volume / "companies.md").write_text("## AI\n- [x] Acme\n\n## Added in Setup\n- [ ] Orbit\n",
+                                         encoding="utf-8")  # fmt: skip
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == (
+        kept + "\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    )
+    assert (volume / "companies.md").read_text(encoding="utf-8") == (
+        "## AI\n- [x] Acme\n- [ ] Zeta\n\n## Added in Setup\n- [ ] Orbit\n"
+    )
+    out = capsys.readouterr().out
+    assert "Added Zeta to" in out and str(volume / "sources.yaml") in out
+    assert str(volume / "companies.md") in out
+
+
+def test_a_mapping_that_differs_keeps_the_env_copy_and_names_it(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = "Acme:\n  source: lever\n  company: acme\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
+    out = capsys.readouterr().out
+    assert "Acme" in out and "kept" in out.lower() and "Zeta" not in out
+
+
+def test_an_unreadable_env_copy_is_left_as_it_is(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    (volume / "sources.yaml").write_text("- not a mapping\n", encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    cli.main(["check"])
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == "- not a mapping\n"
+    assert "warning: can't merge" in capsys.readouterr().out
 
 
 def test_nothing_is_seeded_without_a_project_copy(project, monkeypatch, capsys):
@@ -338,6 +386,30 @@ def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
     scanner.targets.clear()
     assert run(project, "scan", "--dry-run") == 0
     assert scanner.targets == [None, None]  # no survey: the AI/ML roles
+
+
+def test_survey_scan_summary_names_the_surveys_first_title_not_fde(project, scanner, capsys):
+    scanner.matches["Acme"] = [
+        Job("Acme", "Financial Analyst", "https://acme/1", category="Financial Analyst"),
+        Job("Acme", "Budget Analyst", "https://acme/2", category="Budget Analyst"),
+    ]
+    scanner.matches["Zeta"] = []
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Financial Analyst", "Budget Analyst"])
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    out = capsys.readouterr().out
+    assert "2 matches (1 Financial Analyst)" in out
+    assert "\nFinancial Analyst roles:\n  Acme: Financial Analyst" in out
+    assert "FDE" not in out and "Forward-deployed roles" not in out
+    # the scan ranks by the survey's titles, in its order
+    assert {p.titles for p in scanner.prefs} == {("Financial Analyst", "Budget Analyst")}
+
+
+def test_scan_summary_without_a_survey_still_names_fde(project, capsys):
+    assert run(project, "scan", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "1 matches (1 FDE)" in out and "\nForward-deployed roles:\n  Zeta:" in out
 
 
 def test_a_survey_with_no_titles_yet_scans_for_the_ai_ml_roles(project, scanner, capsys):
@@ -821,15 +893,45 @@ def test_from_survey_dry_run_writes_nothing(tmp_path, capsys):
     assert not (tmp_path / "prefs.yaml").exists() and not (tmp_path / "applicant.yaml").exists()
 
 
-def test_from_survey_for_an_account_uses_its_own_files(tmp_path, monkeypatch, capsys):
+def survey_account(root, email):
+    """A ui account under root's profiles folder with the survey answered."""
     from job_pipeline import accounts, onboarding
 
-    monkeypatch.setattr(cli, "ROOT", tmp_path)
-    paths = accounts.own_paths(onboarding.profiles_folder(tmp_path), {"email": "ada@example.com"})
+    paths = accounts.own_paths(onboarding.profiles_folder(root), {"email": email})
     survey_in(paths.onboarding)
-    assert cli.main(["prefs", "from-survey", "--email", "Ada@Example.com"]) == 0
+    return paths
+
+
+@pytest.mark.parametrize("flag", ["--account", "--email"])  # --email: the older spelling
+def test_from_survey_for_an_account_uses_its_own_files(tmp_path, monkeypatch, capsys, flag):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    paths = survey_account(tmp_path, "ada@example.com")
+    assert cli.main(["prefs", "from-survey", flag, "Ada@Example.com"]) == 0
     assert load_prefs(paths.prefs).home == "Boston, MA"
     assert paths.applicant.exists()
+    assert "ada@example.com" in (paths.folder / "account.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("flag", ["--account", "--email"])
+def test_from_survey_refuses_an_unknown_account_and_makes_nothing(
+    tmp_path, monkeypatch, capsys, flag
+):
+    from job_pipeline import onboarding
+
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    assert cli.main(["prefs", "from-survey", flag, "nobody@example.com"]) == 2
+    assert "error: No account for nobody@example.com" in capsys.readouterr().out
+    assert not onboarding.profiles_folder(tmp_path).exists()
+
+
+@pytest.mark.parametrize("other", ["--prefs", "--applicant"])
+def test_from_survey_for_an_account_refuses_other_files(tmp_path, monkeypatch, capsys, other):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    paths = survey_account(tmp_path, "ada@example.com")
+    given = str(tmp_path / "elsewhere.yaml")
+    assert cli.main(["prefs", "from-survey", "--account", "ada@example.com", other, given]) == 2
+    assert "--account uses the account's own" in capsys.readouterr().out
+    assert not (tmp_path / "elsewhere.yaml").exists() and not paths.prefs.exists()
 
 
 def test_from_survey_without_answers_says_so(tmp_path, capsys):
@@ -2409,3 +2511,45 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
     assert "0 new jobs, 1 removed job left out" in out
     with JobDB(db_path) as db:
         assert all(r["company"] != "Acme" for r in db.list())
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    """A prompt library holding exact copies of every bundled prompt (none adapted)."""
+    from job_pipeline import prompts
+
+    folder = tmp_path / "library"
+    folder.mkdir()
+    for prompt in prompts.bundled_prompts().values():
+        (folder / prompt.path.name).write_bytes(prompt.path.read_bytes())
+    monkeypatch.setattr(prompts, "ADAPTED", {})
+    return folder
+
+
+def test_check_prompts_needs_a_prompts_folder(capsys):
+    assert cli.main(["check-prompts"]) == 2
+    assert (
+        "no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)" in capsys.readouterr().out
+    )
+
+
+def test_check_prompts_passes_when_every_copy_matches(library, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_PIPELINE_PROMPTS_DIR", str(library))
+    assert cli.main(["check-prompts"]) == 0
+    out = capsys.readouterr().out
+    assert "  same            profile-resume" in out
+    assert f"5 bundled prompts against {library}: 5 the same, 0 out of step" in out
+
+
+def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
+    edited = library / "resume-bullets.md"
+    edited.write_text(edited.read_text(encoding="utf-8") + "\nOne more rule.\n", "utf-8")
+    assert cli.main(["check-prompts", "--prompts-dir", str(library)]) == 1
+    out = capsys.readouterr().out
+    assert "  differs         resume-bullets: " in out and str(edited) in out
+    assert "+One more rule." not in out  # the diff only on request
+    assert "4 the same, 1 out of step" in out
+    assert cli.main(["check-prompts", "--prompts-dir", str(library), "--diff"]) == 1
+    assert "+One more rule." in capsys.readouterr().out
+    assert cli.main(["check-prompts", "--prompts-dir", str(tmp_path / "nope")]) == 2
+    assert "doesn't exist" in capsys.readouterr().out
