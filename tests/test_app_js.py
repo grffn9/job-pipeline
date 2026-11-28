@@ -369,6 +369,21 @@ def test_a_built_packet_opens_for_review_over_the_page():
     assert "https://acme.example/jobs/12" in shown["links"]
 
 
+def test_the_review_says_when_it_left_out_a_stored_link_that_is_not_a_web_page():
+    out = review_views()
+    out["/api/review/12"] = REVIEW | {"url": "", "skipped": "https://[bad"}
+    shown = run_page(out, actions=[{"click": "review", "id": 12}])
+    note = [t for t in shown["text"] if "https://[bad" in t]
+    assert note == ["This job's stored link isn't a web page, so it can't open: https://[bad"]
+    assert "https://[bad" not in shown["links"]
+
+
+def test_the_review_says_nothing_about_a_link_it_opens():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert not [t for t in shown["text"] if "isn't a web page" in t]
+    assert "https://acme.example/jobs/12" in shown["links"]
+
+
 def test_the_review_shows_each_piece_in_turn():
     shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert "Dear Acme," in shown["text"] and "Jane Doe" not in shown["text"]
@@ -1658,6 +1673,44 @@ def test_right_clicking_a_header_opens_its_column_menu():
     assert shown["columnMenu"]["off"] == []
 
 
+@pytest.mark.parametrize(
+    "press", [{"hit": "F10", "shift": True}, {"hit": "ContextMenu"}], ids=["shift-f10", "menu-key"]
+)
+def test_the_menu_keys_on_a_header_open_its_column_menu_on_the_first_item(press):
+    shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["prevented"] is True  # not the browser's own menu
+    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right"]
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_other_keys_on_a_header_leave_the_column_menu_shut():
+    for press in [{"hit": "F10"}, {"hit": "Enter"}, {"hit": "a", "shift": True}]:
+        shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+        assert shown["columnMenu"]["open"] is False, press
+
+
+def test_the_browsers_own_contextmenu_after_the_key_doesnt_open_the_menu_again():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "F10", "shift": True}, "focused-contextmenu"],
+    )
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["opens"] == 1
+    assert shown["columnMenu"]["prevented"] is True
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_escape_puts_the_keyboard_back_on_the_header_the_menu_key_opened_it_from():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "ContextMenu"}, {"columnKey": "Escape"}],
+    )
+    assert shown["columnMenu"]["open"] is False
+    assert shown["columnMenu"]["focused"] == ""  # the sort button: no role
+    assert shown["focusedSort"] == "title"
+
+
 def test_hide_in_the_column_menu_drops_the_column_and_remembers_it():
     shown = run_page(
         four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Hide Position"}]
@@ -2089,6 +2142,84 @@ def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
     assert shown["orderReset"] is False
 
 
+# --- the signal columns: Benefits and Growth (0-N scores) and Culture (a labelled score) ---
+
+SIGNAL_COLUMNS = [
+    {"key": "company", "label": "Company"},
+    {"key": "title", "label": "Position"},
+    {"key": "benefits", "label": "Benefits"},
+    {"key": "growth", "label": "Growth"},
+    {"key": "culture", "label": "Culture"},
+]
+
+
+def signal_views(jobs: list[dict]) -> dict:
+    return views(jobs) | {"/api/jobs": jobs_view(jobs, columns=SIGNAL_COLUMNS)}
+
+
+def column(shown: dict, key: str) -> list[str]:
+    """That column's cell text in each row, top to bottom."""
+    return [shown["cells"][str(id_)][key] for id_ in shown["rows"]]
+
+
+@pytest.mark.parametrize("key", ["benefits", "growth"])
+def test_a_score_cell_holds_its_number_and_is_blank_without_a_signal(key):
+    scores = {1: 3, 2: 1, 3: 0, 4: None}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(5)]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, key) == ["3", "1", "", "", ""]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_sorting_by_a_score_orders_it_numerically_with_no_signal_last(key, label):
+    # Rank order puts the no-signal rows (0, null, missing) among the scored ones.
+    scores = {1: None, 2: 2, 3: 0, 4: 4, 5: 1}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(6)]
+    up = run_page(signal_views(jobs), actions=[{"sort": label}])
+    assert up["rows"] == [5, 2, 4, 1, 3, 6]
+    down = run_page(signal_views(jobs), actions=[{"sort": label}, {"sort": label}])
+    assert down["rows"] == [4, 2, 5, 1, 3, 6]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_no_signal_rows_sort_where_blank_text_cells_do(key, label):
+    # The same rows once with a missing score and once with a blank company name.
+    filled = [1, 3, 4]
+    scored = [job(i, **({key: i} if i in filled else {})) for i in range(1, 6)]
+    named = [job(i, company=f"Co {i}" if i in filled else "") for i in range(1, 6)]
+    for clicks in (1, 2):
+        by_score = run_page(signal_views(scored), actions=[{"sort": label}] * clicks)
+        by_name = run_page(signal_views(named), actions=[{"sort": "Company"}] * clicks)
+        assert by_score["rows"] == by_name["rows"]
+        assert by_score["rows"][-2:] == [2, 5]
+
+
+def test_a_culture_cell_shows_its_label_and_is_blank_without_a_signal():
+    jobs = [
+        job(1, culture="good signs", culture_sort=3),
+        job(2, culture="", culture_sort=None),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4),
+    ]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, "culture") == ["good signs", "", "warning signs", ""]
+
+
+def test_sorting_by_culture_follows_its_score_not_its_label_with_no_signal_last():
+    jobs = [
+        job(1, culture="", culture_sort=None),
+        job(2, culture="good signs", culture_sort=3),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4, culture="ordinary", culture_sort=2),
+        job(5),
+    ]
+    up = run_page(signal_views(jobs), actions=[{"sort": "Culture"}])
+    assert up["rows"] == [3, 4, 2, 1, 5]  # warning signs, ordinary, good signs: not A to Z
+    assert column(up, "culture") == ["warning signs", "ordinary", "good signs", "", ""]
+    down = run_page(signal_views(jobs), actions=[{"sort": "Culture"}, {"sort": "Culture"}])
+    assert down["rows"] == [2, 4, 3, 1, 5]
+
+
 # --- removing a job: the row's Remove button ---
 
 
@@ -2150,3 +2281,154 @@ def test_a_failed_removal_shows_why_and_keeps_the_row():
     )
     assert shown["banner"] == "Couldn't remove #12: No job with id 12"
     assert shown["rows"] == [12]
+
+
+# --- undoing a removal, the Removed jobs list, and removing ticked rows together ---
+
+
+def restores(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/restore"]
+
+
+def test_the_removal_toast_offers_undo_which_puts_the_job_back():
+    out = remove_views([job(12), job(14)], [job(14)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 0}
+    shown = run_page(
+        out, actions=[{"click": "remove-job", "id": 12}, {"press": "toast-action"}], confirm=True
+    )
+    assert restores(shown) == [{"ids": [12]}]
+    assert shown["rows"] == [12, 14]
+    assert any(t.startswith("Put back #12") for t in shown["text"])
+    assert shown["banner"] == ""
+
+
+def test_the_toast_shows_undo_only_after_a_removal():
+    shown = run_page(remove_views([job(12)], []), actions=[{"click": "remove-job", "id": 12}],
+                     confirm=True)  # fmt: skip
+    assert "Undo" in shown["text"]
+    assert "Undo" not in run_page(views([job(12)]), actions=["apply"], confirm=True)["text"]
+
+
+def test_a_failed_undo_says_so():
+    shown = run_page(
+        remove_views([job(12)], []),
+        failing={"/api/jobs/restore": "No job with id 12"},
+        actions=[{"click": "remove-job", "id": 12}, {"press": "toast-action"}],
+        confirm=True,
+    )
+    assert shown["banner"] == "Couldn't put back #12: No job with id 12"
+
+
+def removed_views(jobs: list[dict], gone: list[dict]) -> dict:
+    out = views(jobs)
+    out["/api/jobs"] = jobs_view(jobs, removed=len(gone))
+    out["/api/jobs/removed"] = {"jobs": gone}
+    return out
+
+
+def gone(id_: int, **extra) -> dict:
+    return {"id": id_, "company": "Acme", "title": f"ML Engineer {id_}", "status": "new",
+            "url": "", "removed": "2026-11-20"} | extra  # fmt: skip
+
+
+def test_the_removed_jobs_button_says_how_many_and_hides_with_none():
+    assert "Removed jobs (2)" in run_page(removed_views([job(14)], [gone(12), gone(13)]))["text"]
+    assert not any(t.startswith("Removed jobs") for t in run_page(views([job(14)]))["text"])
+
+
+def test_the_removed_jobs_list_shows_each_removed_job_and_restores_one():
+    out = removed_views([job(14)], [gone(12), gone(13, status="applied")])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 1}
+    shown = run_page(out, actions=[{"press": "removed-jobs"}, {"restoreRemoved": 12}])
+    assert "removed-dialog" in shown["opened"]
+    assert "#13 Acme — ML Engineer 13" in shown["text"]
+    assert "applied · removed 2026-11-20" in shown["text"]
+    assert "#12 Acme — ML Engineer 12" not in shown["text"]  # back on the table
+    assert restores(shown) == [{"ids": [12]}]
+    assert shown["rows"] == [12, 14]
+    assert "Removed jobs (1)" in shown["text"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_the_removed_jobs_list_says_when_there_are_none_left():
+    out = removed_views([job(14)], [gone(12)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 0}
+    shown = run_page(out, actions=[{"press": "removed-jobs"}, {"restoreRemoved": 12}])
+    assert any(t.startswith("You haven't removed any jobs") for t in shown["text"])
+
+
+def test_a_failed_removed_jobs_list_shows_why_in_the_dialog():
+    shown = run_page(
+        removed_views([job(14)], [gone(12)]),
+        failing={"/api/jobs/removed": "Database is locked"},
+        actions=[{"press": "removed-jobs"}],
+    )
+    assert shown["banner"] == "Couldn't load your removed jobs: Database is locked"
+    assert shown["bannerIn"] == "removed-dialog"
+
+
+def test_ticked_rows_are_removed_together_after_one_confirm_that_lists_them():
+    out = remove_views([job(12), job(14, status="applied", can_apply=False), job(16)], [job(16)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12, 14], "jobs": [job(12), job(16)]}
+    shown = run_page(
+        out,
+        actions=[
+            {"tick": 12},
+            {"tick": 14},
+            {"press": "remove-selected"},
+            {"press": "toast-action"},
+        ],
+        confirm=True,
+    )
+    (asked,) = shown["confirms"]
+    assert "Remove 2 jobs?" in asked
+    assert "#12 Acme — ML Engineer 12" in asked and "#14 Acme — ML Engineer 14" in asked
+    assert "1 of them you've started on" in asked
+    assert removes(shown) == [{"ids": [12, 14]}]
+    assert restores(shown) == [{"ids": [12, 14]}]
+    assert any(t.startswith("Put back #12, #14") for t in shown["text"])
+
+
+def test_removing_ticked_rows_takes_them_off_the_table():
+    shown = run_page(
+        remove_views([job(12), job(14), job(16)], [job(16)]),
+        actions=[{"tick": 12}, {"tick": 14}, {"press": "remove-selected"}],
+        confirm=True,
+    )
+    assert shown["rows"] == [16]
+    assert any(t.startswith("Removed #12, #14") for t in shown["text"])
+    assert "Remove selected" in shown["text"]  # nothing ticked any more
+
+
+def test_cancelling_the_removal_of_ticked_rows_keeps_them():
+    shown = run_page(
+        remove_views([job(12), job(14)], []),
+        actions=[{"tick": 12}, {"tick": 14}, {"press": "remove-selected"}],
+    )
+    assert len(shown["confirms"]) == 1 and removes(shown) == []
+    assert shown["rows"] == [12, 14]
+    assert "Remove 2 jobs" in shown["text"]
+
+
+def test_a_job_you_cant_apply_to_can_still_be_ticked_to_remove_it():
+    shown = run_page(
+        views([job(14, status="applied", can_apply=False)]),
+        actions=[{"tick": 14}, {"press": "apply-selected"}],
+    )
+    assert "Remove 1 job" in shown["text"]
+    assert "Apply to selected" in shown["text"]  # nothing ticked can be built
+    assert shown["confirms"] == []
+
+
+def test_without_ai_rows_can_still_be_ticked_to_remove_them():
+    out = views([job(12)])
+    out["/api/jobs"] = jobs_view([job(12)], ai=False)
+    shown = run_page(out, actions=[{"tick": 12}])
+    assert "Remove 1 job" in shown["text"]
+
+
+def test_the_jobs_toolbar_has_remove_selected_and_removed_jobs():
+    html = tab_html("jobs")
+    assert 'id="remove-selected"' in html and 'id="removed-jobs"' in html
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="removed-dialog"' in page and 'id="toast-action"' in page

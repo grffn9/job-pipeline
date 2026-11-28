@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 
@@ -14,6 +15,9 @@ BUNDLED = (
     "tailor-resume",
 )
 USED_ONLY = ("resume-bullets",)  # only ever run inside another prompt
+# Your prompt library, read before the autouse fixtures clear the variables: set it to check the
+# bundled prompts against it (`JOB_PIPELINE_PROMPTS_DIR=... uv run pytest tests/test_prompts.py`).
+LIBRARY = prompts.prompts_dir(Path(__file__).resolve().parents[1], os.environ)
 
 
 def write(folder, name, text, bom=False):
@@ -334,3 +338,99 @@ def test_the_profile_resume_prompt_writes_its_bullets_with_resume_bullets():
     text = text.replace("\r\n", "\n")  # a Windows checkout's prompt files can be CRLF
     assert "<job_description>\njob_description.md" in text
     assert "{{" not in text
+
+
+def shipped_from(folder, files):
+    """Bundled prompts read from a folder of their own, so a test controls what ships."""
+    for name, text in files.items():
+        write(folder, name, text)
+    return prompts.scan(folder, bundled=True)
+
+
+def by_name(results):
+    return {r.name: r for r in results}
+
+
+def test_compare_bundled_reports_which_copies_differ_from_your_folder(tmp_path):
+    shipped = shipped_from(
+        tmp_path / "shipped",
+        {"same.md": "---\nname: same\n---\nBody\n", "drift.md": "One\nTwo\nThree\n"},
+    )
+    library = tmp_path / "library"
+    # the same text with a BOM, Windows line endings and no final newline is still the same
+    write(library, "same.md", "---\r\nname: same\r\n---\r\nBody", bom=True)
+    write(library, "drift.md", "One\nTwo, edited\nThree\n")
+    found = by_name(prompts.compare_bundled(library, shipped, adapted={}))
+    assert (found["same"].state, found["same"].ok) == ("same", True)
+    assert found["same"].library == library / "same.md"
+    drift = found["drift"]
+    assert (drift.state, drift.ok, drift.library) == ("differs", False, library / "drift.md")
+    assert "line 2" in drift.detail
+    diff = prompts.bundled_diff(drift)
+    assert "-Two\n" in diff and "+Two, edited\n" in diff
+
+
+def test_compare_bundled_matches_your_prompts_by_name_like_find(tmp_path):
+    text = "---\nname: letter\n---\nBody"
+    shipped = shipped_from(tmp_path / "shipped", {"letter.md": text})
+    library = tmp_path / "library"
+    write(library, "deep/My Letter.md", text)
+    (only,) = prompts.compare_bundled(library, shipped, adapted={})
+    assert (only.name, only.state, only.library) == (
+        "letter",
+        "same",
+        library / "deep/My Letter.md",
+    )
+
+
+def test_compare_bundled_notes_prompts_your_folder_lacks_or_cant_load(tmp_path):
+    shipped = shipped_from(tmp_path / "shipped", {"gone.md": "Body", "broken.md": "Body"})
+    library = tmp_path / "library"
+    write(library, "broken.md", "---\nname: [unclosed\n---\nBody")
+    found = by_name(prompts.compare_bundled(library, shipped, adapted={}))
+    # a folder without the prompt just falls back to the bundled one, so nothing drifts
+    assert (found["gone"].state, found["gone"].ok, found["gone"].library) == (
+        "not in folder",
+        True,
+        None,
+    )
+    assert (found["broken"].state, found["broken"].ok) == ("unreadable", False)
+    assert "broken.md" in found["broken"].detail
+
+
+def test_compare_bundled_checks_an_adaptation_against_the_library_copy_it_came_from(tmp_path):
+    shipped = shipped_from(tmp_path / "shipped", {"tailor.md": "job-pipeline's own version"})
+    library = tmp_path / "library"
+    source = write(library, "tailor.md", "The library's version\n")
+    synced = {"tailor": prompts.text_digest(source)}
+    (adapted,) = prompts.compare_bundled(library, shipped, adapted=synced)
+    assert (adapted.state, adapted.ok) == ("adapted", True)
+    write(library, "tailor.md", "The library's version, edited since\n")
+    (changed,) = prompts.compare_bundled(library, shipped, adapted=synced)
+    assert (changed.state, changed.ok) == ("source changed", False)
+    assert prompts.text_digest(source) in changed.detail  # the digest to record once ported
+    # line endings and a BOM don't count as a change
+    write(library, "tailor.md", "The library's version\r\n", bom=True)
+    assert prompts.compare_bundled(library, shipped, adapted=synced)[0].state == "adapted"
+
+
+def test_compare_bundled_needs_an_existing_folder(tmp_path):
+    with pytest.raises(PromptError, match="doesn't exist"):
+        prompts.compare_bundled(tmp_path / "nope")
+
+
+def test_every_adapted_prompt_is_bundled():
+    assert set(prompts.ADAPTED) <= set(prompts.bundled_prompts())
+    assert all(re.fullmatch(r"[0-9a-f]{64}", d) for d in prompts.ADAPTED.values())
+
+
+@pytest.mark.skipif(
+    LIBRARY is None, reason="no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)"
+)
+def test_bundled_prompts_match_your_prompt_library():
+    out_of_step = [
+        f"{r.name}: {r.state}" + (f" ({r.detail})" if r.detail else "")
+        for r in prompts.compare_bundled(LIBRARY)
+        if not r.ok
+    ]
+    assert not out_of_step, f"bundled prompts out of step with {LIBRARY}: {out_of_step}"
