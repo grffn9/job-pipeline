@@ -1050,8 +1050,11 @@ Changing prefs re-orders `list` and `export` straight away, without a rescan. Fi
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
 stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/balance/stability (filling in
 the ones a row
-doesn't have yet; culture, mission and the employer's job security only with the AI on, and a
-mission rating already stored isn't redone after you change `mission`).
+doesn't have yet; culture, mission and the employer's job security only with the AI on). After
+you change `mission`, it also rates stored jobs again against the new causes: each rating
+remembers the causes it was judged against (spacing and case aside), so one against the same
+causes is kept. Clearing `mission` leaves stored ratings as they are, and a rating you
+corrected, or one on a job you have started on, is never replaced.
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
@@ -1081,6 +1084,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
+| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so a rescan after they change rates the job again |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
