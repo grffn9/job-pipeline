@@ -643,7 +643,21 @@ def test_an_answered_run_takes_a_slot_behind_runs_already_waiting_for_one(tmp_pa
 
 
 def slot_file(folder):
-    return json.loads((folder / "slot.json").read_text(encoding="utf-8"))
+    """slot.json as last written. On Windows a read that lands while _Lent's threads replace
+    the file is refused for a moment (PermissionError), so that read is tried again."""
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            return json.loads((folder / "slot.json").read_text(encoding="utf-8"))
+        except PermissionError:
+            assert time.monotonic() < deadline, "slot.json stayed locked"
+            time.sleep(0.01)
+
+
+def queued(slots):
+    """How many acquires are waiting their turn for one of slots."""
+    with slots._lock:
+        return len(slots._waiting)
 
 
 def test_a_lent_slot_beats_until_the_run_ends(tmp_path):
@@ -662,20 +676,23 @@ def test_a_run_queued_for_a_busy_slot_keeps_beating_and_its_grant_survives_the_b
     slots = ui.Slots(1)
     slots.acquire()  # the run's own
     lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.01)
-    progress._write(tmp_path / progress.STATUS, {"state": "waiting", "ask": 1})
-    wait_for(lambda: not lent.held)
-    slots.acquire()  # another run takes the slot the waiting run gave back
-    progress._write(tmp_path / progress.STATUS, {"state": "slot", "ask": 1})
-    time.sleep(0.1)  # queued behind the other run: acquire is blocking
-    first = slot_file(tmp_path)
-    assert first["grant"] == 0
-    wait_for(lambda: slot_file(tmp_path)["beat"] >= first["beat"] + 3)
-    slots.release()  # the other run ended
-    wait_for(lambda: slot_file(tmp_path)["grant"] == 1)
-    after = slot_file(tmp_path)["beat"]
-    wait_for(lambda: slot_file(tmp_path)["beat"] > after)
-    assert slot_file(tmp_path)["grant"] == 1
-    lent.end()
+    try:
+        progress._write(tmp_path / progress.STATUS, {"state": "waiting", "ask": 1})
+        wait_for(lambda: not lent.held)
+        slots.acquire()  # another run takes the slot the waiting run gave back
+        progress._write(tmp_path / progress.STATUS, {"state": "slot", "ask": 1})
+        wait_for(lambda: queued(slots) == 1)  # queued behind the other run: acquire blocks
+        first = slot_file(tmp_path)
+        assert first["grant"] == 0
+        wait_for(lambda: slot_file(tmp_path)["beat"] >= first["beat"] + 3)
+        assert queued(slots) == 1 and slot_file(tmp_path)["grant"] == 0  # beat while queued
+        slots.release()  # the other run ended
+        wait_for(lambda: slot_file(tmp_path)["grant"] == 1)
+        after = slot_file(tmp_path)["beat"]
+        wait_for(lambda: slot_file(tmp_path)["beat"] > after)
+        assert slot_file(tmp_path)["grant"] == 1
+    finally:
+        lent.end()
 
 
 def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_stops(tmp_path):
