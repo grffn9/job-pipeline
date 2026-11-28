@@ -1089,6 +1089,39 @@ dialog::backdrop {
   font-weight: 400;
 }
 
+/* --- Apply and Rebuild: the jobs and this run's options --- */
+
+.apply-form {
+  display: grid;
+  gap: 12px;
+  padding: 22px;
+}
+
+.apply-form h2,
+.apply-form p {
+  margin: 0;
+}
+
+.apply-jobs {
+  margin: 0;
+  padding-left: 20px;
+  max-height: 30vh;
+  overflow: auto;
+}
+
+.apply-options {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.apply-options .toggle {
+  white-space: normal;
+}
+
 /* --- a run's questions --- */
 
 .questions {
