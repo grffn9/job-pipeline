@@ -1651,60 +1651,96 @@ def cmd_models(args) -> int:
     return 0
 
 
+TOKEN_ACCOUNT_HELP = (
+    "instead of EMAIL: the common name of the Cloudflare Access service token whose account "
+    "this is, exactly as Access gives it"
+)
+ACCOUNT_NAME_HELP = (
+    "give the account's sign-in email, or --token NAME for a service token's account"
+)
+
+
+def _named_account(args) -> dict[str, str] | None:
+    """The signed-in identity an account command names: EMAIL, else --token's service token
+    common name (kept as typed: Access compares it exactly). None, with the error printed, for
+    neither, both, or an EMAIL that isn't one."""
+    email = (args.email or "").strip().lower()
+    token = args.token.strip() if args.token is not None else None
+    if args.email is not None and token is not None:
+        _print(f"error: give EMAIL or --token, not both: {ACCOUNT_NAME_HELP}")
+        return None
+    if token is not None:
+        if not token:
+            _print(f"error: --token needs the service token's common name: {ACCOUNT_NAME_HELP}")
+            return None
+        return {"common_name": token}
+    if "@" not in email:
+        what = f"{args.email!r} isn't an email" if args.email is not None else "no account given"
+        _print(f"error: {what}: {ACCOUNT_NAME_HELP}")
+        return None
+    return {"email": email}
+
+
 def cmd_import_account(args) -> int:
     """Copy this setup's job database, packets and prefs into one ui account, once."""
-    email = args.email.strip().lower()
-    if "@" not in email:
-        _print(f"error: {args.email!r} isn't an email: give the account's sign-in email")
+    user = _named_account(args)
+    if user is None:
         return 2
-    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
+    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), user)
+    name = paths.identity
     prefs, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
     try:
         copied = accounts.import_files(paths, _db_path(args), apply.applications_root(ROOT), prefs)
     except accounts.AccountError as e:
         _print(f"error: {e}")
         return 1
-    _print(f"Copied into {email}'s account ({paths.folder}): {', '.join(copied)}.")
+    _print(f"Copied into {name}'s account ({paths.folder}): {', '.join(copied)}.")
     _print("The originals are untouched; delete them once the account looks right.")
     return 0
 
 
 def cmd_remove_account(args) -> int:
     """Delete the folder of a ui account that may no longer sign in, once confirmed; never the
-    owner's own."""
-    email = args.email.strip().lower()
-    if "@" not in email:
-        _print(f"error: {args.email!r} isn't an email: give the account's sign-in email")
+    owner's own. A service token's account (--token) is never the owner's, so it needs no
+    OWNER_EMAIL; it is refused while ALLOWED_SERVICE_TOKENS still lists the token."""
+    user = _named_account(args)
+    if user is None:
         return 2
-    owner = accounts.owner()
-    if owner is None:
+    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), user)
+    name = paths.identity  # the email, or the token's name
+    if "email" in user:
+        owner = accounts.owner()
+        if owner is None:
+            _print(
+                f"error: set {accounts.OWNER_VAR} in .env to your own sign-in email first, so "
+                "your own account can't be removed by mistake"
+            )
+            return 2
+        if name == owner:
+            _print(f"error: {name} is your own account ({accounts.OWNER_VAR}); it is never removed")
+            return 1
+        still, listed_in = accounts.may_sign_in(name), accounts.SIGN_IN_VAR
+    else:
+        still, listed_in = accounts.token_may_sign_in(name), accounts.TOKEN_SIGN_IN_VAR
+    if still:
         _print(
-            f"error: set {accounts.OWNER_VAR} in .env to your own sign-in email first, so your "
-            "own account can't be removed by mistake"
-        )
-        return 2
-    if email == owner:
-        _print(f"error: {email} is your own account ({accounts.OWNER_VAR}); it is never removed")
-        return 1
-    if accounts.may_sign_in(email):
-        _print(
-            f"error: {email} is still in {accounts.SIGN_IN_VAR}: take it out there and from the "
-            "Access policy, restart the app, then remove the account"
+            f"error: {name} is still in {listed_in}: take it out there and from the Access "
+            "policy, restart the app, then remove the account"
         )
         return 1
-    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
     if not paths.folder.is_dir():
-        _print(f"error: {email} has no account folder at {paths.folder}")
+        _print(f"error: {name} has no account folder at {paths.folder}")
         return 1
     held = accounts.contents(paths)
-    _print(f"{email}'s account folder: {paths.folder}")
+    _print(f"{name}'s account folder: {paths.folder}")
     _print(f"It holds: {', '.join(held) if held else 'no jobs, packets or survey answers'}.")
     if not args.yes:
         try:
-            typed = input(f"This can't be undone. Type {email} to delete it: ")
+            typed = input(f"This can't be undone. Type {name} to delete it: ")
         except EOFError:
             typed = ""
-        if typed.strip().lower() != email:
+        typed = typed.strip()
+        if (typed.lower() if "email" in user else typed) != name:
             _print("Nothing was deleted.")
             return 1
     try:
@@ -1712,7 +1748,7 @@ def cmd_remove_account(args) -> int:
     except accounts.AccountError as e:
         _print(f"error: {e}")
         return 1
-    _print(f"Deleted {email}'s account and all of its files.")
+    _print(f"Deleted {name}'s account and all of its files.")
     return 0
 
 
@@ -2212,11 +2248,12 @@ def build_parser() -> argparse.ArgumentParser:
         "import-account",
         help="copy this setup's job database, packets and prefs into one ui account",
         description="Copy the job database (--db), the applications folder and the prefs file "
-        "into the `job-pipeline ui` account that signs in with EMAIL, so it starts with them. "
-        "Run it once, before that account has jobs or packets of its own; the originals are "
-        "left as they are.",
+        "into the `job-pipeline ui` account that signs in with EMAIL (or the service token "
+        "--token names), so it starts with them. Run it once, before that account has jobs or "
+        "packets of its own; the originals are left as they are.",
     )
-    ia.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
+    ia.add_argument("email", metavar="EMAIL", nargs="?", help="the account's sign-in email")
+    ia.add_argument("--token", metavar="NAME", help=TOKEN_ACCOUNT_HELP)
     ia.add_argument("--db", help=DB_HELP)
     ia.add_argument("--prefs", help=PREFS_HELP)
     ia.set_defaults(func=cmd_import_account)
@@ -2226,10 +2263,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="delete the files of a ui account that may no longer sign in",
         description="Delete the `job-pipeline ui` account that signed in with EMAIL: its whole "
         "folder, with its job database, prefs, survey answers and uploads, packets and run "
-        "logs. Run it after taking EMAIL out of ALLOWED_EMAILS. It asks you to type the email "
-        "again, and never removes OWNER_EMAIL's own account.",
+        "logs. Run it after taking EMAIL out of ALLOWED_EMAILS (or, with --token, the "
+        "service token out of ALLOWED_SERVICE_TOKENS). It asks you to type the email (or token "
+        "name) again, and never removes OWNER_EMAIL's own account.",
     )
-    ra.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
+    ra.add_argument("email", metavar="EMAIL", nargs="?", help="the account's sign-in email")
+    ra.add_argument("--token", metavar="NAME", help=TOKEN_ACCOUNT_HELP)
     ra.add_argument("--yes", action="store_true", help="don't ask to confirm")
     ra.set_defaults(func=cmd_remove_account)
 
