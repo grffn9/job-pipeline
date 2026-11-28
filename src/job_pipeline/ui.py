@@ -24,7 +24,7 @@ import threading
 import time
 import zipfile
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -55,7 +55,16 @@ from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
 from .company_book import CompanyBook
-from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase, norm
+from .db import (
+    EDITABLE,
+    MANUAL_SOURCE,
+    DBError,
+    JobDB,
+    JobNotFound,
+    NoDatabase,
+    norm,
+    removed_message,
+)
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
@@ -335,22 +344,32 @@ def _packet_folders(applications: Path) -> list[Path]:
     return [f for f in folders if f.is_dir() and not f.is_symlink() and not f.name.startswith(".")]
 
 
-def has_account_data(rows: list[dict], survey_folder: Path, applications: Path) -> bool:
-    """Whether account_archive would hold anything of the account's own: a job, a saved
-    survey file or a packet file. A new account has nothing to download yet."""
+def has_account_data(
+    rows: list[dict], survey_folder: Path, applications: Path, removed: Sequence[dict] = ()
+) -> bool:
+    """Whether account_archive would hold anything of the account's own: a job (one it
+    removed counts too), a saved survey file or a packet file. A new account has nothing to
+    download yet."""
     return (
         bool(rows)
+        or bool(removed)
         or bool(own_files(survey_folder))
         or any(own_files(folder) for folder in _packet_folders(applications))
     )
 
 
 def account_archive(
-    rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path, out: BinaryIO
+    rows: list[dict],
+    prefs: Prefs,
+    survey_folder: Path,
+    applications: Path,
+    out: BinaryIO,
+    removed: Sequence[dict] = (),
 ) -> None:
     """Write to out a zip of one account's data: jobs.xlsx (its jobs in the order it dragged
-    them into, else best first, as `export` writes them), survey/ (its answers.json and uploads)
-    and packets/<folder>/ (each packet's files). out is a file, so an account with many packets
+    them into, else best first, as `export` writes them), removed-jobs.xlsx (the jobs it
+    removed, best first, when there are any), survey/ (its answers.json and uploads) and
+    packets/<folder>/ (each packet's files). out is a file, so an account with many packets
     isn't held in memory."""
     with (
         tempfile.TemporaryDirectory() as tmp,
@@ -359,6 +378,10 @@ def account_archive(
         sheet = Path(tmp) / "jobs.xlsx"
         xlsx_io.export(rank.in_your_order(rank.rank_rows(rows, prefs)), sheet, prefs)
         zf.write(sheet, "jobs.xlsx")
+        if removed:
+            sheet = Path(tmp) / "removed-jobs.xlsx"
+            xlsx_io.export(rank.rank_rows(list(removed), prefs), sheet, prefs)
+            zf.write(sheet, "removed-jobs.xlsx")
         for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")
         for folder in _packet_folders(applications):
@@ -1961,7 +1984,10 @@ class Handler(BaseHTTPRequestHandler):
         self._need_ai("Building an application packet")
         with ws.open_db() as db:
             for job_id in ids:
-                status = self._row(db, job_id)["status"]
+                row = self._row(db, job_id)
+                status = row["status"]
+                if row["removed"]:
+                    raise _Refused(HTTPStatus.CONFLICT, removed_message(job_id))
                 if status != "new":
                     raise _Refused(
                         HTTPStatus.CONFLICT,
@@ -2228,16 +2254,18 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         try:
             with ws.open_db() as db:
-                rows = db.list()
+                rows, removed = db.list(), db.list(removed=True)
         except NoDatabase:
-            rows = []
-        if not has_account_data(rows, ws.onboarding.folder, ws.applications):
+            rows, removed = [], []
+        if not has_account_data(rows, ws.onboarding.folder, ws.applications, removed):
             raise _Refused(HTTPStatus.NOT_FOUND, NOTHING_TO_DOWNLOAD)
         name = f"job-pipeline-data-{date.today().isoformat()}.zip"
         # Built in a temporary file, not in memory; it goes when this block ends, even when
         # the browser hangs up partway through the download.
         with tempfile.TemporaryFile() as archive:
-            account_archive(rows, self._prefs(), ws.onboarding.folder, ws.applications, archive)
+            account_archive(
+                rows, self._prefs(), ws.onboarding.folder, ws.applications, archive, removed
+            )
             self._send_file(
                 archive, "application/zip", disposition=f'attachment; filename="{name}"'
             )
