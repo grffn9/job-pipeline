@@ -24,3 +24,7 @@ Remaining limits:
 - `apply --fill` and `--agent-fill` drive a browser on the server and are not offered from the page.
   The review's Read it in a browser (`read-form`, opt-in with `JOB_PIPELINE_BROWSER_AGENT`) reads a
   form only, headless, in each account's own browser profile.
+- With the page's own sign-in (`AUTH_PROVIDER=app`), emails are never verified and the server
+  sends no email: invite and reset codes are handed over by the owner, and with `SIGN_UP=open`
+  anyone may create an account under any email that has none yet. Failed sign-ins are limited
+  per email only, not per address, and there is no second factor.

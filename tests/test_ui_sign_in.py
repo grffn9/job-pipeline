@@ -1,0 +1,436 @@
+"""The page's own sign-in on the ui server (App.users, AUTH_PROVIDER=app): the sign-in page is
+the first thing a visitor sees, accounts are made and signed in to there, and the owner
+manages everyone else's from the Account page."""
+
+import http.client
+import json
+import re
+import threading
+from http.cookies import SimpleCookie
+from types import SimpleNamespace
+
+import pytest
+from test_ui import FakeFetch, FakeLaunch
+
+from job_pipeline import accounts, cli, onboarding, ui
+from job_pipeline.auth import users
+from job_pipeline.auth.users import UserStore
+from job_pipeline.db import JobDB
+from job_pipeline.prefs import Prefs
+
+OWNER = "owner@example.com"
+PASSWORD = "correct horse battery"
+
+
+def workspace(tmp_path) -> ui.Workspace:
+    launch = FakeLaunch()
+    db = tmp_path / "jobs.db"
+    return ui.Workspace(
+        open_db=lambda create=False: JobDB(db, create=create),
+        prefs=Prefs,
+        applications=tmp_path / "applications",
+        apply_args=["--db", str(db)],
+        runs=ui.Runs(launch, tmp_path / "logs"),
+        onboarding=onboarding.Onboarding(tmp_path / "onboarding"),
+        pull=onboarding.Pull(FakeFetch()),
+        database=str(db),
+    )
+
+
+def start(app: ui.App) -> tuple[ui.UIServer, int]:
+    server = ui.serve(app, port=0)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    return server, server.server_address[1]
+
+
+@pytest.fixture
+def site(tmp_path):
+    """The server with its own sign-in: the owner may make their account without a code."""
+    store = UserStore(tmp_path / "users.db", owner=OWNER)
+    seen = []
+    spaces = {}
+
+    def workspace_for(user):
+        seen.append(user)
+        email = user["email"]
+        if email not in spaces:
+            spaces[email] = workspace(tmp_path / email)
+        return spaces[email]
+
+    app = ui.App(workspace_for=workspace_for, suggest=lambda *a: [], users=store, local_owner=True)
+    server, port = start(app)
+    yield SimpleNamespace(app=app, port=port, store=store, seen=seen, host=f"127.0.0.1:{port}")
+    server.shutdown()
+    server.server_close()
+
+
+def call(site, method, path, body=None, cookie=None, token=True, host=None):
+    """(status, headers, body as JSON when it is JSON, else text)."""
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=20)
+    sent = {"Host": host or site.host}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        sent["Content-Type"] = "application/json"
+    if method == "POST" and token:
+        sent["X-Job-Pipeline-Token"] = site.app.token
+    if cookie:
+        sent["Cookie"] = f"{users.COOKIE}={cookie}"
+    conn.request(method, path, body=data, headers=sent)
+    resp = conn.getresponse()
+    text = resp.read().decode("utf-8")
+    conn.close()
+    got = {k.lower(): v for k, v in resp.getheaders()}
+    is_json = got.get("content-type", "").startswith("application/json")
+    return resp.status, got, json.loads(text) if is_json and text else text
+
+
+def session_of(headers) -> str:
+    """The session token a Set-Cookie answer gives the browser ("" when it clears it)."""
+    jar = SimpleCookie()
+    jar.load(headers["set-cookie"])
+    return jar[users.COOKIE].value
+
+
+def sign_up_owner(site) -> str:
+    status, headers, data = call(
+        site, "POST", "/api/auth/signup", {"email": OWNER, "name": "Owner", "password": PASSWORD}
+    )
+    assert status == 201, data
+    return session_of(headers)
+
+
+def invited(site, owner: str, email: str) -> str:
+    """Invite email as the owner and make its account with the code; its session token."""
+    status, _, data = call(site, "POST", "/api/users/invite", {"email": email}, cookie=owner)
+    assert status == 200, data
+    status, headers, data = call(
+        site,
+        "POST",
+        "/api/auth/signup",
+        {"email": email, "name": "Pat", "password": PASSWORD, "code": data["code"]},
+    )
+    assert status == 201, data
+    return session_of(headers)
+
+
+# --- the first thing a visitor sees ---
+
+
+def test_a_signed_out_visitor_is_sent_to_the_sign_in_page(site):
+    status, headers, _ = call(site, "GET", "/")
+    assert status == 303 and headers["location"] == "/signin"
+    status, headers, _ = call(site, "GET", "/account")
+    assert status == 303 and headers["location"] == "/signin"
+    status, _, data = call(site, "GET", "/api/jobs")
+    assert status == 401 and data["error"]
+    assert call(site, "GET", "/api/auth/me")[0] == 401
+    assert site.seen == []  # no account's files were touched
+
+
+def test_the_sign_in_page_is_served_with_its_token_and_locked_down(site):
+    status, headers, page = call(site, "GET", "/signin")
+    assert status == 200 and headers["content-type"].startswith("text/html")
+    assert site.app.token in page and 'src="/signin.js"' in page
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    assert call(site, "GET", "/signin.js")[0] == 200
+    assert call(site, "GET", "/app.css")[0] == 200
+    status, _, data = call(site, "GET", "/api/auth/options")
+    assert status == 200 and data == {"provider": "app", "sign_up": "invite"}
+
+
+def test_another_host_is_refused_before_signing_in(site):
+    assert call(site, "GET", "/signin", host=f"evil.example:{site.port}")[0] == 403
+    body = {"email": OWNER, "password": PASSWORD}
+    assert call(site, "POST", "/api/auth/signin", body, host=f"evil.example:{site.port}")[0] == 403
+
+
+def test_signing_in_and_up_still_needs_the_pages_token(site):
+    body = {"email": OWNER, "name": "Owner", "password": PASSWORD}
+    assert call(site, "POST", "/api/auth/signup", body, token=False)[0] == 403
+    assert call(site, "POST", "/api/auth/signin", body, token=False)[0] == 403
+
+
+# --- making an account, signing out and back in ---
+
+
+def test_the_owner_makes_their_account_and_lands_in_it(site):
+    status, headers, data = call(
+        site, "POST", "/api/auth/signup", {"email": OWNER, "name": "Owner", "password": PASSWORD}
+    )
+    assert status == 201 and data["user"] == {"email": OWNER, "name": "Owner", "owner": True}
+    cookie = headers["set-cookie"]
+    assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Path=/" in cookie
+    assert "Secure" not in cookie  # plain http on this computer
+    token = session_of(headers)
+
+    status, _, me = call(site, "GET", "/api/auth/me", cookie=token)
+    assert status == 200
+    assert me["user"]["email"] == OWNER and me["provider"] == "app" and me["owner"] is True
+    assert site.seen[-1]["email"] == OWNER  # the account's own files
+    assert call(site, "GET", "/", cookie=token)[0] == 200
+    status, headers, _ = call(site, "GET", "/signin", cookie=token)
+    assert status == 303 and headers["location"] == "/"
+    assert call(site, "GET", "/account", cookie=token)[0] == 200
+
+
+def test_signing_out_ends_the_session_and_signing_in_again_starts_one(site):
+    token = sign_up_owner(site)
+    status, headers, _ = call(site, "POST", "/api/auth/signout", {}, cookie=token)
+    assert status == 200 and session_of(headers) == "" and "Max-Age=0" in headers["set-cookie"]
+    assert call(site, "GET", "/api/jobs", cookie=token)[0] == 401
+
+    status, headers, data = call(
+        site, "POST", "/api/auth/signin", {"email": "Owner@Example.com", "password": PASSWORD}
+    )
+    assert status == 200 and data["user"]["email"] == OWNER
+    again = session_of(headers)
+    assert again != token
+    assert call(site, "GET", "/api/auth/me", cookie=again)[0] == 200
+
+
+def test_a_wrong_password_gets_no_session(site):
+    sign_up_owner(site)
+    status, headers, data = call(
+        site, "POST", "/api/auth/signin", {"email": OWNER, "password": "wrong password!"}
+    )
+    assert status == 400 and data["error"] == users.BAD_SIGN_IN
+    assert "set-cookie" not in headers
+
+
+def test_a_made_up_cookie_is_signed_out(site):
+    sign_up_owner(site)
+    assert call(site, "GET", "/api/jobs", cookie="made-up")[0] == 401
+
+
+def test_sign_up_without_an_invite_is_refused(site):
+    body = {"email": "pat@example.com", "name": "Pat", "password": PASSWORD}
+    status, headers, data = call(site, "POST", "/api/auth/signup", body)
+    assert status == 400 and "invite code" in data["error"] and "set-cookie" not in headers
+
+
+def test_changing_the_password_keeps_this_browser_signed_in(site):
+    token = sign_up_owner(site)
+    other = session_of(
+        call(site, "POST", "/api/auth/signin", {"email": OWNER, "password": PASSWORD})[1]
+    )
+    body = {"current": "wrong password!", "password": "a new long password"}
+    status, _, data = call(site, "POST", "/api/auth/password", body, cookie=token)
+    assert status == 400 and "current password" in data["error"]
+    body["current"] = PASSWORD
+    assert call(site, "POST", "/api/auth/password", body, cookie=token)[0] == 200
+    assert call(site, "GET", "/api/auth/me", cookie=token)[0] == 200
+    assert call(site, "GET", "/api/auth/me", cookie=other)[0] == 401
+
+
+def test_the_cookie_is_secure_on_the_public_hostname(tmp_path):
+    store = UserStore(tmp_path / "users.db", owner=OWNER)
+    app = ui.App(
+        workspace_for=lambda user: workspace(tmp_path),
+        suggest=lambda *a: [],
+        users=store,
+        local_owner=True,
+        hostname="jobs.example.com",
+    )
+    server, port = start(app)
+    try:
+        site = SimpleNamespace(app=app, port=port, host="jobs.example.com")
+        body = {"email": OWNER, "name": "Owner", "password": PASSWORD}
+        status, headers, _ = call(site, "POST", "/api/auth/signup", body)
+        assert status == 201 and "Secure" in headers["set-cookie"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_owners_sign_up_needs_its_setup_code_when_not_local(tmp_path):
+    store = UserStore(tmp_path / "users.db", owner=OWNER)
+    app = ui.App(workspace_for=lambda user: workspace(tmp_path), suggest=lambda *a: [], users=store)
+    server, port = start(app)
+    try:
+        site = SimpleNamespace(app=app, port=port, host=f"127.0.0.1:{port}")
+        body = {"email": OWNER, "name": "Owner", "password": PASSWORD}
+        assert call(site, "POST", "/api/auth/signup", body)[0] == 400
+        body["code"] = store.owner_setup_code()
+        assert call(site, "POST", "/api/auth/signup", body)[0] == 201
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --- the owner manages the others ---
+
+
+def test_an_invited_person_makes_an_account_of_their_own(site):
+    owner = sign_up_owner(site)
+    pat = invited(site, owner, "pat@example.com")
+    status, _, me = call(site, "GET", "/api/auth/me", cookie=pat)
+    assert me["user"]["email"] == "pat@example.com" and me["owner"] is False
+    assert site.seen[-1]["email"] == "pat@example.com"
+    assert call(site, "GET", "/api/users", cookie=pat)[0] == 403  # only the owner
+    body = {"email": "x@example.com"}
+    assert call(site, "POST", "/api/users/invite", body, cookie=pat)[0] == 403
+
+
+def test_the_owner_lists_turns_off_resets_and_removes_accounts(site):
+    owner = sign_up_owner(site)
+    pat = invited(site, owner, "pat@example.com")
+    call(site, "POST", "/api/users/invite", {"email": "sam@example.com"}, cookie=owner)
+    status, _, data = call(site, "GET", "/api/users", cookie=owner)
+    assert status == 200
+    assert [u["email"] for u in data["users"]] == [OWNER, "pat@example.com"]
+    assert [i["email"] for i in data["invites"]] == ["sam@example.com"]
+
+    status, _, data = call(
+        site, "POST", "/api/users/cancel-invite", {"email": "sam@example.com"}, cookie=owner
+    )
+    assert status == 200 and data["invites"] == []
+
+    body = {"email": "pat@example.com", "disabled": True}
+    status, _, data = call(site, "POST", "/api/users/disable", body, cookie=owner)
+    assert status == 200 and data["users"][1]["disabled"] is True
+    assert call(site, "GET", "/api/jobs", cookie=pat)[0] == 401  # signed out at once
+    body["disabled"] = False
+    call(site, "POST", "/api/users/disable", body, cookie=owner)
+
+    status, _, data = call(
+        site, "POST", "/api/users/reset", {"email": "pat@example.com"}, cookie=owner
+    )
+    assert status == 200 and data["code"]
+    body = {"email": "pat@example.com", "code": data["code"], "password": "a new long password"}
+    status, headers, data = call(site, "POST", "/api/auth/reset", body)
+    assert status == 200 and data["user"]["email"] == "pat@example.com"
+    assert call(site, "GET", "/api/auth/me", cookie=session_of(headers))[0] == 200
+
+    status, _, data = call(site, "POST", "/api/users/remove", {"email": OWNER}, cookie=owner)
+    assert status == 400 and "owner" in data["error"]
+    status, _, data = call(
+        site, "POST", "/api/users/remove", {"email": "pat@example.com"}, cookie=owner
+    )
+    assert status == 200 and [u["email"] for u in data["users"]] == [OWNER]
+
+
+def test_sign_in_routes_work_before_the_profile_is_set_up(site):
+    owner = sign_up_owner(site)  # a new account: its survey isn't done
+    assert call(site, "GET", "/api/jobs", cookie=owner)[0] == 409
+    assert call(site, "GET", "/api/users", cookie=owner)[0] == 200
+    assert call(site, "GET", "/api/auth/me", cookie=owner)[0] == 200
+
+
+# --- a server that signs in with Cloudflare Access instead ---
+
+
+def test_a_cloudflare_server_has_no_sign_in_page_of_its_own(tmp_path):
+    app = ui.App(workspace_for=lambda user: workspace(tmp_path), suggest=lambda *a: [])
+    server, port = start(app)
+    try:
+        site = SimpleNamespace(app=app, port=port, host=f"127.0.0.1:{port}")
+        status, headers, _ = call(site, "GET", "/signin")
+        assert status == 303 and headers["location"] == "/"
+        body = {"email": OWNER, "password": PASSWORD}
+        assert call(site, "POST", "/api/auth/signin", body)[0] == 404
+        assert call(site, "GET", "/api/users")[0] == 404
+        status, _, me = call(site, "GET", "/api/auth/me")
+        assert status == 200 and me["provider"] == "cloudflare" and me["owner"] is False
+        assert call(site, "GET", "/api/auth/options")[2] == {"provider": "cloudflare"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --- `job-pipeline ui` and `job-pipeline users` ---
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """What `job-pipeline ui` served (test_ui's fake server)."""
+    from test_ui import FakeServer
+
+    seen = []
+    monkeypatch.setattr(
+        ui, "serve", lambda app, port: seen.append(FakeServer(app, port, "")) or seen[-1]
+    )
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: None)
+    return seen
+
+
+def test_ui_signs_in_with_accounts_of_its_own_on_this_computer(served, capsys):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served[0].app
+    assert isinstance(app.users, UserStore)
+    assert app.users.path == cli.ROOT / "profiles" / users.FILE
+    assert app.users.owner == "test@example.com"  # DEV_AUTH_EMAIL stands in for the owner
+    assert app.local_owner is True and app.users.open_sign_up is False
+    out = capsys.readouterr().out
+    assert "Sign-in: accounts of its own" in out and "invite code" in out
+    assert "signin#invite=" not in out  # locally the owner needs no code
+
+
+def test_ui_keeps_cloudflare_access_when_asked(served, monkeypatch):
+    monkeypatch.setenv("AUTH_PROVIDER", "cloudflare")
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert served[0].app.users is None and served[0].app.access is not None
+
+
+def test_a_hosted_server_without_auth_provider_keeps_cloudflare_access(served, monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    assert cli.main(["ui", "--no-browser"]) == 2  # Cloudflare's settings are missing, as before
+    assert served == []
+
+
+def test_a_hosted_server_prints_the_owners_one_time_setup_link(served, monkeypatch, capsys):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("AUTH_PROVIDER", "app")
+    monkeypatch.setenv("OWNER_EMAIL", OWNER)
+    monkeypatch.setenv("SIGN_UP", "open")
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served[0].app
+    assert app.local_owner is False and app.users.open_sign_up is True
+    out = capsys.readouterr().out
+    assert "anyone who can reach this server" in out
+    code = re.search(r"signin#invite=(\S+)", out).group(1)
+    assert app.users.sign_up(OWNER, "Owner", PASSWORD, code=code)["owner"] is True
+
+
+@pytest.mark.parametrize(
+    "env,why",
+    [
+        ({"APP_ENV": "production", "AUTH_PROVIDER": "app"}, "OWNER_EMAIL"),
+        ({"AUTH_PROVIDER": "magic"}, "AUTH_PROVIDER"),
+        ({"SIGN_UP": "maybe"}, "SIGN_UP"),
+    ],
+)
+def test_ui_refuses_a_sign_in_setting_it_cant_use(served, monkeypatch, capsys, env, why):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert cli.main(["ui", "--no-browser"]) == 2
+    assert why in capsys.readouterr().out and served == []
+
+
+def test_users_command_invites_resets_and_lists(capsys):
+    assert cli.main(["users"]) == 0
+    assert "No accounts" in capsys.readouterr().out
+    assert cli.main(["users", "invite", "pat@example.com"]) == 0
+    code = re.search(r"signin#invite=(\S+)", capsys.readouterr().out).group(1)
+    store = UserStore(cli.ROOT / "profiles" / users.FILE, owner="test@example.com")
+    store.sign_up("pat@example.com", "Pat", PASSWORD, code=code)
+    assert cli.main(["users", "reset", "pat@example.com"]) == 0
+    reset = re.search(r"signin#reset=(\S+)", capsys.readouterr().out).group(1)
+    store.reset_password("pat@example.com", reset, "a new long password")
+    assert cli.main(["users", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "pat@example.com" in out and "Pat" in out and "1 account" in out
+    assert cli.main(["users", "reset", "nobody@example.com"]) == 2
+
+
+def test_remove_account_waits_until_the_sign_in_is_off_then_removes_it_too(monkeypatch, capsys):
+    store = UserStore(cli.ROOT / "profiles" / users.FILE, owner="test@example.com")
+    store.sign_up("pat@example.com", "Pat", PASSWORD, code=store.invite("pat@example.com"))
+    paths = accounts.own_paths(cli.ROOT / "profiles", {"email": "pat@example.com"})
+    paths.prepare()
+    assert cli.main(["remove-account", "pat@example.com", "--yes"]) == 1
+    assert "Turn sign-in off" in capsys.readouterr().out and paths.folder.is_dir()
+    store.set_disabled("pat@example.com", True)
+    assert cli.main(["remove-account", "pat@example.com", "--yes"]) == 0
+    assert not paths.folder.exists()
+    assert store.listing()["users"] == []  # it can't be turned back on into an empty folder

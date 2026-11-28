@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="job-pipeline-token" content="{{TOKEN}}">
+  <title>Sign in · job-pipeline</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/signin.js" defer></script>
+</head>
+<body>
+  <main class="auth">
+    <div class="auth-card">
+      <p class="brand">job-pipeline</p>
+      <h1 id="auth-title">Sign in</h1>
+      <p class="muted" id="auth-lead">Welcome back. Sign in to see your jobs.</p>
+      <p class="auth-error" id="auth-error" role="alert" hidden></p>
+
+      <!-- Each form is one mode of the page (signin.js show): sign in, make an account, or
+           set a new password with a reset code. -->
+      <form class="auth-form" id="form-signin" data-mode="signin" novalidate>
+        <label>Email
+          <input type="email" name="email" autocomplete="username" required maxlength="254">
+        </label>
+        <label>Password
+          <input type="password" name="password" autocomplete="current-password" required maxlength="200">
+        </label>
+        <button type="submit" class="primary">Sign in</button>
+      </form>
+
+      <form class="auth-form" id="form-signup" data-mode="signup" novalidate hidden>
+        <label>Your name
+          <input name="name" autocomplete="name" required maxlength="100">
+        </label>
+        <label>Email
+          <input type="email" name="email" autocomplete="username" required maxlength="254">
+        </label>
+        <label>Password
+          <input type="password" name="password" autocomplete="new-password" required
+                 minlength="10" maxlength="200" aria-describedby="signup-password-hint">
+        </label>
+        <p class="muted small" id="signup-password-hint">At least 10 characters.</p>
+        <label>Confirm password
+          <input type="password" name="confirm" autocomplete="new-password" required maxlength="200">
+        </label>
+        <label id="signup-code">Invite code
+          <input name="code" autocomplete="one-time-code" spellcheck="false" maxlength="100"
+                 aria-describedby="signup-code-hint">
+        </label>
+        <p class="muted small" id="signup-code-hint">The code the server's owner sent you. Running it yourself? Leave it empty.</p>
+        <button type="submit" class="primary">Create account</button>
+      </form>
+
+      <form class="auth-form" id="form-reset" data-mode="reset" novalidate hidden>
+        <label>Email
+          <input type="email" name="email" autocomplete="username" required maxlength="254">
+        </label>
+        <label>Reset code
+          <input name="code" autocomplete="one-time-code" spellcheck="false" required maxlength="100">
+        </label>
+        <label>New password
+          <input type="password" name="password" autocomplete="new-password" required
+                 minlength="10" maxlength="200">
+        </label>
+        <label>Confirm new password
+          <input type="password" name="confirm" autocomplete="new-password" required maxlength="200">
+        </label>
+        <button type="submit" class="primary">Set password and sign in</button>
+      </form>
+
+      <nav class="auth-switch" aria-label="Other ways in">
+        <p data-show="signin">New here? <a href="#signup" data-go="signup">Create an account</a></p>
+        <p data-show="signin">Forgot your password? <a href="#reset" data-go="reset">Use a reset code</a>
+          <span class="muted small">(the server's owner can give you one)</span></p>
+        <p data-show="signup reset" hidden>Have an account? <a href="#signin" data-go="signin">Sign in</a></p>
+      </nav>
+    </div>
+  </main>
+</body>
+</html>

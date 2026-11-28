@@ -47,6 +47,9 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_SECRET_KEY",
         "JOB_PIPELINE_OWN_AI_KEY",
         "JOB_PIPELINE_OWN_AI_CAP",
+        "AUTH_PROVIDER",
+        "SIGN_UP",
+        "OWNER_EMAIL",
     ):
         monkeypatch.delenv(var, raising=False)
     return root

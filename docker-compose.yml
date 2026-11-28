@@ -6,6 +6,10 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: ${APP_PORT:-8737}
       APP_HOSTNAME: ${APP_HOSTNAME:-jobs.example.com}
+      # Who signs people in: cloudflare (Cloudflare Access) or app (the page's own accounts,
+      # see docs/DEPLOY.md), and with app whether anyone may sign up (open) or only invitees.
+      AUTH_PROVIDER: ${AUTH_PROVIDER:-cloudflare}
+      SIGN_UP: ${SIGN_UP:-invite}
       CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN}
       CF_ACCESS_AUD: ${CF_ACCESS_AUD}
       ALLOWED_EMAILS: ${ALLOWED_EMAILS}

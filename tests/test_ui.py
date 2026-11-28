@@ -4398,7 +4398,10 @@ class FakeServer:
 
 @pytest.fixture
 def served(monkeypatch):
-    """What `job-pipeline ui` served, and the pages it opened in the browser."""
+    """What `job-pipeline ui` served, and the pages it opened in the browser. It signs in with
+    Cloudflare Access's development bypass (the conftest's DEV_AUTH_EMAIL), so requests to it
+    need no session; test_ui_sign_in.py tests the page's own sign-in."""
+    monkeypatch.setenv("AUTH_PROVIDER", "cloudflare")
     seen = SimpleNamespace(servers=[], browser=[])
 
     def fake_serve(app, port, host="127.0.0.1"):
