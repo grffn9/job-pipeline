@@ -718,6 +718,101 @@ def test_an_add_the_server_refuses_says_why():
     assert "Couldn't ask for that: the packet already has a cover letter" in shown["text"]
 
 
+FOUND = {
+    "read": True,
+    "materials": ["Resume", "Cover Letter (optional)"],
+    "missing": [
+        {"piece": "letter", "label": "Cover letter",
+         "why": "The form asks for a cover letter (optional)", "details": "Address it to Dana."},
+        {"piece": "answers", "label": "Essay answers", "why": "The form asks 1 essay question",
+         "details": "Why Acme?\nIn 200 words or fewer."},
+    ],
+    "rule": "",
+    "message": "The form asks for what's picked below: check it, then have the AI write it.",
+    "addable": RESUME_ONLY["addable"],
+}  # fmt: skip
+
+
+def check_views(found=None, review=None):
+    out = add_views(review=review)
+    out["/api/review/form"] = FOUND if found is None else found
+    return out
+
+
+def test_checking_the_form_again_marks_and_fills_in_what_it_asks_for():
+    shown = run_page(check_views(), actions=[{"click": "review", "id": 12}, "check-form"])
+    assert [c["body"] for c in shown["calls"] if c["path"] == "/api/review/form"] == [{"id": 12}]
+    add = shown["reviewAdd"]
+    assert add["check"] == {"text": "Check the form again", "disabled": False}
+    assert add["suggested"] == ["letter", "answers"] and add["picked"] == "letter"
+    assert add["details"] == "Address it to Dana."
+    assert "The form asks for a cover letter (optional)" in add["found"]
+    assert "The form asks 1 essay question" in add["found"]
+    assert "The form asks for what's picked below" in add["found"]
+
+
+def test_picking_another_suggested_piece_fills_in_its_essay_questions():
+    shown = run_page(
+        check_views(), actions=[{"click": "review", "id": 12}, "check-form", {"pickAdd": "answers"}]
+    )
+    assert shown["reviewAdd"]["details"] == "Why Acme?\nIn 200 words or fewer."
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+
+
+def test_the_filled_in_questions_are_sent_as_the_person_leaves_them():
+    shown = run_page(
+        check_views(),
+        actions=[
+            {"click": "review", "id": 12}, "check-form", {"add": "answers", "keep": True},
+        ],
+    )  # fmt: skip
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "answers", "details": "Why Acme?\nIn 200 words or fewer."}]
+
+
+def test_what_the_person_typed_is_never_replaced_by_a_suggestion():
+    page = check_views()
+    actions = [{"click": "review", "id": 12}, {"pickAdd": "answers"}]
+    shown = run_page(page, actions=[*actions, "check-form"])
+    assert shown["reviewAdd"]["picked"] == "letter"  # nothing typed yet: the first suggestion
+    typed = {"type": "review-add-details", "text": "My own questions"}
+    shown = run_page(page, actions=[*actions, typed, "check-form", {"pickAdd": "letter"}])
+    assert shown["reviewAdd"]["details"] == "My own questions"
+
+
+def test_a_form_that_cant_be_read_says_so_and_the_add_still_works():
+    unread = {"read": False, "materials": [], "missing": [], "rule": "",
+              "message": "Couldn't read the application form from the job's board.",
+              "addable": RESUME_ONLY["addable"]}  # fmt: skip
+    shown = run_page(
+        check_views(found=unread),
+        actions=[{"click": "review", "id": 12}, "check-form", {"add": "letter"}],
+    )
+    assert shown["reviewAdd"]["found"] == "Couldn't read the application form from the job's board."
+    assert shown["reviewAdd"]["suggested"] == []
+    assert [c["body"]["piece"] for c in shown["calls"] if c["path"] == "/api/review/add"] == [
+        "letter"
+    ]
+
+
+def test_a_check_the_server_refuses_says_why():
+    shown = run_page(
+        check_views(),
+        failing={"/api/review/form": "#12 has no packet folder"},
+        actions=[{"click": "review", "id": 12}, "check-form"],
+    )
+    assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
+
+
+def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
+    ruled = {**FOUND, "missing": FOUND["missing"][:1], "rule": "Do not use AI.",
+             "addable": RESUME_ONLY["addable"][:1]}  # fmt: skip
+    shown = run_page(
+        check_views(found=ruled), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["options"] == ["letter"]
+
+
 def added_views(result: dict, state: str = "done") -> dict:
     """The review of a resume-only packet: an add queued, then running, then ended."""
     before = run(2, [12], "running", what="revise", job=12, step="Writing your cover letter")

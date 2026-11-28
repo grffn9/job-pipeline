@@ -334,8 +334,12 @@ only a resume), **Found another application requirement?** in the review has the
 pick the cover letter (optionally saying what the form asks of it), the essay answers (paste the
 form's questions, one per line, or with each one's help text under it and a blank line between
 them) or the resume, and the review shows it once it's written and checked as a build would
-(`job-pipeline revise <id> letter --add`). Essays are never drafted for a posting with a rule on
-applicants using AI. **Download for submission** downloads the pieces in one zip, and each piece
+(`job-pipeline revise <id> letter --add`). **Check the form again** there reads the job's
+application form from its board once more (no agent, nothing filled in or sent) and marks what it
+asks for that the packet lacks, with the essay questions and their help text filled in for you to
+check; a form only a browser can read says so, and you pick what it asks for yourself. Essays are
+never drafted for a posting with a rule on applicants using AI, and a rule the form shows is
+recorded on the job. **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
 the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
