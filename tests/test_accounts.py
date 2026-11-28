@@ -90,6 +90,15 @@ def test_with_no_list_nobody_uses_the_servers_ai_login():
     assert not policy.may_use_ai({"email": "a@example.com"})
 
 
+def test_with_no_list_the_owner_alone_uses_the_servers_ai_and_everyone_brings_their_own():
+    policy = accounts.policy({"OWNER_EMAIL": " Owner@Example.com "})
+    assert policy.may_use_ai({"email": "owner@example.com"})
+    assert not policy.may_use_ai({"email": "friend@example.com"})
+    assert policy.may_use_ai({"email": "friend@example.com"}, own_key=True)
+    listed = accounts.policy({"OWNER_EMAIL": "owner@example.com", "AI_ALLOWED_EMAILS": "f@x.com"})
+    assert not listed.may_use_ai({"email": "owner@example.com"})  # a list says exactly who
+
+
 def test_local_development_lets_its_own_user_use_ai_by_default():
     policy = accounts.policy({}, development_email="Dev@Example.com")
     assert policy.may_use_ai({"email": "dev@example.com"})
@@ -518,8 +527,9 @@ def test_removing_one_provider_keeps_the_others_and_removing_all_deletes_the_fil
 def test_a_key_pasted_under_the_wrong_provider_is_refused_by_its_name(tmp_path, provider, key,
                                                                       named):  # fmt: skip
     cred = credential(tmp_path)
-    with pytest.raises(accounts.CredentialError, match=named):
+    with pytest.raises(accounts.CredentialError, match=named) as e:
         cred.save(key, provider)
+    assert "an Google" not in str(e.value) and "a OpenAI" not in str(e.value)
     assert not cred.saved()
 
 

@@ -32,7 +32,9 @@ const state = {
   jobs: [],
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
-  ownKey: false, // whether this server can keep the account's own AI key
+  ownKey: false, // whether this server can keep the account's own AI keys
+  agent: true, // whether its AI can build packets (runs Claude): the Apply and review buttons
+  aiBusy: false, // a key being saved or removed, or a sign-in starting
   applyOptions: { optional_letters: false, essays: false }, // the server's own, ticked to start
   applying: null, // the Apply dialog's run to start: {ids, rebuild}
   sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
@@ -418,7 +420,7 @@ function endDrag() {
 }
 
 function canSelect(job) {
-  return state.ai && job.can_apply && !state.active.has(job.id);
+  return state.agent && job.can_apply && !state.active.has(job.id);
 }
 
 // --- the Jobs tab ---
@@ -692,19 +694,19 @@ function actionsFor(job) {
       el("button", {
         type: "button",
         class: "rebuild",
-        disabled: !state.ai,
-        title: state.ai ? "Build this job's packet again: the one it has now moves to an old- folder" : applyBlocked(job),
+        disabled: !state.agent,
+        title: state.agent ? "Build this job's packet again: the one it has now moves to an old- folder" : applyBlocked(job),
         text: "Rebuild",
         onclick: () => applyTo([job], true),
       }),
     );
   } else {
-    const why = job.can_apply && state.ai ? "" : applyBlocked(job);
+    const why = job.can_apply && state.agent ? "" : applyBlocked(job);
     out.push(
       el("button", {
         type: "button",
         class: "apply",
-        disabled: !job.can_apply || !state.ai,
+        disabled: !job.can_apply || !state.agent,
         title: why || "Build this job's application packet",
         text: "Apply",
         onclick: () => applyTo([job]),
@@ -898,9 +900,10 @@ function renderRemoved() {
 function applyBlocked(job) {
   if (!state.ai) {
     return state.ownKey
-      ? "Apply needs AI: save your own Anthropic API key in your Profile, or ask the server's owner"
+      ? "Apply needs AI: connect your own in your Profile, or ask the server's owner"
       : "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
   }
+  if (!state.agent) return "Building a packet runs Claude: connect Anthropic or OpenRouter in your Profile";
   if (job.status === "ready") return "Its packet is built: Review it, then submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
@@ -1773,7 +1776,7 @@ function renderReviewAdd() {
   const browser = $("#review-add-browser");
   browser.hidden = !(r.formCheck && r.formCheck.browser);
   browser.textContent = r.reading ? "Reading the form in a browser…" : "Read it in a browser";
-  browser.disabled = Boolean(r.reading) || state.active.has(r.id) || !state.ai;
+  browser.disabled = Boolean(r.reading) || state.active.has(r.id) || !state.agent;
   renderAddDetails();
 }
 
@@ -2370,17 +2373,17 @@ function renderReviewBusy() {
   const words = a ? runWords(a) : r.done || "";
   busy.hidden = !words;
   busy.textContent = words;
-  $("#review-revise").disabled = Boolean(a) || !state.ai;
-  $("#review-revise").title = state.ai ? "" : applyBlocked({ status: "ready" });
+  $("#review-revise").disabled = Boolean(a) || !state.agent;
+  $("#review-revise").title = state.agent ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a);
   $("#review-undo").disabled = Boolean(a);
   $("#review-remove").disabled = Boolean(a);
-  $("#review-add-submit").disabled = Boolean(a) || !state.ai;
-  $("#review-add-submit").title = state.ai ? "" : applyBlocked({ status: "ready" });
+  $("#review-add-submit").disabled = Boolean(a) || !state.agent;
+  $("#review-add-submit").title = state.agent ? "" : applyBlocked({ status: "ready" });
   $("#review-add-piece").disabled = Boolean(a);
   $("#review-add-details").disabled = Boolean(a);
   $("#review-add-check").disabled = Boolean(a) || Boolean(r.checking);
-  $("#review-add-browser").disabled = Boolean(a) || Boolean(r.reading) || !state.ai;
+  $("#review-add-browser").disabled = Boolean(a) || Boolean(r.reading) || !state.agent;
 }
 
 function closeReview() {
@@ -2603,6 +2606,7 @@ async function loadJobs() {
       jobs: data.jobs,
       statuses: data.statuses,
       ai: data.ai !== false,
+      agent: canBuild(data),
       applyOptions: { ...state.applyOptions, ...(data.apply_options || {}) },
       hasData: data.has_data === true,
       hiddenJobs: Number(data.hidden) || 0,
@@ -2616,21 +2620,181 @@ async function loadJobs() {
   }
 }
 
-// --- the account's own AI key: sent once when saved, never shown or sent back ---
+// --- the account's own AI: keys sent once when saved, never shown or sent back ---
+
+const AI_CONNECT_PARAM = "ai_connect"; // ui.AI_CONNECT_PARAM: a sign-in came back to this link
+
+// Whether a view (/api/auth/me, /api/jobs, /api/ai-key) says the account may build packets; a
+// server from before own keys could be other than Anthropic says only whether it has AI.
+function canBuild(view) {
+  return "agent" in view ? view.agent !== false : view.ai !== false;
+}
 
 function showAiKey(view) {
   state.ownKey = view.available;
-  $("#ai-key").hidden = !view.available;
+  const section = $("#ai-key");
+  section.hidden = !view.available;
   if (!view.available) return;
-  $("#ai-key-status").textContent = view.saved
-    ? "Your own Anthropic API key is saved. Apply, AI-checked scans and setup drafts use it, billed to your Anthropic account. Paste a new key to replace it."
-    : "Apply, AI-checked scans and setup drafts can run on your own Anthropic API key, billed to your Anthropic account. It is stored encrypted and never shown again.";
-  $("#ai-key-remove").hidden = !view.saved;
-  $("#ai-key-save").textContent = view.saved ? "Replace key" : "Save key";
+  if ("ai" in view) state.ai = view.ai !== false;
+  if ("agent" in view) state.agent = canBuild(view);
+  const providers = view.providers || [];
+  const connected = providers.filter((p) => p.connected).map((p) => p.label);
+  // With no AI at all, connecting one is the first thing the Profile asks for.
+  section.className = state.ai ? "ai-key" : "ai-key first";
+  $("#ai-key-title").textContent = state.ai ? "Your AI" : "Connect your AI to get started";
+  let status;
+  if (!connected.length) {
+    status = state.ai
+      ? "This server lends you its AI. To use your own instead, connect it here: it is billed to your account, stored encrypted, and never shown again."
+      : "Job suggestions, AI-checked scans and application packets run on your own AI account, billed to you. Connect one: it is stored encrypted and never shown again. You can answer the questions below first and connect it later.";
+  } else {
+    status = `Connected: ${connected.join(", ")}. Your setup drafts, scans and packets use only your own AI.`;
+    if (!state.agent) status += " To build application packets too, connect Anthropic or OpenRouter.";
+  }
+  $("#ai-key-status").textContent = status;
+  $("#ai-providers").replaceChildren(...providers.map(providerCard));
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
   showAiCap(view);
+}
+
+// What a provider opens here, in a line.
+function providerUses(p) {
+  if (p.packets) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.web) return "Runs every AI step except building application packets.";
+  return "Runs setup drafts and AI-checked scans, without web search or application packets.";
+}
+
+function providerCard(p) {
+  const input = el("input", {
+    type: "password",
+    autocomplete: "off",
+    spellcheck: "false",
+    maxlength: "600",
+    placeholder: p.placeholder || "",
+    "aria-label": `${p.label} API key`,
+  });
+  const form = el(
+    "form",
+    {
+      class: "ai-key-form",
+      onsubmit: (e) => {
+        e.preventDefault();
+        saveAiKey(p, input);
+      },
+    },
+    input,
+    el("button", { type: "submit", class: p.connected ? "" : "primary", text: p.connected ? "Replace key" : "Save key" }),
+    el("a", { href: p.key_url, target: "_blank", rel: "noopener noreferrer", text: "Get a key" }),
+  );
+  const oauth = (p.methods || []).includes("oauth");
+  return el(
+    "li",
+    { class: p.connected ? "ai-provider connected" : "ai-provider", "data-provider": p.id },
+    el(
+      "div",
+      { class: "ai-provider-head" },
+      el("strong", { text: p.label }),
+      p.connected ? el("span", { class: "ai-badge", text: "Connected" }) : null,
+      p.connected
+        ? el("button", { type: "button", class: "ai-disconnect", text: "Disconnect", onclick: () => removeAiKey(p) })
+        : null,
+    ),
+    el("p", { class: "muted small", text: `${p.note} ${providerUses(p)}`.trim() }),
+    oauth && !p.connected
+      ? el("button", { type: "button", class: "primary ai-sign-in", text: `Connect with ${p.label}`, onclick: () => signInTo(p) })
+      : null,
+    oauth && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
+    form,
+  );
+}
+
+async function loadAiKey() {
+  try {
+    showAiKey(await api("/api/ai-key"));
+  } catch {
+    $("#ai-key").hidden = true;
+  }
+}
+
+function aiError(message) {
+  const error = $("#ai-key-error");
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+async function aiKeyChanged(request, done, label) {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
+  try {
+    const view = await request();
+    showAiKey(view);
+    if (state.columns.length) renderGrid();
+    toast(view.checked === false ? `${done}, but ${label} couldn't be reached to check it just now` : done);
+    return true;
+  } catch (e) {
+    aiError(e.message);
+    return false;
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+async function saveAiKey(p, input) {
+  const key = input.value.trim();
+  if (!key) {
+    aiError(`Paste your ${p.label} API key first`);
+    return;
+  }
+  if (await aiKeyChanged(() => api("/api/ai-key", { key, provider: p.id }), `Connected ${p.label}`, p.label)) {
+    input.value = "";
+  }
+}
+
+function removeAiKey(p) {
+  aiKeyChanged(() => api("/api/ai-key/remove", { provider: p.id }), `Disconnected ${p.label}`, p.label);
+}
+
+// Sign in on the provider's own site; it sends the browser back to this page with a code.
+async function signInTo(p) {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
+  try {
+    const { url } = await api("/api/ai-key/oauth", { provider: p.id });
+    window.location.assign(url);
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+// A sign-in that came back to this page: exchange its code for the key, then tidy the link so
+// a reload doesn't try it again. True when the page came back from one.
+async function finishSignIn() {
+  const here = window.location;
+  const params = new URLSearchParams((here && here.search) || "");
+  if (!params.has(AI_CONNECT_PARAM)) return false;
+  window.history?.replaceState(null, "", here.pathname || "/");
+  const code = params.get("code");
+  if (!code) {
+    await loadAiKey();
+    aiError("The sign-in was cancelled, so nothing was connected");
+    return true;
+  }
+  try {
+    const view = await api("/api/ai-key/oauth/finish", { code, state: params.get("state") || "" });
+    showAiKey(view);
+    const label = (view.providers || []).find((p) => p.id === params.get(AI_CONNECT_PARAM))?.label || "your AI";
+    toast(`Connected ${label}`);
+  } catch (e) {
+    await loadAiKey();
+    aiError(e.message);
+  }
+  return true;
 }
 
 // The monthly cap on the account's own key: its own amount, none, or the server's default.
@@ -2645,13 +2809,13 @@ function showAiCap(view) {
   const none = Boolean(cap.own) && cap.monthly_usd === null;
   let status;
   if (none) {
-    status = "No cap: AI-checked scans and setup drafts on your key stop only at your Anthropic account's own limits.";
+    status = "No cap: AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
   } else if (cap.own) {
-    status = `AI-checked scans and setup drafts on your key pause for the month at ${dollars(cap.monthly_usd)} spent.`;
+    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
   } else if (cap.default != null) {
-    status = `AI-checked scans and setup drafts on your key pause for the month at ${dollars(cap.default)} spent, this server's default. Set your own cap or choose no cap.`;
+    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
   } else {
-    status = "This server sets no cap on your key. Set one to pause its scans and drafts at an amount each month.";
+    status = "This server sets no cap on your AI. Set one to pause its scans and drafts at an amount each month.";
   }
   $("#ai-cap-status").textContent = status;
   $("#ai-cap-none").checked = none;
@@ -2676,55 +2840,13 @@ async function saveAiCap(e) {
   $("#ai-cap-save").disabled = true;
   try {
     showAiKey(await api("/api/ai-key/cap", { monthly_usd: monthly }));
-    toast(monthly === null ? "Removed the cap on your AI key" : `Capped your AI key at ${dollars(monthly)} a month`);
+    toast(monthly === null ? "Removed the cap on your AI" : `Capped your AI at ${dollars(monthly)} a month per provider`);
   } catch (err) {
     error.textContent = err.message;
     error.hidden = false;
   } finally {
     $("#ai-cap-save").disabled = false;
   }
-}
-
-async function loadAiKey() {
-  try {
-    showAiKey(await api("/api/ai-key"));
-  } catch {
-    $("#ai-key").hidden = true;
-  }
-}
-
-async function aiKeyChanged(request, done) {
-  const error = $("#ai-key-error");
-  error.hidden = true;
-  for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = true;
-  try {
-    const view = await request();
-    showAiKey(view);
-    $("#ai-key-input").value = "";
-    state.ai = (await api("/api/auth/me")).ai !== false;
-    if (state.columns.length) renderGrid();
-    toast(view.checked === false ? `${done}, but Anthropic couldn't be reached to check it just now` : done);
-  } catch (e) {
-    error.textContent = e.message;
-    error.hidden = false;
-  } finally {
-    for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = false;
-  }
-}
-
-function saveAiKey(e) {
-  e.preventDefault();
-  const key = $("#ai-key-input").value.trim();
-  if (!key) {
-    $("#ai-key-error").textContent = "Paste your Anthropic API key first";
-    $("#ai-key-error").hidden = false;
-    return;
-  }
-  aiKeyChanged(() => api("/api/ai-key", { key }), "Saved your AI key");
-}
-
-function removeAiKey() {
-  aiKeyChanged(() => api("/api/ai-key/remove", {}), "Removed your AI key");
 }
 
 // Each job a run is working on now, and what for it: "running" (with the run's step) or
@@ -3244,8 +3366,6 @@ function wire() {
   $("#apply-form").addEventListener("submit", startApply);
   $("#apply-cancel").addEventListener("click", () => closeDialog($("#apply-dialog")));
   $("#apply-dialog").addEventListener("close", () => (state.applying = null));
-  $("#ai-key-form").addEventListener("submit", saveAiKey);
-  $("#ai-key-remove").addEventListener("click", removeAiKey);
   $("#ai-cap-form").addEventListener("submit", saveAiCap);
   $("#ai-cap-none").addEventListener("change", () => {
     $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
@@ -3311,8 +3431,9 @@ async function start() {
     wire();
     window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns, refreshScan };
     state.ai = auth.ai !== false;
+    state.agent = canBuild(auth);
     showCell();
-    loadAiKey();
+    if (!(await finishSignIn())) loadAiKey();
     state.started = true;
     openJobs(); // now if onboarding.js has already unlocked the page, else when it does
   } catch (e) {

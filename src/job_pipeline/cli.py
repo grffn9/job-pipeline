@@ -1868,7 +1868,7 @@ def _ui_workspace(
         if not credential.saved():
             return None
         return router.Router.load(
-            ledger=own_ledger, own={accounts.KEY_VAR: credential.key()}, own_cap=credential.cap()
+            ledger=own_ledger, own=credential.own_env(), own_cap=credential.cap()
         )
 
     scan_args = ["scan", "--db", str(paths.db), "--sources", str(Path(args.sources).resolve()),
@@ -1972,8 +1972,9 @@ def _ai_line(policy: accounts.Policy) -> str:
 def _own_keys_line(secret: bool) -> str:
     """What the server says at start about accounts' own AI keys."""
     if secret:
-        return "Own AI keys: every account may save their own Anthropic API key in its Profile"
-    return f"Own AI keys: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
+        names = ", ".join(p.label for p in accounts.PROVIDERS.values())
+        return f"Own AI: every account may connect their own AI in its Profile ({names})"
+    return f"Own AI: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
 
 
 def cmd_ui(args) -> int:

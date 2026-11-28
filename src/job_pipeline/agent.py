@@ -199,9 +199,11 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
 
     It never gets the AI API keys: the agent runs on its CLI's sign-in (CLAUDE_CODE_OAUTH_TOKEN
     in the container), never billing a key, and a posting it reads can't talk it into handing
-    one out. A run on a ui account's own key (llm.OWN_KEY_VAR) is the exception: the agent signs
-    in with that key, the one thing it can hand out being the account's own, and gets none of
-    the server's sign-ins. The key reaches it only here, never as a file in its folder.
+    one out. A run on a ui account's own keys (llm.OWN_KEY_VAR) is the exception: the agent signs
+    in with the account's Anthropic key, or through OpenRouter with its OpenRouter key as
+    ANTHROPIC_AUTH_TOKEN (on_openrouter), the one thing it can hand out being the account's
+    own, and gets none of the server's sign-ins nor the account's other keys. The key reaches
+    it only here, never as a file in its folder.
 
     Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
     (agent_uv_cache), the one place outside the packet the sandbox lets it write."""

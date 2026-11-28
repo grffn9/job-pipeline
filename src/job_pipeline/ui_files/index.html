@@ -64,21 +64,17 @@
         <div class="survey-stage" id="survey-stage">
           <p class="muted">Loading the setup questions…</p>
         </div>
-        <!-- Shown when this server can keep an account's own key (app.js loadAiKey). -->
+        <!-- Shown when this server can keep an account's own AI (app.js showAiKey): first, above
+             the questions, while the account has no AI at all, else under them. -->
         <section class="ai-key" id="ai-key" aria-labelledby="ai-key-title" hidden>
-          <h2 id="ai-key-title">Your own AI key</h2>
+          <h2 id="ai-key-title">Your AI</h2>
           <p class="muted" id="ai-key-status"></p>
-          <form class="ai-key-form" id="ai-key-form">
-            <label for="ai-key-input" class="ai-key-label">Anthropic API key</label>
-            <input type="password" id="ai-key-input" autocomplete="off" spellcheck="false"
-                   maxlength="600" placeholder="sk-ant-…">
-            <button type="submit" class="primary" id="ai-key-save">Save key</button>
-            <button type="button" id="ai-key-remove" hidden>Remove key</button>
-          </form>
+          <!-- One card per provider: sign in, paste a key, or disconnect (app.js providerCard). -->
+          <ul class="ai-providers" id="ai-providers" aria-label="AI providers"></ul>
           <p class="survey-error" id="ai-key-error" role="alert" hidden></p>
           <!-- The monthly cap on the account's own key (app.js showAiCap). -->
           <form class="ai-key-form" id="ai-cap-form" hidden>
-            <label for="ai-cap-input" class="ai-key-label">Monthly spending cap</label>
+            <label for="ai-cap-input" class="ai-key-label">Monthly spending cap, per provider</label>
             <p class="muted small ai-cap-status" id="ai-cap-status"></p>
             <span class="ai-cap-amount">$
               <input type="number" id="ai-cap-input" min="0.01" max="100000" step="0.01"

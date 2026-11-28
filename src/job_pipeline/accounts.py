@@ -9,11 +9,11 @@ account's folder is read for another, and none of them uses the server's own --d
 command line's --account works on an account that is already there (existing); each folder's
 account.json names whose it is, so `job-pipeline accounts` can list them (listing).
 
-The AI that apply, scan's classifier and the survey's drafts use runs on the server's own CLI
-login (claude or copilot), so it is spent only for the accounts AI_ALLOWED_EMAILS lists, or for
-everyone signed in with "*". An account may instead save its own Anthropic API key (Credential):
-it is encrypted with the server's JOB_PIPELINE_SECRET_KEY in the account's folder, and that
-account's runs then use it and none of the server's AI logins.
+Each account brings its own AI: it connects Anthropic, OpenRouter (by signing in, or a key),
+OpenAI or Gemini in its Profile (Credential, PROVIDERS). The keys are encrypted with the server's
+JOB_PIPELINE_SECRET_KEY in the account's folder, and that account's runs then use them and none
+of the server's AI logins. The server's own CLI login (claude or copilot) is spent only for its
+owner (OWNER_EMAIL), or for the accounts AI_ALLOWED_EMAILS lists ("*": everyone signed in).
 """
 
 from __future__ import annotations
@@ -236,16 +236,16 @@ def policy(
     environ: Mapping[str, str] | None = None, development_email: str | None = None
 ) -> Policy:
     """Who may use the server's AI login: AI_ALLOWED_EMAILS, comma-separated, or "*" for
-    everyone signed in. Unset: nobody, except the development bypass's own user locally."""
+    everyone signed in. Unset: the server's owner alone (OWNER_EMAIL) and, locally, the
+    development bypass's own user; everyone else brings their own AI (Credential)."""
     env = os.environ if environ is None else environ
     listed = (env.get(AI_VAR) or "").strip()
     if listed == EVERYONE:
         return Policy(None)
     if listed:
         return Policy(frozenset(e.strip().lower() for e in listed.split(",") if e.strip()))
-    if development_email:
-        return Policy(frozenset({development_email.strip().lower()}))
-    return Policy(frozenset())
+    alone = {e.strip().lower() for e in (env.get(OWNER_VAR), development_email) if e and e.strip()}
+    return Policy(frozenset(alone))
 
 
 # --- an account's own AI: the providers it may connect, and their keys ---
@@ -296,7 +296,7 @@ PROVIDERS: dict[str, Provider] = {
             re.compile(r"sk-(?!ant-|or-)[A-Za-z0-9_-]{20,500}"),
             "https://platform.openai.com/api-keys", "https://api.openai.com/v1/models",
             "bearer", placeholder="sk-…",
-            note="GPT models. They don't search the web or build packets here.",
+            note="GPT models.",
         ),
         Provider(
             "gemini", "Google Gemini", "GEMINI_API_KEY",
@@ -304,7 +304,7 @@ PROVIDERS: dict[str, Provider] = {
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
             "x-goog-api-key", refused=(400, 401, 403), placeholder="AIza…", web=True,
             note="Gemini models. On the free tier Google may use what is sent to improve its "
-            "products. They don't build packets here.",
+            "products.",
         ),
     )
 }  # fmt: skip
@@ -333,15 +333,17 @@ def provider(name: str) -> Provider:
     return found
 
 
+def _a(label: str) -> str:
+    """label with its article: "an Anthropic", "a Google Gemini"."""
+    return f"{'an' if label[0] in 'AEIOU' else 'a'} {label}"
+
+
 def _wrong_provider(key: str, wanted: Provider) -> str:
     """What to say when key is another provider's, or "" when it is no other's."""
     for other in PROVIDERS.values():
         if other.id != wanted.id and other.pattern.fullmatch(key):
             return (
-                f"that looks like an {other.label} key, not an {wanted.label} one: paste it "
-                f"under {other.label}"
-                if other.label[0] in "AEIOU"
-                else f"that looks like a {other.label} key, not a {wanted.label} one: paste it "
+                f"that looks like {_a(other.label)} key, not {_a(wanted.label)} one: paste it "
                 f"under {other.label}"
             )
     return ""
@@ -426,7 +428,7 @@ class Credential:
         if not wanted.pattern.fullmatch(key):
             raise CredentialError(
                 _wrong_provider(key, wanted)
-                or f"that isn't an {wanted.label} API key: paste one from {wanted.key_url}"
+                or f"that isn't {_a(wanted.label)} API key: paste one from {wanted.key_url}"
                 + (" (a Claude subscription sign-in token won't work)"
                    if wanted.id == ANTHROPIC else "")
             )  # fmt: skip
@@ -533,9 +535,12 @@ class Credential:
         ):
             raise CredentialError(again)
         wanted = provider(str(pending.get("provider")))
+        verifier = pending.get("verifier")
+        if not isinstance(verifier, str) or not verifier:
+            raise CredentialError(again)
         if not isinstance(code, str) or not CODE_RE.fullmatch(code):
             raise CredentialError(f"{wanted.label} sent back no sign-in code: connect again")
-        key = exchange_code(code, str(pending["verifier"]))
+        key = exchange_code(code, verifier)
         return self.save(key, wanted.id)
 
     # --- the monthly cap the account set on its own keys, kept beside them, not in them
