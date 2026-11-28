@@ -396,6 +396,64 @@ def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, 
         assert [r["company"] for r in db.list()] == ["Zeta"]
 
 
+def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypatch):
+    with (project / "sources.yaml").open("a", encoding="utf-8") as f:
+        f.write("Initech:\n  source: none\n")
+    survey = survey_picks(project, ("Acme", True), ("Globex", True), ("zeta", True),
+                          ("Initech", True))  # fmt: skip
+    fake = cli.scan_company
+
+    def acme_down(company, backend, prefs=None, target=None):
+        if company.name == "Acme":
+            return Result(company, error=f"board is down; see {project / 'acme.log'}")
+        return fake(company, backend, prefs, target)
+
+    monkeypatch.setattr(cli, "scan_company", acme_down)
+    summary = project / "logs" / "scan.summary.json"
+    args = ("scan", "--db", str(project / "pat.db"), "--survey", str(survey),
+            "--survey-companies", "--summary", str(summary))  # fmt: skip
+    assert run(project, *args) == 1
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert (saved["scanned"], saved["skipped"], saved["failed"]) == (1, 2, 1)
+    assert [(c["name"], c["state"], c["jobs"], c["message"]) for c in saved["companies"]] == [
+        ("Acme", "failed", None, "board is down; see acme.log"),  # no server paths
+        ("Globex", "skipped", None, "no job board on file yet"),
+        ("Zeta", "done", 1, "1 job"),  # under its sources.yaml name
+        ("Initech", "skipped", None, "no job board on file yet"),
+    ]
+
+
+def test_scan_summary_counts_matches_it_could_not_save_as_failed(project, monkeypatch):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    real_add = JobDB.add
+
+    def locked_for_acme(self, jobs, today):
+        if jobs and jobs[0].company == "Acme":
+            raise cli.DBError("database is locked")
+        return real_add(self, jobs, today)
+
+    monkeypatch.setattr(JobDB, "add", locked_for_acme)
+    summary = project / "scan.summary.json"
+    args = ("scan", "--db", str(project / "pat.db"), "--survey", str(survey),
+            "--survey-companies", "--summary", str(summary), "--workers", "1")  # fmt: skip
+    assert run(project, *args) == 1
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert {c["name"]: (c["state"], c["message"]) for c in saved["companies"]} == {
+        "Acme": ("failed", "matches not saved: database is locked"),
+        "Zeta": ("done", "1 job"),
+    }
+
+
+def test_scan_summary_when_no_company_has_a_board_yet(project, scanner):
+    survey = survey_picks(project, ("Globex", True))
+    summary = project / "scan.summary.json"
+    args = ("scan", "--survey", str(survey), "--survey-companies", "--summary", str(summary))
+    assert run(project, *args) == 0
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert (saved["scanned"], saved["skipped"], saved["failed"]) == (0, 1, 0)
+    assert saved["companies"][0]["name"] == "Globex" and scanner.prefs == []
+
+
 def test_scan_survey_companies_only_narrows_the_surveys_picks(project, scanner, capsys):
     survey = survey_picks(project, ("Acme", True), ("Zeta", True))
     args = ("scan", "--dry-run", "--survey", str(survey), "--survey-companies")

@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -803,14 +803,49 @@ class Runs:
         return view
 
 
-# --- the scan run: `job-pipeline scan` triggered from the Jobs tab ---
+# --- the scan run: `job-pipeline scan` triggered from the Companies tab ---
+
+SCAN_OUTCOMES = ("done", "skipped", "failed")  # a company's state in `scan --summary`
+
+
+def scan_summary(path: Path) -> dict | None:
+    """What a scan's --summary file says, as the page shows it: how many companies were
+    scanned, skipped (no job board) and failed, and each one's outcome (name, state, jobs,
+    source, message without server paths) in the order scanned. None when the file is missing
+    or can't be read; a company row that isn't one is left out."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    rows = data.get("companies") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    companies = []
+    for row in rows:
+        name = str(row.get("name") or "").strip() if isinstance(row, dict) else ""
+        if not name or row.get("state") not in SCAN_OUTCOMES:
+            continue
+        jobs = row.get("jobs")
+        companies.append({
+            "name": name,
+            "state": row["state"],
+            "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
+            "source": str(row["source"]) if row.get("source") else None,
+            "message": redact.paths(str(row.get("message") or "")),
+        })  # fmt: skip
+    states = Counter(c["state"] for c in companies)
+    return {"scanned": states["done"], "skipped": states["skipped"], "failed": states["failed"],
+            "companies": companies}  # fmt: skip
 
 
 class ScanRun:
     """A single background scan kicked off from the UI.  One at a time: a queued or running
     scan must finish before a new one starts.  With slots it waits, queued, for one of the
     server's slots; with usage its start and end are recorded.  The UI polls /api/scan (GET)
-    for progress."""
+    for progress.  The scan writes how each company went to a summary file next to its log
+    (`scan --summary`): the view's summary, and on_done(company, outcome) is told each one, as
+    CompanyScans tells it.  A scan that saved some companies while others failed is done (its
+    summary says which failed); one that scanned none and had an error has failed."""
 
     def __init__(
         self,
@@ -819,12 +854,14 @@ class ScanRun:
         base_args: list[str],
         slots: Slots | None = None,
         usage: Usage | None = None,
+        on_done: Callable[[str, dict], object] | None = None,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self._base_args = list(base_args)
         self.slots = slots
         self.usage = usage
+        self._on_done = on_done
         self._lock = threading.Condition()
         self._run: dict | None = None
 
@@ -846,44 +883,54 @@ class ScanRun:
                 "code": None,
                 "error": "",
                 "log": log,
+                "summary": None,
             }
-            args = [*self._base_args, "--only", *companies]
+            summary = log.with_name(f"{log.stem}.summary.json")
+            args = [*self._base_args, "--summary", str(summary), "--only", *companies]
             worker = threading.Thread(
-                target=self._work, args=(self._run, args, log), name="ui-scan", daemon=True
-            )
+                target=self._work, args=(self._run, args, log, summary), name="ui-scan",
+                daemon=True,
+            )  # fmt: skip
             worker.start()
             return self._view()
 
-    def _work(self, run: dict, args: list[str], log: Path) -> None:
+    def _work(self, run: dict, args: list[str], log: Path, summary: Path) -> None:
         with self.slots.hold() if self.slots else _no_limit():
-            self._scan(run, args, log)
+            self._scan(run, args, log, summary)
 
-    def _scan(self, run: dict, args: list[str], log: Path) -> None:
+    def _scan(self, run: dict, args: list[str], log: Path, summary_file: Path) -> None:
         with self._lock:
             run |= {"state": "running", "started": time.time()}
         logged = self.usage.started("scan", companies=run["companies"]) if self.usage else None
         code, error = None, ""
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
+            summary_file.unlink(missing_ok=True)  # never an earlier scan's
             code = self._launch(args, log)
         except Exception:  # noqa: BLE001 - the reason goes to the server log
             logging.getLogger(__name__).exception("couldn't start scan")
             error = "couldn't run scan"
         if self.usage:
             self.usage.ended("scan", logged, code)
+        summary = scan_summary(summary_file) if not error else None
+        for company in (summary or {}).get("companies", []) if self._on_done else ():
+            survey.done_with(self._on_done, company["name"], company)
+        finished = code == 0 or bool(summary and summary["scanned"])
         with self._lock:
             run |= {
-                "state": "done" if code == 0 else "failed",
+                "state": "done" if finished else "failed",
                 "code": code,
                 "error": error,
                 "ended": time.time(),
+                "summary": summary,
             }
             self._lock.notify_all()
 
     def _view(self) -> dict:
         if self._run is None:
             return {"state": "idle"}
-        v = {k: self._run[k] for k in ("state", "companies", "started", "ended", "code", "error")}
+        keys = ("state", "companies", "started", "ended", "code", "error", "summary")
+        v = {k: self._run[k] for k in keys}
         try:
             v["output"] = Path(self._run["log"]).read_text(encoding="utf-8", errors="replace")[
                 -LOG_TAIL:
