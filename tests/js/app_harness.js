@@ -674,7 +674,7 @@ async function main() {
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
       bannerIn: banner.parent ? banner.parent.attrs.id : "",
-      toast: node("toast").hidden ? "" : node("toast").textContent,
+      toast: node("toast").hidden ? "" : node("toast-text").textContent,
       text: shown(),
       confirms,
       calls,
