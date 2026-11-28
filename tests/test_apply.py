@@ -418,6 +418,27 @@ def test_run_note_for_a_headless_resume_run_locks_the_agent_into_the_packet():
     assert "letter mode" not in note and "at the terminal" not in note
 
 
+@pytest.mark.parametrize("kind", ["resume", "letter", "questions", "answers"])
+def test_run_note_says_how_the_locked_down_shell_takes_commands(kind):
+    # A live agent that chained `cd x; ls; cat ...` was refused, took that as "every Bash
+    # command is blocked" and saved nothing; another tried to rm its own script afterwards.
+    questions = [Field("Why us?", "long", True)] if kind == "questions" else ()
+    request = "Shorten it" if kind == "answers" else None
+    note = apply.run_note(kind, output="out", questions=questions, request=request)
+    for command in ("`ls`", "`mkdir`", "`mv`", "`cp`"):
+        assert command in note, command
+    for point in [
+        "one command per shell call",
+        "`;`, `&&`, `|`",
+        "heredoc",
+        "refused command doesn't mean the shell is blocked",
+        "Read tool",
+        "Write tool",
+        "job-pipeline deletes .work/",
+    ]:
+        assert point in note, point
+
+
 STANDARD = "No resume was uploaded to copy a style from"
 
 

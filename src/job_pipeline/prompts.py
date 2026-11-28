@@ -3,6 +3,8 @@ server does, so a prompt behaves the same whether you run it by hand or job-pipe
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import os
 import re
 from collections.abc import Mapping
@@ -135,6 +137,109 @@ def bundled_prompts() -> dict[str, Prompt]:
     """The generic prompts shipped with job-pipeline, for when you have no prompt library."""
     with resources.as_file(resources.files("job_pipeline") / "prompt_files") as folder:
         return scan(folder, bundled=True)
+
+
+# Bundled prompts that are adaptations of the prompt library's, not copies: they keep
+# job-pipeline's run note, packet folder and one-page check, so they can't match the library's
+# text. Each maps to text_digest of the library file it was last ported from, so
+# compare_bundled can tell when that file has changed since. After porting a change, record the
+# digest `job-pipeline check-prompts` prints.
+ADAPTED: dict[str, str] = {
+    "cover-letter": "b8e84ae454c93d278968c49b6d2de96160c3a8ee729f95500c6227d287514d3a",
+    "tailor-resume": "4b22150a7995db637113914708aa7ed62f90879d974391a855ef17670e5ac84c",
+}
+
+# compare_bundled's states that mean a bundled prompt is in step with your folder
+IN_STEP = ("same", "adapted", "not in folder")
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """How one bundled prompt compares with the same-named prompt in your prompts folder."""
+
+    name: str
+    # same, differs, adapted (library copy unchanged since the port), source changed (it has
+    # changed), not in folder, or unreadable (your folder's file can't be loaded)
+    state: str
+    bundled: Path
+    library: Path | None = None
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.state in IN_STEP
+
+
+def _text(path: Path) -> str:
+    """A prompt file's text as compared: without a BOM, Windows line endings or trailing
+    whitespace, so a checkout's line endings never count as a difference."""
+    raw = path.read_bytes().decode("utf-8", errors="replace").removeprefix("\ufeff")
+    return raw.replace("\r\n", "\n").rstrip()
+
+
+def text_digest(path: Path) -> str:
+    """The SHA-256 of a prompt file's compared text, as ADAPTED records it."""
+    return hashlib.sha256(_text(path).encode("utf-8")).hexdigest()
+
+
+def compare_bundled(
+    folder: Path,
+    shipped: Mapping[str, Prompt] | None = None,
+    adapted: Mapping[str, str] | None = None,
+) -> list[Comparison]:
+    """Each bundled prompt (by name) against the prompt of that name in folder, found as find
+    finds it: whether the copy is the same, or for one in adapted, whether the library file it
+    was ported from is unchanged. Reads only; a folder that isn't one is a PromptError."""
+    if not folder.is_dir():
+        what = "isn't a folder" if folder.exists() else "doesn't exist"
+        raise PromptError(f"the prompts folder {folder} {what}")
+    shipped = bundled_prompts() if shipped is None else shipped
+    adapted = ADAPTED if adapted is None else adapted
+    found, failed = _scan(folder, bundled=False)
+    results = []
+    for name in sorted(shipped):
+        mine = shipped[name].path
+        if error := failed.get(name):
+            results.append(Comparison(name, "unreadable", mine, detail=str(error)))
+            continue
+        if (theirs := found.get(name)) is None:
+            results.append(Comparison(name, "not in folder", mine))
+            continue
+        lib = theirs.path
+        if name in adapted:
+            digest = text_digest(lib)
+            if digest == adapted[name]:
+                results.append(Comparison(name, "adapted", mine, lib))
+            else:
+                detail = (
+                    f"{lib} changed since the bundled adaptation was ported: port the change, "
+                    f"then record {digest} in prompts.ADAPTED"
+                )
+                results.append(Comparison(name, "source changed", mine, lib, detail))
+            continue
+        a, b = _text(mine).split("\n"), _text(lib).split("\n")
+        if a == b:
+            results.append(Comparison(name, "same", mine, lib))
+            continue
+        line = next((i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), None)
+        line = min(len(a), len(b)) if line is None else line
+        detail = f"first differs at line {line + 1} of {lib}"
+        results.append(Comparison(name, "differs", mine, lib, detail))
+    return results
+
+
+def bundled_diff(comparison: Comparison) -> str:
+    """A unified diff from the bundled prompt to your folder's copy (blank without one)."""
+    if comparison.library is None:
+        return ""
+    return "".join(
+        difflib.unified_diff(
+            (_text(comparison.bundled) + "\n").splitlines(keepends=True),
+            (_text(comparison.library) + "\n").splitlines(keepends=True),
+            f"bundled/{comparison.bundled.name}",
+            str(comparison.library),
+        )
+    )
 
 
 def find(name: str, folder: Path | None) -> Prompt:
