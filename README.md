@@ -663,7 +663,7 @@ spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. A prompt can name others it draws on in its frontmatter
-(`uses:`, each with the arguments to fill it in with, as `profile-resume` uses `resume-bullets`):
+(`uses:`, each with the arguments to fill it in with, as `tailor-resume` and `profile-resume` use `resume-bullets` for each entry's bullets):
 the agent can't reach a prompt library, so each is found the same way and added after the
 prompt, and the prompt it is added to wins where the two differ. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
