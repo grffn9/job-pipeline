@@ -113,7 +113,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
-  SmartRecruiters, Eightfold, llm), fill-only.
+  SmartRecruiters, Eightfold, llm), fill-only; on a sign-in or check it stops, and in a
+  terminal `wait_for_person` opens the form on the agent's profile (`fill.hold`) for the person to
+  clear it, then resumes the agent on Enter.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow

@@ -593,6 +593,37 @@ def _report(plan: Plan, result: Result, say: Callable[[str], None]) -> None:
         say("  browser when you're done.")
 
 
+def hold(
+    url: str,
+    *,
+    profile_dir: Path,
+    until: Callable[[Any], None],
+    channel: str | None = None,
+    headless: bool = False,
+) -> None:
+    """Open url in a browser on profile_dir for the person, call until(page) while it stays
+    open, then close it, so the profile is free for the next browser (--agent-fill's agent
+    clears nothing itself: the person signs in here and its cookies stay in the profile).
+    Nothing is filled or clicked. FillError when no browser can start."""
+    check()
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        context = _launch(p, profile_dir, channel, headless)
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
+            except Exception:  # noqa: BLE001 - offline or slow: the person can still navigate
+                pass
+            until(page)
+        finally:
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001 - the person already closed it
+                pass
+
+
 def run(
     url: str,
     plan: Plan,

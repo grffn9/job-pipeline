@@ -282,3 +282,24 @@ def test_a_form_that_does_not_load_is_handed_over(packet, tmp_path):
     out = " ".join(said)
     assert "The form didn't load: " in out and "Nothing was filled" in out
     assert "Take it from here in the browser" in out
+
+
+def test_hold_opens_the_page_on_the_profile_until_the_person_is_done(site, tmp_path):
+    """The browser the person clears a sign-in in (after --agent-fill stopped) shows the form
+    on the agent's profile, stays open until until returns, and is closed after it."""
+    url = site("signin.html", "<!doctype html><title>Sign in</title><p>Sign in to apply</p>")
+    profile = tmp_path / "browser-profile"
+    seen = []
+    try:
+        fill.hold(
+            url,
+            profile_dir=profile,
+            headless=True,
+            until=lambda page: seen.append((page.url, page.title())),
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert seen == [(url, "Sign in")]
+    assert profile.is_dir()
