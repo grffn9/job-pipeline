@@ -219,9 +219,9 @@ def test_find_root_walks_up_to_the_project(tmp_path):
 def test_sources_and_companies_come_from_env_relative_to_the_project(project, monkeypatch):
     data = project / "data"
     data.mkdir()
-    (data / "companies.md").write_text("## AI\n- [ ] Zeta\n", encoding="utf-8")
+    (data / "companies.md").write_text("## AI\n- [x] Acme\n- [ ] Zeta\n", encoding="utf-8")
     (data / "sources.yaml").write_text(
-        "Zeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
+        "Acme:\n  source: none\nZeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
     )
     monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(data / "companies.md"))  # absolute
     monkeypatch.setenv("JOB_PIPELINE_SOURCES", "data/sources.yaml")  # relative to the project
@@ -254,6 +254,54 @@ def test_an_existing_env_copy_is_never_overwritten(project, monkeypatch):
     assert cli.main(["check"]) == 0
     assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
     assert (volume / "companies.md").exists()
+
+
+def test_new_project_entries_are_merged_into_an_existing_env_copy(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = (
+        "# My notes\nAcme:\n  source: greenhouse\n  board: acme\n\n"
+        "# Found in Setup\nOrbit:\n  source: none\n"
+    )
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    (volume / "companies.md").write_text("## AI\n- [x] Acme\n\n## Added in Setup\n- [ ] Orbit\n",
+                                         encoding="utf-8")  # fmt: skip
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == (
+        kept + "\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    )
+    assert (volume / "companies.md").read_text(encoding="utf-8") == (
+        "## AI\n- [x] Acme\n- [ ] Zeta\n\n## Added in Setup\n- [ ] Orbit\n"
+    )
+    out = capsys.readouterr().out
+    assert "Added Zeta to" in out and str(volume / "sources.yaml") in out
+    assert str(volume / "companies.md") in out
+
+
+def test_a_mapping_that_differs_keeps_the_env_copy_and_names_it(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = "Acme:\n  source: lever\n  company: acme\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
+    out = capsys.readouterr().out
+    assert "Acme" in out and "kept" in out.lower() and "Zeta" not in out
+
+
+def test_an_unreadable_env_copy_is_left_as_it_is(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    (volume / "sources.yaml").write_text("- not a mapping\n", encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    cli.main(["check"])
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == "- not a mapping\n"
+    assert "warning: can't merge" in capsys.readouterr().out
 
 
 def test_nothing_is_seeded_without_a_project_copy(project, monkeypatch, capsys):

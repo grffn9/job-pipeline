@@ -660,6 +660,21 @@ def test_keep_with_next_is_dropped_when_what_it_keeps_together_is_taller_than_a_
     ]
 
 
+def test_a_table_split_across_sheets_repeats_its_header_rows_atop_the_next():
+    table = block(60, lines=6, header=10)  # rows 10 px tall, the first a header row
+    assert plan(block(70), table) == [[(0, 0, None), (1, 0, 30)], [(1, 0, 10), (1, 30, None)]]
+    assert plan(block(70), block(60, lines=6)) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+
+
+def test_a_table_longer_than_two_sheets_repeats_its_header_rows_on_each():
+    table = block(250, lines=25, header=10)
+    assert plan(table) == [[(0, 0, 100)], [(0, 0, 10), (0, 100, 190)], [(0, 0, 10), (0, 190, None)]]
+
+
+def test_a_table_moved_whole_to_the_next_sheet_has_its_header_rows_once():
+    assert plan(block(95), block(30, lines=3, header=10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
 def test_a_piece_without_a_layout_still_shows_its_text():
     shown = run_page(page_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert shown["sheets"] == []
@@ -912,6 +927,20 @@ def test_a_check_the_server_refuses_says_why():
         actions=[{"click": "review", "id": 12}, "check-form"],
     )
     assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
+
+
+def test_checking_the_form_marks_more_essay_questions_with_only_the_unanswered_ones():
+    more = {"piece": "answers", "label": "More essay questions", "more": True}
+    review = {**REVIEW, "addable": [more]}
+    found = {**FOUND, "addable": [more],
+             "missing": [{**more, "why": "The form asks 1 essay question your essay answers "
+                                         "don't answer yet", "details": "Why you?"}]}  # fmt: skip
+    actions = [{"click": "review", "id": 12}, "check-form"]
+    shown = run_page(check_views(found=found, review=review), actions=actions)
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["answers"] and add["picked"] == "answers"
+    assert add["details"] == "Why you?"
+    assert "your essay answers don't answer yet" in add["found"]
 
 
 def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
