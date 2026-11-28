@@ -282,3 +282,94 @@ def test_a_form_that_does_not_load_is_handed_over(packet, tmp_path):
     out = " ".join(said)
     assert "The form didn't load: " in out and "Nothing was filled" in out
     assert "Take it from here in the browser" in out
+
+
+# A location autocomplete as Lever and Ashby draw one: suggestions that contain the typed text
+# appear under the box, and a pick is what the form keeps. Beside it, a plain text question.
+PLACES = """<!doctype html>
+<html><head><title>Apply</title></head><body>
+<form onsubmit="window.submitted = true; return false;">
+  <label>Current location <input id="location" role="combobox" autocomplete="off"></label>
+  <input type="hidden" id="picked-location">
+  <div id="places" role="listbox" hidden></div>
+  <label>What is the address from which you plan on working?
+    <input id="question_5" type="text"></label>
+  <button type="submit">Submit</button>
+</form>
+<script>
+  const box = document.getElementById('location'), list = document.getElementById('places');
+  const known = ['South Burlington, VT, USA', 'Burlington, VT, USA', 'West Springfield, MA, USA'];
+  box.addEventListener('input', () => {
+    list.innerHTML = '';
+    const typed = box.value.toLowerCase();
+    for (const o of known.filter(o => typed && o.toLowerCase().includes(typed))) {
+      const d = document.createElement('div');
+      d.setAttribute('role', 'option');
+      d.textContent = o;
+      d.onclick = () => {
+        box.value = o;
+        document.getElementById('picked-location').value = o;
+        list.hidden = true;
+      };
+      list.appendChild(d);
+    }
+    list.hidden = !list.children.length;
+  });
+</script>
+</body></html>
+"""
+PLACE_FIELDS = [
+    Field("Current location", "short", True, "location"),
+    Field("What is the address from which you plan on working?", "short", True, "question_5"),
+]
+PLACE_STATE = """() => ({
+  location: document.getElementById('location').value,
+  picked: document.getElementById('picked-location').value,
+  address: document.getElementById('question_5').value,
+  submitted: !!window.submitted,
+})"""
+
+
+def run_places(site, packet, tmp_path, where: str):
+    resume, _ = packet
+    person = Applicant("Ada", "Lovelace", "ada@example.com", location=where)
+    plan = fill.plan("greenhouse", PLACE_FIELDS, person, resume, None)
+    said: list[str] = []
+    seen = {}
+    try:
+        result = fill.run(
+            site("places.html", PLACES),
+            plan,
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=said.append,
+            hand_over=lambda page, context: seen.update(page.evaluate(PLACE_STATE)),
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    return result, seen, "\n".join(said)
+
+
+def test_a_location_autocomplete_gets_the_first_suggestion_that_starts_with_it(
+    site, packet, tmp_path
+):
+    result, state, _ = run_places(site, packet, tmp_path, "Burlington, VT")
+    assert result.missing == []
+    assert state == {
+        "location": "Burlington, VT, USA",
+        "picked": "Burlington, VT, USA",  # not South Burlington, listed first
+        "address": "Burlington, VT",  # a plain text box keeps the typed text
+        "submitted": False,
+    }
+
+
+def test_a_location_autocomplete_with_no_suggestion_starting_with_it_is_left(
+    site, packet, tmp_path
+):
+    result, state, said = run_places(site, packet, tmp_path, "Springfield, MA")
+    assert [s.key for s in result.missing] == ["location"]
+    assert state["location"] == "" and state["picked"] == ""
+    assert state["address"] == "Springfield, MA"
+    assert "Couldn't fill Current location (location): fill it yourself" in said

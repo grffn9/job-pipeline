@@ -784,6 +784,8 @@ phone: "+1 802 555 0100"     # quoted
 links:                       # any of linkedin, github, website, portfolio, twitter
   linkedin: https://www.linkedin.com/in/your-name
   github: https://github.com/your-name
+location: Burlington, VT     # optional: where you live now, as you'd type it on a form
+current_company: Acme        # optional
 work_authorization:          # optional: leave one out to answer it yourself on each form
   authorized: yes            # legally authorized to work in the job's country
   sponsorship: no            # will need visa sponsorship, now or later
@@ -795,10 +797,17 @@ What it fills:
 - Name, email, phone and links, by the board's own field keys (Greenhouse `first_name`, Lever
   `name` and `urls[LinkedIn]`, Ashby `_systemfield_name`, Workable `firstname`, ...) and, for a
   board's custom questions, by label ("LinkedIn Profile", "Phone Number").
+- Your `location` in Lever's and Ashby's location fields and in questions about where you live
+  now ("Where are you currently located?", "What is the address from which you plan on
+  working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
+  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
+  the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
-  states, and never one that asks both at once. The answers are for the job's country: check
-  them on each form.
+  states. One that asks "authorized to work without the need for sponsorship?" is answered yes
+  only when you are authorized and won't need sponsorship, and left when either answer is
+  missing; other questions that ask both at once are left. The answers are for the job's
+  country: check them on each form.
 - A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
   about relocation assistance or where you live now are left for you.
 
