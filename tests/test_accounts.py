@@ -1,9 +1,11 @@
+import base64
 import hashlib
 import io
 import json
 import math
 import os
 import urllib.error
+import urllib.parse
 from datetime import datetime
 
 import pytest
@@ -335,7 +337,7 @@ def test_a_key_saved_under_another_secret_cant_be_read(tmp_path):
     credential(tmp_path).save(API_KEY)
     other = credential(tmp_path, secret="Zk1GBGTXsLjd6jA1SBQ7Yhv7v0W3XDpO7fBaSD6KcB0=")
     assert other.saved()
-    with pytest.raises(accounts.CredentialError, match="save it again"):
+    with pytest.raises(accounts.CredentialError, match="connect them again"):
         other.key()
 
 
@@ -473,3 +475,200 @@ def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
     assert cred.environ()[accounts.OWN_CAP_VAR] == "15"
     cred.set_cap(None)
     assert cred.environ()[accounts.OWN_CAP_VAR] == "none"
+
+
+# --- connecting several AI providers ---
+
+OPENAI_KEY = "sk-proj-" + "o" * 40
+GEMINI_KEY = "AIza" + "g" * 35
+OPENROUTER_KEY = "sk-or-v1-" + "r" * 64
+KEYS = {"anthropic": API_KEY, "openai": OPENAI_KEY, "gemini": GEMINI_KEY,
+        "openrouter": OPENROUTER_KEY}  # fmt: skip
+
+
+def test_each_providers_key_is_saved_encrypted_and_listed_in_catalog_order(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENROUTER_KEY, "openrouter")
+    cred.save(f" {OPENAI_KEY}\n", "openai")
+    assert cred.providers() == ["openrouter", "openai"]
+    stored = (tmp_path / "acct" / accounts.CREDENTIAL_FILE).read_bytes()
+    assert OPENAI_KEY.encode() not in stored and OPENROUTER_KEY.encode() not in stored
+    assert cred.key("openai") == OPENAI_KEY
+    assert cred.own_env() == {"OPENROUTER_API_KEY": OPENROUTER_KEY, "OPENAI_API_KEY": OPENAI_KEY}
+    with pytest.raises(accounts.CredentialError, match="Anthropic"):
+        cred.key()  # none saved for it
+
+
+def test_removing_one_provider_keeps_the_others_and_removing_all_deletes_the_file(tmp_path):
+    cred = credential(tmp_path)
+    for provider, key in KEYS.items():
+        cred.save(key, provider)
+    cred.remove("gemini")
+    assert cred.providers() == ["anthropic", "openrouter", "openai"]
+    cred.remove()
+    assert not cred.saved() and cred.providers() == []
+    assert not (tmp_path / "acct" / accounts.CREDENTIAL_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    "provider, key, named",
+    [("openai", API_KEY, "Anthropic"), ("anthropic", OPENROUTER_KEY, "OpenRouter"),
+     ("gemini", OPENAI_KEY, "OpenAI"), ("openrouter", GEMINI_KEY, "Gemini")],
+)  # fmt: skip
+def test_a_key_pasted_under_the_wrong_provider_is_refused_by_its_name(tmp_path, provider, key,
+                                                                      named):  # fmt: skip
+    cred = credential(tmp_path)
+    with pytest.raises(accounts.CredentialError, match=named):
+        cred.save(key, provider)
+    assert not cred.saved()
+
+
+def test_an_unknown_provider_is_refused(tmp_path):
+    with pytest.raises(accounts.CredentialError, match="provider"):
+        credential(tmp_path).save(API_KEY, "copilot")
+
+
+@pytest.mark.parametrize(
+    "provider, url, header, value",
+    [("openai", "https://api.openai.com/v1/models", "Authorization", f"Bearer {OPENAI_KEY}"),
+     ("gemini", "https://generativelanguage.googleapis.com/v1beta/models", "X-goog-api-key",
+      GEMINI_KEY),
+     ("openrouter", "https://openrouter.ai/api/v1/key", "Authorization",
+      f"Bearer {OPENROUTER_KEY}")],
+)  # fmt: skip
+def test_each_provider_checks_its_key_with_a_request_that_bills_nothing(tmp_path, monkeypatch,
+                                                                        provider, url, header,
+                                                                        value):  # fmt: skip
+    monkeypatch.setattr(accounts, "urlopen", check := KeyCheck())
+    assert credential(tmp_path).save(KEYS[provider], provider) is True
+    ((request, _),) = check.requests
+    assert request.get_method() == "GET" and request.full_url.startswith(url)
+    assert request.get_header(header) == value
+
+
+@pytest.mark.parametrize("provider, status", [("openai", 401), ("gemini", 400),
+                                              ("openrouter", 401)])  # fmt: skip
+def test_a_key_its_provider_refuses_is_not_saved(tmp_path, monkeypatch, provider, status):
+    monkeypatch.setattr(accounts, "urlopen", KeyCheck(status))
+    cred = credential(tmp_path)
+    label = accounts.PROVIDERS[provider].label
+    with pytest.raises(accounts.CredentialError, match=f"{label} refused"):
+        cred.save(KEYS[provider], provider)
+    assert not cred.saved()
+
+
+def test_a_key_saved_before_there_were_providers_is_its_anthropic_key(tmp_path):
+    folder = tmp_path / "acct"
+    folder.mkdir()
+    cred = credential(tmp_path)
+    legacy = folder / accounts.LEGACY_CREDENTIAL_FILE
+    legacy.write_bytes(cred._fernet.encrypt(API_KEY.encode()))
+    assert cred.saved() and cred.providers() == ["anthropic"] and cred.key() == API_KEY
+    cred.save(OPENAI_KEY, "openai")  # rewritten into the one file
+    assert not legacy.exists()
+    assert cred.providers() == ["anthropic", "openai"] and cred.key() == API_KEY
+
+
+def test_a_run_on_own_keys_gets_each_and_none_of_the_servers(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENAI_KEY, "openai")
+    cred.save(GEMINI_KEY, "gemini")
+    env = cred.environ()
+    assert env["OPENAI_API_KEY"] == OPENAI_KEY and env["GEMINI_API_KEY"] == GEMINI_KEY
+    for var in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_AUTH_TOKEN", accounts.SECRET_VAR):  # fmt: skip
+        assert env[var] == ""
+    assert not cred.can_run_agent()  # neither signs in Claude Code
+
+
+def test_on_openrouter_alone_the_apply_agent_signs_in_through_openrouter(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENROUTER_KEY, "openrouter")
+    env = cred.environ()
+    assert cred.can_run_agent()
+    assert env["ANTHROPIC_BASE_URL"] == accounts.OPENROUTER_ANTHROPIC_URL
+    assert env["ANTHROPIC_AUTH_TOKEN"] == OPENROUTER_KEY == env["OPENROUTER_API_KEY"]
+    assert env["ANTHROPIC_API_KEY"] == ""
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"].startswith("anthropic/")
+
+
+def test_with_an_anthropic_key_the_agent_uses_it_and_not_openrouter(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENROUTER_KEY, "openrouter")
+    cred.save(API_KEY)
+    env = cred.environ()
+    assert env["ANTHROPIC_API_KEY"] == API_KEY and env["ANTHROPIC_AUTH_TOKEN"] == ""
+    assert "ANTHROPIC_BASE_URL" not in env
+
+
+# --- connecting OpenRouter by signing in (OAuth with PKCE) ---
+
+
+class Exchange:
+    """A fake for OpenRouter's code exchange: answers with key, or an HTTP status."""
+
+    def __init__(self, key=OPENROUTER_KEY, status=200):
+        self.key, self.status, self.bodies = key, status, []
+
+    def __call__(self, request, timeout=None):
+        if request.get_method() == "GET":  # the saved key's check
+            return io.BytesIO(b"{}")
+        self.bodies.append((request.full_url, json.loads(request.data)))
+        if self.status >= 400:
+            raise urllib.error.HTTPError(request.full_url, self.status, "no", {}, None)
+        return io.BytesIO(json.dumps({"key": self.key}).encode())
+
+
+def _query(url):
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+
+
+CALLBACK = "https://jobs.example.com/?ai_connect=openrouter"
+
+
+def test_signing_in_to_openrouter_saves_the_key_its_code_is_exchanged_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", exchange := Exchange())
+    cred = credential(tmp_path)
+    url = cred.start_oauth("openrouter", CALLBACK)
+    assert url.startswith("https://openrouter.ai/auth?")
+    asked = _query(url)
+    assert asked["callback_url"] == CALLBACK and asked["code_challenge_method"] == "S256"
+    assert cred.finish_oauth("the-code", asked["state"]) is True
+    ((endpoint, body),) = exchange.bodies
+    assert endpoint == "https://openrouter.ai/api/v1/auth/keys"
+    assert body["code"] == "the-code" and body["code_challenge_method"] == "S256"
+    digest = hashlib.sha256(body["code_verifier"].encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    assert challenge == asked["code_challenge"]
+    assert cred.key("openrouter") == OPENROUTER_KEY
+    pending = tmp_path / "acct" / accounts.OAUTH_FILE
+    assert not pending.exists()  # one use
+    with pytest.raises(accounts.CredentialError, match="connect again"):
+        cred.finish_oauth("the-code", asked["state"])
+
+
+def test_a_sign_in_with_the_wrong_or_a_stale_state_saves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", exchange := Exchange())
+    cred = credential(tmp_path)
+    cred.start_oauth("openrouter", CALLBACK)
+    with pytest.raises(accounts.CredentialError, match="connect again"):
+        cred.finish_oauth("the-code", "not-the-state")
+    url = cred.start_oauth("openrouter", CALLBACK)
+    monkeypatch.setattr(accounts.time, "time", lambda: 10**12)  # long after
+    with pytest.raises(accounts.CredentialError, match="connect again"):
+        cred.finish_oauth("the-code", _query(url)["state"])
+    assert exchange.bodies == [] and not cred.saved()
+
+
+def test_a_code_openrouter_refuses_saves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", Exchange(status=403))
+    cred = credential(tmp_path)
+    state = _query(cred.start_oauth("openrouter", CALLBACK))["state"]
+    with pytest.raises(accounts.CredentialError, match="OpenRouter"):
+        cred.finish_oauth("the-code", state)
+    assert not cred.saved()
+
+
+def test_only_openrouter_connects_by_signing_in(tmp_path):
+    with pytest.raises(accounts.CredentialError, match="API key"):
+        credential(tmp_path).start_oauth("openai", CALLBACK)

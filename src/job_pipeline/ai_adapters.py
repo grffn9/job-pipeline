@@ -194,10 +194,15 @@ def _post(url: str, body: dict, headers: dict, what: str, timeout: float = TIMEO
 
 
 def run_openai(spec, prompt: str, web: bool) -> str:
-    """Chat completions on OpenAI or any host that speaks its API. No web search."""
-    if web:
+    """Chat completions on OpenAI or any host that speaks its API, with the backend's extra
+    body (OpenRouter's provider settings). Web search only on a backend marked web, through
+    OpenRouter's web plugin."""
+    if web and not spec.web:
         raise LLMError(f"{spec.model} has no web search here")
-    body: dict = {"model": spec.model, "messages": [{"role": "user", "content": prompt}]}
+    body: dict = {**spec.extra_body, "model": spec.model,
+                  "messages": [{"role": "user", "content": prompt}]}  # fmt: skip
+    if web:
+        body["plugins"] = [{"id": "web"}]
     if spec.effort:
         body["reasoning_effort"] = spec.effort
     reply = _post(
@@ -216,7 +221,9 @@ def run_openai(spec, prompt: str, web: bool) -> str:
     if not text.strip():
         raise LLMError(f"{spec.model} returned nothing")
     usage = reply.get("usage") or {}
-    return Reply.of(text, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+    return Reply.of(
+        text, usage.get("prompt_tokens"), usage.get("completion_tokens"), 1 if web else 0
+    )
 
 
 def run_gemini(spec, prompt: str, web: bool) -> str:

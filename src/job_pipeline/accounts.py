@@ -18,31 +18,37 @@ account's runs then use it and none of the server's AI logins.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
 from . import http  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
 from .db import DBError, JobDB
-from .llm import API_KEY_VARS, NO_CAP, OWN_CAP_VAR, OWN_KEY_VAR
+from .llm import API_KEY_VARS, NO_CAP, OPENROUTER_ANTHROPIC_URL, OWN_CAP_VAR, OWN_KEY_VAR
 
 AI_VAR = "AI_ALLOWED_EMAILS"
 EVERYONE = "*"
 ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its email or token name}
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
-CREDENTIAL_FILE = "ai-key.enc"
+CREDENTIAL_FILE = "ai-keys.enc"  # {provider id: key}, encrypted
+LEGACY_CREDENTIAL_FILE = "ai-key.enc"  # one Anthropic key, as accounts kept it before
 CAP_FILE = "ai-cap.json"  # the monthly cap the account set on its own key, beside the key file
 MAX_CAP = 100_000  # USD a month: past this, a typo rather than a budget
 # A saved key is checked with one request that bills no tokens: listing Anthropic's models.
@@ -242,20 +248,113 @@ def policy(
     return Policy(frozenset())
 
 
-# --- an account's own AI key ---
+# --- an account's own AI: the providers it may connect, and their keys ---
+
+
+@dataclass(frozen=True)
+class Provider:
+    """An AI provider an account may connect, how its key looks and is checked, and what it
+    opens in this app."""
+
+    id: str
+    label: str
+    env: str  # the variable its key is, for runs and the model list's apiKeyEnv
+    pattern: re.Pattern[str]
+    key_url: str  # where the person makes a key
+    check_url: str  # a request that bills no tokens, to check a key with
+    auth: str  # the header the key goes in: "x-api-key", "x-goog-api-key" or "bearer"
+    refused: tuple[int, ...] = (401, 403)  # check statuses that mean the key is refused
+    placeholder: str = ""
+    agent: bool = False  # signs in the Claude Code agent that builds packets
+    web: bool = False  # has models that search the web (company suggestions, site scans)
+    oauth: bool = False  # connects by signing in, as well as by a pasted key
+    note: str = ""
+
+
+OPENROUTER_AUTH_URL = "https://openrouter.ai/auth"
+OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/auth/keys"
+ANTHROPIC = "anthropic"
+OPENROUTER = "openrouter"
+PROVIDERS: dict[str, Provider] = {
+    p.id: p
+    for p in (
+        Provider(
+            ANTHROPIC, "Anthropic", "ANTHROPIC_API_KEY", API_KEY_RE,
+            "https://console.anthropic.com/settings/keys", KEY_CHECK_URL, "x-api-key",
+            placeholder="sk-ant-…", agent=True, web=True,
+            note="Claude models. A Claude Pro or Max sign-in token won't work: use an API key.",
+        ),
+        Provider(
+            OPENROUTER, "OpenRouter", "OPENROUTER_API_KEY",
+            re.compile(r"sk-or-[A-Za-z0-9_-]{20,500}"), "https://openrouter.ai/settings/keys",
+            "https://openrouter.ai/api/v1/key", "bearer", placeholder="sk-or-…", agent=True,
+            web=True, oauth=True,
+            note="One account for Claude, GPT, Gemini and more, billed to your OpenRouter credit.",
+        ),
+        Provider(
+            "openai", "OpenAI", "OPENAI_API_KEY",
+            re.compile(r"sk-(?!ant-|or-)[A-Za-z0-9_-]{20,500}"),
+            "https://platform.openai.com/api-keys", "https://api.openai.com/v1/models",
+            "bearer", placeholder="sk-…",
+            note="GPT models. They don't search the web or build packets here.",
+        ),
+        Provider(
+            "gemini", "Google Gemini", "GEMINI_API_KEY",
+            re.compile(r"AIza[A-Za-z0-9_-]{30,100}"), "https://aistudio.google.com/apikey",
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+            "x-goog-api-key", refused=(400, 401, 403), placeholder="AIza…", web=True,
+            note="Gemini models. On the free tier Google may use what is sent to improve its "
+            "products. They don't build packets here.",
+        ),
+    )
+}  # fmt: skip
+OAUTH_FILE = "ai-oauth.enc"  # a sign-in under way: its PKCE verifier and state
+OAUTH_TTL = 600  # seconds: OpenRouter's codes last 10 minutes
+CODE_RE = re.compile(r"[A-Za-z0-9._~-]{1,500}")
+# Claude Code's model names on OpenRouter, for an apply agent that signs in there.
+OPENROUTER_AGENT_MODELS = {
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "anthropic/claude-opus-5.5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "anthropic/claude-sonnet-5.5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "anthropic/claude-haiku-5.5",
+}
 
 
 class CredentialError(Exception):
-    """No server secret to encrypt with, a key that isn't an Anthropic API key, or a saved one
+    """No server secret to encrypt with, a key that isn't one for its provider, or a saved one
     that can't be read."""
 
 
+def provider(name: str) -> Provider:
+    """The provider called name. CredentialError for one this app can't connect."""
+    found = PROVIDERS.get(name) if isinstance(name, str) else None
+    if found is None:
+        listed = ", ".join(p.label for p in PROVIDERS.values())
+        raise CredentialError(f"that isn't an AI provider this app connects ({listed})")
+    return found
+
+
+def _wrong_provider(key: str, wanted: Provider) -> str:
+    """What to say when key is another provider's, or "" when it is no other's."""
+    for other in PROVIDERS.values():
+        if other.id != wanted.id and other.pattern.fullmatch(key):
+            return (
+                f"that looks like an {other.label} key, not an {wanted.label} one: paste it "
+                f"under {other.label}"
+                if other.label[0] in "AEIOU"
+                else f"that looks like a {other.label} key, not a {wanted.label} one: paste it "
+                f"under {other.label}"
+            )
+    return ""
+
+
 class Credential:
-    """One account's own Anthropic API key, encrypted at rest in its folder with the server's
-    secret. Never sent to the page: saved(), not the key, is what it shows."""
+    """One account's own AI keys, one per provider it connected, encrypted at rest in its
+    folder with the server's secret. Never sent to the page: providers(), not the keys, is what
+    it shows."""
 
     def __init__(self, folder: Path, secret: str | None):
         self.path = Path(folder) / CREDENTIAL_FILE
+        self._legacy = Path(folder) / LEGACY_CREDENTIAL_FILE  # one Anthropic key, from before
         self._fernet = None
         if secret and secret.strip():
             try:
@@ -271,49 +370,175 @@ class Credential:
         return self._fernet is not None
 
     def saved(self) -> bool:
-        return self.path.is_file()
+        """Whether any key is saved (even one that can no longer be read)."""
+        return self.path.is_file() or self._legacy.is_file()
 
-    def save(self, key: str) -> bool:
-        """Check key with Anthropic, then encrypt and save it, replacing any saved before.
-        True when Anthropic accepted it, False when it couldn't be checked (it is saved
-        anyway); CredentialError, with nothing saved, when Anthropic refuses it."""
+    def _need_fernet(self, doing: str) -> Fernet:
         if self._fernet is None:
+            raise CredentialError(f"this server can't {doing}: its owner hasn't set {SECRET_VAR}")
+        return self._fernet
+
+    def keys(self) -> dict[str, str]:
+        """The saved keys, {provider id: key}. CredentialError when they can't be decrypted."""
+        if not self.saved():
+            return {}
+        fernet = self._need_fernet("read your AI keys")
+        try:
+            if self.path.is_file():
+                data = json.loads(fernet.decrypt(self.path.read_bytes()))
+                if not isinstance(data, dict):
+                    raise ValueError("not a mapping")
+                return {p: str(data[p]) for p in PROVIDERS if isinstance(data.get(p), str)}
+            return {ANTHROPIC: fernet.decrypt(self._legacy.read_bytes()).decode("ascii")}
+        except FileNotFoundError:
+            return {}
+        except (InvalidToken, ValueError, UnicodeDecodeError):
             raise CredentialError(
-                f"this server can't keep your own AI key: its owner hasn't set {SECRET_VAR}"
-            )
-        key = (key or "").strip() if isinstance(key, str) else ""
-        if not API_KEY_RE.fullmatch(key):
-            raise CredentialError(
-                "that isn't an Anthropic API key: paste one that starts with sk-ant- from "
-                "console.anthropic.com (a Claude subscription sign-in token won't work)"
-            )
-        checked = check_key(key)
+                "can't read your saved AI keys (the server's secret changed): connect them again"
+            ) from None
+
+    def providers(self) -> list[str]:
+        """The providers with a saved key, in PROVIDERS' order."""
+        return list(self.keys())
+
+    def _write(self, keys: dict[str, str]) -> None:
+        if not keys:
+            self.path.unlink(missing_ok=True)
+            self._legacy.unlink(missing_ok=True)
+            return
+        fernet = self._need_fernet("keep your own AI key")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         part = self.path.with_name(self.path.name + ".part")
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as out:
-            out.write(self._fernet.encrypt(key.encode("ascii")))
+            out.write(fernet.encrypt(json.dumps(keys).encode("ascii")))
         os.replace(part, self.path)
+        self._legacy.unlink(missing_ok=True)
+
+    def save(self, key: str, provider_id: str = ANTHROPIC) -> bool:
+        """Check key with its provider, then encrypt and save it, replacing any saved before
+        for that provider. True when the provider accepted it, False when it couldn't be
+        checked (it is saved anyway); CredentialError, with nothing saved, when the provider
+        refuses it or it isn't one of its keys."""
+        wanted = provider(provider_id)
+        self._need_fernet("keep your own AI key")
+        key = (key or "").strip() if isinstance(key, str) else ""
+        if not wanted.pattern.fullmatch(key):
+            raise CredentialError(
+                _wrong_provider(key, wanted)
+                or f"that isn't an {wanted.label} API key: paste one from {wanted.key_url}"
+                + (" (a Claude subscription sign-in token won't work)"
+                   if wanted.id == ANTHROPIC else "")
+            )  # fmt: skip
+        checked = check_key(key, wanted.id)
+        try:
+            keys = self.keys()
+        except CredentialError:  # unreadable under this secret: they are lost anyway
+            keys = {}
+        self._write(keys | {wanted.id: key})
         return checked
 
-    def remove(self) -> None:
-        """Delete the saved key from disk, if there is one."""
-        self.path.unlink(missing_ok=True)
+    def remove(self, provider_id: str | None = None) -> None:
+        """Delete one provider's key, or with None every key, from disk."""
+        if provider_id is None:
+            self._write({})
+            return
+        provider(provider_id)
+        try:
+            keys = self.keys()
+        except CredentialError:
+            keys = {}
+        keys.pop(provider_id, None)
+        self._write(keys)
 
-    def key(self) -> str:
-        """The saved key. CredentialError when none is saved or it can't be decrypted."""
+    def key(self, provider_id: str = ANTHROPIC) -> str:
+        """The saved key for a provider. CredentialError when none is saved or it can't be
+        decrypted."""
+        wanted = provider(provider_id)
         if self._fernet is None:
             raise CredentialError(f"can't read your AI key: the server has no {SECRET_VAR}")
-        try:
-            return self._fernet.decrypt(self.path.read_bytes()).decode("ascii")
-        except FileNotFoundError:
-            raise CredentialError("no AI key is saved") from None
-        except (InvalidToken, UnicodeDecodeError):
-            raise CredentialError(
-                "can't read your saved AI key (the server's secret changed): save it again"
-            ) from None
+        keys = self.keys()
+        if not keys:
+            raise CredentialError(f"no AI key is saved (connect {wanted.label})")
+        if wanted.id not in keys:
+            raise CredentialError(f"no {wanted.label} key is saved")
+        return keys[wanted.id]
 
-    # --- the monthly cap the account set on its own key, kept beside it, not in it
+    def own_env(self) -> dict[str, str]:
+        """The saved keys by the variable each is for the model list: {env var: key}."""
+        return {PROVIDERS[p].env: k for p, k in self.keys().items()}
+
+    def agent_provider(self) -> str | None:
+        """The provider the Claude Code agent that builds packets signs in with: the Anthropic
+        key, else OpenRouter's. None when neither is saved (or the keys can't be read)."""
+        try:
+            keys = self.keys()
+        except CredentialError:
+            return None
+        return next((p for p in keys if PROVIDERS[p].agent), None)
+
+    def can_run_agent(self) -> bool:
+        return self.agent_provider() is not None
+
+    # --- a sign-in under way with a provider that connects by OAuth (OpenRouter's PKCE)
+
+    @property
+    def oauth_path(self) -> Path:
+        return self.path.with_name(OAUTH_FILE)
+
+    def start_oauth(self, provider_id: str, callback: str) -> str:
+        """Begin connecting a provider by signing in: the link to send the person to, which
+        comes back to callback with a code finish_oauth exchanges for a key. The PKCE verifier
+        and state are kept encrypted beside the keys until then."""
+        wanted = provider(provider_id)
+        fernet = self._need_fernet("keep your own AI key")
+        if not wanted.oauth:
+            raise CredentialError(f"{wanted.label} connects with an API key: paste one")
+        verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        state = secrets.token_urlsafe(24)
+        pending = {"provider": wanted.id, "verifier": verifier, "state": state,
+                   "at": time.time()}  # fmt: skip
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.oauth_path.with_name(OAUTH_FILE + ".part")
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(fernet.encrypt(json.dumps(pending).encode("ascii")))
+        os.replace(part, self.oauth_path)
+        query = {
+            "callback_url": callback,
+            "code_challenge": challenge.decode("ascii").rstrip("="),
+            "code_challenge_method": "S256",
+            "state": state,
+        }
+        return f"{OPENROUTER_AUTH_URL}?{urlencode(query)}"
+
+    def finish_oauth(self, code: str, state: str) -> bool:
+        """Exchange the code a sign-in came back with for the provider's key and save it, as
+        save does (True: checked). The sign-in under way is used up either way: CredentialError
+        when there is none, it expired, its state differs, or the provider refuses the code."""
+        fernet = self._need_fernet("keep your own AI key")
+        again = "that sign-in has expired or was already used: connect again"
+        try:
+            pending = json.loads(fernet.decrypt(self.oauth_path.read_bytes()))
+        except (OSError, InvalidToken, ValueError):
+            raise CredentialError(again) from None
+        finally:
+            self.oauth_path.unlink(missing_ok=True)
+        if (
+            not isinstance(pending, dict)
+            or not isinstance(state, str)
+            or not hmac.compare_digest(state.encode(), str(pending.get("state", "")).encode())
+            or not 0 <= time.time() - float(pending.get("at", 0)) <= OAUTH_TTL
+        ):
+            raise CredentialError(again)
+        wanted = provider(str(pending.get("provider")))
+        if not isinstance(code, str) or not CODE_RE.fullmatch(code):
+            raise CredentialError(f"{wanted.label} sent back no sign-in code: connect again")
+        key = exchange_code(code, str(pending["verifier"]))
+        return self.save(key, wanted.id)
+
+    # --- the monthly cap the account set on its own keys, kept beside them, not in them
 
     @property
     def cap_path(self) -> Path:
@@ -352,38 +577,85 @@ class Credential:
         os.replace(part, self.cap_path)
 
     def environ(self) -> dict[str, str]:
-        """The settings a run on this key gets: the key, the flag that keeps it to the key, its
+        """The settings a run on these keys gets: each key, the flag that keeps it to them, its
         monthly cap (blank: the model list's), and every server AI sign-in (and the secret)
-        blanked."""
+        blanked. Its apply agent signs in with the Anthropic key, else through OpenRouter
+        (agent_provider). CredentialError when no key is saved or they can't be read."""
+        keys = self.own_env()
+        if not keys:
+            raise CredentialError("no AI key is saved")
         cap = self.cap()
-        return dict.fromkeys((*SERVER_AI_VARS, SECRET_VAR), "") | {
-            KEY_VAR: self.key(),
-            OWN_KEY_VAR: "1",
-            OWN_CAP_VAR: "" if cap is None else NO_CAP if cap == math.inf else f"{cap:g}",
-        }
+        env = (
+            dict.fromkeys((*SERVER_AI_VARS, SECRET_VAR), "")
+            | keys
+            | {
+                OWN_KEY_VAR: "1",
+                OWN_CAP_VAR: "" if cap is None else NO_CAP if cap == math.inf else f"{cap:g}",
+            }
+        )
+        if self.agent_provider() == OPENROUTER:
+            env |= OPENROUTER_AGENT_MODELS | {
+                "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC_URL,
+                "ANTHROPIC_AUTH_TOKEN": keys[PROVIDERS[OPENROUTER].env],
+            }
+        return env
 
 
-def check_key(key: str, timeout: float = KEY_CHECK_TIMEOUT) -> bool:
-    """Whether Anthropic accepts key, by listing its models (no tokens billed): True when it
-    does, False when it couldn't be asked (offline, a timeout, a busy or failing API).
-    CredentialError when it refuses the key."""
-    request = Request(
-        KEY_CHECK_URL,
-        headers={"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION},
-        method="GET",
-    )
+def check_key(key: str, provider_id: str = ANTHROPIC, timeout: float = KEY_CHECK_TIMEOUT) -> bool:
+    """Whether the provider accepts key, with a request that bills no tokens (listing its
+    models, or reading the key's own limits on OpenRouter): True when it does, False when it
+    couldn't be asked (offline, a timeout, a busy or failing API). CredentialError when it
+    refuses the key."""
+    wanted = provider(provider_id)
+    if wanted.auth == "bearer":
+        headers = {"Authorization": f"Bearer {key}"}
+    else:
+        headers = {wanted.auth: key}
+    if wanted.id == ANTHROPIC:
+        headers["anthropic-version"] = ANTHROPIC_VERSION
+    request = Request(wanted.check_url, headers=headers, method="GET")
     try:
         with urlopen(request, timeout=timeout):
             return True
     except HTTPError as e:
-        if e.code in (401, 403):
+        if e.code not in wanted.refused:
+            return False
+        if wanted.id == ANTHROPIC:
             raise CredentialError(
                 "Anthropic refused that key: check it was copied whole, hasn't been revoked, "
                 "and belongs to an organization with API access (console.anthropic.com)"
             ) from None
-        return False
+        raise CredentialError(
+            f"{wanted.label} refused that key: check it was copied whole and hasn't been "
+            f"revoked ({wanted.key_url})"
+        ) from None
     except (OSError, ValueError):  # URLError and timeouts are OSErrors
         return False
+
+
+def exchange_code(code: str, verifier: str, timeout: float = KEY_CHECK_TIMEOUT) -> str:
+    """The OpenRouter key a sign-in's code and PKCE verifier are exchanged for.
+    CredentialError when OpenRouter refuses them or can't be reached."""
+    body = {"code": code, "code_verifier": verifier, "code_challenge_method": "S256"}
+    request = Request(
+        OPENROUTER_KEYS_URL,
+        data=json.dumps(body).encode("ascii"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as reply:
+            data = json.loads(reply.read())
+    except HTTPError as e:
+        raise CredentialError(
+            f"OpenRouter refused the sign-in (HTTP {e.code}): connect again"
+        ) from None
+    except (OSError, ValueError):
+        raise CredentialError("couldn't reach OpenRouter to finish signing in: try again") from None
+    key = data.get("key") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        raise CredentialError("OpenRouter sent back no key: connect again")
+    return key.strip()
 
 
 def credential(folder: Path, environ: Mapping[str, str] | None = None) -> Credential:

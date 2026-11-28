@@ -15,7 +15,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .llm import API_KEY_VARS, LLMError, check_model, launch_command, own_keys
+from .llm import (
+    API_KEY_VARS,
+    OPENROUTER_ANTHROPIC_URL,
+    LLMError,
+    check_model,
+    launch_command,
+    own_keys,
+)
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
@@ -200,9 +207,12 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     (agent_uv_cache), the one place outside the packet the sandbox lets it write."""
     env = os.environ if environ is None else environ
     own = own_keys(env)
-    drop = set(API_KEY_VARS) - set(own or ())
+    drop = set(API_KEY_VARS)
+    via_openrouter = own is not None and on_openrouter(env)
+    keep_blank = {"ANTHROPIC_API_KEY"} if via_openrouter else set()
     if own is not None:
-        drop |= set(SERVER_SIGN_INS)
+        drop -= {"ANTHROPIC_API_KEY"}  # the account's own: its other keys never reach the agent
+        drop |= set(SERVER_SIGN_INS) - ({"ANTHROPIC_AUTH_TOKEN"} if via_openrouter else set())
     if backend == "copilot":  # the token copilot itself would pick, and no other
         token = next((t for t in COPILOT_TOKENS if any(k.upper() == t for k in env)), None)
         allowed = {token} if token else set()
@@ -213,7 +223,7 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         for k, v in env.items()
         if (_allowed(k.upper(), backend) or k.upper() in allowed)
         and k.upper() not in drop
-        and (own is None or v.strip())
+        and (own is None or v.strip() or k.upper() in keep_blank)
     }
     if backend == "claude" and sandbox_mode(env) != "off":
         out = {k: v for k, v in out.items() if k.upper() != "UV_CACHE_DIR"}
@@ -328,10 +338,32 @@ def _sandbox(spec: AgentSpec, packet: Path | None, private: Iterable[Path]) -> l
     return ["--settings", json.dumps(settings, separators=(",", ":"))]
 
 
+def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether a run on an account's own keys signs Claude Code in through OpenRouter: its base
+    URL is OpenRouter's and its auth token is the account's own OpenRouter key, nobody else's
+    (accounts.Credential.environ)."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return False
+    token = (env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+    own = (env.get("OPENROUTER_API_KEY") or "").strip()
+    url = (env.get("ANTHROPIC_BASE_URL") or "").strip().rstrip("/")
+    return bool(token) and token == own and url == OPENROUTER_ANTHROPIC_URL
+
+
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:
-    """On a ui account's own key only Claude Code runs: Copilot would sign in as the server."""
-    if own_keys(environ) is not None and spec.name != "claude":
+    """On a ui account's own keys only Claude Code runs (Copilot would sign in as the server),
+    and only with the account's Anthropic key or through its OpenRouter key."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return
+    if spec.name != "claude":
         raise LLMError(f"apply on your own AI key runs claude, not {spec.name}")
+    if not (env.get("ANTHROPIC_API_KEY") or "").strip() and not on_openrouter(env):
+        raise LLMError(
+            "building a packet on your own AI needs Anthropic or OpenRouter connected: "
+            "connect one in your Profile"
+        )
 
 
 @dataclass

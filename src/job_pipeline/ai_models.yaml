@@ -74,11 +74,13 @@ accounts:
       - { window: month, usd: 20 }
   gemini-api: { label: Gemini API (free), kind: free, limitScope: model }
   openai-api: { label: OpenAI API, kind: api }
+  # One key for Claude, GPT and Gemini, and the decision models. A ui account may connect it by
+  # signing in to OpenRouter (OAuth), so it can be all the AI an account has.
   openrouter:
-    label: OpenRouter (decision models)
+    label: OpenRouter
     kind: api
     limits:
-      - { window: month, usd: 5 }
+      - { window: month, usd: 20 }
 
 # skills: 0-10 estimates per task. A task left out means the backend can't do it.
 # web: the backend can search the web. sandboxed: it runs with no tools beyond web search.
@@ -101,6 +103,18 @@ templates:
     web: true
     sandboxed: true
     price: { input: 0, output: 0 }
+  # OpenRouter's chat completions, searching the web through its web plugin ($0.02 a search
+  # at its default of 5 results). No provider that keeps prompts serves these. A small negative
+  # bias: with a direct key for the same model, the direct one runs first.
+  openrouter: &openrouter
+    account: openrouter
+    adapter: openai
+    baseUrl: https://openrouter.ai/api/v1
+    apiKeyEnv: OPENROUTER_API_KEY
+    extraBody: { provider: { data_collection: deny } }
+    web: true
+    sandboxed: true
+    bias: -0.2
   openai-api: &openai-api
     account: openai-api
     adapter: openai
@@ -205,6 +219,37 @@ backends:
     model: gpt-6-luna
     price: { input: 0.1, output: 0.5 }
     skills: { classify: 6, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 6 }
+
+  # Claude, Gemini and GPT through OpenRouter, at OpenRouter's prices (2026-11), skills as direct.
+  - <<: *openrouter
+    id: openrouter-claude-sonnet-5.5
+    label: OpenRouter · Claude Sonnet 5.5
+    model: anthropic/claude-sonnet-5.5
+    effort: medium
+    price: { input: 2, output: 10, search: 0.02 }
+    skills:
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
+        read_posting: 9, suggest_titles: 9, suggest_companies: 9,
+        draft_commute: 9, scan_site: 9, company_culture: 9, find_board: 9 }
+  - <<: *openrouter
+    id: openrouter-claude-haiku-5.5
+    label: OpenRouter · Claude Haiku 5.5
+    model: anthropic/claude-haiku-5.5
+    effort: low
+    price: { input: 0.1, output: 0.5, search: 0.02 }
+    skills:
+      { classify: 7, enrich: 8, mission: 8, stability: 8,
+        read_posting: 8, suggest_titles: 7, suggest_companies: 6,
+        draft_commute: 6, scan_site: 6, company_culture: 6, find_board: 6 }
+  - <<: *openrouter
+    id: openrouter-gemini-3.8-flash
+    label: OpenRouter · Gemini 3.8 Flash
+    model: google/gemini-3.8-flash
+    price: { input: 0.825, output: 4.125, search: 0.02 }
+    skills:
+      { classify: 7, enrich: 7, mission: 7, stability: 7,
+        read_posting: 7, suggest_titles: 7, suggest_companies: 7,
+        draft_commute: 8, scan_site: 7, company_culture: 7, find_board: 7 }
 
   # Decision models on OpenRouter's Decisions API: they answer typed questions with
   # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they

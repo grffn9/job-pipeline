@@ -1048,8 +1048,64 @@ def test_on_an_accounts_own_key_the_agent_signs_in_with_it_alone(windows):
     assert env == {"PATH": "/bin", "ANTHROPIC_API_KEY": "sk-ant-own"}
 
 
+def test_on_an_accounts_own_keys_the_agent_gets_none_of_its_other_providers_keys(windows):
+    env = agent.child_env(
+        {
+            "PATH": "/bin",
+            "JOB_PIPELINE_OWN_AI_KEY": "1",
+            "ANTHROPIC_API_KEY": "sk-ant-own",
+            "OPENAI_API_KEY": "sk-own-openai",
+            "GEMINI_API_KEY": "AIza-own",
+            "OPENROUTER_API_KEY": "sk-or-own",
+        }
+    )
+    assert env == {"PATH": "/bin", "ANTHROPIC_API_KEY": "sk-ant-own"}
+
+
+OPENROUTER_AGENT = {
+    "PATH": "/bin",
+    "JOB_PIPELINE_OWN_AI_KEY": "1",
+    "ANTHROPIC_API_KEY": "",
+    "OPENROUTER_API_KEY": "sk-or-own",
+    "ANTHROPIC_AUTH_TOKEN": "sk-or-own",
+    "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "anthropic/claude-sonnet-5.5",
+    "CLAUDE_CODE_OAUTH_TOKEN": "",
+}
+
+
+def test_on_an_accounts_own_openrouter_key_the_agent_signs_in_through_openrouter(windows):
+    assert agent.child_env(OPENROUTER_AGENT) == {
+        "PATH": "/bin",
+        "ANTHROPIC_API_KEY": "",  # empty, not unset: Claude Code then uses the token alone
+        "ANTHROPIC_AUTH_TOKEN": "sk-or-own",
+        "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "anthropic/claude-sonnet-5.5",
+    }
+    agent.check_own_key(agent.AgentSpec("claude"), OPENROUTER_AGENT)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"ANTHROPIC_AUTH_TOKEN": "the server's token"},  # not the account's own key
+     {"ANTHROPIC_BASE_URL": "https://gateway.example.com"}],  # not OpenRouter
+)  # fmt: skip
+def test_an_auth_token_that_isnt_the_accounts_openrouter_key_never_reaches_the_agent(
+    windows, change
+):
+    env = agent.child_env(OPENROUTER_AGENT | change)
+    assert "ANTHROPIC_AUTH_TOKEN" not in env and "ANTHROPIC_API_KEY" not in env
+
+
+def test_on_own_keys_without_anthropic_or_openrouter_no_agent_runs():
+    own = {"JOB_PIPELINE_OWN_AI_KEY": "1", "OPENAI_API_KEY": "sk-own-openai"}
+    with pytest.raises(agent.LLMError, match="Anthropic or OpenRouter"):
+        agent.check_own_key(agent.AgentSpec("claude"), own)
+
+
 def test_on_an_accounts_own_key_only_the_claude_agent_runs():
-    agent.check_own_key(agent.AgentSpec("claude"), {"JOB_PIPELINE_OWN_AI_KEY": "1"})
+    own = {"JOB_PIPELINE_OWN_AI_KEY": "1", "ANTHROPIC_API_KEY": "sk-ant-own"}
+    agent.check_own_key(agent.AgentSpec("claude"), own)
     agent.check_own_key(agent.AgentSpec("copilot"), {})
     with pytest.raises(agent.LLMError, match="claude"):
-        agent.check_own_key(agent.AgentSpec("copilot"), {"JOB_PIPELINE_OWN_AI_KEY": "1"})
+        agent.check_own_key(agent.AgentSpec("copilot"), own)

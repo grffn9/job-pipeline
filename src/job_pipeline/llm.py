@@ -58,10 +58,14 @@ MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", 
 # ANTHROPIC_API_KEY bills that key instead of the subscription, and an agent with tools could
 # read them. The Gemini CLI keeps GEMINI_API_KEY, which it may sign in with.
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY")
-# "1" in a run on a ui account's own key (accounts.Credential): its AI is only the API models
-# that key opens, and the apply agent signs in with it, never with the server's logins.
+# "1" in a run on a ui account's own keys (accounts.Credential): its AI is only the API models
+# those keys open, and the apply agent signs in with its Anthropic or OpenRouter key, never
+# with the server's logins.
 OWN_KEY_VAR = "JOB_PIPELINE_OWN_AI_KEY"
-OWN_KEY_VARS = ("ANTHROPIC_API_KEY",)
+OWN_KEY_VARS = API_KEY_VARS  # every provider an account may connect (accounts.PROVIDERS)
+# Where Claude Code reaches Claude through OpenRouter: an account connected to OpenRouter alone
+# signs its apply agent in there, with that key as ANTHROPIC_AUTH_TOKEN.
+OPENROUTER_ANTHROPIC_URL = "https://openrouter.ai/api"
 
 
 def own_keys(environ=None) -> dict[str, str] | None:

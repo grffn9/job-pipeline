@@ -72,7 +72,7 @@ def test_with_no_key_and_no_cli_a_task_says_what_to_set(monkeypatch):
         Router.load().run("p", web=True, task="suggest_companies")
     message = str(e.value)
     assert "suggest_companies (it searches the web)" in message
-    assert "ANTHROPIC_API_KEY or GEMINI_API_KEY in .env" in message
+    assert "ANTHROPIC_API_KEY or GEMINI_API_KEY or OPENROUTER_API_KEY in .env" in message
     assert "OPENAI_API_KEY" not in message  # it has no web search here
     assert "claude or copilot CLI" in message
 
@@ -244,6 +244,25 @@ def test_openai_compatible_hosts_get_a_chat_completion(monkeypatch):
     assert sent[0]["headers"]["Authorization"] == "Bearer o-secret"
     with pytest.raises(llm.LLMError, match="no web search"):
         ai_adapters.run_openai(spec("openai", base_url="https://h/v1"), "p", web=True)
+
+
+def test_openrouter_searches_the_web_through_its_web_plugin_and_keeps_no_data(monkeypatch):
+    monkeypatch.setenv("T_KEY", "or-secret")
+    sent = fake_urlopen(
+        monkeypatch,
+        {
+            "choices": [{"message": {"content": "[1]"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        },
+    )
+    b = spec("openai", base_url="https://openrouter.ai/api/v1", web=True,
+             extra_body={"provider": {"data_collection": "deny"}})  # fmt: skip
+    out = ai_adapters.run_openai(b, "p", web=True)
+    assert out == "[1]" and out.searches == 1
+    assert sent[0]["body"]["plugins"] == [{"id": "web"}]
+    assert sent[0]["body"]["provider"] == {"data_collection": "deny"}
+    ai_adapters.run_openai(b, "p", web=False)
+    assert "plugins" not in sent[1]["body"]
 
 
 def test_http_errors_say_what_happened_without_the_key(monkeypatch):
@@ -687,6 +706,34 @@ def test_on_an_accounts_own_key_only_the_api_models_it_opens_run(monkeypatch):
     assert all(b.key == "sk-ant-own" for b in r.backends)
     assert "sk-ant-own" not in repr(r.backends[0])
     assert r.ranked("suggest_companies", web=True)
+
+
+def test_an_account_on_openrouter_alone_gets_every_task_on_its_key(monkeypatch):
+    # OpenRouter connects by signing in, so it may be the only AI an account has: its models
+    # take every task, web search included, and its decision models pick between them.
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "server's")
+    r = Router.load(own={"OPENROUTER_API_KEY": "sk-or-own"})
+    assert {b.account for b in r.backends} == {"openrouter"}
+    assert all(b.key == "sk-or-own" for b in r.backends)
+    for task in r.tasks.values():
+        assert r.ranked(task.name, web=task.web), f"nothing on OpenRouter for {task.name}"
+    assert r.deciders  # the decision models run on the same key
+
+
+def test_each_connected_provider_opens_only_its_own_models(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    own = {"OPENAI_API_KEY": "sk-own", "GEMINI_API_KEY": "AIza-own", "ANTHROPIC_API_KEY": ""}
+    r = Router.load(own=own)
+    assert {b.account for b in r.backends} == {"openai-api", "gemini-api"}
+    assert r.ranked("suggest_companies", web=True)  # Gemini searches the web
+
+
+def test_a_server_with_direct_keys_prefers_them_to_the_same_model_on_openrouter(monkeypatch):
+    for var in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.setenv(var, "server's")
+    r = Router.load()
+    assert r.ranked("scan_site", web=True)[0].account == "claude-api"
 
 
 def test_a_run_flagged_as_on_its_own_key_routes_to_it(monkeypatch):
