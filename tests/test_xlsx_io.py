@@ -861,6 +861,33 @@ def test_export_shows_the_survey_title_each_job_fits(tmp_path):
     assert got == {"Acme": "AI Engineer", "Beta": ""}
 
 
+def test_export_shows_each_employers_company_size_and_blank_when_unknown(tmp_path):
+    import csv
+
+    from openpyxl import load_workbook
+
+    from job_pipeline.models import Job
+    from job_pipeline.prefs import Prefs
+    from job_pipeline.xlsx_io import export
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([Job(c, "AI Engineer", f"https://{c}/1") for c in ("Acme", "Beta", "Cora")],
+               "2026-11-14")  # fmt: skip
+        rows = db.list()
+    prefs = Prefs(employer_types=(("Acme", "large"), ("beta", "growth")))
+    export(rows, tmp_path / "out.csv", prefs)
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        got = {r["Company"]: r["Company Size"] for r in csv.DictReader(f)}
+    assert got == {"Acme": "Large", "Beta": "Scale-up", "Cora": ""}
+    export(rows, tmp_path / "out.xlsx", prefs)
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    heads = [c.value for c in ws[1]]
+    company, size = heads.index("Company"), heads.index("Company Size")
+    assert size == company + 1  # beside the company it describes
+    got = {r[company]: r[size] for r in ws.iter_rows(min_row=2, values_only=True)}
+    assert got == {"Acme": "Large", "Beta": "Scale-up", "Cora": None}  # blank cell
+
+
 def test_export_shows_the_growth_score_and_blank_for_no_signal(tmp_path):
     import csv
 

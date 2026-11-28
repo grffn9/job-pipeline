@@ -184,6 +184,38 @@ def test_job_rows_rank_by_title_fit_and_show_the_title_each_job_fits(tmp_path):
     assert ("title_fit", "Title fit") in [(c["key"], c["label"]) for c in ui.COLUMNS]
 
 
+def test_job_rows_show_each_employers_company_size_and_sort_it_by_your_company_types(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        names = ("Acme", "Beta", "Cora", "Dune", "Echo")
+        db.add([Job(c, "AI Engineer", f"https://{c}/1") for c in names], "2026-11-14")
+        rows = db.list()
+    prefs = Prefs(
+        company_types=("startup", "growth", "large"),
+        employer_types=(("Acme", "large"), ("Beta", "startup"), ("Cora", "growth"),
+                        ("Dune", "midsize")),
+    )  # fmt: skip
+    got = {r["company"]: r for r in ui.job_rows(rows, prefs, tmp_path)}
+    assert [got[c]["size"] for c in ("Acme", "Beta", "Cora", "Dune", "Echo")] == [
+        "Large", "Startup", "Scale-up", "Mid-size", ""
+    ]  # fmt: skip
+    assert [got[c]["size_sort"] for c in ("Beta", "Cora", "Acme")] == [1, 2, 3]  # your order
+    assert got["Dune"]["size_sort"] == 4  # a kind you left out follows the ones you want
+    assert got["Echo"]["size_sort"] is None  # unknown sorts last
+    assert ("size", "Company size") in [(c["key"], c["label"]) for c in ui.COLUMNS]
+
+
+def test_job_rows_sort_company_size_by_its_kind_when_you_name_no_company_types(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([Job("Acme", "AI Engineer", "https://a/1"), Job("Beta", "AI", "https://b/1")],
+               "2026-11-14")  # fmt: skip
+        rows = db.list()
+    prefs = Prefs(employer_types=(("Acme", "small"),))
+    got = {r["company"]: r for r in ui.job_rows(rows, prefs, tmp_path)}
+    assert got["Acme"]["size"] == "Small"
+    assert got["Acme"]["size_sort"] == 1  # a known kind still sorts before an unknown one
+    assert got["Beta"]["size_sort"] is None
+
+
 def test_job_rows_sort_where_by_how_well_the_place_suits_you(jobs):
     prefs = Prefs(commute=(("A", ("Boston, MA",)),), rank=("location", "fde"))
     rows = {r["id"]: r for r in ui.job_rows(jobs.rows, prefs, jobs.applications)}
@@ -219,7 +251,8 @@ def test_columns_cover_every_property_a_row_has(jobs):
     row = ui.job_rows(jobs.rows, Prefs(), jobs.applications)[0]
     keys = [c["key"] for c in ui.COLUMNS]
     assert len(keys) == len(set(keys))
-    sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort"}
+    sort_only = {"pay_sort", "where_sort", "culture_sort", "stability_sort", "title_fit_sort",
+                 "size_sort"}  # fmt: skip
     not_shown = {"can_apply", "can_open", "position"}  # position: the order the rows show in
     # Shown inside other columns: why a hidden row is ruled out, the form's essays (Materials),
     # every place the job lists (Location in full), and which fields were corrected by hand.
@@ -1871,8 +1904,8 @@ def test_columns_say_how_each_correctable_field_is_edited():
     assert spec["deadline"]["kind"] == "date"
     assert spec["materials"] == {"kind": "multi", "options": list(edits.MATERIALS)}
     assert spec["culture"]["kind"] == "choice"
-    for key in ("rank", "id", "effort", "where", "title_fit", "job_id", "source", "scan_date",
-                "status", "packet", "form_read"):  # fmt: skip
+    for key in ("rank", "id", "effort", "where", "title_fit", "size", "job_id", "source",
+                "scan_date", "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
 
 

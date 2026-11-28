@@ -116,6 +116,7 @@ COLUMNS = [
         ("title", "Position"),
         ("title_fit", "Title fit"),
         ("company", "Company"),
+        ("size", "Company size"),
         ("where", "Location"),
         ("pay", "Pay"),
         ("effort", "Effort"),
@@ -160,8 +161,10 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
     score, None for no signal), stability as text (and stability_sort, -1 stable or 1 temporary,
     None for no signal), the prefs job title it fits (title_fit, "" for none, and
-    title_fit_sort, 1 for the most wanted, None for none), why the prefs filter it out (""
-    when they keep it), and whether it can be applied or opened."""
+    title_fit_sort, 1 for the most wanted, None for none), the employer's kind of company in
+    short (size, "" when unknown, and size_sort, its place in prefs.company_types from 1, a kind
+    left out after those, None for unknown), why the prefs filter it out ("" when they keep it),
+    and whether it can be applied or opened."""
     ranked = rank.rank_rows(rows, prefs)
     out = []
     for n, row in enumerate(ranked, start=1):
@@ -187,6 +190,8 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "title_fit_sort": prefs.titles.index(summary["title_fit"]) + 1
             if summary["title_fit"]
             else None,
+            "size": summary["size"],
+            "size_sort": int(rank.size_fit(row, prefs)) + 1 if summary["size"] else None,
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",
             "can_open": packet_folder(row, applications) is not None,

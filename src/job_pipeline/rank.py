@@ -11,7 +11,7 @@ from .comp import Pay
 from .db import norm, parse_date
 from .match import Target
 from .models import Job, category_priority
-from .prefs import Prefs
+from .prefs import COMPANY_TYPE_LABELS, Prefs
 
 # Extra work each required document costs. Resume, optional items and unknown names cost 0.
 _MATERIAL_EFFORT = {
@@ -294,8 +294,9 @@ def similar_to(rows: list[dict]) -> dict[int, int]:
 
 
 def summary(rec: dict, prefs: Prefs) -> dict:
-    """What a listing shows: where (the winning place, or the bucket), pay, effort and the
-    prefs title the job fits ("" for none)."""
+    """What a listing shows: where (the winning place, or the bucket), pay, effort, the prefs
+    title the job fits ("" for none) and the employer's kind of company in short ("" when
+    unknown)."""
     best = verdict(rec, prefs)
     pay = _pay(rec)
     fit = title_fit(rec, prefs.titles)
@@ -304,4 +305,5 @@ def summary(rec: dict, prefs: Prefs) -> dict:
         "pay": f"${int(pay.annual_min / 1000 + 0.5)}K" if pay else "",
         "effort": _effort(rec),
         "title_fit": prefs.titles[fit] if fit < len(prefs.titles) else "",
+        "size": COMPANY_TYPE_LABELS.get(prefs.type_of(str(rec.get("company") or "")), ""),
     }

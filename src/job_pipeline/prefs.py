@@ -102,6 +102,15 @@ RANK_KEYS = (
 # them: large enterprises, mid-size companies, scale-ups, startups, small businesses and
 # government, nonprofits and universities.
 COMPANY_TYPES = ("large", "midsize", "growth", "startup", "small", "public")
+# The short label each kind gets where a job is shown (the ui's Company size column, export).
+COMPANY_TYPE_LABELS = {
+    "large": "Large",
+    "midsize": "Mid-size",
+    "growth": "Scale-up",
+    "startup": "Startup",
+    "small": "Small",
+    "public": "Public",
+}
 _TOP_KEYS = (
     "home",
     "commute",
