@@ -34,8 +34,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
   `/api/jobs/unmark` / `update --unmark` removes fields from `edited` so future scans can update them again;
-  `JobDB.remove` marks a job
-  `removed` instead of deleting it, so `JobDB.add` leaves it out when a scan finds it again, and
+  `JobDB.remove` / `remove_jobs` marks jobs
+  `removed` instead of deleting them, so `JobDB.add` leaves them out when a scan finds them again
+  (`JobDB.restore_jobs`, the ui's Undo and Removed jobs list via `/api/jobs/restore` and
+  `/api/jobs/removed`, puts them back), and
   a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
   text the ui shows (the full error goes to the log), `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.

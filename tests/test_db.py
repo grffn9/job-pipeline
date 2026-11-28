@@ -1842,6 +1842,30 @@ def test_remove_company_keeps_removed_jobs_so_adding_it_again_does_not_bring_the
         assert db.list() == []
 
 
+def test_several_jobs_are_removed_and_restored_together(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("A"), make("B"), make("C")], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.remove_jobs([ids["A"], ids["C"]], "2026-11-20")
+        assert [r["title"] for r in db.list()] == ["B"]
+        assert sorted(r["title"] for r in db.list(removed=True)) == ["A", "C"]
+        db.restore_jobs([ids["A"], ids["C"]])
+        assert sorted(r["title"] for r in db.list()) == ["A", "B", "C"]
+
+
+def test_removing_or_restoring_several_with_one_missing_changes_nothing(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("A"), make("B")], "2026-11-14")
+        ids = [r["id"] for r in db.list()]
+        with pytest.raises(JobNotFound, match="No job with id 99"):
+            db.remove_jobs([ids[0], 99], "2026-11-20")
+        assert len(db.list()) == 2
+        db.remove_jobs(ids, "2026-11-20")
+        with pytest.raises(JobNotFound, match="No job with id 99"):
+            db.restore_jobs([ids[0], 99])
+        assert db.list() == []
+
+
 def test_removing_a_job_backs_up_the_database_first(tmp_path):
     backups = tmp_path / "backups"
     with JobDB(tmp_path / "jobs.db") as db:

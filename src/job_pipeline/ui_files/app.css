@@ -1052,6 +1052,20 @@ main {
   z-index: 50;
 }
 
+/* A removal's Undo, on the toast's dark background. */
+.toast .toast-action {
+  margin-left: 12px;
+  padding: 2px 10px;
+  color: var(--bg);
+  background: transparent;
+  border: 1px solid var(--bg);
+  font-weight: 600;
+}
+
+.toast .toast-action[hidden] {
+  display: none;
+}
+
 dialog {
   width: min(520px, calc(100vw - 32px));
   color: var(--fg);
@@ -1113,6 +1127,28 @@ dialog::backdrop {
   gap: 14px;
   max-height: 55vh;
   overflow: auto;
+}
+
+.removed-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+  max-height: 55vh;
+  overflow: auto;
+}
+
+.removed-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.removed-list .removed-name {
+  flex: 1;
+  min-width: 0;
+  display: grid;
 }
 
 .question-list label {
