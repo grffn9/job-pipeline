@@ -126,3 +126,20 @@ def test_parse_checks_a_profile_mapping_without_a_file():
     assert (person.full_name, person.authorized, person.sponsorship) == ("Ada Lovelace", True, None)
     with pytest.raises(applicant.ApplicantError, match="the survey: last_name is required"):
         applicant.parse({"first_name": "Ada", "email": "ada@example.com"}, "the survey")
+
+
+def test_location_and_current_company_are_optional_text(tmp_path):
+    text = (
+        "first_name: A\nlast_name: B\nemail: a@b.co\n"
+        "location: ' Burlington, VT '\ncurrent_company: Acme\n"
+    )
+    a = applicant.load(write(tmp_path, text))
+    assert (a.location, a.current_company) == ("Burlington, VT", "Acme")
+    silent = applicant.load(write(tmp_path, "first_name: A\nlast_name: B\nemail: a@b.co\n"))
+    assert (silent.location, silent.current_company) == ("", "")
+
+
+def test_a_location_must_be_text(tmp_path):
+    text = "first_name: A\nlast_name: B\nemail: a@b.co\nlocation:\n  city: Burlington\n"
+    with pytest.raises(ApplicantError, match="location must be text"):
+        applicant.load(write(tmp_path, text))

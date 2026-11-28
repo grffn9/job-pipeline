@@ -26,6 +26,7 @@ from job_pipeline import (
     ui,
 )
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
+from job_pipeline.forms import Field
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.sources import Source
@@ -1918,6 +1919,65 @@ def test_manual_job_can_be_added_from_the_page(site):
     assert status == 201 and duplicate["added"] is False and duplicate["job"]["id"] == job["id"]
 
 
+class FakeRater:
+    """Plays llm.rate_mission for the page's Add job: scores each job, or raises error."""
+
+    def __init__(self, score=4, error=None):
+        self.score, self.error, self.calls = score, error, []
+
+    def __call__(self, jobs, causes, own_ai):
+        self.calls.append(([(j.company, j.title) for j in jobs], causes, own_ai))
+        if self.error:
+            raise llm.LLMError(self.error)
+        for j in jobs:
+            j.mission = self.score
+
+
+MANUAL = {"company": "Manual Co", "title": "Applied AI Engineer"}
+
+
+def added_row(site, body=MANUAL) -> dict:
+    status, _, data = post(site, "/api/add", body)
+    assert status == 201 and data["added"] is True
+    with JobDB(site.db_path) as db:
+        return db.get(data["job"]["id"])
+
+
+def name_causes(site, causes: str) -> None:
+    """The survey's causes answer, which the page's prefs take as mission."""
+    onboarding.Onboarding(site.onboarding).answer("causes", causes)
+
+
+def test_a_job_added_from_the_page_is_rated_against_the_causes(site):
+    site.app.rate_mission = rate = FakeRater(score=4)
+    name_causes(site, "Clean energy")
+    row = added_row(site)
+    assert rate.calls == [([("Manual Co", "Applied AI Engineer")], "Clean energy", None)]
+    assert row["mission"] == 4 and "mission" not in row["edited"]  # a scan's score, not yours
+
+
+@pytest.mark.parametrize("causes, ai", [("", True), ("Clean energy", False)])
+def test_a_job_added_from_the_page_without_causes_or_ai_has_no_mission_signal(site, causes, ai):
+    site.app.rate_mission = rate = FakeRater()
+    name_causes(site, causes)
+    site.ws.ai = ai
+    assert added_row(site)["mission"] == 0 and rate.calls == []
+
+
+def test_a_job_added_from_the_page_is_saved_when_rating_fails(site):
+    site.app.rate_mission = FakeRater(error="all LLM backends failed")
+    name_causes(site, "Clean energy")
+    row = added_row(site)
+    assert (row["company"], row["mission"]) == ("Manual Co", 0)
+
+
+def test_a_job_already_saved_is_not_rated_again_from_the_page(site):
+    site.app.rate_mission = rate = FakeRater()
+    name_causes(site, "Clean energy")
+    added_row(site)
+    assert post(site, "/api/add", MANUAL)[2]["added"] is False and len(rate.calls) == 1
+
+
 def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
     post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
@@ -2708,6 +2768,126 @@ def test_remove_waits_while_a_run_works_on_the_packet(site, monkeypatch):
     assert (folder / "4_Acme_AI_Cover_Letter.docx").is_file()
     body = {"id": site.ids.ready, "piece": "letter"}
     assert call(site, "POST", "/api/review/remove", body)[0] == 403  # no page token
+
+
+# --- Check the form again: a fresh read of the form suggests what the packet lacks ---
+
+FORM = [
+    Field("Resume/CV", "file", True, "resume"),
+    Field("Cover letter", "file", False, "cover_letter", "Address it to the hiring team."),
+    Field("Why do you want to work at Acme?", "long", True, "q1", "In 200 words or\n\nfewer."),
+    Field("Describe a  system you built.", "long", True, "q2"),
+    Field("LinkedIn", "url", False, "q3"),
+]
+HAS_RESUME = [{"piece": "resume"}]
+
+
+def test_form_check_suggests_the_letter_and_essays_a_packet_lacks():
+    got = ui.form_check(FORM, HAS_RESUME)
+    assert got["read"] is True
+    assert got["materials"] == ["Resume", "Cover Letter (optional)"]
+    assert got["missing"] == [
+        {"piece": "letter", "label": "Cover letter",
+         "why": "The form asks for a cover letter (optional)",
+         "details": "Address it to the hiring team."},
+        {"piece": "answers", "label": "Essay answers", "why": "The form asks 2 essay questions",
+         "details": "Why do you want to work at Acme?\nIn 200 words or fewer.\n\n"
+                    "Describe a system you built."},
+    ]  # fmt: skip
+    assert got["rule"] == "" and got["message"].startswith("The form asks for")
+
+
+def test_the_essay_questions_it_fills_in_read_back_as_the_forms_questions():
+    details = ui.form_check(FORM, HAS_RESUME)["missing"][1]["details"]
+    assert [(f.label, f.description) for f in apply.essay_fields(details)] == [
+        ("Why do you want to work at Acme?", "In 200 words or fewer."),
+        ("Describe a system you built.", ""),
+    ]
+
+
+def test_form_check_suggests_nothing_the_packet_already_has():
+    pieces = [{"piece": "resume"}, {"piece": "letter"}, {"piece": "answers"}]
+    got = ui.form_check(FORM, pieces)
+    assert got["read"] is True and got["missing"] == []
+    assert got["message"] == "The form doesn't ask for anything this packet lacks."
+    assert ui.form_check([Field("Resume", "file", True)], HAS_RESUME)["missing"] == []
+
+
+def test_form_check_never_suggests_essays_under_a_rule_on_using_ai():
+    got = ui.form_check(FORM, HAS_RESUME, "Do not use AI to write your answers.")
+    assert [m["piece"] for m in got["missing"]] == ["letter"]
+    assert "rule on applicants using AI" in got["message"]
+    on_form = [*FORM, Field("AI policy", "choice", True, "q9",
+                            "Do not use AI tools to write your application.")]  # fmt: skip
+    got = ui.form_check(on_form, HAS_RESUME)
+    assert got["rule"] and [m["piece"] for m in got["missing"]] == ["letter"]
+
+
+def test_a_form_that_cant_be_read_says_so():
+    got = ui.form_check(None, HAS_RESUME)
+    assert (got["read"], got["missing"], got["materials"]) == (False, [], [])
+    assert got["message"] == ui.FORM_UNREAD
+
+
+class FakeForm:
+    """Stands in for the board read of a job's application form."""
+
+    def __init__(self, reply=None):
+        self.reply, self.calls = reply, []
+
+    def __call__(self, row):
+        self.calls.append(row["id"])
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+def test_check_the_form_again_suggests_what_the_packet_lacks(site):
+    packet(site, letter=False, answers=False)
+    site.ws.read_form = form = FakeForm(FORM)
+    status, _, data = post(site, "/api/review/form", {"id": site.ids.ready})
+    assert status == 200 and form.calls == [site.ids.ready]
+    assert data["read"] is True
+    assert [m["piece"] for m in data["missing"]] == ["letter", "answers"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]
+    assert site.launch.calls == []  # a read of the form: no run, no agent
+
+
+def test_a_rule_the_form_shows_is_recorded_and_its_essays_not_offered(site):
+    packet(site, letter=False, answers=False)
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    site.ws.read_form = FakeForm([*FORM, rule])
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert [p["piece"] for p in data["addable"]] == ["letter"]
+    with site.ws.open_db() as db:
+        assert "Do not use AI" in db.get(site.ids.ready)["ai_rule"]
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
+    assert post(site, "/api/review/add", body)[0] == 409
+
+
+@pytest.mark.parametrize("reply", [None, RuntimeError("board changed")])
+def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply):
+    packet(site, letter=False)
+    site.ws.read_form = FakeForm(reply)
+    status, _, data = post(site, "/api/review/form", {"id": site.ids.ready})
+    assert status == 200 and data["read"] is False and data["message"] == ui.FORM_UNREAD
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]  # more questions
+    assert post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 202
+
+
+def test_a_server_that_reads_no_forms_says_so(site):
+    packet(site, letter=False)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["read"] is False and data["message"] == ui.NO_FORM_READER
+
+
+def test_checking_the_form_needs_a_job_with_a_packet(site):
+    packet(site)
+    site.ws.read_form = form = FakeForm(FORM)
+    assert post(site, "/api/review/form", {})[0] == 400
+    assert post(site, "/api/review/form", {"id": site.ids.ml})[0] == 409
+    assert call(site, "POST", "/api/review/form", {"id": site.ids.ready})[0] == 403
+    assert form.calls == []
 
 
 def revised(site, piece="resume"):
@@ -3703,6 +3883,22 @@ def test_ui_caches_each_accounts_review_pdfs_in_its_own_runs_folder(served):
     assert me.previews.folder == folder_of(ME) / "runs" / "previews"  # never in a packet
     assert friend.previews.folder == folder_of(FRIEND) / "runs" / "previews"
     assert me.previews.exporters is None  # the installed exporters, read at each render
+
+
+def test_ui_reads_each_jobs_form_from_its_board_in_sources_yaml(served, monkeypatch):
+    seen = []
+
+    def fake_read_form(row, entry):
+        seen.append((row["company"], entry))
+        return [Field("Resume", "file", True, "resume")]
+
+    monkeypatch.setattr(cli.posting, "read_form", fake_read_form)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(ME)
+    entry = cli.load_sources(Path("sources.yaml"))["Anthropic"]
+    assert ws.read_form({"company": "anthropic"}) == [Field("Resume", "file", True, "resume")]
+    assert ws.read_form({"company": "Nobody Inc"}) is not None
+    assert seen == [("anthropic", entry), ("Nobody Inc", None)]
 
 
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
@@ -5037,6 +5233,68 @@ def test_the_column_menu_opens_from_the_keyboard_and_escape_returns_focus(site, 
     page.keyboard.press("Escape")
     assert page.is_hidden("#column-menu")
     assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
+
+
+def count_column_menu_opens(page) -> None:
+    """Count each time the column menu is filled, in window.columnMenuOpens."""
+    page.evaluate(
+        """() => {
+            window.columnMenuOpens = 0;
+            new MutationObserver((records) => {
+                window.columnMenuOpens += records.filter((r) => r.addedNodes.length).length;
+            }).observe(document.querySelector('#column-menu'), { childList: true });
+        }"""
+    )
+
+
+@pytest.mark.parametrize("init", [{"key": "F10", "shiftKey": True}, {"key": "ContextMenu"}])
+def test_a_menu_key_on_a_header_opens_the_column_menu_without_a_contextmenu_event(
+    site, browser, init
+):
+    # Chromium on macOS sends no contextmenu event for these keys: a bare keydown is all
+    # the page gets, so the header must open its menu from that.
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    count_column_menu_opens(page)
+    sort = f"#grid th[data-key='{key}'] button.sort"
+    page.focus(sort)
+    page.eval_on_selector(
+        sort,
+        "(b, init) => b.dispatchEvent("
+        "new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }))",
+        init,
+    )
+    page.wait_for_selector("#column-menu:not([hidden])")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    assert page.evaluate("() => document.activeElement.closest('#column-menu') !== null")
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#column-menu")
+    assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
+
+
+@pytest.mark.parametrize("press", ["Shift+F10", "ContextMenu"])
+def test_a_menu_key_on_a_header_opens_the_column_menu_once(site, browser, press):
+    # Where the browser also turns the key into a contextmenu event, the menu still opens
+    # only once, and that event never brings up the browser's own menu over it.
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    count_column_menu_opens(page)
+    page.focus(f"#grid th[data-key='{key}'] button.sort")
+    page.keyboard.press(press)
+    page.wait_for_selector("#column-menu:not([hidden])")
+    page.wait_for_timeout(200)
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    late = page.evaluate(
+        """() => {
+            const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+            document.activeElement.dispatchEvent(e);
+            return e.defaultPrevented;
+        }"""
+    )
+    assert late, "a contextmenu that lands on the open menu must not show the browser's menu"
+    assert page.evaluate("() => window.columnMenuOpens") == 1
 
 
 def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
