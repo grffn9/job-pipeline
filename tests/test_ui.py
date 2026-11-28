@@ -1572,6 +1572,14 @@ def test_apply_builds_only_new_jobs(site):
     assert site.launch.calls == []
 
 
+def test_apply_refuses_a_removed_job(site):
+    assert post(site, "/api/jobs/remove", {"id": site.ids.ml})[0] == 200
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.fde, site.ids.ml]})
+    assert status == 409
+    assert data["error"] == f"#{site.ids.ml} was removed: restore it first"
+    assert site.launch.calls == []
+
+
 def stored(site, job_id: int) -> dict:
     with JobDB(site.db_path) as db:
         return db.get(job_id)
@@ -2814,6 +2822,26 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
     assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
+
+
+def test_the_download_keeps_removed_jobs_in_a_sheet_of_their_own(site):
+    assert "removed-jobs.xlsx" not in export(site)[2]  # none removed yet
+    assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200  # one applied to
+    with JobDB(site.db_path) as db:
+        title = db.get(site.ids.uk)["title"]
+    files = export(site)[2]
+    assert sheet_titles(files["removed-jobs.xlsx"]) == [title]
+    assert title not in sheet_titles(files["jobs.xlsx"])
+
+
+def test_an_account_whose_jobs_are_all_removed_still_has_data_to_download(site):
+    with JobDB(site.db_path) as db:
+        for row in db.list():
+            db.remove(row["id"], "2026-11-20")
+    shutil.rmtree(site.onboarding, ignore_errors=True)
+    status, _, files = export(site)
+    assert status == 200 and sheet_titles(files["jobs.xlsx"]) == []
+    assert sheet_titles(files["removed-jobs.xlsx"])
 
 
 def test_the_download_lists_jobs_in_the_order_you_dragged_them(site, tmp_path):

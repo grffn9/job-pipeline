@@ -42,7 +42,7 @@ from . import prefs as prefs_file
 from .auth import cloudflare_access
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .company_book import CompanyBook
-from .db import CORRECTABLE, DBError, JobDB, JobNotFound
+from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
 from .match import prefilter
 from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
@@ -783,10 +783,14 @@ def cmd_apply(args) -> int:
         rows = []
         for job_id in dict.fromkeys(args.ids):
             try:
-                rows.append(db.get(job_id))
+                row = db.get(job_id)
             except JobNotFound as e:
                 _print(f"error: {e}")
                 return 1
+            if row["removed"]:
+                _print(f"error: {removed_message(job_id)}")
+                return 1
+            rows.append(row)
         if args.top is not None:
             rows = _top(db, args, prefs)
             if not rows:
