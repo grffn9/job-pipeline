@@ -2128,6 +2128,84 @@ def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
     assert shown["orderReset"] is False
 
 
+# --- the signal columns: Benefits and Growth (0-N scores) and Culture (a labelled score) ---
+
+SIGNAL_COLUMNS = [
+    {"key": "company", "label": "Company"},
+    {"key": "title", "label": "Position"},
+    {"key": "benefits", "label": "Benefits"},
+    {"key": "growth", "label": "Growth"},
+    {"key": "culture", "label": "Culture"},
+]
+
+
+def signal_views(jobs: list[dict]) -> dict:
+    return views(jobs) | {"/api/jobs": jobs_view(jobs, columns=SIGNAL_COLUMNS)}
+
+
+def column(shown: dict, key: str) -> list[str]:
+    """That column's cell text in each row, top to bottom."""
+    return [shown["cells"][str(id_)][key] for id_ in shown["rows"]]
+
+
+@pytest.mark.parametrize("key", ["benefits", "growth"])
+def test_a_score_cell_holds_its_number_and_is_blank_without_a_signal(key):
+    scores = {1: 3, 2: 1, 3: 0, 4: None}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(5)]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, key) == ["3", "1", "", "", ""]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_sorting_by_a_score_orders_it_numerically_with_no_signal_last(key, label):
+    # Rank order puts the no-signal rows (0, null, missing) among the scored ones.
+    scores = {1: None, 2: 2, 3: 0, 4: 4, 5: 1}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(6)]
+    up = run_page(signal_views(jobs), actions=[{"sort": label}])
+    assert up["rows"] == [5, 2, 4, 1, 3, 6]
+    down = run_page(signal_views(jobs), actions=[{"sort": label}, {"sort": label}])
+    assert down["rows"] == [4, 2, 5, 1, 3, 6]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_no_signal_rows_sort_where_blank_text_cells_do(key, label):
+    # The same rows once with a missing score and once with a blank company name.
+    filled = [1, 3, 4]
+    scored = [job(i, **({key: i} if i in filled else {})) for i in range(1, 6)]
+    named = [job(i, company=f"Co {i}" if i in filled else "") for i in range(1, 6)]
+    for clicks in (1, 2):
+        by_score = run_page(signal_views(scored), actions=[{"sort": label}] * clicks)
+        by_name = run_page(signal_views(named), actions=[{"sort": "Company"}] * clicks)
+        assert by_score["rows"] == by_name["rows"]
+        assert by_score["rows"][-2:] == [2, 5]
+
+
+def test_a_culture_cell_shows_its_label_and_is_blank_without_a_signal():
+    jobs = [
+        job(1, culture="good signs", culture_sort=3),
+        job(2, culture="", culture_sort=None),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4),
+    ]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, "culture") == ["good signs", "", "warning signs", ""]
+
+
+def test_sorting_by_culture_follows_its_score_not_its_label_with_no_signal_last():
+    jobs = [
+        job(1, culture="", culture_sort=None),
+        job(2, culture="good signs", culture_sort=3),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4, culture="ordinary", culture_sort=2),
+        job(5),
+    ]
+    up = run_page(signal_views(jobs), actions=[{"sort": "Culture"}])
+    assert up["rows"] == [3, 4, 2, 1, 5]  # warning signs, ordinary, good signs: not A to Z
+    assert column(up, "culture") == ["warning signs", "ordinary", "good signs", "", ""]
+    down = run_page(signal_views(jobs), actions=[{"sort": "Culture"}, {"sort": "Culture"}])
+    assert down["rows"] == [2, 4, 3, 1, 5]
+
+
 # --- removing a job: the row's Remove button ---
 
 
