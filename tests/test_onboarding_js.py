@@ -87,23 +87,58 @@ def test_an_upload_that_completes_the_survey_starts_the_scan_on_next():
     assert shown["scans"] == 1
 
 
+DRAFTED = "Skipped: every letter follows the style drafted for you"
+DROP_DRAFT = "Use a standard style instead"
+
+
 @pytest.mark.parametrize(
     ("drafted", "shown"),
     [
         (False, "Skipped: we'll use a standard style"),
-        (
-            True,
-            "Skipped: a standard style was drafted for you (cover_letter.docx) and used "
-            "for every letter",
-        ),
+        (True, f"{DRAFTED} Download cover_letter.docx {DROP_DRAFT}"),
     ],
 )
 def test_the_summary_says_when_the_skipped_cover_letter_was_written(drafted, shown):
     view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
     view["letter_drafted"] = drafted
-    summary = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])["summary"]
+    shown_page = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])
+    summary = shown_page["summary"]
     assert summary["Cover letter style"] == shown
     assert summary["Resume style"].startswith("General_ML_Resume.docx")
+    link = {"text": "Download cover_letter.docx", "href": "/api/onboarding/letter-draft",
+            "download": "cover_letter.docx"}  # fmt: skip
+    drafts = [x for x in shown_page["links"] if x["href"] == link["href"]]
+    assert drafts == ([link] if drafted else [])
+
+
+def test_the_drafted_cover_letter_can_be_dropped_from_the_summary():
+    view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
+    after = json.loads(json.dumps(view))
+    view["letter_drafted"] = True
+    shown = run_survey(
+        {
+            "*": view,
+            "/api/onboarding/pull": {"state": "idle"},
+            "/api/onboarding/letter-draft/remove": after,
+        },
+        [f"click:{DROP_DRAFT}"],
+    )
+    assert [p["path"] for p in shown["posted"]] == ["/api/onboarding/letter-draft/remove"]
+    assert shown["summary"]["Cover letter style"] == "Skipped: we'll use a standard style"
+    assert shown["error"] in ("", None)
+
+
+def test_editing_a_drafted_cover_letter_offers_to_keep_the_draft_not_lose_it():
+    answers = {i: ["x"] for i in IDS} | {"resume": RESUME, "cover_letter": None}
+    view = survey_view(answers, at=None, complete=True)
+    view["letter_drafted"] = True
+    pull = {"/api/onboarding/pull": {"state": "idle"}}
+    shown = run_survey({"*": view, **pull}, ["click:Edit Cover letter style"])
+    assert f"{DRAFTED} (cover_letter.docx)" in shown["text"]
+    shown = run_survey(
+        {"*": view, **pull}, ["click:Edit Cover letter style", "click:Skip: keep the drafted style"]
+    )
+    assert [p["path"] for p in shown["posted"]] == ["/api/onboarding/skip"]
 
 
 def test_the_resume_style_question_can_be_skipped_and_says_so_once_skipped():
@@ -181,6 +216,19 @@ def test_kept_values_can_be_replaced_with_the_answers_from_the_summary():
     assert shown["notes"] == []  # the answers are used: nothing left to say
     assert offered["reloads"] == 1  # finishing reads the jobs view again
     assert shown["reloads"] == 2  # and the jobs table is ranked again by the new values
+
+
+def test_reloading_a_finished_survey_shows_the_kept_values_and_the_button():
+    # GET /api/onboarding reports the held files itself, so no save is needed to see them.
+    loaded = survey_view({i: ["x"] for i in IDS}, at=None, complete=True) | {
+        "profile_sync": {"written": [], "held": ["prefs.yaml"], "notes": [], "unused": [],
+                         "error": "", "changes": [KEPT_HOME]},
+    }  # fmt: skip
+    shown = run_survey({"*": loaded, "/api/onboarding/pull": IDLE_PULL}, [])
+    assert shown["question"] == "Your profile"
+    assert [c["path"] for c in shown["calls"] if c["method"] == "POST"] == []  # nothing saved
+    assert any("home (Arden, ME → Boston, MA)" in n for n in shown["notes"])
+    assert "Use my answers instead" in shown["notes"]
 
 
 def test_the_summary_has_no_settings_note_when_everything_was_used():
