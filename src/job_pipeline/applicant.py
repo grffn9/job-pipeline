@@ -1,8 +1,9 @@
 """The applicant profile `apply --fill` types into application forms (applicant.yaml).
 
-It holds only what the person states: name, email, phone, links, and the work-authorization
-and relocation answers they choose to give. Anything it leaves out stays blank on the form for
-them to answer. The file is personal, so it is gitignored; the README shows its shape.
+It holds only what the person states: name, email, phone, links, where they live and work now,
+and the work-authorization and relocation answers they choose to give. Anything it leaves out
+stays blank on the form for them to answer. The file is personal, so it is gitignored; the
+README shows its shape.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ LINKS = ("linkedin", "github", "website", "portfolio", "twitter")
 # and whether the person will need visa "sponsorship" now or later.
 ANSWERS = ("authorized", "sponsorship")
 _REQUIRED = ("first_name", "last_name", "email")
-_TEXT = (*_REQUIRED, "preferred_name", "phone")
+_TEXT = (*_REQUIRED, "preferred_name", "phone", "location", "current_company")
 _KEYS = (*_TEXT, "links", "work_authorization", "relocate")
 _YES_NO = {"yes": True, "no": False}
 
@@ -36,6 +37,8 @@ class Applicant:
     email: str
     phone: str = ""
     preferred_name: str = ""
+    location: str = ""  # where they live now, as they'd type it: "Burlington, VT"
+    current_company: str = ""
     links: dict[str, str] = field(default_factory=dict)  # by LINKS key
     authorized: bool | None = None  # None: not stated, so never filled
     sponsorship: bool | None = None
