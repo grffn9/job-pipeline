@@ -240,11 +240,13 @@ class FakeLaunch:
     """Stands in for the job-pipeline process: records its arguments, writes a log line and exits
     with the next code. With hold, each run waits until the test releases it."""
 
-    def __init__(self, *codes: int, hold: bool = False, during=None):
+    def __init__(self, *codes: int, hold: bool = False, during=None, summary=None):
         self.codes = list(codes)
         self.calls: list[list[str]] = []  # each run's arguments, without its --progress folder
         self.progress: list[Path] = []  # each apply run's --progress folder
         self.during = during  # called with the run's progress folder while it "runs"
+        self.summary = summary  # what a scan run writes to its --summary file (text or JSON)
+        self.summaries: list[Path] = []  # each scan run's --summary file
         self.release = threading.Event()
         if not hold:
             self.release.set()
@@ -257,6 +259,13 @@ class FakeLaunch:
             del args[at : at + 2]
             if self.during:
                 self.during(self.progress[-1])
+        if "--summary" in args:
+            at = args.index("--summary")
+            self.summaries.append(Path(args[at + 1]))
+            del args[at : at + 2]
+            if self.summary is not None:
+                text = self.summary if isinstance(self.summary, str) else json.dumps(self.summary)
+                self.summaries[-1].write_text(text, encoding="utf-8")
         self.calls.append(args)
         log.write_text(f"ran {' '.join(args)}\n", encoding="utf-8")
         self.release.wait(10)
@@ -541,6 +550,97 @@ def test_a_scan_that_cannot_start_fails_and_logs_the_reason_for_the_server(tmp_p
     assert view["state"] == "failed" and view["error"] == "couldn't run scan"
     assert server_paths(view, tmp_path) == []
     assert logged_file(caplog) == str(tmp_path / "bin" / "jp")
+
+
+def scan_summary(*companies) -> dict:
+    """What `scan --summary` writes for these (name, state, message) companies."""
+    rows = [{"name": n, "state": st, "jobs": 2 if st == "done" else None, "message": m}
+            for n, st, m in companies]  # fmt: skip
+    count = lambda state: sum(r["state"] == state for r in rows)  # noqa: E731
+    return {"scanned": count("done"), "skipped": count("skipped"), "failed": count("failed"),
+            "companies": rows}  # fmt: skip
+
+
+MIXED = scan_summary(("Fidelity", "done", "2 jobs"), ("Broken", "failed", "board is down"),
+                     ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+
+
+def test_a_scan_that_saved_some_companies_finishes_with_each_ones_outcome(tmp_path):
+    recorded = []
+    launch = FakeLaunch(1, summary=MIXED)  # exit 1: Broken failed
+    scan = ui.ScanRun(launch, tmp_path / "logs", ["scan"],
+                      on_done=lambda name, outcome: recorded.append((name, outcome)))  # fmt: skip
+    scan.start(["Fidelity", "Broken", "Globex"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert view["state"] == "done" and view["code"] == 1  # finished, with problems
+    assert (view["summary"]["scanned"], view["summary"]["skipped"]) == (1, 1)
+    assert view["summary"]["failed"] == 1
+    assert [(c["name"], c["state"], c["message"]) for c in view["summary"]["companies"]] == [
+        ("Fidelity", "done", "2 jobs"),
+        ("Broken", "failed", "board is down"),
+        ("Globex", "skipped", "no job board on file yet"),
+    ]
+    assert [(n, o["state"], o["message"]) for n, o in recorded] == [
+        ("Fidelity", "done", "2 jobs"),
+        ("Broken", "failed", "board is down"),
+        ("Globex", "skipped", "no job board on file yet"),
+    ]
+    assert launch.summaries[0].parent == tmp_path / "logs"  # next to the run's log
+    assert server_paths(view, tmp_path) == []
+
+
+def test_a_scan_where_every_company_failed_is_a_failed_run_with_the_reasons(tmp_path):
+    summary = scan_summary(("Broken", "failed", "board is down"),
+                           ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+    scan = ui.ScanRun(FakeLaunch(1, summary=summary), tmp_path / "logs", ["scan"])
+    scan.start(["Broken", "Globex"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert view["state"] == "failed" and view["summary"]["failed"] == 1
+
+
+def test_a_scan_with_no_board_anywhere_finishes_and_says_so(tmp_path):
+    summary = scan_summary(("Globex", "skipped", "no job board on file yet"))
+    scan = ui.ScanRun(FakeLaunch(0, summary=summary), tmp_path / "logs", ["scan"])
+    scan.start(["Globex"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert view["state"] == "done" and view["summary"]["skipped"] == 1
+
+
+def test_a_scan_without_a_readable_summary_goes_by_its_exit_code(tmp_path):
+    for summary, code, state in ((None, 1, "failed"), ("{not json", 1, "failed"),
+                                 ('{"companies": "x"}', 0, "done")):  # fmt: skip
+        scan = ui.ScanRun(FakeLaunch(code, summary=summary), tmp_path / state, ["scan"])
+        scan.start(["Acme"])
+        assert scan.wait_idle(10)
+        view = scan.snapshot()
+        assert view["state"] == state and view["summary"] is None
+
+
+def test_a_scan_summary_shows_no_server_paths_and_only_known_states(tmp_path):
+    summary = scan_summary(("Acme", "failed", f"see {tmp_path / 'acme.log'}"),
+                           ("Zeta", "exploded", "?"))  # fmt: skip
+    summary["companies"].append("not a company")
+    scan = ui.ScanRun(FakeLaunch(1, summary=summary), tmp_path / "logs", ["scan"])
+    scan.start(["Acme", "Zeta"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert [(c["name"], c["state"], c["message"]) for c in view["summary"]["companies"]] == [
+        ("Acme", "failed", "see acme.log")
+    ]
+    assert view["summary"]["failed"] == 1 and server_paths(view, tmp_path) == []
+
+
+def test_a_scan_whose_outcomes_cannot_be_recorded_still_finishes(tmp_path):
+    def broken(name, outcome):
+        raise OSError("disk full")
+
+    scan = ui.ScanRun(FakeLaunch(1, summary=MIXED), tmp_path / "logs", ["scan"], on_done=broken)
+    scan.start(["Fidelity"])
+    assert scan.wait_idle(10)
+    assert scan.snapshot()["state"] == "done"
 
 
 # --- the server's limits: agent processes at once, the usage log, the daily apply cap ---
@@ -4594,7 +4694,20 @@ def test_ui_scan_scans_the_surveys_companies_for_its_titles_and_saves_them(
     assert "--survey-companies" in args and "--companies" not in args  # not the server's list
     assert "No sources.yaml entry (skipped): Globex" in view["output"]
     assert "✗ Broken: RuntimeError: board is down" in view["output"]  # the rest still scanned
-    assert view["state"] == "failed"  # Broken's error is the run's
+    assert view["state"] == "done" and view["code"] == 1  # finished, with Broken's problem
+    assert [(c["name"], c["state"], c["message"]) for c in view["summary"]["companies"]] == [
+        ("Fidelity", "done", "2 jobs"),
+        ("Broken", "failed", "RuntimeError: board is down"),
+        ("Globex", "skipped", "no job board on file yet"),
+    ]
+    book = app.workspace_for(ME).book  # what the Companies tab shows for each one
+    kept = {n: book.entry(n)["scan"] for n in ("Fidelity", "Broken", "Globex", "Vanguard")}
+    assert {n: s and (s["state"], s["source"], s["message"]) for n, s in kept.items()} == {
+        "Fidelity": ("done", "fake", "2 jobs"),
+        "Broken": ("failed", "fake", "RuntimeError: board is down"),
+        "Globex": ("skipped", None, "no job board on file yet"),
+        "Vanguard": None,  # unticked: not scanned
+    }
     with JobDB(folder_of(ME) / "jobs.db") as db:
         saved = {(r["company"], r["title"]) for r in db.list()}
     assert saved == {("Fidelity", "Financial Analyst"), ("Fidelity", "Budget Analyst")}

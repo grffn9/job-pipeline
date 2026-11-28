@@ -519,8 +519,10 @@ experience level) instead of the AI/ML roles, and the AI classifier judges each 
 them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
 the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`
 (`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
-no board yet is listed as skipped in the run's log, one that fails doesn't stop the rest, and
-before you pick companies in Setup the page asks you to. With no job titles answered, a scan
+no board yet is skipped and one that fails doesn't stop the rest. When it finishes, the Companies
+tab says how many companies it scanned, skipped and failed, names each skipped or failed one with
+the reason, and updates each company's Status (`scan --summary PATH` writes the same as JSON).
+Before you pick companies in Setup the page asks you to. With no job titles answered, a scan
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities

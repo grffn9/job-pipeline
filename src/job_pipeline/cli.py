@@ -37,6 +37,7 @@ from . import (
     progress,
     prompts,
     rank,
+    redact,
     router,
     ui,
 )
@@ -156,6 +157,10 @@ def cmd_scan(args) -> int:
         chosen = [c for c in chosen if args.category.lower() in c.category.lower()]
     skipped = [c.name for c in chosen if c.name in missing]
     off = [c.name for c in chosen if c.source == "none"]
+    outcomes = ScanOutcomes(args.summary, [c.name for c in chosen])
+    for c in chosen:
+        if c.name in missing or c.source == "none":
+            outcomes.skipped(c)
     chosen = [c for c in chosen if c.name not in missing and c.source != "none"]
     if skipped:
         _print(f"No sources.yaml entry (skipped): {', '.join(skipped)}")
@@ -166,6 +171,7 @@ def cmd_scan(args) -> int:
             _print("Nothing to scan: none of the survey's companies has a job board on file yet.")
         else:
             _print("Nothing to scan (all ticked? use --rescan or --only).")
+        outcomes.write()
         return 0
 
     backend = None if args.llm == "none" else router.backend_for(args.llm, args.model, _ai_ledger())
@@ -192,6 +198,7 @@ def cmd_scan(args) -> int:
                 _write_report(run_dir, res)
                 if res.error:
                     totals["errors"] += 1
+                    outcomes.failed(c, res.error)
                     _print(f"  ✗ {c.name}: {res.error}")
                     continue
                 totals["matches"] += len(res.matches)
@@ -205,6 +212,7 @@ def cmd_scan(args) -> int:
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
+                    outcomes.done(c, len(res.matches))
                     for j in res.matches:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
@@ -215,13 +223,16 @@ def cmd_scan(args) -> int:
                     updated.extend(added.updated)
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
+                    outcomes.failed(c, f"matches not saved: {e}")
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
                     continue
+                outcomes.done(c, len(res.matches))
                 if not args.no_tick:
                     tick(Path(args.companies), c.name)
     finally:
         if db is not None:
             db.close()
+        outcomes.write()
 
     changed = (
         f", {len(updated)} existing jobs updated ({', '.join(f'#{i}' for i in updated)})"
@@ -246,6 +257,50 @@ def cmd_scan(args) -> int:
         for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
+
+
+class ScanOutcomes:
+    """How each company of a scan went, for --summary: a JSON file of each one's outcome in
+    the order they were chosen (name, state: "done" | "skipped" | "failed", jobs, message, as
+    onboarding.outcome gives a pull's, without server paths) and how many companies were
+    scanned, skipped and failed. Nothing is written without a path."""
+
+    def __init__(self, path: str | None, names: list[str]):
+        self._path = Path(path) if path else None
+        self._order = list(names)
+        self._found: dict[str, dict] = {}
+
+    def _keep(self, company: Company, state: str, jobs: int | None, message: str) -> None:
+        self._found[company.name] = {
+            "name": company.name,
+            "state": state,
+            "jobs": jobs,
+            "source": (company.source or None) if state != "skipped" else None,
+            "message": redact.paths(message),
+        }
+
+    def done(self, company: Company, jobs: int) -> None:
+        self._keep(company, "done", jobs, f"{jobs} job" if jobs == 1 else f"{jobs} jobs")
+
+    def skipped(self, company: Company) -> None:
+        self._keep(company, "skipped", None, "no job board on file yet")
+
+    def failed(self, company: Company, error: str) -> None:
+        self._keep(company, "failed", None, str(error) or "the scan failed")
+
+    def write(self) -> None:
+        if self._path is None:
+            return
+        companies = [self._found[n] for n in self._order if n in self._found]
+        states = Counter(c["state"] for c in companies)
+        summary = {
+            "scanned": states["done"],
+            "skipped": states["skipped"],
+            "failed": states["failed"],
+            "companies": companies,
+        }
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
 
 def _is_lead(job, lead: str) -> bool:
@@ -1760,7 +1815,14 @@ def _ui_workspace(
         onboarding=store,
         pull=pull,
         database=str(paths.db),
-        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args, slots=limits.slots, usage=usage),
+        scan_run=ui.ScanRun(
+            launch_from_ui,
+            log_dir,
+            scan_args,
+            slots=limits.slots,
+            usage=usage,
+            on_done=book.record_scan,  # the Companies tab's Status for each company
+        ),
         ai=ai,
         credential=credential,
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
@@ -2174,6 +2236,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="scan the companies the --survey kept ticked in Setup instead of the --companies "
         "checklist (which is left unticked)",
+    )
+    s.add_argument(
+        "--summary",
+        metavar="PATH",
+        help="also write how each company went (scanned, skipped for having no job board, or "
+        "failed, with the reason) to this JSON file",
     )
     s.set_defaults(func=cmd_scan)
 
