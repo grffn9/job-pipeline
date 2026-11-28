@@ -306,7 +306,7 @@ def test_a_save_that_fails_is_reported(files, monkeypatch):
     def refuse(*a, **kw):
         raise PermissionError("read-only file system")
 
-    monkeypatch.setattr(boards, "_write", refuse)
+    monkeypatch.setattr(boards, "write_file", refuse)
     result = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))("Globex")
     assert result == {
         "state": "failed", "source": None, "jobs": None,

@@ -96,7 +96,7 @@ the next LLM in the chain takes over.
 ### AI models
 
 `--llm auto`, the default, works like [model-switchboard](https://github.com/grffn9/model-switchboard):
-each AI task (classify, enrich, rate the mission fit, read a pasted posting, suggest job titles
+each AI task (classify, enrich, rate the mission fit, judge an employer's job security, read a pasted posting, suggest job titles
 or companies, draft commute tiers, browse a careers site) goes to the best model that can run here, and to the next
 best if that one fails. [`ai_models.yaml`](src/job_pipeline/ai_models.yaml) lists the models with
 a 0-10 skill per task, their price and whether they can search the web. A model can run when its
@@ -357,15 +357,20 @@ length against its limit (`job-pipeline revise <id> answers --add --request "...
 last change** takes them back off. Neither works while a run is working on the packet.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
-with the essay questions and their help text filled in for you to check; a form only a browser
-can read says so, and you pick what it asks for yourself. On a server that runs the browser agent
-(`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and `npx` on PATH and a browser Playwright can
-start), it then offers **Read it in a browser**: a run, queued and logged like the others, in which
-the agent reads the form in a headless browser (`job-pipeline read-form <id>`, a few minutes, nothing
-filled in or sent), after which the same check marks what that read found. The server says at start
-whether it is on; the Docker image has no browser for Playwright, so it is off there. Essays are
-never drafted for a posting with a rule on applicants using AI, and a rule the form shows is
-recorded on the job.
+with the essay questions and their help text filled in for you to check. For a packet with essay
+answers it compares the form's required essays with the questions answers.md answers, marks
+**More essay questions** with only the unanswered ones filled in, and says when every one is
+answered. It never fills in more than one add takes (2000 characters): when the questions run
+longer, it fills in the first ones and names the rest, to add with a second check once those are
+written. A help text line starts "Help text:", which keeps a lone question's help text with it.
+A form only a browser can read says so, and you pick what it asks for yourself. On a server that
+runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and `npx` on PATH and a
+browser Playwright can start), it then offers **Read it in a browser**: a run, queued and logged
+like the others, in which the agent reads the form in a headless browser (`job-pipeline read-form
+<id>`, a few minutes, nothing filled in or sent), after which the same check marks what that read
+found. The server says at start whether it is on; the Docker image has no browser for Playwright,
+so it is off there. Essays are never drafted for a posting with a rule on applicants using AI, and
+a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
@@ -1000,7 +1005,12 @@ kept.
   seasonal role (in its title or posting) is temporary. A permanent or tenure-track role, a
   civil service post, or an employer whose name marks it as public (a university or college, a
   city, state or government department, a national laboratory) is stable; a temporary role at
-  one is still temporary. Most postings say neither, so they rank in the middle, not last.
+  one is still temporary. When a posting says neither and the AI is on, an AI (the `stability`
+  task of `--llm auto`, once per company per scan) judges the employer from what is widely
+  known about it: stable for a large or long-established company or a public employer with no
+  recent large layoffs, temporary-like (`-1`) for an early-stage startup, recent layoffs or
+  financial trouble. A posting's own signal always wins. Postings with no signal either way
+  (and every such posting with `--llm none`) rank in the middle, not last.
 - `title`: jobs whose title fits a higher entry in `titles` first, then jobs that fit none. A
   job fits the title the AI classifier matched it to (its category, when scanned for your
   survey's titles) and the first title whose every word is in the posting's title, in any
@@ -1017,8 +1027,8 @@ Changing prefs re-orders `list` and `export` straight away, without a rescan. Fi
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
 stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/balance/stability (filling in
 the ones a row
-doesn't have yet; culture and mission only with the AI on, and a mission rating already stored
-isn't redone after you change `mission`).
+doesn't have yet; culture, mission and the employer's job security only with the AI on, and a
+mission rating already stored isn't redone after you change `mission`).
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
@@ -1049,7 +1059,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
-| `stability` | job security: `1` stable (permanent role or public employer), `-1` temporary (contract, temporary, fixed-term or seasonal), `0` no signal |
+| `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
