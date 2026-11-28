@@ -701,7 +701,11 @@ def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_s
     slots = ui.Slots(1)
     slots.acquire()  # the run's own
     lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.02)
-    files = progress.FileProgress(tmp_path, poll=0.01, beat_wait=0.5)
+    # One beat's write may retry for up to RETRIES * RETRY_WAIT while the run has slot.json
+    # open (Windows refuses the replace meanwhile), so a beat wait shorter than that would
+    # take one slow beat for a stopped server.
+    beat_wait = progress.RETRIES * progress.RETRY_WAIT + 0.5
+    files = progress.FileProgress(tmp_path, poll=0.05, beat_wait=beat_wait)
     got = {}
 
     def ask():
@@ -717,10 +721,12 @@ def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_s
     slots.acquire()  # another run takes the slot, so no grant comes
     progress.answer(tmp_path, 1, ["Yes"])
     wait_for(lambda: progress.read(tmp_path).get("state") == "slot")
-    time.sleep(1.0)  # twice the beat wait, with the server alive
-    assert worker.is_alive() and not got
-    lent.end()  # the server stops
-    worker.join(10)
+    try:
+        time.sleep(beat_wait + 0.5)  # past the beat wait, with the server alive
+        assert worker.is_alive() and not got
+    finally:
+        lent.end()  # the server stops
+    worker.join(beat_wait + 10)
     assert got == {"gone": True}
 
 
