@@ -96,7 +96,7 @@ the next LLM in the chain takes over.
 ### AI models
 
 `--llm auto`, the default, works like [model-switchboard](https://github.com/grffn9/model-switchboard):
-each AI task (classify, enrich, rate the mission fit, read a pasted posting, suggest job titles
+each AI task (classify, enrich, rate the mission fit, judge an employer's job security, read a pasted posting, suggest job titles
 or companies, draft commute tiers, browse a careers site) goes to the best model that can run here, and to the next
 best if that one fails. [`ai_models.yaml`](src/job_pipeline/ai_models.yaml) lists the models with
 a 0-10 skill per task, their price and whether they can search the web. A model can run when its
@@ -993,7 +993,12 @@ kept.
   seasonal role (in its title or posting) is temporary. A permanent or tenure-track role, a
   civil service post, or an employer whose name marks it as public (a university or college, a
   city, state or government department, a national laboratory) is stable; a temporary role at
-  one is still temporary. Most postings say neither, so they rank in the middle, not last.
+  one is still temporary. When a posting says neither and the AI is on, an AI (the `stability`
+  task of `--llm auto`, once per company per scan) judges the employer from what is widely
+  known about it: stable for a large or long-established company or a public employer with no
+  recent large layoffs, temporary-like (`-1`) for an early-stage startup, recent layoffs or
+  financial trouble. A posting's own signal always wins. Postings with no signal either way
+  (and every such posting with `--llm none`) rank in the middle, not last.
 - `title`: jobs whose title fits a higher entry in `titles` first, then jobs that fit none. A
   job fits the title the AI classifier matched it to (its category, when scanned for your
   survey's titles) and the first title whose every word is in the posting's title, in any
@@ -1010,8 +1015,8 @@ Changing prefs re-orders `list` and `export` straight away, without a rescan. Fi
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
 stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/balance/stability (filling in
 the ones a row
-doesn't have yet; culture and mission only with the AI on, and a mission rating already stored
-isn't redone after you change `mission`).
+doesn't have yet; culture, mission and the employer's job security only with the AI on, and a
+mission rating already stored isn't redone after you change `mission`).
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
@@ -1042,7 +1047,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
-| `stability` | job security: `1` stable (permanent role or public employer), `-1` temporary (contract, temporary, fixed-term or seasonal), `0` no signal |
+| `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
