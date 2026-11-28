@@ -135,6 +135,7 @@
         <button type="button" id="scan-selected">Scan checked companies</button>
         <button type="button" id="companies-refresh">Refresh</button>
       </div>
+      <div class="scan-summary small" id="scan-summary" role="status" hidden></div>
       <p class="company-help muted small">
         Untick a company to skip it in scans and hide its jobs from Jobs; tick it again to bring
         them back. Remove takes it off your list for good, with its jobs you haven't acted on.
@@ -259,6 +260,7 @@
               doesn't have, pick it and the AI writes it for you to review here.</p>
             <div class="review-add-check">
               <button type="button" id="review-add-check">Check the form again</button>
+              <button type="button" id="review-add-browser" hidden>Read it in a browser</button>
               <p class="review-note" id="review-add-found" role="status" hidden></p>
             </div>
             <form id="review-add-form" class="review-form">

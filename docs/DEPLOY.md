@@ -137,8 +137,10 @@ limit it, set a list in `.env`; anyone not on it scans with the regex prefilter 
 start Apply. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
 once across every account; the rest wait, queued (a build waiting for its questions' answers
 gives its slot back meanwhile). `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
-account's application packets per day (unset: no cap). Every run's start, end, account and exit
-code are appended to `/data/runs/ai-usage.jsonl`.
+account's application packets per day (unset: no cap; `10,friend@example.com=3` gives one account
+a cap of its own). Every run's start, end, account and exit code are appended to
+`/data/runs/ai-usage.jsonl`, kept about 31 days; `docker compose exec app job-pipeline usage`
+lists each account's runs and packets and the runs that failed.
 
 To let those people bring their own AI instead, put a secret in `.env` as
 `JOB_PIPELINE_SECRET_KEY` (print one with `docker compose run --rm app job-pipeline secret-key`)

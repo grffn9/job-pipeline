@@ -13,8 +13,12 @@ Runs Claude Code with a Playwright MCP server attached to a visible browser:
 from __future__ import annotations
 
 import json
+import os
 import re
-from dataclasses import dataclass
+import shutil
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -269,11 +273,13 @@ def read_form(
     browser_channel: str | None = None,
     user_data_dir: Path | str | None = None,
     timeout: float | None = 120,
+    visible: bool = True,
 ) -> tuple[list[forms.Field], str, str | None]:
-    """Run the browser agent to read the application form at url."""
+    """Run the browser agent to read the application form at url; visible False runs its
+    browser headless (a server's read, with no screen to show it on)."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
-    cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir)
+    cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir, visible=visible)
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     argv = agent_fill_argv(spec, cfg_file)
@@ -328,3 +334,67 @@ def run_agent_fill(
     _, _, blocker = parse_form_response(res.out)
     success = (res.returncode == 0) and (blocker is None)
     return AgentFillResult(stopped=blocker, output=res.out, success=success)
+
+
+# ---------------------------------------------------------------- the review's browser read
+
+# The ui offers to read a form its board can't serve in a browser only when its server says so:
+# it needs Claude Code, npx and a browser Playwright can start, which the Docker image lacks.
+BROWSER_AGENT_VAR = "JOB_PIPELINE_BROWSER_AGENT"
+
+
+def unavailable(
+    environ: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> str | None:
+    """Why this server can't read application forms with the browser agent for the ui, or
+    None when it can: BROWSER_AGENT_VAR is on, and claude and npx are on PATH."""
+    env = os.environ if environ is None else environ
+    if (env.get(BROWSER_AGENT_VAR) or "").strip().lower() != "on":
+        return f"{BROWSER_AGENT_VAR} isn't on"
+    for name in ("claude", "npx"):
+        if not which(name):
+            return f"'{name}' isn't on PATH"
+    return None
+
+
+def save_form(path: Path, fields: list[forms.Field], url: str = "", rule: str = "") -> None:
+    """Keep a browser read of a job's application form at path (JSON, written whole), for the
+    review to mark what the form asks for: its fields, the page it read and any rule on
+    applicants using AI it found."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "read": datetime.now().isoformat(timespec="seconds"),
+        "url": url,
+        "rule": rule,
+        "fields": [asdict(f) for f in fields],
+    }
+    part = path.with_name(f"{path.name}.part")
+    part.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(part, path)
+
+
+def load_form(path: Path) -> list[forms.Field] | None:
+    """The fields save_form kept at path; None when there is no read there or it can't be
+    read back."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    items = data.get("fields") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return None
+    fields = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("label"), str):
+            return None
+        fields.append(
+            forms.Field(
+                label=item["label"],
+                kind=str(item.get("kind") or "short"),
+                required=bool(item.get("required", False)),
+                key=str(item.get("key") or ""),
+                description=str(item.get("description") or ""),
+            )
+        )
+    return fields
