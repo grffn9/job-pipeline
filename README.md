@@ -472,7 +472,8 @@ Subscription sign-ins (Claude Pro or Max, ChatGPT, GitHub Copilot) aren't offere
 providers don't let other apps use them.
 
 Connect with OpenRouter sends the browser to OpenRouter's sign-in, which comes back to the page
-(through the same Cloudflare Access sign-in as every request) with a one-time code; the server
+(through the same sign-in as every request: Cloudflare Access, or the page's own, whose sign-in
+page carries the code on to the app) with a one-time code; the server
 exchanges it, with the verifier it kept for that sign-in, for a key OpenRouter makes for this
 app, which the person can see and revoke in their OpenRouter settings. The keys are encrypted
 at rest in the account's folder (`ai-keys.enc`; an `ai-key.enc` from before is read as its
