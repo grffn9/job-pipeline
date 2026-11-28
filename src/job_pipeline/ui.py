@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -38,6 +38,7 @@ from urllib.parse import quote, unquote
 
 from . import (
     accounts,
+    agent_fill,
     ai_usage,
     apply,
     culture,
@@ -332,10 +333,32 @@ FORM_UNREAD = (
     "Couldn't read the application form from the job's board: some forms can only be read in "
     "a browser. If it asks for something this packet lacks, pick it below."
 )
+FORM_UNREAD_BROWSER = (
+    "Couldn't read the application form from the job's board. The AI can read it in a "
+    "browser instead, which takes a few minutes; or, if it asks for something this packet "
+    "lacks, pick it below."
+)
 NO_FORM_READER = (
     "This server can't read application forms. If the form asks for something this packet "
     "lacks, pick it below."
 )
+
+
+@dataclass
+class BrowserForms:
+    """The browser agent's reads of application forms its board can't serve (`job-pipeline
+    read-form`, which the review queues as a run), one JSON file per job in folder: the
+    account's runs folder, outside every packet, so no packet's agent can write one."""
+
+    folder: Path
+    args: list[str]  # the flags each read-form run gets after its id, --out and --headless
+
+    def path(self, job_id: int) -> Path:
+        return Path(self.folder) / f"{int(job_id)}.json"
+
+    def fields(self, job_id: int) -> list[forms.Field] | None:
+        """The job's last browser read, None when there is none (or it can't be read back)."""
+        return agent_fill.load_form(self.path(job_id))
 
 
 def _one_line(text: str) -> str:
@@ -558,7 +581,9 @@ LOG_TAIL = 64_000  # characters of a scan's output the page shows
 # the server's folders, goes to the server log only.
 FILE_TROUBLE = "the server couldn't read or write your files"
 RUN_FIELDS = ("id", "ids", "what", "state", "code", "error", "started", "ended")  # as shown
-RUN_KINDS = ("apply", "revise")  # a packet build, or a revision of one of its documents
+# a packet build, a revision of one of its documents, or a browser read of its application form
+RUN_KINDS = ("apply", "revise", "form")
+BUILDS = ("apply", "revise")  # the runs that write a packet's documents
 
 
 class Conflict(Exception):
@@ -696,6 +721,48 @@ def _no_limit() -> Iterator[None]:
     yield
 
 
+@dataclass(frozen=True)
+class DailyCaps:
+    """The packets each account may start building per day: a cap for every account, and
+    caps of their own for some (by sign-in email or service token name, any case). None: no
+    cap."""
+
+    default: int | None = None
+    accounts: dict[str, int] = field(default_factory=dict)
+
+    def for_account(self, account: str) -> int | None:
+        return self.accounts.get(account.strip().lower(), self.default)
+
+    @classmethod
+    def parse(cls, text: str, name: str) -> DailyCaps:
+        """A cap list such as "10,friend@example.com=3": at most one bare whole number of at
+        least 1 for every account, and account=N (0 or more) for an account's own. ValueError,
+        naming the setting, for anything else."""
+        hint = (
+            f"{name} must be a whole number of at least 1, or a list like 10,friend@example.com=3"
+        )
+        default, own = None, {}
+        if not text.strip():
+            return cls()
+        for part in (p.strip() for p in text.split(",")):
+            account, sep, value = part.rpartition("=")
+            account = account.strip().lower()
+            value = value.strip()
+            if not (value.isascii() and value.isdigit()) or (sep and not account):
+                raise ValueError(f"{hint}, not {part!r}")
+            if not sep:
+                if default is not None or int(value) < 1:
+                    raise ValueError(
+                        f"{hint} (one cap for every account, at least 1), not {text!r}"
+                    )
+                default = int(value)
+            elif account in own:
+                raise ValueError(f"{name} gives {account} two caps")
+            else:
+                own[account] = int(value)
+        return cls(default, own)
+
+
 @dataclass
 class Usage:
     """Where one account's runs are written down: the server's shared ledger (ai_usage.py)
@@ -735,6 +802,8 @@ class Usage:
         if asked <= left:
             return
         packets = "application packet" if cap == 1 else "application packets"
+        if not cap:
+            raise OverLimit("Your account can't build application packets on this server")
         if not left:
             raise OverLimit(
                 f"Your account has used today's {cap} {packets}: Apply works again tomorrow"
@@ -764,9 +833,10 @@ def launch(
 
 
 class Runs:
-    """The apply runs an account's page started, oldest first: packet builds and revisions of
-    a packet's documents. They run one at a time in the order asked, as `job-pipeline apply`
-    builds packets: each takes minutes and its own agent session. With slots, a run also
+    """The apply runs an account's page started, oldest first: packet builds, revisions of a
+    packet's documents, and browser reads of a job's application form (`read-form`). They
+    run one at a time in the order asked, as `job-pipeline apply` builds packets: each takes
+    minutes and its own agent session. With slots, a run also
     waits, queued, for one of the server's slots, and gives it back while it waits for the
     person's answers (_Lent); with usage, each run's start and end are recorded and its daily
     cap on packets is kept.
@@ -800,8 +870,9 @@ class Runs:
 
     def submit(self, ids: list[int], args: list[str], what: str = "apply") -> dict:
         """Queue one run of `job-pipeline <args>` for these job ids: what is "apply" (a packet
-        build, which counts toward the daily cap) or "revise". Conflict when one of them is
-        queued or building already; OverLimit when they would pass the account's daily cap."""
+        build, which counts toward the daily cap), "revise" or "form" (a browser read).
+        Conflict when one of them is queued or building already; OverLimit when they would
+        pass the account's daily cap."""
         if what not in RUN_KINDS:
             raise ValueError(f"unknown run kind {what!r}")
         with self._lock:
@@ -901,7 +972,7 @@ class Runs:
             state = "done" if code == 0 else "failed"
             run |= {"state": state, "code": code, "error": error, "ended": time.time()}
             self._lock.notify_all()
-        if state == "done" and self.after_build is not None:
+        if state == "done" and what in BUILDS and self.after_build is not None:
             _in_thread(lambda: self._after(self.after_build, list(run["ids"])))
 
     @staticmethod
@@ -954,14 +1025,49 @@ class Runs:
         return view
 
 
-# --- the scan run: `job-pipeline scan` triggered from the Jobs tab ---
+# --- the scan run: `job-pipeline scan` triggered from the Companies tab ---
+
+SCAN_OUTCOMES = ("done", "skipped", "failed")  # a company's state in `scan --summary`
+
+
+def scan_summary(path: Path) -> dict | None:
+    """What a scan's --summary file says, as the page shows it: how many companies were
+    scanned, skipped (no job board) and failed, and each one's outcome (name, state, jobs,
+    source, message without server paths) in the order scanned. None when the file is missing
+    or can't be read; a company row that isn't one is left out."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    rows = data.get("companies") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    companies = []
+    for row in rows:
+        name = str(row.get("name") or "").strip() if isinstance(row, dict) else ""
+        if not name or row.get("state") not in SCAN_OUTCOMES:
+            continue
+        jobs = row.get("jobs")
+        companies.append({
+            "name": name,
+            "state": row["state"],
+            "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
+            "source": str(row["source"]) if row.get("source") else None,
+            "message": redact.paths(str(row.get("message") or "")),
+        })  # fmt: skip
+    states = Counter(c["state"] for c in companies)
+    return {"scanned": states["done"], "skipped": states["skipped"], "failed": states["failed"],
+            "companies": companies}  # fmt: skip
 
 
 class ScanRun:
     """A single background scan kicked off from the UI.  One at a time: a queued or running
     scan must finish before a new one starts.  With slots it waits, queued, for one of the
     server's slots; with usage its start and end are recorded.  The UI polls /api/scan (GET)
-    for progress."""
+    for progress.  The scan writes how each company went to a summary file next to its log
+    (`scan --summary`): the view's summary, and on_done(company, outcome) is told each one, as
+    CompanyScans tells it.  A scan that saved some companies while others failed is done (its
+    summary says which failed); one that scanned none and had an error has failed."""
 
     def __init__(
         self,
@@ -970,12 +1076,14 @@ class ScanRun:
         base_args: list[str],
         slots: Slots | None = None,
         usage: Usage | None = None,
+        on_done: Callable[[str, dict], object] | None = None,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self._base_args = list(base_args)
         self.slots = slots
         self.usage = usage
+        self._on_done = on_done
         self._lock = threading.Condition()
         self._run: dict | None = None
 
@@ -997,44 +1105,54 @@ class ScanRun:
                 "code": None,
                 "error": "",
                 "log": log,
+                "summary": None,
             }
-            args = [*self._base_args, "--only", *companies]
+            summary = log.with_name(f"{log.stem}.summary.json")
+            args = [*self._base_args, "--summary", str(summary), "--only", *companies]
             worker = threading.Thread(
-                target=self._work, args=(self._run, args, log), name="ui-scan", daemon=True
-            )
+                target=self._work, args=(self._run, args, log, summary), name="ui-scan",
+                daemon=True,
+            )  # fmt: skip
             worker.start()
             return self._view()
 
-    def _work(self, run: dict, args: list[str], log: Path) -> None:
+    def _work(self, run: dict, args: list[str], log: Path, summary: Path) -> None:
         with self.slots.hold() if self.slots else _no_limit():
-            self._scan(run, args, log)
+            self._scan(run, args, log, summary)
 
-    def _scan(self, run: dict, args: list[str], log: Path) -> None:
+    def _scan(self, run: dict, args: list[str], log: Path, summary_file: Path) -> None:
         with self._lock:
             run |= {"state": "running", "started": time.time()}
         logged = self.usage.started("scan", companies=run["companies"]) if self.usage else None
         code, error = None, ""
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
+            summary_file.unlink(missing_ok=True)  # never an earlier scan's
             code = self._launch(args, log)
         except Exception:  # noqa: BLE001 - the reason goes to the server log
             logging.getLogger(__name__).exception("couldn't start scan")
             error = "couldn't run scan"
         if self.usage:
             self.usage.ended("scan", logged, code)
+        summary = scan_summary(summary_file) if not error else None
+        for company in (summary or {}).get("companies", []) if self._on_done else ():
+            survey.done_with(self._on_done, company["name"], company)
+        finished = code == 0 or bool(summary and summary["scanned"])
         with self._lock:
             run |= {
-                "state": "done" if code == 0 else "failed",
+                "state": "done" if finished else "failed",
                 "code": code,
                 "error": error,
                 "ended": time.time(),
+                "summary": summary,
             }
             self._lock.notify_all()
 
     def _view(self) -> dict:
         if self._run is None:
             return {"state": "idle"}
-        v = {k: self._run[k] for k in ("state", "companies", "started", "ended", "code", "error")}
+        keys = ("state", "companies", "started", "ended", "code", "error", "summary")
+        v = {k: self._run[k] for k in keys}
         try:
             v["output"] = Path(self._run["log"]).read_text(encoding="utf-8", errors="replace")[
                 -LOG_TAIL:
@@ -1252,7 +1370,7 @@ COMPANY_POSTS = frozenset(
 # a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
 RUN_POSTS = frozenset(
     {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add",
-     "/api/review/remove", "/api/review/form"}
+     "/api/review/remove", "/api/review/form", "/api/review/form/browser"}
 )  # fmt: skip
 SET_UP_POSTS = (
     frozenset(
@@ -1332,6 +1450,9 @@ class Workspace:
     # Reads a job's application form again (a DB row -> its fields, None when it can't be
     # read), outside any agent, for the review's Check the form again; None: this server can't.
     read_form: Callable[[dict], list[forms.Field] | None] | None = None
+    # Where the browser agent's reads of forms the board can't serve go, and their runs'
+    # flags; None: this server can't run the browser agent (agent_fill.unavailable).
+    browser_forms: BrowserForms | None = None
 
     def __post_init__(self) -> None:
         if self.book is None:
@@ -1708,6 +1829,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": self._add_piece(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/review/form":
             self._json(self._check_form(body))
+        elif path == "/api/review/form/browser":
+            self._json({"run": self._read_form_in_browser(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/review/remove":
             self._json(self._remove_piece(body))
         elif path == "/api/onboarding/answer":
@@ -2453,30 +2576,61 @@ class Handler(BaseHTTPRequestHandler):
     def _check_form(self, body) -> dict:
         """POST /api/review/form {"id"}: read the job's application form again (no run and no
         agent) for what its packet lacks: form_check, plus the review's addable pieces as they
-        are now. A rule on applicants using AI the form shows is recorded on the job, as a
-        build records it, so its essays are never drafted."""
+        are now. A form the board can't serve is taken from the browser agent's last read of
+        it, when there is one (source "board" or "browser"), and browser says whether the
+        review may offer a (new) browser read. A rule on applicants using AI the form shows is
+        recorded on the job, as a build records it, so its essays are never drafted."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
         row, folder = self._packet(job_id)
         ws = self._ws()
         pieces = review_pieces(folder)
-        if ws.read_form is None:
-            check = {**form_check(None, pieces), "message": NO_FORM_READER}
-        else:
+        fields, source = None, ""
+        if ws.read_form is not None:
             try:
                 fields = ws.read_form(row)
             except Exception as e:  # noqa: BLE001 - a board that changed: the form wasn't read
                 logging.getLogger(__name__).warning("#%s form: %s", job_id, e)
-                fields = None
-            check = form_check(fields, pieces, row.get("ai_rule"))
+            source = "board" if fields is not None else ""
+        if fields is None and ws.browser_forms is not None:
+            fields = ws.browser_forms.fields(job_id)
+            source = "browser" if fields is not None else ""
+        browser = source != "board" and ws.browser_forms is not None and ws.may_use_ai()
+        check = form_check(fields, pieces, row.get("ai_rule"))
+        if fields is None:
+            if browser:
+                check["message"] = FORM_UNREAD_BROWSER
+            elif ws.read_form is None:
+                check["message"] = NO_FORM_READER
         if check["rule"] and not row.get("ai_rule"):
             try:
                 with ws.open_db() as db:
                     db.set_ai_rule(job_id, check["rule"])
             except DBError as e:
                 logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
-        return {**check, "addable": addable_pieces(pieces, check["rule"] or row.get("ai_rule"))}
+        addable = addable_pieces(pieces, check["rule"] or row.get("ai_rule"))
+        return {**check, "source": source, "browser": browser, "addable": addable}
+
+    def _read_form_in_browser(self, body) -> dict:
+        """POST /api/review/form/browser {"id"}: queue a run in which the browser agent reads
+        the job's application form, for a form its board can't serve; once it is done,
+        /api/review/form marks what the form asks for from that read. Refused on a server
+        that can't run the browser agent."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        ws = self._ws()
+        if ws.browser_forms is None:
+            raise _Refused(HTTPStatus.CONFLICT, "This server can't read forms in a browser")
+        self._need_ai("Reading the form in a browser")
+        self._packet(job_id)
+        out = ws.browser_forms.path(job_id)
+        args = ["read-form", str(job_id), "--out", str(out), "--headless", *ws.browser_forms.args]
+        try:
+            return ws.runs.submit([job_id], args, what="form")
+        except Conflict as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
     def _undo(self, body) -> dict:
         """POST /api/review/undo {"id", "piece": resume|letter|answers}: put back the version

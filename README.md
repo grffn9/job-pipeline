@@ -165,7 +165,9 @@ uv run job-pipeline apply 12 15                # build application packets for j
 uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets would be built
 uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
+uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline read-form 12               # list what job 12's form asks, read by a browser agent
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
 uv run job-pipeline revise 12 answers --add --request "Why now?"   # draft more essay questions after the answers
@@ -362,8 +364,14 @@ answers it compares the form's required essays with the questions answers.md ans
 answered. It never fills in more than one add takes (2000 characters): when the questions run
 longer, it fills in the first ones and names the rest, to add with a second check once those are
 written. A help text line starts "Help text:", which keeps a lone question's help text with it.
-A form only a browser can read says so, and you pick what it asks for yourself. Essays are never drafted for a posting
-with a rule on applicants using AI, and a rule the form shows is recorded on the job.
+A form only a browser can read says so, and you pick what it asks for yourself. On a server that
+runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and `npx` on PATH and a
+browser Playwright can start), it then offers **Read it in a browser**: a run, queued and logged
+like the others, in which the agent reads the form in a headless browser (`job-pipeline read-form
+<id>`, a few minutes, nothing filled in or sent), after which the same check marks what that read
+found. The server says at start whether it is on; the Docker image has no browser for Playwright,
+so it is off there. Essays are never drafted for a posting with a rule on applicants using AI, and
+a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
@@ -425,8 +433,15 @@ own account's queue and show as queued. A build waiting for the person's answers
 questions doesn't count: it gives its slot back meanwhile and, once answered, waits its turn
 for one again ("Waiting for a free slot"). `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
 application packets each account may start building per day; past it the page says how many
-are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
-(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
+are left. A list gives some accounts caps of their own: `10,friend@example.com=3` caps everyone
+at 10 and friend@example.com at 3 (`friend@example.com=3` alone caps only that account, and `=0`
+turns Apply off for one). A value that isn't a cap list stops `job-pipeline ui` at start. Each
+run's start and end, account, jobs and exit code are appended to the usage ledger
+(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend. `job-pipeline usage` reads them back: each
+account's apply runs, packets, revisions and scans today and over the last 7 and 30 days, then
+the runs that failed (a non-zero exit code, or none) and those with no end recorded. Once the
+ledger passes 2 MB, entries older than 31 days are dropped, run entries included, so the report
+reaches back about a month.
 
 With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
 instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
@@ -523,8 +538,10 @@ experience level) instead of the AI/ML roles, and the AI classifier judges each 
 them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
 the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`
 (`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
-no board yet is listed as skipped in the run's log, one that fails doesn't stop the rest, and
-before you pick companies in Setup the page asks you to. With no job titles answered, a scan
+no board yet is skipped and one that fails doesn't stop the rest. When it finishes, the Companies
+tab says how many companies it scanned, skipped and failed, names each skipped or failed one with
+the reason, and updates each company's Status (`scan --summary PATH` writes the same as JSON).
+Before you pick companies in Setup the page asks you to. With no job titles answered, a scan
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
@@ -812,7 +829,9 @@ an imported workbook) is skipped with a note, and just the folder opens.
 details and the packet, and stops before Submit. It works on Greenhouse, Lever, Ashby and
 Workable forms, the ones job-pipeline reads with each field's own key; for any other board use
 `--open`. Like `--open`, it builds a `new` job's packet first and fills a `ready` one straight
-away. One job per run.
+away. Several jobs (`apply 12 15 --fill`, `apply --top 3 --fill`) are built first, then each
+job's form opens in its own tab of one browser and is filled in turn; a job that fails to build
+or is on another board is reported and skipped.
 
 Setup, once: `uv sync --extra fill` (Playwright is an optional extra; with pip,
 `pip install 'job-pipeline[fill]'`). It uses Chrome, else Edge, else Playwright's own Chromium
@@ -871,9 +890,10 @@ What it never does:
 - Get past a CAPTCHA, bot check, sign-in, account creation or verification code. When one
   shows, before or during the fill, it stops there and hands the browser to you.
 
-Then it prints what it filled and what's left and waits until you close the browser. Record the
-application with `update <id> --status applied`. It exits 0 when every field it planned was
-tried, 1 when the page stopped it or the board can't be filled, and 2 on a setup problem (no
+Then it prints what it filled and what's left on each form and waits, once, until you close the
+browser. A blocker on one tab stops only that tab. Record each application with
+`update <id> --status applied`. It exits 0 when every job's form was filled without a blocker,
+1 when a page stopped one or a job couldn't be built or filled, and 2 on a setup problem (no
 profile, Playwright or browser).
 
 ### Browser agent fill (apply --agent-fill)
@@ -993,9 +1013,12 @@ kept.
   concrete about it, so the AI reads each description while it enriches a scan (or reads a
   posting for `add`): good signs (mentorship or an onboarding plan, how the team works
   together, a sustainable pace, inclusion backed by specifics), ordinary or mixed, or warning
-  signs ("work hard, play hard", "like a family", always on call, long hours). A posting that
-  says nothing, or one scanned with the AI off (`--llm none`), has no culture signal and ranks
-  with the ordinary ones, not last.
+  signs ("work hard, play hard", "like a family", always on call, long hours). A scanned
+  posting that says nothing takes its company's score instead: once per company per scan, and
+  only when one of its matches needs it, the AI reads the company's own careers and about pages
+  on the same scale (the `company_culture` task; never review sites). The posting's own score
+  always wins. A job with no signal from either, or one scanned with the AI off
+  (`--llm none`), has no culture signal and ranks with the ordinary ones, not last.
 - `growth`: postings that list more career-growth signals first: mentorship (a mentorship
   program, a dedicated mentor), a learning budget (learning or conference stipend, tuition
   reimbursement), an early-career program (new grad, rotational, residency, apprenticeship) and

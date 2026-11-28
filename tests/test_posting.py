@@ -345,3 +345,15 @@ def test_read_form_is_none_when_the_form_cannot_be_read(monkeypatch, page, row, 
     use(monkeypatch, board)
     assert posting.read_form(row, entry) is None
     assert page.calls == []
+
+
+def test_apply_url_is_the_boards_form_page_else_the_jobs_link(monkeypatch):
+    board = use(monkeypatch, Board())
+    assert posting.apply_url(stored(), ENTRY) == "https://boards.example/acme/jobs/42"
+    board.source = Source(
+        "fake", board.fetch, ("board",),
+        apply_page=lambda params, job_id: f"https://apply.example/{params['board']}/{job_id}",
+    )  # fmt: skip
+    assert posting.apply_url(stored(), ENTRY) == "https://apply.example/acme/fake:acme:42"
+    assert posting.apply_url(stored(), None) == "https://boards.example/acme/jobs/42"
+    assert posting.apply_url(stored(url=None), None) == ""
