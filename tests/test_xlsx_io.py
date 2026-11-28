@@ -244,9 +244,12 @@ def test_xlsx_export_drops_control_characters_and_only_links_web_urls(tmp_path):
     ]
     export(rows, tmp_path / "out.xlsx")
     ws = load_workbook(tmp_path / "out.xlsx").active
-    assert ws.cell(2, 2).value == "MLEngineer"
-    assert ws.cell(2, 4).hyperlink.target == "https://a/1"
-    assert ws.cell(3, 4).value == "file:///C:/Windows/calc.exe" and ws.cell(3, 4).hyperlink is None
+    heads = [c.value for c in ws[1]]
+    title, link = heads.index("Position") + 1, heads.index("Link to Application") + 1
+    assert ws.cell(2, title).value == "MLEngineer"
+    assert ws.cell(2, link).hyperlink.target == "https://a/1"
+    assert ws.cell(3, link).value == "file:///C:/Windows/calc.exe"
+    assert ws.cell(3, link).hyperlink is None
 
 
 def test_export_to_a_bad_path_is_a_clear_error(tmp_path):
