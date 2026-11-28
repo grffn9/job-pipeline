@@ -434,7 +434,8 @@ anyway and the page says it couldn't be checked. Once a key is saved, the same p
 monthly spending cap on it in US dollars, or no cap. Until the account sets one, its key keeps
 the model list's `claude-api` limit (`accounts.claude-api.limits` in
 `src/job_pipeline/ai_models.yaml`, $20 a month); once set, the account's cap replaces that limit
-on its runs and survey drafts, counted against its own ledger. The cap is kept in the account's
+on its scans' AI checks and its survey drafts, pulls and rescans, counted against its own ledger.
+Apply runs on the key are billed to it directly by Claude Code and don't count toward the cap. The cap is kept in the account's
 folder (`ai-cap.json`), apart from the key, and stays when the key is replaced or removed.
 
 #### Profile setup

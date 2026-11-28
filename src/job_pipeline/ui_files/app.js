@@ -2308,13 +2308,13 @@ function showAiCap(view) {
   const none = Boolean(cap.own) && cap.monthly_usd === null;
   let status;
   if (none) {
-    status = "No cap: your key's runs and drafts stop only at your Anthropic account's own limits.";
+    status = "No cap: AI-checked scans and setup drafts on your key stop only at your Anthropic account's own limits.";
   } else if (cap.own) {
-    status = `Your key's runs and drafts pause for the month at ${dollars(cap.monthly_usd)} spent.`;
+    status = `AI-checked scans and setup drafts on your key pause for the month at ${dollars(cap.monthly_usd)} spent.`;
   } else if (cap.default != null) {
-    status = `Your key's runs and drafts pause for the month at ${dollars(cap.default)} spent, this server's default. Set your own cap or choose no cap.`;
+    status = `AI-checked scans and setup drafts on your key pause for the month at ${dollars(cap.default)} spent, this server's default. Set your own cap or choose no cap.`;
   } else {
-    status = "This server sets no cap on your key. Set one to pause its runs at an amount each month.";
+    status = "This server sets no cap on your key. Set one to pause its scans and drafts at an amount each month.";
   }
   $("#ai-cap-status").textContent = status;
   $("#ai-cap-none").checked = none;
