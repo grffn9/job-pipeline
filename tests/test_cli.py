@@ -219,9 +219,9 @@ def test_find_root_walks_up_to_the_project(tmp_path):
 def test_sources_and_companies_come_from_env_relative_to_the_project(project, monkeypatch):
     data = project / "data"
     data.mkdir()
-    (data / "companies.md").write_text("## AI\n- [ ] Zeta\n", encoding="utf-8")
+    (data / "companies.md").write_text("## AI\n- [x] Acme\n- [ ] Zeta\n", encoding="utf-8")
     (data / "sources.yaml").write_text(
-        "Zeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
+        "Acme:\n  source: none\nZeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
     )
     monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(data / "companies.md"))  # absolute
     monkeypatch.setenv("JOB_PIPELINE_SOURCES", "data/sources.yaml")  # relative to the project
@@ -254,6 +254,54 @@ def test_an_existing_env_copy_is_never_overwritten(project, monkeypatch):
     assert cli.main(["check"]) == 0
     assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
     assert (volume / "companies.md").exists()
+
+
+def test_new_project_entries_are_merged_into_an_existing_env_copy(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = (
+        "# My notes\nAcme:\n  source: greenhouse\n  board: acme\n\n"
+        "# Found in Setup\nOrbit:\n  source: none\n"
+    )
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    (volume / "companies.md").write_text("## AI\n- [x] Acme\n\n## Added in Setup\n- [ ] Orbit\n",
+                                         encoding="utf-8")  # fmt: skip
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == (
+        kept + "\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    )
+    assert (volume / "companies.md").read_text(encoding="utf-8") == (
+        "## AI\n- [x] Acme\n- [ ] Zeta\n\n## Added in Setup\n- [ ] Orbit\n"
+    )
+    out = capsys.readouterr().out
+    assert "Added Zeta to" in out and str(volume / "sources.yaml") in out
+    assert str(volume / "companies.md") in out
+
+
+def test_a_mapping_that_differs_keeps_the_env_copy_and_names_it(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = "Acme:\n  source: lever\n  company: acme\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
+    out = capsys.readouterr().out
+    assert "Acme" in out and "kept" in out.lower() and "Zeta" not in out
+
+
+def test_an_unreadable_env_copy_is_left_as_it_is(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    (volume / "sources.yaml").write_text("- not a mapping\n", encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    cli.main(["check"])
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == "- not a mapping\n"
+    assert "warning: can't merge" in capsys.readouterr().out
 
 
 def test_nothing_is_seeded_without_a_project_copy(project, monkeypatch, capsys):
@@ -418,6 +466,64 @@ def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, 
     assert run(project, *args) == 1  # an error, but Zeta is still saved
     with JobDB(db_path) as db:
         assert [r["company"] for r in db.list()] == ["Zeta"]
+
+
+def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypatch):
+    with (project / "sources.yaml").open("a", encoding="utf-8") as f:
+        f.write("Initech:\n  source: none\n")
+    survey = survey_picks(project, ("Acme", True), ("Globex", True), ("zeta", True),
+                          ("Initech", True))  # fmt: skip
+    fake = cli.scan_company
+
+    def acme_down(company, backend, prefs=None, target=None):
+        if company.name == "Acme":
+            return Result(company, error=f"board is down; see {project / 'acme.log'}")
+        return fake(company, backend, prefs, target)
+
+    monkeypatch.setattr(cli, "scan_company", acme_down)
+    summary = project / "logs" / "scan.summary.json"
+    args = ("scan", "--db", str(project / "pat.db"), "--survey", str(survey),
+            "--survey-companies", "--summary", str(summary))  # fmt: skip
+    assert run(project, *args) == 1
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert (saved["scanned"], saved["skipped"], saved["failed"]) == (1, 2, 1)
+    assert [(c["name"], c["state"], c["jobs"], c["message"]) for c in saved["companies"]] == [
+        ("Acme", "failed", None, "board is down; see acme.log"),  # no server paths
+        ("Globex", "skipped", None, "no job board on file yet"),
+        ("Zeta", "done", 1, "1 job"),  # under its sources.yaml name
+        ("Initech", "skipped", None, "no job board on file yet"),
+    ]
+
+
+def test_scan_summary_counts_matches_it_could_not_save_as_failed(project, monkeypatch):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    real_add = JobDB.add
+
+    def locked_for_acme(self, jobs, today):
+        if jobs and jobs[0].company == "Acme":
+            raise cli.DBError("database is locked")
+        return real_add(self, jobs, today)
+
+    monkeypatch.setattr(JobDB, "add", locked_for_acme)
+    summary = project / "scan.summary.json"
+    args = ("scan", "--db", str(project / "pat.db"), "--survey", str(survey),
+            "--survey-companies", "--summary", str(summary), "--workers", "1")  # fmt: skip
+    assert run(project, *args) == 1
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert {c["name"]: (c["state"], c["message"]) for c in saved["companies"]} == {
+        "Acme": ("failed", "matches not saved: database is locked"),
+        "Zeta": ("done", "1 job"),
+    }
+
+
+def test_scan_summary_when_no_company_has_a_board_yet(project, scanner):
+    survey = survey_picks(project, ("Globex", True))
+    summary = project / "scan.summary.json"
+    args = ("scan", "--survey", str(survey), "--survey-companies", "--summary", str(summary))
+    assert run(project, *args) == 0
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert (saved["scanned"], saved["skipped"], saved["failed"]) == (0, 1, 0)
+    assert saved["companies"][0]["name"] == "Globex" and scanner.prefs == []
 
 
 def test_scan_survey_companies_only_narrows_the_surveys_picks(project, scanner, capsys):
@@ -1125,6 +1231,60 @@ def adding(revising, monkeypatch):
 
     monkeypatch.setattr(apply, "add", fake_add)
     return revising
+
+
+@pytest.fixture
+def old_packets(tmp_path):
+    """make_db's two jobs, each with a packet built before the applicant's name was known."""
+    from test_apply_build import write_docx
+
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        for row in db.list():
+            name = f"{row['id']}_{row['company']}"
+            write_docx(cli.ROOT / "applications" / name / f"{name}_Resume.docx", ["Jane Doe"])
+            db.mark_ready(row["id"], name)
+    (cli.ROOT / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\n", encoding="utf-8"
+    )
+    return path
+
+
+def test_rename_documents_names_every_old_packets_documents_after_the_applicant(
+    old_packets, capsys
+):
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 0
+    out = capsys.readouterr().out
+    assert "#1 Acme — ML Engineer: Jane_Doe_Resume.docx" in out
+    assert "#2 Zeta — Forward Deployed Engineer: Jane_Doe_Resume.docx" in out
+    for name in ("1_Acme", "2_Zeta"):
+        assert (cli.ROOT / "applications" / name / "Jane_Doe_Resume.docx").is_file()
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 0
+    assert "already named after you" in capsys.readouterr().out
+
+
+def test_rename_documents_renames_only_the_jobs_named(old_packets, capsys):
+    assert cli.main(["rename-documents", "2", "--db", str(old_packets)]) == 0
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+    assert (cli.ROOT / "applications" / "2_Zeta" / "Jane_Doe_Resume.docx").is_file()
+    assert cli.main(["rename-documents", "999", "--db", str(old_packets)]) == 1
+    assert "No job with id 999" in capsys.readouterr().out
+
+
+def test_rename_documents_says_why_a_packet_was_left_as_it_was(old_packets, capsys):
+    (cli.ROOT / "applications" / "1_Acme" / "~$Acme_Resume.docx").write_text("lock")
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 1
+    out = capsys.readouterr().out
+    assert "✗ #1 Acme — ML Engineer" in out and "open in Word" in out
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+    assert (cli.ROOT / "applications" / "2_Zeta" / "Jane_Doe_Resume.docx").is_file()
+
+
+def test_rename_documents_needs_the_applicants_name(old_packets, capsys):
+    (cli.ROOT / "applicant.yaml").unlink()
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 2
+    assert "applicant.yaml" in capsys.readouterr().out
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
 
 
 def test_revise_add_writes_a_piece_the_form_also_asks_for(adding, capsys):
@@ -2548,3 +2708,45 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
     assert "0 new jobs, 1 removed job left out" in out
     with JobDB(db_path) as db:
         assert all(r["company"] != "Acme" for r in db.list())
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    """A prompt library holding exact copies of every bundled prompt (none adapted)."""
+    from job_pipeline import prompts
+
+    folder = tmp_path / "library"
+    folder.mkdir()
+    for prompt in prompts.bundled_prompts().values():
+        (folder / prompt.path.name).write_bytes(prompt.path.read_bytes())
+    monkeypatch.setattr(prompts, "ADAPTED", {})
+    return folder
+
+
+def test_check_prompts_needs_a_prompts_folder(capsys):
+    assert cli.main(["check-prompts"]) == 2
+    assert (
+        "no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)" in capsys.readouterr().out
+    )
+
+
+def test_check_prompts_passes_when_every_copy_matches(library, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_PIPELINE_PROMPTS_DIR", str(library))
+    assert cli.main(["check-prompts"]) == 0
+    out = capsys.readouterr().out
+    assert "  same            profile-resume" in out
+    assert f"5 bundled prompts against {library}: 5 the same, 0 out of step" in out
+
+
+def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
+    edited = library / "resume-bullets.md"
+    edited.write_text(edited.read_text(encoding="utf-8") + "\nOne more rule.\n", "utf-8")
+    assert cli.main(["check-prompts", "--prompts-dir", str(library)]) == 1
+    out = capsys.readouterr().out
+    assert "  differs         resume-bullets: " in out and str(edited) in out
+    assert "+One more rule." not in out  # the diff only on request
+    assert "4 the same, 1 out of step" in out
+    assert cli.main(["check-prompts", "--prompts-dir", str(library), "--diff"]) == 1
+    assert "+One more rule." in capsys.readouterr().out
+    assert cli.main(["check-prompts", "--prompts-dir", str(tmp_path / "nope")]) == 2
+    assert "doesn't exist" in capsys.readouterr().out

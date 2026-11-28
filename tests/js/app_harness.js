@@ -29,7 +29,9 @@
 // the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
-// toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
+// toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list. setup
+// `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
 // key: {id: {key: text}}) and `orderReset` (whether Back to rank order shows).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
@@ -411,6 +413,9 @@ async function main() {
       accountMenu.fire("keydown", { key: action.menuKey, target: accountMenu });
     } else if (action === "poll") {
       await window.jobPipeline.refreshRuns();
+    } else if (action === "scan-poll") {
+      await window.jobPipeline.refreshScan();
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action === "skip-questions") {
       node("questions-skip").fire("click");
     } else if (action.answers) {
@@ -630,6 +635,12 @@ async function main() {
       node("company-add-form").fire("submit");
     } else if (action === "companies-load") {
       await window.jobPipeline.loadCompanies();
+    } else if (action.tick) {
+      const box = row(action.tick).querySelector("input[type]");
+      box.checked = true;
+      box.fire("change");
+    } else if (action.restoreRemoved) {
+      node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -663,6 +674,7 @@ async function main() {
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
       bannerIn: banner.parent ? banner.parent.attrs.id : "",
+      toast: node("toast").hidden ? "" : node("toast-text").textContent,
       text: shown(),
       confirms,
       calls,

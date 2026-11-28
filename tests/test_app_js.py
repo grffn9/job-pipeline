@@ -190,6 +190,76 @@ def test_the_scan_button_names_the_companies_tabs_checked_companies():
     assert not any("Scan selected companies" in t for t in shown["text"])
 
 
+def scan_done(*companies, state: str = "done") -> dict:
+    """A finished page Scan with how each (name, state, message) company went."""
+    rows = [{"name": n, "state": st, "jobs": 2 if st == "done" else None, "source": None,
+             "message": m} for n, st, m in companies]  # fmt: skip
+    count = lambda st: sum(r["state"] == st for r in rows)  # noqa: E731
+    summary = {"scanned": count("done"), "skipped": count("skipped"), "failed": count("failed"),
+               "companies": rows}  # fmt: skip
+    return {"state": state, "companies": [r["name"] for r in rows], "code": 1, "error": "",
+            "summary": summary, "output": "ran scan"}  # fmt: skip
+
+
+RUNNING_SCAN = {"state": "running", "companies": ["Fidelity", "Broken", "Globex"]}
+MIXED_SCAN = scan_done(("Fidelity", "done", "2 jobs"), ("Broken", "failed", "board is down"),
+                       ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+
+
+def finished_scan(view: dict) -> dict:
+    """The page as a scan it saw running finishes with view."""
+    return run_page(views([job(1)]) | {"/api/scan": [RUNNING_SCAN, view]}, actions=["scan-poll"])
+
+
+def test_a_scan_with_problems_says_what_it_scanned_skipped_and_failed():
+    shown = finished_scan(MIXED_SCAN)
+    toast = shown["toast"]
+    assert toast.startswith("Scan finished with problems")
+    assert "1 company scanned, 1 skipped (no job board), 1 failed" in toast
+    assert "try it again" not in toast
+    text = " | ".join(shown["text"])
+    assert "Broken: board is down" in text and "Globex: no job board on file yet" in text
+
+
+def test_a_clean_scan_says_how_many_companies_it_scanned():
+    shown = finished_scan(scan_done(("Fidelity", "done", "2 jobs"), ("Zeta", "done", "1 job")))
+    assert shown["toast"] == "Scan complete: 2 companies scanned; jobs are ranked below"
+    assert any("Last scan: 2 companies scanned" in s for s in shown["text"])
+
+
+def test_a_scan_where_every_company_failed_names_each_reason_not_a_retry():
+    view = scan_done(("Broken", "failed", "board is down"),
+                     ("Globex", "skipped", "no job board on file yet"), state="failed")  # fmt: skip
+    shown = finished_scan(view)
+    assert shown["toast"].startswith("Scan failed: no company could be scanned")
+    assert "try it again" not in shown["toast"]
+    assert any("Broken: board is down" in s for s in shown["text"])
+
+
+def test_a_scan_that_could_not_run_still_says_try_it_again():
+    shown = finished_scan({"state": "failed", "companies": ["Acme"], "error": "couldn't run scan",
+                           "summary": None, "output": ""})  # fmt: skip
+    assert shown["toast"] == "Scan couldn't run; try it again"
+
+
+def test_a_finished_scan_reloads_the_jobs_and_companies():
+    shown = finished_scan(MIXED_SCAN)
+    assert requested(shown, "/api/jobs") == 2 and requested(shown, "/api/companies") == 2
+
+
+def test_the_last_scans_summary_shows_when_the_page_opens():
+    shown = run_page(views([job(1)]) | {"/api/scan": MIXED_SCAN})
+    assert any("Last scan: 1 company scanned, 1 skipped (no job board), 1 failed" in s
+               for s in shown["text"])  # fmt: skip
+    assert any("Broken: board is down" in s for s in shown["text"])
+    assert shown["toast"] == ""  # nothing finished while the page watched
+
+
+def test_no_scan_yet_shows_no_summary():
+    shown = run_page(views([job(1)]))
+    assert not any(s.startswith("Last scan") for s in shown["text"])
+
+
 def test_the_jobs_tab_has_no_columns_dropdown():
     jobs = tab_html("jobs")
     assert 'id="columns-menu"' not in jobs
@@ -660,6 +730,21 @@ def test_keep_with_next_is_dropped_when_what_it_keeps_together_is_taller_than_a_
     ]
 
 
+def test_a_table_split_across_sheets_repeats_its_header_rows_atop_the_next():
+    table = block(60, lines=6, header=10)  # rows 10 px tall, the first a header row
+    assert plan(block(70), table) == [[(0, 0, None), (1, 0, 30)], [(1, 0, 10), (1, 30, None)]]
+    assert plan(block(70), block(60, lines=6)) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+
+
+def test_a_table_longer_than_two_sheets_repeats_its_header_rows_on_each():
+    table = block(250, lines=25, header=10)
+    assert plan(table) == [[(0, 0, 100)], [(0, 0, 10), (0, 100, 190)], [(0, 0, 10), (0, 190, None)]]
+
+
+def test_a_table_moved_whole_to_the_next_sheet_has_its_header_rows_once():
+    assert plan(block(95), block(30, lines=3, header=10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
 def test_a_piece_without_a_layout_still_shows_its_text():
     shown = run_page(page_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert shown["sheets"] == []
@@ -912,6 +997,20 @@ def test_a_check_the_server_refuses_says_why():
         actions=[{"click": "review", "id": 12}, "check-form"],
     )
     assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
+
+
+def test_checking_the_form_marks_more_essay_questions_with_only_the_unanswered_ones():
+    more = {"piece": "answers", "label": "More essay questions", "more": True}
+    review = {**REVIEW, "addable": [more]}
+    found = {**FOUND, "addable": [more],
+             "missing": [{**more, "why": "The form asks 1 essay question your essay answers "
+                                         "don't answer yet", "details": "Why you?"}]}  # fmt: skip
+    actions = [{"click": "review", "id": 12}, "check-form"]
+    shown = run_page(check_views(found=found, review=review), actions=actions)
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["answers"] and add["picked"] == "answers"
+    assert add["details"] == "Why you?"
+    assert "your essay answers don't answer yet" in add["found"]
 
 
 def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
@@ -2267,3 +2366,154 @@ def test_a_failed_removal_shows_why_and_keeps_the_row():
     )
     assert shown["banner"] == "Couldn't remove #12: No job with id 12"
     assert shown["rows"] == [12]
+
+
+# --- undoing a removal, the Removed jobs list, and removing ticked rows together ---
+
+
+def restores(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/restore"]
+
+
+def test_the_removal_toast_offers_undo_which_puts_the_job_back():
+    out = remove_views([job(12), job(14)], [job(14)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 0}
+    shown = run_page(
+        out, actions=[{"click": "remove-job", "id": 12}, {"press": "toast-action"}], confirm=True
+    )
+    assert restores(shown) == [{"ids": [12]}]
+    assert shown["rows"] == [12, 14]
+    assert any(t.startswith("Put back #12") for t in shown["text"])
+    assert shown["banner"] == ""
+
+
+def test_the_toast_shows_undo_only_after_a_removal():
+    shown = run_page(remove_views([job(12)], []), actions=[{"click": "remove-job", "id": 12}],
+                     confirm=True)  # fmt: skip
+    assert "Undo" in shown["text"]
+    assert "Undo" not in run_page(views([job(12)]), actions=["apply"], confirm=True)["text"]
+
+
+def test_a_failed_undo_says_so():
+    shown = run_page(
+        remove_views([job(12)], []),
+        failing={"/api/jobs/restore": "No job with id 12"},
+        actions=[{"click": "remove-job", "id": 12}, {"press": "toast-action"}],
+        confirm=True,
+    )
+    assert shown["banner"] == "Couldn't put back #12: No job with id 12"
+
+
+def removed_views(jobs: list[dict], gone: list[dict]) -> dict:
+    out = views(jobs)
+    out["/api/jobs"] = jobs_view(jobs, removed=len(gone))
+    out["/api/jobs/removed"] = {"jobs": gone}
+    return out
+
+
+def gone(id_: int, **extra) -> dict:
+    return {"id": id_, "company": "Acme", "title": f"ML Engineer {id_}", "status": "new",
+            "url": "", "removed": "2026-11-20"} | extra  # fmt: skip
+
+
+def test_the_removed_jobs_button_says_how_many_and_hides_with_none():
+    assert "Removed jobs (2)" in run_page(removed_views([job(14)], [gone(12), gone(13)]))["text"]
+    assert not any(t.startswith("Removed jobs") for t in run_page(views([job(14)]))["text"])
+
+
+def test_the_removed_jobs_list_shows_each_removed_job_and_restores_one():
+    out = removed_views([job(14)], [gone(12), gone(13, status="applied")])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 1}
+    shown = run_page(out, actions=[{"press": "removed-jobs"}, {"restoreRemoved": 12}])
+    assert "removed-dialog" in shown["opened"]
+    assert "#13 Acme — ML Engineer 13" in shown["text"]
+    assert "applied · removed 2026-11-20" in shown["text"]
+    assert "#12 Acme — ML Engineer 12" not in shown["text"]  # back on the table
+    assert restores(shown) == [{"ids": [12]}]
+    assert shown["rows"] == [12, 14]
+    assert "Removed jobs (1)" in shown["text"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_the_removed_jobs_list_says_when_there_are_none_left():
+    out = removed_views([job(14)], [gone(12)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 0}
+    shown = run_page(out, actions=[{"press": "removed-jobs"}, {"restoreRemoved": 12}])
+    assert any(t.startswith("You haven't removed any jobs") for t in shown["text"])
+
+
+def test_a_failed_removed_jobs_list_shows_why_in_the_dialog():
+    shown = run_page(
+        removed_views([job(14)], [gone(12)]),
+        failing={"/api/jobs/removed": "Database is locked"},
+        actions=[{"press": "removed-jobs"}],
+    )
+    assert shown["banner"] == "Couldn't load your removed jobs: Database is locked"
+    assert shown["bannerIn"] == "removed-dialog"
+
+
+def test_ticked_rows_are_removed_together_after_one_confirm_that_lists_them():
+    out = remove_views([job(12), job(14, status="applied", can_apply=False), job(16)], [job(16)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12, 14], "jobs": [job(12), job(16)]}
+    shown = run_page(
+        out,
+        actions=[
+            {"tick": 12},
+            {"tick": 14},
+            {"press": "remove-selected"},
+            {"press": "toast-action"},
+        ],
+        confirm=True,
+    )
+    (asked,) = shown["confirms"]
+    assert "Remove 2 jobs?" in asked
+    assert "#12 Acme — ML Engineer 12" in asked and "#14 Acme — ML Engineer 14" in asked
+    assert "1 of them you've started on" in asked
+    assert removes(shown) == [{"ids": [12, 14]}]
+    assert restores(shown) == [{"ids": [12, 14]}]
+    assert any(t.startswith("Put back #12, #14") for t in shown["text"])
+
+
+def test_removing_ticked_rows_takes_them_off_the_table():
+    shown = run_page(
+        remove_views([job(12), job(14), job(16)], [job(16)]),
+        actions=[{"tick": 12}, {"tick": 14}, {"press": "remove-selected"}],
+        confirm=True,
+    )
+    assert shown["rows"] == [16]
+    assert any(t.startswith("Removed #12, #14") for t in shown["text"])
+    assert "Remove selected" in shown["text"]  # nothing ticked any more
+
+
+def test_cancelling_the_removal_of_ticked_rows_keeps_them():
+    shown = run_page(
+        remove_views([job(12), job(14)], []),
+        actions=[{"tick": 12}, {"tick": 14}, {"press": "remove-selected"}],
+    )
+    assert len(shown["confirms"]) == 1 and removes(shown) == []
+    assert shown["rows"] == [12, 14]
+    assert "Remove 2 jobs" in shown["text"]
+
+
+def test_a_job_you_cant_apply_to_can_still_be_ticked_to_remove_it():
+    shown = run_page(
+        views([job(14, status="applied", can_apply=False)]),
+        actions=[{"tick": 14}, {"press": "apply-selected"}],
+    )
+    assert "Remove 1 job" in shown["text"]
+    assert "Apply to selected" in shown["text"]  # nothing ticked can be built
+    assert shown["confirms"] == []
+
+
+def test_without_ai_rows_can_still_be_ticked_to_remove_them():
+    out = views([job(12)])
+    out["/api/jobs"] = jobs_view([job(12)], ai=False)
+    shown = run_page(out, actions=[{"tick": 12}])
+    assert "Remove 1 job" in shown["text"]
+
+
+def test_the_jobs_toolbar_has_remove_selected_and_removed_jobs():
+    html = tab_html("jobs")
+    assert 'id="remove-selected"' in html and 'id="removed-jobs"' in html
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="removed-dialog"' in page and 'id="toast-action"' in page

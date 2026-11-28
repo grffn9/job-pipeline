@@ -10,7 +10,8 @@ every one of them as a style property or text, never as markup.
 
 It is a close preview, not Word's own layout: lines break where the browser breaks them, with
 the fonts the viewer has, and pages break between those lines as Word's rules say (keep with
-next, keep lines together, widow control: the flags each paragraph carries). Contextual and
+next, keep lines together, widow control: the flags each paragraph carries; a table's header
+rows and rows that can't split: the flags each row carries). Contextual and
 auto spacing are worked out here. Images, text boxes, headers and footers are left out.
 """
 
@@ -118,6 +119,15 @@ def _num(elem: ElementTree.Element | None, name: str) -> float | None:
     except ValueError:
         return None
     return value if value is not None and math.isfinite(value) else None
+
+
+def _switch(elem: ElementTree.Element | None, name: str) -> bool:
+    """Whether elem has the on/off property name switched on (present, val not off)."""
+    child = elem.find(f"{_W}{name}") if elem is not None else None
+    if child is None:
+        return False
+    val = _attr(child, "val")
+    return val is None or val.lower() not in _OFF
 
 
 def _pt(twips: float, places: int = 2) -> float:
@@ -465,6 +475,10 @@ class _Document:
         return {"text": text, "suffix": suffix} | _run_style(props)
 
     def table(self, tbl: ElementTree.Element) -> dict:
+        """{kind: "table", cols: widths, borders, rows: [{cells: [{span, blocks}], header,
+        cant_split}]}: header marks the rows Word repeats atop each page the table runs onto
+        (those marked from the first row on), cant_split a row Word keeps whole on one page;
+        each flag only when on."""
         props = tbl.find(f"{_W}tblPr")
         sid = _attr(props.find(f"{_W}tblStyle"), "val") if props is not None else None
         borders = None
@@ -475,6 +489,7 @@ class _Document:
                 break
         cols = [_pt(_num(col, "w") or 0) for col in tbl.findall(f"{_W}tblGrid/{_W}gridCol")]
         rows = []
+        heading = True  # header rows repeat only while they run on from the table's top
         for tr in tbl.findall(f"{_W}tr"):
             cells = []
             for tc in tr.findall(f"{_W}tc"):
@@ -482,7 +497,14 @@ class _Document:
                 cells.append(
                     {"span": max(1, int(span or 1)), "blocks": self.blocks(tc)[:MAX_BLOCKS]}
                 )
-            rows.append(cells)
+            row: dict = {"cells": cells}
+            trpr = tr.find(f"{_W}trPr")
+            heading = heading and _switch(trpr, "tblHeader")
+            if heading:
+                row["header"] = True
+            if _switch(trpr, "cantSplit"):
+                row["cant_split"] = True
+            rows.append(row)
         return {"kind": "table", "cols": cols, "borders": bool(borders), "rows": rows}
 
 

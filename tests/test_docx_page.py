@@ -274,11 +274,36 @@ def test_a_table_has_its_column_widths_cells_and_whether_it_has_borders(tmp_path
     [table] = blocks(docx(tmp_path, body))
     assert table["kind"] == "table"
     assert table["cols"] == [144, 288] and table["borders"] is True
-    first, second = table["rows"]
+    first, second = (row["cells"] for row in table["rows"])
     assert [c["span"] for c in first] == [1, 1] and [c["span"] for c in second] == [2]
     assert [[r["text"] for b in c["blocks"] for r in b["runs"]] for c in first] == [
         ["Skills"], ["Python", "SQL"]
     ]  # fmt: skip
+    assert table["rows"][0].keys() == {"cells"}  # no flags a row doesn't set
+
+
+def row(text, trpr=""):
+    cell = f"<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+    return f"<w:tr><w:trPr>{trpr}</w:trPr>{cell}</w:tr>"
+
+
+def test_a_table_marks_its_leading_header_rows_and_only_those(tmp_path):
+    rows = row("a", "<w:tblHeader/>") + row("b", '<w:tblHeader w:val="1"/>') + row("c")
+    rows += row("d", "<w:tblHeader/>")  # not at the top: Word doesn't repeat it
+    [table] = blocks(docx(tmp_path, f"<w:tbl>{rows}</w:tbl>"))
+    assert [r.get("header", False) for r in table["rows"]] == [True, True, False, False]
+
+
+def test_a_header_row_switched_off_is_not_a_header(tmp_path):
+    rows = row("a", '<w:tblHeader w:val="0"/>') + row("b")
+    [table] = blocks(docx(tmp_path, f"<w:tbl>{rows}</w:tbl>"))
+    assert [r.get("header", False) for r in table["rows"]] == [False, False]
+
+
+def test_a_table_marks_the_rows_that_cannot_split(tmp_path):
+    rows = row("a", "<w:cantSplit/>") + row("b") + row("c", '<w:cantSplit w:val="false"/>')
+    [table] = blocks(docx(tmp_path, f"<w:tbl>{rows}</w:tbl>"))
+    assert [r.get("cant_split", False) for r in table["rows"]] == [True, False, False]
 
 
 def test_untrusted_font_names_and_colors_are_cleaned(tmp_path):

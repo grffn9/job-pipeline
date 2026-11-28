@@ -16,6 +16,8 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
 
+import yaml
+
 from . import (
     accounts,
     agent,
@@ -35,12 +37,20 @@ from . import (
     progress,
     prompts,
     rank,
+    redact,
     router,
     ui,
 )
 from . import prefs as prefs_file
 from .auth import cloudflare_access
-from .companies import attach_sources, load_sources, parse_checklist, tick
+from .companies import (
+    attach_sources,
+    load_sources,
+    merge_checklist,
+    merge_sources,
+    parse_checklist,
+    tick,
+)
 from .company_book import CompanyBook
 from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
 from .match import prefilter
@@ -147,6 +157,10 @@ def cmd_scan(args) -> int:
         chosen = [c for c in chosen if args.category.lower() in c.category.lower()]
     skipped = [c.name for c in chosen if c.name in missing]
     off = [c.name for c in chosen if c.source == "none"]
+    outcomes = ScanOutcomes(args.summary, [c.name for c in chosen])
+    for c in chosen:
+        if c.name in missing or c.source == "none":
+            outcomes.skipped(c)
     chosen = [c for c in chosen if c.name not in missing and c.source != "none"]
     if skipped:
         _print(f"No sources.yaml entry (skipped): {', '.join(skipped)}")
@@ -157,6 +171,7 @@ def cmd_scan(args) -> int:
             _print("Nothing to scan: none of the survey's companies has a job board on file yet.")
         else:
             _print("Nothing to scan (all ticked? use --rescan or --only).")
+        outcomes.write()
         return 0
 
     backend = None if args.llm == "none" else router.backend_for(args.llm, args.model, _ai_ledger())
@@ -183,6 +198,7 @@ def cmd_scan(args) -> int:
                 _write_report(run_dir, res)
                 if res.error:
                     totals["errors"] += 1
+                    outcomes.failed(c, res.error)
                     _print(f"  ✗ {c.name}: {res.error}")
                     continue
                 totals["matches"] += len(res.matches)
@@ -196,6 +212,7 @@ def cmd_scan(args) -> int:
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
+                    outcomes.done(c, len(res.matches))
                     for j in res.matches:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
@@ -206,13 +223,16 @@ def cmd_scan(args) -> int:
                     updated.extend(added.updated)
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
+                    outcomes.failed(c, f"matches not saved: {e}")
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
                     continue
+                outcomes.done(c, len(res.matches))
                 if not args.no_tick:
                     tick(Path(args.companies), c.name)
     finally:
         if db is not None:
             db.close()
+        outcomes.write()
 
     changed = (
         f", {len(updated)} existing jobs updated ({', '.join(f'#{i}' for i in updated)})"
@@ -237,6 +257,50 @@ def cmd_scan(args) -> int:
         for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
+
+
+class ScanOutcomes:
+    """How each company of a scan went, for --summary: a JSON file of each one's outcome in
+    the order they were chosen (name, state: "done" | "skipped" | "failed", jobs, message, as
+    onboarding.outcome gives a pull's, without server paths) and how many companies were
+    scanned, skipped and failed. Nothing is written without a path."""
+
+    def __init__(self, path: str | None, names: list[str]):
+        self._path = Path(path) if path else None
+        self._order = list(names)
+        self._found: dict[str, dict] = {}
+
+    def _keep(self, company: Company, state: str, jobs: int | None, message: str) -> None:
+        self._found[company.name] = {
+            "name": company.name,
+            "state": state,
+            "jobs": jobs,
+            "source": (company.source or None) if state != "skipped" else None,
+            "message": redact.paths(message),
+        }
+
+    def done(self, company: Company, jobs: int) -> None:
+        self._keep(company, "done", jobs, f"{jobs} job" if jobs == 1 else f"{jobs} jobs")
+
+    def skipped(self, company: Company) -> None:
+        self._keep(company, "skipped", None, "no job board on file yet")
+
+    def failed(self, company: Company, error: str) -> None:
+        self._keep(company, "failed", None, str(error) or "the scan failed")
+
+    def write(self) -> None:
+        if self._path is None:
+            return
+        companies = [self._found[n] for n in self._order if n in self._found]
+        states = Counter(c["state"] for c in companies)
+        summary = {
+            "scanned": states["done"],
+            "skipped": states["skipped"],
+            "failed": states["failed"],
+            "companies": companies,
+        }
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
 
 def _is_lead(job, lead: str) -> bool:
@@ -343,6 +407,32 @@ def cmd_check(args) -> int:
     return 1 if bad else 0
 
 
+def cmd_check_prompts(args) -> int:
+    """Compare each bundled prompt with the same-named one in your prompts folder, so the
+    bundled fallbacks don't fall out of step with your prompt library (or the reverse)."""
+    folder = Path(args.prompts_dir).expanduser() if args.prompts_dir else prompts.prompts_dir(ROOT)
+    if folder is None:
+        _print("error: no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)")
+        return 2
+    try:
+        results = prompts.compare_bundled(folder)
+    except prompts.PromptError as e:
+        _print(f"error: {e}")
+        return 2
+    for r in results:
+        _print(f"  {r.state:<15} {r.name}" + (f": {r.detail}" if r.detail else ""))
+        if args.diff and r.state == "differs":
+            _print(prompts.bundled_diff(r).rstrip("\n"))
+    same = sum(r.state == "same" for r in results)
+    adapted = sum(r.state == "adapted" for r in results)
+    bad = sum(not r.ok for r in results)
+    counts = [f"{same} the same"] + ([f"{adapted} adapted"] if adapted else [])
+    _print(
+        f"{len(results)} bundled prompts against {folder}: {', '.join(counts)}, {bad} out of step"
+    )
+    return 1 if bad else 0
+
+
 def find_root(start: Path) -> Path:
     """The job-pipeline project folder at or above start (where .env, jobs.db and runs/ live);
     start itself when it isn't inside one."""
@@ -384,13 +474,39 @@ def _data_default(var: str) -> str:
     return str(path) if path else DATA_FILES[var]
 
 
+def _merge_data_file(var: str, target: Path, seed: Path) -> None:
+    """Add the companies the project's copy has and target lacks to target, keeping everything
+    target has (its comments, the boards Setup found, its ticks and its own mappings)."""
+    try:
+        text, repo = target.read_text(encoding="utf-8"), seed.read_text(encoding="utf-8")
+        if var == SOURCES_VAR:
+            merged, added, conflicts = merge_sources(text, repo)
+        else:
+            (merged, added), conflicts = merge_checklist(text, repo), []
+        if merged != text:
+            boards.write_file(target, merged)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
+        _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
+        return
+    if added:
+        _print(f"Added {', '.join(added)} to {target} from {seed} ({var})")
+    if conflicts:
+        _print(f"Kept {target}'s own mapping for {', '.join(conflicts)}, which {seed} maps "
+               f"differently ({var})")  # fmt: skip
+
+
 def _seed_data_files() -> None:
     """Copy the project's sources.yaml and companies.md to where JOB_PIPELINE_SOURCES and
     JOB_PIPELINE_COMPANIES point (the hosted app's data volume) when no copy is there yet. An
-    existing copy, with the boards Setup found since, is never overwritten."""
+    existing copy, with the boards Setup found since, is never overwritten: the companies the
+    project's copy has and it lacks are added to it instead (`_merge_data_file`)."""
     for var, name in DATA_FILES.items():
         target, seed = _env_file(var), ROOT / name
-        if target is None or target.exists() or not seed.is_file():
+        if target is None or not seed.is_file():
+            continue
+        if target.exists():
+            if target.resolve() != seed.resolve():
+                _merge_data_file(var, target, seed)
             continue
         try:
             data = seed.read_bytes()
@@ -735,6 +851,45 @@ def cmd_revise(args) -> int:
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
+
+
+def cmd_rename_documents(args) -> int:
+    """Name the resume and cover letter of packets built before the applicant's name was known
+    after the applicant, without running the agent (the review does it as it opens, too)."""
+    person = apply.applicant_name(ROOT)
+    if not apply.file_stem(person):
+        _print(
+            "error: there's no applicant name to name the documents after: set first_name and "
+            f"last_name in {applicant.profile_path(ROOT)}, or finish the setup survey"
+        )
+        return 2
+    applications = apply.applications_root(ROOT)
+    with _open_db(args, create=False) as db:
+        try:
+            rows = [db.get(i) for i in dict.fromkeys(args.ids)]
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        if not args.ids:
+            rows = db.list() + db.list(removed=True)
+    rows = [r for r in rows if r.get("packet")]
+    counts = dict.fromkeys(("renamed", "unchanged", "left"), 0)
+    for row in rows:
+        out = apply.rename_documents(row, applications=applications, person=person)
+        if out.status == "renamed":
+            _print(f"  ✓ {_label(row)}: {', '.join(out.files)}")
+            counts["renamed"] += 1
+        elif out.status == "unchanged":
+            counts["unchanged"] += 1
+        else:
+            _print(f"  ✗ {_label(row)}: {out.message}")
+            counts["left"] += 1
+    plural = "" if counts["renamed"] == 1 else "s"
+    _print(
+        f"Renamed the documents of {counts['renamed']} packet{plural}; "
+        f"{counts['unchanged']} already named after you; {counts['left']} left as they were"
+    )
+    return 1 if counts["left"] else 0
 
 
 def cmd_apply(args) -> int:
@@ -1597,7 +1752,14 @@ def _ui_workspace(
         onboarding=store,
         pull=pull,
         database=str(paths.db),
-        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args, slots=limits.slots, usage=usage),
+        scan_run=ui.ScanRun(
+            launch_from_ui,
+            log_dir,
+            scan_args,
+            slots=limits.slots,
+            usage=usage,
+            on_done=book.record_scan,  # the Companies tab's Status for each company
+        ),
         ai=ai,
         credential=credential,
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
@@ -1607,6 +1769,7 @@ def _ui_workspace(
         book=book,
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
+        person=lambda: apply.applicant_name(ROOT, env),  # its applicant profile, else survey
         read_form=read_form,
     )
 
@@ -2009,6 +2172,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="scan the companies the --survey kept ticked in Setup instead of the --companies "
         "checklist (which is left unticked)",
     )
+    s.add_argument(
+        "--summary",
+        metavar="PATH",
+        help="also write how each company went (scanned, skipped for having no job board, or "
+        "failed, with the reason) to this JSON file",
+    )
     s.set_defaults(func=cmd_scan)
 
     pr = sub.add_parser("probe", help="test one source, e.g. probe greenhouse board=anthropic")
@@ -2162,6 +2331,21 @@ def build_parser() -> argparse.ArgumentParser:
     _progress_flag(rv)
     _account_flag(rv)
     rv.set_defaults(func=cmd_revise)
+
+    rn = sub.add_parser(
+        "rename-documents",
+        help="name built packets' resumes and cover letters after you, without a rebuild",
+        description="Rename the resume and cover letter of packets built before your name was "
+        "known (<packet>_Resume.docx) to First_Last_Resume.docx, as builds now name them, "
+        "with their kept versions, so review, undo and --essays-only keep working. A document "
+        "open in Word, or a name already taken, leaves that packet as it was.",
+    )
+    rn.add_argument(
+        "ids", type=int, nargs="*", metavar="id", help="job ids (default: every built packet)"
+    )
+    rn.add_argument("--db", help=DB_HELP)
+    _account_flag(rn)
+    rn.set_defaults(func=cmd_rename_documents)
 
     ad = sub.add_parser(
         "add",
@@ -2348,6 +2532,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
     c.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     c.set_defaults(func=cmd_check)
+
+    cp = sub.add_parser(
+        "check-prompts",
+        help="check the bundled prompts match your prompt library's copies",
+        description="Compare each prompt shipped with job-pipeline with the same-named one in "
+        "your prompts folder: copies must match, and an adapted prompt's library file must be "
+        "unchanged since it was ported. Changes nothing.",
+    )
+    cp.add_argument(
+        "--prompts-dir",
+        help="your prompts folder (default: JOB_PIPELINE_PROMPTS_DIR, else PROMPTS_DIR)",
+    )
+    cp.add_argument("--diff", action="store_true", help="show how each differing copy differs")
+    cp.set_defaults(func=cmd_check_prompts)
     return p
 
 
