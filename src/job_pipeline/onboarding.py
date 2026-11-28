@@ -45,6 +45,9 @@ COMPANY_LIMIT = 200  # companies on the list, picked or not
 UPLOAD_LIMIT = 10 * 1024 * 1024  # bytes in one uploaded template
 LETTER_DRAFT = "cover_letter.docx"  # a style guide an earlier build drafted for a skipped upload
 LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a packet's resume/
+# The folder builds before #120 staged a packet's sources in, inside the survey's own folder:
+# nothing reads it any more, so a save removes it when it holds only what they wrote there.
+OLD_STAGING = "resume"
 # Why a packet can't be built from the survey: apply prints it, and the ui's Runs show it.
 NO_SOURCES = (
     "nothing to write your resume from: add your experiences in Profile (or upload a resume there)"
@@ -920,6 +923,26 @@ def _is_document(ext: str, data: bytes) -> bool:
     return True
 
 
+def _drop_old_staging(folder: Path) -> None:
+    """Remove the survey's OLD_STAGING folder when all it holds are the files old builds wrote
+    in it (resume.<ext>, cover_letter.<ext>, setup-answers.json): a folder holding anything
+    else, or a link, is someone's own and left alone."""
+    staging = folder / OLD_STAGING
+    if staging.is_symlink() or not staging.is_dir():
+        return
+    written = {f"{s}{ext}" for s in ("resume", "cover_letter") for ext in DOCUMENTS}
+    written.add("setup-answers.json")
+    try:
+        entries = list(staging.iterdir())
+        if not all(p.name in written and p.is_file() and not p.is_symlink() for p in entries):
+            return
+        for path in entries:
+            path.unlink()
+        staging.rmdir()
+    except OSError:  # in use, or not ours to remove: the next save tries again
+        logging.getLogger(__name__).warning("couldn't remove the old staging folder %s", staging)
+
+
 def _write_atomic(path: Path, data: bytes) -> None:
     """Write path whole or not at all: a crash mid-write never leaves half a file."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -1025,6 +1048,7 @@ class Onboarding:
         }
         text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         _write_atomic(self.path, text.encode("utf-8"))
+        _drop_old_staging(self.folder)
 
     @staticmethod
     def _view(data: dict) -> dict:
@@ -1043,8 +1067,7 @@ class Onboarding:
         }
 
     def _shown(self, data: dict) -> dict:
-        drafted = _letter_skipped(data["answers"]) and self._letter(data["answers"]) is not None
-        return self._view(data) | {"letter_drafted": drafted}
+        return self._view(data) | {"letter_drafted": self._draft(data["answers"]) is not None}
 
     def view(self) -> dict:
         """The survey, every answer so far, the last company suggestions, and the next step."""
@@ -1124,13 +1147,16 @@ class Onboarding:
             return self._shown(answers)
 
     def skip(self, step_id: str) -> dict:
-        """Skip an optional upload (None: write one for them), dropping any file it had."""
+        """Skip an optional upload (None: use a standard style), dropping any file it had. A
+        cover letter skipped already keeps the style drafted for it, if any: drop_letter_draft
+        is what discards that."""
         spec = step(step_id)
         if not (spec["kind"] == "file" and spec.get("optional")):
             raise SurveyError(f"{spec['label']} is needed: it can't be skipped")
         with self._lock:
             data = self._read()
-            self._drop_files(step_id)
+            draft = self._draft(data["answers"]) if step_id == "cover_letter" else None
+            self._drop_files(step_id, keep=draft.name if draft else "")
             data["answers"][step_id] = None
             self._write(data)
             return self._shown(data)
@@ -1235,12 +1261,31 @@ class Onboarding:
             return None
         return path if path.is_file() else None
 
+    def _draft(self, answers: dict) -> Path | None:
+        """The drafted cover letter style, when the letter was skipped and one is on disk."""
+        return self._letter(answers) if _letter_skipped(answers) else None
+
     def letter_drafted(self) -> bool:
         """Whether the person skipped the cover letter and an earlier build left a drafted one
         in its place (new builds draft none: a skipped letter uses the prompt's standard style)."""
+        return self.letter_draft() is not None
+
+    def letter_draft(self) -> Path | None:
+        """The cover letter style an earlier build drafted for a skipped letter (LETTER_DRAFT in
+        this folder, which every letter follows), or None. The ui's summary downloads it."""
         with self._lock:
-            answers = self._read()["answers"]
-            return _letter_skipped(answers) and self._letter(answers) is not None
+            return self._draft(self._read()["answers"])
+
+    def drop_letter_draft(self) -> dict:
+        """Discard the drafted cover letter style, so every letter from now on uses the prompt's
+        standard style; the view after it. Only a draft in place of a skipped letter, never an
+        upload (a .docx one is saved under the same name)."""
+        with self._lock:
+            data = self._read()
+            draft = self._draft(data["answers"])
+            if draft is not None:
+                draft.unlink(missing_ok=True)
+            return self._shown(data)
 
     def _sourced_experiences(self, answers: dict, dest: Path) -> list[dict]:
         """The saved experiences for setup-answers.json, each file copied into dest under its
