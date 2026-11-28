@@ -2049,6 +2049,32 @@ def test_a_resume_over_one_page_gets_a_second_run_to_fit_it(env, rendered):
     assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nShorter."
 
 
+def test_a_fitting_run_keeps_the_build_runs_review_notes(env, rendered):
+    """The fitting run's closing JSON adds to the build run's, never replaces it: the
+    uncovered requirements and blanks either run reports are flagged once each."""
+    counts, _ = rendered
+    counts += [2, 1]
+    built = (
+        'Tailored it.\n```json\n{"output": "x", "questions": [], '
+        '"uncovered": ["Go experience", "Kubernetes"], "placeholders": ["[GPA]"], '
+        '"summary": "Led with agents."}\n```'
+    )
+    fitted = (
+        'Trimmed.\n```json\n{"output": "x", "questions": [], '
+        '"uncovered": ["Kubernetes", "Rust"], "placeholders": ["gpa", "[Start Date]"], '
+        '"summary": "Cut two bullets."}\n```'
+    )
+    out, runner = env.build(FakeRunner([Run(reply=built), Run(reply=fitted)]))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 2
+    assert out.flags == [
+        "the agent reports blanks in the resume: [GPA], [Start Date]",
+        "not covered by the resume: Go experience",
+        "not covered by the resume: Kubernetes",
+        "not covered by the resume: Rust",
+    ]
+
+
 def test_a_resume_still_over_after_the_fitting_run_is_flagged(env, rendered):
     counts, _ = rendered
     counts += [3, 2]
