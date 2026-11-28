@@ -2,8 +2,10 @@ import contextlib
 import http.client
 import json
 import math
+import os
 import re
 import shutil
+import sys
 import threading
 import time
 from datetime import date
@@ -3552,27 +3554,40 @@ def test_an_account_with_jobs_has_data_to_download(site):
 
 
 @pytest.fixture
-def temp_dir(tmp_path, monkeypatch):
-    """An empty folder the server's temporary files go to."""
+def temp_files(tmp_path, monkeypatch):
+    """The name of each temporary file the server makes for an answer, in a folder of their
+    own: a path on Windows, where the file is named; on macOS and Linux it never has one."""
     import tempfile
 
     folder = tmp_path / "server-tmp"
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
-    return folder
+    made = []
+    real = tempfile.TemporaryFile
+
+    def tracked(*args, **kwargs):
+        file = real(*args, **kwargs)
+        made.append(file.name)
+        return file
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", tracked)
+    return made
 
 
-def left_after_cleanup(folder: Path, timeout: float = 10.0) -> list[Path]:
-    """What is still in folder once the server has had up to timeout seconds to empty it. Its
-    thread removes an answer's temporary file only after the reply has gone (on Windows the
-    file is named, so the client can see it until then), so one check right away can be early."""
+def left_after_cleanup(made: list, timeout: float = 30.0) -> list[Path]:
+    """Which of the server's temporary files are still there once it has had up to timeout
+    seconds to remove them. Its thread removes an answer's file only after the reply has gone,
+    and on a busy Windows machine a virus scan can hold a closed file a while, so one check
+    right away can be early. Only the answer's own files count: a thread an earlier test left
+    may still be making temporary files of its own in the folder."""
+    named = [Path(name) for name in made if isinstance(name, str)]
     deadline = time.monotonic() + timeout
-    while any(folder.iterdir()) and time.monotonic() < deadline:
+    while any(p.exists() for p in named) and time.monotonic() < deadline:
         time.sleep(0.01)
-    return list(folder.iterdir())
+    return [p for p in named if p.exists()]
 
 
-def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir, monkeypatch):
+def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_files, monkeypatch):
     import shutil
 
     streamed = []
@@ -3585,17 +3600,18 @@ def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir
 
     monkeypatch.setattr(shutil, "copyfileobj", copy)
     (site.applications / "4_Acme_AI" / "notes.md").write_text("review", encoding="utf-8")
-    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=30)
     conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
     resp = conn.getresponse()
     body = resp.read()
     conn.close()
     assert resp.status == 200 and streamed == [0]
     assert int(resp.getheader("Content-Length")) == len(body) > 0
-    assert left_after_cleanup(temp_dir) == []
+    assert len(temp_files) == 1  # the zip was built in one
+    assert left_after_cleanup(temp_files) == []
 
 
-def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_dir, monkeypatch):
+def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_files, monkeypatch):
     import shutil
 
     calls = []
@@ -3617,7 +3633,8 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
     while not (calls and calls[0].closed) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert calls and calls[0].closed
-    assert left_after_cleanup(temp_dir) == []
+    assert len(temp_files) == 1
+    assert left_after_cleanup(temp_files) == []
     assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
 
 
@@ -4625,6 +4642,11 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
     assert environ["JOB_PIPELINE_APPLICATIONS"] == str(folder / "applications")
     assert environ["JOB_PIPELINE_RUNS"] == str(folder / "runs")
     assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
+    # and the server's own files, which those no longer name, stay out of its agent's shell
+    server = apply.private_roots(cli.ROOT)
+    assert environ[apply.PRIVATE_VAR] == os.pathsep.join(map(str, server))
+    roots = apply.private_roots(cli.ROOT, environ)
+    assert {cli.ROOT / "jobs.db", cli.ROOT / "runs", folder / "jobs.db"} <= set(roots)
     # a finished survey fills this account's own prefs and applicant profile, no other
     assert (ws.prefs_path, ws.applicant_path) == (folder / "prefs.yaml", folder / "applicant.yaml")
 
@@ -5428,11 +5450,12 @@ def _run_isolated_pytest(
     target: Path,
     tmp_dir: Path,
     extra_env: dict[str, str] | None = None,
+    timeout: float | None = None,
 ):
-    """Run pytest on target inside root with private temp vars, --confcutdir and no bytecode."""
+    """Run pytest on target inside root with private temp vars, --confcutdir and no bytecode;
+    past timeout seconds the run is killed (subprocess.TimeoutExpired)."""
     import os
     import subprocess
-    import sys
 
     repo = Path(__file__).resolve().parent.parent
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -5463,6 +5486,7 @@ def _run_isolated_pytest(
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
 
 
@@ -5590,6 +5614,51 @@ def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_no
         assert '"type":"console"' in trace_data and "trace-boom" in trace_data
         assert '"type":"frame-snapshot"' in trace_data
     assert [p for p in traces.iterdir() if p.is_dir()] == [zips[0].parent]
+
+
+def test_a_browser_test_that_never_finishes_fails_at_its_time_limit(tmp_path):
+    # A Playwright action that never returns (a native header drag in headless Chrome on
+    # macOS did) must fail its test at a time limit, not stall the whole suite.
+    pytest.importorskip("playwright.sync_api")
+    repo = Path(__file__).resolve().parent.parent
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    (suite / "conftest.py").write_text(
+        "import importlib.util, os, sys\n"
+        "from pathlib import Path\n"
+        'repo_tests = Path(os.environ["REPO_TESTS"])\n'
+        "sys.path.insert(0, str(repo_tests))\n"
+        "spec = importlib.util.spec_from_file_location(\n"
+        '    "repo_conftest", repo_tests / "conftest.py"\n'
+        ")\n"
+        "repo_conftest = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(repo_conftest)\n"
+        "repo_conftest.BROWSER_TIMEOUT = 5\n"
+        "pytest_collection_modifyitems = repo_conftest.pytest_collection_modifyitems\n"
+        "from test_ui import browser  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (suite / "test_probe.py").write_text(
+        "def test_a_wait_that_never_ends(browser):\n"
+        "    page = browser.new_page()\n"
+        "    page.wait_for_function('() => false', timeout=0)  # no Playwright limit\n"
+        "\n"
+        "def test_after_it(browser):\n"
+        "    browser.new_page().set_content('<p>ok</p>')\n",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    result = _run_isolated_pytest(
+        suite, suite, tmp_path / "tmp", {"REPO_TESTS": str(repo / "tests")}, timeout=120
+    )
+    took = time.monotonic() - started
+    out = result.stdout + result.stderr
+    if "2 skipped" in result.stdout:
+        pytest.skip("no browser available to run the time-limit test")
+    assert result.returncode != 0 and "Timeout" in out, out
+    assert took < 90, out
+    if sys.platform != "win32":  # the signal method fails just that test; the run goes on
+        assert "1 failed, 1 passed" in result.stdout, out
 
 
 def test_trace_folder_is_gitignored():
@@ -5790,7 +5859,10 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert shown_tabs(page) == ["tab-setup"]  # the survey isn't done: the first stop
     set_up_profile(new_site)
     page = open_page(browser, new_site)
+    # Jobs shows as soon as the profile is known to be set up, before its jobs have loaded:
+    # wait for the table's note, which is only drawn once they have.
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
+    page.wait_for_selector("#grid tbody td.empty")
     note = page.inner_text("#grid tbody")
     assert "No jobs yet" in note and "Companies tab" in note
     assert "job-pipeline" not in note  # a user-facing page: no commands to run
@@ -5979,11 +6051,23 @@ def column_item(page, key: str, text: str) -> None:
     page.wait_for_selector("#column-menu", state="hidden")
 
 
+def html5_drag(page, source: str, target: str) -> None:
+    """Drag source onto target with the HTML5 drag events app.js listens for, sharing one
+    DataTransfer. Playwright's mouse drag starts a native drag instead, which never finishes
+    between two headers in headless Chrome on macOS and hung the suite there."""
+    data = page.evaluate_handle("() => new DataTransfer()")
+    page.dispatch_event(source, "dragstart", {"dataTransfer": data})
+    page.dispatch_event(target, "dragover", {"dataTransfer": data})
+    page.dispatch_event(target, "drop", {"dataTransfer": data})
+    page.dispatch_event(source, "dragend", {"dataTransfer": data})
+
+
 def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
     a, b = shown[1], shown[3]
-    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    assert page.get_attribute(f"#grid th[data-key='{a}']", "draggable") == "true"
+    html5_drag(page, f"#grid th[data-key='{a}']", f"#grid th[data-key='{b}']")
     swapped = [b if k == a else a if k == b else k for k in shown]
     page.wait_for_function(
         "keys => [...document.querySelectorAll('#grid thead th[data-key]')]"
@@ -6647,8 +6731,11 @@ def test_a_note_typed_on_a_company_is_still_there_after_a_reload(site, browser):
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     page.click("#tab-btn-companies")
-    page.wait_for_selector(box)
-    assert page.input_value(box) == note
+    # Waited for, not read once: on a busy machine the box can be read before the list it
+    # was drawn from is the one the server gave after the save. A lost note still times out.
+    page.wait_for_function(
+        "([box, note]) => document.querySelector(box)?.value === note", arg=[box, note]
+    )
     assert page.input_value("#company-list textarea[aria-label='Notes on Zeta']") == ""
 
 

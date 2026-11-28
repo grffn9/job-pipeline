@@ -667,10 +667,11 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
     read at 1,024 bytes and loses its Enter, so the paste would never finish."""
     import pty
     import select
+    import termios
 
     long_line = "x" * 1500 + "\t" + "y" * 1500
     db_path = tmp_path / "jobs.db"
-    fd, child_end = pty.openpty()
+    fd, child_end = pty.openpty()  # child_end stays open here too, to read its mode
     child = subprocess.Popen(
         [sys.executable, "-m", "job_pipeline.cli", "add", "--db", str(db_path)]
         + ["--llm", "none", "--no-apply"],
@@ -681,26 +682,41 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
         stderr=child_end,
         start_new_session=True,
     )
-    os.close(child_end)
     os.set_blocking(fd, False)
-    deadline = time.monotonic() + 20
+    step = 60  # seconds for each prompt; the child's start-up alone is slow on a busy machine
     seen = bytearray()
+    shown = bytearray()  # all the terminal printed, for a failure's message
 
     def pump(data: bytes = b"") -> int:
         """Like a terminal window: read the echo while sending, so neither side blocks."""
         ready, writable, _ = select.select([fd], [fd] if data else [], [], 0.05)
         try:
             if ready:
-                seen.extend(os.read(fd, 4096))
+                out = os.read(fd, 4096)
+                seen.extend(out)
+                shown.extend(out)
             return os.write(fd, data[:256]) if writable else 0
         except (BlockingIOError, OSError):  # OSError: the child closed the terminal
             return 0
 
+    def printed() -> str:
+        return shown.decode(errors="replace")[-2000:]
+
+    def reading() -> bool:
+        """Whether readline has the terminal (out of canonical mode). Before that, a line
+        typed is held to the terminal's own limit, 1,024 bytes on macOS, past which the rest
+        and its Enter are dropped; and the posting's prompt is printed before input() runs."""
+        return not termios.tcgetattr(child_end)[3] & termios.ICANON
+
     def answer(prompt: bytes, reply: bytes) -> None:
-        while prompt not in seen and time.monotonic() < deadline:
+        deadline = time.monotonic() + step
+        while not (prompt in seen and reading()):
+            assert time.monotonic() < deadline, f"no {prompt!r} prompt; printed:\n{printed()}"
+            assert child.poll() is None, f"ended before {prompt!r}; printed:\n{printed()}"
             pump()
         del seen[: seen.find(prompt) + len(prompt)]
-        while reply and time.monotonic() < deadline:
+        while reply:
+            assert time.monotonic() < deadline, f"stuck sending {reply[:20]!r}:\n{printed()}"
             reply = reply[pump(reply) :]
 
     try:
@@ -712,12 +728,15 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
         answer(b"Title", b"ML Engineer\r")
         answer(b"Location", b"\r")
         answer(b"Category", b"\r")
+        deadline = time.monotonic() + step
         while child.poll() is None and time.monotonic() < deadline:
             pump()
+        assert child.poll() == 0, f"exit {child.poll()}; printed:\n{printed()}"
     finally:
         child.kill()
         child.wait()
         os.close(fd)
+        os.close(child_end)
     with JobDB(db_path, create=False) as db:
         (row,) = db.list()
     saved = tmp_path / "apps" / apply.packet_for(row) / apply.DESCRIPTION

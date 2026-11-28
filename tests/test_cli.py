@@ -1907,8 +1907,9 @@ def test_apply_stops_cleanly_on_sigterm_before_the_agent_runs(applying, monkeypa
         assert {r["status"] for r in db.list()} == {"new"}
 
 
-def test_apply_keeps_the_agent_out_of_the_profiles_applications_and_env(applying, monkeypatch):
-    """Every build's runner denies the agent's sandbox the private roots of this project."""
+def test_apply_keeps_the_agent_out_of_the_servers_own_data(applying, monkeypatch):
+    """Every build's runner denies the agent's sandbox the private roots of this project, and
+    the database and prefs its --db and --prefs name."""
     from job_pipeline import apply, posting
     from job_pipeline.agent import RunResult
     from job_pipeline.posting import Posting
@@ -1924,9 +1925,13 @@ def test_apply_keeps_the_agent_out_of_the_profiles_applications_and_env(applying
     monkeypatch.setattr(posting, "read", lambda row, entry: Posting(text, None, "page"))
     monkeypatch.setattr(apply.Runner, "headless", headless)
     (applying.tmp / "resume" / "profile.md").write_text("Jane", encoding="utf-8")
-    run_apply(applying, "1")
+    prefs = applying.tmp / "elsewhere" / "prefs.yaml"
+    prefs.parent.mkdir()
+    prefs.write_text("", encoding="utf-8")
+    cli.main(["apply", "1", "--db", str(applying.db), "--prefs", str(prefs),
+              "--sources", str(applying.tmp / "sources.yaml")])  # fmt: skip
     (private, cwd), *_ = seen
-    assert private == apply.private_roots(cli.ROOT)
+    assert private == (*apply.private_roots(cli.ROOT), *apply.database_files(applying.db), prefs)
     assert cwd == apply.applications_root(cli.ROOT) / "1_Acme_MLEngineer"
 
 
@@ -2696,6 +2701,9 @@ def test_apply_builds_into_the_accounts_packets_from_its_uploaded_resume(applyin
     assert kw.applications == pat.applications
     assert kw.resume_dir == pat.resume  # its own resume/, never the server's
     assert kw.survey.folder == pat.onboarding  # which it hasn't got: so its Setup uploads
+    # its agent can't read the server's own database and runs, nor its own
+    for path in (cli.ROOT / "jobs.db", cli.ROOT / "runs", pat.db, pat.runs):
+        assert path in kw.runner.private
     assert os.environ["JOB_PIPELINE_RESUME_DIR"] == str(applying.tmp / "resume")  # restored
 
 

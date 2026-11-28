@@ -285,6 +285,45 @@ def test_a_company_count_outside_1_to_100_is_refused(tmp_path, bad):
     assert not store.path.exists()
 
 
+def test_an_answer_saved_while_another_reader_has_the_answers_open_is_kept(tmp_path):
+    # The server reading answers.json (or a CLI run) holds it open; on Windows that refuses
+    # replacing it until the reader closes it, which must not fail the save.
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    errors = []
+
+    def save():
+        try:
+            store.answer("fields", ["Healthcare"])
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    with store.path.open(encoding="utf-8"):
+        saving = threading.Thread(target=save)
+        saving.start()
+        saving.join(0.3)  # the save is under way while the file is held open
+    saving.join(10)
+    assert errors == []
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
+
+
+def test_a_read_windows_refuses_while_the_answers_are_replaced_is_tried_again(
+    tmp_path, monkeypatch
+):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    refused, real = [], Path.read_text
+
+    def busy_once(self, *args, **kwargs):
+        if self == store.path and not refused:
+            refused.append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", busy_once)
+    assert store.view()["answers"]["fields"] == ["Finance & Banking"] and refused
+
+
 def test_the_company_count_is_saved_with_the_answers_and_stales_an_older_list(tmp_path):
     store = Onboarding(tmp_path)
     store.answer("fields", ["Finance & Banking"])

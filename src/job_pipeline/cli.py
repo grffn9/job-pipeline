@@ -783,6 +783,23 @@ def cmd_from_survey(args) -> int:
     return 0
 
 
+def _private_roots(args) -> tuple[Path, ...]:
+    """What this command's agent shell must not read: apply.private_roots, plus the database
+    and prefs its --db and --prefs name."""
+    named: list[Path] = []
+    if getattr(args, "db", None):
+        named += apply.database_files(_db_path(args))
+    if getattr(args, "prefs", None):
+        named.append(Path(args.prefs).expanduser())
+    return tuple(dict.fromkeys((*apply.private_roots(ROOT), *named)))
+
+
+def _server_private() -> dict[str, str]:
+    """For a run pointed at one account's files: the server's own private_roots, which that
+    run's JOB_PIPELINE_DB and the rest no longer name, kept from its agent's shell."""
+    return {apply.PRIVATE_VAR: os.pathsep.join(str(p) for p in apply.private_roots(ROOT))}
+
+
 def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
     """apply.build's keyword arguments, the same for every job (and apply.revise's). With
     --progress (a run the ui started), the build reports to that folder and asks there."""
@@ -795,7 +812,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "survey": apply.survey_source(resume_dir),
         "person": apply.applicant_name(ROOT),
         "prompts_dir": prompts.prompts_dir(ROOT),
-        "runner": apply.Runner(apply.private_roots(ROOT)),
+        "runner": apply.Runner(_private_roots(args)),
         "opts": apply.Options(
             spec,
             interactive=getattr(args, "interactive", False),
@@ -1850,7 +1867,8 @@ def _ui_workspace(
                 return str(c.get("careers") or "")
         return ""
 
-    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
+    # one ledger for the server, whose own files its runs' agents can't read
+    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
     own_ledger = paths.runs / "ai-usage.jsonl"
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
@@ -2393,7 +2411,8 @@ def _account_environ(args) -> dict[str, str]:
             "--account uses the account's own applicant profile: drop --applicant"
         )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
-    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
+    # before RUNS and the rest point elsewhere
+    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
     if args.cmd == "scan":  # as the ui scans for it
         args.no_tick = True  # companies.md is the server's, shared by every account
         args.survey = args.survey or str(paths.onboarding)  # its survey's job titles

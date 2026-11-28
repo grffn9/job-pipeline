@@ -261,7 +261,8 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     starts, and their children, in the OS sandbox: writes only to the working folder (the
     packet), its temp folder and its own uv cache, network only to SANDBOX_DOMAINS, no reads of
     common credential stores or of the `private` paths (apply.private_roots: every account's
-    files, the packets and the project's .env), and no retrying a command outside it. The run's
+    files, the packets, the project's .env and the server's own database, runs, prefs and
+    applicant files), and no retrying a command outside it. The run's
     own `packet` is read again with allowRead, the narrower rule winning inside a denied
     folder. failIfUnavailable makes Claude Code refuse to start where the sandbox can't run,
     rather than run without it.
