@@ -1463,7 +1463,9 @@ def _ui_workspace(
         for the server's."""
         if not credential.saved():
             return None
-        return router.Router.load(ledger=own_ledger, own={accounts.KEY_VAR: credential.key()})
+        return router.Router.load(
+            ledger=own_ledger, own={accounts.KEY_VAR: credential.key()}, own_cap=credential.cap()
+        )
 
     scan_args = ["scan", "--db", str(paths.db), "--sources", str(Path(args.sources).resolve()),
                  "--llm", llm.DEFAULT_LLM, "--no-tick"]  # fmt: skip
@@ -1527,6 +1529,7 @@ def _ui_workspace(
         credential=credential,
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
         own_ai=own_ai,
+        own_cap_default=router.own_default_cap(),
         prefs_path=paths.prefs,
         applicant_path=paths.applicant,
         book=book,

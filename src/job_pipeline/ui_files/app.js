@@ -2038,6 +2038,59 @@ function showAiKey(view) {
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
+  showAiCap(view);
+}
+
+// The monthly cap on the account's own key: its own amount, none, or the server's default.
+function dollars(usd) {
+  return `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+}
+
+function showAiCap(view) {
+  const cap = view.cap || {};
+  $("#ai-cap-form").hidden = !view.saved;
+  $("#ai-cap-error").hidden = true;
+  const none = Boolean(cap.own) && cap.monthly_usd === null;
+  let status;
+  if (none) {
+    status = "No cap: your key's runs and drafts stop only at your Anthropic account's own limits.";
+  } else if (cap.own) {
+    status = `Your key's runs and drafts pause for the month at ${dollars(cap.monthly_usd)} spent.`;
+  } else if (cap.default != null) {
+    status = `Your key's runs and drafts pause for the month at ${dollars(cap.default)} spent, this server's default. Set your own cap or choose no cap.`;
+  } else {
+    status = "This server sets no cap on your key. Set one to pause its runs at an amount each month.";
+  }
+  $("#ai-cap-status").textContent = status;
+  $("#ai-cap-none").checked = none;
+  $("#ai-cap-input").disabled = none;
+  const amount = cap.own ? cap.monthly_usd : cap.default;
+  $("#ai-cap-input").value = amount == null ? "" : String(amount);
+}
+
+async function saveAiCap(e) {
+  e.preventDefault();
+  const error = $("#ai-cap-error");
+  error.hidden = true;
+  let monthly = null;
+  if (!$("#ai-cap-none").checked) {
+    monthly = Number($("#ai-cap-input").value);
+    if (!$("#ai-cap-input").value.trim() || !(monthly > 0)) {
+      error.textContent = "Type a monthly amount in US dollars, or tick No cap";
+      error.hidden = false;
+      return;
+    }
+  }
+  $("#ai-cap-save").disabled = true;
+  try {
+    showAiKey(await api("/api/ai-key/cap", { monthly_usd: monthly }));
+    toast(monthly === null ? "Removed the cap on your AI key" : `Capped your AI key at ${dollars(monthly)} a month`);
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    $("#ai-cap-save").disabled = false;
+  }
 }
 
 async function loadAiKey() {
@@ -2053,11 +2106,12 @@ async function aiKeyChanged(request, done) {
   error.hidden = true;
   for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = true;
   try {
-    showAiKey(await request());
+    const view = await request();
+    showAiKey(view);
     $("#ai-key-input").value = "";
     state.ai = (await api("/api/auth/me")).ai !== false;
     if (state.columns.length) renderGrid();
-    toast(done);
+    toast(view.checked === false ? `${done}, but Anthropic couldn't be reached to check it just now` : done);
   } catch (e) {
     error.textContent = e.message;
     error.hidden = false;
@@ -2589,6 +2643,10 @@ function wire() {
   $("#add-job-form").addEventListener("submit", addJob);
   $("#ai-key-form").addEventListener("submit", saveAiKey);
   $("#ai-key-remove").addEventListener("click", removeAiKey);
+  $("#ai-cap-form").addEventListener("submit", saveAiCap);
+  $("#ai-cap-none").addEventListener("change", () => {
+    $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
+  });
   $("#apply-selected").addEventListener("click", () => {
     applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
   });

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -68,6 +69,28 @@ def own_keys(environ=None) -> dict[str, str] | None:
     if (env.get(OWN_KEY_VAR) or "").strip() != "1":
         return None
     return {v: (env.get(v) or "").strip() for v in OWN_KEY_VARS}
+
+
+# In a run on the account's own key, the monthly USD cap it set on that key ("none": no cap);
+# blank, or a value that isn't one, keeps the model list's limits (accounts.Credential.cap).
+OWN_CAP_VAR = "JOB_PIPELINE_OWN_AI_CAP"
+NO_CAP = "none"
+
+
+def own_cap(environ=None) -> float | None:
+    """The account's own monthly cap when this run is on its own key: an amount in USD,
+    math.inf for no cap, or None for the model list's limits."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return None
+    value = (env.get(OWN_CAP_VAR) or "").strip().lower()
+    if value == NO_CAP:
+        return math.inf
+    try:
+        usd = float(value)
+    except ValueError:
+        return None
+    return usd if math.isfinite(usd) and usd > 0 else None
 
 
 SIGNED_OUT = re.compile(r"/login|not logged in|log ?in (?:again|first|to)|invalid api key", re.I)

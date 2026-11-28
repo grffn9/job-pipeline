@@ -1125,6 +1125,8 @@ class Workspace:
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
+    # The model list's monthly cap (USD) its own key keeps until it sets one; None: no cap.
+    own_cap_default: float | None = None
     # The flags every revision the review starts gets after its id, piece and request; None:
     # apply_args.
     revise_args: list[str] | None = None
@@ -1517,6 +1519,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/remove":
             self._json(self._remove_ai_key())
+        elif path == "/api/ai-key/cap":
+            self._json(self._set_ai_cap(body))
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
 
@@ -1584,7 +1588,17 @@ class Handler(BaseHTTPRequestHandler):
                 cred.key()
             except accounts.CredentialError as e:
                 error = str(e)
-        return {"available": True, "saved": cred.saved(), "error": error}
+        cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
+        return {
+            "available": True,
+            "saved": cred.saved(),
+            "error": error,
+            "cap": {
+                "monthly_usd": None if cap is None or cap == math.inf else cap,
+                "own": cap is not None,
+                "default": self._ws().own_cap_default,
+            },
+        }
 
     def _credential(self) -> accounts.Credential:
         cred = self._ws().credential
@@ -1602,7 +1616,20 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(key, str):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"key": your Anthropic API key}')
         try:
-            cred.save(key)
+            checked = cred.save(key)  # one request to Anthropic: a refused key isn't saved
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | {"checked": checked}
+
+    def _set_ai_cap(self, body) -> dict:
+        """The monthly cap on the account's own key: {"monthly_usd": amount, or null for none}."""
+        cred = self._credential()
+        if not isinstance(body, dict) or "monthly_usd" not in body:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST, 'send {"monthly_usd": an amount in USD, or null for no cap}'
+            )
+        try:
+            cred.set_cap(body["monthly_usd"])
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
         return self._ai_key()
