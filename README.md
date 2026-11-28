@@ -818,8 +818,12 @@ limits back it up:
   sandbox (Seatbelt on macOS; bubblewrap and socat on Linux, which you install), writing only
   to the packet folder and a uv cache of its own, reaching only PyPI (for `uv run --with`), and
   never reading common credential stores such as `~/.ssh` or `~/.aws`, the profiles folder
-  (every ui account's files), the applications folder or the project's `.env`: of those it
-  reads only the packet it is building. If it can't start, the
+  (every ui account's files), the applications folder, the project's `.env` or the server's own
+  job database (and its journal), runs folder, prefs and applicant files (`JOB_PIPELINE_DB`,
+  `JOB_PIPELINE_RUNS`, `JOB_PIPELINE_PREFS`, `JOB_PIPELINE_APPLICANT`, else `jobs.db`, `runs/`,
+  `prefs.yaml` and `applicant.yaml`, plus any `--db` or `--prefs` given; a ui account's run is
+  kept from both its own and the server's): of those it reads only the packet it is building.
+  `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. If it can't start, the
   run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
   says why. The container runs it too, under the repo's own seccomp profile
   ([docs/DEPLOY.md](docs/DEPLOY.md)). LibreOffice can't start inside it, which is one reason

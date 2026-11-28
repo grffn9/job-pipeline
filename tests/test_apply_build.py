@@ -1949,22 +1949,46 @@ def test_the_runner_gives_each_agent_its_own_clis_environment(monkeypatch, tmp_p
     assert token in want and other not in want
 
 
-def test_the_private_roots_are_the_profiles_applications_and_env(tmp_path):
+def test_the_private_roots_are_the_servers_own_data_and_env(tmp_path):
     assert apply.private_roots(tmp_path, {}) == (
         tmp_path / "profiles",
         tmp_path / "applications",
         tmp_path / ".env",
+        tmp_path / "jobs.db",
+        tmp_path / "jobs.db-journal",
+        tmp_path / "jobs.db-wal",
+        tmp_path / "runs",
+        tmp_path / "prefs.yaml",
+        tmp_path / "applicant.yaml",
     )
-    account = tmp_path / "data" / "profiles" / "abc" / "applications"
+    # an account's environment, as the ui gives each run: its own files, plus the server's
+    account = tmp_path / "data" / "profiles" / "abc"
+    server = (tmp_path / "data" / "jobs.db", tmp_path / "data" / "runs")
     environ = {
         "JOB_PIPELINE_PROFILES": str(tmp_path / "data" / "profiles"),
-        "JOB_PIPELINE_APPLICATIONS": str(account),
+        "JOB_PIPELINE_APPLICATIONS": str(account / "applications"),
+        "JOB_PIPELINE_DB": str(account / "jobs.db"),
+        "JOB_PIPELINE_RUNS": str(account / "runs"),
+        "JOB_PIPELINE_PREFS": str(account / "prefs.yaml"),
+        "JOB_PIPELINE_APPLICANT": str(account / "applicant.yaml"),
+        apply.PRIVATE_VAR: os.pathsep.join([*map(str, server), "", str(account / "runs")]),
     }
     assert apply.private_roots(tmp_path, environ) == (
         tmp_path / "data" / "profiles",
-        account,
+        account / "applications",
         tmp_path / ".env",
+        account / "jobs.db",
+        account / "jobs.db-journal",
+        account / "jobs.db-wal",
+        account / "runs",
+        account / "prefs.yaml",
+        account / "applicant.yaml",
+        *server,  # each listed once, the empty entry skipped
     )
+    # relative values are the project's, as the CLI reads them
+    relative = {"JOB_PIPELINE_DB": "data/j.db", apply.PRIVATE_VAR: "other"}
+    roots = apply.private_roots(tmp_path, relative)
+    assert tmp_path / "data" / "j.db" in roots and roots[-1] == tmp_path / "other"
 
 
 def test_the_runner_sandboxes_the_agent_to_read_only_its_packet(monkeypatch, tmp_path):

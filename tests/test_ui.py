@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import json
 import math
+import os
 import re
 import shutil
 import threading
@@ -4625,6 +4626,11 @@ def test_ui_runs_each_accounts_commands_on_its_own_files(served, monkeypatch):
     assert environ["JOB_PIPELINE_APPLICATIONS"] == str(folder / "applications")
     assert environ["JOB_PIPELINE_RUNS"] == str(folder / "runs")
     assert environ["JOB_PIPELINE_PREFS"] == str(folder / "prefs.yaml")
+    # and the server's own files, which those no longer name, stay out of its agent's shell
+    server = apply.private_roots(cli.ROOT)
+    assert environ[apply.PRIVATE_VAR] == os.pathsep.join(map(str, server))
+    roots = apply.private_roots(cli.ROOT, environ)
+    assert {cli.ROOT / "jobs.db", cli.ROOT / "runs", folder / "jobs.db"} <= set(roots)
     # a finished survey fills this account's own prefs and applicant profile, no other
     assert (ws.prefs_path, ws.applicant_path) == (folder / "prefs.yaml", folder / "applicant.yaml")
 
