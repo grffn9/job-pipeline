@@ -55,6 +55,8 @@ const state = {
   opened: false, // Jobs and its runs have been loaded and their polls started (openJobs)
   hasData: false, // the account has something for Download my data (the jobs view's has_data)
   hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
+  removedCount: 0, // jobs the person removed (of the companies shown), which Removed jobs lists
+  removedList: null, // the Removed jobs dialog's jobs, as /api/jobs/removed gave them, while open
   companies: [], // the Companies tab's list, as the server gives it
   canRescan: true, // whether this server can rescan one company
   companyQuery: "",
@@ -169,7 +171,7 @@ function statusOptions() {
 
 // A modal dialog keeps the rest of the page inert, so an error raised while one is open is drawn
 // inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
-const DIALOGS = ["#add-job-dialog", "#questions-dialog", "#review-dialog"];
+const DIALOGS = ["#add-job-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog"];
 
 function showError(message) {
   $("#banner-text").textContent = message;
@@ -183,18 +185,35 @@ function returnBanner() {
 }
 
 // The toast is a popover, so it shows in the top layer over any open dialog. Showing it again
-// puts it back on top of whatever opened since (raiseToast).
+// puts it back on top of whatever opened since (raiseToast). action ({label, run}) gives it a
+// button, a removal's Undo, and keeps it up longer so there is time to press it.
 let toastTimer;
-function toast(message) {
+let toastAction = null; // what the toast's button does, while it shows one
+function toast(message, action) {
   const box = $("#toast");
-  box.textContent = message;
+  $("#toast-text").textContent = message;
+  const button = $("#toast-action");
+  toastAction = action ? action.run : null;
+  button.hidden = !action;
+  if (action) button.textContent = action.label;
   box.hidden = false;
   raiseToast();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    box.hidden = true;
-    if (typeof box.hidePopover === "function") box.hidePopover();
-  }, 4000);
+  toastTimer = setTimeout(hideToast, action ? 10000 : 4000);
+}
+
+function hideToast() {
+  const box = $("#toast");
+  box.hidden = true;
+  toastAction = null;
+  if (typeof box.hidePopover === "function") box.hidePopover();
+}
+
+function pressToast() {
+  const run = toastAction;
+  clearTimeout(toastTimer);
+  hideToast();
+  if (run) run();
 }
 
 function raiseToast() {
@@ -488,13 +507,15 @@ function keepEditor(open, [start, end]) {
   }
 }
 
+// Every row can be ticked: Apply to selected builds the ticked jobs that can be built, and
+// Remove selected removes them all.
 function selectAllBox() {
-  const selectable = state.visible.filter(canSelect);
+  const selectable = state.visible;
   const box = el("input", {
     type: "checkbox",
     id: "select-all",
-    "aria-label": "Select every new job shown",
-    title: "Select every new job shown",
+    "aria-label": "Select every job shown",
+    title: "Select every job shown",
     disabled: selectable.length === 0,
     checked: selectable.length > 0 && selectable.every((j) => state.selected.has(j.id)),
     onchange: (e) => {
@@ -617,7 +638,6 @@ function rowFor(job, i, cols) {
     type: "checkbox",
     "data-id": job.id,
     "aria-label": `Select #${job.id}`,
-    disabled: !canSelect(job),
     checked: state.selected.has(job.id),
     onchange: (e) => {
       if (e.target.checked) state.selected.add(job.id);
@@ -708,11 +728,21 @@ function actionsFor(job) {
   return out;
 }
 
+// A job you started on (moved its status on, or had its packet built) can go too, but its
+// confirm says what goes with it: it was the record of that application.
+function isStarted(job) {
+  return job.status !== "new" || Boolean(job.can_open);
+}
+
+// The jobs a confirm names, one per line, up to 12.
+function jobLines(jobs) {
+  const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
+  if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
+  return names.join("\n");
+}
+
 async function removeJob(job) {
-  // A job you started on (moved its status on, or had its packet built) can go too, but say
-  // what goes with it: it was the record of that application.
-  const started = job.status !== "new" || job.can_open;
-  const record = started
+  const record = isStarted(job)
     ? `
 
 You've marked it ${job.status}: it leaves the table with what you recorded on it ` +
@@ -723,17 +753,128 @@ You've marked it ${job.status}: it leaves the table with what you recorded on it
 
 It leaves your jobs, and a scan won't add it again.${record}`,
   );
-  if (!ok) return;
+  if (ok) await removeJobs([job]);
+}
+
+// Remove selected: the ticked jobs, after one confirm that names them.
+async function removeSelected() {
+  const jobs = state.jobs.filter((j) => state.selected.has(j.id));
+  if (jobs.length <= 1) {
+    if (jobs.length) await removeJob(jobs[0]);
+    return;
+  }
+  const started = jobs.filter(isStarted).length;
+  const record = started
+    ? `
+
+${started} of them you've started on: they leave the table with what you recorded on ` +
+      "them (their packets' files stay)."
+    : "";
+  const ok = window.confirm(
+    `Remove ${jobs.length} jobs?\n\n${jobLines(jobs)}\n\n` +
+      `They leave your jobs, and a scan won't add them again.${record}`,
+  );
+  if (ok) await removeJobs(jobs);
+}
+
+function jobRefs(ids) {
+  return ids.map((id) => `#${id}`).join(", ");
+}
+
+// Remove jobs in one request; the toast's Undo puts them back.
+async function removeJobs(jobs) {
+  const ids = jobs.map((j) => j.id);
+  const which = jobRefs(ids);
   try {
-    const data = await api("/api/jobs/remove", { id: job.id });
+    const data = await api("/api/jobs/remove", ids.length === 1 ? { id: ids[0] } : { ids });
     if (Array.isArray(data.jobs)) state.jobs = data.jobs;
-    else state.jobs = state.jobs.filter((j) => j.id !== job.id);
-    state.selected.delete(job.id);
-    toast(`Removed #${job.id}: a scan won't add it again`);
+    else state.jobs = state.jobs.filter((j) => !ids.includes(j.id));
+    state.removedCount = typeof data.removed === "number" ? data.removed : state.removedCount + ids.length;
+    ids.forEach((id) => state.selected.delete(id));
+    toast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, {
+      label: "Undo",
+      run: () => restoreJobs(ids),
+    });
   } catch (e) {
-    showError(`Couldn't remove #${job.id}: ${e.message}`);
+    showError(`Couldn't remove ${which}: ${e.message}`);
   }
   renderGrid();
+}
+
+// Put removed jobs back as they were: the toast's Undo, or Restore in the Removed jobs list.
+async function restoreJobs(ids) {
+  const which = jobRefs(ids);
+  try {
+    const data = await api("/api/jobs/restore", { ids });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    state.removedCount =
+      typeof data.removed === "number" ? data.removed : Math.max(0, state.removedCount - ids.length);
+    if (state.removedList) {
+      state.removedList = state.removedList.filter((j) => !ids.includes(j.id));
+      renderRemoved();
+    }
+    toast(`Put back ${which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
+  } catch (e) {
+    showError(`Couldn't put back ${which}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+// --- the Removed jobs list: the jobs you removed, to put any back ---
+
+async function openRemoved() {
+  const list = $("#removed-list");
+  state.removedList = null;
+  list.replaceChildren(el("li", { class: "muted", text: "Loading…" }));
+  openDialog($("#removed-dialog"));
+  try {
+    const data = await api("/api/jobs/removed");
+    state.removedList = Array.isArray(data.jobs) ? data.jobs : [];
+    state.removedCount = state.removedList.length;
+    renderRemoved();
+    renderStatus();
+  } catch (e) {
+    list.replaceChildren();
+    showError(`Couldn't load your removed jobs: ${e.message}`);
+  }
+}
+
+function renderRemoved() {
+  const list = $("#removed-list");
+  if (!state.removedList) return;
+  if (!state.removedList.length) {
+    list.replaceChildren(
+      el("li", { class: "muted", text: "You haven't removed any jobs. The ones you remove show here, to put back." }),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...state.removedList.map((j) => {
+      const name = `#${j.id} ${j.company} — ${j.title}`;
+      const url = String(j.url || "");
+      return el(
+        "li",
+        {},
+        el(
+          "span",
+          { class: "removed-name" },
+          WEB_LINK.test(url)
+            ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: name })
+            : el("span", { text: name }),
+          el("span", { class: "muted small", text: `${j.status} · removed ${j.removed}` }),
+        ),
+        el("button", {
+          type: "button",
+          class: "restore",
+          "data-id": j.id,
+          title: "Put it back on your table as it was",
+          "aria-label": `Restore #${j.id}`,
+          text: "Restore",
+          onclick: () => restoreJobs([j.id]),
+        }),
+      );
+    }),
+  );
 }
 
 function applyBlocked(job) {
@@ -1065,15 +1206,21 @@ function renderChips() {
 }
 
 function renderStatus() {
-  const picked = [...state.selected].filter((id) => state.jobs.some((j) => j.id === id && canSelect(j)));
+  const picked = [...state.selected].filter((id) => state.jobs.some((j) => j.id === id));
   state.selected = new Set(picked);
+  const buildable = buildableSelected();
   const button = $("#apply-selected");
-  button.disabled = picked.length === 0;
-  button.textContent = picked.length ? `Apply to ${plural(picked.length, "job")}` : "Apply to selected";
+  button.disabled = buildable.length === 0;
+  button.textContent = buildable.length ? `Apply to ${plural(buildable.length, "job")}` : "Apply to selected";
+  const remove = $("#remove-selected");
+  remove.disabled = picked.length === 0;
+  remove.textContent = picked.length ? `Remove ${plural(picked.length, "job")}` : "Remove selected";
+  const removed = $("#removed-jobs");
+  removed.hidden = state.removedCount === 0;
+  removed.textContent = `Removed jobs (${state.removedCount})`;
   const all = $("#select-all");
   if (all) {
-    const selectable = state.visible.filter(canSelect);
-    all.checked = selectable.length > 0 && selectable.every((j) => state.selected.has(j.id));
+    all.checked = state.visible.length > 0 && state.visible.every((j) => state.selected.has(j.id));
   }
   const hiddenCols = state.columns.length - state.shown.length;
   const yours = placed();
@@ -1319,13 +1466,17 @@ function moveSelectedRow(step) {
 
 // --- actions ---
 
+// The ticked jobs Apply to selected builds: the ones that can be built now.
+function buildableSelected() {
+  return state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j));
+}
+
 async function applyTo(jobs) {
+  if (!jobs.length) return;
   const ids = jobs.map((j) => j.id);
-  const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
-  if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
   const ok = window.confirm(
     `Build ${ids.length === 1 ? "an application packet" : `${ids.length} application packets`} for:\n\n` +
-      `${names.join("\n")}\n\nThey're built in the background, one packet at a time, and each ` +
+      `${jobLines(jobs)}\n\nThey're built in the background, one packet at a time, and each ` +
       "row shows how its packet is going. Each takes minutes and uses your agent's plan. If the AI " +
       "has questions for you, the row asks you to answer them. You review and submit each one yourself.",
   );
@@ -2015,6 +2166,7 @@ async function loadJobs() {
       ai: data.ai !== false,
       hasData: data.has_data === true,
       hiddenJobs: Number(data.hidden) || 0,
+      removedCount: Number(data.removed) || 0,
     });
     showDownload();
     $("#banner").hidden = true;
@@ -2589,9 +2741,12 @@ function wire() {
   $("#add-job-form").addEventListener("submit", addJob);
   $("#ai-key-form").addEventListener("submit", saveAiKey);
   $("#ai-key-remove").addEventListener("click", removeAiKey);
-  $("#apply-selected").addEventListener("click", () => {
-    applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
-  });
+  $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
+  $("#remove-selected").addEventListener("click", () => removeSelected());
+  $("#removed-jobs").addEventListener("click", () => openRemoved());
+  $("#removed-close").addEventListener("click", () => closeDialog($("#removed-dialog")));
+  $("#removed-dialog").addEventListener("close", () => (state.removedList = null));
+  $("#toast-action").addEventListener("click", pressToast);
   $("#order-reset").addEventListener("click", resetOrder);
   $("#cell-reset").addEventListener("click", () => {
     const cell = state.cell;

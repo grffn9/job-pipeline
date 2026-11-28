@@ -290,9 +290,12 @@ have submitted it. The day's first edit backs up the account's database to
 Every row ends with a **×** (Remove) button for a job you don't want. It asks first, then takes
 the job off the table, and no scan adds it again: the job stays in the database marked removed,
 so a rescan that finds the same posting, a repost at a new link or a level variant of it leaves
-it out (`job-pipeline list --removed` shows them, and `job-pipeline restore <id>` puts one back;
-adding it again with **Add job** does too). A job you have started on can be removed as well,
-and the dialog says so; its packet's files stay.
+it out. A job you have started on can be removed as well, and the dialog says so; its packet's
+files stay. To remove several at once, tick their rows and press **Remove selected**: one
+confirm lists them all. After a removal the toast offers **Undo**, and **Removed jobs (N)** in
+the toolbar lists every job you removed with a **Restore** button that puts it back as it was.
+Outside the page, `job-pipeline list --removed` shows them and `job-pipeline restore <id>` puts
+one back; adding it again with **Add job** does too.
 
 A rescan never replaces anything on a job you have started on (one whose status is no longer
 `new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
@@ -307,8 +310,8 @@ fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workp
 each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
 the same error and saves nothing, even from other flags in the same command.
 
-Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
-run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
+Each `new` job has an **Apply** button; tick several and **Apply to selected** builds the ticked
+jobs that can be built in one run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
 `--optional-letters`, `--essays` and `--sources`, and the account's own database and prefs (the agent is headless: `--interactive`
 needs a terminal). While it builds, the job's row says what it is doing ("Reading the posting",

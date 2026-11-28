@@ -29,7 +29,9 @@
 // the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
-// toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
+// toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list. setup
+// `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
 // order shows).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
@@ -581,6 +583,12 @@ async function main() {
       node("company-add-form").fire("submit");
     } else if (action === "companies-load") {
       await window.jobPipeline.loadCompanies();
+    } else if (action.tick) {
+      const box = row(action.tick).querySelector("input[type]");
+      box.checked = true;
+      box.fire("change");
+    } else if (action.restoreRemoved) {
+      node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
