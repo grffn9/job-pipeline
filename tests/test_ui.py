@@ -1,6 +1,7 @@
 import contextlib
 import http.client
 import json
+import math
 import re
 import shutil
 import threading
@@ -3571,6 +3572,7 @@ def accounts_site(tmp_path):
             ai=ai,
             credential=(cred := accounts.Credential(root, SECRET)),
             own_ai=lambda cred=cred, email=email: f"{email}'s own" if cred.saved() else None,
+            own_cap_default=20,
         )
         set_up_profile(SimpleNamespace(onboarding=root / "onboarding"))  # Jobs and Runs open
     titles, commute, suggest = FakeTitles(), FakeCommute(), FakeSuggest()
@@ -3707,10 +3709,12 @@ def test_apply_past_the_daily_cap_is_refused_with_why(accounts_site):
 
 def test_an_account_saves_its_own_ai_key_and_the_page_never_gets_it_back(accounts_site):
     b = "b@example.com"
+    no_cap_set = {"monthly_usd": None, "own": False, "default": 20}
     assert as_user(accounts_site, b, "GET", "/api/ai-key")[2] == {
-        "available": True, "saved": False, "error": ""}  # fmt: skip
+        "available": True, "saved": False, "error": "", "cap": no_cap_set}  # fmt: skip
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
-    assert status == 200 and data == {"available": True, "saved": True, "error": ""}
+    assert status == 200 and data == {"available": True, "saved": True, "error": "",
+                                      "cap": no_cap_set, "checked": True}  # fmt: skip
     for path in ("/api/ai-key", "/api/auth/me", "/api/jobs", "/api/onboarding"):
         assert API_KEY not in json.dumps(as_user(accounts_site, b, "GET", path)[2])
     stored = accounts_site.spaces[b].credential.path
@@ -3736,6 +3740,58 @@ def test_a_key_that_isnt_an_anthropic_api_key_is_refused(accounts_site):
         status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", body)
         assert status == 400 and data["error"]
     assert not accounts_site.spaces[b].credential.saved()
+
+
+def test_a_key_anthropic_refuses_is_not_saved(accounts_site, monkeypatch):
+    def refused(request, timeout=None):
+        raise accounts.HTTPError(request.full_url, 401, "invalid x-api-key", {}, None)
+
+    monkeypatch.setattr(accounts, "urlopen", refused)
+    b = "b@example.com"
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
+    assert status == 400 and "Anthropic refused" in data["error"]
+    assert API_KEY not in data["error"]
+    assert not accounts_site.spaces[b].credential.saved()
+
+
+def test_a_key_that_cant_be_checked_is_saved_and_the_page_is_told(accounts_site, monkeypatch):
+    def offline(request, timeout=None):
+        raise TimeoutError
+
+    monkeypatch.setattr(accounts, "urlopen", offline)
+    b = "b@example.com"
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
+    assert status == 200 and data["saved"] is True and data["checked"] is False
+    assert accounts_site.spaces[b].credential.key() == API_KEY
+
+
+def test_an_account_sets_a_monthly_cap_on_its_own_key(accounts_site):
+    b = "b@example.com"
+    cred = accounts_site.spaces[b].credential
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", {"monthly_usd": 7.5})
+    assert status == 200 and data["cap"] == {"monthly_usd": 7.5, "own": True, "default": 20}
+    assert cred.cap() == 7.5 and cred.cap_path.parent == cred.path.parent
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", {"monthly_usd": None})
+    assert status == 200 and data["cap"] == {"monthly_usd": None, "own": True, "default": 20}
+    assert cred.cap() == math.inf  # no cap
+    assert as_user(accounts_site, b, "GET", "/api/ai-key")[2]["cap"]["own"] is True
+    assert accounts_site.spaces["a@example.com"].credential.cap() is None  # its own
+
+
+@pytest.mark.parametrize(
+    "body", [{"monthly_usd": 0}, {"monthly_usd": -3}, {"monthly_usd": "5"}, {"monthly_usd": True},
+             {}, [5], {"monthly_usd": 10**9}],
+)  # fmt: skip
+def test_a_cap_that_isnt_an_amount_is_refused(accounts_site, body):
+    b = "b@example.com"
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", body)
+    assert status == 400 and data["error"]
+    assert accounts_site.spaces[b].credential.cap() is None
+
+
+def test_without_the_servers_secret_no_cap_can_be_set(site):
+    status, _, data = post(site, "/api/ai-key/cap", {"monthly_usd": 5})
+    assert status == 409 and "can't keep" in data["error"]
 
 
 def test_only_the_page_may_save_an_ai_key(accounts_site):
@@ -4530,6 +4586,24 @@ def test_an_accounts_drafts_on_its_own_key_use_only_its_key(served, monkeypatch)
     assert backend.ledger.path == folder_of(FRIEND) / "runs" / "ai-usage.jsonl"
 
 
+def test_an_accounts_runs_and_drafts_on_its_own_key_keep_its_own_cap(served, monkeypatch):
+    app, launched = own_key_server(served, monkeypatch)
+    friend = app.workspace_for(FRIEND)
+    friend.credential.save(API_KEY)
+    assert friend.own_cap_default == 20  # the model list's, shown until it sets its own
+    assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 20),)
+    friend.credential.set_cap(4)
+    assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 4),)
+    friend.scan_run.start(["Fidelity"])
+    assert friend.scan_run.wait_idle(10)
+    assert launched[-1][1][llm.OWN_CAP_VAR] == "4"
+    friend.credential.set_cap(None)
+    assert friend.own_ai().limits["claude-api"] == ()
+    friend.runs.submit([1], ["apply", "1", *friend.apply_args])
+    assert friend.runs.wait_idle(10)
+    assert launched[-1][1][llm.OWN_CAP_VAR] == "none"
+
+
 def test_ui_refuses_to_start_with_a_bad_secret(served, monkeypatch, capsys):
     monkeypatch.setenv(accounts.SECRET_VAR, "not a key")
     assert cli.main(["ui", "--no-browser"]) == 2
@@ -4795,7 +4869,7 @@ def ai_seams(monkeypatch) -> tuple[list, list]:
     calls, loaded = [], []
     monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier("server", calls))
 
-    def load(path=None, ledger=None, own=None):
+    def load(path=None, ledger=None, own=None, own_cap=None):
         loaded.append((ledger, own))
         return Classifier("own", calls)
 

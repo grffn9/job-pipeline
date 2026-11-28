@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -28,17 +29,26 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from . import http  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
 from .db import DBError, JobDB
-from .llm import API_KEY_VARS, OWN_KEY_VAR
+from .llm import API_KEY_VARS, NO_CAP, OWN_CAP_VAR, OWN_KEY_VAR
 
 AI_VAR = "AI_ALLOWED_EMAILS"
 EVERYONE = "*"
 ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its email or token name}
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
 CREDENTIAL_FILE = "ai-key.enc"
+CAP_FILE = "ai-cap.json"  # the monthly cap the account set on its own key, beside the key file
+MAX_CAP = 100_000  # USD a month: past this, a typo rather than a budget
+# A saved key is checked with one request that bills no tokens: listing Anthropic's models.
+KEY_CHECK_URL = "https://api.anthropic.com/v1/models?limit=1"
+KEY_CHECK_TIMEOUT = 10  # seconds
+ANTHROPIC_VERSION = "2023-06-01"
 KEY_VAR = "ANTHROPIC_API_KEY"  # what an account's own key is, for its runs
 # The server's AI sign-ins, blanked in a run on an account's own key. Blank, not removed: a run
 # loads .env without overriding what is set, so a removed one would come back.
@@ -263,8 +273,10 @@ class Credential:
     def saved(self) -> bool:
         return self.path.is_file()
 
-    def save(self, key: str) -> None:
-        """Encrypt and save key, replacing any saved before."""
+    def save(self, key: str) -> bool:
+        """Check key with Anthropic, then encrypt and save it, replacing any saved before.
+        True when Anthropic accepted it, False when it couldn't be checked (it is saved
+        anyway); CredentialError, with nothing saved, when Anthropic refuses it."""
         if self._fernet is None:
             raise CredentialError(
                 f"this server can't keep your own AI key: its owner hasn't set {SECRET_VAR}"
@@ -275,12 +287,14 @@ class Credential:
                 "that isn't an Anthropic API key: paste one that starts with sk-ant- from "
                 "console.anthropic.com (a Claude subscription sign-in token won't work)"
             )
+        checked = check_key(key)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         part = self.path.with_name(self.path.name + ".part")
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as out:
             out.write(self._fernet.encrypt(key.encode("ascii")))
         os.replace(part, self.path)
+        return checked
 
     def remove(self) -> None:
         """Delete the saved key from disk, if there is one."""
@@ -299,13 +313,77 @@ class Credential:
                 "can't read your saved AI key (the server's secret changed): save it again"
             ) from None
 
+    # --- the monthly cap the account set on its own key, kept beside it, not in it
+
+    @property
+    def cap_path(self) -> Path:
+        return self.path.with_name(CAP_FILE)
+
+    def cap(self) -> float | None:
+        """The account's monthly cap on its own key in USD, math.inf for no cap, or None when
+        it has set none (or the file can't be read): the model list's limits apply."""
+        try:
+            usd = json.loads(self.cap_path.read_text(encoding="utf-8"))["monthly_usd"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        if usd is None:
+            return math.inf
+        if isinstance(usd, bool) or not isinstance(usd, int | float):
+            return None
+        return float(usd) if math.isfinite(usd) and 0 < usd <= MAX_CAP else None
+
+    def set_cap(self, usd: float | None) -> None:
+        """Set the monthly cap on the account's own key: an amount in USD, or None for no
+        cap. CredentialError for anything else."""
+        if usd is not None:
+            if (
+                isinstance(usd, bool)
+                or not isinstance(usd, int | float)
+                or not math.isfinite(usd)
+                or not 0 < usd <= MAX_CAP
+            ):
+                raise CredentialError(
+                    f"a monthly cap is an amount in US dollars above $0 and up to ${MAX_CAP:,}"
+                )
+            usd = round(float(usd), 2) or 0.01
+        self.cap_path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.cap_path.with_name(CAP_FILE + ".part")
+        part.write_text(json.dumps({"monthly_usd": usd}), encoding="utf-8")
+        os.replace(part, self.cap_path)
+
     def environ(self) -> dict[str, str]:
-        """The settings a run on this key gets: the key, the flag that keeps it to the key, and
-        every server AI sign-in (and the secret) blanked."""
+        """The settings a run on this key gets: the key, the flag that keeps it to the key, its
+        monthly cap (blank: the model list's), and every server AI sign-in (and the secret)
+        blanked."""
+        cap = self.cap()
         return dict.fromkeys((*SERVER_AI_VARS, SECRET_VAR), "") | {
             KEY_VAR: self.key(),
             OWN_KEY_VAR: "1",
+            OWN_CAP_VAR: "" if cap is None else NO_CAP if cap == math.inf else f"{cap:g}",
         }
+
+
+def check_key(key: str, timeout: float = KEY_CHECK_TIMEOUT) -> bool:
+    """Whether Anthropic accepts key, by listing its models (no tokens billed): True when it
+    does, False when it couldn't be asked (offline, a timeout, a busy or failing API).
+    CredentialError when it refuses the key."""
+    request = Request(
+        KEY_CHECK_URL,
+        headers={"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION},
+        method="GET",
+    )
+    try:
+        with urlopen(request, timeout=timeout):
+            return True
+    except HTTPError as e:
+        if e.code in (401, 403):
+            raise CredentialError(
+                "Anthropic refused that key: check it was copied whole, hasn't been revoked, "
+                "and belongs to an organization with API access (console.anthropic.com)"
+            ) from None
+        return False
+    except (OSError, ValueError):  # URLError and timeouts are OSErrors
+        return False
 
 
 def credential(folder: Path, environ: Mapping[str, str] | None = None) -> Credential:

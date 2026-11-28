@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import types
 import urllib.error
 
@@ -701,6 +702,57 @@ def test_an_own_key_router_with_an_empty_key_runs_nothing(monkeypatch):
     monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
     r = Router.load(own={"ANTHROPIC_API_KEY": ""})
     assert r.ranked("classify") == []
+
+
+OWN = {"ANTHROPIC_API_KEY": "sk-ant-own"}
+MONTH = ai_usage.Limit("month", 20)  # the model list's cap on claude-api
+
+
+def test_an_own_key_router_keeps_the_model_lists_cap_until_the_account_sets_one():
+    assert Router.load(own=OWN).limits["claude-api"] == (MONTH,)
+    assert Router.load(own=OWN, own_cap=None).limits["claude-api"] == (MONTH,)
+
+
+def test_an_own_key_router_uses_the_accounts_own_cap_instead(tmp_path):
+    r = Router.load(own=OWN, own_cap=3, ledger=tmp_path / "ai-usage.jsonl")
+    assert r.limits["claude-api"] == (ai_usage.Limit("month", 3),)
+    assert r.limits["openrouter"] == Router.load().limits["openrouter"]  # others untouched
+    b = r.backends[0]
+    assert r.blocked(b) == ""
+    r.ledger.spend(b.account, b.id, 3.5)
+    assert "$3 month budget" in r.blocked(b)
+
+
+def test_an_own_key_router_with_no_cap_has_no_limit_on_the_key(tmp_path):
+    r = Router.load(own=OWN, own_cap=math.inf, ledger=tmp_path / "ai-usage.jsonl")
+    assert r.limits["claude-api"] == ()
+    r.ledger.spend(r.backends[0].account, r.backends[0].id, 500)
+    assert r.blocked(r.backends[0]) == ""
+
+
+def test_the_servers_own_router_never_takes_an_accounts_cap():
+    assert Router.load(own_cap=3).limits["claude-api"] == (MONTH,)
+
+
+@pytest.mark.parametrize(
+    ("value", "limits"),
+    [("", (MONTH,)), ("7.5", (ai_usage.Limit("month", 7.5),)), ("none", ()),
+     ("NONE", ()), ("0", (MONTH,)), ("-4", (MONTH,)), ("lots", (MONTH,)), ("inf", (MONTH,))],
+)  # fmt: skip
+def test_a_run_on_its_own_key_takes_its_cap_from_the_environment(monkeypatch, value, limits):
+    monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-own")
+    monkeypatch.setenv(llm.OWN_CAP_VAR, value)
+    assert Router.load().limits["claude-api"] == limits
+
+
+def test_a_cap_in_the_environment_does_nothing_off_an_own_key(monkeypatch):
+    monkeypatch.setenv(llm.OWN_CAP_VAR, "none")
+    assert Router.load().limits["claude-api"] == (MONTH,)
+
+
+def test_the_model_lists_cap_on_an_own_key_is_what_the_page_shows_as_the_default():
+    assert router.own_default_cap() == 20
 
 
 def test_the_claude_api_adapter_uses_the_backends_own_key(monkeypatch):

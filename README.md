@@ -451,6 +451,17 @@ The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent 
 page, and deleted from disk when the account removes it. The Apply agent gets it only in its
 environment, never as a file in its packet folder.
 
+Saving a key first checks it with Anthropic by listing its models, which bills no tokens: a key
+Anthropic refuses (a 401 or 403, such as a revoked or mistyped key) isn't saved, and the panel
+says why. When Anthropic can't be reached (offline, a timeout, a busy API) the key is saved
+anyway and the page says it couldn't be checked. Once a key is saved, the same panel sets a
+monthly spending cap on it in US dollars, or no cap. Until the account sets one, its key keeps
+the model list's `claude-api` limit (`accounts.claude-api.limits` in
+`src/job_pipeline/ai_models.yaml`, $20 a month); once set, the account's cap replaces that limit
+on its scans' AI checks and its survey drafts, pulls and rescans, counted against its own ledger.
+Apply runs on the key are billed to it directly by Claude Code and don't count toward the cap. The cap is kept in the account's
+folder (`ai-cap.json`), apart from the key, and stays when the key is replaced or removed.
+
 #### Profile setup
 
 There is no account to create and no password to set: the page has no sign-in of its own. Hosted,

@@ -1,9 +1,10 @@
+import io
 import re
 from pathlib import Path
 
 import pytest
 
-from job_pipeline import ai_adapters, cli, llm, pages
+from job_pipeline import accounts, ai_adapters, cli, llm, pages
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +46,7 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "AI_ALLOWED_EMAILS",
         "JOB_PIPELINE_SECRET_KEY",
         "JOB_PIPELINE_OWN_AI_KEY",
+        "JOB_PIPELINE_OWN_AI_CAP",
     ):
         monkeypatch.delenv(var, raising=False)
     return root
@@ -61,6 +63,10 @@ def no_real_ai(monkeypatch):
     def refuse_decision(spec, state, questions):
         raise llm.LLMError(f"tests never call a real AI ({spec.id})")
 
+    def key_accepted(request, timeout=None):  # saving a key checks it: Anthropic accepts it
+        return io.BytesIO(b'{"data": []}')
+
+    monkeypatch.setattr(accounts, "urlopen", key_accepted)
     for name in list(ai_adapters.ADAPTERS):
         monkeypatch.setitem(ai_adapters.ADAPTERS, name, refuse)
     for name in list(ai_adapters.DECIDERS):

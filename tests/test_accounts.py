@@ -1,6 +1,9 @@
 import hashlib
+import io
 import json
+import math
 import os
+import urllib.error
 from datetime import datetime
 
 import pytest
@@ -364,3 +367,109 @@ def test_a_policy_allows_an_account_with_its_own_key():
     policy = accounts.Policy(frozenset({"owner@example.com"}))
     assert not policy.may_use_ai({"email": "pat@example.com"})
     assert policy.may_use_ai({"email": "pat@example.com"}, own_key=True)
+
+
+# --- checking a key with Anthropic when it is saved ---
+
+
+class KeyCheck:
+    """A fake for the one request a save makes: answers with status, or raises error."""
+
+    def __init__(self, status=200, error=None):
+        self.status, self.error, self.requests = status, error, []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        if self.error is not None:
+            raise self.error
+        if self.status >= 400:
+            raise urllib.error.HTTPError(request.full_url, self.status, "no", {}, None)
+        return io.BytesIO(b'{"data": []}')
+
+
+def test_saving_a_key_lists_anthropics_models_with_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", check := KeyCheck())
+    assert credential(tmp_path).save(API_KEY) is True  # checked
+    ((request, timeout),) = check.requests
+    assert request.get_method() == "GET"
+    assert request.full_url.startswith("https://api.anthropic.com/v1/models")
+    assert request.get_header("X-api-key") == API_KEY
+    assert request.get_header("Anthropic-version")
+    assert timeout and timeout <= 15
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_key_anthropic_refuses_is_not_saved(tmp_path, monkeypatch, status):
+    monkeypatch.setattr(accounts, "urlopen", KeyCheck(status))
+    cred = credential(tmp_path)
+    with pytest.raises(accounts.CredentialError, match="Anthropic refused"):
+        cred.save(API_KEY)
+    assert not cred.saved()
+
+
+@pytest.mark.parametrize(
+    "check",
+    [KeyCheck(error=urllib.error.URLError("offline")), KeyCheck(error=TimeoutError()),
+     KeyCheck(error=OSError("reset")), KeyCheck(500), KeyCheck(429)],
+)  # fmt: skip
+def test_a_key_that_cant_be_checked_is_saved_anyway(tmp_path, monkeypatch, check):
+    monkeypatch.setattr(accounts, "urlopen", check)
+    cred = credential(tmp_path)
+    assert cred.save(API_KEY) is False  # saved, not checked
+    assert cred.key() == API_KEY
+
+
+def test_a_key_in_the_wrong_format_is_refused_before_any_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", check := KeyCheck())
+    with pytest.raises(accounts.CredentialError):
+        credential(tmp_path).save("hello")
+    assert check.requests == []
+
+
+# --- the account's own monthly cap on its key ---
+
+
+def test_an_account_keeps_the_model_lists_cap_until_it_sets_one(tmp_path):
+    cred = credential(tmp_path)
+    assert cred.cap() is None
+    cred.set_cap(12.5)
+    assert cred.cap() == 12.5
+    cap_file = tmp_path / "acct" / accounts.CAP_FILE
+    assert json.loads(cap_file.read_text(encoding="utf-8")) == {"monthly_usd": 12.5}
+    assert not (tmp_path / "acct" / accounts.CREDENTIAL_FILE).exists()  # not in the key file
+    cred.set_cap(None)  # no cap
+    assert cred.cap() == math.inf
+    assert json.loads(cap_file.read_text(encoding="utf-8")) == {"monthly_usd": None}
+
+
+def test_the_cap_outlives_replacing_or_removing_the_key(tmp_path):
+    cred = credential(tmp_path)
+    cred.set_cap(7)
+    cred.save(API_KEY)
+    cred.remove()
+    assert cred.cap() == 7
+
+
+@pytest.mark.parametrize("bad", [0, -1, "10", True, math.nan, math.inf, 100_001, [5]])
+def test_a_cap_must_be_a_positive_amount(tmp_path, bad):
+    cred = credential(tmp_path)
+    with pytest.raises(accounts.CredentialError):
+        cred.set_cap(bad)
+    assert cred.cap() is None
+
+
+def test_a_damaged_cap_file_keeps_the_model_lists_cap(tmp_path):
+    cred = credential(tmp_path)
+    (tmp_path / "acct").mkdir()
+    (tmp_path / "acct" / accounts.CAP_FILE).write_text("{oops", encoding="utf-8")
+    assert cred.cap() is None
+
+
+def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(API_KEY)
+    assert cred.environ()[accounts.OWN_CAP_VAR] == ""  # the model list's
+    cred.set_cap(15)
+    assert cred.environ()[accounts.OWN_CAP_VAR] == "15"
+    cred.set_cap(None)
+    assert cred.environ()[accounts.OWN_CAP_VAR] == "none"
