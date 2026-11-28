@@ -5246,6 +5246,103 @@ def test_the_companies_header_does_not_cover_the_first_row(site, browser):
     )
 
 
+# --- the Profile tab's own AI key panel in a browser ---
+
+
+def open_profile(page) -> None:
+    page.click("#account-button")
+    page.click("#menu-profile")
+    assert shown_tabs(page) == ["tab-setup"]
+
+
+def ai_key_page(site, browser):
+    """The page on Profile for an account that may not use the server's AI, on a server that
+    can keep the account's own key."""
+    site.ws.ai = False
+    site.ws.credential = accounts.Credential(site.tmp_path / "own-key", SECRET)
+    page = jobs_page(site, browser)
+    open_profile(page)
+    page.wait_for_selector("#ai-key", state="visible")
+    return page
+
+
+def apply_button(site) -> str:
+    return f"#grid tr[data-id='{site.ids.ml}'] button.apply"
+
+
+@pytest.mark.parametrize("credential", ["none", "no secret"])
+def test_the_ai_key_panel_stays_hidden_without_the_servers_secret(site, browser, credential):
+    site.ws.ai = False
+    if credential == "no secret":
+        site.ws.credential = accounts.Credential(site.tmp_path / "own-key", None)
+    page = jobs_page(site, browser)
+    with page.expect_response(lambda r: r.url.endswith("/api/ai-key")):
+        page.reload()  # the panel's answer has come back
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.wait_for_load_state("networkidle")
+    open_profile(page)
+    assert page.get_attribute("#ai-key", "hidden") is not None
+    assert page.is_hidden("#ai-key")
+    page.click("#tab-btn-jobs")
+    title = page.get_attribute(apply_button(site), "title")
+    assert "isn't allowed" in title and "Profile" not in title  # no key to offer
+
+
+def test_saving_an_ai_key_says_it_is_saved_and_never_shows_it_again(site, browser):
+    page = ai_key_page(site, browser)
+    assert page.inner_text("#ai-key-save") == "Save key" and page.is_hidden("#ai-key-remove")
+    page.fill("#ai-key-input", API_KEY)
+    page.click("#ai-key-save")
+    page.wait_for_selector("#ai-key-remove", state="visible")
+    assert page.inner_text("#ai-key-save") == "Replace key"
+    assert "key is saved" in page.inner_text("#ai-key-status")
+    assert page.input_value("#ai-key-input") == ""
+    assert page.is_hidden("#ai-key-error") and site.ws.credential.saved()
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    open_profile(page)
+    page.wait_for_selector("#ai-key-remove", state="visible")
+    assert page.inner_text("#ai-key-save") == "Replace key"
+    assert page.input_value("#ai-key-input") == ""
+    kept = page.evaluate(
+        "() => document.documentElement.outerHTML"
+        " + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"
+    )
+    assert API_KEY not in kept
+
+
+def test_a_refused_ai_key_shows_the_servers_error_and_saves_nothing(site, browser):
+    page = ai_key_page(site, browser)
+    page.fill("#ai-key-input", "hello")
+    page.click("#ai-key-save")
+    page.wait_for_selector("#ai-key-error", state="visible")
+    refused = post(site, "/api/ai-key", {"key": "hello"})[2]["error"]
+    assert page.inner_text("#ai-key-error") == refused
+    assert "isn't an Anthropic API key" in refused
+    assert not site.ws.credential.saved()
+    assert page.is_hidden("#ai-key-remove") and page.inner_text("#ai-key-save") == "Save key"
+
+
+def test_saving_an_ai_key_turns_apply_on_and_removing_it_turns_apply_off(site, browser):
+    page = ai_key_page(site, browser)
+    button = apply_button(site)
+    page.click("#tab-btn-jobs")
+    assert page.is_disabled(button)
+    open_profile(page)
+    page.fill("#ai-key-input", API_KEY)
+    page.click("#ai-key-save")
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"{button}:not([disabled])")  # no reload
+    assert page.get_attribute(button, "title") == "Build this job's application packet"
+    open_profile(page)
+    page.click("#ai-key-remove")
+    page.wait_for_selector("#ai-key-remove", state="hidden")
+    assert page.inner_text("#ai-key-save") == "Save key" and not site.ws.credential.saved()
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"{button}[disabled]")
+    assert page.get_attribute(button, "title").startswith("Apply needs AI:")
+
+
 # --- finishing the survey fills the account's prefs and applicant profile ---
 
 
