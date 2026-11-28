@@ -5022,7 +5022,31 @@ def test_import_account_refuses_an_account_with_jobs(tmp_path, capsys):
 
 def test_import_account_needs_an_email(capsys):
     assert cli.main(["import-account", "not-an-email"]) == 2
-    assert "an email" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "an email" in out and "--token" in out
+
+
+def test_import_account_copies_into_a_service_tokens_account(tmp_path, capsys):
+    db_path = tmp_path / "jobs.db"
+    with JobDB(db_path) as db:
+        insert(db, title="My old job")
+    assert cli.main(["import-account", "--token", "Nightly-Bot", "--db", str(db_path)]) == 0
+    folder = folder_of({"common_name": "Nightly-Bot"})
+    with JobDB(folder / "jobs.db", create=False) as db:
+        assert [r["title"] for r in db.list()] == ["My old job"]
+    assert json.loads((folder / "account.json").read_text("utf-8")) == {"identity": "Nightly-Bot"}
+    assert "Nightly-Bot" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [[], ["me@example.com", "--token", "Nightly-Bot"], ["--token", "  "]],
+    ids=["neither", "both", "blank token"],
+)
+def test_account_commands_need_one_email_or_one_token_name(argv, capsys):
+    for command in ("import-account", "remove-account"):
+        assert cli.main([command, *argv]) == 2
+        assert "--token" in capsys.readouterr().out
 
 
 # --- job-pipeline remove-account: delete the files of someone who may no longer sign in ---
@@ -5106,6 +5130,44 @@ def test_remove_account_says_when_there_is_no_such_account(gone, capsys):
     assert cli.main(["remove-account", "never@example.com", "--yes"]) == 1
     assert "no account folder" in capsys.readouterr().out
     assert cli.main(["remove-account", "not-an-email", "--yes"]) == 2
+
+
+@pytest.fixture
+def gone_token(monkeypatch):
+    """A service token's account with jobs, its token no longer allowed to sign in."""
+    monkeypatch.delenv("OWNER_EMAIL", raising=False)
+    monkeypatch.delenv("DEV_AUTH_EMAIL", raising=False)
+    monkeypatch.delenv("ALLOWED_SERVICE_TOKENS", raising=False)
+    folder = folder_of({"common_name": "Nightly-Bot"})
+    with JobDB(folder / "jobs.db") as db:
+        insert(db, title="Its job")
+    return folder
+
+
+def test_remove_account_deletes_a_service_tokens_folder_once_its_name_is_typed(
+    gone_token, monkeypatch, capsys
+):
+    answer(monkeypatch, "nightly-bot")  # the name as Access gives it, case and all
+    assert cli.main(["remove-account", "--token", "Nightly-Bot"]) == 1
+    assert gone_token.is_dir() and "Nothing was deleted" in capsys.readouterr().out
+    asked = answer(monkeypatch, " Nightly-Bot ")
+    assert cli.main(["remove-account", "--token", "Nightly-Bot"]) == 0
+    assert not gone_token.exists() and "Type Nightly-Bot" in asked[0]
+    out = capsys.readouterr().out
+    assert "job database (1 job)" in out and "Deleted Nightly-Bot's account" in out
+
+
+def test_remove_account_refuses_a_service_token_that_may_still_sign_in(
+    gone_token, monkeypatch, capsys
+):
+    monkeypatch.setenv("ALLOWED_SERVICE_TOKENS", "other, Nightly-Bot")
+    assert cli.main(["remove-account", "--token", "Nightly-Bot", "--yes"]) == 1
+    assert gone_token.is_dir() and "ALLOWED_SERVICE_TOKENS" in capsys.readouterr().out
+
+
+def test_remove_account_says_when_a_service_token_has_no_account(gone_token, capsys):
+    assert cli.main(["remove-account", "--token", "nightly-bot", "--yes"]) == 1
+    assert gone_token.is_dir() and "no account folder" in capsys.readouterr().out
 
 
 # --- the page in a browser: the tabs before and after the profile is set up ---

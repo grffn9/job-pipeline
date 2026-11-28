@@ -408,7 +408,8 @@ notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
 email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,
-`DEV_AUTH_EMAIL`'s).
+`DEV_AUTH_EMAIL`'s). Both commands take `--token NAME` instead of `EMAIL` for a Cloudflare Access
+service token's account (removing one is refused while `ALLOWED_SERVICE_TOKENS` lists it).
 
 To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
 `list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx`, `prefs build-commute` and

@@ -459,6 +459,7 @@ def import_files(
 
 OWNER_VAR = "OWNER_EMAIL"
 SIGN_IN_VAR = "ALLOWED_EMAILS"
+TOKEN_SIGN_IN_VAR = "ALLOWED_SERVICE_TOKENS"
 
 
 def owner(environ: Mapping[str, str] | None = None) -> str | None:
@@ -476,6 +477,14 @@ def may_sign_in(email: str, environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
     listed = {e.strip().lower() for e in (env.get(SIGN_IN_VAR) or "").split(",") if e.strip()}
     return email.strip().lower() in listed
+
+
+def token_may_sign_in(name: str, environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ALLOWED_SERVICE_TOKENS still lets the service token with this common name sign
+    in. Compared as the sign-in check compares it: exactly, case and all."""
+    env = os.environ if environ is None else environ
+    listed = {t.strip() for t in (env.get(TOKEN_SIGN_IN_VAR) or "").split(",") if t.strip()}
+    return name.strip() in listed
 
 
 def _plural(n: int, word: str) -> str:
