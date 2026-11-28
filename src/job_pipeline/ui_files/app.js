@@ -2127,15 +2127,57 @@ function renderScanButton() {
   else button.title = "Scan every company ticked on this tab";
 }
 
+// How many companies a scan's summary (the server's `scan --summary`) scanned, skipped for having
+// no job board and failed, as one phrase: "2 companies scanned, 1 skipped (no job board), 1 failed".
+function scanCounts(summary) {
+  const parts = [`${plural(summary.scanned || 0, "company", "companies")} scanned`];
+  if (summary.skipped) parts.push(`${summary.skipped} skipped (no job board)`);
+  if (summary.failed) parts.push(`${summary.failed} failed`);
+  return parts.join(", ");
+}
+
+// What a finished scan's toast says. A scan that saved some companies while others failed or had
+// no board finished with problems: trying it again won't help, so the summary says which.
+function scanMessage(scan) {
+  const summary = scan.summary;
+  if (!summary) {
+    return scan.state === "done" ? "Scan complete: jobs are ranked below" : "Scan couldn't run; try it again";
+  }
+  if (scan.state === "failed") return "Scan failed: no company could be scanned (see why on the Companies tab)";
+  if (summary.skipped || summary.failed) {
+    return `Scan finished with problems: ${scanCounts(summary)} (see which on the Companies tab)`;
+  }
+  return `Scan complete: ${scanCounts(summary)}; jobs are ranked below`;
+}
+
+// The Companies tab's note on the last scan: its counts, then each company it skipped or that
+// failed, with the reason (set as text: the names and reasons come from the scan).
+function renderScanSummary() {
+  const box = $("#scan-summary");
+  if (!box) return;
+  const scan = state.scan;
+  const summary = scan && (scan.state === "done" || scan.state === "failed") ? scan.summary : null;
+  box.hidden = !summary;
+  if (!summary) return;
+  const problems = (summary.companies || []).filter((c) => c.state !== "done");
+  box.replaceChildren(
+    el("p", { text: `Last scan: ${scanCounts(summary)}.` }),
+    problems.length
+      ? el("ul", {}, problems.map((c) => el("li", { class: c.state, text: `${c.name}: ${c.message}` })))
+      : null,
+  );
+}
+
 async function refreshScan() {
   const next = await api("/api/scan");
   const before = state.scan && state.scan.state;
   state.scan = next;
   renderScanButton();
+  renderScanSummary();
   const wasBusy = before === "running" || before === "queued";
   if (wasBusy && (next.state === "done" || next.state === "failed") && !state.locked) {
-    await loadJobs();
-    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; try it again");
+    await Promise.all([loadJobs(), loadCompanies()]);
+    toast(scanMessage(next));
   }
 }
 
@@ -2826,7 +2868,7 @@ async function start() {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
-    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns };
+    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns, refreshScan };
     state.ai = auth.ai !== false;
     showCell();
     loadAiKey();
