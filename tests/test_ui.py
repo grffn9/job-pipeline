@@ -4,6 +4,7 @@ import json
 import math
 import re
 import shutil
+import sys
 import threading
 import time
 from datetime import date
@@ -5428,11 +5429,12 @@ def _run_isolated_pytest(
     target: Path,
     tmp_dir: Path,
     extra_env: dict[str, str] | None = None,
+    timeout: float | None = None,
 ):
-    """Run pytest on target inside root with private temp vars, --confcutdir and no bytecode."""
+    """Run pytest on target inside root with private temp vars, --confcutdir and no bytecode;
+    past timeout seconds the run is killed (subprocess.TimeoutExpired)."""
     import os
     import subprocess
-    import sys
 
     repo = Path(__file__).resolve().parent.parent
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -5463,6 +5465,7 @@ def _run_isolated_pytest(
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
 
 
@@ -5590,6 +5593,51 @@ def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_no
         assert '"type":"console"' in trace_data and "trace-boom" in trace_data
         assert '"type":"frame-snapshot"' in trace_data
     assert [p for p in traces.iterdir() if p.is_dir()] == [zips[0].parent]
+
+
+def test_a_browser_test_that_never_finishes_fails_at_its_time_limit(tmp_path):
+    # A Playwright action that never returns (a native header drag in headless Chrome on
+    # macOS did) must fail its test at a time limit, not stall the whole suite.
+    pytest.importorskip("playwright.sync_api")
+    repo = Path(__file__).resolve().parent.parent
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    (suite / "conftest.py").write_text(
+        "import importlib.util, os, sys\n"
+        "from pathlib import Path\n"
+        'repo_tests = Path(os.environ["REPO_TESTS"])\n'
+        "sys.path.insert(0, str(repo_tests))\n"
+        "spec = importlib.util.spec_from_file_location(\n"
+        '    "repo_conftest", repo_tests / "conftest.py"\n'
+        ")\n"
+        "repo_conftest = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(repo_conftest)\n"
+        "repo_conftest.BROWSER_TIMEOUT = 5\n"
+        "pytest_collection_modifyitems = repo_conftest.pytest_collection_modifyitems\n"
+        "from test_ui import browser  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    (suite / "test_probe.py").write_text(
+        "def test_a_wait_that_never_ends(browser):\n"
+        "    page = browser.new_page()\n"
+        "    page.wait_for_function('() => false', timeout=0)  # no Playwright limit\n"
+        "\n"
+        "def test_after_it(browser):\n"
+        "    browser.new_page().set_content('<p>ok</p>')\n",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    result = _run_isolated_pytest(
+        suite, suite, tmp_path / "tmp", {"REPO_TESTS": str(repo / "tests")}, timeout=120
+    )
+    took = time.monotonic() - started
+    out = result.stdout + result.stderr
+    if "2 skipped" in result.stdout:
+        pytest.skip("no browser available to run the time-limit test")
+    assert result.returncode != 0 and "Timeout" in out, out
+    assert took < 90, out
+    if sys.platform != "win32":  # the signal method fails just that test; the run goes on
+        assert "1 failed, 1 passed" in result.stdout, out
 
 
 def test_trace_folder_is_gitignored():
@@ -5951,11 +5999,23 @@ def column_item(page, key: str, text: str) -> None:
     page.wait_for_selector("#column-menu", state="hidden")
 
 
+def html5_drag(page, source: str, target: str) -> None:
+    """Drag source onto target with the HTML5 drag events app.js listens for, sharing one
+    DataTransfer. Playwright's mouse drag starts a native drag instead, which never finishes
+    between two headers in headless Chrome on macOS and hung the suite there."""
+    data = page.evaluate_handle("() => new DataTransfer()")
+    page.dispatch_event(source, "dragstart", {"dataTransfer": data})
+    page.dispatch_event(target, "dragover", {"dataTransfer": data})
+    page.dispatch_event(target, "drop", {"dataTransfer": data})
+    page.dispatch_event(source, "dragend", {"dataTransfer": data})
+
+
 def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
     a, b = shown[1], shown[3]
-    page.locator(f"#grid th[data-key='{a}']").drag_to(page.locator(f"#grid th[data-key='{b}']"))
+    assert page.get_attribute(f"#grid th[data-key='{a}']", "draggable") == "true"
+    html5_drag(page, f"#grid th[data-key='{a}']", f"#grid th[data-key='{b}']")
     swapped = [b if k == a else a if k == b else k for k in shown]
     page.wait_for_function(
         "keys => [...document.querySelectorAll('#grid thead th[data-key]')]"
