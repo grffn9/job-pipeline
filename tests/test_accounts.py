@@ -1,9 +1,11 @@
+import base64
 import hashlib
 import io
 import json
 import math
 import os
 import urllib.error
+import urllib.parse
 from datetime import datetime
 
 import pytest
@@ -86,6 +88,15 @@ def test_ai_users_are_listed_or_everyone_with_a_star():
 def test_with_no_list_nobody_uses_the_servers_ai_login():
     policy = accounts.policy({})
     assert not policy.may_use_ai({"email": "a@example.com"})
+
+
+def test_with_no_list_the_owner_alone_uses_the_servers_ai_and_everyone_brings_their_own():
+    policy = accounts.policy({"OWNER_EMAIL": " Owner@Example.com "})
+    assert policy.may_use_ai({"email": "owner@example.com"})
+    assert not policy.may_use_ai({"email": "friend@example.com"})
+    assert policy.may_use_ai({"email": "friend@example.com"}, own_key=True)
+    listed = accounts.policy({"OWNER_EMAIL": "owner@example.com", "AI_ALLOWED_EMAILS": "f@x.com"})
+    assert not listed.may_use_ai({"email": "owner@example.com"})  # a list says exactly who
 
 
 def test_local_development_lets_its_own_user_use_ai_by_default():
@@ -335,7 +346,7 @@ def test_a_key_saved_under_another_secret_cant_be_read(tmp_path):
     credential(tmp_path).save(API_KEY)
     other = credential(tmp_path, secret="Zk1GBGTXsLjd6jA1SBQ7Yhv7v0W3XDpO7fBaSD6KcB0=")
     assert other.saved()
-    with pytest.raises(accounts.CredentialError, match="save it again"):
+    with pytest.raises(accounts.CredentialError, match="connect them again"):
         other.key()
 
 
@@ -473,3 +484,353 @@ def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
     assert cred.environ()[accounts.OWN_CAP_VAR] == "15"
     cred.set_cap(None)
     assert cred.environ()[accounts.OWN_CAP_VAR] == "none"
+
+
+# --- connecting several AI providers ---
+
+OPENAI_KEY = "sk-proj-" + "o" * 40
+GEMINI_KEY = "AIza" + "g" * 35
+OPENROUTER_KEY = "sk-or-v1-" + "r" * 64
+KEYS = {"anthropic": API_KEY, "openai": OPENAI_KEY, "gemini": GEMINI_KEY,
+        "openrouter": OPENROUTER_KEY}  # fmt: skip
+
+
+def test_each_providers_key_is_saved_encrypted_and_listed_in_catalog_order(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENROUTER_KEY, "openrouter")
+    cred.save(f" {OPENAI_KEY}\n", "openai")
+    assert cred.providers() == ["openrouter", "openai"]
+    stored = (tmp_path / "acct" / accounts.CREDENTIAL_FILE).read_bytes()
+    assert OPENAI_KEY.encode() not in stored and OPENROUTER_KEY.encode() not in stored
+    assert cred.key("openai") == OPENAI_KEY
+    assert cred.own_env() == {"OPENROUTER_API_KEY": OPENROUTER_KEY, "OPENAI_API_KEY": OPENAI_KEY}
+    with pytest.raises(accounts.CredentialError, match="Anthropic"):
+        cred.key()  # none saved for it
+
+
+def test_removing_one_provider_keeps_the_others_and_removing_all_deletes_the_file(tmp_path):
+    cred = credential(tmp_path)
+    for provider, key in KEYS.items():
+        cred.save(key, provider)
+    cred.remove("gemini")
+    assert cred.providers() == ["anthropic", "openrouter", "openai"]
+    cred.remove()
+    assert not cred.saved() and cred.providers() == []
+    assert not (tmp_path / "acct" / accounts.CREDENTIAL_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    "provider, key, named",
+    [("openai", API_KEY, "Anthropic"), ("anthropic", OPENROUTER_KEY, "OpenRouter"),
+     ("gemini", OPENAI_KEY, "OpenAI"), ("openrouter", GEMINI_KEY, "Gemini")],
+)  # fmt: skip
+def test_a_key_pasted_under_the_wrong_provider_is_refused_by_its_name(tmp_path, provider, key,
+                                                                      named):  # fmt: skip
+    cred = credential(tmp_path)
+    with pytest.raises(accounts.CredentialError, match=named) as e:
+        cred.save(key, provider)
+    assert "an Google" not in str(e.value) and "a OpenAI" not in str(e.value)
+    assert not cred.saved()
+
+
+def test_an_unknown_provider_is_refused(tmp_path):
+    with pytest.raises(accounts.CredentialError, match="provider"):
+        credential(tmp_path).save(API_KEY, "chatgpt")
+
+
+@pytest.mark.parametrize(
+    "provider, url, header, value",
+    [("openai", "https://api.openai.com/v1/models", "Authorization", f"Bearer {OPENAI_KEY}"),
+     ("gemini", "https://generativelanguage.googleapis.com/v1beta/models", "X-goog-api-key",
+      GEMINI_KEY),
+     ("openrouter", "https://openrouter.ai/api/v1/key", "Authorization",
+      f"Bearer {OPENROUTER_KEY}")],
+)  # fmt: skip
+def test_each_provider_checks_its_key_with_a_request_that_bills_nothing(tmp_path, monkeypatch,
+                                                                        provider, url, header,
+                                                                        value):  # fmt: skip
+    monkeypatch.setattr(accounts, "urlopen", check := KeyCheck())
+    assert credential(tmp_path).save(KEYS[provider], provider) is True
+    ((request, _),) = check.requests
+    assert request.get_method() == "GET" and request.full_url.startswith(url)
+    assert request.get_header(header) == value
+
+
+@pytest.mark.parametrize("provider, status", [("openai", 401), ("gemini", 400),
+                                              ("openrouter", 401)])  # fmt: skip
+def test_a_key_its_provider_refuses_is_not_saved(tmp_path, monkeypatch, provider, status):
+    monkeypatch.setattr(accounts, "urlopen", KeyCheck(status))
+    cred = credential(tmp_path)
+    label = accounts.PROVIDERS[provider].label
+    with pytest.raises(accounts.CredentialError, match=f"{label} refused"):
+        cred.save(KEYS[provider], provider)
+    assert not cred.saved()
+
+
+def test_a_key_saved_before_there_were_providers_is_its_anthropic_key(tmp_path):
+    folder = tmp_path / "acct"
+    folder.mkdir()
+    cred = credential(tmp_path)
+    legacy = folder / accounts.LEGACY_CREDENTIAL_FILE
+    legacy.write_bytes(cred._fernet.encrypt(API_KEY.encode()))
+    assert cred.saved() and cred.providers() == ["anthropic"] and cred.key() == API_KEY
+    cred.save(OPENAI_KEY, "openai")  # rewritten into the one file
+    assert not legacy.exists()
+    assert cred.providers() == ["anthropic", "openai"] and cred.key() == API_KEY
+
+
+def test_a_run_on_own_keys_gets_each_and_none_of_the_servers(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENAI_KEY, "openai")
+    cred.save(GEMINI_KEY, "gemini")
+    env = cred.environ()
+    assert env["OPENAI_API_KEY"] == OPENAI_KEY and env["GEMINI_API_KEY"] == GEMINI_KEY
+    for var in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_AUTH_TOKEN", accounts.SECRET_VAR):  # fmt: skip
+        assert env[var] == ""
+    assert not cred.can_run_agent()  # neither signs in Claude Code
+
+
+def test_on_openrouter_alone_the_apply_agent_signs_in_through_openrouter(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENROUTER_KEY, "openrouter")
+    env = cred.environ()
+    assert cred.can_run_agent()
+    assert env["ANTHROPIC_BASE_URL"] == accounts.OPENROUTER_ANTHROPIC_URL
+    assert env["ANTHROPIC_AUTH_TOKEN"] == OPENROUTER_KEY == env["OPENROUTER_API_KEY"]
+    assert env["ANTHROPIC_API_KEY"] == ""
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"].startswith("anthropic/")
+
+
+def test_with_an_anthropic_key_the_agent_uses_it_and_not_openrouter(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENROUTER_KEY, "openrouter")
+    cred.save(API_KEY)
+    env = cred.environ()
+    assert env["ANTHROPIC_API_KEY"] == API_KEY and env["ANTHROPIC_AUTH_TOKEN"] == ""
+    assert "ANTHROPIC_BASE_URL" not in env
+
+
+# --- connecting OpenRouter by signing in (OAuth with PKCE) ---
+
+
+class Exchange:
+    """A fake for OpenRouter's code exchange: answers with key, or an HTTP status."""
+
+    def __init__(self, key=OPENROUTER_KEY, status=200):
+        self.key, self.status, self.bodies = key, status, []
+
+    def __call__(self, request, timeout=None):
+        if request.get_method() == "GET":  # the saved key's check
+            return io.BytesIO(b"{}")
+        self.bodies.append((request.full_url, json.loads(request.data)))
+        if self.status >= 400:
+            raise urllib.error.HTTPError(request.full_url, self.status, "no", {}, None)
+        return io.BytesIO(json.dumps({"key": self.key}).encode())
+
+
+def _query(url):
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+
+
+CALLBACK = "https://jobs.example.com/?ai_connect=openrouter"
+
+
+def test_signing_in_to_openrouter_saves_the_key_its_code_is_exchanged_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", exchange := Exchange())
+    cred = credential(tmp_path)
+    url = cred.start_oauth("openrouter", CALLBACK)
+    assert url.startswith("https://openrouter.ai/auth?")
+    asked = _query(url)
+    assert asked["callback_url"] == CALLBACK and asked["code_challenge_method"] == "S256"
+    assert cred.finish_oauth("the-code", asked["state"]) is True
+    ((endpoint, body),) = exchange.bodies
+    assert endpoint == "https://openrouter.ai/api/v1/auth/keys"
+    assert body["code"] == "the-code" and body["code_challenge_method"] == "S256"
+    digest = hashlib.sha256(body["code_verifier"].encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    assert challenge == asked["code_challenge"]
+    assert cred.key("openrouter") == OPENROUTER_KEY
+    pending = tmp_path / "acct" / accounts.OAUTH_FILE
+    assert not pending.exists()  # one use
+    with pytest.raises(accounts.CredentialError, match="connect again"):
+        cred.finish_oauth("the-code", asked["state"])
+
+
+def test_a_sign_in_with_the_wrong_or_a_stale_state_saves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", exchange := Exchange())
+    cred = credential(tmp_path)
+    cred.start_oauth("openrouter", CALLBACK)
+    with pytest.raises(accounts.CredentialError, match="connect again"):
+        cred.finish_oauth("the-code", "not-the-state")
+    url = cred.start_oauth("openrouter", CALLBACK)
+    monkeypatch.setattr(accounts.time, "time", lambda: 10**12)  # long after
+    with pytest.raises(accounts.CredentialError, match="connect again"):
+        cred.finish_oauth("the-code", _query(url)["state"])
+    assert exchange.bodies == [] and not cred.saved()
+
+
+def test_a_code_openrouter_refuses_saves_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "urlopen", Exchange(status=403))
+    cred = credential(tmp_path)
+    state = _query(cred.start_oauth("openrouter", CALLBACK))["state"]
+    with pytest.raises(accounts.CredentialError, match="OpenRouter"):
+        cred.finish_oauth("the-code", state)
+    assert not cred.saved()
+
+
+def test_only_openrouter_connects_by_signing_in(tmp_path):
+    with pytest.raises(accounts.CredentialError, match="API key"):
+        credential(tmp_path).start_oauth("openai", CALLBACK)
+
+
+# --- a Copilot plan (GitHub's device flow) and a Claude plan (Claude Code's sign-in) ---
+
+GITHUB_TOKEN = "gho_" + "c" * 36
+APP = accounts.GitHubApp("Iv1.clientid", "")
+
+
+class GitHub:
+    """GitHub's device flow: the code request, then each poll's answers in turn."""
+
+    def __init__(self, *polls, user_status=200):
+        self.polls, self.sent, self.user_status = list(polls), [], user_status
+
+    def __call__(self, request, timeout=None):
+        url = request.full_url
+        body = dict(urllib.parse.parse_qsl(request.data.decode())) if request.data else {}
+        self.sent.append((url, body))
+        if url == accounts.GITHUB_DEVICE_URL:
+            return io.BytesIO(json.dumps({
+                "device_code": "dev-1", "user_code": "ABCD-1234", "interval": 5,
+                "verification_uri": "https://github.com/login/device", "expires_in": 900,
+            }).encode())  # fmt: skip
+        if url == accounts.GITHUB_TOKEN_URL:
+            return io.BytesIO(json.dumps(self.polls.pop(0)).encode())
+        if self.user_status >= 400:  # the token's check
+            raise urllib.error.HTTPError(url, self.user_status, "no", {}, None)
+        return io.BytesIO(b'{"login": "pat"}')
+
+
+def copilot_credential(tmp_path, app=APP):
+    return accounts.Credential(tmp_path / "acct", SECRET, github=app)
+
+
+def test_signing_in_with_github_saves_the_copilot_token_the_device_flow_gives(
+    tmp_path, monkeypatch
+):
+    github = GitHub({"error": "authorization_pending"}, {"error": "slow_down", "interval": 10},
+                    {"access_token": GITHUB_TOKEN, "token_type": "bearer"})  # fmt: skip
+    monkeypatch.setattr(accounts, "urlopen", github)
+    cred = copilot_credential(tmp_path)
+    shown = cred.start_device("copilot")
+    assert shown == {"user_code": "ABCD-1234", "verification_uri": "https://github.com/login/device",
+                     "interval": 5}  # fmt: skip
+    assert github.sent[0][1]["client_id"] == "Iv1.clientid"
+    assert cred.poll_device() == {"state": "pending", "interval": 5}
+    assert cred.poll_device() == {"state": "pending", "interval": 10}
+    assert cred.poll_device() == {"state": "connected", "checked": True}
+    token_request = github.sent[1][1]
+    assert token_request["device_code"] == "dev-1"
+    assert token_request["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
+    assert cred.providers() == ["copilot"] and cred.key("copilot") == GITHUB_TOKEN
+    assert not (tmp_path / "acct" / accounts.DEVICE_FILE).exists()
+    with pytest.raises(accounts.CredentialError, match="sign in again"):
+        cred.poll_device()  # used up
+
+
+@pytest.mark.parametrize("error", ["access_denied", "expired_token"])
+def test_a_refused_or_expired_github_sign_in_saves_nothing(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(accounts, "urlopen", GitHub({"error": error}))
+    cred = copilot_credential(tmp_path)
+    cred.start_device("copilot")
+    with pytest.raises(accounts.CredentialError, match="GitHub"):
+        cred.poll_device()
+    assert not cred.saved()
+
+
+def test_without_a_github_app_copilot_takes_a_pasted_token_only(tmp_path, monkeypatch):
+    cred = accounts.Credential(tmp_path / "acct", SECRET)
+    assert not cred.can_sign_in("copilot")
+    with pytest.raises(accounts.CredentialError, match="GitHub App"):
+        cred.start_device("copilot")
+    fine_grained = "github_pat_" + "f" * 60
+    monkeypatch.setattr(accounts, "urlopen", GitHub())
+    cred.save(fine_grained, "copilot")
+    assert cred.key("copilot") == fine_grained
+
+
+def test_an_expiring_github_token_is_refreshed_before_a_run(tmp_path, monkeypatch):
+    first = {"access_token": "ghu_" + "1" * 36, "refresh_token": "ghr_" + "r" * 60,
+             "expires_in": 28800, "refresh_token_expires_in": 15897600}  # fmt: skip
+    fresh = {"access_token": "ghu_" + "2" * 36, "refresh_token": "ghr_" + "s" * 60,
+             "expires_in": 28800}  # fmt: skip
+    monkeypatch.setattr(accounts, "urlopen", github := GitHub(first, fresh))
+    cred = copilot_credential(tmp_path, accounts.GitHubApp("Iv1.clientid", "the-secret"))
+    cred.start_device("copilot")
+    cred.poll_device()
+    assert cred.logins()["copilot"]["COPILOT_GITHUB_TOKEN"] == first["access_token"]
+    later = accounts.time.time() + 28800
+    monkeypatch.setattr(accounts.time, "time", lambda: later)
+    assert cred.logins()["copilot"]["COPILOT_GITHUB_TOKEN"] == fresh["access_token"]
+    url, body = github.sent[-1]
+    assert body["grant_type"] == "refresh_token" and body["client_secret"] == "the-secret"
+    assert body["refresh_token"] == first["refresh_token"]
+
+
+class SignedIn:
+    """A Claude Code sign-in that is (or isn't) there, as claude_login.ClaudeLogin."""
+
+    def __init__(self, folder, connected=True):
+        self.folder, self.on, self.signed_out = folder / "claude-login", connected, False
+
+    def connected(self):
+        return self.on
+
+    def environ(self):
+        return {"CLAUDE_CONFIG_DIR": str(self.folder)}
+
+    def sign_out(self):
+        self.on, self.signed_out = False, True
+
+
+def test_a_claude_plan_signed_in_is_the_accounts_ai_and_its_packets_agent(tmp_path):
+    claude = SignedIn(tmp_path)
+    cred = accounts.Credential(tmp_path / "acct", SECRET, claude=claude)
+    cred.save(API_KEY)
+    assert cred.saved() and cred.providers() == ["claude", "anthropic"]
+    assert cred.agent_provider() == "claude"  # the plan, before the key's per-token billing
+    env = cred.environ()
+    assert env["CLAUDE_CONFIG_DIR"] == str(claude.folder)
+    assert env[accounts.OWN_AGENT_VAR] == "claude" and env[accounts.OWN_LOGINS_VAR] == "claude"
+    # the server's own sign-ins, which would win over the folder's, are left out of its CLIs
+    assert cred.logins() == {
+        "claude": {
+            "CLAUDE_CONFIG_DIR": str(claude.folder),
+            "CLAUDE_CODE_OAUTH_TOKEN": "",
+            "ANTHROPIC_AUTH_TOKEN": "",
+        }
+    }
+    cred.remove("claude")
+    assert claude.signed_out and cred.providers() == ["anthropic"]
+
+
+def test_a_copilot_plan_alone_runs_its_agent_and_none_of_the_servers_github_tokens(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(accounts, "urlopen", GitHub())
+    cred = copilot_credential(tmp_path)
+    cred.save(GITHUB_TOKEN, "copilot")
+    env = cred.environ()
+    assert env["COPILOT_GITHUB_TOKEN"] == GITHUB_TOKEN
+    assert env["GH_TOKEN"] == "" and env["GITHUB_TOKEN"] == ""
+    assert env[accounts.OWN_AGENT_VAR] == "copilot" and env[accounts.OWN_LOGINS_VAR] == "copilot"
+    assert cred.logins() == {
+        "copilot": {"COPILOT_GITHUB_TOKEN": GITHUB_TOKEN, "GH_TOKEN": "", "GITHUB_TOKEN": ""}
+    }
+    assert cred.can_run_agent()
+
+
+def test_the_claude_plan_cannot_be_given_as_a_pasted_token(tmp_path):
+    with pytest.raises(accounts.CredentialError, match="Sign in to Claude"):
+        credential(tmp_path).save("sk-ant-oat01-" + "x" * 40, "claude")

@@ -30,6 +30,7 @@ from .ai_usage import WINDOWS, Ledger, Limit, when
 from .llm import OWN_KEY_VARS, Chain, LLMError, _find_gemini, extract_json
 from .llm import own_cap as llm_own_cap
 from .llm import own_keys as llm_own_keys
+from .llm import own_logins as llm_own_logins
 
 AUTO = "auto"
 CONFIG = Path(__file__).with_name("ai_models.yaml")
@@ -72,6 +73,8 @@ class BackendSpec:
     skills: dict[str, float] = field(default_factory=dict)
     extra_body: dict = field(default_factory=dict)
     key: str = field(default="", repr=False, compare=False)  # an account's own, not the env's
+    # A CLI's account's own login (accounts.Credential.logins): what its process gets.
+    login: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def missing(self) -> str:
         """Why this backend can't run here, or "" when it can."""
@@ -90,7 +93,11 @@ class BackendSpec:
         return self.skills[task.name] + self.bias - task.cost_weight * cost
 
     def cost(self, used) -> float:
-        """USD for what a call used (a Reply or Answers; plain text costs nothing known)."""
+        """USD for what a call used (a Reply or Answers; plain text costs nothing known): what
+        the provider said it billed, else priced from the table."""
+        billed = getattr(used, "usd", None)
+        if billed is not None:
+            return billed
         return (
             getattr(used, "input_tokens", 0) * self.price_input / 1e6
             + getattr(used, "output_tokens", 0) * self.price_output / 1e6
@@ -305,6 +312,7 @@ class Router:
         ledger: Path | None = None,
         own: Mapping[str, str] | None = None,
         own_cap: float | None = None,
+        own_logins: Mapping[str, Mapping[str, str]] | None = None,
     ) -> Router:
         """The router for ai_models.yaml (or path), sharing pauses and spend through the
         ledger file; without one they last as long as this router.
@@ -314,16 +322,26 @@ class Router:
         run, on those keys: no CLI (signed in to the server owner's plans) and no other key.
         own_cap: the monthly USD cap the account set on its own keys (math.inf: none), used on
         their accounts instead of the model list's limits; None keeps those. Read from the
-        environment with own (llm.own_cap) when own isn't given, and ignored without own."""
+        environment with own (llm.own_cap) when own isn't given, and ignored without own.
+        own_logins: the plans the account signed in to ({cli: what its process gets},
+        accounts.Credential.logins; llm.own_logins from the environment): their CLI backends
+        run too, on that login, and no other CLI does."""
         c = load_config(path)
         backends, deciders, limits = c.backends, c.deciders, c.limits
         if own is None:
-            own, own_cap = llm_own_keys(), llm_own_cap()
+            own, own_cap, own_logins = llm_own_keys(), llm_own_cap(), llm_own_logins()
         if own is not None:
+            logins = dict(own_logins or {})
             backends = [
-                replace(b, key=own[b.api_key_env])
+                replace(b, login=dict(logins[b.cli]))
+                if b.adapter == "cli"
+                else replace(b, key=own[b.api_key_env])
                 for b in backends
-                if b.adapter != "cli" and (own.get(b.api_key_env) or "").strip()
+                if (
+                    b.cli in logins
+                    if b.adapter == "cli"
+                    else (own.get(b.api_key_env) or "").strip()
+                )
             ]
             deciders = tuple(d for d in deciders if any(b.id == d for b in backends))
             if own_cap is not None:

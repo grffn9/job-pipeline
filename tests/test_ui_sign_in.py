@@ -128,6 +128,14 @@ def test_a_signed_out_visitor_is_sent_to_the_sign_in_page(site):
     assert site.seen == []  # no account's files were touched
 
 
+def test_an_ai_sign_in_coming_back_signed_out_keeps_its_link_through_the_sign_in_page(site):
+    # The session cookie is SameSite=Strict, so the provider's redirect back arrives without it:
+    # the sign-in page gets the link's code and state to carry on to the app with.
+    back = "/?ai_connect=openrouter&code=c1&state=s1"
+    status, headers, _ = call(site, "GET", back)
+    assert status == 303 and headers["location"] == "/signin" + back[1:]
+
+
 def test_the_sign_in_page_is_served_with_its_token_and_locked_down(site):
     status, headers, page = call(site, "GET", "/signin")
     assert status == 200 and headers["content-type"].startswith("text/html")

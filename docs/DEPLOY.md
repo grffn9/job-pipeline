@@ -130,11 +130,11 @@ instead: `remove-account --token NAME` (and `import-account --token NAME`) take 
 Access gives it, case and all, and removing one is refused while `ALLOWED_SERVICE_TOKENS` still
 lists it.
 
-`AI_ALLOWED_EMAILS` says who may use the server's claude or copilot login for Apply, scan's
-classifier and the survey's drafts: comma-separated emails, or `*` for everyone signed in, which
-is the compose file's default. Everyone's AI use then counts against that one login's plan. To
-limit it, set a list in `.env`; anyone not on it scans with the regex prefilter only and can't
-start Apply. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
+Every account brings its own AI. Your server's claude or copilot login is used for Apply,
+scan's classifier and the survey's drafts only by `OWNER_EMAIL`, unless you set
+`AI_ALLOWED_EMAILS` in `.env` (comma-separated emails, or `*` for everyone signed in, which then
+spends your plan for all of them). Anyone else scans with the regex prefilter only and can't
+start Apply until they connect their own AI. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
 once across every account; the rest wait, queued (a build waiting for its questions' answers
 gives its slot back meanwhile). `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
 account's application packets per day (unset: no cap; `10,friend@example.com=3` gives one account
@@ -142,12 +142,53 @@ a cap of its own). Every run's start, end, account and exit code are appended to
 `/data/runs/ai-usage.jsonl`, kept about 31 days; `docker compose exec app job-pipeline usage`
 lists each account's runs and packets and the runs that failed.
 
-To let those people bring their own AI instead, put a secret in `.env` as
-`JOB_PIPELINE_SECRET_KEY` (print one with `docker compose run --rm app job-pipeline secret-key`)
-and restart `app`. Each account can then save its own Anthropic API key in its Profile tab; its
-Apply, scans and drafts use that key alone, billed to the person, never your login or keys. The
-keys are stored encrypted with the secret under `/data/profiles/`; keep the secret out of
-backups of the volume, and know that changing it makes every account save its key again.
+To let them connect it, put a secret in `.env` as `JOB_PIPELINE_SECRET_KEY` (print one with
+`docker compose run --rm app job-pipeline secret-key`) and restart `app`. Each account can then
+connect Anthropic, OpenAI or Gemini with an API key, or OpenRouter by signing in, in its Profile
+tab; its Apply, scans and drafts use only that AI, billed to the person, never your login or
+keys. OpenRouter's sign-in comes back to `https://$APP_HOSTNAME/?ai_connect=openrouter`, through
+Access like every other page load, so it needs no Access exemption. The keys are stored
+encrypted with the secret under `/data/profiles/`; keep the secret out of backups of the volume,
+and know that changing it makes every account connect its AI again.
+
+Two plans connect by their own sign-ins, as their providers allow:
+
+- **Claude Pro or Max** runs the image's unmodified Claude Code in each account's own folder under
+  `/data/profiles/`, signed in by the person through Claude Code's own `claude auth login`.
+  Hosting Claude Code for others this way requires accepting Anthropic's Commercial Terms; see
+  [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
+- **GitHub Copilot** needs a GitHub App of yours: create one at github.com/settings/apps/new with
+  the account permission Copilot Requests (read-only), Enable Device Flow ticked and no webhook,
+  then put its client ID in `.env` as `GITHUB_APP_CLIENT_ID` (and its client secret as
+  `GITHUB_APP_CLIENT_SECRET` if its user tokens expire, so they can be refreshed). The image
+  installs GitHub's `copilot` CLI, which those accounts' runs use. Without an app, people can
+  paste a fine-grained token with the Copilot Requests permission instead.
+
+A server from before this change that set `AI_ALLOWED_EMAILS=*` in `.env` still lends your AI to
+everyone: remove that line to make them bring their own.
+
+### Checking bring-your-own AI
+
+`tests/test_live_providers.py` makes the real provider requests: each key check refuses a
+made-up key, OpenRouter refuses a made-up sign-in code and lists every model id and web search
+price used here, and the endpoints Claude Code and the decision models call exist. Give it real
+keys as `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY`, `LIVE_GEMINI_API_KEY` and
+`LIVE_OPENROUTER_API_KEY` to check that each is accepted, and with the OpenRouter one that a
+classification and a web company suggestion run on OpenRouter alone (a few cents):
+
+```sh
+JOB_PIPELINE_LIVE_PROVIDERS=1 uv run python -m pytest tests/test_live_providers.py -v
+```
+
+The rest needs a person and a test account, on the hosted server and on one with its own
+sign-in:
+
+1. On an account with no AI, **Connect with OpenRouter**, sign in at OpenRouter and allow the
+   key: the Profile should come back showing OpenRouter connected.
+2. On that account (OpenRouter alone), **Apply** to one job: the packet should build. If Claude
+   Code says a model doesn't exist, fix `accounts.OPENROUTER_AGENT_MODELS`.
+3. Revoke the key at openrouter.ai/settings/keys, then paste it under OpenRouter: it should be
+   refused, naming OpenRouter.
 
 If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
 copy them into your account once, before it has jobs of its own:

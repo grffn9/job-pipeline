@@ -64,13 +64,19 @@ function values(form) {
   return Object.fromEntries([...form.elements].filter((e) => e.name).map((e) => [e.name, e.value]));
 }
 
+// Where to go once signed in: the app, carrying an AI provider's sign-in that came back here
+// (its redirect arrives without the SameSite=Strict session cookie) for the app to finish.
+function appAddress() {
+  return new URLSearchParams(location.search).has("ai_connect") ? `/${location.search}` : "/";
+}
+
 async function submit(form, send) {
   showError("");
   const button = form.querySelector("button[type=submit]");
   button.disabled = true;
   try {
     await send(values(form));
-    location.assign("/");
+    location.assign(appAddress());
   } catch (e) {
     showError(e.message);
     button.disabled = false;
@@ -110,6 +116,17 @@ function wire() {
 }
 
 async function start() {
+  if (appAddress() !== "/") {
+    // This page's own requests carry the session cookie: still signed in, go straight on.
+    try {
+      if ((await fetch("/api/auth/me")).ok) {
+        location.replace(appAddress());
+        return;
+      }
+    } catch {
+      // signed out, or the server is unreachable: the form below signs in first
+    }
+  }
   wire();
   const { mode, code } = fromAddress();
   if (code) $(`#form-${mode} input[name=code]`).value = code;

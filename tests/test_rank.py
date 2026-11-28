@@ -316,7 +316,7 @@ def test_summary_where(fields, where):
 def test_summary_pay_and_effort():
     rec = row("Acme", pay=usd(149_600, 200_000), materials="Resume, Cover Letter", source="amazon")
     assert summary(rec, Prefs()) == {
-        "where": "unknown", "pay": "$150K", "effort": 3, "title_fit": "",
+        "where": "unknown", "pay": "$150K", "effort": 3, "title_fit": "", "size": "",
     }  # fmt: skip
     hourly = row("Acme", pay=Pay(50, 60, interval="hour").to_dict())
     assert summary(hourly, Prefs())["pay"] == "$104K"
@@ -326,7 +326,19 @@ def test_summary_pay_and_effort():
         "pay": "",
         "effort": 0,
         "title_fit": "",
+        "size": "",
     }
+
+
+def test_summary_names_the_employers_kind_of_company_in_short_and_blank_when_unknown():
+    kinds = (("Acme", "large"), ("Beta", "midsize"), ("Cora", "growth"),
+             ("Dune", "startup"), ("Echo", "small"), ("Fox", "public"))  # fmt: skip
+    p = Prefs(employer_types=kinds)
+    labels = [summary(row(c), p)["size"] for c in ("Acme", "Beta", "Cora", "Dune", "Echo", "Fox")]
+    assert labels == ["Large", "Mid-size", "Scale-up", "Startup", "Small", "Public"]
+    assert summary(row("acme"), p)["size"] == "Large"  # any case, as type_of matches
+    assert summary(row("Gale"), p)["size"] == ""
+    assert summary({"title": "AI Engineer"}, p)["size"] == ""  # no company at all
 
 
 # Odd stored values (a JSON column holding the wrong shape) rank as best they can, never crash.

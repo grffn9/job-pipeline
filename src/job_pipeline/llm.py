@@ -28,7 +28,7 @@ import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import culture, match
@@ -58,10 +58,19 @@ MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", 
 # ANTHROPIC_API_KEY bills that key instead of the subscription, and an agent with tools could
 # read them. The Gemini CLI keeps GEMINI_API_KEY, which it may sign in with.
 API_KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY")
-# "1" in a run on a ui account's own key (accounts.Credential): its AI is only the API models
-# that key opens, and the apply agent signs in with it, never with the server's logins.
+# "1" in a run on a ui account's own keys (accounts.Credential): its AI is only the API models
+# those keys open, and the apply agent signs in with its Anthropic or OpenRouter key, never
+# with the server's logins.
 OWN_KEY_VAR = "JOB_PIPELINE_OWN_AI_KEY"
-OWN_KEY_VARS = ("ANTHROPIC_API_KEY",)
+OWN_KEY_VARS = API_KEY_VARS  # every provider an account may connect (accounts.PROVIDERS)
+# In a run on a ui account's own AI: what its packet agent signs in with (accounts.AGENT_ORDER:
+# claude, anthropic, openrouter or copilot), and the plans it signed in to, comma-separated
+# (claude: CLAUDE_CONFIG_DIR is its Claude Code folder; copilot: COPILOT_GITHUB_TOKEN its token).
+OWN_AGENT_VAR = "JOB_PIPELINE_OWN_AGENT"
+OWN_LOGINS_VAR = "JOB_PIPELINE_OWN_LOGINS"
+# Where Claude Code reaches Claude through OpenRouter: an account connected to OpenRouter alone
+# signs its apply agent in there, with that key as ANTHROPIC_AUTH_TOKEN.
+OPENROUTER_ANTHROPIC_URL = "https://openrouter.ai/api"
 
 
 def own_keys(environ=None) -> dict[str, str] | None:
@@ -70,6 +79,16 @@ def own_keys(environ=None) -> dict[str, str] | None:
     if (env.get(OWN_KEY_VAR) or "").strip() != "1":
         return None
     return {v: (env.get(v) or "").strip() for v in OWN_KEY_VARS}
+
+
+def own_logins(environ=None) -> dict[str, dict[str, str]] | None:
+    """The plans this run on an account's own AI signed in to, {cli: {}}: the run's own
+    environment already points each CLI at the account's login. None off its own AI."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return None
+    names = (env.get(OWN_LOGINS_VAR) or "").split(",")
+    return {n.strip(): {} for n in names if n.strip() in ("claude", "copilot")}
 
 
 # In a run on the account's own key, the monthly USD cap it set on that key ("none": no cap);
@@ -97,11 +116,21 @@ def own_cap(environ=None) -> float | None:
 SIGNED_OUT = re.compile(r"/login|not logged in|log ?in (?:again|first|to)|invalid api key", re.I)
 
 
+# Sign-ins a CLI reads that a run on an account's own AI blanks: blank, they are left out.
+BLANK_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "COPILOT_GITHUB_TOKEN",
+                  "GH_TOKEN", "GITHUB_TOKEN")  # fmt: skip
+
+
 def cli_env(keep: tuple[str, ...] = (), environ=None) -> dict[str, str]:
-    """Our environment for a CLI, minus the API keys it isn't meant to use."""
+    """Our environment for a CLI, minus the API keys it isn't meant to use and any sign-in
+    left blank."""
     env = os.environ if environ is None else environ
     drop = {v for v in API_KEY_VARS if v not in keep}
-    return {k: v for k, v in env.items() if k.upper() not in drop}
+    return {
+        k: v
+        for k, v in env.items()
+        if k.upper() not in drop and (v.strip() or k.upper() not in BLANK_SIGN_INS)
+    }
 
 
 BACKENDS = ("copilot", "gemini", "claude")
@@ -231,6 +260,9 @@ class Backend:
     name: str  # copilot | gemini | claude
     model: str | None = None
     timeout: int = 600
+    # What the CLI's process gets on top of ours: an account's own login (router.BackendSpec
+    # .login), where "" removes a variable, such as the server's own sign-in.
+    env: dict[str, str] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         check_model(self.model)
@@ -283,6 +315,10 @@ class Backend:
         cmd = self._cmd(web)
         files = AGY_FILES if AGY_AGENT in cmd else GEMINI_FILES if GEMINI_POLICY in cmd else None
         env = cli_env(keep=("GEMINI_API_KEY",) if self.name == "gemini" else ())
+        for name, value in (self.env or {}).items():
+            env = {k: v for k, v in env.items() if k.upper() != name.upper()}
+            if value:
+                env[name] = value
         if files is GEMINI_FILES:
             # In the environment because --skip-trust comes too late to load the folder's settings.
             env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
