@@ -3564,6 +3564,16 @@ def temp_dir(tmp_path, monkeypatch):
     return folder
 
 
+def left_after_cleanup(folder: Path, timeout: float = 10.0) -> list[Path]:
+    """What is still in folder once the server has had up to timeout seconds to empty it. Its
+    thread removes an answer's temporary file only after the reply has gone (on Windows the
+    file is named, so the client can see it until then), so one check right away can be early."""
+    deadline = time.monotonic() + timeout
+    while any(folder.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return list(folder.iterdir())
+
+
 def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir, monkeypatch):
     import shutil
 
@@ -3584,7 +3594,7 @@ def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir
     conn.close()
     assert resp.status == 200 and streamed == [0]
     assert int(resp.getheader("Content-Length")) == len(body) > 0
-    assert list(temp_dir.iterdir()) == []
+    assert left_after_cleanup(temp_dir) == []
 
 
 def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_dir, monkeypatch):
@@ -3609,7 +3619,7 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
     while not (calls and calls[0].closed) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert calls and calls[0].closed
-    assert list(temp_dir.iterdir()) == []
+    assert left_after_cleanup(temp_dir) == []
     assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
 
 
