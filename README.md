@@ -152,6 +152,7 @@ uv run job-pipeline list --max-per-company 3   # only each company's best 3
 uv run job-pipeline list --order yours         # in the order you dragged them into in the ui
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
 uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
+uv run job-pipeline update 12 --unmark pay,locations   # let scans update fields you corrected again
 uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
 uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
@@ -306,6 +307,13 @@ fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workp
 `--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
 each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
 the same error and saves nothing, even from other flags in the same command.
+
+`--unmark FIELD` is the table's **Let scans update this again**: it clears the corrected mark
+from the fields you name (repeat it, or separate them with commas, as in `--unmark pay,title`)
+so the next scan can fill or merge them again; their values stay until one does. It can go with
+other flags in one command, though not with a flag that sets the same field, and a name it can't
+un-mark (such as `notes` or `status`, which scans never change) prints the fields it can and
+saves nothing.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
