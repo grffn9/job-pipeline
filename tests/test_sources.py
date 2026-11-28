@@ -339,7 +339,7 @@ def test_greenhouse_one_posting_that_is_gone_is_none(monkeypatch):
     assert greenhouse.read_one(gh_job(), {"board": "anthropic"}, True) == (None, None)
 
 
-@pytest.mark.parametrize("source", [greenhouse.SOURCE, lever.SOURCE])
+@pytest.mark.parametrize("source", [greenhouse.SOURCE, lever.SOURCE, ashby.SOURCE])
 def test_one_posting_reads_are_for_apply_only_so_scans_make_no_extra_requests(source):
     # scan describes only through describe(): a board that lists its text needs none.
     assert source.read_one is not None
@@ -919,6 +919,125 @@ def test_ashby_details_fails_soft(monkeypatch, reply):
 
 def test_ashby_source_has_details():
     assert ashby.SOURCE.details is ashby.details
+
+
+def ashby_posting(**kw):
+    """ApiJobPosting's reply for one posting, with the fields seen live on the openai and
+    snowflake boards (2026-11-27)."""
+    p = {
+        **ASHBY_FORM["data"]["jobPosting"],
+        "title": "Forward Deployed Engineer ",
+        "locationName": "San Francisco",
+        "secondaryLocationNames": ["New York City", "San Francisco", "New York City"],
+        "workplaceType": "Hybrid",
+        "descriptionHtml": "<p>Deploy &amp; ship.</p>",
+    }
+    p.update(kw)
+    return {"data": {"jobPosting": p}}
+
+
+ASHBY_FOUND = Job(
+    "",
+    "Forward Deployed Engineer",
+    "https://jobs.ashbyhq.com/openai/240d459b",
+    location="San Francisco",
+    description="Deploy & ship.",
+    source="ashby",
+    job_id="ashby:openai:240d459b",
+    extra_locations=["New York City"],
+    workplace="hybrid",
+)
+
+
+def test_ashby_reads_one_posting_and_its_form_in_one_request(monkeypatch):
+    fake = FakeHTTP(ashby_posting())
+    monkeypatch.setattr(ashby, "post_json", fake)
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP(AssertionError("listing downloaded")))
+    found, fields = ashby.read_one(ashby_listed(), {"org": "openai"}, True)
+    [(url, body)] = fake.calls  # the board's listing (14 MB on openai's) isn't downloaded
+    assert url == ashby.GRAPHQL
+    assert body["variables"] == {
+        "organizationHostedJobsPageName": "openai",
+        "jobPostingId": "240d459b",
+    }
+    for name in ("title", "locationName", "descriptionHtml", "applicationForm"):
+        assert name in body["query"]
+    assert found == ASHBY_FOUND
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(ASHBY_FORM))
+    assert fields == ashby.form(ashby_listed(), {"org": "openai"})
+
+
+def test_ashby_reads_one_posting_without_its_form_when_not_asked(monkeypatch):
+    fake = FakeHTTP(ashby_posting(applicationForm=None))
+    monkeypatch.setattr(ashby, "post_json", fake)
+    found, fields = ashby.read_one(ashby_listed(), {"org": "openai"}, False)
+    assert (found, fields) == (ASHBY_FOUND, None)
+    assert "applicationForm" not in fake.calls[0][1]["query"]
+
+
+def test_ashby_one_posting_asks_for_the_plain_org_name_and_keeps_its_link(monkeypatch):
+    fake = FakeHTTP(ashby_posting())
+    monkeypatch.setattr(ashby, "post_json", fake)
+    job = Job("Acme", "FDE", "u", source="ashby", job_id="ashby:Acme%20AI:240d459b")
+    found, _ = ashby.read_one(job, {"org": "Acme%20AI"}, False)
+    assert fake.calls[0][1]["variables"]["organizationHostedJobsPageName"] == "Acme AI"
+    assert (found.url, found.job_id) == (
+        "https://jobs.ashbyhq.com/Acme%20AI/240d459b",
+        "ashby:Acme%20AI:240d459b",
+    )
+
+
+def test_ashby_one_posting_reads_the_workplace_and_tolerates_missing_fields(monkeypatch):
+    reply = ashby_posting(
+        workplaceType="Remote", secondaryLocationNames=None, locationName=None, title=None
+    )
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(reply))
+    found, _ = ashby.read_one(ashby_listed(), {"org": "openai"}, False)
+    assert (found.title, found.location, found.extra_locations, found.workplace) == (
+        "",
+        "",
+        [],
+        "remote",
+    )
+
+
+def test_ashby_one_posting_that_is_gone_is_none(monkeypatch):
+    fake = FakeHTTP({"data": {"jobPosting": None}})
+    monkeypatch.setattr(ashby, "post_json", fake)
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP(AssertionError("listing downloaded")))
+    assert ashby.read_one(ashby_listed(), {"org": "openai"}, True) == (None, None)
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        FetchError("HTTP 500"),
+        {"errors": [{"message": 'Cannot query field "locationName"'}]},
+        {"data": {"jobPosting": {"id": "240d459b"}}},  # no text: not the shape we know
+        "not json object",
+    ],
+)
+def test_ashby_one_posting_falls_back_to_the_listing_and_form_when_the_query_fails(
+    monkeypatch, reply
+):
+    # The GraphQL API is undocumented: if it changes, apply reads what it read before.
+    posts = FakeHTTP(reply, ASHBY_FORM)
+    listing = FakeHTTP({"jobs": [ashby_job(id="240d459b")]})
+    monkeypatch.setattr(ashby, "post_json", posts)
+    monkeypatch.setattr(ashby, "get_json", listing)
+    found, fields = ashby.read_one(ashby_listed(), {"org": "openai"}, True)
+    assert found.job_id == "ashby:openai:240d459b"
+    assert found.title == ashby_job()["title"].strip()
+    assert [f.label for f in fields][:3] == ["Name", "Email", "Resume"]
+    assert [c[0] for c in listing.calls] == ["https://api.ashbyhq.com/posting-api/job-board/openai"]
+    assert "title" not in posts.calls[1][1]["query"]  # the form on its own, as form() asks
+
+
+def test_ashby_one_posting_fallback_finds_nothing_when_the_listing_fails_too(monkeypatch):
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(FetchError("HTTP 500")))
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP(FetchError("HTTP 500")))
+    assert ashby.read_one(ashby_listed(), {"org": "openai"}, True) == (None, None)
 
 
 # ---------------------------------------------------------------- lever application form
