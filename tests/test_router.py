@@ -736,6 +736,46 @@ def test_a_server_with_direct_keys_prefers_them_to_the_same_model_on_openrouter(
     assert r.ranked("scan_site", web=True)[0].account == "claude-api"
 
 
+def test_an_accounts_own_claude_plan_runs_claude_code_on_its_own_login(monkeypatch):
+    # The CLI backends are signed in to the server owner's plans: on an account's own AI only
+    # the ones it signed in to itself run, each pointed at its own login.
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    login = {"CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login"}
+    r = Router.load(own={}, own_logins={"claude": login})
+    assert [b.id for b in r.backends] == ["claude-cli"]
+    assert r.backends[0].login == login and "claude-login" not in repr(r.backends[0])
+    assert r.ranked("suggest_companies", web=True)
+    seen = {}
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "cli", lambda spec, prompt, web: seen.update(
+        login=spec.login) or '{"ok": true}')  # fmt: skip
+    r.run("p", task="classify")
+    assert seen["login"] == login
+
+
+def test_a_run_on_its_own_copilot_plan_routes_to_the_copilot_cli(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
+    monkeypatch.setenv(llm.OWN_LOGINS_VAR, "copilot")
+    r = Router.load()
+    assert [b.id for b in r.backends] == ["copilot-cli"]
+
+
+def test_the_cli_adapter_runs_the_cli_with_the_backends_login(monkeypatch):
+    seen = {}
+
+    class FakeBackend:
+        def __init__(self, name, model=None, env=None):
+            seen.update(name=name, env=env)
+
+        def run(self, prompt, web=False):
+            return "ok"
+
+    monkeypatch.setattr(ai_adapters, "Backend", FakeBackend)
+    b = BackendSpec(id="claude-cli", adapter="cli", cli="claude", login={"CLAUDE_CONFIG_DIR": "/x"})
+    assert ai_adapters.run_cli(b, "p", web=False) == "ok"
+    assert seen == {"name": "claude", "env": {"CLAUDE_CONFIG_DIR": "/x"}}
+
+
 def test_a_run_flagged_as_on_its_own_key_routes_to_it(monkeypatch):
     monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
     monkeypatch.setenv(llm.OWN_KEY_VAR, "1")

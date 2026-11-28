@@ -1099,7 +1099,7 @@ def test_an_auth_token_that_isnt_the_accounts_openrouter_key_never_reaches_the_a
 
 def test_on_own_keys_without_anthropic_or_openrouter_no_agent_runs():
     own = {"JOB_PIPELINE_OWN_AI_KEY": "1", "OPENAI_API_KEY": "sk-own-openai"}
-    with pytest.raises(agent.LLMError, match="Anthropic or OpenRouter"):
+    with pytest.raises(agent.LLMError, match="Claude, Anthropic, OpenRouter or GitHub Copilot"):
         agent.check_own_key(agent.AgentSpec("claude"), own)
 
 
@@ -1109,3 +1109,29 @@ def test_on_an_accounts_own_key_only_the_claude_agent_runs():
     agent.check_own_key(agent.AgentSpec("copilot"), {})
     with pytest.raises(agent.LLMError, match="claude"):
         agent.check_own_key(agent.AgentSpec("copilot"), own)
+
+
+def test_on_an_accounts_claude_plan_the_agent_signs_in_with_its_own_claude_code_folder(windows):
+    env = agent.child_env(
+        {
+            "PATH": "/bin",
+            "JOB_PIPELINE_OWN_AI_KEY": "1",
+            "JOB_PIPELINE_OWN_AGENT": "claude",
+            "CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login",
+            "ANTHROPIC_API_KEY": "sk-ant-own",  # its key too: the plan signs the agent in
+            "CLAUDE_CODE_OAUTH_TOKEN": "",
+        }
+    )
+    assert env == {"PATH": "/bin", "CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login"}
+    plan = {"JOB_PIPELINE_OWN_AI_KEY": "1", "JOB_PIPELINE_OWN_AGENT": "claude"}
+    agent.check_own_key(agent.AgentSpec("claude"), plan)
+
+
+def test_on_an_accounts_copilot_plan_the_copilot_agent_runs_on_its_token(windows):
+    own = {"PATH": "/bin", "JOB_PIPELINE_OWN_AI_KEY": "1", "JOB_PIPELINE_OWN_AGENT": "copilot",
+           "COPILOT_GITHUB_TOKEN": "gho_own", "GH_TOKEN": "", "GITHUB_TOKEN": ""}  # fmt: skip
+    expected = {"PATH": "/bin", "COPILOT_GITHUB_TOKEN": "gho_own"}
+    assert agent.child_env(own, backend="copilot") == expected
+    agent.check_own_key(agent.AgentSpec("copilot"), own)
+    with pytest.raises(agent.LLMError, match="Copilot"):
+        agent.check_own_key(agent.AgentSpec("claude"), own)  # nothing signs claude in

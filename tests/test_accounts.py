@@ -535,7 +535,7 @@ def test_a_key_pasted_under_the_wrong_provider_is_refused_by_its_name(tmp_path, 
 
 def test_an_unknown_provider_is_refused(tmp_path):
     with pytest.raises(accounts.CredentialError, match="provider"):
-        credential(tmp_path).save(API_KEY, "copilot")
+        credential(tmp_path).save(API_KEY, "chatgpt")
 
 
 @pytest.mark.parametrize(
@@ -682,3 +682,155 @@ def test_a_code_openrouter_refuses_saves_nothing(tmp_path, monkeypatch):
 def test_only_openrouter_connects_by_signing_in(tmp_path):
     with pytest.raises(accounts.CredentialError, match="API key"):
         credential(tmp_path).start_oauth("openai", CALLBACK)
+
+
+# --- a Copilot plan (GitHub's device flow) and a Claude plan (Claude Code's sign-in) ---
+
+GITHUB_TOKEN = "gho_" + "c" * 36
+APP = accounts.GitHubApp("Iv1.clientid", "")
+
+
+class GitHub:
+    """GitHub's device flow: the code request, then each poll's answers in turn."""
+
+    def __init__(self, *polls, user_status=200):
+        self.polls, self.sent, self.user_status = list(polls), [], user_status
+
+    def __call__(self, request, timeout=None):
+        url = request.full_url
+        body = dict(urllib.parse.parse_qsl(request.data.decode())) if request.data else {}
+        self.sent.append((url, body))
+        if url == accounts.GITHUB_DEVICE_URL:
+            return io.BytesIO(json.dumps({
+                "device_code": "dev-1", "user_code": "ABCD-1234", "interval": 5,
+                "verification_uri": "https://github.com/login/device", "expires_in": 900,
+            }).encode())  # fmt: skip
+        if url == accounts.GITHUB_TOKEN_URL:
+            return io.BytesIO(json.dumps(self.polls.pop(0)).encode())
+        if self.user_status >= 400:  # the token's check
+            raise urllib.error.HTTPError(url, self.user_status, "no", {}, None)
+        return io.BytesIO(b'{"login": "pat"}')
+
+
+def copilot_credential(tmp_path, app=APP):
+    return accounts.Credential(tmp_path / "acct", SECRET, github=app)
+
+
+def test_signing_in_with_github_saves_the_copilot_token_the_device_flow_gives(
+    tmp_path, monkeypatch
+):
+    github = GitHub({"error": "authorization_pending"}, {"error": "slow_down", "interval": 10},
+                    {"access_token": GITHUB_TOKEN, "token_type": "bearer"})  # fmt: skip
+    monkeypatch.setattr(accounts, "urlopen", github)
+    cred = copilot_credential(tmp_path)
+    shown = cred.start_device("copilot")
+    assert shown == {"user_code": "ABCD-1234", "verification_uri": "https://github.com/login/device",
+                     "interval": 5}  # fmt: skip
+    assert github.sent[0][1]["client_id"] == "Iv1.clientid"
+    assert cred.poll_device() == {"state": "pending", "interval": 5}
+    assert cred.poll_device() == {"state": "pending", "interval": 10}
+    assert cred.poll_device() == {"state": "connected", "checked": True}
+    token_request = github.sent[1][1]
+    assert token_request["device_code"] == "dev-1"
+    assert token_request["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
+    assert cred.providers() == ["copilot"] and cred.key("copilot") == GITHUB_TOKEN
+    assert not (tmp_path / "acct" / accounts.DEVICE_FILE).exists()
+    with pytest.raises(accounts.CredentialError, match="sign in again"):
+        cred.poll_device()  # used up
+
+
+@pytest.mark.parametrize("error", ["access_denied", "expired_token"])
+def test_a_refused_or_expired_github_sign_in_saves_nothing(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(accounts, "urlopen", GitHub({"error": error}))
+    cred = copilot_credential(tmp_path)
+    cred.start_device("copilot")
+    with pytest.raises(accounts.CredentialError, match="GitHub"):
+        cred.poll_device()
+    assert not cred.saved()
+
+
+def test_without_a_github_app_copilot_takes_a_pasted_token_only(tmp_path, monkeypatch):
+    cred = accounts.Credential(tmp_path / "acct", SECRET)
+    assert not cred.can_sign_in("copilot")
+    with pytest.raises(accounts.CredentialError, match="GitHub App"):
+        cred.start_device("copilot")
+    fine_grained = "github_pat_" + "f" * 60
+    monkeypatch.setattr(accounts, "urlopen", GitHub())
+    cred.save(fine_grained, "copilot")
+    assert cred.key("copilot") == fine_grained
+
+
+def test_an_expiring_github_token_is_refreshed_before_a_run(tmp_path, monkeypatch):
+    first = {"access_token": "ghu_" + "1" * 36, "refresh_token": "ghr_" + "r" * 60,
+             "expires_in": 28800, "refresh_token_expires_in": 15897600}  # fmt: skip
+    fresh = {"access_token": "ghu_" + "2" * 36, "refresh_token": "ghr_" + "s" * 60,
+             "expires_in": 28800}  # fmt: skip
+    monkeypatch.setattr(accounts, "urlopen", github := GitHub(first, fresh))
+    cred = copilot_credential(tmp_path, accounts.GitHubApp("Iv1.clientid", "the-secret"))
+    cred.start_device("copilot")
+    cred.poll_device()
+    assert cred.logins()["copilot"]["COPILOT_GITHUB_TOKEN"] == first["access_token"]
+    later = accounts.time.time() + 28800
+    monkeypatch.setattr(accounts.time, "time", lambda: later)
+    assert cred.logins()["copilot"]["COPILOT_GITHUB_TOKEN"] == fresh["access_token"]
+    url, body = github.sent[-1]
+    assert body["grant_type"] == "refresh_token" and body["client_secret"] == "the-secret"
+    assert body["refresh_token"] == first["refresh_token"]
+
+
+class SignedIn:
+    """A Claude Code sign-in that is (or isn't) there, as claude_login.ClaudeLogin."""
+
+    def __init__(self, folder, connected=True):
+        self.folder, self.on, self.signed_out = folder / "claude-login", connected, False
+
+    def connected(self):
+        return self.on
+
+    def environ(self):
+        return {"CLAUDE_CONFIG_DIR": str(self.folder)}
+
+    def sign_out(self):
+        self.on, self.signed_out = False, True
+
+
+def test_a_claude_plan_signed_in_is_the_accounts_ai_and_its_packets_agent(tmp_path):
+    claude = SignedIn(tmp_path)
+    cred = accounts.Credential(tmp_path / "acct", SECRET, claude=claude)
+    cred.save(API_KEY)
+    assert cred.saved() and cred.providers() == ["claude", "anthropic"]
+    assert cred.agent_provider() == "claude"  # the plan, before the key's per-token billing
+    env = cred.environ()
+    assert env["CLAUDE_CONFIG_DIR"] == str(claude.folder)
+    assert env[accounts.OWN_AGENT_VAR] == "claude" and env[accounts.OWN_LOGINS_VAR] == "claude"
+    # the server's own sign-ins, which would win over the folder's, are left out of its CLIs
+    assert cred.logins() == {
+        "claude": {
+            "CLAUDE_CONFIG_DIR": str(claude.folder),
+            "CLAUDE_CODE_OAUTH_TOKEN": "",
+            "ANTHROPIC_AUTH_TOKEN": "",
+        }
+    }
+    cred.remove("claude")
+    assert claude.signed_out and cred.providers() == ["anthropic"]
+
+
+def test_a_copilot_plan_alone_runs_its_agent_and_none_of_the_servers_github_tokens(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(accounts, "urlopen", GitHub())
+    cred = copilot_credential(tmp_path)
+    cred.save(GITHUB_TOKEN, "copilot")
+    env = cred.environ()
+    assert env["COPILOT_GITHUB_TOKEN"] == GITHUB_TOKEN
+    assert env["GH_TOKEN"] == "" and env["GITHUB_TOKEN"] == ""
+    assert env[accounts.OWN_AGENT_VAR] == "copilot" and env[accounts.OWN_LOGINS_VAR] == "copilot"
+    assert cred.logins() == {
+        "copilot": {"COPILOT_GITHUB_TOKEN": GITHUB_TOKEN, "GH_TOKEN": "", "GITHUB_TOKEN": ""}
+    }
+    assert cred.can_run_agent()
+
+
+def test_the_claude_plan_cannot_be_given_as_a_pasted_token(tmp_path):
+    with pytest.raises(accounts.CredentialError, match="Sign in to Claude"):
+        credential(tmp_path).save("sk-ant-oat01-" + "x" * 40, "claude")

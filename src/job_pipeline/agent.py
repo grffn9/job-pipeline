@@ -18,6 +18,7 @@ from pathlib import Path
 from .llm import (
     API_KEY_VARS,
     OPENROUTER_ANTHROPIC_URL,
+    OWN_AGENT_VAR,
     LLMError,
     check_model,
     launch_command,
@@ -215,6 +216,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     if own is not None:
         drop -= {"ANTHROPIC_API_KEY"}  # the account's own: its other keys never reach the agent
         drop |= set(SERVER_SIGN_INS) - ({"ANTHROPIC_AUTH_TOKEN"} if via_openrouter else set())
+        if own_agent(env) == "claude":  # its Claude plan, in CLAUDE_CONFIG_DIR: no key wins
+            drop |= {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}
     if backend == "copilot":  # the token copilot itself would pick, and no other
         token = next((t for t in COPILOT_TOKENS if any(k.upper() == t for k in env)), None)
         allowed = {token} if token else set()
@@ -353,18 +356,33 @@ def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
     return bool(token) and token == own and url == OPENROUTER_ANTHROPIC_URL
 
 
+def own_agent(environ: Mapping[str, str] | None = None) -> str:
+    """What a run on an account's own AI signs its agent in with (llm.OWN_AGENT_VAR): claude
+    (its plan), anthropic, openrouter or copilot; "" when it doesn't say."""
+    env = os.environ if environ is None else environ
+    return (env.get(OWN_AGENT_VAR) or "").strip()
+
+
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:
-    """On a ui account's own keys only Claude Code runs (Copilot would sign in as the server),
-    and only with the account's Anthropic key or through its OpenRouter key."""
+    """On a ui account's own AI the agent signs in only with what the account connected: its
+    Claude plan, Anthropic key or OpenRouter key (Claude Code), or its Copilot plan (copilot),
+    never with the server's sign-ins."""
     env = os.environ if environ is None else environ
     if own_keys(env) is None:
         return
+    signed_in = own_agent(env)
+    if signed_in == "copilot":
+        if spec.name != "copilot" or not (env.get("COPILOT_GITHUB_TOKEN") or "").strip():
+            raise LLMError(f"your own AI builds packets with GitHub Copilot, not {spec.name}")
+        return
     if spec.name != "claude":
         raise LLMError(f"apply on your own AI key runs claude, not {spec.name}")
+    if signed_in == "claude":
+        return
     if not (env.get("ANTHROPIC_API_KEY") or "").strip() and not on_openrouter(env):
         raise LLMError(
-            "building a packet on your own AI needs Anthropic or OpenRouter connected: "
-            "connect one in your Profile"
+            "building a packet on your own AI needs Claude, Anthropic, OpenRouter or GitHub "
+            "Copilot connected: connect one in your Profile"
         )
 
 

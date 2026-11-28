@@ -3022,3 +3022,14 @@ def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
     assert "+One more rule." in capsys.readouterr().out
     assert cli.main(["check-prompts", "--prompts-dir", str(tmp_path / "nope")]) == 2
     assert "doesn't exist" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "signed_in, llm_flag",
+    [("copilot", "copilot"), ("claude", "claude"), ("anthropic", "claude"), ("", "claude")],
+)
+def test_a_ui_run_on_its_own_ai_builds_with_the_agent_its_own_ai_signs_in(signed_in, llm_flag):
+    argv = ["apply", "1", "--llm", "claude", "--model", "opus"]
+    out = cli._on_own_key(argv, signed_in)
+    assert out[out.index("--llm") + 1] == llm_flag
+    assert ("--model" in out) == (llm_flag == "claude")  # a model named for the other agent goes

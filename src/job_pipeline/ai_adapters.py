@@ -91,7 +91,7 @@ def api_key(env: str, given: str = "") -> str:
 
 def run_cli(spec, prompt: str, web: bool) -> str:
     """The CLI backends job-pipeline always had, in their no-tools (or web-only) modes."""
-    backend = Backend(spec.cli, spec.model or None)
+    backend = Backend(spec.cli, spec.model or None, env=spec.login)
     try:
         return backend.run(prompt, web=web)
     except LLMError as e:
