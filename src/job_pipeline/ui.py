@@ -138,11 +138,12 @@ COLUMNS = [
     )
 ]
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
-# whether it was removed (a shown row never is), the classifier's old reasons, and the places
-# and ways of working that the Location column sums up.
+# whether it was removed (a shown row never is), the classifier's old reasons, the places
+# and ways of working that the Location column sums up, and the hash of the causes the
+# mission score was rated against.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
-    "locations", "countries", "workplace",
+    "locations", "countries", "workplace", "mission_causes",
 )  # fmt: skip
 
 
