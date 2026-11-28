@@ -578,18 +578,37 @@ def _last_answer(text: str) -> int:
     return max((int(n) for n in _ANSWER_RE.findall(text)), default=0)
 
 
+_QUESTION_RE = re.compile(r"^## \d+\. (.+)$", re.M)
+
+
+def answered_questions(text: str) -> list[str]:
+    """The questions answers.md answers, in order: each "## 1. ..." heading's question, on one
+    line. A heading inside a fenced draft is part of that draft, not a question."""
+    return [_line(q) for q in _QUESTION_RE.findall(_FENCE_RE.sub("", text))]
+
+
+_HELP_RE = re.compile(r"^help text:\s*", re.I)
+
+
 def essay_fields(text: str) -> list[forms.Field]:
     """The essay questions an applicant pasted from an application form, as required long
     answers: separated by blank lines, each block's first line is the question and the rest
-    its help text ("In 200 words or fewer."); with no blank line, each line is a question."""
+    its help text ("In 200 words or fewer."); with no blank line, each line is a question. A
+    line that starts "Help text:" (as answers.md and the review's form check write it) is
+    always help text for the question above it."""
     text = _tidy(text).strip()
     blocks = _BLANK_LINE_RE.split(text) if _BLANK_LINE_RE.search(text) else text.split("\n")
-    fields = []
+    groups: list[list[str]] = []
     for block in blocks:
         lines = [line.strip() for line in block.split("\n") if line.strip()]
-        if lines:
-            label, about = lines[0], " ".join(lines[1:])
-            fields.append(forms.Field(label, "long", True, f"added-{len(fields) + 1}", about))
+        if lines and groups and _HELP_RE.match(lines[0]):
+            groups[-1] += lines
+        elif lines:
+            groups.append(lines)
+    fields = []
+    for label, *about in groups:
+        help_text = " ".join(_HELP_RE.sub("", line) for line in about)
+        fields.append(forms.Field(label, "long", True, f"added-{len(fields) + 1}", help_text))
     return fields
 
 
