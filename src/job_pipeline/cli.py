@@ -798,6 +798,45 @@ def cmd_revise(args) -> int:
     return 0
 
 
+def cmd_rename_documents(args) -> int:
+    """Name the resume and cover letter of packets built before the applicant's name was known
+    after the applicant, without running the agent (the review does it as it opens, too)."""
+    person = apply.applicant_name(ROOT)
+    if not apply.file_stem(person):
+        _print(
+            "error: there's no applicant name to name the documents after: set first_name and "
+            f"last_name in {applicant.profile_path(ROOT)}, or finish the setup survey"
+        )
+        return 2
+    applications = apply.applications_root(ROOT)
+    with _open_db(args, create=False) as db:
+        try:
+            rows = [db.get(i) for i in dict.fromkeys(args.ids)]
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        if not args.ids:
+            rows = db.list() + db.list(removed=True)
+    rows = [r for r in rows if r.get("packet")]
+    counts = dict.fromkeys(("renamed", "unchanged", "left"), 0)
+    for row in rows:
+        out = apply.rename_documents(row, applications=applications, person=person)
+        if out.status == "renamed":
+            _print(f"  ✓ {_label(row)}: {', '.join(out.files)}")
+            counts["renamed"] += 1
+        elif out.status == "unchanged":
+            counts["unchanged"] += 1
+        else:
+            _print(f"  ✗ {_label(row)}: {out.message}")
+            counts["left"] += 1
+    plural = "" if counts["renamed"] == 1 else "s"
+    _print(
+        f"Renamed the documents of {counts['renamed']} packet{plural}; "
+        f"{counts['unchanged']} already named after you; {counts['left']} left as they were"
+    )
+    return 1 if counts["left"] else 0
+
+
 def cmd_apply(args) -> int:
     """Build application packets for the jobs picked by id or with --top."""
     if bool(args.ids) == (args.top is not None):
@@ -1643,6 +1682,7 @@ def _ui_workspace(
         book=book,
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
+        person=lambda: apply.applicant_name(ROOT, env),  # its applicant profile, else survey
         read_form=read_form,
     )
 
@@ -2197,6 +2237,21 @@ def build_parser() -> argparse.ArgumentParser:
     _progress_flag(rv)
     _account_flag(rv)
     rv.set_defaults(func=cmd_revise)
+
+    rn = sub.add_parser(
+        "rename-documents",
+        help="name built packets' resumes and cover letters after you, without a rebuild",
+        description="Rename the resume and cover letter of packets built before your name was "
+        "known (<packet>_Resume.docx) to First_Last_Resume.docx, as builds now name them, "
+        "with their kept versions, so review, undo and --essays-only keep working. A document "
+        "open in Word, or a name already taken, leaves that packet as it was.",
+    )
+    rn.add_argument(
+        "ids", type=int, nargs="*", metavar="id", help="job ids (default: every built packet)"
+    )
+    rn.add_argument("--db", help=DB_HELP)
+    _account_flag(rn)
+    rn.set_defaults(func=cmd_rename_documents)
 
     ad = sub.add_parser(
         "add",
