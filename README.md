@@ -356,8 +356,13 @@ length against its limit (`job-pipeline revise <id> answers --add --request "...
 last change** takes them back off. Neither works while a run is working on the packet.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
-with the essay questions and their help text filled in for you to check; a form only a browser
-can read says so, and you pick what it asks for yourself. Essays are never drafted for a posting
+with the essay questions and their help text filled in for you to check. For a packet with essay
+answers it compares the form's required essays with the questions answers.md answers, marks
+**More essay questions** with only the unanswered ones filled in, and says when every one is
+answered. It never fills in more than one add takes (2000 characters): when the questions run
+longer, it fills in the first ones and names the rest, to add with a second check once those are
+written. A help text line starts "Help text:", which keeps a lone question's help text with it.
+A form only a browser can read says so, and you pick what it asks for yourself. Essays are never drafted for a posting
 with a rule on applicants using AI, and a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
