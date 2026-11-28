@@ -21,3 +21,5 @@ Remaining limits:
   every run's start and end is recorded under its account in the usage ledger
   (`JOB_PIPELINE_AI_LEDGER`).
 - `apply --fill` and `--agent-fill` drive a browser on the server and are not offered from the page.
+  The review's Read it in a browser (`read-form`, opt-in with `JOB_PIPELINE_BROWSER_AGENT`) reads a
+  form only, headless, in each account's own browser profile.
