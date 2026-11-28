@@ -107,7 +107,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   that the person found the form asks for, the review's Found another application requirement?), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
-  and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
+  and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
+  and `manual.rate_mission`, its fit with prefs `mission`; the ui's Add job rates its jobs
+  through `App.rate_mission`).
 - Form fill (`apply --fill`): `applicant.py` loads the gitignored applicant profile, `fill.py`
   plans which profile value or packet file goes into which board field key, spots CAPTCHAs and
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.

@@ -1231,9 +1231,10 @@ def _wants_packet(args) -> bool:
 
 
 def _add_link(
-    db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings
+    db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings, causes: str
 ) -> tuple[str, dict | None]:
-    """Add one link of a batch: ("added", its row), ("known", None) or ("failed", None)."""
+    """Add one link of a batch, rated against causes (prefs mission): ("added", its row),
+    ("known", None) or ("failed", None)."""
     shown = llm.one_line(link)
     try:
         link = manual.clean_link(link)
@@ -1246,6 +1247,7 @@ def _add_link(
         return "failed", None
     if args.category:
         entry.job.category = llm.one_line(args.category)
+    manual.rate_mission(entry.job, entry.text, causes, backend)
     job_id, added = db.add_manual(entry.job, date.today().isoformat())
     row = db.get(job_id)
     if not added:
@@ -1260,8 +1262,9 @@ def _add_link(
     return "added", row
 
 
-def _add_batch(args, setup: dict, backend) -> int:
-    """Add every link in --file. Nobody confirms these drafts, so each is printed."""
+def _add_batch(args, setup: dict, backend, causes: str) -> int:
+    """Add every link in --file, each rated against causes (prefs mission). Nobody confirms
+    these drafts, so each is printed."""
     one_job = (args.link, args.company, args.title, args.location, args.posting_file)
     if any(one_job):
         _print("error: --file adds many jobs: a link, --company, --title, --location and "
@@ -1277,7 +1280,7 @@ def _add_batch(args, setup: dict, backend) -> int:
     with _open_db(args, backup=True) as db:
         try:
             for link in links:
-                result, row = _add_link(db, link, args, setup, backend, listings)
+                result, row = _add_link(db, link, args, setup, backend, listings, causes)
                 counts[result] += 1
                 rows += [row] if row else []
         except KeyboardInterrupt:
@@ -1292,13 +1295,14 @@ def _add_batch(args, setup: dict, backend) -> int:
 
 
 def cmd_add(args) -> int:
-    """Enter one job by hand, or a file of links, save it and offer to build its packet."""
+    """Enter one job by hand, or a file of links, rate its fit with your causes (prefs mission)
+    when the AI is on, save it and offer to build its packet."""
     spec = agent.parse(args.agent)
     prefs = _prefs(args)
     setup = _apply_setup(args, prefs, spec)  # a bad setting stops here, before any typing
     backend = llm.posting_chain(args.llm, args.model, ledger=_ai_ledger())
     if args.file:
-        return _add_batch(args, setup, backend)
+        return _add_batch(args, setup, backend, prefs.mission)
     text = manual.read_posting_file(Path(args.posting_file)) if args.posting_file else ""
     given = manual.Given(
         args.link or "", args.company or "", args.title or "", args.location or "",
@@ -1311,6 +1315,7 @@ def cmd_add(args) -> int:
         return 130
     if entry.existing is not None:
         return _already_saved(entry.existing, prefs)
+    manual.rate_mission(entry.job, entry.text, prefs.mission, backend)  # after your corrections
     with _open_db(args, backup=True) as db:
         job_id, added = db.add_manual(entry.job, date.today().isoformat())
         row = db.get(job_id)
@@ -1604,6 +1609,9 @@ def cmd_ui(args) -> int:
         suggest=suggest,
         suggest_titles=lambda fields, own_ai=None: llm.suggest_titles(fields, own_ai or chain),
         draft_commute=lambda home, own_ai=None: llm.draft_commute(home, own_ai or chain),
+        rate_mission=lambda jobs, causes, own_ai=None: llm.rate_mission(
+            jobs, causes, own_ai or chain
+        ),
         hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
         bind_host=os.environ.get("APP_HOST", ui.HOST),
         access=cloudflare_access.Verifier(access_settings),
