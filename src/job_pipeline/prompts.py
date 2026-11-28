@@ -146,7 +146,7 @@ def bundled_prompts() -> dict[str, Prompt]:
 # digest `job-pipeline check-prompts` prints.
 ADAPTED: dict[str, str] = {
     "cover-letter": "b8e84ae454c93d278968c49b6d2de96160c3a8ee729f95500c6227d287514d3a",
-    "tailor-resume": "c5ca821d4c1dc23ab8acb069f99a2003de690133fdb9593264fc1b465681f3e6",
+    "tailor-resume": "4b22150a7995db637113914708aa7ed62f90879d974391a855ef17670e5ac84c",
 }
 
 # compare_bundled's states that mean a bundled prompt is in step with your folder

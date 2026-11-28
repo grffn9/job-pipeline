@@ -262,11 +262,12 @@ UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text, page, undo, pdf}, text being
-    what it says, page a .docx's page layout for the review to draw (docx_page.read; None for
-    the essay answers or a document it can't read), undo whether a revision kept the version
-    it replaced, to put back, and pdf the name its PDF downloads as, for a .docx when pdf is
-    set ("" otherwise)."""
+    answers), each one the folder has: {piece, label, file, text, page, undo, remove, pdf},
+    text being what it says, page a .docx's page layout for the review to draw
+    (docx_page.read; None for the essay answers or a document it can't read), undo whether a
+    revision kept the version it replaced, to put back, remove whether the review added it
+    (apply.was_added), so it may be taken out again, and pdf the name its PDF downloads as,
+    for a .docx when pdf is set ("" otherwise)."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -287,24 +288,33 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
             except ValueError:
                 pass  # the text is the preview
         undo = apply.earlier_version(folder, piece) is not None
+        remove = apply.was_added(folder, piece)
         pdf_name = pdf_file(file) if pdf and file.endswith(".docx") else ""
         found.append(
             {"piece": piece, "label": label, "file": file, "text": text, "page": page,
-             "undo": undo, "pdf": pdf_name}
+             "undo": undo, "remove": remove, "pdf": pdf_name}
         )  # fmt: skip
     return found
 
 
+MORE_QUESTIONS = "More essay questions"
+
+
 def addable_pieces(pieces: list[dict], ai_rule: str | None = None) -> list[dict]:
     """The pieces a packet lacks that the review offers to add, should the application form
-    ask for them too ({piece, label}, in order), from review_pieces: never the essay answers
-    for a posting with a rule on applicants using AI, as a build never drafts them."""
+    ask for them too ({piece, label}, in order), from review_pieces, and for a packet with
+    essay answers, more questions to draft after them ({..., "more": True}): never the essay
+    answers for a posting with a rule on applicants using AI, as a build never drafts them."""
     have = {p["piece"] for p in pieces}
-    return [
-        {"piece": piece, "label": label}
-        for piece, label in PIECE_LABELS.items()
-        if piece not in have and not (piece == "answers" and ai_rule)
-    ]
+    found = []
+    for piece, label in PIECE_LABELS.items():
+        if piece == "answers" and ai_rule:
+            continue
+        if piece not in have:
+            found.append({"piece": piece, "label": label})
+        elif piece == "answers":
+            found.append({"piece": piece, "label": MORE_QUESTIONS, "more": True})
+    return found
 
 
 def pdf_file(docx: str) -> str:
@@ -1061,10 +1071,11 @@ COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-# a run's answers, and the review's revisions, undos and added pieces
+# a run's answers, and the review's revisions, undos and added (and removed) pieces
 RUN_POSTS = frozenset(
-    {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add"}
-)
+    {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add",
+     "/api/review/remove"}
+)  # fmt: skip
 SET_UP_POSTS = (
     frozenset(
         {
@@ -1470,6 +1481,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._undo(body))
         elif path == "/api/review/add":
             self._json({"run": self._add_piece(body)}, HTTPStatus.ACCEPTED)
+        elif path == "/api/review/remove":
+            self._json(self._remove_piece(body))
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
@@ -2115,7 +2128,8 @@ class Handler(BaseHTTPRequestHandler):
         """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
         that writes a piece the job's packet lacks, because the person found the application
         form asks for it too. details: what the form asks for it (optional), or for the essay
-        answers the questions themselves (needed)."""
+        answers the questions themselves (needed), drafted after the answers already there when
+        the packet has them. Refused while a run is queued for or working on the packet."""
         job_id = body.get("id") if isinstance(body, dict) else None
         piece = body.get("piece") if isinstance(body, dict) else None
         details = body.get("details", "") if isinstance(body, dict) else None
@@ -2139,7 +2153,7 @@ class Handler(BaseHTTPRequestHandler):
         self._need_ai("Adding to your documents")
         row, folder = self._packet(job_id)
         label = apply.REVISABLE[piece]
-        if (folder / apply.piece_file(folder, piece)).exists():
+        if piece != "answers" and (folder / apply.piece_file(folder, piece)).exists():
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
             )
@@ -2150,6 +2164,7 @@ class Handler(BaseHTTPRequestHandler):
                 "its essays",
             )
         ws = self._ws()
+        self._not_working(job_id)
         flags = ws.apply_args if ws.revise_args is None else ws.revise_args
         # --request=: details that start with "-" are still the details, not a flag
         asks = [f"--request={details}"] if details else []
@@ -2173,16 +2188,42 @@ class Handler(BaseHTTPRequestHandler):
             )
         row, _ = self._packet(job_id)
         ws = self._ws()
-        if job_id in ws.runs.active_ids():
-            raise _Refused(
-                HTTPStatus.CONFLICT,
-                f"a run is working on #{job_id}'s packet: try again once it's done",
-            )
+        self._not_working(job_id)
         out = apply.undo(row, piece, applications=ws.applications)
         if out.status != "undone":
             logging.getLogger(__name__).warning("undo of #%s %s: %s", job_id, piece, out.message)
             raise _Refused(HTTPStatus.CONFLICT, redact.paths(out.message))
         return {"undone": piece, "flags": [redact.paths(f) for f in out.flags]}
+
+    def _remove_piece(self, body) -> dict:
+        """POST /api/review/remove {"id", "piece": resume|letter|answers}: delete that piece of
+        the job's packet, one the review added (apply.was_added), on the spot (no run and no
+        AI): {"removed": piece, "flags"}. Refused while a run is queued for or working on the
+        packet, as undo is."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        if not _is_id(job_id) or piece not in apply.REVISABLE:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers"}',
+            )
+        row, _ = self._packet(job_id)
+        ws = self._ws()
+        self._not_working(job_id)
+        out = apply.remove(row, piece, applications=ws.applications)
+        if out.status != "removed":
+            logging.getLogger(__name__).warning("removing #%s %s: %s", job_id, piece, out.message)
+            raise _Refused(HTTPStatus.CONFLICT, redact.paths(out.message))
+        return {"removed": piece, "flags": [redact.paths(f) for f in out.flags]}
+
+    def _not_working(self, job_id: int) -> None:
+        """Refuse (409) while a run is queued for or working on the job's packet, which would
+        build on the version a change on the spot replaces."""
+        if job_id in self._ws().runs.active_ids():
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                f"a run is working on #{job_id}'s packet: try again once it's done",
+            )
 
     def _open(self, body) -> dict:
         """What the person's own browser opens for a job: its apply page (a web link only) and

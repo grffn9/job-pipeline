@@ -152,6 +152,7 @@ uv run job-pipeline list --max-per-company 3   # only each company's best 3
 uv run job-pipeline list --order yours         # in the order you dragged them into in the ui
 uv run job-pipeline update 12 --status applied --network "Jane (alum)"   # submitted: today
 uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; Remote"   # correct what a scan got wrong
+uv run job-pipeline update 12 --unmark pay,locations   # let scans update fields you corrected again
 uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
 uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
@@ -167,6 +168,7 @@ uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
+uv run job-pipeline revise 12 answers --add --request "Why now?"   # draft more essay questions after the answers
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
 uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
@@ -307,6 +309,13 @@ fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workp
 each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
 the same error and saves nothing, even from other flags in the same command.
 
+`--unmark FIELD` is the table's **Let scans update this again**: it clears the corrected mark
+from the fields you name (repeat it, or separate them with commas, as in `--unmark pay,title`)
+so the next scan can fill or merge them again; their values stay until one does. It can go with
+other flags in one command, though not with a flag that sets the same field, and a name it can't
+un-mark (such as `notes` or `status`, which scans never change) prints the fields it can and
+saves nothing.
+
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds them in one
 run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
 one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
@@ -334,8 +343,14 @@ only a resume), **Found another application requirement?** in the review has the
 pick the cover letter (optionally saying what the form asks of it), the essay answers (paste the
 form's questions, one per line, or with each one's help text under it and a blank line between
 them) or the resume, and the review shows it once it's written and checked as a build would
-(`job-pipeline revise <id> letter --add`). Essays are never drafted for a posting with a rule on
-applicants using AI. **Download for submission** downloads the pieces in one zip, and each piece
+(`job-pipeline revise <id> letter --add`). A piece added by mistake shows **Remove this cover
+letter** (or resume, or essay answers): it asks first, deletes that piece with any changes made to
+it, and notes the removal in notes.md; a piece the build wrote never offers it. When the packet
+already has essay answers and the form asks more, pick **More essay questions** and paste them:
+the AI drafts them after the answers already there, which stay as they were, with each new one's
+length against its limit (`job-pipeline revise <id> answers --add --request "..."`), and **Undo
+last change** takes them back off. Neither works while a run is working on the packet. Essays are
+never drafted for a posting with a rule on applicants using AI. **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
 the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
@@ -663,7 +678,7 @@ spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder
 missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
 one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
 and the run says which file it used. A prompt can name others it draws on in its frontmatter
-(`uses:`, each with the arguments to fill it in with, as `profile-resume` uses `resume-bullets`):
+(`uses:`, each with the arguments to fill it in with, as `tailor-resume` and `profile-resume` use `resume-bullets` for each entry's bullets):
 the agent can't reach a prompt library, so each is found the same way and added after the
 prompt, and the prompt it is added to wins where the two differ. `uv run job-pipeline
 check-prompts` compares each bundled prompt with the same-named one in your prompts folder (or
