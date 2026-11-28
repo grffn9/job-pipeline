@@ -92,6 +92,20 @@ def no_real_exporters(monkeypatch):
     monkeypatch.setattr(pages, "EXPORTERS", {})
 
 
+BROWSER_TIMEOUT = 180  # seconds one browser test may take, setup and teardown included
+BROWSER_FIXTURES = {"browser", "page"}
+
+
+def pytest_collection_modifyitems(items):
+    """Give each browser test a time limit (pytest-timeout), so a Playwright action or wait
+    that never returns, as a native drag in headless Chrome on macOS did, fails that test
+    instead of hanging the suite. Playwright's own timeouts don't cover a wedged browser. On
+    Windows, which has no SIGALRM, the limit ends the run with each thread's stack instead."""
+    for item in items:
+        if BROWSER_FIXTURES & set(item.fixturenames) and not item.get_closest_marker("timeout"):
+            item.add_marker(pytest.mark.timeout(BROWSER_TIMEOUT))
+
+
 TRACE_DIR = Path(__file__).resolve().parent.parent / "test-traces"
 
 
