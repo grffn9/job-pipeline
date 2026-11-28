@@ -1488,6 +1488,20 @@ def test_your_own_resume_folder_keeps_the_tailor_resume_prompt(env):
     assert "tailor-resume (bundled" in notes_of(env)
 
 
+def test_a_resume_folder_build_writes_its_bullets_with_the_resume_bullets_prompt(env):
+    # both build paths craft bullets the same way: tailor-resume uses resume-bullets too
+    out, runner = env.build()
+    assert out.status == "built", out.message
+    body, rest = runner.prompts[0].split(f"\n\n{BULLETS_SECTION}\n\n", 1)
+    assert body == bundled_prompt("tailor-resume")
+    bullets, note = rest.split("\n</resume-bullets_prompt>\n\n", 1)
+    assert "<notes>\nEach experience you chose" in bullets and "experiences.md" in bullets
+    assert "<job_description>\njob_description.md" in bullets
+    assert note.startswith("## job-pipeline")  # the run note still comes last
+    assert "tailor-resume (bundled" in notes_of(env)
+    assert "+ resume-bullets (bundled" in notes_of(env)
+
+
 def test_a_resume_prompt_you_set_is_used_for_survey_packets_too(env):
     prompts_dir = env.tmp / "prompts"
     prompts_dir.mkdir()

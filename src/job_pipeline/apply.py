@@ -1825,7 +1825,7 @@ class _Job:
         The agent gets "\\n" line endings on every OS, in either mode, whatever the prompt
         file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
-        # with the prompts it uses (resume-bullets, for profile-resume) after it, since the
+        # with the prompts it uses (resume-bullets, for both resume prompts) after it, since the
         # agent is locked down and can't fetch them from the prompt library itself
         composed, drawn_on = prompts.compose(found, {"name": self.name}, self.prompts_dir)
         self.used.append(" + ".join(_prompt_label(p) for p in (found, *drawn_on)))
