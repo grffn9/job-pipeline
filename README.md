@@ -823,8 +823,10 @@ limits back it up:
   `JOB_PIPELINE_RUNS`, `JOB_PIPELINE_PREFS`, `JOB_PIPELINE_APPLICANT`, else `jobs.db`, `runs/`,
   `prefs.yaml` and `applicant.yaml`, plus any `--db` or `--prefs` given; a ui account's run is
   kept from both its own and the server's): of those it reads only the packet it is building.
-  `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. If it can't start, the
-  run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
+  `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. On Linux bubblewrap can only
+  hide a file that exists when the run starts, so one of those files first written during the
+  run (a database journal, say) stays readable, while a new file inside a denied folder stays
+  hidden. If it can't start, the run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
   says why. The container runs it too, under the repo's own seccomp profile
   ([docs/DEPLOY.md](docs/DEPLOY.md)). LibreOffice can't start inside it, which is one reason
   the one-page check runs outside the agent.
