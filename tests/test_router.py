@@ -265,6 +265,48 @@ def test_openrouter_searches_the_web_through_its_web_plugin_and_keeps_no_data(mo
     assert "plugins" not in sent[1]["body"]
 
 
+def test_a_reply_that_says_what_it_cost_is_billed_that(monkeypatch):
+    # OpenRouter puts what it billed in every reply's usage.cost (its usage accounting docs,
+    # 2026-11): web searches included, at whichever engine ran. That beats the price table.
+    monkeypatch.setenv("T_KEY", "or-secret")
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "cost": 0.0123}
+    fake_urlopen(monkeypatch, {"choices": [{"message": {"content": "[1]"}}], "usage": usage})
+    b = spec("openai", base_url="https://openrouter.ai/api/v1", web=True,
+             price_input=2, price_output=10, price_search=0.01)  # fmt: skip
+    out = ai_adapters.run_openai(b, "p", web=True)
+    assert out.usd == 0.0123 and b.cost(out) == 0.0123
+
+
+def test_a_reply_without_a_cost_is_priced_from_the_table(monkeypatch):
+    monkeypatch.setenv("T_KEY", "k")
+    for usage in ({}, {"cost": None}, {"cost": "lots"}, {"cost": -1}, {"cost": True}):
+        reply = {"choices": [{"message": {"content": "[1]"}}],
+                 "usage": {"prompt_tokens": 1000, "completion_tokens": 100} | usage}  # fmt: skip
+        fake_urlopen(monkeypatch, reply)
+        b = spec("openai", base_url="https://h/v1", price_input=2, price_output=10)
+        out = ai_adapters.run_openai(b, "p", web=False)
+        assert out.usd is None and b.cost(out) == pytest.approx(0.003), usage
+
+
+# OpenRouter's listed per-search price for each model's native web search (its /api/v1/models
+# pricing.web_search, read 2026-11-28): its web plugin uses the provider's own search for
+# Anthropic and Google models, not Exa's per-result price.
+OPENROUTER_SEARCH_PRICES = {
+    "anthropic/claude-sonnet-5.5": 0.01,
+    "anthropic/claude-haiku-5.5": 0.01,
+    "google/gemini-3.8-flash": 0.014,
+}
+
+
+def test_openrouter_models_are_priced_at_its_listed_web_search_price():
+    on_openrouter = {
+        b.model: b.price_search
+        for b in router.load_config().backends
+        if b.account == "openrouter" and b.adapter == "openai"
+    }
+    assert on_openrouter == OPENROUTER_SEARCH_PRICES
+
+
 def test_http_errors_say_what_happened_without_the_key(monkeypatch):
     monkeypatch.setenv("T_KEY", "o-secret")
     body = json.dumps({"error": {"message": "quota exceeded"}}).encode()
