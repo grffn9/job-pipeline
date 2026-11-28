@@ -972,6 +972,14 @@ def test_apply_needs_ids_or_top_and_refuses_unknown_ids(applying, capsys):
         assert {r["status"] for r in db.list()} == {"new"}
 
 
+def test_apply_refuses_a_removed_job_and_builds_nothing(applying, capsys):
+    with JobDB(applying.db) as db:
+        db.remove(2, "2026-11-20")
+    assert run_apply(applying, "1", "2") == 1
+    assert "error: #2 was removed: restore it first" in capsys.readouterr().out
+    assert applying.built == []
+
+
 def test_apply_with_progress_reports_each_jobs_result_into_that_folder(applying):
     from job_pipeline import apply, progress
 
