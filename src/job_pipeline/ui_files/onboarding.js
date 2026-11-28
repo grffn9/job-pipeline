@@ -12,7 +12,10 @@
   const COMMUTE_POLL = 3000;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
-  const AUTOCOMPLETE = { name: "name", url: "url", email: "email", state: "address-level1", zip: "postal-code" };
+  const LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"; // GET it; POST .../remove discards it
+  const LETTER_DRAFT_NAME = "cover_letter.docx"; // onboarding.LETTER_DRAFT
+  const DRAFTED = "Skipped: every letter follows the style drafted for you";
+  const AUTOCOMPLETE ={ name: "name", url: "url", email: "email", state: "address-level1", zip: "postal-code" };
 
   const survey = {
     steps: [],
@@ -37,7 +40,14 @@
     commute: null, // the commute tiers around the saved home: {state, home, sizes, error}
     commuteBox: null,
     commuteTimer: null,
+    draftError: "", // why discarding the drafted cover letter style failed
   };
+
+  // Whether step is the skipped cover letter an earlier build drafted a style for: skipping it
+  // again keeps that style (the summary's button discards it).
+  const keepsDraft = (step) =>
+    step.id === "cover_letter" && survey.letterDrafted && survey.answers.cover_letter === null;
+  const skipLabel = (step) => (keepsDraft(step) ? "Skip: keep the drafted style" : step.skip_label || "Skip");
 
   // --- talking to the server ---
 
@@ -710,7 +720,7 @@
         now === null
           ? el("p", {
               class: "survey-note",
-              text: `Skipped: we'll use a standard style. Upload a ${step.id === "resume" ? "resume" : "letter"} here to copy its style instead.`,
+              text: `${keepsDraft(step) ? `${DRAFTED} (${LETTER_DRAFT_NAME})` : "Skipped: we'll use a standard style"}. Upload a ${step.id === "resume" ? "resume" : "letter"} here to copy its style instead.`,
             })
           : null,
         zone,
@@ -1383,6 +1393,32 @@
   const optionLabel = (step, x) => (step.options.find((o) => o.value === x) || { label: x }).label;
   const selectedCompanies = () => (survey.answers.companies || []).filter((c) => c.selected);
 
+  // The cover letter style an earlier build drafted for a skipped letter, which every letter
+  // follows: a download of it, and a button that discards it so letters use the standard style.
+  function letterDraftView() {
+    return el(
+      "span",
+      { class: "summary-file" },
+      el("span", { class: "summary-empty", text: DRAFTED }),
+      el("a", { href: LETTER_DRAFT_PATH, download: LETTER_DRAFT_NAME, text: `Download ${LETTER_DRAFT_NAME}` }),
+      el("button", { type: "button", class: "link", text: "Use a standard style instead", onclick: dropLetterDraft }),
+      survey.draftError ? el("span", { class: "survey-warn", role: "alert", text: survey.draftError }) : null,
+    );
+  }
+
+  async function dropLetterDraft() {
+    if (survey.busy) return;
+    survey.busy = true;
+    survey.draftError = "";
+    try {
+      applyView(await api(`${LETTER_DRAFT_PATH}/remove`, {}));
+    } catch (e) {
+      survey.draftError = `Couldn't discard the drafted style: ${e.message}`;
+    }
+    survey.busy = false;
+    render("#edit-cover_letter");
+  }
+
   // One answer drawn for the summary: tags for picks, a numbered list for a ranking, label and
   // value pairs for a form, the file for an upload. Answer values are only ever set as text.
   function answerView(step) {
@@ -1417,11 +1453,7 @@
             el("span", { class: "muted", text: bytes(v.size) }),
           );
         }
-        return quiet(
-          step.id === "cover_letter" && survey.letterDrafted
-            ? "Skipped: a standard style was drafted for you (cover_letter.docx) and used for every letter"
-            : "Skipped: we'll use a standard style",
-        );
+        return keepsDraft(step) ? letterDraftView() : quiet("Skipped: we'll use a standard style");
       case "experiences": {
         const list = (Array.isArray(v) ? v : []).filter((x) => x && typeof x === "object" && x.title);
         if (!list.length) return quiet("None added");
@@ -1525,7 +1557,7 @@
     survey.labelId = "survey-edit-q";
     survey.screen = SCREENS[step.kind](step, survey.answers[step.id]);
     const skip = step.optional
-      ? el("button", { type: "button", class: "link", text: step.skip_label || "Skip", onclick: skipStep })
+      ? el("button", { type: "button", class: "link", text: skipLabel(step), onclick: skipStep })
       : null;
     return el(
       "form",
@@ -1734,7 +1766,7 @@
       onclick: () => go(i - 1),
     });
     const skip = step.optional
-      ? el("button", { type: "button", class: "link", text: step.skip_label || "Skip", onclick: skipStep })
+      ? el("button", { type: "button", class: "link", text: skipLabel(step), onclick: skipStep })
       : null;
     const next = el("button", {
       type: "submit",

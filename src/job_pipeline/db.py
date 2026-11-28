@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -17,7 +17,7 @@ from pathlib import Path
 from . import culture, edits, stability
 from .comp import Pay
 from .dedup import group_key
-from .models import CATEGORIES, Job
+from .models import Job, category_priority
 
 SCHEMA_VERSION = 15
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
@@ -806,18 +806,35 @@ class JobDB:
         its place in your order, while its row stays as the record that you removed it, so a
         scan that finds it again leaves it out (add). today (YYYY-MM-DD) is kept as when;
         removing it again keeps the first date. JobNotFound if there is no such job."""
+        self.remove_jobs([job_id], today)
+
+    def remove_jobs(self, job_ids: Iterable[int], today: str) -> None:
+        """Remove several jobs (see remove) in one write: one that isn't there (JobNotFound)
+        changes nothing."""
+        ids = list(dict.fromkeys(job_ids))
         with self.write():
-            self.get(job_id)
-            self.conn.execute(
+            for job_id in ids:
+                self.get(job_id)
+            self.conn.executemany(
                 "UPDATE jobs SET removed = ?, position = 0 WHERE id = ? AND removed = ''",
-                (today, job_id),
+                [(today, job_id) for job_id in ids],
             )
 
     def restore(self, job_id: int) -> None:
         """Put a removed job back as it was (unplaced in your order). JobNotFound if there is
         no such job."""
+        self.restore_jobs([job_id])
+
+    def restore_jobs(self, job_ids: Iterable[int]) -> None:
+        """Put several removed jobs back (see restore) in one write: one that isn't there
+        (JobNotFound) changes nothing."""
+        ids = list(dict.fromkeys(job_ids))
         with self.write():
-            self.set_fields(job_id, removed="")
+            for job_id in ids:
+                self.get(job_id)
+            self.conn.executemany(
+                "UPDATE jobs SET removed = '' WHERE id = ?", [(job_id,) for job_id in ids]
+            )
 
     def set_ai_rule(self, job_id: int, rule: str) -> None:
         """Record the rule on applicants using AI that apply found in one job's posting, on one
@@ -867,9 +884,11 @@ class JobDB:
         category: str | None = None,
         status: str | None = None,
         removed: bool = False,
+        titles: Sequence[str] = (),
     ) -> list[dict]:
-        """Jobs FDE-first (category priority), then by company and title: the ones you haven't
-        removed, or with removed=True only the ones you have.
+        """Jobs by category priority (models.category_priority: the setup survey's job titles
+        in their order when titles are given, then FDE first), then by company and title: the
+        ones you haven't removed, or with removed=True only the ones you have.
 
         company and category match case-insensitively anywhere in the value; status exactly.
         """
@@ -883,7 +902,7 @@ class JobDB:
             rows = [r for r in rows if r["status"] == status]
         rows.sort(
             key=lambda r: (
-                CATEGORIES.get(r["category"], len(CATEGORIES)),
+                category_priority(r["category"], titles),
                 r["company_key"],
                 r["title_key"],
                 r["id"],
