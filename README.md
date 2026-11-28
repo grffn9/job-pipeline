@@ -402,8 +402,15 @@ own account's queue and show as queued. A build waiting for the person's answers
 questions doesn't count: it gives its slot back meanwhile and, once answered, waits its turn
 for one again ("Waiting for a free slot"). `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
 application packets each account may start building per day; past it the page says how many
-are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
-(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
+are left. A list gives some accounts caps of their own: `10,friend@example.com=3` caps everyone
+at 10 and friend@example.com at 3 (`friend@example.com=3` alone caps only that account, and `=0`
+turns Apply off for one). A value that isn't a cap list stops `job-pipeline ui` at start. Each
+run's start and end, account, jobs and exit code are appended to the usage ledger
+(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend. `job-pipeline usage` reads them back: each
+account's apply runs, packets, revisions and scans today and over the last 7 and 30 days, then
+the runs that failed (a non-zero exit code, or none) and those with no end recorded. Once the
+ledger passes 2 MB, entries older than 31 days are dropped, run entries included, so the report
+reaches back about a month.
 
 With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
 instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
