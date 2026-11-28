@@ -3552,27 +3552,40 @@ def test_an_account_with_jobs_has_data_to_download(site):
 
 
 @pytest.fixture
-def temp_dir(tmp_path, monkeypatch):
-    """An empty folder the server's temporary files go to."""
+def temp_files(tmp_path, monkeypatch):
+    """The name of each temporary file the server makes for an answer, in a folder of their
+    own: a path on Windows, where the file is named; on macOS and Linux it never has one."""
     import tempfile
 
     folder = tmp_path / "server-tmp"
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
-    return folder
+    made = []
+    real = tempfile.TemporaryFile
+
+    def tracked(*args, **kwargs):
+        file = real(*args, **kwargs)
+        made.append(file.name)
+        return file
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", tracked)
+    return made
 
 
-def left_after_cleanup(folder: Path, timeout: float = 10.0) -> list[Path]:
-    """What is still in folder once the server has had up to timeout seconds to empty it. Its
-    thread removes an answer's temporary file only after the reply has gone (on Windows the
-    file is named, so the client can see it until then), so one check right away can be early."""
+def left_after_cleanup(made: list, timeout: float = 30.0) -> list[Path]:
+    """Which of the server's temporary files are still there once it has had up to timeout
+    seconds to remove them. Its thread removes an answer's file only after the reply has gone,
+    and on a busy Windows machine a virus scan can hold a closed file a while, so one check
+    right away can be early. Only the answer's own files count: a thread an earlier test left
+    may still be making temporary files of its own in the folder."""
+    named = [Path(name) for name in made if isinstance(name, str)]
     deadline = time.monotonic() + timeout
-    while any(folder.iterdir()) and time.monotonic() < deadline:
+    while any(p.exists() for p in named) and time.monotonic() < deadline:
         time.sleep(0.01)
-    return list(folder.iterdir())
+    return [p for p in named if p.exists()]
 
 
-def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir, monkeypatch):
+def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_files, monkeypatch):
     import shutil
 
     streamed = []
@@ -3585,17 +3598,18 @@ def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_dir
 
     monkeypatch.setattr(shutil, "copyfileobj", copy)
     (site.applications / "4_Acme_AI" / "notes.md").write_text("review", encoding="utf-8")
-    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=30)
     conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
     resp = conn.getresponse()
     body = resp.read()
     conn.close()
     assert resp.status == 200 and streamed == [0]
     assert int(resp.getheader("Content-Length")) == len(body) > 0
-    assert left_after_cleanup(temp_dir) == []
+    assert len(temp_files) == 1  # the zip was built in one
+    assert left_after_cleanup(temp_files) == []
 
 
-def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_dir, monkeypatch):
+def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_files, monkeypatch):
     import shutil
 
     calls = []
@@ -3617,7 +3631,8 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
     while not (calls and calls[0].closed) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert calls and calls[0].closed
-    assert left_after_cleanup(temp_dir) == []
+    assert len(temp_files) == 1
+    assert left_after_cleanup(temp_files) == []
     assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
 
 
@@ -5790,7 +5805,10 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
     assert shown_tabs(page) == ["tab-setup"]  # the survey isn't done: the first stop
     set_up_profile(new_site)
     page = open_page(browser, new_site)
+    # Jobs shows as soon as the profile is known to be set up, before its jobs have loaded:
+    # wait for the table's note, which is only drawn once they have.
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
+    page.wait_for_selector("#grid tbody td.empty")
     note = page.inner_text("#grid tbody")
     assert "No jobs yet" in note and "Companies tab" in note
     assert "job-pipeline" not in note  # a user-facing page: no commands to run
@@ -6619,8 +6637,11 @@ def test_a_note_typed_on_a_company_is_still_there_after_a_reload(site, browser):
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     page.click("#tab-btn-companies")
-    page.wait_for_selector(box)
-    assert page.input_value(box) == note
+    # Waited for, not read once: on a busy machine the box can be read before the list it
+    # was drawn from is the one the server gave after the save. A lost note still times out.
+    page.wait_for_function(
+        "([box, note]) => document.querySelector(box)?.value === note", arg=[box, note]
+    )
     assert page.input_value("#company-list textarea[aria-label='Notes on Zeta']") == ""
 
 

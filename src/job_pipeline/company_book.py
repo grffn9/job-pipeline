@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .db import norm
-from .onboarding import TEXT_LIMIT, OnboardingError, SurveyError, _write_atomic
+from .onboarding import TEXT_LIMIT, OnboardingError, SurveyError, _patiently, _write_atomic
 
 BOOK_FILE = "companies.json"
 VERSION = 1
@@ -41,7 +41,7 @@ class CompanyBook:
         if not self.path.exists():
             return {}
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(_patiently(lambda: self.path.read_text(encoding="utf-8")))
         except ValueError as e:
             raise OnboardingError(f"{BOOK_FILE} can't be read: {e}") from None
         companies = data.get("companies") if isinstance(data, dict) else None

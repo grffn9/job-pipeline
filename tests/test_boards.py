@@ -319,15 +319,65 @@ def test_accounts_finding_at_once_never_lose_or_repeat_an_entry(files):
     sources, companies = files
     find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
     names = [f"Company {n}" for n in range(12)] * 2
-    threads = [threading.Thread(target=find, args=(name,)) for name in names]
+    results = []
+    threads = [
+        threading.Thread(target=lambda name=name: results.append(find(name))) for name in names
+    ]
     for t in threads:
         t.start()
     for t in threads:
-        t.join(10)
+        t.join(60)  # a busy machine is slow; only a stuck save takes this long
+    assert not any(t.is_alive() for t in threads)
+    assert [r["state"] for r in results] == ["done"] * len(names), results
     saved = load_sources(sources)
     assert sorted(n for n in saved if n.startswith("Company")) == sorted(set(names))
     listed = [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
     assert sorted(n for n in listed if n.startswith("Company")) == sorted(set(names))
+
+
+def test_a_save_waits_out_a_reader_that_has_the_file_open(files):
+    # Another account (or a scan) reading sources.yaml holds it open; on Windows that refuses
+    # replacing the file until the reader closes it, which must not lose the board found.
+    sources, companies = files
+    find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
+    with sources.open(encoding="utf-8"), companies.open(encoding="utf-8"):
+        results = []
+        saving = threading.Thread(target=lambda: results.append(find("Globex")))
+        saving.start()
+        saving.join(0.3)  # the save is under way while both files are held open
+    saving.join(10)
+    assert results and results[0]["state"] == "done", results
+    assert "Globex" in load_sources(sources)
+    assert "Globex" in [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
+
+
+def test_a_read_windows_refuses_while_the_file_is_replaced_is_tried_again(files, monkeypatch):
+    # On Windows, opening a file another account's save is replacing that moment is refused.
+    refused, real = [], boards.load_sources
+
+    def busy_once(path):
+        if not refused:
+            refused.append(path)
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(boards, "load_sources", busy_once)
+    result = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))("Globex")
+    assert refused and result["state"] == "done"
+    assert "Globex" in real(files[0])
+
+
+def test_a_file_windows_keeps_refusing_is_reported_not_waited_on_for_good(files, monkeypatch):
+    monkeypatch.setattr(boards.onboarding, "BUSY_WAIT", 0.1)
+
+    def refuse(*a, **kw):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(boards.os, "replace", refuse)
+    result = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))("Globex")
+    assert result["state"] == "failed" and "couldn't save it" in result["message"]
+    assert unchanged(files)
+    assert sorted(p.name for p in files[0].parent.iterdir()) == ["companies.md", "sources.yaml"]
 
 
 def test_the_settings_the_agent_is_told_about_are_the_readable_boards():
