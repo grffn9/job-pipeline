@@ -55,6 +55,8 @@ const state = {
   opened: false, // Jobs and its runs have been loaded and their polls started (openJobs)
   hasData: false, // the account has something for Download my data (the jobs view's has_data)
   hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
+  removedCount: 0, // jobs the person removed (of the companies shown), which Removed jobs lists
+  removedList: null, // the Removed jobs dialog's jobs, as /api/jobs/removed gave them, while open
   companies: [], // the Companies tab's list, as the server gives it
   canRescan: true, // whether this server can rescan one company
   companyQuery: "",
@@ -169,7 +171,7 @@ function statusOptions() {
 
 // A modal dialog keeps the rest of the page inert, so an error raised while one is open is drawn
 // inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
-const DIALOGS = ["#add-job-dialog", "#questions-dialog", "#review-dialog"];
+const DIALOGS = ["#add-job-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog"];
 
 function showError(message) {
   $("#banner-text").textContent = message;
@@ -183,18 +185,35 @@ function returnBanner() {
 }
 
 // The toast is a popover, so it shows in the top layer over any open dialog. Showing it again
-// puts it back on top of whatever opened since (raiseToast).
+// puts it back on top of whatever opened since (raiseToast). action ({label, run}) gives it a
+// button, a removal's Undo, and keeps it up longer so there is time to press it.
 let toastTimer;
-function toast(message) {
+let toastAction = null; // what the toast's button does, while it shows one
+function toast(message, action) {
   const box = $("#toast");
-  box.textContent = message;
+  $("#toast-text").textContent = message;
+  const button = $("#toast-action");
+  toastAction = action ? action.run : null;
+  button.hidden = !action;
+  if (action) button.textContent = action.label;
   box.hidden = false;
   raiseToast();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    box.hidden = true;
-    if (typeof box.hidePopover === "function") box.hidePopover();
-  }, 4000);
+  toastTimer = setTimeout(hideToast, action ? 10000 : 4000);
+}
+
+function hideToast() {
+  const box = $("#toast");
+  box.hidden = true;
+  toastAction = null;
+  if (typeof box.hidePopover === "function") box.hidePopover();
+}
+
+function pressToast() {
+  const run = toastAction;
+  clearTimeout(toastTimer);
+  hideToast();
+  if (run) run();
 }
 
 function raiseToast() {
@@ -488,13 +507,15 @@ function keepEditor(open, [start, end]) {
   }
 }
 
+// Every row can be ticked: Apply to selected builds the ticked jobs that can be built, and
+// Remove selected removes them all.
 function selectAllBox() {
-  const selectable = state.visible.filter(canSelect);
+  const selectable = state.visible;
   const box = el("input", {
     type: "checkbox",
     id: "select-all",
-    "aria-label": "Select every new job shown",
-    title: "Select every new job shown",
+    "aria-label": "Select every job shown",
+    title: "Select every job shown",
     disabled: selectable.length === 0,
     checked: selectable.length > 0 && selectable.every((j) => state.selected.has(j.id)),
     onchange: (e) => {
@@ -524,6 +545,11 @@ function headerCell(col) {
       "data-key": col.key,
       draggable: "true",
       oncontextmenu: (e) => openColumnMenu(col.key, e),
+      // Chromium on macOS sends no contextmenu for these keys, so open the menu here; on
+      // the platforms that would, preventing the keydown stops that second open.
+      onkeydown: (e) => {
+        if (isMenuKey(e)) openColumnMenu(col.key, e);
+      },
       ondragstart: (e) => {
         state.dragging = col.key;
         th.classList.add("dragging");
@@ -617,7 +643,6 @@ function rowFor(job, i, cols) {
     type: "checkbox",
     "data-id": job.id,
     "aria-label": `Select #${job.id}`,
-    disabled: !canSelect(job),
     checked: state.selected.has(job.id),
     onchange: (e) => {
       if (e.target.checked) state.selected.add(job.id);
@@ -708,11 +733,21 @@ function actionsFor(job) {
   return out;
 }
 
+// A job you started on (moved its status on, or had its packet built) can go too, but its
+// confirm says what goes with it: it was the record of that application.
+function isStarted(job) {
+  return job.status !== "new" || Boolean(job.can_open);
+}
+
+// The jobs a confirm names, one per line, up to 12.
+function jobLines(jobs) {
+  const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
+  if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
+  return names.join("\n");
+}
+
 async function removeJob(job) {
-  // A job you started on (moved its status on, or had its packet built) can go too, but say
-  // what goes with it: it was the record of that application.
-  const started = job.status !== "new" || job.can_open;
-  const record = started
+  const record = isStarted(job)
     ? `
 
 You've marked it ${job.status}: it leaves the table with what you recorded on it ` +
@@ -723,17 +758,128 @@ You've marked it ${job.status}: it leaves the table with what you recorded on it
 
 It leaves your jobs, and a scan won't add it again.${record}`,
   );
-  if (!ok) return;
+  if (ok) await removeJobs([job]);
+}
+
+// Remove selected: the ticked jobs, after one confirm that names them.
+async function removeSelected() {
+  const jobs = state.jobs.filter((j) => state.selected.has(j.id));
+  if (jobs.length <= 1) {
+    if (jobs.length) await removeJob(jobs[0]);
+    return;
+  }
+  const started = jobs.filter(isStarted).length;
+  const record = started
+    ? `
+
+${started} of them you've started on: they leave the table with what you recorded on ` +
+      "them (their packets' files stay)."
+    : "";
+  const ok = window.confirm(
+    `Remove ${jobs.length} jobs?\n\n${jobLines(jobs)}\n\n` +
+      `They leave your jobs, and a scan won't add them again.${record}`,
+  );
+  if (ok) await removeJobs(jobs);
+}
+
+function jobRefs(ids) {
+  return ids.map((id) => `#${id}`).join(", ");
+}
+
+// Remove jobs in one request; the toast's Undo puts them back.
+async function removeJobs(jobs) {
+  const ids = jobs.map((j) => j.id);
+  const which = jobRefs(ids);
   try {
-    const data = await api("/api/jobs/remove", { id: job.id });
+    const data = await api("/api/jobs/remove", ids.length === 1 ? { id: ids[0] } : { ids });
     if (Array.isArray(data.jobs)) state.jobs = data.jobs;
-    else state.jobs = state.jobs.filter((j) => j.id !== job.id);
-    state.selected.delete(job.id);
-    toast(`Removed #${job.id}: a scan won't add it again`);
+    else state.jobs = state.jobs.filter((j) => !ids.includes(j.id));
+    state.removedCount = typeof data.removed === "number" ? data.removed : state.removedCount + ids.length;
+    ids.forEach((id) => state.selected.delete(id));
+    toast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, {
+      label: "Undo",
+      run: () => restoreJobs(ids),
+    });
   } catch (e) {
-    showError(`Couldn't remove #${job.id}: ${e.message}`);
+    showError(`Couldn't remove ${which}: ${e.message}`);
   }
   renderGrid();
+}
+
+// Put removed jobs back as they were: the toast's Undo, or Restore in the Removed jobs list.
+async function restoreJobs(ids) {
+  const which = jobRefs(ids);
+  try {
+    const data = await api("/api/jobs/restore", { ids });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    state.removedCount =
+      typeof data.removed === "number" ? data.removed : Math.max(0, state.removedCount - ids.length);
+    if (state.removedList) {
+      state.removedList = state.removedList.filter((j) => !ids.includes(j.id));
+      renderRemoved();
+    }
+    toast(`Put back ${which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
+  } catch (e) {
+    showError(`Couldn't put back ${which}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+// --- the Removed jobs list: the jobs you removed, to put any back ---
+
+async function openRemoved() {
+  const list = $("#removed-list");
+  state.removedList = null;
+  list.replaceChildren(el("li", { class: "muted", text: "Loading…" }));
+  openDialog($("#removed-dialog"));
+  try {
+    const data = await api("/api/jobs/removed");
+    state.removedList = Array.isArray(data.jobs) ? data.jobs : [];
+    state.removedCount = state.removedList.length;
+    renderRemoved();
+    renderStatus();
+  } catch (e) {
+    list.replaceChildren();
+    showError(`Couldn't load your removed jobs: ${e.message}`);
+  }
+}
+
+function renderRemoved() {
+  const list = $("#removed-list");
+  if (!state.removedList) return;
+  if (!state.removedList.length) {
+    list.replaceChildren(
+      el("li", { class: "muted", text: "You haven't removed any jobs. The ones you remove show here, to put back." }),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...state.removedList.map((j) => {
+      const name = `#${j.id} ${j.company} — ${j.title}`;
+      const url = String(j.url || "");
+      return el(
+        "li",
+        {},
+        el(
+          "span",
+          { class: "removed-name" },
+          WEB_LINK.test(url)
+            ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: name })
+            : el("span", { text: name }),
+          el("span", { class: "muted small", text: `${j.status} · removed ${j.removed}` }),
+        ),
+        el("button", {
+          type: "button",
+          class: "restore",
+          "data-id": j.id,
+          title: "Put it back on your table as it was",
+          "aria-label": `Restore #${j.id}`,
+          text: "Restore",
+          onclick: () => restoreJobs([j.id]),
+        }),
+      );
+    }),
+  );
 }
 
 function applyBlocked(job) {
@@ -1065,15 +1211,21 @@ function renderChips() {
 }
 
 function renderStatus() {
-  const picked = [...state.selected].filter((id) => state.jobs.some((j) => j.id === id && canSelect(j)));
+  const picked = [...state.selected].filter((id) => state.jobs.some((j) => j.id === id));
   state.selected = new Set(picked);
+  const buildable = buildableSelected();
   const button = $("#apply-selected");
-  button.disabled = picked.length === 0;
-  button.textContent = picked.length ? `Apply to ${plural(picked.length, "job")}` : "Apply to selected";
+  button.disabled = buildable.length === 0;
+  button.textContent = buildable.length ? `Apply to ${plural(buildable.length, "job")}` : "Apply to selected";
+  const remove = $("#remove-selected");
+  remove.disabled = picked.length === 0;
+  remove.textContent = picked.length ? `Remove ${plural(picked.length, "job")}` : "Remove selected";
+  const removed = $("#removed-jobs");
+  removed.hidden = state.removedCount === 0;
+  removed.textContent = `Removed jobs (${state.removedCount})`;
   const all = $("#select-all");
   if (all) {
-    const selectable = state.visible.filter(canSelect);
-    all.checked = selectable.length > 0 && selectable.every((j) => state.selected.has(j.id));
+    all.checked = state.visible.length > 0 && state.visible.every((j) => state.selected.has(j.id));
   }
   const hiddenCols = state.columns.length - state.shown.length;
   const yours = placed();
@@ -1094,6 +1246,11 @@ function renderStatus() {
 // them), and to show again the columns hidden before. Reset puts back every column in the
 // server's order.
 let columnMenuFor = null; // the key of the column whose menu is open
+
+// The keys that open a context menu from the keyboard: the menu key, or Shift+F10.
+function isMenuKey(e) {
+  return e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+}
 
 function columnsChanged() {
   return state.hidden.size > 0 || loadOrder().length > 0;
@@ -1134,6 +1291,9 @@ function wirePopupMenu(menu, close) {
       items[(moves[e.key] + items.length) % items.length].focus();
     }
   });
+  // A contextmenu that lands on the open menu (a platform that sends it on keyup, after
+  // focus has moved into the menu) must not bring up the browser's own menu over it.
+  menu.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("click", (e) => {
     if (!menu.contains(e.target)) close(false);
   });
@@ -1319,13 +1479,17 @@ function moveSelectedRow(step) {
 
 // --- actions ---
 
+// The ticked jobs Apply to selected builds: the ones that can be built now.
+function buildableSelected() {
+  return state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j));
+}
+
 async function applyTo(jobs) {
+  if (!jobs.length) return;
   const ids = jobs.map((j) => j.id);
-  const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
-  if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
   const ok = window.confirm(
     `Build ${ids.length === 1 ? "an application packet" : `${ids.length} application packets`} for:\n\n` +
-      `${names.join("\n")}\n\nThey're built in the background, one packet at a time, and each ` +
+      `${jobLines(jobs)}\n\nThey're built in the background, one packet at a time, and each ` +
       "row shows how its packet is going. Each takes minutes and uses your agent's plan. If the AI " +
       "has questions for you, the row asks you to answer them. You review and submit each one yourself.",
   );
@@ -1442,6 +1606,10 @@ function renderReview() {
   const link = $("#review-link");
   link.hidden = !data.url;
   if (data.url) link.setAttribute("href", data.url);
+  // The server opens only a web link; say so when it left the job's stored link out.
+  const skipped = $("#review-skipped");
+  skipped.hidden = !data.skipped;
+  skipped.textContent = data.skipped ? `This job's stored link isn't a web page, so it can't open: ${data.skipped}` : "";
   $("#review-checks").replaceChildren(...data.checks.map((c) => el("li", { text: c })));
   $("#review-checks-box").hidden = !data.checks.length;
   $("#review-tabs").replaceChildren(
@@ -1514,6 +1682,9 @@ function renderReview() {
   const zip = offerPdfs && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
   $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
   $("#review-undo").hidden = !(piece && piece.undo);
+  const remove = $("#review-remove");
+  remove.hidden = !(piece && piece.remove);
+  remove.textContent = piece ? `Remove this ${piece.label.toLowerCase()}` : "";
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
@@ -1523,6 +1694,8 @@ function renderReview() {
 
 // Found another application requirement?: the pieces the packet lacks, for the person to have
 // the AI write when the application form asks for one the build didn't know about.
+// For a packet with essay answers, "More essay questions" (more: true) drafts the ones pasted
+// after the answers already there.
 const ADD_DETAILS = {
   answers: {
     label: "Paste the form's essay questions",
@@ -1538,9 +1711,74 @@ function renderReviewAdd() {
   if (!addable.length) return;
   if (!addable.some((p) => p.piece === r.addPiece)) r.addPiece = addable[0].piece;
   const select = $("#review-add-piece");
-  select.replaceChildren(...addable.map((p) => el("option", { value: p.piece, text: p.label })));
+  select.replaceChildren(
+    ...addable.map((p) => {
+      const asked = formAsks(r, p.piece);
+      const text = asked ? `${p.label} (the form asks for it)` : p.label;
+      return el("option", { value: p.piece, text, "data-suggested": Boolean(asked) });
+    }),
+  );
   select.value = r.addPiece;
+  const check = $("#review-add-check");
+  check.textContent = r.checking ? "Checking the form…" : "Check the form again";
+  check.disabled = Boolean(r.checking) || state.active.has(r.id);
+  const found = $("#review-add-found");
+  const whys = addable.map((p) => formAsks(r, p.piece)).filter(Boolean).map((m) => `${m.why}.`);
+  found.textContent = r.formCheck ? [...whys, r.formCheck.message || ""].join(" ").trim() : "";
+  found.hidden = !found.textContent;
   renderAddDetails();
+}
+
+// Check the form again: the server reads the job's application form from its board (no agent,
+// nothing sent) and says which pieces it asks for that the packet lacks, each with what to send
+// for it filled in (the essay questions with their help text) for the person to check. What
+// they typed themselves is never replaced.
+function formAsks(r, piece) {
+  const missing = (r && r.formCheck && r.formCheck.missing) || [];
+  return missing.find((m) => m.piece === piece) || null;
+}
+
+function fillAddDetails(r) {
+  const box = $("#review-add-details");
+  if (box.value.trim() && box.value !== r.filled) return; // the person's own words stay
+  const asked = formAsks(r, r.addPiece);
+  box.value = asked ? asked.details || "" : "";
+  r.filled = box.value;
+}
+
+async function checkForm() {
+  const r = state.review;
+  if (!r || r.checking) return;
+  const error = $("#review-add-error");
+  error.hidden = true;
+  r.checking = true;
+  renderReviewAdd();
+  try {
+    const found = await api("/api/review/form", { id: r.id });
+    if (state.review !== r) return; // closed or another opened meanwhile
+    r.formCheck = found;
+    if (Array.isArray(found.addable)) r.data.addable = found.addable;
+    const box = $("#review-add-details");
+    const mine = box.value.trim() && box.value !== r.filled;
+    const first = (found.missing || []).find((m) => r.data.addable.some((p) => p.piece === m.piece));
+    if (first && !mine) r.addPiece = first.piece;
+    if (!r.data.addable.some((p) => p.piece === r.addPiece) && r.data.addable.length) {
+      r.addPiece = r.data.addable[0].piece;
+    }
+    fillAddDetails(r);
+  } catch (e) {
+    if (state.review !== r) return;
+    error.textContent = `Couldn't check the form: ${e.message}`;
+    error.hidden = false;
+  } finally {
+    r.checking = false;
+    if (state.review === r) renderReviewAdd();
+  }
+}
+
+// What the review calls a piece being added, in its messages.
+function addedWhat(piece) {
+  return piece.more ? "new essay questions" : piece.label.toLowerCase();
 }
 
 function renderAddDetails() {
@@ -1575,7 +1813,12 @@ async function addPiece(event) {
     await api("/api/review/add", { id: r.id, piece: piece.piece, details });
     r.adding = piece; // tellEnded says how it went and shows it once it's written
     $("#review-add-details").value = "";
-    toast(`The AI is writing your ${piece.label.toLowerCase()}: the review shows it once it's done`);
+    r.filled = "";
+    toast(
+      piece.more
+        ? "The AI is drafting your new essay questions: the review shows them once it's done"
+        : `The AI is writing your ${addedWhat(piece)}: the review shows it once it's done`,
+    );
     await refreshRuns();
     schedulePoll();
   } catch (e) {
@@ -1626,8 +1869,9 @@ function pdfNote(data, piece, pdf) {
 }
 
 // --- a Word document drawn as white pages, from the layout the server reads (docx_page.py) ---
-// Lines break where the browser breaks them, so it is close to Word, not exact. Every value
-// from the document is set as text or as a style property, never as markup.
+// Lines break where the browser breaks them, so it is close to Word, not exact; pages break
+// between those lines by Word's rules (planPages). Every value from the document is set as
+// text or as a style property, never as markup.
 
 const PX = 4 / 3; // CSS pixels in a point
 const pt = (n) => `${Number(n) || 0}pt`;
@@ -1791,31 +2035,173 @@ function newSheet(pages, page) {
   return body;
 }
 
-// The document's blocks laid onto sheets the size of its pages: a block that runs past the
-// bottom margin starts the next sheet, as does a page break. Then the sheets are scaled to fit.
+// The document's blocks laid onto sheets the size of its pages: each is drawn once on one long
+// sheet and measured, then planPages says which lines of it go on which sheet, and a block
+// split across sheets is drawn on each, clipped to its lines there (drawPiece), so its lines
+// break the same way on both. Then the sheets are scaled to fit.
 function drawPages(preview, layout) {
   const { page } = layout;
   const pages = el("div", { class: "doc-pages" });
   const frame = el("div", { class: "doc-frame" }, pages);
   preview.append(frame);
   const room = (page.height - page.top - page.bottom) * PX;
-  let body = newSheet(pages, page);
-  for (const block of layout.blocks) {
-    if (block.kind === "break") {
-      body = newSheet(pages, page);
-      continue;
-    }
+  const measuring = newSheet(pages, page);
+  const boxes = layout.blocks.map((block) => {
+    if (block.kind === "break") return null;
     const box = drawBlock(block);
-    body.append(box);
+    measuring.append(box);
     placeTabs(box, layout);
-    const measured = box.docText || box;
-    const bottom = (measured.offsetTop || 0) + (measured.offsetHeight || 0);
-    if (bottom > room + 1 && body.children.length > 1) {
-      body = newSheet(pages, page);
-      body.append(box); // moves it
+    return box;
+  });
+  const items = boxes.map((box, i) => (box ? measureBlock(box, layout.blocks[i]) : { kind: "break" }));
+  pages.replaceChildren();
+  const used = new Set();
+  for (const sheet of planPages(items, room)) {
+    const body = newSheet(pages, page);
+    for (const piece of sheet) {
+      const reuse = !used.has(piece.at);
+      used.add(piece.at);
+      drawPiece(body, reuse ? boxes[piece.at] : drawBlock(layout.blocks[piece.at]), piece, reuse ? null : layout);
     }
   }
   fitPages(frame);
+}
+
+// A drawn block's measure, in px from its top: its height, where its text ends (the space after
+// may run past the bottom margin, as in Word), its space before, the boundaries between its
+// lines (a table's, between its rows) and its paragraph's keep and widow flags.
+function measureBlock(box, block) {
+  const { top, height } = box.getBoundingClientRect();
+  const item = { height, bottom: height, before: 0, cuts: [] };
+  if (box.docText) {
+    const text = box.docText.getBoundingClientRect();
+    item.before = text.top - top;
+    item.bottom = text.bottom - top;
+    item.cuts = lineCuts(box.docText, top).filter((c) => c > item.before + 0.5 && c < item.bottom - 0.5);
+    for (const key of ["keep_next", "keep_lines", "widow"]) if (block[key]) item[key] = true;
+  } else if (box.tBodies && box.tBodies[0]) {
+    item.cuts = [...box.tBodies[0].rows].slice(1).map((row) => row.getBoundingClientRect().top - top);
+  }
+  return item;
+}
+
+// Where one line of a paragraph ends and the next begins, in px from origin: the line boxes are
+// the text's rectangles grouped by the line they sit on, and each boundary is halfway between
+// one line's bottom and the next one's top.
+function lineCuts(text, origin) {
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const mid = (r) => (r.top + r.bottom) / 2;
+  const lines = [];
+  for (const r of [...range.getClientRects()].filter((r) => r.height > 0).sort((a, b) => a.top - b.top)) {
+    const line = lines[lines.length - 1];
+    const same = line && ((mid(r) >= line.top && mid(r) <= line.bottom) || (mid(line) >= r.top && mid(line) <= r.bottom));
+    if (same) {
+      line.top = Math.min(line.top, r.top);
+      line.bottom = Math.max(line.bottom, r.bottom);
+    } else lines.push({ top: r.top, bottom: r.bottom });
+  }
+  const cuts = [];
+  for (let i = 1; i < lines.length; i++) cuts.push(Math.round(((lines[i - 1].bottom + lines[i].top) / 2 - origin) * 100) / 100);
+  return cuts;
+}
+
+// Which part of each measured block goes on which sheet, as Word breaks pages: a list of sheets,
+// each a list of pieces {at: the block's index, from, to: px from its top, to null for its end}.
+// A block goes on while its text ends inside the room left; one that doesn't is split at the
+// last line boundary that fits, unless it keeps its lines together; with widow control no line
+// is left alone at the top or bottom of a sheet; keep with next moves a paragraph (and those
+// kept with it) to the sheet the next block starts on; a sheet that begins where the last ran
+// out drops the space before of its first block. A rule is dropped where keeping it would need
+// more than a sheet. items: {kind: "break"} or {height, bottom, before, cuts, keep_next,
+// keep_lines, widow} (measureBlock).
+function planPages(items, room) {
+  const sheets = [[]];
+  let y = 0;
+  let natural = false; // whether this sheet began where the last ran out, not at a page break
+  const fits = (extent) => y + extent <= room + 1;
+  const sheet = () => sheets[sheets.length - 1];
+  const turn = () => {
+    sheets.push([]);
+    y = 0;
+    natural = true;
+  };
+  const start = (item) => (natural && !sheet().length ? item.before || 0 : 0);
+  // The least of a block that must go on the sheet it starts on: a line, two with widow
+  // control, all of it when its lines keep together.
+  const head = (item) => {
+    const n = item.cuts.length;
+    if (!n || item.keep_lines || (item.widow && n < 2)) return item.bottom;
+    return item.cuts[item.widow ? 1 : 0];
+  };
+  // How far a run of keep-with-next blocks from i reaches into the block after it, or null
+  // when nothing follows it to keep with (the end, or a page break).
+  const kept = (i) => {
+    let total = 0;
+    for (let j = i; j < items.length && items[j].kind !== "break"; j++) {
+      if (!items[j].keep_next) return total + head(items[j]);
+      total += items[j].height;
+    }
+    return null;
+  };
+  items.forEach((item, i) => {
+    if (item.kind === "break") {
+      sheets.push([]);
+      y = 0;
+      natural = false;
+      return;
+    }
+    const prev = items[i - 1];
+    if (item.keep_next && sheet().length && !(prev && prev.keep_next)) { // a run's first
+      const reach = kept(i);
+      if (reach !== null && !fits(reach) && reach - (item.before || 0) <= room + 1) turn();
+    }
+    let from = start(item);
+    for (;;) {
+      if (fits(item.bottom - from)) {
+        sheet().push({ at: i, from, to: null });
+        y += item.height - from;
+        return;
+      }
+      const empty = !sheet().length;
+      const left = item.cuts.filter((c) => c > from);
+      const fit = left.filter((c) => fits(c - from)).length;
+      let lines = item.keep_lines && !empty ? 0 : fit;
+      if (item.widow && left.length + 1 - lines === 1) lines -= 1;
+      if (item.widow && lines === 1) lines = 0;
+      if (lines <= 0 && !empty) {
+        turn();
+        from = from || start(item);
+        continue;
+      }
+      if (lines <= 0 && !left.length) {
+        sheet().push({ at: i, from, to: null }); // taller than a sheet with no line to split at
+        y += item.height - from;
+        return;
+      }
+      // on a sheet of its own it takes what fits, at least a line, whatever the rules say
+      const to = left[(lines > 0 ? lines : Math.max(fit, 1)) - 1];
+      sheet().push({ at: i, from, to });
+      turn();
+      from = to;
+    }
+  });
+  return sheets;
+}
+
+// One piece of a block on a sheet: the block whole, or clipped to the part between from and to
+// (px from its top). layout: tabs to size again, for a block drawn anew for this piece.
+function drawPiece(body, box, piece, layout) {
+  if (!piece.from && piece.to === null) {
+    body.append(box);
+  } else {
+    const clip = el("div", { class: "doc-clip" });
+    if (piece.to !== null) clip.style.height = `${piece.to - piece.from}px`;
+    box.style.marginTop = `${-piece.from}px`;
+    clip.append(box);
+    body.append(clip);
+  }
+  if (layout) placeTabs(box, layout);
 }
 
 // Scale the sheets down to the preview's width (never up), keeping their own proportions.
@@ -1851,10 +2237,12 @@ function renderReviewBusy() {
   $("#review-revise").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a);
   $("#review-undo").disabled = Boolean(a);
+  $("#review-remove").disabled = Boolean(a);
   $("#review-add-submit").disabled = Boolean(a) || !state.ai;
   $("#review-add-submit").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-add-piece").disabled = Boolean(a);
   $("#review-add-details").disabled = Boolean(a);
+  $("#review-add-check").disabled = Boolean(a) || Boolean(r.checking);
 }
 
 function closeReview() {
@@ -1905,6 +2293,28 @@ async function undoPiece() {
   } catch (e) {
     renderReviewBusy();
     error.textContent = `Couldn't undo that change: ${e.message}`;
+    error.hidden = false;
+  }
+}
+
+// Remove this piece: take out a piece added from the review (Found another application
+// requirement?), should it have been added by mistake. A piece the build wrote never offers it.
+async function removePiece() {
+  const r = state.review;
+  const piece = r && r.data.pieces.find((p) => p.piece === r.piece);
+  if (!piece || !piece.remove) return;
+  const what = piece.label.toLowerCase();
+  if (!window.confirm(`Remove the ${what} you added? It's deleted from this packet, with any changes made to it.`)) return;
+  const error = $("#review-error");
+  error.hidden = true;
+  r.done = null;
+  try {
+    await api("/api/review/remove", { id: r.id, piece: piece.piece });
+    r.done = `Removed your ${what}`;
+    await reloadReview();
+  } catch (e) {
+    renderReviewBusy();
+    error.textContent = `Couldn't remove it: ${e.message}`;
     error.hidden = false;
   }
 }
@@ -2015,6 +2425,7 @@ async function loadJobs() {
       ai: data.ai !== false,
       hasData: data.has_data === true,
       hiddenJobs: Number(data.hidden) || 0,
+      removedCount: Number(data.removed) || 0,
     });
     showDownload();
     $("#banner").hidden = true;
@@ -2112,9 +2523,9 @@ async function tellEnded(id, runId) {
     if (r && r.id === id && r.adding) {
       // A piece the form also asked for: say how it went, and show it once it's written.
       const added = r.adding;
-      const what = added.label.toLowerCase();
+      const what = addedWhat(added);
       r.adding = null;
-      r.done = made ? `Added your ${what}: the preview shows it` : null;
+      r.done = made ? `Added your ${what}: the preview shows ${added.more ? "them" : "it"}` : null;
       if (made) r.piece = added.piece;
       const error = $("#review-add-error");
       error.textContent = made ? "" : `Couldn't add your ${what}: ${why}`;
@@ -2570,13 +2981,16 @@ function wire() {
   $("#questions-dialog").addEventListener("close", () => (state.questions = null));
   $("#review-form").addEventListener("submit", revisePiece);
   $("#review-undo").addEventListener("click", undoPiece);
+  $("#review-remove").addEventListener("click", removePiece);
   $("#review-add-form").addEventListener("submit", addPiece);
   $("#review-add-piece").addEventListener("change", (e) => {
     if (!state.review) return;
     state.review.addPiece = e.target.value;
     $("#review-add-error").hidden = true;
+    fillAddDetails(state.review);
     renderAddDetails();
   });
+  $("#review-add-check").addEventListener("click", checkForm);
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
@@ -2589,9 +3003,12 @@ function wire() {
   $("#add-job-form").addEventListener("submit", addJob);
   $("#ai-key-form").addEventListener("submit", saveAiKey);
   $("#ai-key-remove").addEventListener("click", removeAiKey);
-  $("#apply-selected").addEventListener("click", () => {
-    applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
-  });
+  $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
+  $("#remove-selected").addEventListener("click", () => removeSelected());
+  $("#removed-jobs").addEventListener("click", () => openRemoved());
+  $("#removed-close").addEventListener("click", () => closeDialog($("#removed-dialog")));
+  $("#removed-dialog").addEventListener("close", () => (state.removedList = null));
+  $("#toast-action").addEventListener("click", pressToast);
   $("#order-reset").addEventListener("click", resetOrder);
   $("#cell-reset").addEventListener("click", () => {
     const cell = state.cell;
@@ -2634,7 +3051,7 @@ function wire() {
     } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);
-    } else if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && state.cell) {
+    } else if (isMenuKey(e) && state.cell) {
       openCellMenu(state.cell, cellElement(state.cell), e);
     }
   });
