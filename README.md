@@ -646,6 +646,13 @@ the draft's length counted against any word or character limit the question stat
 `--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
 defaults to today).
 
+A packet built before your name was known has its documents named after the packet
+(`3_Google_SoftwareEngineerII_Resume.docx`). Opening its review renames them after you, and
+`job-pipeline rename-documents [id ...]` does the same for every built packet (or the ones
+named) from the terminal, without running the agent. The versions the review's Undo keeps and
+the `.checked.json` record are renamed with them. A document open in Word, or a name another
+file in the packet already has, leaves that packet as it was and says why.
+
 When only the essay run fails (a timeout, an agent error, no answers saved), the resume and
 letter that passed their checks stay in the packet folder, and `job-pipeline apply <id>
 --essays-only` drafts just the answers for them, without running the resume and letter again.

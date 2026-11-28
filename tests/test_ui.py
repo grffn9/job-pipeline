@@ -2187,6 +2187,39 @@ def test_the_review_finds_documents_named_after_the_applicant(site):
     ]
 
 
+def test_opening_the_review_names_an_old_packets_documents_after_the_applicant(site):
+    folder = packet(site, answers=False)
+    site.ws.person = lambda: "Jane Doe"
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["file"]) for p in data["pieces"]] == [
+        ("resume", "Jane_Doe_Resume.docx"),
+        ("letter", "Jane_Doe_Cover_Letter.docx"),
+    ]
+    assert data["checks"][0] == "Jane_Doe_Cover_Letter.docx has blanks to fill: [why]"
+    assert not (folder / "4_Acme_AI_Resume.docx").exists()
+
+
+def test_a_review_whose_documents_cant_be_renamed_says_why_and_shows_them_as_they_are(site):
+    folder = packet(site, answers=False)
+    (folder / "~$Acme_AI_Resume.docx").write_text("Word lock", encoding="utf-8")
+    site.ws.person = lambda: "Jane Doe"
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["file"] for p in data["pieces"]] == [
+        "4_Acme_AI_Resume.docx",
+        "4_Acme_AI_Cover_Letter.docx",
+    ]
+    assert "named after the job" in data["checks"][0]
+    assert "4_Acme_AI_Resume.docx" in data["checks"][0] and "open in Word" in data["checks"][0]
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_a_review_with_no_applicant_name_keeps_the_documents_names(site):
+    packet(site, answers=False)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert data["pieces"][0]["file"] == "4_Acme_AI_Resume.docx"
+    assert len(data["checks"]) == 2
+
+
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
     packet(site, letter=False, answers=False)
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
@@ -3489,6 +3522,17 @@ def test_ui_serves_each_account_and_opens_the_page(served, capsys):
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
     assert "AI: test@example.com" in out
+
+
+def test_ui_names_each_accounts_documents_after_its_own_applicant(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    (folder_of(ME) / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\n", encoding="utf-8"
+    )
+    assert me.person() == "Jane Doe"
+    assert friend.person() == ""  # never another account's name
 
 
 def test_ui_gives_each_account_its_company_notes_and_rescans(served):

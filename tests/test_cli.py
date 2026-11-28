@@ -1065,6 +1065,60 @@ def adding(revising, monkeypatch):
     return revising
 
 
+@pytest.fixture
+def old_packets(tmp_path):
+    """make_db's two jobs, each with a packet built before the applicant's name was known."""
+    from test_apply_build import write_docx
+
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        for row in db.list():
+            name = f"{row['id']}_{row['company']}"
+            write_docx(cli.ROOT / "applications" / name / f"{name}_Resume.docx", ["Jane Doe"])
+            db.mark_ready(row["id"], name)
+    (cli.ROOT / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\n", encoding="utf-8"
+    )
+    return path
+
+
+def test_rename_documents_names_every_old_packets_documents_after_the_applicant(
+    old_packets, capsys
+):
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 0
+    out = capsys.readouterr().out
+    assert "#1 Acme — ML Engineer: Jane_Doe_Resume.docx" in out
+    assert "#2 Zeta — Forward Deployed Engineer: Jane_Doe_Resume.docx" in out
+    for name in ("1_Acme", "2_Zeta"):
+        assert (cli.ROOT / "applications" / name / "Jane_Doe_Resume.docx").is_file()
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 0
+    assert "already named after you" in capsys.readouterr().out
+
+
+def test_rename_documents_renames_only_the_jobs_named(old_packets, capsys):
+    assert cli.main(["rename-documents", "2", "--db", str(old_packets)]) == 0
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+    assert (cli.ROOT / "applications" / "2_Zeta" / "Jane_Doe_Resume.docx").is_file()
+    assert cli.main(["rename-documents", "999", "--db", str(old_packets)]) == 1
+    assert "No job with id 999" in capsys.readouterr().out
+
+
+def test_rename_documents_says_why_a_packet_was_left_as_it_was(old_packets, capsys):
+    (cli.ROOT / "applications" / "1_Acme" / "~$Acme_Resume.docx").write_text("lock")
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 1
+    out = capsys.readouterr().out
+    assert "✗ #1 Acme — ML Engineer" in out and "open in Word" in out
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+    assert (cli.ROOT / "applications" / "2_Zeta" / "Jane_Doe_Resume.docx").is_file()
+
+
+def test_rename_documents_needs_the_applicants_name(old_packets, capsys):
+    (cli.ROOT / "applicant.yaml").unlink()
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 2
+    assert "applicant.yaml" in capsys.readouterr().out
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+
+
 def test_revise_add_writes_a_piece_the_form_also_asks_for(adding, capsys):
     from job_pipeline import progress
 
