@@ -30,8 +30,8 @@
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
 // toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
-// also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
-// order shows).
+// also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
+// key: {id: {key: text}}) and `orderReset` (whether Back to rank order shows).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
 // right-clicks that column's header (the column menu opens), {columnItem: text} presses the
 // open column menu's item with that text, {columnKey: key} presses a key in the open column
@@ -597,10 +597,14 @@ async function main() {
   const menuItemsShown = [...columnMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const correctedCells = [];
+  const cells = {};
   for (const tr of body.children) {
     if (tr.dataset.id === undefined) continue;
+    const texts = (cells[tr.dataset.id] = {});
     for (const td of tr.children) {
       const cls = td.className.split(" ");
+      const key = cls.find((c) => c.startsWith("c-"));
+      if (key) texts[key.slice(2)] = [...td.walk()].map((n) => n.textContent).join("");
       if (!cls.includes("corrected")) continue;
       const colCls = cls.find((c) => c.startsWith("c-")) || "";
       correctedCells.push({ id: Number(tr.dataset.id), key: colCls.slice(2), title: td.attrs.title || "" });
@@ -643,6 +647,7 @@ async function main() {
       },
       cellReset: { shown: !cellReset.hidden, text: cellReset.textContent },
       correctedCells,
+      cells,
       cellRef: node("cell-ref").textContent,
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
