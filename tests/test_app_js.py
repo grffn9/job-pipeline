@@ -847,6 +847,120 @@ def test_the_add_waits_while_a_run_works_on_the_packet():
     assert shown["reviewAdd"]["disabled"] is True
 
 
+# --- taking out a piece added from the review, and more essay questions ---
+
+WITH_ANSWERS = {
+    **REVIEW,
+    "pieces": [
+        *REVIEW["pieces"],
+        {"piece": "answers", "label": "Essay answers", "file": "answers.md",
+         "text": "## 1. Why Acme?"},
+    ],
+    "addable": [{"piece": "answers", "label": "More essay questions", "more": True}],
+}  # fmt: skip
+
+
+def removable_views(runs=None):
+    """The review of #12, whose cover letter was added from the review (so it may be removed)."""
+    out = review_views(runs=runs)
+    resume, letter = REVIEW["pieces"]
+    added = {**REVIEW, "pieces": [{**resume, "remove": False}, {**letter, "remove": True}]}
+    removed = {**REVIEW, "pieces": [{**resume, "remove": False}], "addable": RESUME_ONLY["addable"]}
+    out["/api/review/12"] = [added, removed]
+    out["/api/review/remove"] = {"removed": "letter", "flags": []}
+    return out
+
+
+def test_the_review_offers_to_remove_only_a_piece_added_from_it():
+    shown = run_page(removable_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewRemove"]["shown"] is False  # the resume came with the build
+    shown = run_page(removable_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["reviewRemove"] == {
+        "shown": True, "disabled": False, "text": "Remove this cover letter"
+    }  # fmt: skip
+
+
+def test_an_older_server_without_remove_shows_no_remove_button():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["reviewRemove"]["shown"] is False
+
+
+def test_remove_asks_first_then_takes_the_piece_out():
+    shown = run_page(
+        removable_views(),
+        actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"],
+        confirm=True,
+    )
+    assert shown["confirms"] == [
+        "Remove the cover letter you added? It's deleted from this packet, with any changes "
+        "made to it."
+    ]
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/remove"]
+    assert sent == [{"id": 12, "piece": "letter"}]
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/12"]) == 2  # reloaded
+    assert "Removed your cover letter" in shown["text"]
+    assert "Jane Doe" in shown["text"]  # the resume shows in its place
+    assert shown["reviewRemove"]["shown"] is False and shown["banner"] == ""
+    assert shown["reviewAdd"]["options"] == ["letter", "answers"]  # it can be added again
+
+
+def test_remove_does_nothing_when_the_person_cancels():
+    shown = run_page(
+        removable_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"]
+    )
+    assert len(shown["confirms"]) == 1
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/remove"]
+
+
+def test_remove_says_why_it_could_not_take_the_piece_out():
+    shown = run_page(
+        removable_views(),
+        failing={"/api/review/remove": "a run is working on #12's packet"},
+        actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"],
+        confirm=True,
+    )
+    assert "Couldn't remove it: a run is working on #12's packet" in shown["text"]
+
+
+def test_remove_waits_while_a_run_works_on_the_packet():
+    revising = run(2, [12], "running", what="revise", job=12, step="Revising your letter")
+    shown = run_page(
+        removable_views(runs=[revising]), actions=[{"click": "review", "id": 12}, {"tab": "letter"}]
+    )
+    assert shown["reviewRemove"]["disabled"] is True
+
+
+def test_a_packet_with_essay_answers_offers_more_questions():
+    shown = run_page(add_views(review=WITH_ANSWERS), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is True
+    assert shown["reviewAdd"]["options"] == ["answers"]
+    assert "More essay questions" in shown["text"]
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+    shown = run_page(
+        add_views(review=WITH_ANSWERS),
+        actions=[{"click": "review", "id": 12}, {"add": "answers", "details": "Why now?"}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "answers", "details": "Why now?"}]
+    assert (
+        "The AI is drafting your new essay questions: the review shows them once it's done"
+        in shown["text"]
+    )
+
+
+def test_more_questions_once_drafted_show_in_the_answers():
+    before = run(2, [12], "running", what="revise", job=12, step="Drafting your essay answers")
+    after = run(2, [12], "done", what="revise", results={"12": {"state": "added", "message": ""}})
+    page = add_views(review=WITH_ANSWERS)
+    page["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    shown = run_page(
+        page,
+        actions=[{"click": "review", "id": 12}, {"add": "answers", "details": "Why now?"}, "poll"],
+    )
+    assert "Added your new essay questions: the preview shows them" in shown["text"]
+    assert "## 1. Why Acme?" in shown["text"]  # the answers tab is shown
+
+
 def test_a_toast_raised_over_an_open_dialog_shows_above_it():
     shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"revise": "Warmer"}])
     assert shown["top"] == ["review-dialog", "toast"]
