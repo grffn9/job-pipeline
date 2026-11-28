@@ -214,6 +214,7 @@
         <a id="review-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a>
         <button type="button" class="review-x" id="review-close" aria-label="Close the review">×</button>
       </header>
+      <p class="review-skipped" id="review-skipped" hidden></p>
       <section class="review-checks" id="review-checks-box" aria-labelledby="review-checks-title" hidden>
         <h3 id="review-checks-title">Check before you submit</h3>
         <ul id="review-checks"></ul>
@@ -226,6 +227,7 @@
           <a id="review-pdf" class="review-file" hidden>Download PDF</a>
           <p class="review-note muted" id="review-pdf-note" role="status" hidden></p>
           <button type="button" id="review-undo" class="review-undo" hidden>Undo last change</button>
+          <button type="button" id="review-remove" class="review-undo" hidden>Remove this piece</button>
           <p class="review-busy" id="review-busy" role="status" hidden></p>
           <form id="review-form" class="review-form">
             <label for="review-request" id="review-request-label">Ask the AI to change it</label>
@@ -238,6 +240,10 @@
             <h3 id="review-add-title">Found another application requirement?</h3>
             <p class="review-note muted">If the application form asks for something this packet
               doesn't have, pick it and the AI writes it for you to review here.</p>
+            <div class="review-add-check">
+              <button type="button" id="review-add-check">Check the form again</button>
+              <p class="review-note" id="review-add-found" role="status" hidden></p>
+            </div>
             <form id="review-add-form" class="review-form">
               <label for="review-add-piece">The form also asks for</label>
               <select id="review-add-piece"></select>

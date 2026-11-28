@@ -24,7 +24,7 @@ import threading
 import time
 import zipfile
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -42,6 +42,7 @@ from . import (
     culture,
     docx_page,
     edits,
+    forms,
     from_survey,
     location,
     pages,
@@ -55,7 +56,16 @@ from . import onboarding as survey
 from .auth import cloudflare_access
 from .comp import Pay
 from .company_book import CompanyBook
-from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase, norm
+from .db import (
+    EDITABLE,
+    MANUAL_SOURCE,
+    DBError,
+    JobDB,
+    JobNotFound,
+    NoDatabase,
+    norm,
+    removed_message,
+)
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
@@ -262,11 +272,12 @@ UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text, page, undo, pdf}, text being
-    what it says, page a .docx's page layout for the review to draw (docx_page.read; None for
-    the essay answers or a document it can't read), undo whether a revision kept the version
-    it replaced, to put back, and pdf the name its PDF downloads as, for a .docx when pdf is
-    set ("" otherwise)."""
+    answers), each one the folder has: {piece, label, file, text, page, undo, remove, pdf},
+    text being what it says, page a .docx's page layout for the review to draw
+    (docx_page.read; None for the essay answers or a document it can't read), undo whether a
+    revision kept the version it replaced, to put back, remove whether the review added it
+    (apply.was_added), so it may be taken out again, and pdf the name its PDF downloads as,
+    for a .docx when pdf is set ("" otherwise)."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
@@ -287,24 +298,99 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
             except ValueError:
                 pass  # the text is the preview
         undo = apply.earlier_version(folder, piece) is not None
+        remove = apply.was_added(folder, piece)
         pdf_name = pdf_file(file) if pdf and file.endswith(".docx") else ""
         found.append(
             {"piece": piece, "label": label, "file": file, "text": text, "page": page,
-             "undo": undo, "pdf": pdf_name}
+             "undo": undo, "remove": remove, "pdf": pdf_name}
         )  # fmt: skip
     return found
 
 
+MORE_QUESTIONS = "More essay questions"
+
+
 def addable_pieces(pieces: list[dict], ai_rule: str | None = None) -> list[dict]:
     """The pieces a packet lacks that the review offers to add, should the application form
-    ask for them too ({piece, label}, in order), from review_pieces: never the essay answers
-    for a posting with a rule on applicants using AI, as a build never drafts them."""
+    ask for them too ({piece, label}, in order), from review_pieces, and for a packet with
+    essay answers, more questions to draft after them ({..., "more": True}): never the essay
+    answers for a posting with a rule on applicants using AI, as a build never drafts them."""
     have = {p["piece"] for p in pieces}
-    return [
-        {"piece": piece, "label": label}
-        for piece, label in PIECE_LABELS.items()
-        if piece not in have and not (piece == "answers" and ai_rule)
-    ]
+    found = []
+    for piece, label in PIECE_LABELS.items():
+        if piece == "answers" and ai_rule:
+            continue
+        if piece not in have:
+            found.append({"piece": piece, "label": label})
+        elif piece == "answers":
+            found.append({"piece": piece, "label": MORE_QUESTIONS, "more": True})
+    return found
+
+
+FORM_UNREAD = (
+    "Couldn't read the application form from the job's board: some forms can only be read in "
+    "a browser. If it asks for something this packet lacks, pick it below."
+)
+NO_FORM_READER = (
+    "This server can't read application forms. If the form asks for something this packet "
+    "lacks, pick it below."
+)
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def form_check(
+    fields: list[forms.Field] | None, pieces: list[dict], ai_rule: str | None = None
+) -> dict:
+    """What a fresh read of the application form says a packet lacks, for the review's add
+    section: {read, materials, missing, rule, message}. missing is each piece the form asks
+    for that pieces (review_pieces) lacks, in order, as {piece, label, why, details}: details
+    pre-fills what the person sends to add it (the cover letter's help text, or the essay
+    questions, each with its help text, as apply.essay_fields reads them back). No essays
+    under a rule on applicants using AI: ai_rule (the job's recorded one), else one the form's
+    questions state (rule). fields None: the form wasn't read."""
+    if fields is None:
+        return {"read": False, "materials": [], "missing": [], "rule": "", "message": FORM_UNREAD}
+    materials = forms.summarize(fields).materials
+    rule = ai_rule or apply.ai_rule("", [(f.label, f.description) for f in fields]) or ""
+    have = {p["piece"] for p in pieces}
+    missing = []
+    if "Resume" in materials and "resume" not in have:
+        missing.append(("resume", "The form asks for a resume", ""))
+    letter = next((m for m in materials if m.startswith("Cover Letter")), None)
+    if letter and "letter" not in have:
+        about = [f.description for f in fields if forms.document(f) == "Cover Letter"]
+        why = "The form asks for a cover letter" + letter.removeprefix("Cover Letter").lower()
+        missing.append(("letter", why, "\n".join(_one_line(a) for a in about if a.strip())))
+    essays = [f for f in fields if forms.is_essay(f)]
+    if essays and "answers" not in have and not rule:
+        blocks = [
+            "\n".join(t for t in (_one_line(f.label), _one_line(f.description)) if t)
+            for f in essays
+        ]
+        count = f"{len(essays)} essay question{'s' if len(essays) != 1 else ''}"
+        missing.append(("answers", f"The form asks {count}", "\n\n".join(blocks)))
+    if missing:
+        message = "The form asks for what's picked below: check it, then have the AI write it."
+    else:
+        message = "The form doesn't ask for anything this packet lacks."
+    if essays and "answers" not in have and rule:
+        message += (
+            " It also asks essay questions, but the posting has a rule on applicants using AI, "
+            "so job-pipeline doesn't draft them."
+        )
+    return {
+        "read": True,
+        "materials": materials,
+        "missing": [
+            {"piece": piece, "label": PIECE_LABELS[piece], "why": why, "details": details}
+            for piece, why, details in missing
+        ],
+        "rule": rule,
+        "message": message,
+    }
 
 
 def pdf_file(docx: str) -> str:
@@ -335,22 +421,32 @@ def _packet_folders(applications: Path) -> list[Path]:
     return [f for f in folders if f.is_dir() and not f.is_symlink() and not f.name.startswith(".")]
 
 
-def has_account_data(rows: list[dict], survey_folder: Path, applications: Path) -> bool:
-    """Whether account_archive would hold anything of the account's own: a job, a saved
-    survey file or a packet file. A new account has nothing to download yet."""
+def has_account_data(
+    rows: list[dict], survey_folder: Path, applications: Path, removed: Sequence[dict] = ()
+) -> bool:
+    """Whether account_archive would hold anything of the account's own: a job (one it
+    removed counts too), a saved survey file or a packet file. A new account has nothing to
+    download yet."""
     return (
         bool(rows)
+        or bool(removed)
         or bool(own_files(survey_folder))
         or any(own_files(folder) for folder in _packet_folders(applications))
     )
 
 
 def account_archive(
-    rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path, out: BinaryIO
+    rows: list[dict],
+    prefs: Prefs,
+    survey_folder: Path,
+    applications: Path,
+    out: BinaryIO,
+    removed: Sequence[dict] = (),
 ) -> None:
     """Write to out a zip of one account's data: jobs.xlsx (its jobs in the order it dragged
-    them into, else best first, as `export` writes them), survey/ (its answers.json and uploads)
-    and packets/<folder>/ (each packet's files). out is a file, so an account with many packets
+    them into, else best first, as `export` writes them), removed-jobs.xlsx (the jobs it
+    removed, best first, when there are any), survey/ (its answers.json and uploads) and
+    packets/<folder>/ (each packet's files). out is a file, so an account with many packets
     isn't held in memory."""
     with (
         tempfile.TemporaryDirectory() as tmp,
@@ -359,6 +455,10 @@ def account_archive(
         sheet = Path(tmp) / "jobs.xlsx"
         xlsx_io.export(rank.in_your_order(rank.rank_rows(rows, prefs)), sheet, prefs)
         zf.write(sheet, "jobs.xlsx")
+        if removed:
+            sheet = Path(tmp) / "removed-jobs.xlsx"
+            xlsx_io.export(rank.rank_rows(list(removed), prefs), sheet, prefs)
+            zf.write(sheet, "removed-jobs.xlsx")
         for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")
         for folder in _packet_folders(applications):
@@ -1061,10 +1161,11 @@ COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-# a run's answers, and the review's revisions, undos and added pieces
+# a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
 RUN_POSTS = frozenset(
-    {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add"}
-)
+    {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add",
+     "/api/review/remove", "/api/review/form"}
+)  # fmt: skip
 SET_UP_POSTS = (
     frozenset(
         {
@@ -1134,6 +1235,9 @@ class Workspace:
     company_scans: CompanyScans | None = None
     # The review's PDF of each packet .docx, cached outside its packets; None: no PDFs.
     previews: Previews | None = None
+    # Reads a job's application form again (a DB row -> its fields, None when it can't be
+    # read), outside any agent, for the review's Check the form again; None: this server can't.
+    read_form: Callable[[dict], list[forms.Field] | None] | None = None
 
     def __post_init__(self) -> None:
         if self.book is None:
@@ -1224,6 +1328,9 @@ class App:
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
+    # Each job's fit with the causes (prefs mission), in place: (jobs, causes, own_ai) -> None,
+    # as llm.rate_mission scores them.
+    rate_mission: Callable[[list[Job], str, object], None] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
     _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
@@ -1429,14 +1536,29 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(c, dict) and not c.get("selected")
         }
 
+    def _shown(self, rows: list[dict]) -> list[dict]:
+        """rows without the jobs of companies unchecked on the Companies tab."""
+        off = self._unticked()
+        return [r for r in rows if norm(r.get("company")) not in off]
+
+    def _job_and_table(self, row: dict, rows: list[dict]) -> tuple[dict, list[dict]]:
+        """The job as the table shows it and the shown table ranked again; a job of an
+        unticked company is still returned, though the table leaves it out."""
+        ws = self._ws()
+        prefs = self._prefs()
+        table = job_rows(self._shown(rows), prefs, ws.applications)
+        job = next((r for r in table if r["id"] == row["id"]), None)
+        if job is None:
+            job = job_rows([row], prefs, ws.applications)[0]
+        return job, table
+
     def _jobs(self) -> dict:
         """The Jobs tab: every stored job but those of companies unchecked on the Companies tab
         (hidden says how many those are), best first."""
         ws = self._ws()
         prefs = self._prefs()
         rows, missing = self._stored()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
+        shown = self._shown(rows)
         return {
             "columns": COLUMNS,
             "jobs": job_rows(shown, prefs, ws.applications),
@@ -1470,6 +1592,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._undo(body))
         elif path == "/api/review/add":
             self._json({"run": self._add_piece(body)}, HTTPStatus.ACCEPTED)
+        elif path == "/api/review/form":
+            self._json(self._check_form(body))
+        elif path == "/api/review/remove":
+            self._json(self._remove_piece(body))
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
@@ -1961,7 +2087,10 @@ class Handler(BaseHTTPRequestHandler):
         self._need_ai("Building an application packet")
         with ws.open_db() as db:
             for job_id in ids:
-                status = self._row(db, job_id)["status"]
+                row = self._row(db, job_id)
+                status = row["status"]
+                if row["removed"]:
+                    raise _Refused(HTTPStatus.CONFLICT, removed_message(job_id))
                 if status != "new":
                     raise _Refused(
                         HTTPStatus.CONFLICT,
@@ -2046,14 +2175,15 @@ class Handler(BaseHTTPRequestHandler):
                     disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
-        url = str(row.get("url") or "").strip()
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
         self._json(
             {
                 "id": row["id"],
                 "title": row.get("title") or "",
                 "company": row.get("company") or "",
                 "status": row.get("status") or "",
-                "url": url if apply.is_web_link(url) else "",
+                "url": url,  # the apply page, a web link only
+                "skipped": skipped,  # a stored link left out for not being one, to say so
                 "checks": review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
@@ -2115,7 +2245,8 @@ class Handler(BaseHTTPRequestHandler):
         """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
         that writes a piece the job's packet lacks, because the person found the application
         form asks for it too. details: what the form asks for it (optional), or for the essay
-        answers the questions themselves (needed)."""
+        answers the questions themselves (needed), drafted after the answers already there when
+        the packet has them. Refused while a run is queued for or working on the packet."""
         job_id = body.get("id") if isinstance(body, dict) else None
         piece = body.get("piece") if isinstance(body, dict) else None
         details = body.get("details", "") if isinstance(body, dict) else None
@@ -2139,7 +2270,7 @@ class Handler(BaseHTTPRequestHandler):
         self._need_ai("Adding to your documents")
         row, folder = self._packet(job_id)
         label = apply.REVISABLE[piece]
-        if (folder / apply.piece_file(folder, piece)).exists():
+        if piece != "answers" and (folder / apply.piece_file(folder, piece)).exists():
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
             )
@@ -2150,6 +2281,7 @@ class Handler(BaseHTTPRequestHandler):
                 "its essays",
             )
         ws = self._ws()
+        self._not_working(job_id)
         flags = ws.apply_args if ws.revise_args is None else ws.revise_args
         # --request=: details that start with "-" are still the details, not a flag
         asks = [f"--request={details}"] if details else []
@@ -2158,6 +2290,34 @@ class Handler(BaseHTTPRequestHandler):
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _check_form(self, body) -> dict:
+        """POST /api/review/form {"id"}: read the job's application form again (no run and no
+        agent) for what its packet lacks: form_check, plus the review's addable pieces as they
+        are now. A rule on applicants using AI the form shows is recorded on the job, as a
+        build records it, so its essays are never drafted."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        row, folder = self._packet(job_id)
+        ws = self._ws()
+        pieces = review_pieces(folder)
+        if ws.read_form is None:
+            check = {**form_check(None, pieces), "message": NO_FORM_READER}
+        else:
+            try:
+                fields = ws.read_form(row)
+            except Exception as e:  # noqa: BLE001 - a board that changed: the form wasn't read
+                logging.getLogger(__name__).warning("#%s form: %s", job_id, e)
+                fields = None
+            check = form_check(fields, pieces, row.get("ai_rule"))
+        if check["rule"] and not row.get("ai_rule"):
+            try:
+                with ws.open_db() as db:
+                    db.set_ai_rule(job_id, check["rule"])
+            except DBError as e:
+                logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
+        return {**check, "addable": addable_pieces(pieces, check["rule"] or row.get("ai_rule"))}
 
     def _undo(self, body) -> dict:
         """POST /api/review/undo {"id", "piece": resume|letter|answers}: put back the version
@@ -2173,31 +2333,54 @@ class Handler(BaseHTTPRequestHandler):
             )
         row, _ = self._packet(job_id)
         ws = self._ws()
-        if job_id in ws.runs.active_ids():
-            raise _Refused(
-                HTTPStatus.CONFLICT,
-                f"a run is working on #{job_id}'s packet: try again once it's done",
-            )
+        self._not_working(job_id)
         out = apply.undo(row, piece, applications=ws.applications)
         if out.status != "undone":
             logging.getLogger(__name__).warning("undo of #%s %s: %s", job_id, piece, out.message)
             raise _Refused(HTTPStatus.CONFLICT, redact.paths(out.message))
         return {"undone": piece, "flags": [redact.paths(f) for f in out.flags]}
 
+    def _remove_piece(self, body) -> dict:
+        """POST /api/review/remove {"id", "piece": resume|letter|answers}: delete that piece of
+        the job's packet, one the review added (apply.was_added), on the spot (no run and no
+        AI): {"removed": piece, "flags"}. Refused while a run is queued for or working on the
+        packet, as undo is."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        if not _is_id(job_id) or piece not in apply.REVISABLE:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers"}',
+            )
+        row, _ = self._packet(job_id)
+        ws = self._ws()
+        self._not_working(job_id)
+        out = apply.remove(row, piece, applications=ws.applications)
+        if out.status != "removed":
+            logging.getLogger(__name__).warning("removing #%s %s: %s", job_id, piece, out.message)
+            raise _Refused(HTTPStatus.CONFLICT, redact.paths(out.message))
+        return {"removed": piece, "flags": [redact.paths(f) for f in out.flags]}
+
+    def _not_working(self, job_id: int) -> None:
+        """Refuse (409) while a run is queued for or working on the job's packet, which would
+        build on the version a change on the spot replaces."""
+        if job_id in self._ws().runs.active_ids():
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                f"a run is working on #{job_id}'s packet: try again once it's done",
+            )
+
     def _open(self, body) -> dict:
-        """What the person's own browser opens for a job: its apply page (a web link only) and
-        its packet's files, which download from PACKET_PATH. Nothing opens on the server: the
+        """What the person's own browser opens for a job: its apply page (a web link only; a
+        stored link that isn't one comes back as "skipped", for the page to say so) and its
+        packet's files, which download from PACKET_PATH. Nothing opens on the server: the
         person may be on another computer."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
         row, folder = self._packet(job_id)
-        url = str(row.get("url") or "").strip()
-        return {
-            "ok": True,
-            "url": url if apply.is_web_link(url) else "",
-            "files": packet_files(folder),
-        }
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
+        return {"ok": True, "url": url, "skipped": skipped, "files": packet_files(folder)}
 
     def _packet(self, job_id: int) -> tuple[dict, Path]:
         """The account's job and its packet folder; refused when it has none."""
@@ -2228,16 +2411,18 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         try:
             with ws.open_db() as db:
-                rows = db.list()
+                rows, removed = db.list(), db.list(removed=True)
         except NoDatabase:
-            rows = []
-        if not has_account_data(rows, ws.onboarding.folder, ws.applications):
+            rows, removed = [], []
+        if not has_account_data(rows, ws.onboarding.folder, ws.applications, removed):
             raise _Refused(HTTPStatus.NOT_FOUND, NOTHING_TO_DOWNLOAD)
         name = f"job-pipeline-data-{date.today().isoformat()}.zip"
         # Built in a temporary file, not in memory; it goes when this block ends, even when
         # the browser hangs up partway through the download.
         with tempfile.TemporaryFile() as archive:
-            account_archive(rows, self._prefs(), ws.onboarding.folder, ws.applications, archive)
+            account_archive(
+                rows, self._prefs(), ws.onboarding.folder, ws.applications, archive, removed
+            )
             self._send_file(
                 archive, "application/zip", disposition=f'attachment; filename="{name}"'
             )
@@ -2278,8 +2463,8 @@ class Handler(BaseHTTPRequestHandler):
         field they correct (edits.read). Marking it applied records today as submitted
         (JobDB.edit); every value is checked first, so a bad one saves nothing. The day's
         first edit backs up the database (Workspace.backups). Returns the job as the table
-        shows it, and the whole table ranked again (jobs): a correction can move any row and
-        changes what is worked out from it, such as effort."""
+        shows it, and the table ranked again without unticked companies' jobs (jobs): a correction
+        can move any row and changes what is worked out from it, such as effort."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, field: value, ...}')
@@ -2296,12 +2481,11 @@ class Handler(BaseHTTPRequestHandler):
             isinstance(v, str) or (k in lists and isinstance(v, list)) for k, v in fields.items()
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
-        ws = self._ws()
         with self._edit_db() as db:
             db.edit(job_id, date.today().isoformat(), **fields)
+            row = db.get(job_id)
             rows = db.list()
-        table = job_rows(rows, self._prefs(), ws.applications)
-        job = next(r for r in table if r["id"] == job_id)
+        job, table = self._job_and_table(row, rows)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     @contextmanager
@@ -2329,18 +2513,11 @@ class Handler(BaseHTTPRequestHandler):
             or not all(isinstance(f, str) and f for f in fields)
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, "fields": [field, ...]}')
-        ws = self._ws()
         with self._edit_db() as db:
             db.unmark_edited(job_id, *dict.fromkeys(fields))
             row = db.get(job_id)
             rows = db.list()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
-        prefs = self._prefs()
-        table = job_rows(shown, prefs, ws.applications)
-        job = next((r for r in table if r["id"] == job_id), None)
-        if job is None:
-            job = job_rows([row], prefs, ws.applications)[0]
+        job, table = self._job_and_table(row, rows)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     def _remove_job(self, body) -> dict:
@@ -2351,18 +2528,11 @@ class Handler(BaseHTTPRequestHandler):
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
-        ws = self._ws()
-        with ws.open_db() as db:
-            if ws.backups is not None:
-                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
-            try:
-                db.remove(job_id, date.today().isoformat())
-            except JobNotFound as e:
-                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+        with self._edit_db() as db:
+            db.remove(job_id, date.today().isoformat())
             rows = db.list()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
-        return {"ok": True, "id": job_id, "jobs": job_rows(shown, self._prefs(), ws.applications)}
+        table = job_rows(self._shown(rows), self._prefs(), self._ws().applications)
+        return {"ok": True, "id": job_id, "jobs": table}
 
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
@@ -2373,18 +2543,10 @@ class Handler(BaseHTTPRequestHandler):
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids, first to last]}')
-        ws = self._ws()
-        with ws.open_db() as db:
-            if ws.backups is not None:
-                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
-            off = self._unticked()
+        off = self._unticked()
+        with self._edit_db() as db:  # a job listed twice is a DBError: nothing saved
             hidden = [r["id"] for r in db.list() if norm(r.get("company")) in off] if off else []
-            try:
-                db.set_order(ids, keep=hidden)
-            except JobNotFound as e:
-                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
-            except DBError as e:  # a job listed twice: nothing saved
-                raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            db.set_order(ids, keep=hidden)
         return {"ok": True}
 
     def _add_manual(self, body) -> dict:
@@ -2409,8 +2571,39 @@ class Handler(BaseHTTPRequestHandler):
                 row = db.get(job_id)
         except DBError as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
-        rows = job_rows([row], self._prefs(), ws.applications)
+        prefs = self._prefs()
+        if added and not row["mission"]:
+            self._rate_mission(job_id, job, prefs.mission)
+        rows = job_rows([row], prefs, ws.applications)
         return {"job": rows[0] if rows else row, "added": added}
+
+    def _rate_mission(self, job_id: int, job: Job, causes: str) -> None:
+        """Score a job added from the page against the causes, in the background, when the
+        account may use AI. The score is saved as a scan's would be (not as a correction), and
+        only while the job still has none; a failed call leaves 0 (no signal)."""
+        ws, rate = self._ws(), self.app.rate_mission
+        if rate is None or not causes.strip() or not ws.may_use_ai():
+            return
+        own_ai = ws.own_ai
+
+        def work() -> None:
+            log = logging.getLogger(__name__)
+            try:
+                rate([job], causes, own_ai())
+            except LLMError:
+                log.exception("couldn't rate job %s against the causes", job_id)
+                return
+            if not job.mission:
+                return
+            try:
+                with ws.open_db() as db, db.write():
+                    row = db.get(job_id)
+                    if not row["mission"] and "mission" not in row["edited"]:
+                        db.set_fields(job_id, mission=job.mission)
+            except DBError:  # removed since, or the database is busy: no signal, as before
+                log.exception("couldn't save job %s's mission score", job_id)
+
+        self.app.background(work)
 
     def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
         self._send(json.dumps(data).encode("utf-8"), "application/json", status)

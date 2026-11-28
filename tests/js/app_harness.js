@@ -30,15 +30,18 @@
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
 // toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
-// also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
-// order shows).
+// also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
+// key: {id: {key: text}}) and `orderReset` (whether Back to rank order shows).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
 // right-clicks that column's header (the column menu opens), {columnItem: text} presses the
 // open column menu's item with that text, {columnKey: key} presses a key in the open column
-// menu, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
+// menu, {headerKey: key, hit, shift} presses the key hit (with Shift) on that column's focused sort
+// button, "focused-contextmenu" fires the contextmenu a browser sends the focused element for
+// those keys, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
 // also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
-// shown items' text, off: the disabled ones' text, prevented: whether the right-click kept
-// the browser's own menu away}), `cellRef` (the formula bar's cell reference) and `storage`
+// shown items' text, off: the disabled ones' text, prevented: whether the right-click or key
+// kept the browser's own menu away, focused: the focused element's role, opens: how many
+// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference) and `storage`
 // (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
@@ -48,13 +51,21 @@
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
 // review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
-// Undo last change, {add: piece, details} picks that piece under Found another application
-// requirement?, types details and asks the AI to write it (`reviewAdd` in the output: whether
-// that section shows, its pieces, its details box's label and whether its button is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
+// Undo last change, "remove" presses the button that removes a piece added from the review
+// (`reviewRemove` in the output: whether it is shown and disabled, and its text),
+// {add: piece, details} picks that piece under Found another application requirement?, types
+// details (keep: true leaves the box as it is) and asks the AI to write it, "check-form"
+// presses Check the form again, {pickAdd: piece} only picks that piece and {type: element id,
+// text} types text into that box (`reviewAdd` in the output: whether that section shows, its
+// pieces, its details box's label and whether its button is disabled, the pieces marked as the
+// form asking for them, the picked piece, the details box's text, what the form check found and
+// the check button's text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
 // `sheets` the review's drawn Word pages, each as its texts joined with "|".
+// setup `call: [name, ...args]` calls that function of the page's once it has settled, and
+// the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 "use strict";
 
 const vm = require("node:vm");
@@ -265,6 +276,8 @@ function document_() {
     querySelector,
     querySelectorAll,
     createElement: (tag) => new Node(tag),
+    // no layout here: a range has no line boxes, so no paragraph is split
+    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [] }),
     addEventListener(type, fn) {
       (pageListeners[type] ||= []).push(fn);
     },
@@ -299,6 +312,7 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const {
     script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
+    call = null,
   } = JSON.parse(input);
   const calls = [];
   const confirms = [];
@@ -332,7 +346,7 @@ async function main() {
     prompt: () => "",
     open() {},
   };
-  vm.runInNewContext(script, {
+  const context = {
     window,
     document: document_(),
     fetch,
@@ -345,7 +359,8 @@ async function main() {
     clearTimeout() {},
     setImmediate,
     console,
-  });
+  };
+  vm.runInNewContext(script, context);
   for (let i = 0; i < 10; i++) await tick();
   if (!locked) {
     window.lockTabs(false); // a set-up profile: onboarding.js opens Jobs and Runs
@@ -356,6 +371,12 @@ async function main() {
   const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
   const columnMenu = node("column-menu");
   columnMenu.hidden = true; // as in index.html
+  let columnMenuOpens = 0;
+  const fillColumnMenu = columnMenu.replaceChildren.bind(columnMenu);
+  columnMenu.replaceChildren = (...kids) => {
+    columnMenuOpens++;
+    fillColumnMenu(...kids);
+  };
   const cellMenu = node("cell-menu");
   cellMenu.hidden = true;
   const cellReset = node("cell-reset");
@@ -404,11 +425,24 @@ async function main() {
       node("review-form").fire("submit");
     } else if (action === "undo") {
       node("review-undo").fire("click");
+    } else if (action === "check-form") {
+      node("review-add-check").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.type !== undefined) {
+      node(action.type).value = action.text;
+      node(action.type).fire("input");
+    } else if (action.pickAdd !== undefined) {
+      const select = node("review-add-piece");
+      select.value = action.pickAdd;
+      select.fire("change");
+    } else if (action === "remove") {
+      node("review-remove").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.add !== undefined) {
       const select = node("review-add-piece");
       select.value = action.add;
       select.fire("change");
-      node("review-add-details").value = action.details ?? "";
+      if (action.details !== undefined || !action.keep) node("review-add-details").value = action.details ?? "";
       node("review-add-form").fire("submit");
       for (let i = 0; i < 10; i++) await tick();
     } else if (action === "load") {
@@ -550,6 +584,21 @@ async function main() {
       if (!item) throw new Error(`no column menu item ${action.columnItem}`);
       item.fire("click");
       for (const fn of [...(pageListeners.click || [])]) fn({ target: item, preventDefault() {} });
+    } else if (action.headerKey) {
+      const th = head(action.headerKey);
+      const sort = th.querySelector("button.sort");
+      sort.focus();
+      th.fire("keydown", {
+        target: sort,
+        currentTarget: th,
+        key: action.hit,
+        shiftKey: !!action.shift,
+        preventDefault: () => (prevented = true),
+      });
+    } else if (action === "focused-contextmenu") {
+      // bubbles from the focused element up, as a browser's keyboard contextmenu does
+      const event = { target: focused, clientX: 0, clientY: 0, preventDefault: () => (prevented = true) };
+      for (let n = focused; n; n = n.parent) n.fire("contextmenu", { ...event, currentTarget: n });
     } else if (action.columnKey) {
       columnMenu.fire("keydown", { key: action.columnKey, target: columnMenu });
     } else if (action.drag) {
@@ -597,10 +646,14 @@ async function main() {
   const menuItemsShown = [...columnMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const correctedCells = [];
+  const cells = {};
   for (const tr of body.children) {
     if (tr.dataset.id === undefined) continue;
+    const texts = (cells[tr.dataset.id] = {});
     for (const td of tr.children) {
       const cls = td.className.split(" ");
+      const key = cls.find((c) => c.startsWith("c-"));
+      if (key) texts[key.slice(2)] = [...td.walk()].map((n) => n.textContent).join("");
       if (!cls.includes("corrected")) continue;
       const colCls = cls.find((c) => c.startsWith("c-")) || "";
       correctedCells.push({ id: Number(tr.dataset.id), key: colCls.slice(2), title: td.attrs.title || "" });
@@ -635,7 +688,10 @@ async function main() {
         items: menuItemsShown.map((n) => n.textContent),
         off: menuItemsShown.filter((n) => n.disabled).map((n) => n.textContent),
         prevented,
+        focused: focused ? focused.attrs.role || "" : "",
+        opens: columnMenuOpens,
       },
+      focusedSort: focused && focused.className === "sort" ? focused.closest("th").dataset.key : "",
       cellMenu: {
         open: !cellMenu.hidden,
         items: cellMenuItems.map((n) => n.textContent),
@@ -643,6 +699,7 @@ async function main() {
       },
       cellReset: { shown: !cellReset.hidden, text: cellReset.textContent },
       correctedCells,
+      cells,
       cellRef: node("cell-ref").textContent,
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
@@ -650,11 +707,23 @@ async function main() {
         disabled: Boolean(node("review-with-pdfs").disabled),
       },
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
+      reviewRemove: {
+        shown: !node("review-remove").hidden,
+        disabled: Boolean(node("review-remove").disabled),
+        text: node("review-remove").textContent,
+      },
       reviewAdd: {
         shown: !node("review-add").hidden,
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
         label: node("review-add-details-label").textContent,
         disabled: Boolean(node("review-add-submit").disabled),
+        suggested: node("review-add-piece")
+          .children.filter((n) => n.tag === "option" && n.dataset.suggested !== undefined)
+          .map((n) => n.attrs.value),
+        picked: node("review-add-piece").value,
+        details: node("review-add-details").value,
+        found: node("review-add-found").hidden ? "" : node("review-add-found").textContent,
+        check: { text: node("review-add-check").textContent, disabled: Boolean(node("review-add-check").disabled) },
       },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
@@ -667,6 +736,7 @@ async function main() {
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),
       storage: Object.fromEntries(store),
+      called: call ? context[call[0]](...call.slice(1)) : null,
     }),
   );
 }
