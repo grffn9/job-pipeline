@@ -93,7 +93,11 @@ class BackendSpec:
         return self.skills[task.name] + self.bias - task.cost_weight * cost
 
     def cost(self, used) -> float:
-        """USD for what a call used (a Reply or Answers; plain text costs nothing known)."""
+        """USD for what a call used (a Reply or Answers; plain text costs nothing known): what
+        the provider said it billed, else priced from the table."""
+        billed = getattr(used, "usd", None)
+        if billed is not None:
+            return billed
         return (
             getattr(used, "input_tokens", 0) * self.price_input / 1e6
             + getattr(used, "output_tokens", 0) * self.price_output / 1e6
