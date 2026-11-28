@@ -1388,6 +1388,8 @@ JOB_ROUTES = [
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
     ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/jobs/remove", {"id": 1}),
+    ("POST", "/api/jobs/restore", {"ids": [1]}),
+    ("GET", "/api/jobs/removed", None),
     ("POST", "/api/jobs/unmark", {"id": 1, "fields": ["pay"]}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
@@ -5017,7 +5019,9 @@ def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browse
     page.check(f"#grid input[data-id='{ids.ml}']")
     page.check(f"#grid input[data-id='{ids.fde}']")
     assert page.inner_text("#apply-selected") == "Apply to 2 jobs"
-    assert page.is_disabled(f"#grid input[data-id='{ids.ready}']")  # only new jobs are built
+    page.check(f"#grid input[data-id='{ids.ready}']")  # ticked to remove: only new jobs are built
+    assert page.inner_text("#apply-selected") == "Apply to 2 jobs"
+    assert page.inner_text("#remove-selected") == "Remove 3 jobs"
     page.once("dialog", lambda d: d.dismiss())  # Cancel on the confirm: nothing starts
     page.click("#apply-selected")
     assert site.launch.calls == [] and site.ws.runs.snapshot() == []
@@ -5404,3 +5408,104 @@ def test_the_days_first_removal_backs_up_the_database(site):
     (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["removed"] == ""
+
+
+# --- removing several jobs, and putting removed jobs back (/api/jobs/restore) ---
+
+
+def test_removing_several_jobs_takes_them_all_off_the_table(site):
+    ids = [site.ids.fde, site.ids.ml]
+    status, _, data = post(site, "/api/jobs/remove", {"ids": ids})
+    assert status == 200 and data["ok"] is True and data["ids"] == ids
+    assert not set(ids) & {j["id"] for j in data["jobs"]}
+    assert data["removed"] == 2
+    with JobDB(site.db_path) as db:
+        assert {r["id"] for r in db.list(removed=True)} == set(ids)
+
+
+def test_removing_several_with_one_not_there_removes_none(site):
+    status, _, data = post(site, "/api/jobs/remove", {"ids": [site.ids.fde, 999]})
+    assert status == 404 and "999" in data["error"]
+    with JobDB(site.db_path) as db:
+        assert db.list(removed=True) == []
+
+
+@pytest.mark.parametrize("body", [{"ids": []}, {"ids": [0]}, {"ids": "1"}, {"ids": [1, "2"]}])
+def test_removing_several_needs_job_ids(site, body):
+    status, _, data = post(site, "/api/jobs/remove", body)
+    assert status == 400 and "id" in data["error"]
+
+
+def test_the_jobs_view_counts_the_removed_jobs(site):
+    assert call(site, "GET", "/api/jobs")[2]["removed"] == 0
+    post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    assert call(site, "GET", "/api/jobs")[2]["removed"] == 1
+
+
+def test_the_removed_jobs_list_shows_what_was_removed_and_when(site):
+    assert call(site, "GET", "/api/jobs/removed")[2] == {"jobs": []}
+    post(site, "/api/jobs/remove", {"id": site.ids.uk})
+    status, _, data = call(site, "GET", "/api/jobs/removed")
+    assert status == 200
+    (gone,) = data["jobs"]
+    assert gone["id"] == site.ids.uk and gone["title"] == "AI Automation Engineer"
+    assert gone["company"] == "Acme" and gone["status"] == "applied"
+    assert gone["removed"] == date.today().isoformat()
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_the_removed_jobs_list_leaves_out_unticked_companies_like_the_table(site):
+    post(site, "/api/jobs/remove", {"ids": [site.ids.fde, site.ids.ml]})
+    list_companies(site)
+    post(site, "/api/companies/select", {"name": "Zeta", "selected": False})
+    assert [j["id"] for j in call(site, "GET", "/api/jobs/removed")[2]["jobs"]] == [site.ids.ml]
+    assert call(site, "GET", "/api/jobs")[2]["removed"] == 1
+
+
+def test_restoring_puts_removed_jobs_back_on_the_table(site):
+    ids = [site.ids.fde, site.ids.uk]
+    post(site, "/api/jobs/remove", {"ids": ids})
+    status, _, data = post(site, "/api/jobs/restore", {"ids": ids})
+    assert status == 200 and data["ok"] is True and data["ids"] == ids
+    assert set(ids) <= {j["id"] for j in data["jobs"]}
+    assert data["removed"] == 0
+    assert call(site, "GET", "/api/jobs/removed")[2] == {"jobs": []}
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.uk)["status"] == "applied"  # back as it was
+
+
+def test_restoring_one_job_by_its_id_works_too(site):
+    post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    status, _, data = post(site, "/api/jobs/restore", {"id": site.ids.fde})
+    assert status == 200 and data["ids"] == [site.ids.fde]
+
+
+@pytest.mark.parametrize("body", [{}, {"ids": []}, {"id": "3"}, {"ids": [True]}, [1]])
+def test_restoring_needs_job_ids(site, body):
+    status, _, data = post(site, "/api/jobs/restore", body)
+    assert status == 400 and "id" in data["error"]
+
+
+def test_restoring_a_job_that_is_not_there_is_not_found_and_restores_none(site):
+    post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    status, _, data = post(site, "/api/jobs/restore", {"ids": [site.ids.fde, 999]})
+    assert status == 404 and "job-pipeline" not in data["error"]
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.fde)["removed"]
+
+
+def test_restoring_or_listing_removed_jobs_without_a_database_creates_nothing(new_site):
+    assert post(new_site, "/api/jobs/restore", {"ids": [1]})[0] == 404
+    status, _, data = call(new_site, "GET", "/api/jobs/removed")
+    assert status == 200 and data == {"jobs": []}
+    assert not new_site.missing.exists()
+
+
+def test_the_days_first_restore_backs_up_the_database(site):
+    with JobDB(site.db_path) as db:
+        db.remove(site.ids.ml, "2026-11-20")
+    site.ws.backups = site.tmp_path / "runs"
+    assert post(site, "/api/jobs/restore", {"ids": [site.ids.ml]})[0] == 200
+    (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.ml)["removed"] == "2026-11-20"

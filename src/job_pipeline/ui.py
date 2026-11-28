@@ -1056,7 +1056,9 @@ SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is se
 # What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
 # until its setup survey is complete, as the page hides them until then. The survey, sign-in,
 # AI key and scan routes it needs stay open.
-SET_UP_GETS = frozenset({"/api/jobs", "/api/runs", "/api/companies"})  # + PACKET_, REVIEW_PATH
+SET_UP_GETS = frozenset(
+    {"/api/jobs", "/api/jobs/removed", "/api/runs", "/api/companies"}
+)  # + PACKET_, REVIEW_PATH
 COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
@@ -1074,6 +1076,7 @@ SET_UP_POSTS = (
             "/api/order",
             "/api/add",
             "/api/jobs/remove",
+            "/api/jobs/restore",
             "/api/jobs/unmark",
         }
     )
@@ -1379,6 +1382,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"user": self._user(), "authenticated": True, "ai": self._ws().may_use_ai()})
         elif path == "/api/jobs":
             self._json(self._jobs())
+        elif path == "/api/jobs/removed":
+            self._json(self._removed_jobs())
         elif path == "/api/runs":
             self._json({"runs": self._ws().runs.snapshot()})
         elif path == "/api/companies":
@@ -1410,14 +1415,28 @@ class Handler(BaseHTTPRequestHandler):
         store = self._onboarding()
         return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
 
-    def _stored(self) -> tuple[list[dict], bool]:
-        """The account's stored jobs, and whether it has no database yet (viewing the page
-        never creates one)."""
+    def _stored(self, removed: bool = False) -> tuple[list[dict], bool]:
+        """The account's stored jobs (with removed, only the ones the person removed), and
+        whether it has no database yet (viewing the page never creates one)."""
         try:
             with self._ws().open_db() as db:
-                return db.list(), False
+                return db.list(removed=removed), False
         except NoDatabase:
             return [], True
+
+    def _shown(self, rows: list[dict]) -> list[dict]:
+        """rows without the jobs of companies unchecked on the Companies tab."""
+        off = self._unticked()
+        return [r for r in rows if norm(r.get("company")) not in off] if off else rows
+
+    def _removed_jobs(self) -> dict:
+        """The jobs the person removed, most recently removed first, for the page's Removed
+        jobs list: {"jobs": [{id, company, title, status, url, removed (its date)}]}. Those of
+        unchecked companies are left out, as the table leaves them out."""
+        rows, _ = self._stored(removed=True)
+        rows = sorted(self._shown(rows), key=lambda r: (r["removed"], r["id"]), reverse=True)
+        keys = ("id", "company", "title", "status", "url", "removed")
+        return {"jobs": [{k: r.get(k) or "" for k in keys} for r in rows]}
 
     def _unticked(self) -> set[str]:
         """The norm()ed names of the companies unchecked on the Companies tab, whose jobs the
@@ -1435,12 +1454,12 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         prefs = self._prefs()
         rows, missing = self._stored()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
+        shown = self._shown(rows)
         return {
             "columns": COLUMNS,
             "jobs": job_rows(shown, prefs, ws.applications),
             "hidden": len(rows) - len(shown),
+            "removed": len(self._shown(self._stored(removed=True)[0])),
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
@@ -1497,6 +1516,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._edit(body))
         elif path == "/api/jobs/remove":
             self._json(self._remove_job(body))
+        elif path == "/api/jobs/restore":
+            self._json(self._restore_jobs(body))
         elif path == "/api/jobs/unmark":
             self._json(self._unmark(body))
         elif path == "/api/order":
@@ -2344,25 +2365,37 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     def _remove_job(self, body) -> dict:
-        """Remove one job the person doesn't want: {"id": job id}. It leaves the table, and a
-        scan that finds it again leaves it out (JobDB.remove); a job they applied to may go too.
-        The day's first change backs up the database, as an edit does. Returns the table
-        ranked again (jobs)."""
-        job_id = body.get("id") if isinstance(body, dict) else None
-        if not _is_id(job_id):
-            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        """Remove jobs the person doesn't want: {"id": job id} or {"ids": [job id, ...]}. They
+        leave the table, and a scan that finds one again leaves it out (JobDB.remove_jobs); a
+        job they applied to may go too. One that isn't there (404) removes none. The day's
+        first change backs up the database, as an edit does."""
+        ids = _job_ids(body)
+        out = self._removed_or_restored(
+            ids, lambda db: db.remove_jobs(ids, date.today().isoformat())
+        )
+        return out | ({"id": ids[0]} if "id" in body else {})
+
+    def _restore_jobs(self, body) -> dict:
+        """Put removed jobs back as they were: {"ids": [job id, ...]} (or {"id": job id}), as
+        the toast's Undo and the Removed jobs list do (JobDB.restore_jobs). One that isn't
+        there (404) restores none."""
+        ids = _job_ids(body)
+        return self._removed_or_restored(ids, lambda db: db.restore_jobs(ids))
+
+    def _removed_or_restored(self, ids: list[int], change) -> dict:
+        """Make change (a removal or restore of ids) in one backed-up write, then return the
+        table ranked again (jobs) and how many removed jobs the Removed jobs list holds."""
         ws = self._ws()
         with ws.open_db() as db:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
             try:
-                db.remove(job_id, date.today().isoformat())
+                change(db)
             except JobNotFound as e:
                 raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
-            rows = db.list()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
-        return {"ok": True, "id": job_id, "jobs": job_rows(shown, self._prefs(), ws.applications)}
+            rows, gone = db.list(), db.list(removed=True)
+        jobs = job_rows(self._shown(rows), self._prefs(), ws.applications)
+        return {"ok": True, "ids": ids, "jobs": jobs, "removed": len(self._shown(gone))}
 
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
@@ -2455,3 +2488,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def _is_id(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _job_ids(body) -> list[int]:
+    """The job ids a remove or restore names: {"id": job id} or {"ids": [job id, ...]} (each
+    once, in order). 400 for anything else."""
+    if isinstance(body, dict) and "ids" not in body and _is_id(body.get("id")):
+        return [body["id"]]
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
+        raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id} or {"ids": [job id, ...]}')
+    return list(dict.fromkeys(ids))
