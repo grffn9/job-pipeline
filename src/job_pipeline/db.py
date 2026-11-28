@@ -801,18 +801,35 @@ class JobDB:
         its place in your order, while its row stays as the record that you removed it, so a
         scan that finds it again leaves it out (add). today (YYYY-MM-DD) is kept as when;
         removing it again keeps the first date. JobNotFound if there is no such job."""
+        self.remove_jobs([job_id], today)
+
+    def remove_jobs(self, job_ids: Iterable[int], today: str) -> None:
+        """Remove several jobs (see remove) in one write: one that isn't there (JobNotFound)
+        changes nothing."""
+        ids = list(dict.fromkeys(job_ids))
         with self.write():
-            self.get(job_id)
-            self.conn.execute(
+            for job_id in ids:
+                self.get(job_id)
+            self.conn.executemany(
                 "UPDATE jobs SET removed = ?, position = 0 WHERE id = ? AND removed = ''",
-                (today, job_id),
+                [(today, job_id) for job_id in ids],
             )
 
     def restore(self, job_id: int) -> None:
         """Put a removed job back as it was (unplaced in your order). JobNotFound if there is
         no such job."""
+        self.restore_jobs([job_id])
+
+    def restore_jobs(self, job_ids: Iterable[int]) -> None:
+        """Put several removed jobs back (see restore) in one write: one that isn't there
+        (JobNotFound) changes nothing."""
+        ids = list(dict.fromkeys(job_ids))
         with self.write():
-            self.set_fields(job_id, removed="")
+            for job_id in ids:
+                self.get(job_id)
+            self.conn.executemany(
+                "UPDATE jobs SET removed = '' WHERE id = ?", [(job_id,) for job_id in ids]
+            )
 
     def set_ai_rule(self, job_id: int, rule: str) -> None:
         """Record the rule on applicants using AI that apply found in one job's posting, on one
