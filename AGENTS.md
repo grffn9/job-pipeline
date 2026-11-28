@@ -22,7 +22,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
   to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
   adapters in `ai_adapters.py`, spend and limit pauses in the shared `ai_usage.py` ledger, which
-  never holds prompt text and also records each ui apply and scan run by account), `prefs.py` prefs.yaml load/validate/write, `location.py` place
+  never holds prompt text and also records each ui apply and scan run by account, which
+  `job-pipeline usage` reports; per-account daily packet caps are `ui.DailyCaps`), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
   `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key),
