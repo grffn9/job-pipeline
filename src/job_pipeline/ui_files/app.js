@@ -1665,6 +1665,9 @@ function renderReview() {
   const zip = offerPdfs && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
   $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
   $("#review-undo").hidden = !(piece && piece.undo);
+  const remove = $("#review-remove");
+  remove.hidden = !(piece && piece.remove);
+  remove.textContent = piece ? `Remove this ${piece.label.toLowerCase()}` : "";
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
@@ -1674,6 +1677,8 @@ function renderReview() {
 
 // Found another application requirement?: the pieces the packet lacks, for the person to have
 // the AI write when the application form asks for one the build didn't know about.
+// For a packet with essay answers, "More essay questions" (more: true) drafts the ones pasted
+// after the answers already there.
 const ADD_DETAILS = {
   answers: {
     label: "Paste the form's essay questions",
@@ -1692,6 +1697,11 @@ function renderReviewAdd() {
   select.replaceChildren(...addable.map((p) => el("option", { value: p.piece, text: p.label })));
   select.value = r.addPiece;
   renderAddDetails();
+}
+
+// What the review calls a piece being added, in its messages.
+function addedWhat(piece) {
+  return piece.more ? "new essay questions" : piece.label.toLowerCase();
 }
 
 function renderAddDetails() {
@@ -1726,7 +1736,11 @@ async function addPiece(event) {
     await api("/api/review/add", { id: r.id, piece: piece.piece, details });
     r.adding = piece; // tellEnded says how it went and shows it once it's written
     $("#review-add-details").value = "";
-    toast(`The AI is writing your ${piece.label.toLowerCase()}: the review shows it once it's done`);
+    toast(
+      piece.more
+        ? "The AI is drafting your new essay questions: the review shows them once it's done"
+        : `The AI is writing your ${addedWhat(piece)}: the review shows it once it's done`,
+    );
     await refreshRuns();
     schedulePoll();
   } catch (e) {
@@ -2002,6 +2016,7 @@ function renderReviewBusy() {
   $("#review-revise").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a);
   $("#review-undo").disabled = Boolean(a);
+  $("#review-remove").disabled = Boolean(a);
   $("#review-add-submit").disabled = Boolean(a) || !state.ai;
   $("#review-add-submit").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-add-piece").disabled = Boolean(a);
@@ -2056,6 +2071,28 @@ async function undoPiece() {
   } catch (e) {
     renderReviewBusy();
     error.textContent = `Couldn't undo that change: ${e.message}`;
+    error.hidden = false;
+  }
+}
+
+// Remove this piece: take out a piece added from the review (Found another application
+// requirement?), should it have been added by mistake. A piece the build wrote never offers it.
+async function removePiece() {
+  const r = state.review;
+  const piece = r && r.data.pieces.find((p) => p.piece === r.piece);
+  if (!piece || !piece.remove) return;
+  const what = piece.label.toLowerCase();
+  if (!window.confirm(`Remove the ${what} you added? It's deleted from this packet, with any changes made to it.`)) return;
+  const error = $("#review-error");
+  error.hidden = true;
+  r.done = null;
+  try {
+    await api("/api/review/remove", { id: r.id, piece: piece.piece });
+    r.done = `Removed your ${what}`;
+    await reloadReview();
+  } catch (e) {
+    renderReviewBusy();
+    error.textContent = `Couldn't remove it: ${e.message}`;
     error.hidden = false;
   }
 }
@@ -2264,9 +2301,9 @@ async function tellEnded(id, runId) {
     if (r && r.id === id && r.adding) {
       // A piece the form also asked for: say how it went, and show it once it's written.
       const added = r.adding;
-      const what = added.label.toLowerCase();
+      const what = addedWhat(added);
       r.adding = null;
-      r.done = made ? `Added your ${what}: the preview shows it` : null;
+      r.done = made ? `Added your ${what}: the preview shows ${added.more ? "them" : "it"}` : null;
       if (made) r.piece = added.piece;
       const error = $("#review-add-error");
       error.textContent = made ? "" : `Couldn't add your ${what}: ${why}`;
@@ -2722,6 +2759,7 @@ function wire() {
   $("#questions-dialog").addEventListener("close", () => (state.questions = null));
   $("#review-form").addEventListener("submit", revisePiece);
   $("#review-undo").addEventListener("click", undoPiece);
+  $("#review-remove").addEventListener("click", removePiece);
   $("#review-add-form").addEventListener("submit", addPiece);
   $("#review-add-piece").addEventListener("change", (e) => {
     if (!state.review) return;
