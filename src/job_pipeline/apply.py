@@ -2225,14 +2225,20 @@ def is_web_link(link: str) -> bool:
         return False
 
 
+def browser_link(url: str | None) -> tuple[str, str]:
+    """A job's stored link sorted for the browser: (the web link it may open, the link left out
+    for not being one). Either or both are "", both stripped of surrounding space."""
+    url = (url or "").strip()
+    return (url, "") if is_web_link(url) else ("", url)
+
+
 def open_packet(url: str, folder: Path) -> str:
     """Open the job's apply page in the browser and its packet folder in the file manager,
     without waiting for either. Only a web link reaches the browser: on Windows it opens with
     os.startfile, which would run a stored path or file: link to a program. Returns the link
     it skipped for not being one ("" when there was none to skip)."""
-    url = (url or "").strip()
-    skipped = "" if not url or is_web_link(url) else url
-    if url and not skipped:
+    url, skipped = browser_link(url)
+    if url:
         webbrowser.open(url)
     _reveal(folder)
     return skipped

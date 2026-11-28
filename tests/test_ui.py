@@ -2014,7 +2014,7 @@ def test_open_hands_the_browser_the_apply_link_and_the_packets_files(site):
     (folder / "resume").mkdir()
     status, _, data = post(site, "/api/open", {"id": site.ids.ready})
     assert status == 200
-    assert data == {"ok": True, "url": "https://example.com/AI-Engineer",
+    assert data == {"ok": True, "url": "https://example.com/AI-Engineer", "skipped": "",
                     "files": ["4_Acme_AI_Resume.docx", "notes.md"]}  # fmt: skip
     status, _, data = post(site, "/api/open", {"id": site.ids.ml})
     assert status == 409 and data["error"] == f"#{site.ids.ml} has no packet folder"
@@ -2022,11 +2022,24 @@ def test_open_hands_the_browser_the_apply_link_and_the_packets_files(site):
     assert call(site, "POST", "/api/open", {"id": site.ids.ready})[0] == 403  # no token
 
 
-def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site):
+NOT_WEB_LINKS = ["C:\\Windows\\System32\\calc.exe", "file:///etc/passwd", "http:///x",
+                 "https://[bad", "javascript:alert(1)"]  # fmt: skip
+
+
+@pytest.mark.parametrize("link", NOT_WEB_LINKS)
+def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site, link):
+    # The page opens only "url"; "skipped" is the stored link it left out, for the page to say so.
     with JobDB(site.db_path) as db, db.write():
-        db.set_fields(site.ids.ready, url="C:\\Windows\\System32\\calc.exe")
+        db.set_fields(site.ids.ready, url=f" {link} ")
     status, _, data = post(site, "/api/open", {"id": site.ids.ready})
-    assert status == 200 and data["url"] == ""
+    assert status == 200 and (data["url"], data["skipped"]) == ("", link)
+
+
+def test_open_skips_nothing_for_a_job_with_no_link(site):
+    with JobDB(site.db_path) as db, db.write():
+        db.set_fields(site.ids.ready, url="")
+    status, _, data = post(site, "/api/open", {"id": site.ids.ready})
+    assert status == 200 and (data["url"], data["skipped"]) == ("", "")
 
 
 def test_open_starts_nothing_on_the_server(site, monkeypatch):
@@ -2159,7 +2172,7 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
     assert status == 200
     assert (data["id"], data["title"], data["company"]) == (site.ids.ready, "AI Engineer", "Acme")
-    assert data["url"] == "https://example.com/AI-Engineer"
+    assert (data["url"], data["skipped"]) == ("https://example.com/AI-Engineer", "")
     assert data["checks"] == [
         "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
         "check the dates",
@@ -2175,6 +2188,18 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("link", "url", "skipped"),
+    [("", "", ""), *[(link, "", link) for link in NOT_WEB_LINKS]],
+)
+def test_the_review_says_which_stored_link_it_left_out(site, link, url, skipped):
+    packet(site)
+    with JobDB(site.db_path) as db, db.write():
+        db.set_fields(site.ids.ready, url=link)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert (data["url"], data["skipped"]) == (url, skipped)
 
 
 def test_the_review_sends_each_documents_page_layout_to_draw(site):
