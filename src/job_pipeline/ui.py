@@ -42,6 +42,7 @@ from . import (
     culture,
     docx_page,
     edits,
+    forms,
     from_survey,
     location,
     pages,
@@ -324,6 +325,72 @@ def addable_pieces(pieces: list[dict], ai_rule: str | None = None) -> list[dict]
         elif piece == "answers":
             found.append({"piece": piece, "label": MORE_QUESTIONS, "more": True})
     return found
+
+
+FORM_UNREAD = (
+    "Couldn't read the application form from the job's board: some forms can only be read in "
+    "a browser. If it asks for something this packet lacks, pick it below."
+)
+NO_FORM_READER = (
+    "This server can't read application forms. If the form asks for something this packet "
+    "lacks, pick it below."
+)
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def form_check(
+    fields: list[forms.Field] | None, pieces: list[dict], ai_rule: str | None = None
+) -> dict:
+    """What a fresh read of the application form says a packet lacks, for the review's add
+    section: {read, materials, missing, rule, message}. missing is each piece the form asks
+    for that pieces (review_pieces) lacks, in order, as {piece, label, why, details}: details
+    pre-fills what the person sends to add it (the cover letter's help text, or the essay
+    questions, each with its help text, as apply.essay_fields reads them back). No essays
+    under a rule on applicants using AI: ai_rule (the job's recorded one), else one the form's
+    questions state (rule). fields None: the form wasn't read."""
+    if fields is None:
+        return {"read": False, "materials": [], "missing": [], "rule": "", "message": FORM_UNREAD}
+    materials = forms.summarize(fields).materials
+    rule = ai_rule or apply.ai_rule("", [(f.label, f.description) for f in fields]) or ""
+    have = {p["piece"] for p in pieces}
+    missing = []
+    if "Resume" in materials and "resume" not in have:
+        missing.append(("resume", "The form asks for a resume", ""))
+    letter = next((m for m in materials if m.startswith("Cover Letter")), None)
+    if letter and "letter" not in have:
+        about = [f.description for f in fields if forms.document(f) == "Cover Letter"]
+        why = "The form asks for a cover letter" + letter.removeprefix("Cover Letter").lower()
+        missing.append(("letter", why, "\n".join(_one_line(a) for a in about if a.strip())))
+    essays = [f for f in fields if forms.is_essay(f)]
+    if essays and "answers" not in have and not rule:
+        blocks = [
+            "\n".join(t for t in (_one_line(f.label), _one_line(f.description)) if t)
+            for f in essays
+        ]
+        count = f"{len(essays)} essay question{'s' if len(essays) != 1 else ''}"
+        missing.append(("answers", f"The form asks {count}", "\n\n".join(blocks)))
+    if missing:
+        message = "The form asks for what's picked below: check it, then have the AI write it."
+    else:
+        message = "The form doesn't ask for anything this packet lacks."
+    if essays and "answers" not in have and rule:
+        message += (
+            " It also asks essay questions, but the posting has a rule on applicants using AI, "
+            "so job-pipeline doesn't draft them."
+        )
+    return {
+        "read": True,
+        "materials": materials,
+        "missing": [
+            {"piece": piece, "label": PIECE_LABELS[piece], "why": why, "details": details}
+            for piece, why, details in missing
+        ],
+        "rule": rule,
+        "message": message,
+    }
 
 
 def pdf_file(docx: str) -> str:
@@ -1094,10 +1161,10 @@ COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-# a run's answers, and the review's revisions, undos and added (and removed) pieces
+# a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
 RUN_POSTS = frozenset(
     {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add",
-     "/api/review/remove"}
+     "/api/review/remove", "/api/review/form"}
 )  # fmt: skip
 SET_UP_POSTS = (
     frozenset(
@@ -1168,6 +1235,9 @@ class Workspace:
     company_scans: CompanyScans | None = None
     # The review's PDF of each packet .docx, cached outside its packets; None: no PDFs.
     previews: Previews | None = None
+    # Reads a job's application form again (a DB row -> its fields, None when it can't be
+    # read), outside any agent, for the review's Check the form again; None: this server can't.
+    read_form: Callable[[dict], list[forms.Field] | None] | None = None
 
     def __post_init__(self) -> None:
         if self.book is None:
@@ -1206,15 +1276,20 @@ class Workspace:
         """Whether it may use AI at all: on its own key, or on the server's AI account."""
         return self.ai or self.own_key()
 
-    def sync_profile(self, view: dict, *, force: bool = False) -> dict:
+    def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
         keeping values the person wrote themselves unless force; view plus "profile_sync", how
-        that went."""
+        that went. dry_run only works it out (what is held, and what would change), writing no
+        file and no synced record, as reading the survey on a page load does."""
         if not view.get("complete") or self.prefs_path is None:
             return view
         try:
             outcome = from_survey.sync(
-                self.onboarding, self.prefs_path, self.applicant_path, force=force
+                self.onboarding,
+                self.prefs_path,
+                self.applicant_path,
+                force=force,
+                dry_run=dry_run,
             )
             synced = outcome.view() | {"error": ""}
         except (ValueError, OSError):  # a file that can't be read: nothing written
@@ -1258,6 +1333,9 @@ class App:
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
+    # Each job's fit with the causes (prefs mission), in place: (jobs, causes, own_ai) -> None,
+    # as llm.rate_mission scores them.
+    rate_mission: Callable[[list[Job], str, object], None] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
     _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
@@ -1418,7 +1496,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/companies":
             self._json(self._companies())
         elif path == "/api/onboarding":
-            self._json(self._onboarding().view())
+            # with what a finished survey's sync would keep, so a reload still shows it
+            self._json(self._ws().sync_profile(self._onboarding().view(), dry_run=True))
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/commute":
@@ -1519,6 +1598,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._undo(body))
         elif path == "/api/review/add":
             self._json({"run": self._add_piece(body)}, HTTPStatus.ACCEPTED)
+        elif path == "/api/review/form":
+            self._json(self._check_form(body))
         elif path == "/api/review/remove":
             self._json(self._remove_piece(body))
         elif path == "/api/onboarding/answer":
@@ -2100,14 +2181,15 @@ class Handler(BaseHTTPRequestHandler):
                     disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
-        url = str(row.get("url") or "").strip()
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
         self._json(
             {
                 "id": row["id"],
                 "title": row.get("title") or "",
                 "company": row.get("company") or "",
                 "status": row.get("status") or "",
-                "url": url if apply.is_web_link(url) else "",
+                "url": url,  # the apply page, a web link only
+                "skipped": skipped,  # a stored link left out for not being one, to say so
                 "checks": review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
@@ -2215,6 +2297,34 @@ class Handler(BaseHTTPRequestHandler):
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
+    def _check_form(self, body) -> dict:
+        """POST /api/review/form {"id"}: read the job's application form again (no run and no
+        agent) for what its packet lacks: form_check, plus the review's addable pieces as they
+        are now. A rule on applicants using AI the form shows is recorded on the job, as a
+        build records it, so its essays are never drafted."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        row, folder = self._packet(job_id)
+        ws = self._ws()
+        pieces = review_pieces(folder)
+        if ws.read_form is None:
+            check = {**form_check(None, pieces), "message": NO_FORM_READER}
+        else:
+            try:
+                fields = ws.read_form(row)
+            except Exception as e:  # noqa: BLE001 - a board that changed: the form wasn't read
+                logging.getLogger(__name__).warning("#%s form: %s", job_id, e)
+                fields = None
+            check = form_check(fields, pieces, row.get("ai_rule"))
+        if check["rule"] and not row.get("ai_rule"):
+            try:
+                with ws.open_db() as db:
+                    db.set_ai_rule(job_id, check["rule"])
+            except DBError as e:
+                logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
+        return {**check, "addable": addable_pieces(pieces, check["rule"] or row.get("ai_rule"))}
+
     def _undo(self, body) -> dict:
         """POST /api/review/undo {"id", "piece": resume|letter|answers}: put back the version
         of that piece of the job's packet that its last revision replaced, on the spot (no run
@@ -2267,19 +2377,16 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     def _open(self, body) -> dict:
-        """What the person's own browser opens for a job: its apply page (a web link only) and
-        its packet's files, which download from PACKET_PATH. Nothing opens on the server: the
+        """What the person's own browser opens for a job: its apply page (a web link only; a
+        stored link that isn't one comes back as "skipped", for the page to say so) and its
+        packet's files, which download from PACKET_PATH. Nothing opens on the server: the
         person may be on another computer."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
         row, folder = self._packet(job_id)
-        url = str(row.get("url") or "").strip()
-        return {
-            "ok": True,
-            "url": url if apply.is_web_link(url) else "",
-            "files": packet_files(folder),
-        }
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
+        return {"ok": True, "url": url, "skipped": skipped, "files": packet_files(folder)}
 
     def _packet(self, job_id: int) -> tuple[dict, Path]:
         """The account's job and its packet folder; refused when it has none."""
@@ -2470,8 +2577,39 @@ class Handler(BaseHTTPRequestHandler):
                 row = db.get(job_id)
         except DBError as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
-        rows = job_rows([row], self._prefs(), ws.applications)
+        prefs = self._prefs()
+        if added and not row["mission"]:
+            self._rate_mission(job_id, job, prefs.mission)
+        rows = job_rows([row], prefs, ws.applications)
         return {"job": rows[0] if rows else row, "added": added}
+
+    def _rate_mission(self, job_id: int, job: Job, causes: str) -> None:
+        """Score a job added from the page against the causes, in the background, when the
+        account may use AI. The score is saved as a scan's would be (not as a correction), and
+        only while the job still has none; a failed call leaves 0 (no signal)."""
+        ws, rate = self._ws(), self.app.rate_mission
+        if rate is None or not causes.strip() or not ws.may_use_ai():
+            return
+        own_ai = ws.own_ai
+
+        def work() -> None:
+            log = logging.getLogger(__name__)
+            try:
+                rate([job], causes, own_ai())
+            except LLMError:
+                log.exception("couldn't rate job %s against the causes", job_id)
+                return
+            if not job.mission:
+                return
+            try:
+                with ws.open_db() as db, db.write():
+                    row = db.get(job_id)
+                    if not row["mission"] and "mission" not in row["edited"]:
+                        db.set_fields(job_id, mission=job.mission)
+            except DBError:  # removed since, or the database is busy: no signal, as before
+                log.exception("couldn't save job %s's mission score", job_id)
+
+        self.app.background(work)
 
     def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
         self._send(json.dumps(data).encode("utf-8"), "application/json", status)

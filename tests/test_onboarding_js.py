@@ -183,6 +183,19 @@ def test_kept_values_can_be_replaced_with_the_answers_from_the_summary():
     assert shown["reloads"] == 2  # and the jobs table is ranked again by the new values
 
 
+def test_reloading_a_finished_survey_shows_the_kept_values_and_the_button():
+    # GET /api/onboarding reports the held files itself, so no save is needed to see them.
+    loaded = survey_view({i: ["x"] for i in IDS}, at=None, complete=True) | {
+        "profile_sync": {"written": [], "held": ["prefs.yaml"], "notes": [], "unused": [],
+                         "error": "", "changes": [KEPT_HOME]},
+    }  # fmt: skip
+    shown = run_survey({"*": loaded, "/api/onboarding/pull": IDLE_PULL}, [])
+    assert shown["question"] == "Your profile"
+    assert [c["path"] for c in shown["calls"] if c["method"] == "POST"] == []  # nothing saved
+    assert any("home (Arden, ME → Boston, MA)" in n for n in shown["notes"])
+    assert "Use my answers instead" in shown["notes"]
+
+
 def test_the_summary_has_no_settings_note_when_everything_was_used():
     answers = {i: ["x"] for i in IDS}
     shown = run_survey(

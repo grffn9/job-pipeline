@@ -170,6 +170,53 @@ def test_a_draft_passes_on_that_the_text_is_not_a_posting():
         manual.draft("", "Sign in to continue.", FakeLLM({"is_posting": False}))
 
 
+class Rater(FakeLLM):
+    """Plays llm.Chain for read_posting (the canned reply) and rate_mission (score, or
+    mission_error to raise), keeping each mission prompt."""
+
+    def __init__(self, reply=None, error=None, score=4, mission_error=None):
+        super().__init__(reply, error)
+        self.score, self.mission_error, self.mission_prompts = score, mission_error, []
+
+    def run(self, prompt, web=False, task=None):
+        if task != "mission":
+            return super().run(prompt, web, task)
+        self.mission_prompts.append(prompt)
+        if self.mission_error:
+            raise llm.LLMError(self.mission_error)
+        return json.dumps([{"id": 0, "mission": self.score}])
+
+
+CAUSES = "climate and clean energy"
+
+
+def test_a_job_is_rated_against_the_causes_from_its_posting():
+    job, backend = Job("Acme", "ML Engineer", LINK), Rater(score=5)
+    manual.rate_mission(job, "We build grid-scale batteries.", CAUSES, backend)
+    assert job.mission == 5
+    (prompt,) = backend.mission_prompts
+    assert CAUSES in prompt and "grid-scale batteries" in prompt and "ML Engineer at Acme" in prompt
+
+
+@pytest.mark.parametrize("causes, ai", [("", True), (CAUSES, False), ("   ", True)])
+def test_no_causes_or_no_ai_leaves_mission_with_no_signal(causes, ai):
+    job, backend = Job("Acme", "ML Engineer", LINK), Rater()
+    manual.rate_mission(job, LONG_POSTING, causes, backend if ai else None)
+    assert (job.mission, backend.mission_prompts) == (0, [])
+
+
+def test_a_failed_rating_leaves_mission_with_no_signal():
+    job = Job("Acme", "ML Engineer", LINK)
+    manual.rate_mission(job, LONG_POSTING, CAUSES, Rater(mission_error="quota"))
+    assert job.mission == 0
+
+
+def test_a_rating_without_a_posting_goes_on_the_company_and_title():
+    job, backend = Job("Acme", "ML Engineer", LINK, description=""), Rater(score=2)
+    manual.rate_mission(job, "", CAUSES, backend)
+    assert job.mission == 2 and "ML Engineer at Acme" in backend.mission_prompts[0]
+
+
 # --- the guided command ---
 
 LINK = "https://example.com/jobs/1"
@@ -236,6 +283,38 @@ def only_row(ns):
     with JobDB(ns.db, create=False) as db:
         (row,) = db.list()
     return row
+
+
+def with_causes(ns, causes=CAUSES):
+    """A prefs file naming these causes, as --prefs flags."""
+    prefs = ns.tmp / "prefs.yaml"
+    prefs.write_text(f"mission: {causes!r}\n" if causes else "{}\n", encoding="utf-8")
+    return ["--prefs", str(prefs)]
+
+
+def test_add_rates_the_new_jobs_mission_fit_against_the_causes(adding):
+    adding.ai = Rater({"company": "Acme", "title": "ML Engineer"}, score=4)
+    adding.answers = [LINK, "", "", "", "", "n"]
+    assert run_add(adding, *with_causes(adding)) == 0
+    assert only_row(adding)["mission"] == 4
+    (prompt,) = adding.ai.mission_prompts
+    assert CAUSES in prompt and LONG_POSTING[:200] in prompt
+
+
+@pytest.mark.parametrize("flags, causes", [([], ""), (["--llm", "none"], CAUSES)])
+def test_add_without_causes_or_ai_saves_the_job_with_no_mission_signal(adding, flags, causes):
+    adding.ai = Rater({"company": "Acme", "title": "ML Engineer"})
+    adding.answers = [LINK, "Acme", "ML Engineer", "", "", "n"]
+    assert run_add(adding, *flags, *with_causes(adding, causes)) == 0
+    assert only_row(adding)["mission"] == 0 and adding.ai.mission_prompts == []
+
+
+def test_add_saves_the_job_when_rating_its_mission_fails(adding):
+    adding.ai = Rater({"company": "Acme", "title": "ML Engineer"}, mission_error="quota")
+    adding.answers = [LINK, "", "", "", "", "n"]
+    assert run_add(adding, *with_causes(adding)) == 0
+    row = only_row(adding)
+    assert (row["company"], row["mission"]) == ("Acme", 0)
 
 
 def test_the_guided_flow_offers_the_draft_and_takes_corrections(adding, capsys):
@@ -520,6 +599,23 @@ def test_a_batch_saves_good_links_reports_bad_ones_and_exits_with_an_error(batch
     assert batch.prompts == [] and batch.built == []
     for row in rows:
         assert (batch.apps / apply.packet_for(row) / apply.DESCRIPTION).is_file()
+
+
+class TwoRatedJobs(TwoJobs):
+    """TwoJobs, each also rated 3 against the causes."""
+
+    def run(self, prompt, web=False, task=None):
+        if task == "mission":
+            return json.dumps([{"id": 0, "mission": 3}])
+        return super().run(prompt, web, task)
+
+
+def test_a_batch_rates_each_added_jobs_mission_fit(batch):
+    batch.ai = TwoRatedJobs()
+    batch.file.write_text(f"{GOOD_1}\n{GOOD_2}\n", encoding="utf-8")
+    assert run_add(batch, "--file", str(batch.file), *with_causes(batch)) == 0
+    with JobDB(batch.db, create=False) as db:
+        assert [r["mission"] for r in db.list()] == [3, 3]
 
 
 def test_a_batch_skips_saved_links_and_builds_only_with_apply(batch, capsys):

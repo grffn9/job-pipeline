@@ -10,7 +10,7 @@ from . import balance, benefits, culture, dedup, growth, llm, location, stabilit
 from .comp import Pay
 from .db import norm, parse_date
 from .match import Target
-from .models import CATEGORIES, Job
+from .models import Job, category_priority
 from .prefs import Prefs
 
 # Extra work each required document costs. Resume, optional items and unknown names cost 0.
@@ -216,7 +216,7 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
         if key == "location":
             parts.append(verdict(rec, prefs).sort)
         elif key == "fde":
-            parts.append(CATEGORIES.get(rec.get("category") or "", len(CATEGORIES)))
+            parts.append(category_priority(rec.get("category") or "", prefs.titles))
         elif key == "comp":
             pay = _pay(rec)
             band = max(int(prefs.comp_band), 1)

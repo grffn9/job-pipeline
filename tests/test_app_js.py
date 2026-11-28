@@ -369,6 +369,21 @@ def test_a_built_packet_opens_for_review_over_the_page():
     assert "https://acme.example/jobs/12" in shown["links"]
 
 
+def test_the_review_says_when_it_left_out_a_stored_link_that_is_not_a_web_page():
+    out = review_views()
+    out["/api/review/12"] = REVIEW | {"url": "", "skipped": "https://[bad"}
+    shown = run_page(out, actions=[{"click": "review", "id": 12}])
+    note = [t for t in shown["text"] if "https://[bad" in t]
+    assert note == ["This job's stored link isn't a web page, so it can't open: https://[bad"]
+    assert "https://[bad" not in shown["links"]
+
+
+def test_the_review_says_nothing_about_a_link_it_opens():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert not [t for t in shown["text"] if "isn't a web page" in t]
+    assert "https://acme.example/jobs/12" in shown["links"]
+
+
 def test_the_review_shows_each_piece_in_turn():
     shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert "Dear Acme," in shown["text"] and "Jane Doe" not in shown["text"]
@@ -811,6 +826,101 @@ def test_an_add_the_server_refuses_says_why():
         actions=[{"click": "review", "id": 12}, {"add": "letter"}],
     )
     assert "Couldn't ask for that: the packet already has a cover letter" in shown["text"]
+
+
+FOUND = {
+    "read": True,
+    "materials": ["Resume", "Cover Letter (optional)"],
+    "missing": [
+        {"piece": "letter", "label": "Cover letter",
+         "why": "The form asks for a cover letter (optional)", "details": "Address it to Dana."},
+        {"piece": "answers", "label": "Essay answers", "why": "The form asks 1 essay question",
+         "details": "Why Acme?\nIn 200 words or fewer."},
+    ],
+    "rule": "",
+    "message": "The form asks for what's picked below: check it, then have the AI write it.",
+    "addable": RESUME_ONLY["addable"],
+}  # fmt: skip
+
+
+def check_views(found=None, review=None):
+    out = add_views(review=review)
+    out["/api/review/form"] = FOUND if found is None else found
+    return out
+
+
+def test_checking_the_form_again_marks_and_fills_in_what_it_asks_for():
+    shown = run_page(check_views(), actions=[{"click": "review", "id": 12}, "check-form"])
+    assert [c["body"] for c in shown["calls"] if c["path"] == "/api/review/form"] == [{"id": 12}]
+    add = shown["reviewAdd"]
+    assert add["check"] == {"text": "Check the form again", "disabled": False}
+    assert add["suggested"] == ["letter", "answers"] and add["picked"] == "letter"
+    assert add["details"] == "Address it to Dana."
+    assert "The form asks for a cover letter (optional)" in add["found"]
+    assert "The form asks 1 essay question" in add["found"]
+    assert "The form asks for what's picked below" in add["found"]
+
+
+def test_picking_another_suggested_piece_fills_in_its_essay_questions():
+    shown = run_page(
+        check_views(), actions=[{"click": "review", "id": 12}, "check-form", {"pickAdd": "answers"}]
+    )
+    assert shown["reviewAdd"]["details"] == "Why Acme?\nIn 200 words or fewer."
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+
+
+def test_the_filled_in_questions_are_sent_as_the_person_leaves_them():
+    shown = run_page(
+        check_views(),
+        actions=[
+            {"click": "review", "id": 12}, "check-form", {"add": "answers", "keep": True},
+        ],
+    )  # fmt: skip
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "answers", "details": "Why Acme?\nIn 200 words or fewer."}]
+
+
+def test_what_the_person_typed_is_never_replaced_by_a_suggestion():
+    page = check_views()
+    actions = [{"click": "review", "id": 12}, {"pickAdd": "answers"}]
+    shown = run_page(page, actions=[*actions, "check-form"])
+    assert shown["reviewAdd"]["picked"] == "letter"  # nothing typed yet: the first suggestion
+    typed = {"type": "review-add-details", "text": "My own questions"}
+    shown = run_page(page, actions=[*actions, typed, "check-form", {"pickAdd": "letter"}])
+    assert shown["reviewAdd"]["details"] == "My own questions"
+
+
+def test_a_form_that_cant_be_read_says_so_and_the_add_still_works():
+    unread = {"read": False, "materials": [], "missing": [], "rule": "",
+              "message": "Couldn't read the application form from the job's board.",
+              "addable": RESUME_ONLY["addable"]}  # fmt: skip
+    shown = run_page(
+        check_views(found=unread),
+        actions=[{"click": "review", "id": 12}, "check-form", {"add": "letter"}],
+    )
+    assert shown["reviewAdd"]["found"] == "Couldn't read the application form from the job's board."
+    assert shown["reviewAdd"]["suggested"] == []
+    assert [c["body"]["piece"] for c in shown["calls"] if c["path"] == "/api/review/add"] == [
+        "letter"
+    ]
+
+
+def test_a_check_the_server_refuses_says_why():
+    shown = run_page(
+        check_views(),
+        failing={"/api/review/form": "#12 has no packet folder"},
+        actions=[{"click": "review", "id": 12}, "check-form"],
+    )
+    assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
+
+
+def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
+    ruled = {**FOUND, "missing": FOUND["missing"][:1], "rule": "Do not use AI.",
+             "addable": RESUME_ONLY["addable"][:1]}  # fmt: skip
+    shown = run_page(
+        check_views(found=ruled), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["options"] == ["letter"]
 
 
 def added_views(result: dict, state: str = "done") -> dict:
@@ -1549,6 +1659,44 @@ def test_right_clicking_a_header_opens_its_column_menu():
     assert shown["columnMenu"]["off"] == []
 
 
+@pytest.mark.parametrize(
+    "press", [{"hit": "F10", "shift": True}, {"hit": "ContextMenu"}], ids=["shift-f10", "menu-key"]
+)
+def test_the_menu_keys_on_a_header_open_its_column_menu_on_the_first_item(press):
+    shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["prevented"] is True  # not the browser's own menu
+    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right"]
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_other_keys_on_a_header_leave_the_column_menu_shut():
+    for press in [{"hit": "F10"}, {"hit": "Enter"}, {"hit": "a", "shift": True}]:
+        shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+        assert shown["columnMenu"]["open"] is False, press
+
+
+def test_the_browsers_own_contextmenu_after_the_key_doesnt_open_the_menu_again():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "F10", "shift": True}, "focused-contextmenu"],
+    )
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["opens"] == 1
+    assert shown["columnMenu"]["prevented"] is True
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_escape_puts_the_keyboard_back_on_the_header_the_menu_key_opened_it_from():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "ContextMenu"}, {"columnKey": "Escape"}],
+    )
+    assert shown["columnMenu"]["open"] is False
+    assert shown["columnMenu"]["focused"] == ""  # the sort button: no role
+    assert shown["focusedSort"] == "title"
+
+
 def test_hide_in_the_column_menu_drops_the_column_and_remembers_it():
     shown = run_page(
         four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Hide Position"}]
@@ -1978,6 +2126,84 @@ def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
     assert shown["banner"] == "Couldn't save the order: database is locked"
     assert shown["rows"] == [1, 2, 3, 4]
     assert shown["orderReset"] is False
+
+
+# --- the signal columns: Benefits and Growth (0-N scores) and Culture (a labelled score) ---
+
+SIGNAL_COLUMNS = [
+    {"key": "company", "label": "Company"},
+    {"key": "title", "label": "Position"},
+    {"key": "benefits", "label": "Benefits"},
+    {"key": "growth", "label": "Growth"},
+    {"key": "culture", "label": "Culture"},
+]
+
+
+def signal_views(jobs: list[dict]) -> dict:
+    return views(jobs) | {"/api/jobs": jobs_view(jobs, columns=SIGNAL_COLUMNS)}
+
+
+def column(shown: dict, key: str) -> list[str]:
+    """That column's cell text in each row, top to bottom."""
+    return [shown["cells"][str(id_)][key] for id_ in shown["rows"]]
+
+
+@pytest.mark.parametrize("key", ["benefits", "growth"])
+def test_a_score_cell_holds_its_number_and_is_blank_without_a_signal(key):
+    scores = {1: 3, 2: 1, 3: 0, 4: None}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(5)]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, key) == ["3", "1", "", "", ""]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_sorting_by_a_score_orders_it_numerically_with_no_signal_last(key, label):
+    # Rank order puts the no-signal rows (0, null, missing) among the scored ones.
+    scores = {1: None, 2: 2, 3: 0, 4: 4, 5: 1}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(6)]
+    up = run_page(signal_views(jobs), actions=[{"sort": label}])
+    assert up["rows"] == [5, 2, 4, 1, 3, 6]
+    down = run_page(signal_views(jobs), actions=[{"sort": label}, {"sort": label}])
+    assert down["rows"] == [4, 2, 5, 1, 3, 6]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_no_signal_rows_sort_where_blank_text_cells_do(key, label):
+    # The same rows once with a missing score and once with a blank company name.
+    filled = [1, 3, 4]
+    scored = [job(i, **({key: i} if i in filled else {})) for i in range(1, 6)]
+    named = [job(i, company=f"Co {i}" if i in filled else "") for i in range(1, 6)]
+    for clicks in (1, 2):
+        by_score = run_page(signal_views(scored), actions=[{"sort": label}] * clicks)
+        by_name = run_page(signal_views(named), actions=[{"sort": "Company"}] * clicks)
+        assert by_score["rows"] == by_name["rows"]
+        assert by_score["rows"][-2:] == [2, 5]
+
+
+def test_a_culture_cell_shows_its_label_and_is_blank_without_a_signal():
+    jobs = [
+        job(1, culture="good signs", culture_sort=3),
+        job(2, culture="", culture_sort=None),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4),
+    ]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, "culture") == ["good signs", "", "warning signs", ""]
+
+
+def test_sorting_by_culture_follows_its_score_not_its_label_with_no_signal_last():
+    jobs = [
+        job(1, culture="", culture_sort=None),
+        job(2, culture="good signs", culture_sort=3),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4, culture="ordinary", culture_sort=2),
+        job(5),
+    ]
+    up = run_page(signal_views(jobs), actions=[{"sort": "Culture"}])
+    assert up["rows"] == [3, 4, 2, 1, 5]  # warning signs, ordinary, good signs: not A to Z
+    assert column(up, "culture") == ["warning signs", "ordinary", "good signs", "", ""]
+    down = run_page(signal_views(jobs), actions=[{"sort": "Culture"}, {"sort": "Culture"}])
+    assert down["rows"] == [2, 4, 3, 1, 5]
 
 
 # --- removing a job: the row's Remove button ---

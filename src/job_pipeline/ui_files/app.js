@@ -524,6 +524,11 @@ function headerCell(col) {
       "data-key": col.key,
       draggable: "true",
       oncontextmenu: (e) => openColumnMenu(col.key, e),
+      // Chromium on macOS sends no contextmenu for these keys, so open the menu here; on
+      // the platforms that would, preventing the keydown stops that second open.
+      onkeydown: (e) => {
+        if (isMenuKey(e)) openColumnMenu(col.key, e);
+      },
       ondragstart: (e) => {
         state.dragging = col.key;
         th.classList.add("dragging");
@@ -1095,6 +1100,11 @@ function renderStatus() {
 // server's order.
 let columnMenuFor = null; // the key of the column whose menu is open
 
+// The keys that open a context menu from the keyboard: the menu key, or Shift+F10.
+function isMenuKey(e) {
+  return e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+}
+
 function columnsChanged() {
   return state.hidden.size > 0 || loadOrder().length > 0;
 }
@@ -1134,6 +1144,9 @@ function wirePopupMenu(menu, close) {
       items[(moves[e.key] + items.length) % items.length].focus();
     }
   });
+  // A contextmenu that lands on the open menu (a platform that sends it on keyup, after
+  // focus has moved into the menu) must not bring up the browser's own menu over it.
+  menu.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("click", (e) => {
     if (!menu.contains(e.target)) close(false);
   });
@@ -1442,6 +1455,10 @@ function renderReview() {
   const link = $("#review-link");
   link.hidden = !data.url;
   if (data.url) link.setAttribute("href", data.url);
+  // The server opens only a web link; say so when it left the job's stored link out.
+  const skipped = $("#review-skipped");
+  skipped.hidden = !data.skipped;
+  skipped.textContent = data.skipped ? `This job's stored link isn't a web page, so it can't open: ${data.skipped}` : "";
   $("#review-checks").replaceChildren(...data.checks.map((c) => el("li", { text: c })));
   $("#review-checks-box").hidden = !data.checks.length;
   $("#review-tabs").replaceChildren(
@@ -1543,9 +1560,69 @@ function renderReviewAdd() {
   if (!addable.length) return;
   if (!addable.some((p) => p.piece === r.addPiece)) r.addPiece = addable[0].piece;
   const select = $("#review-add-piece");
-  select.replaceChildren(...addable.map((p) => el("option", { value: p.piece, text: p.label })));
+  select.replaceChildren(
+    ...addable.map((p) => {
+      const asked = formAsks(r, p.piece);
+      const text = asked ? `${p.label} (the form asks for it)` : p.label;
+      return el("option", { value: p.piece, text, "data-suggested": Boolean(asked) });
+    }),
+  );
   select.value = r.addPiece;
+  const check = $("#review-add-check");
+  check.textContent = r.checking ? "Checking the form…" : "Check the form again";
+  check.disabled = Boolean(r.checking) || state.active.has(r.id);
+  const found = $("#review-add-found");
+  const whys = addable.map((p) => formAsks(r, p.piece)).filter(Boolean).map((m) => `${m.why}.`);
+  found.textContent = r.formCheck ? [...whys, r.formCheck.message || ""].join(" ").trim() : "";
+  found.hidden = !found.textContent;
   renderAddDetails();
+}
+
+// Check the form again: the server reads the job's application form from its board (no agent,
+// nothing sent) and says which pieces it asks for that the packet lacks, each with what to send
+// for it filled in (the essay questions with their help text) for the person to check. What
+// they typed themselves is never replaced.
+function formAsks(r, piece) {
+  const missing = (r && r.formCheck && r.formCheck.missing) || [];
+  return missing.find((m) => m.piece === piece) || null;
+}
+
+function fillAddDetails(r) {
+  const box = $("#review-add-details");
+  if (box.value.trim() && box.value !== r.filled) return; // the person's own words stay
+  const asked = formAsks(r, r.addPiece);
+  box.value = asked ? asked.details || "" : "";
+  r.filled = box.value;
+}
+
+async function checkForm() {
+  const r = state.review;
+  if (!r || r.checking) return;
+  const error = $("#review-add-error");
+  error.hidden = true;
+  r.checking = true;
+  renderReviewAdd();
+  try {
+    const found = await api("/api/review/form", { id: r.id });
+    if (state.review !== r) return; // closed or another opened meanwhile
+    r.formCheck = found;
+    if (Array.isArray(found.addable)) r.data.addable = found.addable;
+    const box = $("#review-add-details");
+    const mine = box.value.trim() && box.value !== r.filled;
+    const first = (found.missing || []).find((m) => r.data.addable.some((p) => p.piece === m.piece));
+    if (first && !mine) r.addPiece = first.piece;
+    if (!r.data.addable.some((p) => p.piece === r.addPiece) && r.data.addable.length) {
+      r.addPiece = r.data.addable[0].piece;
+    }
+    fillAddDetails(r);
+  } catch (e) {
+    if (state.review !== r) return;
+    error.textContent = `Couldn't check the form: ${e.message}`;
+    error.hidden = false;
+  } finally {
+    r.checking = false;
+    if (state.review === r) renderReviewAdd();
+  }
 }
 
 // What the review calls a piece being added, in its messages.
@@ -1585,6 +1662,7 @@ async function addPiece(event) {
     await api("/api/review/add", { id: r.id, piece: piece.piece, details });
     r.adding = piece; // tellEnded says how it went and shows it once it's written
     $("#review-add-details").value = "";
+    r.filled = "";
     toast(
       piece.more
         ? "The AI is drafting your new essay questions: the review shows them once it's done"
@@ -2013,6 +2091,7 @@ function renderReviewBusy() {
   $("#review-add-submit").title = state.ai ? "" : applyBlocked({ status: "ready" });
   $("#review-add-piece").disabled = Boolean(a);
   $("#review-add-details").disabled = Boolean(a);
+  $("#review-add-check").disabled = Boolean(a) || Boolean(r.checking);
 }
 
 function closeReview() {
@@ -2756,8 +2835,10 @@ function wire() {
     if (!state.review) return;
     state.review.addPiece = e.target.value;
     $("#review-add-error").hidden = true;
+    fillAddDetails(state.review);
     renderAddDetails();
   });
+  $("#review-add-check").addEventListener("click", checkForm);
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
@@ -2815,7 +2896,7 @@ function wire() {
     } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);
-    } else if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && state.cell) {
+    } else if (isMenuKey(e) && state.cell) {
       openCellMenu(state.cell, cellElement(state.cell), e);
     }
   });
