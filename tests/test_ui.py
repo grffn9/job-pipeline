@@ -4408,7 +4408,10 @@ class FakeServer:
 
 @pytest.fixture
 def served(monkeypatch):
-    """What `job-pipeline ui` served, and the pages it opened in the browser."""
+    """What `job-pipeline ui` served, and the pages it opened in the browser. It signs in with
+    Cloudflare Access's development bypass (the conftest's DEV_AUTH_EMAIL), so requests to it
+    need no session; test_ui_sign_in.py tests the page's own sign-in."""
+    monkeypatch.setenv("AUTH_PROVIDER", "cloudflare")
     seen = SimpleNamespace(servers=[], browser=[])
 
     def fake_serve(app, port, host="127.0.0.1"):
@@ -5426,7 +5429,7 @@ def _run_isolated_pytest(
     tmp_dir: Path,
     extra_env: dict[str, str] | None = None,
 ):
-    """Run pytest on target inside root with private temp vars and --confcutdir."""
+    """Run pytest on target inside root with private temp vars, --confcutdir and no bytecode."""
     import os
     import subprocess
     import sys
@@ -5439,6 +5442,9 @@ def _run_isolated_pytest(
     env.pop("PYTEST_DEBUG_TEMPROOT", None)
     for var in ("TMP", "TEMP", "TMPDIR"):
         env[var] = str(tmp_dir)
+    # Everything the inner run writes stays under tmp_dir's tree: no .pyc beside the repo's
+    # tests/conftest.py and test_ui.py, which another suite in this checkout also imports.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.run(
         [
             sys.executable,
@@ -5491,6 +5497,35 @@ def test_run_isolated_pytest_sets_private_temp_vars_and_bounds_collection(tmp_pa
     assert data["TEMP"] == str(private_tmp)
     assert data["TMPDIR"] == str(private_tmp)
     assert Path(data["gettempdir"]).resolve() == private_tmp.resolve()
+
+
+def test_run_isolated_pytest_writes_no_bytecode_beside_modules_it_imports(tmp_path, monkeypatch):
+    # The inner runs import the repo's tests/conftest.py and test_ui.py; caching their bytecode
+    # there would write into the checkout that another suite running at once also writes to.
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "plain_helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (shared / "test_shared_helper.py").write_text("OTHER = 2\n", encoding="utf-8")
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    (suite / "test_imports.py").write_text(
+        "import importlib.util, os, sys\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_imports():\n"
+        "    shared = Path(os.environ['SHARED'])\n"
+        "    sys.path.insert(0, str(shared))\n"
+        "    import test_shared_helper\n"
+        "    spec = importlib.util.spec_from_file_location('plain', shared / 'plain_helper.py')\n"
+        "    module = importlib.util.module_from_spec(spec)\n"
+        "    spec.loader.exec_module(module)\n"
+        "    assert module.VALUE + test_shared_helper.OTHER == 3\n",
+        encoding="utf-8",
+    )
+    result = _run_isolated_pytest(suite, suite, tmp_path / "tmp", {"SHARED": str(shared)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(shared.rglob("__pycache__")) == []
 
 
 def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_nothing(tmp_path):

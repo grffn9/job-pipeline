@@ -44,6 +44,15 @@ and builds per-job application packets (tailored resume and cover letter) for th
   a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
   text the ui shows (the full error goes to the log), `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+- Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
+  `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
+  scrypt password hashes, hashed session tokens (the `jp_session` cookie), the owner's one-time
+  invite and reset codes and failed tries; `ui.App.users` turns it on, `Handler._signed_in` sets
+  `request.user` from the cookie, and only `ui.PUBLIC_GETS`/`PUBLIC_POSTS` answer without one
+  (`/signin`, signin.js; everything else 401s or redirects there). `/account` (account.js) changes
+  the password and signs out, and for `OWNER_EMAIL` manages the others (`/api/users/*`);
+  `job-pipeline users` lists them and makes codes. Otherwise `auth/cloudflare_access.py` verifies
+  each request's Access assertion.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
   job's `position`; the jobs view itself stays in rank order) and
@@ -166,7 +175,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 
 ## Auth and deployment
 
-- Every UI route goes through `auth.cloudflare_access`; identity comes only from `request.user`.
+- Every UI route goes through `auth.cloudflare_access`, or with `AUTH_PROVIDER=app` through an
+  `auth.users` session; identity comes only from `request.user`.
 - Adding an auth-exempt path needs the owner's approval. Leave that PR open and explain the reason.
 - The `app` compose service never publishes `ports:`, and do not add a compose override file.
 - UI feature tests use the development auth fixture in `tests/conftest.py` (or a signed Access token).

@@ -938,6 +938,23 @@ def _blank(placeholder: str) -> str:
     return _line(placeholder.strip("[] ")).lower()
 
 
+def _merged(first: dict, then: dict) -> dict:
+    """Two runs' closing summaries for one document as one: each list keeps first's items,
+    then adds then's that aren't already in it (blanks compared as _blank, the rest as _line,
+    ignoring case)."""
+    merged = {}
+    for key in _SUMMARY_LISTS:
+        same = _blank if key == "placeholders" else lambda x: _line(x).lower()
+        items = list(first.get(key, []))
+        seen = {same(x) for x in items}
+        for x in then.get(key, []):
+            if same(x) not in seen:
+                seen.add(same(x))
+                items.append(x)
+        merged[key] = items
+    return merged
+
+
 def _last_line(text: str) -> str:
     """The last non-blank line, tidied and cut to a readable length."""
     line = next((s.strip() for s in reversed((text or "").splitlines()) if s.strip()), "")
@@ -2335,7 +2352,10 @@ class _Job:
         """Flag what the person must check: blanks left in each document (found in it or
         reported by the agent), the questions the agent would have asked, posting requirements
         it says the documents don't cover, and the form's essays."""
-        said = {kind: parse_summary(reply) for kind, reply in self.replies if reply is not None}
+        said: dict[str, dict] = {}
+        for kind, reply in self.replies:  # a fitting run's summary adds to its build run's
+            if reply is not None:
+                said[kind] = _merged(said.get(kind, {}), parse_summary(reply))
         flag = self.flags.append
         for kind, file, text in docs:
             found = placeholders(text)

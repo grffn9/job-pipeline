@@ -44,6 +44,7 @@ from . import (
 )
 from . import prefs as prefs_file
 from .auth import cloudflare_access
+from .auth import users as app_users
 from .companies import (
     attach_sources,
     load_sources,
@@ -1961,6 +1962,56 @@ def _ui_workspace(
     )
 
 
+@dataclass(frozen=True)
+class _SignIn:
+    """Who signs people in to `job-pipeline ui`: Cloudflare Access (access) or the server's own
+    accounts (users), and the local developer's email (the AI policy's stand-in)."""
+
+    access: cloudflare_access.Settings | None = None
+    users: app_users.UserStore | None = None
+    local_owner: bool = False  # the owner makes their account without a code
+    development_email: str | None = None
+
+
+def _sign_in(profiles: Path) -> _SignIn:
+    """AUTH_PROVIDER's sign-in, from the environment. RuntimeError for a setting that can't
+    work: a missing Cloudflare setting, or the server's own accounts with no owner."""
+    if app_users.provider() == app_users.CLOUDFLARE:
+        access = cloudflare_access.settings()
+        return _SignIn(access=access, development_email=access.development_email)
+    owner = accounts.owner()
+    if not owner:
+        raise RuntimeError(
+            f"{app_users.PROVIDER_VAR}=app needs {accounts.OWNER_VAR}: the email of the account "
+            "that manages the others"
+        )
+    local = os.environ.get("APP_ENV") == "development"
+    store = app_users.UserStore(
+        Path(profiles) / app_users.FILE, owner, open_sign_up=app_users.open_sign_up()
+    )
+    return _SignIn(users=store, local_owner=local, development_email=owner if local else None)
+
+
+def _sign_in_lines(sign_in: _SignIn, url: str) -> list[str]:
+    """What the server says at start about signing in, with the owner's one-time setup link
+    while the owner has no account on a server that isn't this computer."""
+    store = sign_in.users
+    if store is None:
+        return []
+    who = (
+        "anyone who can reach this server may create an account"
+        if store.open_sign_up
+        else "people need an invite code from the owner to create an account"
+    )
+    lines = [f"Sign-in: accounts of its own ({who}; owner {store.owner})"]
+    if not sign_in.local_owner and (code := store.owner_setup_code()):
+        lines.append(
+            f"Owner setup: create {store.owner}'s account at {url}signin#invite={code} "
+            "(works once, for 7 days; a restart makes a new one)"
+        )
+    return lines
+
+
 def _ai_line(policy: accounts.Policy) -> str:
     """What the server says at start about who uses its AI login."""
     if policy.ai_users is None:
@@ -1979,16 +2030,17 @@ def _own_keys_line(secret: bool) -> str:
 def cmd_ui(args) -> int:
     """Serve the page with the job table and an Apply button per job, each signed-in account
     on its own files."""
+    profiles = onboarding.profiles_folder(ROOT)
     try:
-        access_settings = cloudflare_access.settings()
+        sign_in = _sign_in(profiles)
     except RuntimeError as e:
         _print(f"error: {e}")
         return 2
-    if access_settings.bypass:
+    access_settings = sign_in.access
+    if access_settings is not None and access_settings.bypass:
         _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
-    profiles = onboarding.profiles_folder(ROOT)
-    policy = accounts.policy(development_email=access_settings.development_email)
+    policy = accounts.policy(development_email=sign_in.development_email)
     try:
         secret = accounts.credential(profiles).available()  # a bad secret stops here
         limits = _ui_limits()
@@ -2037,7 +2089,9 @@ def cmd_ui(args) -> int:
         ),
         hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
         bind_host=os.environ.get("APP_HOST", ui.HOST),
-        access=cloudflare_access.Verifier(access_settings),
+        access=cloudflare_access.Verifier(access_settings) if access_settings else None,
+        users=sign_in.users,
+        local_owner=sign_in.local_owner,
     )
     try:
         server = ui.serve(app, args.port)
@@ -2046,6 +2100,8 @@ def cmd_ui(args) -> int:
         return 2
     with server:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
+        for line in _sign_in_lines(sign_in, server.url):
+            _print(line)
         _print(_ai_line(policy))
         _print(_own_keys_line(secret))
         _print(_limits_line(limits))
@@ -2228,6 +2284,16 @@ def cmd_remove_account(args) -> int:
             "policy, restart the app, then remove the account"
         )
         return 1
+    profiles = onboarding.profiles_folder(ROOT)
+    store = None
+    if "email" in user and (Path(profiles) / app_users.FILE).is_file():
+        store = app_users.UserStore(Path(profiles) / app_users.FILE, accounts.owner() or "")
+        if store.signs_in(name):
+            _print(
+                f"error: {name} can still sign in to the page: Turn sign-in off (or Remove "
+                "sign-in) in People on the Account page first"
+            )
+            return 1
     if not paths.folder.is_dir():
         _print(f"error: {name} has no account folder at {paths.folder}")
         return 1
@@ -2248,7 +2314,47 @@ def cmd_remove_account(args) -> int:
     except accounts.AccountError as e:
         _print(f"error: {e}")
         return 1
+    if store is not None and store.signs_in(name) is not None:
+        store.remove(name)  # turned off: so it can't be turned back on into an empty folder
     _print(f"Deleted {name}'s account and all of its files.")
+    return 0
+
+
+def cmd_users(args) -> int:
+    """The ui's own sign-ins (AUTH_PROVIDER=app): list them, or make an invite or reset code
+    for one email, to hand over yourself."""
+    profiles = onboarding.profiles_folder(ROOT)
+    store = app_users.UserStore(Path(profiles) / app_users.FILE, accounts.owner() or "")
+    try:
+        if args.users_cmd == "invite":
+            code = store.invite(args.email)
+            _print(f"Invite code for {args.email}: {code}")
+            _print(f"Or send the link: <the page's address>/signin#invite={code}")
+            _print("It works once, for 7 days.")
+            return 0
+        if args.users_cmd == "reset":
+            code = store.reset_code(args.email)
+            _print(f"Reset code for {args.email}: {code}")
+            _print(f"Or send the link: <the page's address>/signin#reset={code}")
+            _print("It works once, for 7 days; their other sessions end when they use it.")
+            return 0
+    except app_users.SignInError as e:
+        _print(f"error: {e}")
+        return 2
+    listed = store.listing()
+    rows = listed["users"]
+    if not rows:
+        _print(f"No accounts in {store.path}")
+    width = max((len(u["email"]) for u in rows), default=0)
+    for u in rows:
+        state = "turned off" if u["disabled"] else "active"
+        role = "  (owner)" if u["owner"] else ""
+        last = u["last_sign_in"] or "never"
+        _print(f"{u['email']:<{width}}  {u['name']}  {state}  last signed in {last}{role}")
+    if rows:
+        _print(f"{len(rows)} account{'s' if len(rows) != 1 else ''} in {store.path}")
+    for invite in listed["invites"]:
+        _print(f"Invited, not yet signed up: {invite['email']} (until {invite['expires']})")
     return 0
 
 
@@ -2831,6 +2937,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="list the ui's accounts: each one's email, job count and last activity",
     )
     ac.set_defaults(func=cmd_accounts)
+
+    us = sub.add_parser(
+        "users",
+        help="list the ui's own sign-ins, or make an invite or reset code for one email",
+        description="With AUTH_PROVIDER=app, `job-pipeline ui` has accounts of its own, kept "
+        "in users.db in the profiles folder. List them (the default), or make the code that "
+        "lets EMAIL create its account (invite) or set a new password (reset). Hand the code "
+        "over yourself: the server sends no email. The owner does the same from the Account "
+        "page.",
+    )
+    uss = us.add_subparsers(dest="users_cmd")
+    uss.add_parser("list", help="every account, its status and last sign-in, and open invites")
+    for name, text in (
+        ("invite", "make an invite code for EMAIL to create its account with"),
+        ("reset", "make a reset code for EMAIL's account to set a new password with"),
+    ):
+        one = uss.add_parser(name, help=text)
+        one.add_argument("email", metavar="EMAIL")
+    us.set_defaults(func=cmd_users, users_cmd="list")
 
     sk = sub.add_parser(
         "secret-key",
