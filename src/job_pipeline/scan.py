@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
@@ -213,10 +214,31 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
         pass
 
 
-def _fill(matches: list[Job], src: Source | None, params: dict, backend, causes: str = "") -> None:
+def _company_stability(company: str, backend) -> Callable[[], int]:
+    """The AI's judgement of how secure a job at company looks (llm.rate_company_stability),
+    asked the first time it is wanted and remembered, so a scan judges each company once."""
+    judged: list[int] = []
+
+    def judge() -> int:
+        if not judged:
+            judged.append(llm.rate_company_stability(company, backend))
+        return judged[0]
+
+    return judge
+
+
+def _fill(
+    matches: list[Job],
+    src: Source | None,
+    params: dict,
+    backend,
+    causes: str = "",
+    company_stability: Callable[[], int] | None = None,
+) -> None:
     """Details (the application form where the board has one), rule-based materials/deadline/
-    clearance, pay, the benefits, growth and balance scores, the stability signal, LLM enrichment
-    and, with causes (prefs mission), the AI's mission score, in place."""
+    clearance, pay, the benefits, growth and balance scores, the stability signal (from the
+    posting, else company_stability's judgement of the employer), LLM enrichment and, with
+    causes (prefs mission), the AI's mission score, in place."""
     own = [j for j in matches if j.source != "llm"]  # scan_site already filled the rest
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda j: _details(src, j, params), own))
@@ -234,6 +256,11 @@ def _fill(matches: list[Job], src: Source | None, params: dict, backend, causes:
         j.growth = j.growth or growth.score(j.description)
         j.balance = j.balance or balance.score(j.description)
         j.stability = j.stability or stability.score(j.title, j.description, j.company)
+    unsure = [j for j in matches if not stability.read(j.stability)]
+    if company_stability is not None and unsure:  # the posting says nothing: ask of the company
+        signal = company_stability()
+        for j in unsure:
+            j.stability = signal
     if backend is not None and own:
         llm.enrich(own, backend)  # also settles clearance the rules left "unclear"
     if backend is not None and causes:
@@ -260,6 +287,7 @@ def _promote(
     backend,
     prefs: Prefs,
     res: Result,
+    company_stability: Callable[[], int] | None = None,
 ) -> Job | None:
     """rep needs an active clearance that only its details showed: drop it, and make the next
     best member of its group (fresh copies of the postings as merged) the row, filled the same
@@ -271,7 +299,7 @@ def _promote(
         alt.category, alt.level, alt.reason = rep.category, rep.level, rep.reason
         if src is not None and src.describe and not alt.description:
             alt.description = src.describe(alt, params)  # only the best one was described
-        _fill([alt], src, params, backend, prefs.mission)
+        _fill([alt], src, params, backend, prefs.mission, company_stability)
         if alt.clearance == "active":
             res.filtered.append((alt, ACTIVE_CLEARANCE))
             others = [m for m in others if m is not alt]
@@ -390,13 +418,14 @@ def scan_company(
         else:
             matches = _rule_matches(cands, target)
 
-        _fill(matches, src, company.params, backend, prefs.mission)
+        judge = _company_stability(company.name, backend) if backend is not None else None
+        _fill(matches, src, company.params, backend, prefs.mission, judge)
 
         kept_matches = []
         for j in matches:
             if prefs.drop_active_clearance and j.clearance == "active":
                 group_members = members.get(id(j), [])
-                j = _promote(j, group_members, src, company.params, backend, prefs, res)
+                j = _promote(j, group_members, src, company.params, backend, prefs, res, judge)
                 if j is None:
                     continue
             j.pay = comp.choose(j.pays, _places_best_first(j, prefs))

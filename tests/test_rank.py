@@ -816,3 +816,25 @@ def test_in_your_order_with_no_placed_jobs_stays_in_rank_order():
     ranked = [{"id": 5, "position": 0}, {"id": 3, "position": 0}, {"id": 9, "position": 0}]
     assert in_your_order(ranked) == ranked
     assert in_your_order(ranked) is not ranked
+
+
+def test_fde_key_ranks_survey_titles_in_their_order_ahead_of_similar():
+    rows = [
+        row("Sim", category="Similar"),
+        row("Ops", category="Operations Analyst"),
+        row("Fin", category="financial analyst"),  # any case
+        row("Odd", category="Something new"),
+        row("Fde", category="FDE"),
+    ]
+    p = prefs("fde", titles=("Financial Analyst", "Operations Analyst"))
+    assert order(rows, p) == ["Fin", "Ops", "Fde", "Sim", "Odd"]
+
+
+def test_fde_key_keeps_the_ai_categories_order_without_survey_titles():
+    rows = [
+        row("Sim", category="Similar"),
+        row("Ml", category="ML Engineer"),
+        row("Fin", category="Financial Analyst"),
+        row("Fde", category="FDE"),
+    ]
+    assert order(rows, prefs("fde")) == ["Fde", "Ml", "Sim", "Fin"]

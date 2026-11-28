@@ -12,9 +12,11 @@ import webbrowser
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
+
+import yaml
 
 from . import (
     accounts,
@@ -40,7 +42,14 @@ from . import (
 )
 from . import prefs as prefs_file
 from .auth import cloudflare_access
-from .companies import attach_sources, load_sources, parse_checklist, tick
+from .companies import (
+    attach_sources,
+    load_sources,
+    merge_checklist,
+    merge_sources,
+    parse_checklist,
+    tick,
+)
 from .company_book import CompanyBook
 from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
 from .match import prefilter
@@ -106,6 +115,10 @@ def cmd_scan(args) -> int:
     except onboarding.OnboardingError as e:
         _print(f"error: {e}")
         return 2
+    if target is not None:  # its matches rank by the survey's titles, in its order
+        prefs = replace(prefs, titles=target.titles)
+    # The role the summary calls out: the survey's first title, else forward-deployed (FDE).
+    lead = target.titles[0] if target is not None else "FDE"
     if args.survey_companies:
         if not args.survey:
             _print("error: --survey-companies needs --survey (the survey's folder)")
@@ -183,11 +196,11 @@ def cmd_scan(args) -> int:
                     continue
                 totals["matches"] += len(res.matches)
                 filtered.update(reason for _, reason in res.filtered)
-                fde = sum(1 for j in res.matches if j.category == "FDE")
+                leads = sum(1 for j in res.matches if _is_lead(j, lead))
                 _print(
                     f"  ✓ {c.name}: {res.fetched} postings, {len(res.candidates)} candidates, "
                     f"{len(res.matches)} matches"
-                    + (f" ({fde} FDE)" if fde else "")
+                    + (f" ({leads} {lead})" if leads else "")
                     + (f", {len(res.filtered)} filtered" if res.filtered else "")
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
@@ -227,12 +240,17 @@ def cmd_scan(args) -> int:
         _print(f"Filtered out {filtered.total()}: {reasons}")
     if backend is not None:
         _print(f"LLM usage: {backend.usage()}")
-    fdes = [j for r in all_results for j in r.matches if j.category == "FDE"]
-    if fdes:
-        _print("\nForward-deployed roles:")
-        for j in fdes:
+    leads = [j for r in all_results for j in r.matches if _is_lead(j, lead)]
+    if leads:
+        _print(f"\n{'Forward-deployed' if target is None else lead} roles:")
+        for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
+
+
+def _is_lead(job, lead: str) -> bool:
+    """Whether a match is of the role the scan summary calls out (any case)."""
+    return " ".join(job.category.split()).lower() == " ".join(lead.split()).lower()
 
 
 def _write_report(run_dir: Path, res: Result) -> None:
@@ -334,6 +352,32 @@ def cmd_check(args) -> int:
     return 1 if bad else 0
 
 
+def cmd_check_prompts(args) -> int:
+    """Compare each bundled prompt with the same-named one in your prompts folder, so the
+    bundled fallbacks don't fall out of step with your prompt library (or the reverse)."""
+    folder = Path(args.prompts_dir).expanduser() if args.prompts_dir else prompts.prompts_dir(ROOT)
+    if folder is None:
+        _print("error: no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)")
+        return 2
+    try:
+        results = prompts.compare_bundled(folder)
+    except prompts.PromptError as e:
+        _print(f"error: {e}")
+        return 2
+    for r in results:
+        _print(f"  {r.state:<15} {r.name}" + (f": {r.detail}" if r.detail else ""))
+        if args.diff and r.state == "differs":
+            _print(prompts.bundled_diff(r).rstrip("\n"))
+    same = sum(r.state == "same" for r in results)
+    adapted = sum(r.state == "adapted" for r in results)
+    bad = sum(not r.ok for r in results)
+    counts = [f"{same} the same"] + ([f"{adapted} adapted"] if adapted else [])
+    _print(
+        f"{len(results)} bundled prompts against {folder}: {', '.join(counts)}, {bad} out of step"
+    )
+    return 1 if bad else 0
+
+
 def find_root(start: Path) -> Path:
     """The job-pipeline project folder at or above start (where .env, jobs.db and runs/ live);
     start itself when it isn't inside one."""
@@ -375,13 +419,39 @@ def _data_default(var: str) -> str:
     return str(path) if path else DATA_FILES[var]
 
 
+def _merge_data_file(var: str, target: Path, seed: Path) -> None:
+    """Add the companies the project's copy has and target lacks to target, keeping everything
+    target has (its comments, the boards Setup found, its ticks and its own mappings)."""
+    try:
+        text, repo = target.read_text(encoding="utf-8"), seed.read_text(encoding="utf-8")
+        if var == SOURCES_VAR:
+            merged, added, conflicts = merge_sources(text, repo)
+        else:
+            (merged, added), conflicts = merge_checklist(text, repo), []
+        if merged != text:
+            boards.write_file(target, merged)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
+        _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
+        return
+    if added:
+        _print(f"Added {', '.join(added)} to {target} from {seed} ({var})")
+    if conflicts:
+        _print(f"Kept {target}'s own mapping for {', '.join(conflicts)}, which {seed} maps "
+               f"differently ({var})")  # fmt: skip
+
+
 def _seed_data_files() -> None:
     """Copy the project's sources.yaml and companies.md to where JOB_PIPELINE_SOURCES and
     JOB_PIPELINE_COMPANIES point (the hosted app's data volume) when no copy is there yet. An
-    existing copy, with the boards Setup found since, is never overwritten."""
+    existing copy, with the boards Setup found since, is never overwritten: the companies the
+    project's copy has and it lacks are added to it instead (`_merge_data_file`)."""
     for var, name in DATA_FILES.items():
         target, seed = _env_file(var), ROOT / name
-        if target is None or target.exists() or not seed.is_file():
+        if target is None or not seed.is_file():
+            continue
+        if target.exists():
+            if target.resolve() != seed.resolve():
+                _merge_data_file(var, target, seed)
             continue
         try:
             data = seed.read_bytes()
@@ -603,18 +673,14 @@ def cmd_build_commute(args) -> int:
 
 def _survey_files(args) -> tuple[Path, Path, Path]:
     """The survey folder, prefs file and applicant profile `prefs from-survey` works on: an
-    account's own (--email), else --survey with the usual prefs file and applicant profile;
-    --prefs and --applicant pick others."""
-    if args.email:
-        email = args.email.strip().lower()
-        if "@" not in email:
-            raise ValueError(f"{args.email!r} isn't an email: give the account's sign-in email")
-        paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
-        folder, prefs, person = paths.onboarding, paths.prefs, paths.applicant
-    else:
-        folder = Path(args.survey).expanduser()
-        prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
-        person = applicant.profile_path(ROOT)
+    existing account's own (--account, which main has already checked), else --survey with
+    the usual prefs file and applicant profile, or the --prefs and --applicant given."""
+    if args.account:
+        paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
+        return paths.onboarding, paths.prefs, paths.applicant
+    folder = Path(args.survey).expanduser()
+    prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
+    person = applicant.profile_path(ROOT)
     if args.prefs:
         prefs = Path(args.prefs).expanduser()
     if args.applicant:
@@ -730,6 +796,45 @@ def cmd_revise(args) -> int:
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
+
+
+def cmd_rename_documents(args) -> int:
+    """Name the resume and cover letter of packets built before the applicant's name was known
+    after the applicant, without running the agent (the review does it as it opens, too)."""
+    person = apply.applicant_name(ROOT)
+    if not apply.file_stem(person):
+        _print(
+            "error: there's no applicant name to name the documents after: set first_name and "
+            f"last_name in {applicant.profile_path(ROOT)}, or finish the setup survey"
+        )
+        return 2
+    applications = apply.applications_root(ROOT)
+    with _open_db(args, create=False) as db:
+        try:
+            rows = [db.get(i) for i in dict.fromkeys(args.ids)]
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        if not args.ids:
+            rows = db.list() + db.list(removed=True)
+    rows = [r for r in rows if r.get("packet")]
+    counts = dict.fromkeys(("renamed", "unchanged", "left"), 0)
+    for row in rows:
+        out = apply.rename_documents(row, applications=applications, person=person)
+        if out.status == "renamed":
+            _print(f"  ✓ {_label(row)}: {', '.join(out.files)}")
+            counts["renamed"] += 1
+        elif out.status == "unchanged":
+            counts["unchanged"] += 1
+        else:
+            _print(f"  ✗ {_label(row)}: {out.message}")
+            counts["left"] += 1
+    plural = "" if counts["renamed"] == 1 else "s"
+    _print(
+        f"Renamed the documents of {counts['renamed']} packet{plural}; "
+        f"{counts['unchanged']} already named after you; {counts['left']} left as they were"
+    )
+    return 1 if counts["left"] else 0
 
 
 def cmd_apply(args) -> int:
@@ -1577,6 +1682,7 @@ def _ui_workspace(
         book=book,
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
+        person=lambda: apply.applicant_name(ROOT, env),  # its applicant profile, else survey
         read_form=read_form,
     )
 
@@ -1830,6 +1936,10 @@ def _account_environ(args) -> dict[str, str]:
     if getattr(args, "db", None) or getattr(args, "prefs", None):
         raise accounts.AccountError(
             "--account uses the account's own database and prefs: drop --db and --prefs"
+        )
+    if getattr(args, "applicant", None):  # prefs from-survey
+        raise accounts.AccountError(
+            "--account uses the account's own applicant profile: drop --applicant"
         )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
@@ -2164,6 +2274,21 @@ def build_parser() -> argparse.ArgumentParser:
     _account_flag(rv)
     rv.set_defaults(func=cmd_revise)
 
+    rn = sub.add_parser(
+        "rename-documents",
+        help="name built packets' resumes and cover letters after you, without a rebuild",
+        description="Rename the resume and cover letter of packets built before your name was "
+        "known (<packet>_Resume.docx) to First_Last_Resume.docx, as builds now name them, "
+        "with their kept versions, so review, undo and --essays-only keep working. A document "
+        "open in Word, or a name already taken, leaves that packet as it was.",
+    )
+    rn.add_argument(
+        "ids", type=int, nargs="*", metavar="id", help="job ids (default: every built packet)"
+    )
+    rn.add_argument("--db", help=DB_HELP)
+    _account_flag(rn)
+    rn.set_defaults(func=cmd_rename_documents)
+
     ad = sub.add_parser(
         "add",
         help="enter one job by hand, or a file of links, and offer to build its packet",
@@ -2245,12 +2370,18 @@ def build_parser() -> argparse.ArgumentParser:
         "keys and comments stay; a file whose own values differ is left alone unless --force.",
     )
     where = fs.add_mutually_exclusive_group(required=True)
-    where.add_argument("--email", help="a ui account's sign-in email: use its own files")
+    where.add_argument(
+        "--account", "--email", dest="account", metavar="EMAIL",
+        help=ACCOUNT_HELP + " (--email is its older spelling)",
+    )  # fmt: skip
     where.add_argument("--survey", help="the survey's folder (the one holding answers.json)")
-    fs.add_argument("--prefs", help="prefs file to fill (default: the account's, else the usual)")
+    fs.add_argument(
+        "--prefs",
+        help="with --survey: prefs file to fill (default: JOB_PIPELINE_PREFS or prefs.yaml)",
+    )
     fs.add_argument(
         "--applicant",
-        help="applicant profile to fill (default: the account's, else JOB_PIPELINE_APPLICANT "
+        help="with --survey: applicant profile to fill (default: JOB_PIPELINE_APPLICANT "
         "or applicant.yaml)",
     )
     fs.add_argument("--force", action="store_true", help="replace values that differ")
@@ -2346,6 +2477,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
     c.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     c.set_defaults(func=cmd_check)
+
+    cp = sub.add_parser(
+        "check-prompts",
+        help="check the bundled prompts match your prompt library's copies",
+        description="Compare each prompt shipped with job-pipeline with the same-named one in "
+        "your prompts folder: copies must match, and an adapted prompt's library file must be "
+        "unchanged since it was ported. Changes nothing.",
+    )
+    cp.add_argument(
+        "--prompts-dir",
+        help="your prompts folder (default: JOB_PIPELINE_PROMPTS_DIR, else PROMPTS_DIR)",
+    )
+    cp.add_argument("--diff", action="store_true", help="show how each differing copy differs")
+    cp.set_defaults(func=cmd_check_prompts)
     return p
 
 
