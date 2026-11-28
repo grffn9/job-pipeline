@@ -267,6 +267,18 @@ def _fill(
         llm.rate_mission(matches, causes, backend)
 
 
+def _company_culture(matches: list[Job], company: Company, backend) -> None:
+    """Give the matches whose postings showed nothing of their team and culture (0) the score
+    the company's own pages show, asked once per company per scan and only when one needs it.
+    A posting's own score always wins."""
+    todo = [j for j in matches if not j.culture]
+    if not todo:
+        return
+    score = llm.company_culture(company.name, backend, company.params.get("careers_url", ""))
+    for j in todo:
+        j.culture = score
+
+
 def _copy(job: Job) -> Job:
     """job as fetched and described, with list fields of its own (merging mutates them)."""
     return replace(
@@ -430,6 +442,8 @@ def scan_company(
                     continue
             j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
             kept_matches.append(j)
+        if backend is not None:
+            _company_culture(kept_matches, company, backend)
         kept_matches.sort(key=lambda j: rank.sort_key(rank.record(j), prefs))
         res.matches = kept_matches
     except Exception as e:  # noqa: BLE001 - one company failing must not stop the run

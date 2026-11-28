@@ -292,3 +292,56 @@ def test_run_agent_fill_handles_blocker(on_path, monkeypatch, tmp_path):
     )
     assert res.success is False
     assert res.stopped == "a CAPTCHA (a bot check for you to complete)"
+
+
+# ---------------------------------------------------------------- the review's browser read
+
+
+def test_the_browser_agent_is_off_until_the_server_turns_it_on():
+    found = {"claude": "/bin/claude", "npx": "/bin/npx"}
+    assert agent_fill.unavailable({}, found.get) == (f"{agent_fill.BROWSER_AGENT_VAR} isn't on")
+    assert agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: "off"}, found.get)
+    assert agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: " On "}, found.get) is None
+
+
+@pytest.mark.parametrize("missing", ["claude", "npx"])
+def test_the_browser_agent_needs_claude_and_npx(missing):
+    found = {"claude": "/bin/claude", "npx": "/bin/npx"}
+    del found[missing]
+    why = agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: "on"}, found.get)
+    assert why == f"'{missing}' isn't on PATH"
+
+
+def test_read_form_can_run_its_browser_headless(on_path, monkeypatch, tmp_path):
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        return agent.RunResult(returncode=0, timed_out=False, out="[]", err="")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    agent_fill.read_form("https://example.com/apply", agent.AgentSpec("claude"), tmp_path)
+    cfg = json.loads((tmp_path / "mcp_config.json").read_text(encoding="utf-8"))
+    assert "--headless" not in cfg["mcpServers"]["playwright"]["args"]
+    agent_fill.read_form(
+        "https://example.com/apply", agent.AgentSpec("claude"), tmp_path, visible=False
+    )
+    cfg = json.loads((tmp_path / "mcp_config.json").read_text(encoding="utf-8"))
+    assert "--headless" in cfg["mcpServers"]["playwright"]["args"]
+
+
+def test_a_saved_form_read_loads_back(tmp_path):
+    fields = [
+        forms.Field("Resume", "file", True, "resume"),
+        forms.Field("Why us?", "long", True, "q1", "In 200 words."),
+    ]
+    path = tmp_path / "forms" / "12.json"
+    agent_fill.save_form(path, fields, url="https://example.com/apply", rule="No AI.")
+    assert agent_fill.load_form(path) == fields
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert (saved["url"], saved["rule"]) == ("https://example.com/apply", "No AI.")
+    assert saved["read"]  # when
+
+
+def test_a_missing_or_broken_form_read_loads_as_none(tmp_path):
+    assert agent_fill.load_form(tmp_path / "none.json") is None
+    for text in ("{", "[]", '{"fields": "x"}', '{"fields": [{"kind": "long"}]}'):
+        (tmp_path / "bad.json").write_text(text, encoding="utf-8")
+        assert agent_fill.load_form(tmp_path / "bad.json") is None
