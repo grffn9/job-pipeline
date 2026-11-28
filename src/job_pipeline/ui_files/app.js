@@ -1828,8 +1828,7 @@ function drawPages(preview, layout) {
 // may run past the bottom margin, as in Word), its space before, the boundaries between its
 // lines (a table's, between its rows) and its paragraph's keep and widow flags.
 function measureBlock(box, block) {
-  const top = box.getBoundingClientRect().top;
-  const height = box.getBoundingClientRect().height;
+  const { top, height } = box.getBoundingClientRect();
   const item = { height, bottom: height, before: 0, cuts: [] };
   if (box.docText) {
     const text = box.docText.getBoundingClientRect();
@@ -1910,7 +1909,7 @@ function planPages(items, room) {
       return;
     }
     const prev = items[i - 1];
-    if (item.keep_next && sheet().length && !(prev && prev.keep_next && prev.kind !== "break")) {
+    if (item.keep_next && sheet().length && !(prev && prev.keep_next)) { // a run's first
       const reach = kept(i);
       if (reach !== null && !fits(reach) && reach - (item.before || 0) <= room + 1) turn();
     }
