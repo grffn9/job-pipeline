@@ -48,13 +48,17 @@
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
 // review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
-// Undo last change, {add: piece, details} picks that piece under Found another application
+// Undo last change, "remove" presses the button that removes a piece added from the review
+// (`reviewRemove` in the output: whether it is shown and disabled, and its text),
+// {add: piece, details} picks that piece under Found another application
 // requirement?, types details and asks the AI to write it (`reviewAdd` in the output: whether
 // that section shows, its pieces, its details box's label and whether its button is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
 // `sheets` the review's drawn Word pages, each as its texts joined with "|".
+// setup `call: [name, ...args]` calls that function of the page's once it has settled, and
+// the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 "use strict";
 
 const vm = require("node:vm");
@@ -265,6 +269,8 @@ function document_() {
     querySelector,
     querySelectorAll,
     createElement: (tag) => new Node(tag),
+    // no layout here: a range has no line boxes, so no paragraph is split
+    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [] }),
     addEventListener(type, fn) {
       (pageListeners[type] ||= []).push(fn);
     },
@@ -299,6 +305,7 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const {
     script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
+    call = null,
   } = JSON.parse(input);
   const calls = [];
   const confirms = [];
@@ -332,7 +339,7 @@ async function main() {
     prompt: () => "",
     open() {},
   };
-  vm.runInNewContext(script, {
+  const context = {
     window,
     document: document_(),
     fetch,
@@ -345,7 +352,8 @@ async function main() {
     clearTimeout() {},
     setImmediate,
     console,
-  });
+  };
+  vm.runInNewContext(script, context);
   for (let i = 0; i < 10; i++) await tick();
   if (!locked) {
     window.lockTabs(false); // a set-up profile: onboarding.js opens Jobs and Runs
@@ -404,6 +412,9 @@ async function main() {
       node("review-form").fire("submit");
     } else if (action === "undo") {
       node("review-undo").fire("click");
+    } else if (action === "remove") {
+      node("review-remove").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.add !== undefined) {
       const select = node("review-add-piece");
       select.value = action.add;
@@ -650,6 +661,11 @@ async function main() {
         disabled: Boolean(node("review-with-pdfs").disabled),
       },
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
+      reviewRemove: {
+        shown: !node("review-remove").hidden,
+        disabled: Boolean(node("review-remove").disabled),
+        text: node("review-remove").textContent,
+      },
       reviewAdd: {
         shown: !node("review-add").hidden,
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
@@ -667,6 +683,7 @@ async function main() {
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),
       storage: Object.fromEntries(store),
+      called: call ? context[call[0]](...call.slice(1)) : null,
     }),
   );
 }

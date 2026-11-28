@@ -154,6 +154,11 @@ class JobNotFound(DBError):
     pass
 
 
+def removed_message(job_id: int) -> str:
+    """Why apply won't build a job the person removed (`restore` puts it back)."""
+    return f"#{job_id} was removed: restore it first"
+
+
 class NoDatabase(DBError):
     """Opened without create, and there is no job database at the path yet."""
 
