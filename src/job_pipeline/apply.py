@@ -1160,12 +1160,13 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         out.message = f"#{row['id']} has no packet to undo a change in"
         return out
     out.packet = folder.name
-    label, file = REVISABLE[piece], piece_file(folder, piece)
+    label = REVISABLE[piece]
     lock = folder / LOCK
     if why := _claim(lock):
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece)  # once the lock is held: no rename moves it now
         earlier = earlier_version(folder, piece)
         if earlier is None:
             out.message = f"there's no earlier {label} to go back to"
@@ -1248,12 +1249,12 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
         out.message = f"#{row['id']} has no packet to remove a {label} from"
         return out
     out.packet = folder.name
-    file = piece_file(folder, piece)
     lock = folder / LOCK
     if why := _claim(lock):
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece)  # once the lock is held: no rename moves it now
         if not (folder / file).is_file():
             out.message = f"the packet has no {label} to remove"
             return out
@@ -1323,10 +1324,6 @@ def revise(
         out.message = f"#{row['id']} has no packet to revise: build it first"
         return out
     name = out.packet = folder.name
-    file = piece_file(folder, piece, person)
-    if not (folder / file).is_file():
-        out.message = f"the packet has no {REVISABLE[piece]} to revise"
-        return out
     job = _Job(
         db=db,
         row=row,
@@ -1346,6 +1343,10 @@ def revise(
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece, person)  # once the lock is held: no rename moves it now
+        if not (folder / file).is_file():
+            out.message = f"the packet has no {REVISABLE[piece]} to revise"
+            return out
         out = job.revise(piece, file, request)
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:
         out.message = str(e)
@@ -1388,10 +1389,6 @@ def add(
         out.message = f"#{row['id']} has no packet to add a {label} to: build it first"
         return out
     name = out.packet = folder.name
-    file = piece_file(folder, piece, person)
-    if (folder / file).exists() and piece != "answers":  # more questions go after the answers
-        out.message = f"the packet already has a {label}: ask the AI to change it instead"
-        return out
     essays = essay_fields(details) if piece == "answers" else []
     if piece == "answers" and not essays:
         out.message = "paste the essay questions the application form asks"
@@ -1422,6 +1419,10 @@ def add(
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece, person)  # once the lock is held: no run writes it now
+        if (folder / file).exists() and piece != "answers":  # more questions: after the answers
+            out.message = f"the packet already has a {label}: ask the AI to change it instead"
+            return out
         out = job.add(piece, file, details)
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:
         out.message = str(e)
