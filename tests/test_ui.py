@@ -1156,6 +1156,19 @@ def test_adding_a_job_without_a_database_creates_it(new_site):
     ]
 
 
+def test_adding_the_first_job_to_a_new_account_makes_no_empty_backup(new_site):
+    new_site.ws.backups = new_site.tmp_path / "runs"
+    body = {"company": "Manual Co", "title": "Applied AI Engineer"}
+    assert post(new_site, "/api/add", body)[0] == 201
+    assert new_site.missing.is_file()
+    assert not new_site.ws.backups.exists()  # nothing was there to keep
+    # Once it exists, the next add backs it up first, as an edit would.
+    assert post(new_site, "/api/add", {"company": "Other Co", "title": "ML Engineer"})[0] == 201
+    (backup,) = (new_site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert [r["title"] for r in db.list()] == ["Applied AI Engineer"]
+
+
 # --- the Companies tab ---
 
 
@@ -1898,6 +1911,26 @@ def test_manual_job_can_be_added_from_the_page(site):
     )
     status, _, duplicate = post(site, "/api/add", body)
     assert status == 201 and duplicate["added"] is False and duplicate["job"]["id"] == job["id"]
+
+
+def test_the_days_first_added_job_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    first = {"company": "Manual Co", "title": "Applied AI Engineer", "notes": "met them"}
+    assert post(site, "/api/add", first)[0] == 201
+    assert post(site, "/api/add", {"company": "Other Co", "title": "ML Engineer"})[0] == 201
+    (backup,) = folder.glob("jobs-*.db")  # one backup for the day
+    with JobDB(backup) as db:  # the database as it was before the first add
+        assert {r["company"] for r in db.list()} == {"Acme", "Zeta"}
+
+
+def test_a_refused_add_writes_nothing_and_makes_no_backup(site):
+    site.ws.backups = site.tmp_path / "runs"
+    before = len(call(site, "GET", "/api/jobs")[2]["jobs"])
+    for body in ({"company": "Manual Co"}, {"title": "Applied AI Engineer"}):
+        assert post(site, "/api/add", body)[0] == 400
+    assert len(call(site, "GET", "/api/jobs")[2]["jobs"]) == before
+    assert not site.ws.backups.exists()
 
 
 def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
