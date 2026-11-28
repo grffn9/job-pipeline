@@ -750,7 +750,9 @@ is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan
 
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
-real run would stop on. `--open` opens a job's apply page and packet folder, after building it
+real run would stop on. A job an earlier build or `--agent-fill` found a rule on applicants
+using AI for shows as skipped unless `--force` (the real run reads the posting again, so a rule
+taken down since doesn't stop it). `--open` opens a job's apply page and packet folder, after building it
 or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
@@ -839,7 +841,9 @@ How it works:
 1. **Reads the form first**: The agent opens the job's application page in a visible browser and
    extracts the form questions, fields, and page text. This allows the AI-rule check to run on the
    form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
-   answers into `answers.md`.
+   answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
+   now stops the fill and is recorded on the job, so `list`, the ui and `export` show
+   `AI rule`.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, uploads the packet's
