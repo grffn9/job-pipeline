@@ -802,7 +802,11 @@ def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_s
     slots = ui.Slots(1)
     slots.acquire()  # the run's own
     lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.02)
-    files = progress.FileProgress(tmp_path, poll=0.01, beat_wait=0.5)
+    # One beat's write may retry for up to RETRIES * RETRY_WAIT while the run has slot.json
+    # open (Windows refuses the replace meanwhile), so a beat wait shorter than that would
+    # take one slow beat for a stopped server.
+    beat_wait = progress.RETRIES * progress.RETRY_WAIT + 0.5
+    files = progress.FileProgress(tmp_path, poll=0.05, beat_wait=beat_wait)
     got = {}
 
     def ask():
@@ -818,10 +822,12 @@ def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_s
     slots.acquire()  # another run takes the slot, so no grant comes
     progress.answer(tmp_path, 1, ["Yes"])
     wait_for(lambda: progress.read(tmp_path).get("state") == "slot")
-    time.sleep(1.0)  # twice the beat wait, with the server alive
-    assert worker.is_alive() and not got
-    lent.end()  # the server stops
-    worker.join(10)
+    try:
+        time.sleep(beat_wait + 0.5)  # past the beat wait, with the server alive
+        assert worker.is_alive() and not got
+    finally:
+        lent.end()  # the server stops
+    worker.join(beat_wait + 10)
     assert got == {"gone": True}
 
 
@@ -2047,7 +2053,7 @@ class FakeRater:
         if self.error:
             raise llm.LLMError(self.error)
         for j in jobs:
-            j.mission = self.score
+            j.mission, j.mission_causes = self.score, llm.causes_key(causes)
 
 
 MANUAL = {"company": "Manual Co", "title": "Applied AI Engineer"}
@@ -2071,6 +2077,7 @@ def test_a_job_added_from_the_page_is_rated_against_the_causes(site):
     row = added_row(site)
     assert rate.calls == [([("Manual Co", "Applied AI Engineer")], "Clean energy", None)]
     assert row["mission"] == 4 and "mission" not in row["edited"]  # a scan's score, not yours
+    assert row["mission_causes"] == llm.causes_key("Clean energy")  # so a rescan keeps it
 
 
 @pytest.mark.parametrize("causes, ai", [("", True), ("Clean energy", False)])
@@ -6123,6 +6130,160 @@ def test_a_title_that_looks_like_html_is_shown_as_text(site, browser):
     assert page.inner_text("#cell-value") == title
     assert page.locator(".formula-bar img").count() == 0
     assert page.evaluate("() => window.injected") is None
+
+
+def test_review_opens_the_packet_with_its_files_to_download_and_the_posting_link(site, browser):
+    """A built packet's Review (the table's Open): each file is a download link from the
+    server, and the posting opens in a new tab, here answered locally, never the real site."""
+    packet(site)
+    page = jobs_page(site, browser)
+    page.context.route(
+        "https://example.com/**",
+        lambda route: route.fulfill(status=200, content_type="text/html", body="<p>posting</p>"),
+    )
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+    page.wait_for_selector("#review-dialog", state="visible")
+    assert page.inner_text("#review-title") == f"#{site.ids.ready} Acme — AI Engineer"
+    files = {}
+    for piece, name in (("resume", "4_Acme_AI_Resume.docx"), ("answers", "answers.md")):
+        page.click(f"#review-tabs button[data-piece='{piece}']")
+        assert page.get_attribute("#review-file", "download") == name
+        files[name] = page.get_attribute("#review-file", "href")
+        assert files[name] == f"/api/packet/{site.ids.ready}/{name}"
+    got = page.request.get(f"http://127.0.0.1:{site.port}{files['answers.md']}")
+    assert got.ok and got.body() == (site.applications / "4_Acme_AI" / "answers.md").read_bytes()
+    assert page.get_attribute("#review-link", "target") == "_blank"
+    with page.expect_popup() as opened:
+        page.click("#review-link")
+    posting = opened.value
+    posting.wait_for_load_state()
+    assert posting.url == "https://example.com/AI-Engineer"
+    assert posting.inner_text("p") == "posting"  # the stand-in page, not example.com's own
+    assert page.is_visible("#review-dialog")  # the review stays open behind it
+
+
+def test_add_job_saves_a_job_from_the_dialog_and_shows_its_new_row(site, browser):
+    page = jobs_page(site, browser)
+    before = set(row_ids(page))
+    page.click("#add-job")
+    page.wait_for_selector("#add-job-dialog", state="visible")
+    page.fill("#add-company", "Manual Co")
+    page.fill("#add-title", "Applied AI Engineer")
+    page.fill("#add-url", "https://example.com/jobs/99")
+    page.click("#add-job-save")
+    page.wait_for_selector("#add-job-dialog", state="hidden")
+    page.wait_for_function("n => document.querySelectorAll('#grid tbody tr[data-id]').length > n",
+                           arg=len(before))  # fmt: skip
+    (added,) = set(row_ids(page)) - before
+    row = f"#grid tr[data-id='{added}']"
+    assert page.inner_text(f"{row} td.c-company") == "Manual Co"
+    assert page.inner_text(f"{row} td.c-title") == "Applied AI Engineer"
+    assert page.get_attribute(f"{row} td.c-title a", "href") == "https://example.com/jobs/99"
+    assert page.inner_text("#toast") == f"Added #{added}"
+    assert (stored(site, added)["company"], stored(site, added)["url"]) == (
+        "Manual Co", "https://example.com/jobs/99")  # fmt: skip
+
+
+def test_add_job_shows_the_servers_refusal_in_the_dialog_and_adds_nothing(site, browser):
+    page = jobs_page(site, browser)
+    page.click("#add-job")
+    page.fill("#add-company", "   ")  # filled in, so the form sends it, but blank to the server
+    page.fill("#add-title", "Applied AI Engineer")
+    page.click("#add-job-save")
+    page.wait_for_selector("#add-job-error:not([hidden])")
+    assert page.inner_text("#add-job-error") == (
+        "Couldn't add this job: title and company are required"
+    )
+    assert page.is_visible("#add-job-dialog") and page.is_enabled("#add-job-save")
+    assert len(ranked_ids(site)) == 6
+    page.click("#add-job-cancel")
+    page.wait_for_selector("#add-job-dialog", state="hidden")
+    assert len(row_ids(page)) == 6
+
+
+def chip_texts(page) -> list[str]:
+    return page.eval_on_selector_all("#status-chips button", "bs => bs.map(b => b.textContent)")
+
+
+def test_the_status_picker_saves_the_status_and_updates_the_chips(site, browser):
+    page = jobs_page(site, browser)
+    picker = f"#grid tr[data-id='{site.ids.fde}'] select.status-picker"
+    with page.expect_response(lambda r: r.url.endswith("/api/update")) as answered:
+        page.select_option(picker, "interviewing")
+    assert answered.value.status == 200
+    assert answered.value.request.post_data_json == {"id": site.ids.fde, "status": "interviewing"}
+    page.wait_for_function("() => [...document.querySelectorAll('#status-chips button')]"
+                           ".some(b => b.textContent === 'interviewing 1')")  # fmt: skip
+    assert chip_texts(page) == ["All 6", "new 2", "ready 2", "applied 1", "interviewing 1"]
+    assert page.input_value(picker) == "interviewing"
+    assert stored(site, site.ids.fde)["status"] == "interviewing"
+
+
+def test_a_status_the_server_refuses_puts_the_old_one_back_and_says_why(site, browser):
+    page = jobs_page(site, browser)
+    with JobDB(site.db_path) as db, db.write():  # gone from the server since the page loaded
+        db.conn.execute("DELETE FROM jobs WHERE id = ?", (site.ids.fde,))
+    picker = f"#grid tr[data-id='{site.ids.fde}'] select.status-picker"
+    with page.expect_response(lambda r: r.url.endswith("/api/update")) as answered:
+        page.select_option(picker, "interviewing")
+    assert answered.value.status == 404
+    page.wait_for_selector("#banner:not([hidden])")
+    assert page.inner_text("#banner-text").startswith(f"Couldn't update #{site.ids.fde}: ")
+    assert page.input_value(picker) == "new"
+    assert chip_texts(page) == ["All 6", "new 3", "ready 2", "applied 1"]
+
+
+def search(page, text: str, shows: list[int]) -> None:
+    """Type into the search box and wait until the table shows just these rows, in any order
+    (it redraws once typing stops)."""
+    page.fill("#search", text)
+    page.wait_for_function(
+        "ids => [...document.querySelectorAll('#grid tbody tr[data-id]')]"
+        ".map(r => Number(r.dataset.id)).sort((a, b) => a - b).join() === ids.join()",
+        arg=sorted(shows),
+    )
+
+
+def test_the_search_box_matches_any_columns_full_text_and_clearing_it_shows_every_row(
+    site, browser
+):
+    with JobDB(site.db_path) as db:
+        far = insert(db, title="Research Engineer", locations=["Boston, MA", "Denver, CO"])
+    page = jobs_page(site, browser)
+    every = row_ids(page)
+    where = f"#grid tr[data-id='{far}'] td.c-where"
+    assert "Denver" not in page.inner_text(where)  # the cell counts the other places only
+    search(page, "denver", [far])  # but the search reads them all, whatever the case
+    assert page.inner_text("#status-left") == "1 of 7 jobs shown"
+    search(page, "zeta", [site.ids.fde, site.ids.fde2])  # another column: the company
+    search(page, "met them at a", [site.ids.ml])  # and the notes, part of a cell's text
+    search(page, "no job says this", [])
+    assert "No jobs match these filters." in page.inner_text("#grid tbody")
+    search(page, "", every)
+    assert row_ids(page) == every  # back in rank order too
+
+
+def test_jobs_the_prefs_rule_out_are_hidden_until_asked_for(site, browser):
+    site.ws.prefs = lambda: Prefs(filter_countries=frozenset({"US"}))
+    page = jobs_page(site, browser)
+    uk = f"#grid tr[data-id='{site.ids.uk}']"
+    assert site.ids.uk not in row_ids(page) and len(row_ids(page)) == 5
+    toggle = "#show-filtered-toggle"
+    assert page.is_visible(toggle)
+    assert page.inner_text(toggle) == "Show 1 job your preferences rule out"
+    page.check("#show-filtered")
+    page.wait_for_selector(uk)
+    assert page.get_attribute(uk, "class") == "dim"
+    assert page.get_attribute(uk, "title") == "Ruled out by your preferences: no location in US"
+    assert len(row_ids(page)) == 6
+    page.uncheck("#show-filtered")
+    page.wait_for_selector(uk, state="detached")
+    assert len(row_ids(page)) == 5
+
+
+def test_the_show_ruled_out_toggle_is_hidden_when_the_prefs_rule_nothing_out(site, browser):
+    page = jobs_page(site, browser)
+    assert page.is_hidden("#show-filtered-toggle") and len(row_ids(page)) == 6
 
 
 # --- the Companies tab in a browser: its wiring to Jobs and the server, and its layout ---

@@ -105,7 +105,7 @@ def rate_mission(job: Job, text: str, causes: str, backend: llm.Backend | llm.Ch
         return
     rated = replace(job, description=text or job.description)
     llm.rate_mission([rated], causes, backend)
-    job.mission = rated.mission
+    job.mission, job.mission_causes = rated.mission, rated.mission_causes
 
 
 def parse_links(text: str) -> list[str]:

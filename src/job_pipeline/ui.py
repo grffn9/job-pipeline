@@ -141,11 +141,12 @@ COLUMNS = [
     )
 ]
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
-# whether it was removed (a shown row never is), the classifier's old reasons, and the places
-# and ways of working that the Location column sums up.
+# whether it was removed (a shown row never is), the classifier's old reasons, the places
+# and ways of working that the Location column sums up, and the hash of the causes the
+# mission score was rated against.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
-    "locations", "countries", "workplace",
+    "locations", "countries", "workplace", "mission_causes",
 )  # fmt: skip
 
 
@@ -2924,7 +2925,9 @@ class Handler(BaseHTTPRequestHandler):
                 with ws.open_db() as db, db.write():
                     row = db.get(job_id)
                     if not row["mission"] and "mission" not in row["edited"]:
-                        db.set_fields(job_id, mission=job.mission)
+                        db.set_fields(
+                            job_id, mission=job.mission, mission_causes=job.mission_causes
+                        )
             except DBError:  # removed since, or the database is busy: no signal, as before
                 log.exception("couldn't save job %s's mission score", job_id)
 

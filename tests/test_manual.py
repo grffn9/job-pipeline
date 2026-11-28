@@ -198,6 +198,12 @@ def test_a_job_is_rated_against_the_causes_from_its_posting():
     assert CAUSES in prompt and "grid-scale batteries" in prompt and "ML Engineer at Acme" in prompt
 
 
+def test_a_rated_job_records_the_causes_it_was_rated_against():
+    job = Job("Acme", "ML Engineer", LINK)
+    manual.rate_mission(job, "We build grid-scale batteries.", CAUSES, Rater(score=5))
+    assert job.mission_causes == llm.causes_key(CAUSES)  # a rescan with these causes keeps it
+
+
 @pytest.mark.parametrize("causes, ai", [("", True), (CAUSES, False), ("   ", True)])
 def test_no_causes_or_no_ai_leaves_mission_with_no_signal(causes, ai):
     job, backend = Job("Acme", "ML Engineer", LINK), Rater()
@@ -296,7 +302,8 @@ def test_add_rates_the_new_jobs_mission_fit_against_the_causes(adding):
     adding.ai = Rater({"company": "Acme", "title": "ML Engineer"}, score=4)
     adding.answers = [LINK, "", "", "", "", "n"]
     assert run_add(adding, *with_causes(adding)) == 0
-    assert only_row(adding)["mission"] == 4
+    row = only_row(adding)
+    assert (row["mission"], row["mission_causes"]) == (4, llm.causes_key(CAUSES))
     (prompt,) = adding.ai.mission_prompts
     assert CAUSES in prompt and LONG_POSTING[:200] in prompt
 
