@@ -15,6 +15,7 @@ import math
 import mimetypes
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -341,6 +342,69 @@ def _one_line(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
+def _cut(text: str, limit: int) -> str:
+    """text, or as much of it as fits in limit characters with "…" after it, cut between
+    words where that keeps most of it."""
+    if len(text) <= limit:
+        return text
+    head = text[: limit - 1]
+    space = head.rfind(" ")
+    if not text[limit - 1].isspace() and space > limit // 2:
+        head = head[:space]
+    return head.rstrip() + "…"
+
+
+HELP = "Help text: "  # the line under a question that apply.essay_fields reads as its help
+
+
+def _essay_block(field: forms.Field, limit: int | None = None) -> str:
+    """One essay question as the add reads it (apply.essay_fields): the question, then its help
+    text on a "Help text:" line, cut to fit in limit characters when given."""
+    label, about = _one_line(field.label), _one_line(field.description)
+    block = f"{label}\n{HELP}{about}" if about else label
+    if limit is None or len(block) <= limit:
+        return block
+    room = limit - len(label) - 1 - len(HELP)
+    return f"{label}\n{HELP}{_cut(about, room)}" if about and room >= 2 else _cut(label, limit)
+
+
+def _fit_essays(essays: list[forms.Field]) -> tuple[str, list[forms.Field]]:
+    """The essay questions to fill in for one add, blank lines between them, as many whole
+    ones as fit in MAX_REQUEST characters (the first cut to fit should it alone run over),
+    and the ones left over for a second pass."""
+    blocks: list[str] = []
+    for n, f in enumerate(essays):
+        block = _essay_block(f)
+        if len("\n\n".join([*blocks, block])) > MAX_REQUEST:
+            if blocks:
+                return "\n\n".join(blocks), essays[n:]
+            block = _essay_block(f, MAX_REQUEST)
+        blocks.append(block)
+    return "\n\n".join(blocks), []
+
+
+def _question_key(text: str) -> str:
+    """A question compared loosely: case, spacing and punctuation aside."""
+    return " ".join(re.findall(r"\w+", str(text or "").casefold()))
+
+
+def _unanswered(essays: list[forms.Field], pieces: list[dict]) -> list[forms.Field] | None:
+    """The essays the packet's answers.md doesn't answer yet (all of them for a packet with
+    none), by its question headings; None when its text can't be compared."""
+    answers = next((p for p in pieces if p["piece"] == "answers"), None)
+    if answers is None:
+        return essays
+    text = answers.get("text")
+    if not isinstance(text, str) or text == UNREADABLE:
+        return None
+    done = {_question_key(q) for q in apply.answered_questions(text)}
+    return [f for f in essays if _question_key(f.label) not in done]
+
+
+def _questions(n: int) -> str:
+    return f"{n} essay question{'s' if n != 1 else ''}"
+
+
 def form_check(
     fields: list[forms.Field] | None, pieces: list[dict], ai_rule: str | None = None
 ) -> dict:
@@ -348,9 +412,12 @@ def form_check(
     section: {read, materials, missing, rule, message}. missing is each piece the form asks
     for that pieces (review_pieces) lacks, in order, as {piece, label, why, details}: details
     pre-fills what the person sends to add it (the cover letter's help text, or the essay
-    questions, each with its help text, as apply.essay_fields reads them back). No essays
-    under a rule on applicants using AI: ai_rule (the job's recorded one), else one the form's
-    questions state (rule). fields None: the form wasn't read."""
+    questions, each with its help text, as apply.essay_fields reads them back), never more
+    than the add takes (MAX_REQUEST: the message names the questions left for a second pass).
+    For a packet with essay answers, the required essays its answers.md doesn't answer yet
+    are More essay questions ({..., "more": True}). No essays under a rule on applicants using
+    AI: ai_rule (the job's recorded one), else one the form's questions state (rule). fields
+    None: the form wasn't read."""
     if fields is None:
         return {"read": False, "materials": [], "missing": [], "rule": "", "message": FORM_UNREAD}
     materials = forms.summarize(fields).materials
@@ -358,36 +425,53 @@ def form_check(
     have = {p["piece"] for p in pieces}
     missing = []
     if "Resume" in materials and "resume" not in have:
-        missing.append(("resume", "The form asks for a resume", ""))
+        missing.append({"piece": "resume", "why": "The form asks for a resume", "details": ""})
     letter = next((m for m in materials if m.startswith("Cover Letter")), None)
     if letter and "letter" not in have:
         about = [f.description for f in fields if forms.document(f) == "Cover Letter"]
         why = "The form asks for a cover letter" + letter.removeprefix("Cover Letter").lower()
-        missing.append(("letter", why, "\n".join(_one_line(a) for a in about if a.strip())))
+        details = _cut("\n".join(_one_line(a) for a in about if a.strip()), MAX_REQUEST)
+        missing.append({"piece": "letter", "why": why, "details": details})
     essays = [f for f in fields if forms.is_essay(f)]
-    if essays and "answers" not in have and not rule:
-        blocks = [
-            "\n".join(t for t in (_one_line(f.label), _one_line(f.description)) if t)
-            for f in essays
-        ]
-        count = f"{len(essays)} essay question{'s' if len(essays) != 1 else ''}"
-        missing.append(("answers", f"The form asks {count}", "\n\n".join(blocks)))
+    unanswered = _unanswered(essays, pieces)
+    ask = unanswered or []
+    more = "answers" in have
+    left: list[forms.Field] = []
+    if ask and not rule:
+        details, left = _fit_essays(ask)
+        why = f"The form asks {_questions(len(ask))}"
+        if more:
+            why += " your essay answers don't answer yet"
+        extra = {"label": MORE_QUESTIONS, "more": True} if more else {}
+        missing.append({"piece": "answers", **extra, "why": why, "details": details})
     if missing:
         message = "The form asks for what's picked below: check it, then have the AI write it."
     else:
         message = "The form doesn't ask for anything this packet lacks."
-    if essays and "answers" not in have and rule:
+    if left:
+        now, rest = len(ask) - len(left), len(left)
+        named = ", ".join(f'"{_one_line(f.label)}"' for f in left)
+        message += (
+            " That's more than one add takes: add "
+            + (f"these {now}" if now != 1 else "this one")
+            + " first, then check the form again for the other "
+            + (str(rest) if rest != 1 else "one")
+            + f" ({named})."
+        )
+    if ask and rule:
         message += (
             " It also asks essay questions, but the posting has a rule on applicants using AI, "
             "so job-pipeline doesn't draft them."
         )
+    elif more and essays and unanswered == []:
+        n = len(essays)
+        message += " Your essay answers already answer " + (
+            f"all {n} of its essay questions." if n != 1 else "its essay question."
+        )
     return {
         "read": True,
         "materials": materials,
-        "missing": [
-            {"piece": piece, "label": PIECE_LABELS[piece], "why": why, "details": details}
-            for piece, why, details in missing
-        ],
+        "missing": [{"label": PIECE_LABELS[m["piece"]], **m} for m in missing],
         "rule": rule,
         "message": message,
     }
@@ -1273,7 +1357,7 @@ class Workspace:
     prefs_path: Path | None = None
     applicant_path: Path | None = None
     credential: accounts.Credential | None = None  # its own AI key; None: none can be kept
-    # Where a table edit backs up its database first, once a day, as `update` does:
+    # Where a table edit or added job backs up its database first, once a day, as the CLI does:
     # <backups>/<YYYY-MM-DD>/backup. None: edits make no backup.
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
@@ -2128,9 +2212,7 @@ class Handler(BaseHTTPRequestHandler):
         ws.book.forget(known)
         deleted = kept = 0
         try:
-            with ws.open_db() as db:
-                if ws.backups is not None:
-                    db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            with self._write_db() as db:
                 deleted, kept = db.remove_company(known)
         except NoDatabase:
             pass  # no jobs to delete
@@ -2575,12 +2657,27 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     @contextmanager
-    def _edit_db(self) -> Iterator[JobDB]:
-        """Open the account's job DB for a write, with daily backup and 404/400 mapping."""
+    def _write_db(self, create: bool = False) -> Iterator[JobDB]:
+        """Open the account's job DB for a write that first backs it up, once a day, to
+        <Workspace.backups>/<today>/backup, as the CLI's writes do. With create, a missing
+        database is created instead, with no backup: an empty one has nothing to keep."""
         ws = self._ws()
-        with ws.open_db() as db:
+        try:
+            db = ws.open_db()
+        except NoDatabase:
+            if not create:
+                raise
+            db = ws.open_db(create=True)
+        else:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+        with db:
+            yield db
+
+    @contextmanager
+    def _edit_db(self) -> Iterator[JobDB]:
+        """Open the account's job DB for a write (_write_db), with 404/400 mapping."""
+        with self._write_db() as db:
             try:
                 yield db
             except JobNotFound as e:
@@ -2650,7 +2747,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url, how you learned of
-        it (learned_via) and notes optional."""
+        it (learned_via) and notes optional. The day's first change backs up the database,
+        as an edit does; a new account's first job creates it (_write_db)."""
         if not isinstance(body, dict):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
         title = str(body.get("title") or "").strip()
@@ -2663,7 +2761,7 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
-            with ws.open_db(create=True) as db:
+            with self._write_db(create=True) as db:
                 job_id, added = db.add_manual(job, date.today().isoformat(), learned_via)
                 if notes:
                     db.update(job_id, notes=notes)

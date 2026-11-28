@@ -772,6 +772,19 @@ def test_essay_questions_in_blocks_keep_the_help_text_under_each():
     assert apply.essay_fields(" \n ") == []
 
 
+def test_a_help_text_line_stays_with_the_question_above_it():
+    fields = apply.essay_fields("Why Acme?\nHelp text: In 200 words or fewer.\nWhy you?")
+    assert [(f.label, f.description) for f in fields] == [
+        ("Why Acme?", "In 200 words or fewer."),
+        ("Why you?", ""),
+    ]
+    fields = apply.essay_fields("Why Acme?\nhelp text:  Max 60 chars.\n\nWhy you?")
+    assert [(f.label, f.description) for f in fields] == [
+        ("Why Acme?", "Max 60 chars."),
+        ("Why you?", ""),
+    ]
+
+
 def forms_is_long(f) -> bool:
     return f.kind == "long"
 

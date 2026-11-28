@@ -29,7 +29,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
-  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key),
+  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
+  `llm.rate_company_stability` judges the employer, once per company per scan, when a posting gives none),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
@@ -113,7 +114,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   or for a packet with answers.md drafts more essay questions after the ones there (kept for
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
   `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
-  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers

@@ -1257,6 +1257,19 @@ def test_adding_a_job_without_a_database_creates_it(new_site):
     ]
 
 
+def test_adding_the_first_job_to_a_new_account_makes_no_empty_backup(new_site):
+    new_site.ws.backups = new_site.tmp_path / "runs"
+    body = {"company": "Manual Co", "title": "Applied AI Engineer"}
+    assert post(new_site, "/api/add", body)[0] == 201
+    assert new_site.missing.is_file()
+    assert not new_site.ws.backups.exists()  # nothing was there to keep
+    # Once it exists, the next add backs it up first, as an edit would.
+    assert post(new_site, "/api/add", {"company": "Other Co", "title": "ML Engineer"})[0] == 201
+    (backup,) = (new_site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert [r["title"] for r in db.list()] == ["Applied AI Engineer"]
+
+
 # --- the Companies tab ---
 
 
@@ -2001,6 +2014,26 @@ def test_manual_job_can_be_added_from_the_page(site):
     )
     status, _, duplicate = post(site, "/api/add", body)
     assert status == 201 and duplicate["added"] is False and duplicate["job"]["id"] == job["id"]
+
+
+def test_the_days_first_added_job_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    first = {"company": "Manual Co", "title": "Applied AI Engineer", "notes": "met them"}
+    assert post(site, "/api/add", first)[0] == 201
+    assert post(site, "/api/add", {"company": "Other Co", "title": "ML Engineer"})[0] == 201
+    (backup,) = folder.glob("jobs-*.db")  # one backup for the day
+    with JobDB(backup) as db:  # the database as it was before the first add
+        assert {r["company"] for r in db.list()} == {"Acme", "Zeta"}
+
+
+def test_a_refused_add_writes_nothing_and_makes_no_backup(site):
+    site.ws.backups = site.tmp_path / "runs"
+    before = len(call(site, "GET", "/api/jobs")[2]["jobs"])
+    for body in ({"company": "Manual Co"}, {"title": "Applied AI Engineer"}):
+        assert post(site, "/api/add", body)[0] == 400
+    assert len(call(site, "GET", "/api/jobs")[2]["jobs"]) == before
+    assert not site.ws.backups.exists()
 
 
 class FakeRater:
@@ -2900,7 +2933,7 @@ def test_form_check_suggests_the_letter_and_essays_a_packet_lacks():
          "why": "The form asks for a cover letter (optional)",
          "details": "Address it to the hiring team."},
         {"piece": "answers", "label": "Essay answers", "why": "The form asks 2 essay questions",
-         "details": "Why do you want to work at Acme?\nIn 200 words or fewer.\n\n"
+         "details": "Why do you want to work at Acme?\nHelp text: In 200 words or fewer.\n\n"
                     "Describe a system you built."},
     ]  # fmt: skip
     assert got["rule"] == "" and got["message"].startswith("The form asks for")
@@ -2912,6 +2945,10 @@ def test_the_essay_questions_it_fills_in_read_back_as_the_forms_questions():
         ("Why do you want to work at Acme?", "In 200 words or fewer."),
         ("Describe a system you built.", ""),
     ]
+    one = ui.form_check(FORM[2:3], HAS_RESUME)["missing"][0]["details"]
+    assert [(f.label, f.description) for f in apply.essay_fields(one)] == [
+        ("Why do you want to work at Acme?", "In 200 words or fewer."),
+    ]  # one question with help text and no blank line is still one question
 
 
 def test_form_check_suggests_nothing_the_packet_already_has():
@@ -2936,6 +2973,88 @@ def test_a_form_that_cant_be_read_says_so():
     got = ui.form_check(None, HAS_RESUME)
     assert (got["read"], got["missing"], got["materials"]) == (False, [], [])
     assert got["message"] == ui.FORM_UNREAD
+
+
+ANSWERED_Q1 = (
+    "# Essay answers: AI Engineer at Acme\n\n"
+    "## 1. Why do you want to work at  Acme\n\nHelp text: In 200 words or fewer.\n\n"
+    "```text\nAgents.\n## 2. Describe a system you built.\n```\n\nLength: 1 of 200 words\n"
+)
+
+
+def with_answers(text):
+    return [*HAS_RESUME, {"piece": "letter"}, {"piece": "answers", "text": text}]
+
+
+def test_answered_questions_reads_answers_md_headings_not_its_drafts():
+    assert apply.answered_questions(ANSWERED_Q1) == ["Why do you want to work at Acme"]
+    assert apply.answered_questions("## 1. A?\n\n## 12. B?\n## Notes\n") == ["A?", "B?"]
+    assert apply.answered_questions("") == []
+
+
+def test_form_check_offers_more_questions_with_only_the_unanswered_ones():
+    got = ui.form_check(FORM, with_answers(ANSWERED_Q1))
+    assert got["missing"] == [
+        {"piece": "answers", "label": ui.MORE_QUESTIONS, "more": True,
+         "why": "The form asks 1 essay question your essay answers don't answer yet",
+         "details": "Describe a system you built."},
+    ]  # fmt: skip
+    assert got["message"].startswith("The form asks for what's picked below")
+
+
+def test_form_check_says_when_the_essay_answers_answer_every_question():
+    both = ANSWERED_Q1 + "\n## 2. Describe a system you built.\n\n```text\nA queue.\n```\n"
+    got = ui.form_check(FORM, with_answers(both))
+    assert got["missing"] == []
+    assert "Your essay answers already answer all 2 of its essay questions." in got["message"]
+    assert ui.form_check(FORM[1:3], with_answers(ANSWERED_Q1))["message"].endswith(
+        "Your essay answers already answer its essay question."
+    )
+
+
+def test_form_check_never_offers_more_questions_under_a_rule_on_using_ai():
+    got = ui.form_check(FORM, with_answers(ANSWERED_Q1), "Do not use AI to write your answers.")
+    assert got["missing"] == []
+    assert "rule on applicants using AI" in got["message"]
+
+
+def test_form_check_leaves_essays_alone_when_answers_md_cant_be_read():
+    got = ui.form_check(FORM, with_answers(ui.UNREADABLE))
+    assert got["missing"] == []
+
+
+def long_essays(n, size):
+    return [Field(f"Question {i}?", "long", True, f"q{i}", "x" * size) for i in range(1, n + 1)]
+
+
+def test_filled_in_essays_stay_within_the_adds_limit_and_name_the_rest():
+    got = ui.form_check(long_essays(5, 600), HAS_RESUME)
+    (essays,) = got["missing"]
+    assert len(essays["details"]) <= ui.MAX_REQUEST
+    assert [f.label for f in apply.essay_fields(essays["details"])] == [
+        "Question 1?", "Question 2?", "Question 3?",
+    ]  # fmt: skip
+    assert essays["why"] == "The form asks 5 essay questions"
+    assert (
+        "That's more than one add takes: add these 3 first, then check the form again for "
+        'the other 2 ("Question 4?", "Question 5?").'
+    ) in got["message"]
+
+
+def test_one_essay_too_long_for_an_add_is_cut_to_fit():
+    got = ui.form_check(long_essays(2, 3000), HAS_RESUME)
+    details = got["missing"][0]["details"]
+    assert len(details) <= ui.MAX_REQUEST and details.endswith("…")
+    assert [f.label for f in apply.essay_fields(details)] == ["Question 1?"]
+    assert '"Question 2?"' in got["message"]
+
+
+def test_a_long_cover_letter_help_text_is_cut_to_the_limit():
+    form = [Field("Cover letter", "file", True, "cover_letter", "Tell us why. " * 400)]
+    (letter,) = ui.form_check(form, HAS_RESUME)["missing"]
+    assert len(letter["details"]) <= ui.MAX_REQUEST
+    assert letter["details"].startswith("Tell us why. Tell us why.")
+    assert letter["details"].endswith("…")
 
 
 class FakeForm:
@@ -2982,6 +3101,17 @@ def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply
     assert status == 200 and data["read"] is False and data["message"] == ui.FORM_UNREAD
     assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]  # more questions
     assert post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 202
+
+
+def test_check_the_form_again_offers_only_the_questions_answers_md_lacks(site):
+    packet(site, letter=False)  # answers.md answers "Why Acme?"
+    form = [Field("Why Acme?", "long", True, "q1"), Field("Why you?", "long", True, "q2")]
+    site.ws.read_form = FakeForm(form)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    (more,) = data["missing"]
+    assert (more["piece"], more["more"], more["details"]) == ("answers", True, "Why you?")
+    body = {"id": site.ids.ready, "piece": "answers", "details": more["details"]}
+    assert post(site, "/api/review/add", body)[0] == 202
 
 
 def test_a_server_that_reads_no_forms_says_so(site):
