@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from job_pipeline import (
     accounts,
@@ -306,6 +307,22 @@ class FakeSuggest:
         if self.error:
             raise llm.LLMError(self.error)
         return self.companies
+
+
+class FakeKinds:
+    """Stands in for the AI step that says what kind of company a typed-in one is."""
+
+    def __init__(self, kinds=None, error=None):
+        self.kinds, self.error = kinds or {}, error
+        self.calls: list[str] = []
+        self.backends: list = []
+
+    def __call__(self, name, backend=None):
+        self.calls.append(name)
+        self.backends.append(backend)
+        if self.error:
+            raise llm.LLMError(self.error)
+        return self.kinds.get(name, "startup")
 
 
 class FakeTitles:
@@ -1124,6 +1141,7 @@ def site(jobs, tmp_path):
     suggest = FakeSuggest()
     fetch = FakeFetch()
     titles = FakeTitles()
+    kinds = FakeKinds()
     commute = FakeCommute()
     variants = FakeVariants()
     ws = ui.Workspace(
@@ -1143,6 +1161,7 @@ def site(jobs, tmp_path):
         workspace_for=lambda user: ws,
         suggest=suggest,
         suggest_titles=titles,
+        classify_company=kinds,
         draft_commute=commute,
         draft_variants=variants,
         background=lambda work: work(),  # drafting runs before the answer returns
@@ -1154,7 +1173,7 @@ def site(jobs, tmp_path):
         app=app, ws=ws, port=server.server_address[1], launch=launch, ids=jobs.ids,
         applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
         onboarding=tmp_path / "onboarding", titles=titles, commute=commute, tmp_path=tmp_path,
-        rescan=rescan, variants=variants,
+        rescan=rescan, variants=variants, kinds=kinds,
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -1363,6 +1382,99 @@ def test_adding_a_company_already_listed_ticks_it_again(site):
     status, _, data = post(site, "/api/companies/add", {"name": "zeta"})
     assert status == 201 and data["added"] is False
     assert onboarding.Onboarding(site.onboarding).selected_companies() == ["Acme", "Zeta"]
+
+
+def test_a_company_typed_in_gets_its_kind_from_the_ai_and_it_is_saved(site):
+    list_companies(site)
+    site.kinds.kinds["Globex Corp"] = "large"
+    post(site, "/api/companies/add", {"name": "Globex Corp"})
+    assert site.kinds.calls == ["Globex Corp"]
+    assert site.kinds.backends == [site.ws.own_ai()]
+    assert companies_of(site)["Globex Corp"]["type"] == "large"
+    saved = onboarding.Onboarding(site.onboarding).answers()
+    assert ("Globex Corp", "large") in onboarding.employer_types(saved)
+
+
+@pytest.mark.parametrize("failure", ["off", "fails"])
+def test_a_company_typed_in_keeps_no_kind_and_saves_when_the_ai_cannot_give_one(site, failure):
+    list_companies(site)
+    if failure == "off":
+        site.ws.ai = False
+    else:
+        site.kinds.error = "copilot exited 1"
+    status, _, data = post(site, "/api/companies/add", {"name": "Globex"})
+    assert status == 201 and data["added"] is True
+    assert site.kinds.calls == ([] if failure == "off" else ["Globex"])
+    got = companies_of(site)["Globex"]
+    assert got["type"] == "" and got["selected"] and got["custom"]
+    saved = onboarding.Onboarding(site.onboarding).answers()
+    assert onboarding.employer_types(saved) == ()
+
+
+def test_a_company_typed_in_keeps_the_kind_of_an_account_with_its_own_ai_key(site):
+    list_companies(site)
+    site.ws.ai = False
+    site.ws.credential = SimpleNamespace(saved=lambda: True)
+    site.ws.own_ai = lambda: "its own"
+    post(site, "/api/companies/add", {"name": "Globex"})
+    assert site.kinds.backends == ["its own"]
+    assert companies_of(site)["Globex"]["type"] == "startup"
+
+
+def test_a_kind_that_arrives_after_the_answer_reaches_the_prefs_file(site):
+    list_companies(site)
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.kinds.kinds["Globex"] = "large"
+    post(site, "/api/companies/add", {"name": "Globex"})
+    written = yaml.safe_load(site.ws.prefs_path.read_text(encoding="utf-8"))
+    assert written["employer_types"] == {"Globex": "large"}
+
+
+def test_a_company_removed_before_its_kind_arrives_stays_removed(site):
+    list_companies(site)
+
+    def remove_then_answer(name, backend=None):
+        post(site, "/api/companies/remove", {"name": name})
+        return "large"
+
+    site.app.classify_company = remove_then_answer
+    post(site, "/api/companies/add", {"name": "Globex"})
+    assert "Globex" not in companies_of(site)
+
+
+def test_a_company_whose_kind_is_on_its_way_is_not_asked_about_again(site):
+    list_companies(site)
+    calls = []
+
+    def answer_again_then_classify(name, backend=None):
+        calls.append(name)
+        typed = company(name, custom=True)
+        post(site, "/api/onboarding/answer", {"step": "companies", "value": [typed]})
+        return "large"
+
+    site.app.classify_company = answer_again_then_classify
+    post(site, "/api/companies/add", {"name": "Globex"})
+    assert calls == ["Globex"]
+    assert companies_of(site)["Globex"]["type"] == "large"
+
+
+def test_adding_a_company_already_listed_does_not_ask_the_ai_again(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False, custom=True))
+    post(site, "/api/companies/add", {"name": "zeta"})
+    assert site.kinds.calls == []
+    assert companies_of(site)["Zeta"]["type"] == ""
+
+
+def test_the_surveys_companies_answer_gives_a_kind_to_typed_in_companies_only(site):
+    drafted = company("Acme", type="large")
+    typed = company("Globex", custom=True)
+    already = company("Initech", custom=True, type="small")
+    post(site, "/api/onboarding/answer",
+         {"step": "companies", "value": [drafted, typed, already, company("Zeta")]})  # fmt: skip
+    assert site.kinds.calls == ["Globex"]
+    got = companies_of(site)
+    assert (got["Acme"]["type"], got["Globex"]["type"]) == ("large", "startup")
+    assert (got["Initech"]["type"], got["Zeta"]["type"]) == ("small", "")
 
 
 @pytest.mark.parametrize(

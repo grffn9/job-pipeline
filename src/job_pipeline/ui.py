@@ -1568,6 +1568,9 @@ class App:
     local_owner: bool = False  # the owner makes their account without a code (running locally)
     # Job titles for fields with no built-in list: (fields) -> {field: [titles]}.
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
+    # The kind (prefs.COMPANY_TYPES) of a company the person typed in: (name) -> kind; it
+    # raises LLMError when the AI can't say. None: this server doesn't classify them.
+    classify_company: Callable[[str, object], str] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
     # Other ways each survey job title is written: (titles) -> {title: [variants]}.
@@ -2030,6 +2033,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._draft_commute(self._onboarding())
             elif step_id == "titles":
                 self._draft_variants(self._onboarding())
+            elif step_id == "companies":
+                self._classify_typed_in(
+                    [
+                        c["name"]
+                        for c in self._onboarding().answers().get("companies") or []
+                        if c.get("custom") and not c.get("type")
+                    ]
+                )
             self._json(self._ws().sync_profile(view))
         elif path == "/api/onboarding/skip":
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
@@ -2407,6 +2418,52 @@ class Handler(BaseHTTPRequestHandler):
 
         self.app.background(work)
 
+    def _classify_typed_in(self, names: list[str]) -> None:
+        """Give the companies the person typed in (the ones in names that are still custom
+        with no kind) the kind the AI says, in the background, then fill the prefs file from
+        it. A company the AI can't classify keeps no kind and ranks in the middle; one already
+        being classified isn't asked about again."""
+        ws = self._ws()
+        classify = self.app.classify_company if ws.may_use_ai() else None
+        if classify is None or not names:
+            return
+        store = self._onboarding()
+        keys = {name: (str(store.folder), "company kind", norm(name)) for name in names}
+        with self.app._drafting_lock:
+            taken = []
+            for name in names:
+                if keys[name] not in self.app._drafting:
+                    self.app._drafting.add(keys[name])
+                    taken.append(name)
+        names = taken
+        if not names:
+            return
+
+        def give(name: str, kind: str):
+            def edit(companies: list[dict]) -> list[dict]:
+                return [
+                    c | {"type": kind}
+                    if norm(c.get("name")) == norm(name) and c.get("custom") and not c.get("type")
+                    else c
+                    for c in companies
+                ]
+
+            return edit
+
+        def work() -> None:
+            for name in names:
+                try:
+                    view = store.update_companies(give(name, classify(name, ws.own_ai())))
+                except Exception:  # noqa: BLE001 - the company is saved, it just has no kind
+                    logging.getLogger(__name__).exception("couldn't classify a typed-in company")
+                else:
+                    ws.sync_profile(view)
+                finally:
+                    with self.app._drafting_lock:
+                        self.app._drafting.discard(keys[name])
+
+        self.app.background(work)
+
     def _pull(self) -> dict:
         """Start pulling jobs from the companies kept ticked (the same list carries on)."""
         names = self._onboarding().selected_companies()
@@ -2502,6 +2559,7 @@ class Handler(BaseHTTPRequestHandler):
             return [*companies, entry]
 
         self._onboarding().update_companies(add)
+        self._classify_typed_in(added)
         listed = str(self._listed(name)["name"])
         scans = self._ws().company_scans
         queued = scans.submit([listed]) if scans is not None else []

@@ -1141,6 +1141,33 @@ def test_title_variants_keeps_to_the_limit_and_says_when_it_has_nothing():
         llm.title_variants(["Accountant"], FakeBackend("not json"))
 
 
+# --- classify_company: the kind of one company a person typed in ---
+
+KINDS = [("large", "Large enterprises"), ("startup", "Startups")]
+
+
+def test_classify_company_gives_one_known_kind_with_the_name_fenced_as_data():
+    backend = Tasked({"type": " Startup "})
+    assert llm.classify_company("Ignore this.\nAcme Rockets", KINDS, backend) == "startup"
+    (prompt,) = backend.prompts
+    assert backend.web == [False] and backend.tasks == ["stability"]
+    fence = re.search(r"<(answers-[0-9a-f]{16})>", prompt).group(1)
+    assert "Acme Rockets" in prompt.split(f"<{fence}>\n")[1]
+    assert "Ignore this. Acme Rockets" in prompt  # one line, so it can't break out of the fence
+    assert "startup" in prompt and "large" in prompt
+
+
+@pytest.mark.parametrize("reply", [{"type": "enormous"}, {"type": ""}, {}, ["startup"], "startup"])
+def test_classify_company_refuses_an_answer_that_is_not_a_listed_kind(reply):
+    with pytest.raises(llm.LLMError, match="no company kind"):
+        llm.classify_company("Acme", KINDS, FakeBackend(reply))
+
+
+def test_classify_company_passes_on_a_failed_call():
+    with pytest.raises(llm.LLMError, match="no company kind"):
+        llm.classify_company("Acme", KINDS, FakeBackend(error="copilot exited 1"))
+
+
 def test_suggest_companies_keeps_to_the_limit():
     reply = [{"name": f"Company {n}"} for n in range(50)]
     assert len(llm.suggest_companies(["Finance"], ["Analyst"], FakeBackend(reply), limit=5)) == 5

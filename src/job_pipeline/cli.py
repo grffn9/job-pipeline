@@ -2082,6 +2082,9 @@ def cmd_ui(args) -> int:
         workspace_for=ui.Workspaces(build),
         suggest=suggest,
         suggest_titles=lambda fields, own_ai=None: llm.suggest_titles(fields, own_ai or chain),
+        classify_company=lambda name, own_ai=None: llm.classify_company(
+            name, list(onboarding.COMPANY_TYPES), own_ai or chain
+        ),
         draft_commute=lambda home, own_ai=None: llm.draft_commute(home, own_ai or chain),
         draft_variants=lambda titles, own_ai=None: llm.title_variants(titles, own_ai or chain),
         rate_mission=lambda jobs, causes, own_ai=None: llm.rate_mission(
