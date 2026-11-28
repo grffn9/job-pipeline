@@ -73,6 +73,9 @@ class Job:
     # How well the company and the work fit the person's causes (prefs mission), 1-5 as the AI
     # judged it (llm.rate_mission); 0 = no signal (no causes, no AI, or it couldn't say).
     mission: int = 0
+    # The causes that score was rated against, as llm.causes_key ("" = unknown or unrated), so
+    # a rescan after the causes change rates the stored job again (db._merge).
+    mission_causes: str = ""
     balance: int = 0  # signals for minus against work-life balance (balance.score); 0 = none
     stability: int = 0  # 1 stable, -1 temporary, 0 no signal (stability.score)
     # Near-duplicate postings folded into this one: {"title", "url", "location"} each.

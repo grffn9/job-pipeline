@@ -323,10 +323,15 @@ un-mark (such as `notes` or `status`, which scans never change) prints the field
 saves nothing.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds the ticked
-jobs that can be built in one run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
-one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
-`--optional-letters`, `--essays` and `--sources`, and the account's own database and prefs (the agent is headless: `--interactive`
-needs a terminal). While it builds, the job's row says what it is doing ("Reading the posting",
+jobs that can be built in one run. A `ready` job has **Rebuild** instead, which builds its packet again
+(`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder).
+Either asks first in a dialog that names the jobs and lets you tick, for that run alone, whether
+to write cover letters the posting marks optional (`--optional-letters`) and draft the form's
+essay answers (`--essays`); they start ticked as `ui` was started. It then runs
+`job-pipeline apply <ids>` in the background exactly as you would, one run at a time in the order
+asked, with the page's `--llm`, `--model`, `--timeout` and `--sources`, and the account's own
+database and prefs (the agent is headless: `--interactive` needs a terminal, and `--force` is
+terminal-only too). While it builds, the job's row says what it is doing ("Reading the posting",
 "Tailoring your resume", "Writing your cover letter", …), and the job turns `ready` when its
 packet is built.
 
@@ -374,8 +379,7 @@ so it is off there. Essays are never drafted for a posting with a rule on applic
 a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
-apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
-the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
+apply page; nothing opens on the computer running the server. Each run's output is
 saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
 
 Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
@@ -408,7 +412,8 @@ notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
 email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,
-`DEV_AUTH_EMAIL`'s).
+`DEV_AUTH_EMAIL`'s). Both commands take `--token NAME` instead of `EMAIL` for a Cloudflare Access
+service token's account (removing one is refused while `ALLOWED_SERVICE_TOKENS` lists it).
 
 To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
 `list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx`, `prefs build-commute` and
@@ -450,6 +455,17 @@ logins or keys, with their spend and limit pauses in the account's own `runs/ai-
 The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
 page, and deleted from disk when the account removes it. The Apply agent gets it only in its
 environment, never as a file in its packet folder.
+
+Saving a key first checks it with Anthropic by listing its models, which bills no tokens: a key
+Anthropic refuses (a 401 or 403, such as a revoked or mistyped key) isn't saved, and the panel
+says why. When Anthropic can't be reached (offline, a timeout, a busy API) the key is saved
+anyway and the page says it couldn't be checked. Once a key is saved, the same panel sets a
+monthly spending cap on it in US dollars, or no cap. Until the account sets one, its key keeps
+the model list's `claude-api` limit (`accounts.claude-api.limits` in
+`src/job_pipeline/ai_models.yaml`, $20 a month); once set, the account's cap replaces that limit
+on its scans' AI checks and its survey drafts, pulls and rescans, counted against its own ledger.
+Apply runs on the key are billed to it directly by Claude Code and don't count toward the cap. The cap is kept in the account's
+folder (`ai-cap.json`), apart from the key, and stays when the key is replaced or removed.
 
 #### Profile setup
 
@@ -1061,8 +1077,11 @@ Changing prefs re-orders `list` and `export` straight away, without a rescan. Fi
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
 stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/balance/stability (filling in
 the ones a row
-doesn't have yet; culture, mission and the employer's job security only with the AI on, and a
-mission rating already stored isn't redone after you change `mission`).
+doesn't have yet; culture, mission and the employer's job security only with the AI on). After
+you change `mission`, it also rates stored jobs again against the new causes: each rating
+remembers the causes it was judged against (spacing and case aside), so one against the same
+causes is kept. Clearing `mission` leaves stored ratings as they are, and a rating you
+corrected, or one on a job you have started on, is never replaced.
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
@@ -1092,6 +1111,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
+| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so a rescan after they change rates the job again |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |

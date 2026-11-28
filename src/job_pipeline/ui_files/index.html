@@ -76,6 +76,18 @@
             <button type="button" id="ai-key-remove" hidden>Remove key</button>
           </form>
           <p class="survey-error" id="ai-key-error" role="alert" hidden></p>
+          <!-- The monthly cap on the account's own key (app.js showAiCap). -->
+          <form class="ai-key-form" id="ai-cap-form" hidden>
+            <label for="ai-cap-input" class="ai-key-label">Monthly spending cap</label>
+            <p class="muted small ai-cap-status" id="ai-cap-status"></p>
+            <span class="ai-cap-amount">$
+              <input type="number" id="ai-cap-input" min="0.01" max="100000" step="0.01"
+                     inputmode="decimal" aria-label="Monthly cap in US dollars">
+            </span>
+            <label class="ai-cap-none"><input type="checkbox" id="ai-cap-none"> No cap</label>
+            <button type="submit" id="ai-cap-save">Save cap</button>
+          </form>
+          <p class="survey-error" id="ai-cap-error" role="alert" hidden></p>
         </section>
       </div>
     </section>
@@ -195,6 +207,23 @@
       <div class="dialog-actions">
         <button type="button" id="add-job-cancel">Cancel</button>
         <button type="submit" class="primary" id="add-job-save">Add job</button>
+      </div>
+    </form>
+  </dialog>
+  <!-- Apply and Rebuild: which jobs, and the options for that run (app.js applyTo). -->
+  <dialog id="apply-dialog" aria-labelledby="apply-title">
+    <form id="apply-form" class="apply-form" method="dialog">
+      <h2 id="apply-title"></h2>
+      <ul class="apply-jobs" id="apply-jobs"></ul>
+      <p class="muted" id="apply-note"></p>
+      <fieldset class="apply-options">
+        <legend>For this run</legend>
+        <label class="toggle"><input type="checkbox" id="apply-optional-letters"> Write cover letters the posting marks optional</label>
+        <label class="toggle"><input type="checkbox" id="apply-essays"> Draft answers to the form's essay questions</label>
+      </fieldset>
+      <div class="dialog-actions">
+        <button type="button" id="apply-cancel">Cancel</button>
+        <button type="submit" class="primary" id="apply-go"></button>
       </div>
     </form>
   </dialog>

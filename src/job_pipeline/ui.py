@@ -141,11 +141,12 @@ COLUMNS = [
     )
 ]
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
-# whether it was removed (a shown row never is), the classifier's old reasons, and the places
-# and ways of working that the Location column sums up.
+# whether it was removed (a shown row never is), the classifier's old reasons, the places
+# and ways of working that the Location column sums up, and the hash of the causes the
+# mission score was rated against.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
-    "locations", "countries", "workplace",
+    "locations", "countries", "workplace", "mission_causes",
 )  # fmt: skip
 
 
@@ -1344,6 +1345,9 @@ ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_at
 LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
+# The apply switches the page may turn on or off for one run (/api/apply), by request key.
+# Nothing else reaches the command line from the page: --force stays terminal-only.
+APPLY_SWITCHES = {"optional_letters": "--optional-letters", "essays": "--essays"}
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
 REVIEW_ZIP = "packet.zip"
 REVIEW_PDF_ZIP = "packet-with-pdfs.zip"  # its pieces and each .docx's PDF
@@ -1433,6 +1437,8 @@ class Workspace:
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
+    # The model list's monthly cap (USD) its own key keeps until it sets one; None: no cap.
+    own_cap_default: float | None = None
     # The flags every revision the review starts gets after its id, piece and request; None:
     # apply_args.
     revise_args: list[str] | None = None
@@ -1546,11 +1552,14 @@ class App:
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
+    # Other ways each survey job title is written: (titles) -> {title: [variants]}.
+    draft_variants: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Each job's fit with the causes (prefs mission), in place: (jobs, causes, own_ai) -> None,
     # as llm.rate_mission scores them.
     rate_mission: Callable[[list[Job], str, object], None] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
-    _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
+    # drafts running: (folder, home) for commute tiers, (folder, "title variants")
+    _drafting: set = field(default_factory=set, init=False)
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -1799,6 +1808,8 @@ class Handler(BaseHTTPRequestHandler):
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
+            # Which apply switches a run gets unless the person picks (the Apply dialog's ticks).
+            "apply_options": {k: f in ws.apply_args for k, f in APPLY_SWITCHES.items()},
             "has_data": has_account_data(rows, ws.onboarding.folder, ws.applications),
         }
 
@@ -1836,6 +1847,8 @@ class Handler(BaseHTTPRequestHandler):
             view = self._onboarding().answer(step_id, body.get("value"))
             if step_id == "personal":
                 self._draft_commute(self._onboarding())
+            elif step_id == "titles":
+                self._draft_variants(self._onboarding())
             self._json(self._ws().sync_profile(view))
         elif path == "/api/onboarding/skip":
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
@@ -1882,6 +1895,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/remove":
             self._json(self._remove_ai_key())
+        elif path == "/api/ai-key/cap":
+            self._json(self._set_ai_cap(body))
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
 
@@ -1949,7 +1964,17 @@ class Handler(BaseHTTPRequestHandler):
                 cred.key()
             except accounts.CredentialError as e:
                 error = str(e)
-        return {"available": True, "saved": cred.saved(), "error": error}
+        cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
+        return {
+            "available": True,
+            "saved": cred.saved(),
+            "error": error,
+            "cap": {
+                "monthly_usd": None if cap is None or cap == math.inf else cap,
+                "own": cap is not None,
+                "default": self._ws().own_cap_default,
+            },
+        }
 
     def _credential(self) -> accounts.Credential:
         cred = self._ws().credential
@@ -1967,7 +1992,20 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(key, str):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"key": your Anthropic API key}')
         try:
-            cred.save(key)
+            checked = cred.save(key)  # one request to Anthropic: a refused key isn't saved
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | {"checked": checked}
+
+    def _set_ai_cap(self, body) -> dict:
+        """The monthly cap on the account's own key: {"monthly_usd": amount, or null for none}."""
+        cred = self._credential()
+        if not isinstance(body, dict) or "monthly_usd" not in body:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST, 'send {"monthly_usd": an amount in USD, or null for no cap}'
+            )
+        try:
+            cred.set_cap(body["monthly_usd"])
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
         return self._ai_key()
@@ -2159,6 +2197,35 @@ class Handler(BaseHTTPRequestHandler):
 
         self.app.background(work)
 
+    def _draft_variants(self, store: survey.Onboarding) -> None:
+        """Draft the other ways each answered job title is written, in the background, once
+        per title (a title drafted with none is kept as [] and not asked again). Without AI,
+        or if the draft fails, the scan matches the titles alone; the next titles save tries
+        again."""
+        ws = self._ws()
+        draft = self.app.draft_variants if ws.may_use_ai() else None
+        drafted = {t.lower() for t in store.title_variants()}
+        missing = [t for t in survey.titles_answered(store.answers()) if t.lower() not in drafted]
+        if draft is None or not missing:
+            return
+        key = (str(store.folder), "title variants")
+        with self.app._drafting_lock:
+            if key in self.app._drafting:
+                return
+            self.app._drafting.add(key)
+
+        def work() -> None:
+            try:
+                found = draft(missing, ws.own_ai())
+                store.save_title_variants({t: list(found.get(t) or []) for t in missing})
+            except Exception:  # noqa: BLE001 - the titles still match by their own words
+                logging.getLogger(__name__).exception("couldn't draft job title variants")
+            finally:
+                with self.app._drafting_lock:
+                    self.app._drafting.discard(key)
+
+        self.app.background(work)
+
     def _pull(self) -> dict:
         """Start pulling jobs from the companies kept ticked (the same list carries on)."""
         names = self._onboarding().selected_companies()
@@ -2315,10 +2382,20 @@ class Handler(BaseHTTPRequestHandler):
     # --- apply and open ---
 
     def _apply(self, body) -> dict:
-        """Queue `job-pipeline apply <ids>` for new jobs: one run, built in the order given."""
+        """Queue `job-pipeline apply <ids>`: one run, built in the order given. New jobs are
+        built; with "rebuild": true, ready ones are built again (--rebuild, the old packet
+        moving to old-N/). "optional_letters" and "essays" (true or false) turn those switches
+        on or off for this run, else it gets the server's own; no other option is taken."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')
+        unknown = set(body) - {"ids", "rebuild", *APPLY_SWITCHES}
+        if unknown or not all(isinstance(body[k], bool) for k in set(body) - {"ids"}):
+            known = ", ".join(f'"{k}"' for k in ("rebuild", *APPLY_SWITCHES))
+            raise _Refused(HTTPStatus.BAD_REQUEST, f"apply takes only {known}, each true or false")
+        rebuild = body.get("rebuild", False)
+        need = "ready" if rebuild else "new"
+        only = "only ready packets are rebuilt" if rebuild else "only new jobs are built"
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
         self._need_ai("Building an application packet")
@@ -2328,12 +2405,15 @@ class Handler(BaseHTTPRequestHandler):
                 status = row["status"]
                 if row["removed"]:
                     raise _Refused(HTTPStatus.CONFLICT, removed_message(job_id))
-                if status != "new":
+                if status != need:
                     raise _Refused(
-                        HTTPStatus.CONFLICT,
-                        f"#{job_id} is {status}, not new: only new jobs are built here",
+                        HTTPStatus.CONFLICT, f"#{job_id} is {status}, not {need}: {only} here"
                     )
-        args = ["apply", *map(str, ids), *ws.apply_args]
+        flags = list(ws.apply_args)
+        for key, flag in APPLY_SWITCHES.items():
+            if key in body:
+                flags = [f for f in flags if f != flag] + ([flag] if body[key] else [])
+        args = ["apply", *map(str, ids), *(["--rebuild"] if rebuild else []), *flags]
         try:
             return ws.runs.submit(ids, args)
         except Conflict as e:
@@ -2924,7 +3004,9 @@ class Handler(BaseHTTPRequestHandler):
                 with ws.open_db() as db, db.write():
                     row = db.get(job_id)
                     if not row["mission"] and "mission" not in row["edited"]:
-                        db.set_fields(job_id, mission=job.mission)
+                        db.set_fields(
+                            job_id, mission=job.mission, mission_causes=job.mission_causes
+                        )
             except DBError:  # removed since, or the database is busy: no signal, as before
                 log.exception("couldn't save job %s's mission score", job_id)
 

@@ -40,7 +40,7 @@ tasks:
       about: "Pull the fields of one job posting a person pasted. Once per job." }
   suggest_titles:
     { web: false, untrusted: false, costWeight: 0.5,
-      about: "List common job titles for a few fields. Once per setup." }
+      about: "List common job titles for a few fields, or other ways a few titles are written. Once per setup." }
   suggest_companies:
     { web: true, untrusted: false, costWeight: 0.3,
       about: "Research about 100 real employers that fit a job seeker. Once per setup." }

@@ -6,7 +6,7 @@
 // a path in `pending` (a list) is never answered. The output's `withPdfs` is the review's Include
 // PDFs box: {shown, checked, disabled}.
 // An action is "apply" (press the first row's Apply button), "apply-selected" (tick every row
-// and press Apply to selected), {click: class, id} (press that row's button of that class),
+// and press Apply to selected), "apply-go" (press Build in the Apply dialog), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
 // selecting it and pressing Enter, type value, press the key), {choose: column key, id, value,
@@ -398,6 +398,9 @@ async function main() {
         box.fire("change");
       }
       querySelector("#apply-selected").fire("click");
+    } else if (action === "apply-go") {
+      node("apply-form").fire("submit"); // Build in the Apply dialog
+      for (let i = 0; i < 10; i++) await tick();
     } else if (typeof action === "string" && action.startsWith("pull:")) {
       window.showPullProgress(JSON.parse(action.slice("pull:".length)));
     } else if (action === "lock" || action === "unlock") {

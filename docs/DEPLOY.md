@@ -14,7 +14,9 @@ the untracked `.env` file.
    session duration. Copy the application's AUD tag into `CF_ACCESS_AUD`.
 6. If automation calls the UI, create a service token and a Service Auth policy. Put its
    common name in `ALLOWED_SERVICE_TOKENS`. The client supplies the Access client ID and secret;
-   Access returns the same JWT the app verifies.
+   Access returns the same JWT the app verifies. The token gets an account of its own, named by
+   that common name: `import-account --token NAME` copies existing files into it, and once the
+   name is out of `ALLOWED_SERVICE_TOKENS`, `remove-account --token NAME` deletes it (see below).
 
 `.env.example` is set up for running on your own computer, so the server's `.env` needs these
 instead (`docker-compose.yml` sets `APP_ENV=production` and `APP_HOST` itself, so a leftover
@@ -123,7 +125,10 @@ docker compose exec app job-pipeline remove-account them@example.com
 
 It lists what the folder holds and asks you to type the email again (`--yes` skips that). It
 refuses an email that is still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s own account;
-without `OWNER_EMAIL` it removes nothing.
+without `OWNER_EMAIL` it removes nothing. A service token's account is named by its common name
+instead: `remove-account --token NAME` (and `import-account --token NAME`) take it exactly as
+Access gives it, case and all, and removing one is refused while `ALLOWED_SERVICE_TOKENS` still
+lists it.
 
 `AI_ALLOWED_EMAILS` says who may use the server's claude or copilot login for Apply, scan's
 classifier and the survey's drafts: comma-separated emails, or `*` for everyone signed in, which

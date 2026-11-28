@@ -332,7 +332,7 @@ def _level_ok(job: Job, target: match.Target | None) -> bool:
     """Whether a careers-site posting's title is at a level the search wants."""
     if target is None:
         return not excluded_level(job.title)
-    return not excluded_level(job.title, target.level, target.title_match(job.title) or "")
+    return not excluded_level(job.title, target.level, target.within(job.title))
 
 
 def _rule_matches(cands: list[Job], target: match.Target | None) -> list[Job]:

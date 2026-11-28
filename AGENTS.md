@@ -47,7 +47,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
   job's `position`; the jobs view itself stays in rank order) and
-  Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
+  Apply and Rebuild buttons that queue `job-pipeline apply` processes (their dialog's only
+  switches are `ui.APPLY_SWITCHES`, never free-form flags; at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; a run waiting for answers lends
   its slot back, `ui._Lent` and `progress.lend`/`grant`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference; Profile, Data
@@ -80,8 +81,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
   (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with
-  `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`; its runs then get `llm.OWN_KEY_VAR` and
-  route only to that key); `job-pipeline import-account` copies existing files into one account,
+  `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`, checked with Anthropic on save by `accounts.check_key`; its runs then
+  get `llm.OWN_KEY_VAR` and route only to that key, under the account's own monthly cap when it
+  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`); `job-pipeline import-account` copies existing files into one account,
   `remove-account` deletes one (never `OWNER_EMAIL`'s), `ui.account_archive` is the page's
   Download my data zip, `--account EMAIL` points a CLI command at an existing account's files
   (`accounts.existing`, `cli._account_environ`), and `job-pipeline accounts` lists them from each
@@ -97,7 +99,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   company with a board, after `boards.Finder` finds any board sources.yaml lacks with
   `llm.find_board`, probes it, and appends it to sources.yaml and companies.md);
   `llm.suggest_companies` drafts the
-  company list, `llm.suggest_titles` the titles; `ui_files/onboarding.js` draws each screen from
+  company list, `llm.suggest_titles` the titles, and `llm.title_variants` (drafted in the
+  background once per answered title, `Onboarding.title_variants`) the other ways each title is
+  written, which `match.Target.variants` also matches and searches (checked by
+  `match.is_variant`); `ui_files/onboarding.js` draws each screen from
   the step definitions. `companies.is_job_board` keeps LinkedIn/Indeed-style links out: jobs
   only ever come from a company's own careers site or ATS. `from_survey.py` fills prefs.yaml and
   applicant.yaml from the answers (`prefs from-survey`, and the ui once the survey is complete),

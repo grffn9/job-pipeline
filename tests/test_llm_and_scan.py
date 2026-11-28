@@ -1111,6 +1111,27 @@ def test_a_large_board_is_searched_for_the_survey_titles(monkeypatch):
     assert asked[1] == scan.SEARCH_QUERIES
 
 
+def test_a_large_board_is_searched_for_the_titles_variants_and_a_variant_posting_is_kept(
+    monkeypatch,
+):
+    asked = []
+
+    def fetch(params, queries):
+        asked.append(list(queries))
+        return [Job("", "Analyst, Financial Planning & Analysis", "https://acme.example/1")]
+
+    src = Source("fake", fetch, ("board",), searchable=True)
+    monkeypatch.setattr(scan, "registry", lambda: {"fake": src})
+    target = match.Target(
+        ("FP&A Analyst",), "mid", (("FP&A Analyst", ("Financial Planning & Analysis Analyst",)),)
+    )
+    res = scan.scan_company(ACME, None, target=target)
+    assert asked == [["FP&A Analyst", "Financial Planning & Analysis Analyst"]]
+    assert [(j.title, j.category) for j in res.matches] == [
+        ("Analyst, Financial Planning & Analysis", "FP&A Analyst")
+    ]
+
+
 def test_a_careers_site_scan_looks_for_the_survey_titles_at_its_level(monkeypatch):
     found = [{"title": "Senior Budget Analyst", "url": "https://acme.example/1"},
              {"title": "Budget Analyst", "url": "https://acme.example/2"}]  # fmt: skip
@@ -1159,6 +1180,24 @@ def test_scan_records_no_mission_signal_without_causes_or_an_ai(monkeypatch):
     assert [j.mission for j in res.matches] == [0] and "mission" not in backend.tasks
     res = scan.scan_company(ACME, None, Prefs(mission="climate"))  # --llm none
     assert [j.mission for j in res.matches] == [0]
+
+
+def test_a_rescan_after_the_causes_change_rerates_the_stored_job(monkeypatch, tmp_path):
+    from job_pipeline.db import JobDB
+
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA")]))
+
+    def rescan(causes, score):
+        backend = TaskBackend({"classify": [MATCH], "mission": [{"id": 0, "mission": score}]})
+        res = scan.scan_company(ACME, backend, Prefs(mission=causes))
+        with JobDB(tmp_path / "jobs.db") as db:
+            db.add(res.matches, "2026-11-27")
+            return [r["mission"] for r in db.list()]
+
+    assert rescan("climate", 2) == [2]
+    assert rescan("Climate ", 5) == [2]  # the same causes: the stored score stays
+    assert rescan("public health", 5) == [5]  # new causes: rated again
+    assert rescan("", 1) == [5]  # no causes: nothing rated, nothing replaced
 
 
 def test_mission_ranks_a_companys_matches(monkeypatch):
