@@ -154,6 +154,29 @@ and know that changing it makes every account connect its AI again.
 A server from before this change that set `AI_ALLOWED_EMAILS=*` in `.env` still lends your AI to
 everyone: remove that line to make them bring their own.
 
+### Checking bring-your-own AI
+
+`tests/test_live_providers.py` makes the real provider requests: each key check refuses a
+made-up key, OpenRouter refuses a made-up sign-in code and lists every model id and web search
+price used here, and the endpoints Claude Code and the decision models call exist. Give it real
+keys as `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY`, `LIVE_GEMINI_API_KEY` and
+`LIVE_OPENROUTER_API_KEY` to check that each is accepted, and with the OpenRouter one that a
+classification and a web company suggestion run on OpenRouter alone (a few cents):
+
+```sh
+JOB_PIPELINE_LIVE_PROVIDERS=1 uv run python -m pytest tests/test_live_providers.py -v
+```
+
+The rest needs a person and a test account, on the hosted server and on one with its own
+sign-in:
+
+1. On an account with no AI, **Connect with OpenRouter**, sign in at OpenRouter and allow the
+   key: the Profile should come back showing OpenRouter connected.
+2. On that account (OpenRouter alone), **Apply** to one job: the packet should build. If Claude
+   Code says a model doesn't exist, fix `accounts.OPENROUTER_AGENT_MODELS`.
+3. Revoke the key at openrouter.ai/settings/keys, then paste it under OpenRouter: it should be
+   refused, naming OpenRouter.
+
 If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
 copy them into your account once, before it has jobs of its own:
 
