@@ -32,6 +32,9 @@ tasks:
   mission:
     { web: false, untrusted: false, costWeight: 1.5,
       about: "Rate how well 10 jobs' companies fit a person's causes, 1-5. Runs in bulk." }
+  stability:
+    { web: false, untrusted: false, costWeight: 1.0,
+      about: "Judge one employer's job security (size, age, layoffs) as stable or risky. Once per company per scan." }
   read_posting:
     { web: false, untrusted: true, costWeight: 0.5,
       about: "Pull the fields of one job posting a person pasted. Once per job." }
@@ -114,7 +117,7 @@ backends:
     sandboxed: true
     bias: 0.5
     skills:
-      { classify: 8, enrich: 8, mission: 8,
+      { classify: 8, enrich: 8, mission: 8, stability: 8,
         read_posting: 8, suggest_titles: 8, suggest_companies: 8,
         draft_commute: 7, scan_site: 7, find_board: 7 }
   # Gemini's CLIs can't be fully sandboxed, so they never read pasted postings, and agy can't be
@@ -128,7 +131,7 @@ backends:
     web: false
     sandboxed: false
     bias: 0.3
-    skills: { classify: 7, enrich: 7, mission: 7, suggest_titles: 7 }
+    skills: { classify: 7, enrich: 7, mission: 7, stability: 7, suggest_titles: 7 }
   - id: claude-cli
     label: Claude Code CLI
     account: claude-code
@@ -138,7 +141,7 @@ backends:
     sandboxed: true
     bias: -1.0
     skills:
-      { classify: 9, enrich: 9, mission: 9,
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
         read_posting: 9, suggest_titles: 9, suggest_companies: 9,
         draft_commute: 8, scan_site: 9, find_board: 9 }
 
@@ -149,7 +152,7 @@ backends:
     model: claude-opus-5-5
     price: { input: 4, output: 20, search: 0.01 }
     skills:
-      { classify: 9, enrich: 9, mission: 9,
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
         read_posting: 10, suggest_titles: 9, suggest_companies: 10,
         draft_commute: 10, scan_site: 10, find_board: 10 }
   - <<: *claude-api
@@ -159,7 +162,7 @@ backends:
     effort: medium
     price: { input: 2, output: 10, search: 0.01 }
     skills:
-      { classify: 9, enrich: 9, mission: 9,
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
         read_posting: 9, suggest_titles: 9, suggest_companies: 9,
         draft_commute: 9, scan_site: 9, find_board: 9 }
   # Haiku takes the basic web search tool; the newer one needs Sonnet or Opus.
@@ -171,7 +174,7 @@ backends:
     webTool: web_search_20250305
     price: { input: 0.1, output: 0.5, search: 0.01 }
     skills:
-      { classify: 7, enrich: 8, mission: 8,
+      { classify: 7, enrich: 8, mission: 8, stability: 8,
         read_posting: 8, suggest_titles: 7, suggest_companies: 6,
         draft_commute: 6, scan_site: 6, find_board: 6 }
 
@@ -182,7 +185,7 @@ backends:
     label: Gemini API · 3.8 Flash
     model: gemini-3.8-flash
     skills:
-      { classify: 7, enrich: 7, mission: 7,
+      { classify: 7, enrich: 7, mission: 7, stability: 7,
         read_posting: 7, suggest_titles: 7, suggest_companies: 7,
         draft_commute: 8, scan_site: 7, find_board: 7 }
 
@@ -192,13 +195,13 @@ backends:
     label: OpenAI API · GPT-6.1 Terra
     model: gpt-6.1-terra
     price: { input: 1, output: 5 }
-    skills: { classify: 8, enrich: 8, mission: 8, read_posting: 8, suggest_titles: 8 }
+    skills: { classify: 8, enrich: 8, mission: 8, stability: 8, read_posting: 8, suggest_titles: 8 }
   - <<: *openai-api
     id: openai-gpt-6-luna
     label: OpenAI API · GPT-6 Luna
     model: gpt-6-luna
     price: { input: 0.1, output: 0.5 }
-    skills: { classify: 6, enrich: 7, mission: 7, read_posting: 7, suggest_titles: 6 }
+    skills: { classify: 6, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 6 }
 
   # Decision models on OpenRouter's Decisions API: they answer typed questions with
   # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they
