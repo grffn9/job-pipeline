@@ -3521,6 +3521,7 @@ def test_a_running_suggestion_carries_on_instead_of_starting_again(site):
     site.app.background = started.append  # held, so the suggestion stays running
     post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Finance & Banking"]})
     post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Financial Analyst"]})
+    started.clear()  # the titles' variant draft
     assert post(site, "/api/onboarding/companies", {})[2]["state"] == "running"
     assert post(site, "/api/onboarding/companies", {})[2]["state"] == "running"
     assert len(started) == 1 and site.suggest.calls == []

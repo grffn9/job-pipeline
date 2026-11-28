@@ -22,12 +22,10 @@ class FakeBackend:
 
     def __init__(self, reply=None, error=None):
         self.reply, self.error, self.prompts, self.web = reply, error, [], []
-        self.tasks = []
 
     def run(self, prompt, web=False, task=None):
         self.prompts.append(prompt)
         self.web.append(web)
-        self.tasks.append(task)
         if self.error:
             raise llm.LLMError(self.error)
         return "```json\n" + json.dumps(self.reply) + "\n```"
@@ -1107,7 +1105,7 @@ def test_title_variants_drafts_other_ways_to_write_each_title_without_the_web():
         "Accountant": ["Staff Accountant", "Sr. Accountant", "Accountant"],
         "Not Asked": ["Anything"],
     }
-    backend = FakeBackend(reply)
+    backend = Tasked(reply)
     drafted = llm.title_variants(["Machine Learning Engineer", "Accountant"], backend)
     assert drafted == {
         "Machine Learning Engineer": ["ML Engineer"],
