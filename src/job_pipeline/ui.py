@@ -1226,7 +1226,7 @@ class Workspace:
     prefs_path: Path | None = None
     applicant_path: Path | None = None
     credential: accounts.Credential | None = None  # its own AI key; None: none can be kept
-    # Where a table edit backs up its database first, once a day, as `update` does:
+    # Where a table edit or added job backs up its database first, once a day, as the CLI does:
     # <backups>/<YYYY-MM-DD>/backup. None: edits make no backup.
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
@@ -2081,9 +2081,7 @@ class Handler(BaseHTTPRequestHandler):
         ws.book.forget(known)
         deleted = kept = 0
         try:
-            with ws.open_db() as db:
-                if ws.backups is not None:
-                    db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            with self._write_db() as db:
                 deleted, kept = db.remove_company(known)
         except NoDatabase:
             pass  # no jobs to delete
@@ -2528,12 +2526,27 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     @contextmanager
-    def _edit_db(self) -> Iterator[JobDB]:
-        """Open the account's job DB for a write, with daily backup and 404/400 mapping."""
+    def _write_db(self, create: bool = False) -> Iterator[JobDB]:
+        """Open the account's job DB for a write that first backs it up, once a day, to
+        <Workspace.backups>/<today>/backup, as the CLI's writes do. With create, a missing
+        database is created instead, with no backup: an empty one has nothing to keep."""
         ws = self._ws()
-        with ws.open_db() as db:
+        try:
+            db = ws.open_db()
+        except NoDatabase:
+            if not create:
+                raise
+            db = ws.open_db(create=True)
+        else:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+        with db:
+            yield db
+
+    @contextmanager
+    def _edit_db(self) -> Iterator[JobDB]:
+        """Open the account's job DB for a write (_write_db), with 404/400 mapping."""
+        with self._write_db() as db:
             try:
                 yield db
             except JobNotFound as e:
@@ -2603,7 +2616,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url, how you learned of
-        it (learned_via) and notes optional."""
+        it (learned_via) and notes optional. The day's first change backs up the database,
+        as an edit does; a new account's first job creates it (_write_db)."""
         if not isinstance(body, dict):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
         title = str(body.get("title") or "").strip()
@@ -2616,7 +2630,7 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
-            with ws.open_db(create=True) as db:
+            with self._write_db(create=True) as db:
                 job_id, added = db.add_manual(job, date.today().isoformat(), learned_via)
                 if notes:
                     db.update(job_id, notes=notes)
