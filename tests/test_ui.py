@@ -5328,6 +5328,38 @@ def test_using_the_answers_replaces_the_kept_values(site):
     assert again["profile_sync"]["held"] == []
 
 
+def test_reloading_the_profile_reports_the_kept_values_without_writing_anything(site):
+    finish_with_a_kept_home(site)
+    prefs_before = site.ws.prefs_path.read_text(encoding="utf-8")
+    answers = site.ws.onboarding.folder / "answers.json"
+    answers_before = answers.read_bytes()
+    status, _, view = call(site, "GET", "/api/onboarding")
+    assert status == 200 and view["complete"]
+    synced = view["profile_sync"]
+    assert (synced["held"], synced["written"], synced["error"]) == (["prefs.yaml"], [], "")
+    assert {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
+            "conflict": True} in synced["changes"]  # fmt: skip
+    assert site.ws.prefs_path.read_text(encoding="utf-8") == prefs_before
+    assert answers.read_bytes() == answers_before  # no synced record written either
+
+
+def test_a_dry_run_sync_writes_no_file_or_synced_record(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.applicant_path = site.tmp_path / "applicant.yaml"
+    set_up_profile(site)  # finished without a save route syncing it
+    view = site.ws.sync_profile(site.ws.onboarding.view(), dry_run=True)
+    assert view["profile_sync"]["written"] == [] and view["profile_sync"]["changes"]
+    assert not site.ws.prefs_path.exists() and not site.ws.applicant_path.exists()
+    assert site.ws.onboarding.synced() == {}
+
+
+def test_reloading_an_unfinished_survey_reports_no_profile_sync(unfinished):
+    unfinished.ws.prefs_path = unfinished.tmp_path / "prefs.yaml"
+    status, _, view = call(unfinished, "GET", "/api/onboarding")
+    assert status == 200 and "profile_sync" not in view
+    assert not unfinished.ws.prefs_path.exists()
+
+
 def test_using_the_answers_needs_the_page_token_and_a_finished_survey(unfinished):
     unfinished.ws.prefs_path = unfinished.tmp_path / "prefs.yaml"
     status, _, _ = call(unfinished, "POST", "/api/onboarding/use-answers", {})
