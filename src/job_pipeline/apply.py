@@ -330,6 +330,18 @@ def placeholders(text: str) -> list[str]:
 
 
 _ANSWERS_SHAPE = {"answers": [{"number": 1, "answer": "..."}]}  # what parse_answers reads
+# How the locked-down shell takes commands (agent.SHELL_ALLOW). Live agents that chained
+# `cd x; ls; cat ...` were refused, read that as every command being blocked and saved nothing,
+# or tried to rm their own scripts to leave no files behind.
+_SHELL_RULES = (
+    "The shell runs one command per shell call, and only "
+    + ", ".join(f"`{c.split()[0]}`" for c in agent.SHELL_ALLOW[1:])
+    + " and that `uv run` form: no `cd`, `cat`, `echo` or `rm`, and no `;`, `&&`, `|`, "
+    "redirects or heredocs, which get the whole call refused. A refused command doesn't mean "
+    "the shell is blocked: run the plain command on its own. Read files with the Read tool and "
+    "write scripts with the Write tool. job-pipeline deletes .work/ once the build is done, so "
+    "leave your scripts there rather than deleting them."
+)
 
 
 def run_note(
@@ -458,6 +470,7 @@ def run_note(
     points += [
         "Run Python as `uv run --no-project --with <package> python <script>`. Keep scripts and "
         "scratch files in .work/, and don't use git.",
+        _SHELL_RULES,
         "Don't export to PDF or count pages yourself"
         + (
             ": once you finish, job-pipeline renders the saved file to PDF and counts its pages, "
