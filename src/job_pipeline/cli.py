@@ -1474,6 +1474,12 @@ def _ui_workspace(
     def propose(company: str, link: str) -> dict:
         return find_board(company, link, own_ai())
 
+    def read_form(row: dict) -> list | None:
+        """The job's application form read again from its board (the review's Check the form
+        again), through sources.yaml as it is now. No agent: a form only a browser can read
+        stays unread."""
+        return posting.read_form(row, posting.lookup(on_file(), row.get("company") or ""))
+
     finder = boards.Finder(
         sources,
         Path(args.companies).resolve(),
@@ -1505,6 +1511,7 @@ def _ui_workspace(
         book=book,
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
+        read_form=read_form,
     )
 
 
