@@ -1440,14 +1440,29 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(c, dict) and not c.get("selected")
         }
 
+    def _shown(self, rows: list[dict]) -> list[dict]:
+        """rows without the jobs of companies unchecked on the Companies tab."""
+        off = self._unticked()
+        return [r for r in rows if norm(r.get("company")) not in off]
+
+    def _job_and_table(self, row: dict, rows: list[dict]) -> tuple[dict, list[dict]]:
+        """The job as the table shows it and the shown table ranked again; a job of an
+        unticked company is still returned, though the table leaves it out."""
+        ws = self._ws()
+        prefs = self._prefs()
+        table = job_rows(self._shown(rows), prefs, ws.applications)
+        job = next((r for r in table if r["id"] == row["id"]), None)
+        if job is None:
+            job = job_rows([row], prefs, ws.applications)[0]
+        return job, table
+
     def _jobs(self) -> dict:
         """The Jobs tab: every stored job but those of companies unchecked on the Companies tab
         (hidden says how many those are), best first."""
         ws = self._ws()
         prefs = self._prefs()
         rows, missing = self._stored()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
+        shown = self._shown(rows)
         return {
             "columns": COLUMNS,
             "jobs": job_rows(shown, prefs, ws.applications),
@@ -2319,8 +2334,8 @@ class Handler(BaseHTTPRequestHandler):
         field they correct (edits.read). Marking it applied records today as submitted
         (JobDB.edit); every value is checked first, so a bad one saves nothing. The day's
         first edit backs up the database (Workspace.backups). Returns the job as the table
-        shows it, and the whole table ranked again (jobs): a correction can move any row and
-        changes what is worked out from it, such as effort."""
+        shows it, and the table ranked again without unticked companies' jobs (jobs): a correction
+        can move any row and changes what is worked out from it, such as effort."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, field: value, ...}')
@@ -2337,12 +2352,11 @@ class Handler(BaseHTTPRequestHandler):
             isinstance(v, str) or (k in lists and isinstance(v, list)) for k, v in fields.items()
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
-        ws = self._ws()
         with self._edit_db() as db:
             db.edit(job_id, date.today().isoformat(), **fields)
+            row = db.get(job_id)
             rows = db.list()
-        table = job_rows(rows, self._prefs(), ws.applications)
-        job = next(r for r in table if r["id"] == job_id)
+        job, table = self._job_and_table(row, rows)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     @contextmanager
@@ -2370,18 +2384,11 @@ class Handler(BaseHTTPRequestHandler):
             or not all(isinstance(f, str) and f for f in fields)
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, "fields": [field, ...]}')
-        ws = self._ws()
         with self._edit_db() as db:
             db.unmark_edited(job_id, *dict.fromkeys(fields))
             row = db.get(job_id)
             rows = db.list()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
-        prefs = self._prefs()
-        table = job_rows(shown, prefs, ws.applications)
-        job = next((r for r in table if r["id"] == job_id), None)
-        if job is None:
-            job = job_rows([row], prefs, ws.applications)[0]
+        job, table = self._job_and_table(row, rows)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     def _remove_job(self, body) -> dict:
@@ -2392,18 +2399,11 @@ class Handler(BaseHTTPRequestHandler):
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
-        ws = self._ws()
-        with ws.open_db() as db:
-            if ws.backups is not None:
-                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
-            try:
-                db.remove(job_id, date.today().isoformat())
-            except JobNotFound as e:
-                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+        with self._edit_db() as db:
+            db.remove(job_id, date.today().isoformat())
             rows = db.list()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
-        return {"ok": True, "id": job_id, "jobs": job_rows(shown, self._prefs(), ws.applications)}
+        table = job_rows(self._shown(rows), self._prefs(), self._ws().applications)
+        return {"ok": True, "id": job_id, "jobs": table}
 
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
@@ -2414,18 +2414,10 @@ class Handler(BaseHTTPRequestHandler):
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids, first to last]}')
-        ws = self._ws()
-        with ws.open_db() as db:
-            if ws.backups is not None:
-                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
-            off = self._unticked()
+        off = self._unticked()
+        with self._edit_db() as db:  # a job listed twice is a DBError: nothing saved
             hidden = [r["id"] for r in db.list() if norm(r.get("company")) in off] if off else []
-            try:
-                db.set_order(ids, keep=hidden)
-            except JobNotFound as e:
-                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
-            except DBError as e:  # a job listed twice: nothing saved
-                raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            db.set_order(ids, keep=hidden)
         return {"ok": True}
 
     def _add_manual(self, body) -> dict:

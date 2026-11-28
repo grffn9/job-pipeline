@@ -1722,6 +1722,22 @@ def test_the_days_first_edit_backs_up_the_database(site):
         assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
 
 
+def test_an_edit_keeps_an_unticked_companys_jobs_out_of_the_table(site):
+    ids = site.ids
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/update", {"id": ids.ml, "notes": "x"})
+    assert status == 200 and data["job"]["notes"] == "x"
+    assert {j["id"] for j in data["jobs"]} == {ids.gone, ids.ready, ids.ml, ids.uk}
+
+
+def test_editing_a_hidden_job_still_returns_it(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/update", {"id": site.ids.fde, "notes": "x"})
+    assert status == 200 and data["job"]["id"] == site.ids.fde
+    assert data["job"]["notes"] == "x"
+    assert site.ids.fde not in {j["id"] for j in data["jobs"]}
+
+
 def test_unmarking_a_corrected_field_removes_it_from_edited_and_backs_up_db(site):
     site.ws.backups = site.tmp_path / "runs"
     folder = site.ws.backups / date.today().isoformat() / "backup"
