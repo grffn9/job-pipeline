@@ -2261,6 +2261,67 @@ def test_update_prints_the_edit_error_and_saves_nothing(tmp_path, capsys):
     assert "Not a date for deadline" in capsys.readouterr().out
 
 
+def test_update_unmark_lets_scans_update_corrected_fields_again(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert update(path, 1, "--pay", "$120k/year", "--title", "Applied ML", "--mission", "4") == 0
+    capsys.readouterr()
+    assert update(path, 1, "--unmark", "pay,title", "--unmark", "PAY") == 0
+    out = capsys.readouterr().out
+    assert "Scans can update pay, title on #1 again" in out
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert row["edited"] == ["mission"]
+    assert row["title"] == "Applied ML" and row["pay"]["min"] == 120000  # values stay
+
+
+def test_update_unmark_works_alongside_other_flags_and_backs_up_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    path = make_db(tmp_path)
+    assert update(path, 1, "--title", "Applied ML", "--benefits", "2") == 0
+    for old in (tmp_path / "runs").rglob("jobs-*.db"):  # today's first backup, before the edit
+        old.unlink()
+    argv = ["--status", "applied", "--culture", "good signs", "--unmark", "title"]
+    assert update(path, 1, *argv) == 0
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert row["status"] == "applied" and row["culture"] == 3
+    assert row["edited"] == ["benefits", "culture"]
+    backup = tmp_path / "runs" / date.today().isoformat() / "backup"
+    (copy,) = backup.glob("*.db")
+    with JobDB(copy) as db:
+        assert db.get(1)["edited"] == ["title", "benefits"]  # the state before this command
+
+
+def test_update_unmark_rejects_fields_it_cannot_unmark_and_saves_nothing(tmp_path, capsys):
+    path = make_db(tmp_path)
+    assert update(path, 1, "--title", "Applied ML") == 0
+    capsys.readouterr()
+    for bad in ("notes", "status", "learned-via", "nonsense", ","):
+        assert update(path, 1, "--status", "applied", "--unmark", f"title,{bad}") == 2
+        out = capsys.readouterr().out
+        assert "can't un-mark" in out and "pay" in out  # names the fields it can
+    assert update(path, 1, "--title", "Other", "--unmark", "title") == 2
+    assert "both set and un-mark title" in capsys.readouterr().out
+    with JobDB(path) as db:
+        row = db.get(1)
+    assert row["status"] == "new" and row["title"] == "Applied ML"
+    assert row["edited"] == ["title"]
+
+
+def test_update_unmark_reports_a_missing_job(tmp_path, capsys):
+    path = make_db(tmp_path)
+    capsys.readouterr()
+    assert update(path, 99, "--unmark", "pay") == 1
+    assert "No job with id 99" in capsys.readouterr().out
+
+
+def test_update_help_documents_unmark(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["update", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--unmark FIELD" in help_text and "let scans update a field you corrected" in help_text
+
+
 def test_update_help_lists_the_correction_flags(capsys):
     with pytest.raises(SystemExit):
         cli.main(["update", "--help"])

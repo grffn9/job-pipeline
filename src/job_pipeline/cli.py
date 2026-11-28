@@ -42,7 +42,7 @@ from . import prefs as prefs_file
 from .auth import cloudflare_access
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .company_book import CompanyBook
-from .db import DBError, JobDB, JobNotFound
+from .db import CORRECTABLE, DBError, JobDB, JobNotFound
 from .match import prefilter
 from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
@@ -475,20 +475,47 @@ def cmd_list(args) -> int:
     return 0
 
 
+def _unmark_names(values: list[str] | None) -> list[str]:
+    """The fields `update --unmark` names (repeatable, comma-separated, learned-via spelling
+    allowed), in order without repeats. ValueError names any that `edited` can't hold."""
+    names = [n.strip().lower().replace("-", "_") for v in values or () for n in v.split(",")]
+    bad = [n or "''" for n in names if n not in CORRECTABLE]
+    if bad:
+        raise ValueError(f"can't un-mark {', '.join(bad)}: only {', '.join(sorted(CORRECTABLE))}")
+    return list(dict.fromkeys(names))
+
+
 def cmd_update(args) -> int:
     fields = {k: getattr(args, k) for k in edits.FIELDS if getattr(args, k) is not None}
-    if not fields:
-        _print("Nothing to change: pass a field to set, e.g. --status; see `update --help`")
+    try:
+        unmark = _unmark_names(args.unmark)
+    except ValueError as e:
+        _print(f"error: {e}")
+        return 2
+    if not fields and not unmark:
+        _print(
+            "Nothing to change: pass a field to set, e.g. --status, or --unmark; "
+            "see `update --help`"
+        )
+        return 2
+    both = [k for k in unmark if k in fields]
+    if both:
+        _print(f"error: can't both set and un-mark {', '.join(both)} in one command")
         return 2
     with _open_db(args, backup=True, create=False) as db:
         try:
-            # Marking it applied records when, unless you gave the date (or '' to clear it).
-            db.edit(args.id, date.today().isoformat(), **fields)
+            if fields:
+                # Marking it applied records when, unless you gave the date (or '' to clear it).
+                db.edit(args.id, date.today().isoformat(), **fields)
+            if unmark:  # every name is checked above, so this can't fail after the edit saved
+                db.unmark_edited(args.id, *unmark)
         except JobNotFound as e:
             _print(f"error: {e}")
             return 1
         row = db.get(args.id)
     _print(_fmt(row))
+    if unmark:
+        _print(f"Scans can update {', '.join(unmark)} on #{args.id} again")
     return 0
 
 
@@ -694,11 +721,12 @@ def cmd_revise(args) -> int:
         _print(f"  ✗ {_label(row)}: {out.message}")
         return 1
     label = apply.REVISABLE[args.piece]
-    _print(
-        f"Added the {label} to {_label(row)}"
-        if args.add
-        else f"Revised the {label} of {_label(row)}"
-    )
+    if args.add and args.piece == "answers":
+        _print(f"Added the essay questions to {apply.ANSWERS} of {_label(row)}")
+    elif args.add:
+        _print(f"Added the {label} to {_label(row)}")
+    else:
+        _print(f"Revised the {label} of {_label(row)}")
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
@@ -1992,6 +2020,13 @@ def build_parser() -> argparse.ArgumentParser:
     for key, field in edits.FIELDS.items():
         if key not in TRACKED_FLAGS:
             u.add_argument(f"--{key.replace('_', '-')}", help=_correction_help(key, field))
+    u.add_argument(
+        "--unmark",
+        action="append",
+        metavar="FIELD",
+        help="let scans update a field you corrected again (its value stays until one does); "
+        "repeat it or separate fields with commas, e.g. --unmark pay,title",
+    )
     u.add_argument("--db", help=DB_HELP)
     _account_flag(u)
     u.set_defaults(func=cmd_update)
@@ -2069,7 +2104,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument(
         "--add", action="store_true",
-        help="write a piece the packet doesn't have yet, because the application form asks for it",
+        help="write a piece the packet doesn't have yet, because the application form asks for "
+        "it; for answers the packet has, draft more questions after them",
     )  # fmt: skip
     rv.add_argument("--llm", default="claude", help="the agent: claude (default) or copilot")
     rv.add_argument("--model", help="model for the agent")

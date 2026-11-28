@@ -643,7 +643,21 @@ def test_an_answered_run_takes_a_slot_behind_runs_already_waiting_for_one(tmp_pa
 
 
 def slot_file(folder):
-    return json.loads((folder / "slot.json").read_text(encoding="utf-8"))
+    """slot.json as last written. On Windows a read that lands while _Lent's threads replace
+    the file is refused for a moment (PermissionError), so that read is tried again."""
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            return json.loads((folder / "slot.json").read_text(encoding="utf-8"))
+        except PermissionError:
+            assert time.monotonic() < deadline, "slot.json stayed locked"
+            time.sleep(0.01)
+
+
+def queued(slots):
+    """How many acquires are waiting their turn for one of slots."""
+    with slots._lock:
+        return len(slots._waiting)
 
 
 def test_a_lent_slot_beats_until_the_run_ends(tmp_path):
@@ -662,20 +676,23 @@ def test_a_run_queued_for_a_busy_slot_keeps_beating_and_its_grant_survives_the_b
     slots = ui.Slots(1)
     slots.acquire()  # the run's own
     lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.01)
-    progress._write(tmp_path / progress.STATUS, {"state": "waiting", "ask": 1})
-    wait_for(lambda: not lent.held)
-    slots.acquire()  # another run takes the slot the waiting run gave back
-    progress._write(tmp_path / progress.STATUS, {"state": "slot", "ask": 1})
-    time.sleep(0.1)  # queued behind the other run: acquire is blocking
-    first = slot_file(tmp_path)
-    assert first["grant"] == 0
-    wait_for(lambda: slot_file(tmp_path)["beat"] >= first["beat"] + 3)
-    slots.release()  # the other run ended
-    wait_for(lambda: slot_file(tmp_path)["grant"] == 1)
-    after = slot_file(tmp_path)["beat"]
-    wait_for(lambda: slot_file(tmp_path)["beat"] > after)
-    assert slot_file(tmp_path)["grant"] == 1
-    lent.end()
+    try:
+        progress._write(tmp_path / progress.STATUS, {"state": "waiting", "ask": 1})
+        wait_for(lambda: not lent.held)
+        slots.acquire()  # another run takes the slot the waiting run gave back
+        progress._write(tmp_path / progress.STATUS, {"state": "slot", "ask": 1})
+        wait_for(lambda: queued(slots) == 1)  # queued behind the other run: acquire blocks
+        first = slot_file(tmp_path)
+        assert first["grant"] == 0
+        wait_for(lambda: slot_file(tmp_path)["beat"] >= first["beat"] + 3)
+        assert queued(slots) == 1 and slot_file(tmp_path)["grant"] == 0  # beat while queued
+        slots.release()  # the other run ended
+        wait_for(lambda: slot_file(tmp_path)["grant"] == 1)
+        after = slot_file(tmp_path)["beat"]
+        wait_for(lambda: slot_file(tmp_path)["beat"] > after)
+        assert slot_file(tmp_path)["grant"] == 1
+    finally:
+        lent.end()
 
 
 def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_stops(tmp_path):
@@ -2149,11 +2166,12 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     ]
     assert [{k: v for k, v in p.items() if k != "page"} for p in data["pieces"]] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
-         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "pdf": ""},
+         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "remove": False, "pdf": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
-         "text": "Dear Acme,\nI want to [why].", "undo": False, "pdf": ""},
+         "text": "Dear Acme,\nI want to [why].", "undo": False, "remove": False, "pdf": ""},
         {"piece": "answers", "label": "Essay answers", "file": "answers.md",
-         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False, "pdf": ""},
+         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False, "remove": False,
+         "pdf": ""},
     ]  # fmt: skip
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
@@ -2538,7 +2556,9 @@ def test_the_review_offers_to_add_what_the_packet_lacks(site):
         {"piece": "answers", "label": "Essay answers"},
     ]
     packet(site)
-    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == []
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == [
+        {"piece": "answers", "label": "More essay questions", "more": True},
+    ]
 
 
 def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
@@ -2546,6 +2566,8 @@ def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
     set_ai_rule(site, site.ids.ready, "Do not use AI to write your answers.")
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
     assert [p["piece"] for p in data["addable"]] == ["letter"]
+    packet(site)  # no more questions either
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == []
     body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
     status, _, data = post(site, "/api/review/add", body)
     assert status == 409 and "rule on applicants using AI" in data["error"]
@@ -2600,6 +2622,83 @@ def test_only_a_piece_the_packet_lacks_can_be_added(site):
         call(site, "POST", "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 403
     )
     assert site.launch.calls == []
+
+
+def test_more_essay_questions_are_asked_of_the_ai_for_a_packet_with_answers(site):
+    packet(site)
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why now?"}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 202 and site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1][:5] == [
+        "revise", str(site.ids.ready), "answers", "--add", "--request=Why now?"
+    ]  # fmt: skip
+
+
+def test_more_essay_questions_wait_while_a_run_works_on_the_packet(site, monkeypatch):
+    packet(site)
+    monkeypatch.setattr(site.ws.runs, "active_ids", lambda: {site.ids.ready})
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why now?"}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 409 and "working on" in data["error"]
+    assert site.launch.calls == []
+
+
+def added(site, piece="letter"):
+    """The ready job's packet, with piece added from the review (notes.md's Revisions says)."""
+    folder = packet(site)
+    notes = folder / "notes.md"
+    label = apply.REVISABLE[piece]
+    notes.write_text(
+        notes.read_text(encoding="utf-8") + f"\n## Revisions\n\n- 2026-11-21 added the {label}\n",
+        encoding="utf-8",
+    )
+    return folder
+
+
+def test_the_review_offers_to_remove_only_a_piece_added_from_it(site):
+    added(site)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["remove"]) for p in data["pieces"]] == [
+        ("resume", False), ("letter", True), ("answers", False)
+    ]  # fmt: skip
+
+
+def test_remove_deletes_the_added_piece_and_notes_it(site):
+    folder = added(site)
+    status, _, data = post(site, "/api/review/remove", {"id": site.ids.ready, "piece": "letter"})
+    assert (status, data) == (200, {"removed": "letter", "flags": []})
+    assert not (folder / "4_Acme_AI_Cover_Letter.docx").exists()
+    assert "removed the cover letter" in (folder / "notes.md").read_text(encoding="utf-8")
+    review = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in review["pieces"]] == ["resume", "answers"]
+    assert [p["piece"] for p in review["addable"]] == ["letter", "answers"]
+    assert site.launch.calls == []  # on the spot: no run, no AI
+
+
+def test_remove_refuses_a_piece_the_build_wrote(site):
+    folder = added(site)
+    status, _, data = post(site, "/api/review/remove", {"id": site.ids.ready, "piece": "resume"})
+    assert status == 409 and "only remove a piece you added" in data["error"]
+    assert server_paths(data, site.tmp_path) == []
+    assert (folder / "4_Acme_AI_Resume.docx").is_file()
+    assert post(site, "/api/review/remove", {"id": site.ids.ml, "piece": "letter"})[0] == 409
+
+
+@pytest.mark.parametrize("body", [{"id": 4, "piece": "photo"}, {"id": 4}, {"piece": "letter"}])
+def test_remove_needs_a_job_and_a_piece(site, body):
+    added(site)
+    body = {**body, "id": site.ids.ready} if "id" in body else body
+    assert post(site, "/api/review/remove", body)[0] == 400
+
+
+def test_remove_waits_while_a_run_works_on_the_packet(site, monkeypatch):
+    folder = added(site)
+    monkeypatch.setattr(site.ws.runs, "active_ids", lambda: {site.ids.ready})
+    status, _, data = post(site, "/api/review/remove", {"id": site.ids.ready, "piece": "letter"})
+    assert status == 409 and "working on" in data["error"]
+    assert (folder / "4_Acme_AI_Cover_Letter.docx").is_file()
+    body = {"id": site.ids.ready, "piece": "letter"}
+    assert call(site, "POST", "/api/review/remove", body)[0] == 403  # no page token
 
 
 def revised(site, piece="resume"):
