@@ -57,7 +57,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`ui.review_pieces`), each .docx as its PDF pages where the server has an exporter
   (`previews.py` renders them with `pages.render`, outside the agent and cached per file
   version in the account's runs folder; until then, or without an exporter, `docx_page.py` reads
-  the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages, and
+  the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages
+  (breaking pages between lines by Word's keep and widow rules, `planPages`), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.
@@ -107,9 +108,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   that the person found the form asks for, the review's Found another application requirement?,
   or for a packet with answers.md drafts more essay questions after the ones there (kept for
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
-  `apply.was_added` reads from notes.md's Revisions; and
-  `apply.rename_documents` names an older packet's documents after the applicant without the
-  agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
+  `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks;
+  and `apply.rename_documents` names an older packet's documents after the applicant without
+  the agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
   `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers

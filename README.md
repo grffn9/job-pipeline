@@ -294,7 +294,8 @@ the job off the table, and no scan adds it again: the job stays in the database 
 so a rescan that finds the same posting, a repost at a new link or a level variant of it leaves
 it out (`job-pipeline list --removed` shows them, and `job-pipeline restore <id>` puts one back;
 adding it again with **Add job** does too). A job you have started on can be removed as well,
-and the dialog says so; its packet's files stay.
+and the dialog says so; its packet's files stay, but `apply` won't build it again until you
+restore it.
 
 A rescan never replaces anything on a job you have started on (one whose status is no longer
 `new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
@@ -349,8 +350,13 @@ it, and notes the removal in notes.md; a piece the build wrote never offers it. 
 already has essay answers and the form asks more, pick **More essay questions** and paste them:
 the AI drafts them after the answers already there, which stay as they were, with each new one's
 length against its limit (`job-pipeline revise <id> answers --add --request "..."`), and **Undo
-last change** takes them back off. Neither works while a run is working on the packet. Essays are
-never drafted for a posting with a rule on applicants using AI. **Download for submission** downloads the pieces in one zip, and each piece
+last change** takes them back off. Neither works while a run is working on the packet.
+**Check the form again**, in the same section, reads the job's application form from its board
+once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
+with the essay questions and their help text filled in for you to check; a form only a browser
+can read says so, and you pick what it asks for yourself. Essays are never drafted for a posting
+with a rule on applicants using AI, and a rule the form shows is recorded on the job.
+**Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
 the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
@@ -380,7 +386,8 @@ already has jobs or packets; the originals are left as they are).
 
 **Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
 the profile is set up), gives the signed-in account a zip of its own data:
-`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers, uploads and company
+`jobs.xlsx` (its jobs, as `export` writes them), `removed-jobs.xlsx` (the jobs it removed, when
+there are any), `survey/` (its answers, uploads and company
 notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
