@@ -294,6 +294,95 @@ def test_run_agent_fill_handles_blocker(on_path, monkeypatch, tmp_path):
     assert res.stopped == "a CAPTCHA (a bot check for you to complete)"
 
 
+# ---------------------------------------------------------------- resuming after a blocker
+
+
+def test_resumed_prompts_say_the_person_cleared_the_blocker_and_keep_the_rules():
+    blocker = "a sign-in or account step"
+    for prompt in (
+        agent_fill.read_form_prompt("https://example.com/apply", resumed=blocker),
+        agent_fill.fill_form_prompt("https://example.com/apply", ADA, RESUME, resumed=blocker),
+    ):
+        low = prompt.lower()
+        assert "completed a sign-in or account step themselves" in low
+        # still told to stop, not to get past it, if the page shows one again
+        assert "stop" in low and "captcha" in low
+    assert (
+        "never submit"
+        in agent_fill.fill_form_prompt(
+            "https://example.com/apply", ADA, RESUME, resumed=blocker
+        ).lower()
+    )
+
+
+def test_prompts_say_nothing_about_resuming_on_a_first_run():
+    assert "themselves" not in agent_fill.read_form_prompt("https://example.com/apply")
+    assert "themselves" not in agent_fill.fill_form_prompt("https://example.com/apply", ADA, RESUME)
+
+
+@pytest.mark.parametrize("runner", ["read", "fill"])
+def test_runners_pass_resumed_to_the_prompt(on_path, monkeypatch, tmp_path, runner):
+    prompts = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        prompts.append(prompt)
+        return agent.RunResult(returncode=0, timed_out=False, out="Done.", err="")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    spec = agent.AgentSpec("claude")
+    if runner == "read":
+        agent_fill.read_form("https://x.test/apply", spec, tmp_path, resumed="a CAPTCHA")
+    else:
+        agent_fill.run_agent_fill(
+            "https://x.test/apply", ADA, RESUME, None, "", spec, tmp_path, resumed="a CAPTCHA"
+        )
+    assert "completed a CAPTCHA themselves" in prompts[0]
+
+
+def test_wait_for_person_opens_the_form_and_resumes_on_enter():
+    opened, asked, said = [], [], []
+
+    def open_browser(url, until):
+        opened.append(url)
+        until(object())  # the person works in the browser while the terminal waits
+        opened.append("closed")
+
+    def ask(question):
+        asked.append(question)
+        return ""
+
+    resume = agent_fill.wait_for_person(
+        "https://x.test/apply", "a verification code", open_browser, ask=ask, say=said.append
+    )
+    assert resume is True
+    assert opened == ["https://x.test/apply", "closed"]  # closed before the agent runs again
+    assert "Enter" in asked[0]
+    text = "\n".join(said)
+    assert "a verification code" in text and "yourself" in text
+
+
+@pytest.mark.parametrize("answer", ["q", "Q", " quit ", "stop", "n"])
+def test_wait_for_person_stops_when_asked(answer):
+    resume = agent_fill.wait_for_person(
+        "https://x.test/apply",
+        "a CAPTCHA",
+        lambda url, until: until(None),
+        ask=lambda q: answer,
+        say=lambda s: None,
+    )
+    assert resume is False
+
+
+def test_wait_for_person_stops_when_the_terminal_closes():
+    def ask(question):
+        raise EOFError
+
+    resume = agent_fill.wait_for_person(
+        "https://x.test/apply", "a CAPTCHA", lambda url, until: until(None), ask, say=lambda s: None
+    )
+    assert resume is False
+
+
 # ---------------------------------------------------------------- the review's browser read
 
 

@@ -1358,19 +1358,39 @@ def _agent_fill(
     browser_channel = os.environ.get("JOB_PIPELINE_BROWSER") or None
     user_data = fill.profile_dir(ROOT)
 
+    handed = 0  # blockers handed to the person so far
+    resumed: str | None = None  # the blocker the person just cleared, for the agent's prompt
+
+    def cleared(blocker: str) -> bool:
+        """The agent stopped on blocker: True once the person cleared it and wants it run
+        again."""
+        nonlocal handed, resumed
+        _print(f"  - {label}: stopped by {blocker}")
+        if blocker.startswith("timed out"):  # not something the person can clear
+            return False
+        if not _clear_blocker(row["id"], url, blocker, handed, user_data, browser_channel):
+            return False
+        handed += 1
+        resumed = blocker
+        _print(f"  ↗ {label}: resuming the browser agent")
+        return True
+
     notes_file = folder / apply.NOTES
     notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
     if "The application form wasn't read" in notes_text:
-        fields, page_text, blocker = agent_fill.read_form(
-            url,
-            spec,
-            log_dir=folder / ".work" / "agent_read",
-            browser_channel=browser_channel,
-            user_data_dir=user_data,
-        )
-        if blocker:
-            _print(f"  - {label}: stopped by {blocker}")
-            return 1
+        while True:
+            fields, page_text, blocker = agent_fill.read_form(
+                url,
+                spec,
+                log_dir=folder / ".work" / "agent_read",
+                browser_channel=browser_channel,
+                user_data_dir=user_data,
+                resumed=resumed,
+            )
+            if not blocker:
+                break
+            if not cleared(blocker):
+                return 1
         rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields])
         if rule:
             try:
@@ -1383,27 +1403,74 @@ def _agent_fill(
             )
             return 1
 
-    res = agent_fill.run_agent_fill(
-        url,
-        person,
-        resume,
-        letter=letter if letter.is_file() else None,
-        answers=answers,
-        spec=spec,
-        log_dir=folder / ".work",
-        browser_channel=browser_channel,
-        user_data_dir=user_data,
-    )
-
-    if res.stopped:
-        _print(f"  - {label}: stopped by {res.stopped}")
-        return 1
+    while True:
+        res = agent_fill.run_agent_fill(
+            url,
+            person,
+            resume,
+            letter=letter if letter.is_file() else None,
+            answers=answers,
+            spec=spec,
+            log_dir=folder / ".work",
+            browser_channel=browser_channel,
+            user_data_dir=user_data,
+            resumed=resumed,
+        )
+        if not res.stopped:
+            break
+        if not cleared(res.stopped):
+            return 1
     if not res.success:
         _print(f"  ✗ {label}: browser agent did not complete cleanly")
         return 1
 
     _print(f"  ✓ {label}: filled in visible browser, ready for review and submit")
     return 0
+
+
+def _terminal() -> bool:
+    """Whether someone is at a terminal to answer: a run the ui started, or a piped one, has
+    no one to wait for."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _clear_blocker(
+    job_id: int, url: str, blocker: str, handed: int, profile: Path, channel: str | None
+) -> bool:
+    """After --agent-fill stopped on blocker (handed times already this fill): in a terminal,
+    open the form in a browser on the agent's profile for the person to clear it themselves,
+    and True when they want the agent run again. The agent never clears one."""
+    if handed >= agent_fill.MAX_HANDOVERS:
+        _print(
+            f"    It stopped there {handed + 1} times: finish the form yourself in a browser, "
+            "then Submit it yourself."
+        )
+        return False
+    if not _terminal():
+        _print(
+            f"    Run `job-pipeline apply {job_id} --agent-fill` in a terminal to complete that "
+            "step yourself and resume the fill there."
+        )
+        return False
+    try:
+        fill.check()
+    except fill.FillError:
+        _print(
+            "    Completing that step yourself and resuming the fill needs Playwright: run "
+            f"`{fill._INSTALL}`."
+        )
+        return False
+    try:
+        return agent_fill.wait_for_person(
+            url,
+            blocker,
+            lambda u, until: fill.hold(u, profile_dir=profile, channel=channel, until=until),
+            ask=input,
+            say=_print,
+        )
+    except fill.FillError as e:
+        _print(f"error: {e}")
+        return False
 
 
 def _outcome_line(row: dict, out: apply.Outcome) -> str:

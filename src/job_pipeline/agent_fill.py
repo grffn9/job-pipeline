@@ -6,7 +6,8 @@ Runs Claude Code with a Playwright MCP server attached to a visible browser:
 - --permission-mode dontAsk
 - Reads the application form first so AI-rule checking and essay questions work
 - Fills from the packet and applicant profile only, never submits
-- Stops on sign-in, account creation, CAPTCHA, or verification codes
+- Stops on sign-in, account creation, CAPTCHA, or verification codes; in a terminal the person
+  can clear one themselves in a browser on the agent's profile and resume (`wait_for_person`)
 - Never touches EEO, demographic, diversity, voluntary self-id, or legal/attestation questions
 """
 
@@ -51,6 +52,11 @@ DENIED_TOOLS = (
     "PowerShell",
     "REPL",
 )
+
+# How many times one fill hands a blocker to the person before it leaves the rest to them.
+MAX_HANDOVERS = 3
+# Answers to the resume question that stop instead (Enter, or anything else, resumes).
+_STOP_ANSWERS = frozenset({"q", "quit", "stop", "n", "no"})
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\[.*?\])\s*```", re.DOTALL)
 _CAPTCHA_ALERT_RE = re.compile(
@@ -120,10 +126,24 @@ def agent_fill_argv(spec: AgentSpec, mcp_config_path: Path) -> list[str]:
     ]
 
 
-def read_form_prompt(url: str) -> str:
-    """Prompt for the browser agent to navigate to the application form and read its fields."""
-    return f"""You are a browser agent reading an application form for a candidate.
+def _resumed_note(blocker: str | None) -> str:
+    """What a run after the person cleared blocker themselves is told: the page may now be past
+    it, and the stop rule still holds if it isn't."""
+    if not blocker:
+        return ""
+    return (
+        f"\nThe applicant has just completed {blocker} themselves in this browser profile, so "
+        "the page may now be past it. If it still shows a sign-in, login, account creation step, "
+        "CAPTCHA, bot check, or verification code, stop again as the rules say: never try to get "
+        "past one yourself.\n"
+    )
 
+
+def read_form_prompt(url: str, resumed: str | None = None) -> str:
+    """Prompt for the browser agent to navigate to the application form and read its fields;
+    resumed is the blocker the person cleared since the last run, if any."""
+    return f"""You are a browser agent reading an application form for a candidate.
+{_resumed_note(resumed)}
 1. Navigate to: {url}
 2. Take a snapshot of the page and inspect the form elements.
 3. If you encounter any sign-in, login, account creation requirement, CAPTCHA, bot challenge,
@@ -155,8 +175,10 @@ def fill_form_prompt(
     resume: Path,
     letter: Path | None = None,
     answers: str = "",
+    resumed: str | None = None,
 ) -> str:
-    """Prompt for browser agent to fill application form from profile and packet."""
+    """Prompt for browser agent to fill application form from profile and packet; resumed is
+    the blocker the person cleared since the last run, if any."""
     auth_str = (
         "Yes" if person.authorized is True else "No" if person.authorized is False else "Not stated"
     )
@@ -177,7 +199,7 @@ def fill_form_prompt(
     )
 
     return f"""You are a browser agent filling an application form for an applicant.
-
+{_resumed_note(resumed)}
 Apply URL: {url}
 
 ### Applicant Profile:
@@ -274,16 +296,18 @@ def read_form(
     user_data_dir: Path | str | None = None,
     timeout: float | None = 120,
     visible: bool = True,
+    resumed: str | None = None,
 ) -> tuple[list[forms.Field], str, str | None]:
     """Run the browser agent to read the application form at url; visible False runs its
-    browser headless (a server's read, with no screen to show it on)."""
+    browser headless (a server's read, with no screen to show it on), and resumed is the
+    blocker the person cleared since the last run."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
     cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir, visible=visible)
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     argv = agent_fill_argv(spec, cfg_file)
-    prompt = read_form_prompt(url)
+    prompt = read_form_prompt(url, resumed=resumed)
     run_log_dir = log_dir / "agent_read"
 
     res = agent.run_headless(
@@ -310,15 +334,17 @@ def run_agent_fill(
     browser_channel: str | None = None,
     user_data_dir: Path | str | None = None,
     timeout: float | None = 300,
+    resumed: str | None = None,
 ) -> AgentFillResult:
-    """Run the browser agent to fill the application form from profile and packet."""
+    """Run the browser agent to fill the application form from profile and packet (resumed:
+    the blocker the person cleared since the last run)."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
     cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir)
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     argv = agent_fill_argv(spec, cfg_file)
-    prompt = fill_form_prompt(url, person, resume, letter=letter, answers=answers)
+    prompt = fill_form_prompt(url, person, resume, letter=letter, answers=answers, resumed=resumed)
     run_log_dir = log_dir / "agent_fill"
 
     res = agent.run_headless(
@@ -334,6 +360,34 @@ def run_agent_fill(
     _, _, blocker = parse_form_response(res.out)
     success = (res.returncode == 0) and (blocker is None)
     return AgentFillResult(stopped=blocker, output=res.out, success=success)
+
+
+def wait_for_person(
+    url: str,
+    blocker: str,
+    open_browser: Callable[[str, Callable[[Any], None]], None],
+    ask: Callable[[str], str] = input,
+    say: Callable[[str], None] = print,
+) -> bool:
+    """Hand a blocker the agent stopped on to the person: open_browser(url, until) shows the
+    form in a browser on the agent's profile and closes it once until returns, which waits for
+    the person to clear the blocker there themselves and answer in the terminal. True to run
+    the agent again (Enter), False to stop (q, or the terminal closed). The agent never sees
+    the sign-in, code or check: it is closed while the person works and runs again after."""
+    say(f"    The page needs {blocker}. A browser opens on {url}: complete that step yourself")
+    say("    there (sign in, enter the code, or finish the check), then come back here.")
+    resume = False
+
+    def until(page: Any) -> None:
+        nonlocal resume
+        try:
+            answer = ask("    Press Enter to resume the fill, or type q and Enter to stop: ")
+        except EOFError:  # no one at the terminal any more
+            return
+        resume = answer.strip().lower() not in _STOP_ANSWERS
+
+    open_browser(url, until)
+    return resume
 
 
 # ---------------------------------------------------------------- the review's browser read

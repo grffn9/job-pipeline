@@ -408,3 +408,24 @@ def test_a_location_autocomplete_with_no_suggestion_starting_with_it_is_left(
     assert state["location"] == "" and state["picked"] == ""
     assert state["address"] == "Springfield, MA"
     assert "Couldn't fill Current location (location): fill it yourself" in said
+
+
+def test_hold_opens_the_page_on_the_profile_until_the_person_is_done(site, tmp_path):
+    """The browser the person clears a sign-in in (after --agent-fill stopped) shows the form
+    on the agent's profile, stays open until until returns, and is closed after it."""
+    url = site("signin.html", "<!doctype html><title>Sign in</title><p>Sign in to apply</p>")
+    profile = tmp_path / "browser-profile"
+    seen = []
+    try:
+        fill.hold(
+            url,
+            profile_dir=profile,
+            headless=True,
+            until=lambda page: seen.append((page.url, page.title())),
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert seen == [(url, "Sign in")]
+    assert profile.is_dir()

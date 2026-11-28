@@ -934,6 +934,16 @@ How it works:
 4. **Hands over for submission**: The agent never submits the application. The visible browser
    remains open for you to verify the answers, complete any remaining fields, and submit.
 
+**Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
+or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,
+it opens the form in a browser on the same browser profile the agent uses (`browser-profile/`,
+or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step yourself in that browser, then
+press Enter in the terminal: the browser closes and the agent runs again from the same profile,
+signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
+hands over at most three times per fill. The agent itself never signs in, creates an account or
+solves a check, and still stops before Submit. Opening that browser needs Playwright
+(`uv sync --extra fill`); a run with no terminal (from a pipe or the ui) stops as before.
+
 **Agent lockdown & safety constraints**:
 - **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the
   Playwright MCP server (`@playwright/mcp`).
@@ -950,7 +960,8 @@ How it works:
   privacy consents, and background check authorizations are left for the person.
 - **Stops on blockers**: Stops immediately on sign-in / login / account creation (such as Workday
   per-tenant accounts), CAPTCHAs, bot checks, or verification codes. Account creation and CAPTCHA
-  solving are never attempted.
+  solving are never attempted: in a terminal you complete the step yourself and press Enter to
+  resume.
 
 ### Preferences (prefs.yaml)
 

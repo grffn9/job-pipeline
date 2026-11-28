@@ -141,7 +141,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
   SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
-  read, for the review's Read it in a browser.
+  read, for the review's Read it in a browser; on a sign-in or check it stops, and in a
+  terminal `wait_for_person` opens the form on the agent's profile (`fill.hold`) for the person to
+  clear it, then resumes the agent on Enter.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow

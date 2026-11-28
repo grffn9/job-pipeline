@@ -2393,6 +2393,124 @@ def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
     assert "stopped by a CAPTCHA" in out
 
 
+SIGN_IN = "a sign-in or account step"
+
+
+@pytest.fixture
+def blocked(filling, monkeypatch):
+    """filling with job #3 ready, a terminal whose answers are ns.answers (Enter by default),
+    fill.hold faked (each call recorded in ns.holds), and the agent fill stopping on a sign-in
+    ns.stops times before it fills (each call recorded in ns.agent_runs)."""
+    from job_pipeline import agent_fill, fill
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    packet_files("3_Acme_AIEngineer")
+    filling.answers, filling.holds, filling.agent_runs, filling.stops = [], [], [], 1
+    monkeypatch.setattr(cli, "_terminal", lambda: True)
+    monkeypatch.setattr(
+        "builtins.input", lambda q="": filling.answers.pop(0) if filling.answers else ""
+    )
+
+    def fake_hold(url, *, profile_dir, channel=None, until, **kw):
+        filling.holds.append(SimpleNamespace(url=url, profile_dir=profile_dir, channel=channel))
+        until(None)
+
+    monkeypatch.setattr(fill, "hold", fake_hold)
+
+    def fake_run_agent_fill(url, person, resume, letter, answers, spec, log_dir, **kw):
+        filling.agent_runs.append(kw)
+        if len(filling.agent_runs) <= filling.stops:
+            return agent_fill.AgentFillResult(stopped=SIGN_IN, output="STOPPED", success=False)
+        return agent_fill.AgentFillResult(stopped=None, output="Filled OK", success=True)
+
+    monkeypatch.setattr(agent_fill, "run_agent_fill", fake_run_agent_fill)
+    return filling
+
+
+def test_apply_agent_fill_resumes_after_the_person_clears_a_blocker(blocked, capsys):
+    assert run_apply(blocked, "3", "--agent-fill") == 0
+    # the person got the form in a browser on the agent's own profile, then the agent ran again
+    [hold] = blocked.holds
+    assert hold.url == "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=77"
+    assert hold.profile_dir == cli.ROOT / "browser-profile"
+    first, second = blocked.agent_runs
+    assert first.get("resumed") is None and second["resumed"] == SIGN_IN
+    assert second["user_data_dir"] == cli.ROOT / "browser-profile"
+    out = capsys.readouterr().out
+    assert f"stopped by {SIGN_IN}" in out
+    assert "filled in visible browser" in out
+
+
+def test_apply_agent_fill_stops_when_the_person_says_so(blocked, capsys):
+    blocked.answers = ["q"]
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert len(blocked.holds) == 1 and len(blocked.agent_runs) == 1
+
+
+def test_apply_agent_fill_gives_up_after_handing_over_a_few_times(blocked, capsys):
+    from job_pipeline import agent_fill
+
+    blocked.stops = 99
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert len(blocked.holds) == agent_fill.MAX_HANDOVERS
+    assert len(blocked.agent_runs) == agent_fill.MAX_HANDOVERS + 1
+    assert "finish the form yourself" in capsys.readouterr().out
+
+
+def test_apply_agent_fill_does_not_wait_outside_a_terminal(blocked, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_terminal", lambda: False)
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert blocked.holds == [] and len(blocked.agent_runs) == 1
+    assert "in a terminal" in capsys.readouterr().out
+
+
+def test_apply_agent_fill_without_playwright_says_how_to_resume(blocked, monkeypatch, capsys):
+    from job_pipeline import fill
+
+    def missing():
+        raise fill.FillError("--fill needs Playwright: run `uv sync --extra fill`")
+
+    monkeypatch.setattr(fill, "check", missing)
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert blocked.holds == []
+    assert "uv sync --extra fill" in capsys.readouterr().out
+
+
+def test_apply_agent_fill_reports_a_browser_that_will_not_start_for_the_person(
+    blocked, monkeypatch, capsys
+):
+    from job_pipeline import fill
+
+    def no_browser(url, **kw):
+        raise fill.FillError("couldn't start a browser (chrome: not found)")
+
+    monkeypatch.setattr(fill, "hold", no_browser)
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert "error: couldn't start a browser" in capsys.readouterr().out
+    assert len(blocked.agent_runs) == 1
+
+
+def test_apply_agent_fill_resumes_reading_the_form_after_a_blocker(blocked, monkeypatch):
+    from job_pipeline import agent_fill
+
+    folder = cli.ROOT / "applications" / "3_Acme_AIEngineer"
+    (folder / "notes.md").write_text("The application form wasn't read.", encoding="utf-8")
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(kw)
+        if len(reads) == 1:
+            return [], "", "a verification code"
+        return [], "Apply here.", None
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    blocked.stops = 0
+    assert run_apply(blocked, "3", "--agent-fill") == 0
+    assert [r.get("resumed") for r in reads] == [None, "a verification code"]
+    assert len(blocked.holds) == 1 and len(blocked.agent_runs) == 1
+
+
 def unread_form_packet(name):
     """A ready packet whose notes say the form wasn't read, so --agent-fill reads it first."""
     folder = packet_files(name)
