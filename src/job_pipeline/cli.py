@@ -12,7 +12,7 @@ import webbrowser
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
 
@@ -106,6 +106,10 @@ def cmd_scan(args) -> int:
     except onboarding.OnboardingError as e:
         _print(f"error: {e}")
         return 2
+    if target is not None:  # its matches rank by the survey's titles, in its order
+        prefs = replace(prefs, titles=target.titles)
+    # The role the summary calls out: the survey's first title, else forward-deployed (FDE).
+    lead = target.titles[0] if target is not None else "FDE"
     if args.survey_companies:
         if not args.survey:
             _print("error: --survey-companies needs --survey (the survey's folder)")
@@ -183,11 +187,11 @@ def cmd_scan(args) -> int:
                     continue
                 totals["matches"] += len(res.matches)
                 filtered.update(reason for _, reason in res.filtered)
-                fde = sum(1 for j in res.matches if j.category == "FDE")
+                leads = sum(1 for j in res.matches if _is_lead(j, lead))
                 _print(
                     f"  ✓ {c.name}: {res.fetched} postings, {len(res.candidates)} candidates, "
                     f"{len(res.matches)} matches"
-                    + (f" ({fde} FDE)" if fde else "")
+                    + (f" ({leads} {lead})" if leads else "")
                     + (f", {len(res.filtered)} filtered" if res.filtered else "")
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
@@ -227,12 +231,17 @@ def cmd_scan(args) -> int:
         _print(f"Filtered out {filtered.total()}: {reasons}")
     if backend is not None:
         _print(f"LLM usage: {backend.usage()}")
-    fdes = [j for r in all_results for j in r.matches if j.category == "FDE"]
-    if fdes:
-        _print("\nForward-deployed roles:")
-        for j in fdes:
+    leads = [j for r in all_results for j in r.matches if _is_lead(j, lead)]
+    if leads:
+        _print(f"\n{'Forward-deployed' if target is None else lead} roles:")
+        for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
+
+
+def _is_lead(job, lead: str) -> bool:
+    """Whether a match is of the role the scan summary calls out (any case)."""
+    return " ".join(job.category.split()).lower() == " ".join(lead.split()).lower()
 
 
 def _write_report(run_dir: Path, res: Result) -> None:
