@@ -845,15 +845,45 @@ def test_from_survey_dry_run_writes_nothing(tmp_path, capsys):
     assert not (tmp_path / "prefs.yaml").exists() and not (tmp_path / "applicant.yaml").exists()
 
 
-def test_from_survey_for_an_account_uses_its_own_files(tmp_path, monkeypatch, capsys):
+def survey_account(root, email):
+    """A ui account under root's profiles folder with the survey answered."""
     from job_pipeline import accounts, onboarding
 
-    monkeypatch.setattr(cli, "ROOT", tmp_path)
-    paths = accounts.own_paths(onboarding.profiles_folder(tmp_path), {"email": "ada@example.com"})
+    paths = accounts.own_paths(onboarding.profiles_folder(root), {"email": email})
     survey_in(paths.onboarding)
-    assert cli.main(["prefs", "from-survey", "--email", "Ada@Example.com"]) == 0
+    return paths
+
+
+@pytest.mark.parametrize("flag", ["--account", "--email"])  # --email: the older spelling
+def test_from_survey_for_an_account_uses_its_own_files(tmp_path, monkeypatch, capsys, flag):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    paths = survey_account(tmp_path, "ada@example.com")
+    assert cli.main(["prefs", "from-survey", flag, "Ada@Example.com"]) == 0
     assert load_prefs(paths.prefs).home == "Boston, MA"
     assert paths.applicant.exists()
+    assert "ada@example.com" in (paths.folder / "account.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("flag", ["--account", "--email"])
+def test_from_survey_refuses_an_unknown_account_and_makes_nothing(
+    tmp_path, monkeypatch, capsys, flag
+):
+    from job_pipeline import onboarding
+
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    assert cli.main(["prefs", "from-survey", flag, "nobody@example.com"]) == 2
+    assert "error: No account for nobody@example.com" in capsys.readouterr().out
+    assert not onboarding.profiles_folder(tmp_path).exists()
+
+
+@pytest.mark.parametrize("other", ["--prefs", "--applicant"])
+def test_from_survey_for_an_account_refuses_other_files(tmp_path, monkeypatch, capsys, other):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    paths = survey_account(tmp_path, "ada@example.com")
+    given = str(tmp_path / "elsewhere.yaml")
+    assert cli.main(["prefs", "from-survey", "--account", "ada@example.com", other, given]) == 2
+    assert "--account uses the account's own" in capsys.readouterr().out
+    assert not (tmp_path / "elsewhere.yaml").exists() and not paths.prefs.exists()
 
 
 def test_from_survey_without_answers_says_so(tmp_path, capsys):
