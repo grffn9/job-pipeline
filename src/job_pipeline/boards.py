@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import onboarding
-from .companies import is_job_board, load_sources, parse_checklist
+from .companies import add_item, is_job_board, load_sources, parse_checklist
 from .llm import LLMError, one_line
 from .sources import SEARCH_QUERIES, Source, registry
 
@@ -136,7 +136,7 @@ def probe(entry: dict, boards: Mapping[str, Source]) -> int:
     return len(src.fetch(params, SEARCH_QUERIES[:3] if src.searchable else []))
 
 
-def _write(path: Path, text: str) -> None:
+def write_file(path: Path, text: str) -> None:
     """Replace path's text in one step, so a reader never sees half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -167,23 +167,7 @@ def _with_company(text: str, name: str) -> str:
     """companies.md with name under the survey's heading, unless it is listed already."""
     if any(c.name.lower() == name.lower() for c in parse_checklist(text)):
         return text
-    item = f"- [ ] {name}\n"
-    heading = f"### {SURVEY_HEADING}"
-    lines = text.splitlines(keepends=True)
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    at = next((i for i, line in enumerate(lines) if line.rstrip() == heading), None)
-    if at is None:
-        lead = [] if not lines else ["\n"] if lines[-1].strip() else []
-        start = [] if lines else ["# Companies\n", "\n"]
-        return "".join([*start, *lines, *lead, f"{heading}\n", item])
-    end = at + 1  # after the heading's last item, before the next heading
-    for i in range(at + 1, len(lines)):
-        if lines[i].lstrip().startswith("#"):
-            break
-        if lines[i].strip():
-            end = i + 1
-    return "".join([*lines[:end], item, *lines[end:]])
+    return add_item(text, name, [f"### {SURVEY_HEADING}"])
 
 
 class Finder:
@@ -252,10 +236,10 @@ class Finder:
             if not isinstance(parsed, dict):
                 raise BoardError(f"{self.sources.name} isn't a list of companies")
             if name.lower() not in {str(k).lower() for k in parsed}:  # not saved meanwhile
-                _write(self.sources, _with_entry(text, name, entry, note))
+                write_file(self.sources, _with_entry(text, name, entry, note))
             listed = _read(self.companies)
             if (updated := _with_company(listed, name)) != listed:
-                _write(self.companies, updated)
+                write_file(self.companies, updated)
 
 
 def _row(state: str, message: str, source: str | None = None) -> dict:

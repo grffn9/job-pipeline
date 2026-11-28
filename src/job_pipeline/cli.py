@@ -16,6 +16,8 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
 
+import yaml
+
 from . import (
     accounts,
     agent,
@@ -40,7 +42,14 @@ from . import (
 )
 from . import prefs as prefs_file
 from .auth import cloudflare_access
-from .companies import attach_sources, load_sources, parse_checklist, tick
+from .companies import (
+    attach_sources,
+    load_sources,
+    merge_checklist,
+    merge_sources,
+    parse_checklist,
+    tick,
+)
 from .company_book import CompanyBook
 from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
 from .match import prefilter
@@ -410,13 +419,39 @@ def _data_default(var: str) -> str:
     return str(path) if path else DATA_FILES[var]
 
 
+def _merge_data_file(var: str, target: Path, seed: Path) -> None:
+    """Add the companies the project's copy has and target lacks to target, keeping everything
+    target has (its comments, the boards Setup found, its ticks and its own mappings)."""
+    try:
+        text, repo = target.read_text(encoding="utf-8"), seed.read_text(encoding="utf-8")
+        if var == SOURCES_VAR:
+            merged, added, conflicts = merge_sources(text, repo)
+        else:
+            (merged, added), conflicts = merge_checklist(text, repo), []
+        if merged != text:
+            boards.write_file(target, merged)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
+        _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
+        return
+    if added:
+        _print(f"Added {', '.join(added)} to {target} from {seed} ({var})")
+    if conflicts:
+        _print(f"Kept {target}'s own mapping for {', '.join(conflicts)}, which {seed} maps "
+               f"differently ({var})")  # fmt: skip
+
+
 def _seed_data_files() -> None:
     """Copy the project's sources.yaml and companies.md to where JOB_PIPELINE_SOURCES and
     JOB_PIPELINE_COMPANIES point (the hosted app's data volume) when no copy is there yet. An
-    existing copy, with the boards Setup found since, is never overwritten."""
+    existing copy, with the boards Setup found since, is never overwritten: the companies the
+    project's copy has and it lacks are added to it instead (`_merge_data_file`)."""
     for var, name in DATA_FILES.items():
         target, seed = _env_file(var), ROOT / name
-        if target is None or target.exists() or not seed.is_file():
+        if target is None or not seed.is_file():
+            continue
+        if target.exists():
+            if target.resolve() != seed.resolve():
+                _merge_data_file(var, target, seed)
             continue
         try:
             data = seed.read_bytes()
