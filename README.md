@@ -426,11 +426,12 @@ instead of the checklist) and never ticks the shared `companies.md`, and an emai
 `job-pipeline accounts` lists every account folder with its email (once it has signed in since
 this was added), job count and last activity.
 
-Apply, scan's AI classifier and the survey's AI drafts run on the server's own claude or copilot
-login, so only the accounts in `AI_ALLOWED_EMAILS` use them (`*`: everyone signed in; unset:
-nobody, except `DEV_AUTH_EMAIL` locally). Anyone else can fill in their profile, add companies
-and jobs themselves, scan with the regex prefilter only, and track statuses; their Apply buttons
-stay off.
+Each account brings its own AI. Apply, scan's AI classifier and the survey's AI drafts run on
+the AI an account connects in its Profile (below). The server's own claude or copilot login is
+spent only for its owner (`OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally), or for the accounts in
+`AI_ALLOWED_EMAILS` when it is set (`*`: everyone signed in). Until an account connects its AI it
+can still fill in its profile, add companies and jobs themselves, scan with the regex prefilter
+only, and track statuses; its Apply buttons stay off.
 
 Because every account's runs share that login and the machine, the server runs at most
 `JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
@@ -449,23 +450,46 @@ ledger passes 2 MB, entries older than 31 days are dropped, run entries included
 reaches back about a month.
 
 With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
-instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
-Claude Code), AI-checked scans and survey drafts then use that key and none of the server's AI
-logins or keys, with their spend and limit pauses in the account's own `runs/ai-usage.jsonl`.
-The key is encrypted at rest in the account's folder (`ai-key.enc`), never sent back to the
-page, and deleted from disk when the account removes it. The Apply agent gets it only in its
-environment, never as a file in its packet folder.
+connect its own AI in its Profile tab. While an account has no AI, the Profile opens with a
+**Connect your AI to get started** panel above the questions; once it has some, the panel sits
+under them. It offers:
 
-Saving a key first checks it with Anthropic by listing its models, which bills no tokens: a key
-Anthropic refuses (a 401 or 403, such as a revoked or mistyped key) isn't saved, and the panel
-says why. When Anthropic can't be reached (offline, a timeout, a busy API) the key is saved
+| Provider | Connects with | Builds packets | Searches the web |
+| --- | --- | --- | --- |
+| Anthropic | an API key | yes | yes |
+| OpenRouter | **Connect with OpenRouter** (sign in, OAuth with PKCE), or a key | yes, through OpenRouter | yes, through its web plugin |
+| OpenAI | an API key | no | no |
+| Google Gemini | an API key | no | yes |
+
+Its Apply runs (on Claude Code), AI-checked scans and survey drafts then use only the AI it
+connected, none of the server's AI logins or keys, with their spend and limit pauses in the
+account's own `runs/ai-usage.jsonl`. With several connected, each task goes to the best of them
+(`--llm auto`). Building a packet needs Anthropic or OpenRouter: Claude Code signs in with the
+Anthropic key, else through OpenRouter's Anthropic-compatible endpoint with the OpenRouter key.
+Subscription sign-ins (Claude Pro or Max, ChatGPT, GitHub Copilot) aren't offered: their
+providers don't let other apps use them.
+
+Connect with OpenRouter sends the browser to OpenRouter's sign-in, which comes back to the page
+(through the same Cloudflare Access sign-in as every request) with a one-time code; the server
+exchanges it, with the verifier it kept for that sign-in, for a key OpenRouter makes for this
+app, which the person can see and revoke in their OpenRouter settings. The keys are encrypted
+at rest in the account's folder (`ai-keys.enc`; an `ai-key.enc` from before is read as its
+Anthropic key), never sent back to the page, and deleted from disk when the account disconnects
+them. The Apply agent gets only the key it signs in with, in its environment, never as a file in
+its packet folder.
+
+Saving a key first checks it with its provider by a request that bills no tokens (listing its
+models, or reading an OpenRouter key's limits): a key the provider refuses (such as a revoked or
+mistyped key) isn't saved, and the panel says why, as it does for a key pasted under the wrong
+provider. When the provider can't be reached (offline, a timeout, a busy API) the key is saved
 anyway and the page says it couldn't be checked. Once a key is saved, the same panel sets a
-monthly spending cap on it in US dollars, or no cap. Until the account sets one, its key keeps
-the model list's `claude-api` limit (`accounts.claude-api.limits` in
-`src/job_pipeline/ai_models.yaml`, $20 a month); once set, the account's cap replaces that limit
-on its scans' AI checks and its survey drafts, pulls and rescans, counted against its own ledger.
-Apply runs on the key are billed to it directly by Claude Code and don't count toward the cap. The cap is kept in the account's
-folder (`ai-cap.json`), apart from the key, and stays when the key is replaced or removed.
+monthly spending cap in US dollars, or no cap, which applies to each connected provider. Until
+the account sets one, each keeps the model list's limit for its account (`accounts.<name>.limits`
+in `src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrouter`); once set,
+the account's cap replaces those limits on its scans' AI checks and its survey drafts, pulls and
+rescans, counted against its own ledger. Apply runs are billed to the key directly by Claude
+Code and don't count toward the cap. The cap is kept in the account's folder (`ai-cap.json`),
+apart from the keys, and stays when they are replaced or removed.
 
 #### Profile setup
 

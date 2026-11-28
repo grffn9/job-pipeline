@@ -130,11 +130,11 @@ instead: `remove-account --token NAME` (and `import-account --token NAME`) take 
 Access gives it, case and all, and removing one is refused while `ALLOWED_SERVICE_TOKENS` still
 lists it.
 
-`AI_ALLOWED_EMAILS` says who may use the server's claude or copilot login for Apply, scan's
-classifier and the survey's drafts: comma-separated emails, or `*` for everyone signed in, which
-is the compose file's default. Everyone's AI use then counts against that one login's plan. To
-limit it, set a list in `.env`; anyone not on it scans with the regex prefilter only and can't
-start Apply. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
+Every account brings its own AI. Your server's claude or copilot login is used for Apply,
+scan's classifier and the survey's drafts only by `OWNER_EMAIL`, unless you set
+`AI_ALLOWED_EMAILS` in `.env` (comma-separated emails, or `*` for everyone signed in, which then
+spends your plan for all of them). Anyone else scans with the regex prefilter only and can't
+start Apply until they connect their own AI. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
 once across every account; the rest wait, queued (a build waiting for its questions' answers
 gives its slot back meanwhile). `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
 account's application packets per day (unset: no cap; `10,friend@example.com=3` gives one account
@@ -142,12 +142,17 @@ a cap of its own). Every run's start, end, account and exit code are appended to
 `/data/runs/ai-usage.jsonl`, kept about 31 days; `docker compose exec app job-pipeline usage`
 lists each account's runs and packets and the runs that failed.
 
-To let those people bring their own AI instead, put a secret in `.env` as
-`JOB_PIPELINE_SECRET_KEY` (print one with `docker compose run --rm app job-pipeline secret-key`)
-and restart `app`. Each account can then save its own Anthropic API key in its Profile tab; its
-Apply, scans and drafts use that key alone, billed to the person, never your login or keys. The
-keys are stored encrypted with the secret under `/data/profiles/`; keep the secret out of
-backups of the volume, and know that changing it makes every account save its key again.
+To let them connect it, put a secret in `.env` as `JOB_PIPELINE_SECRET_KEY` (print one with
+`docker compose run --rm app job-pipeline secret-key`) and restart `app`. Each account can then
+connect Anthropic, OpenAI or Gemini with an API key, or OpenRouter by signing in, in its Profile
+tab; its Apply, scans and drafts use only that AI, billed to the person, never your login or
+keys. OpenRouter's sign-in comes back to `https://$APP_HOSTNAME/?ai_connect=openrouter`, through
+Access like every other page load, so it needs no Access exemption. The keys are stored
+encrypted with the secret under `/data/profiles/`; keep the secret out of backups of the volume,
+and know that changing it makes every account connect its AI again.
+
+A server from before this change that set `AI_ALLOWED_EMAILS=*` in `.env` still lends your AI to
+everyone: remove that line to make them bring their own.
 
 If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
 copy them into your account once, before it has jobs of its own:

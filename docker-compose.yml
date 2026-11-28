@@ -11,7 +11,8 @@ services:
       ALLOWED_EMAILS: ${ALLOWED_EMAILS}
       OWNER_EMAIL: ${OWNER_EMAIL:-}
       ALLOWED_SERVICE_TOKENS: ${ALLOWED_SERVICE_TOKENS:-}
-      AI_ALLOWED_EMAILS: ${AI_ALLOWED_EMAILS:-*}
+      # Who else may use this server's AI; unset, the owner alone, and the rest bring their own.
+      AI_ALLOWED_EMAILS: ${AI_ALLOWED_EMAILS:-}
       # Apply and scan processes at once across accounts, and each account's packets per day.
       JOB_PIPELINE_MAX_RUNS: ${JOB_PIPELINE_MAX_RUNS:-1}
       JOB_PIPELINE_DAILY_APPLY_LIMIT: ${JOB_PIPELINE_DAILY_APPLY_LIMIT:-}
@@ -32,7 +33,8 @@ services:
       # Apply's OS sandbox for the agent's shell (bubblewrap), which security_opt below allows
       # (see docs/DEPLOY.md).
       JOB_PIPELINE_AGENT_SANDBOX: ${JOB_PIPELINE_AGENT_SANDBOX:-on}
-      # Encrypts each account's own Anthropic API key (`job-pipeline secret-key` makes one).
+      # Encrypts the AI keys each account connects (`job-pipeline secret-key` makes one): without
+      # it, nobody but the owner has AI.
       JOB_PIPELINE_SECRET_KEY: ${JOB_PIPELINE_SECRET_KEY:-}
     # Docker's default seccomp profile plus the namespace and mount calls bubblewrap needs to
     # sandbox Apply's agent shell; nothing else is loosened.

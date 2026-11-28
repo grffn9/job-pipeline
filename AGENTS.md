@@ -80,10 +80,16 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
-  (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with
-  `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`, checked with Anthropic on save by `accounts.check_key`; its runs then
-  get `llm.OWN_KEY_VAR` and route only to that key, under the account's own monthly cap when it
-  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`); `job-pipeline import-account` copies existing files into one account,
+  (`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set) and keeps the AI every other account brings:
+  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, OpenAI, Gemini), encrypted
+  with `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`, each checked with its provider on save by
+  `accounts.check_key`; OpenRouter also connects by OAuth PKCE, `Credential.start_oauth` /
+  `finish_oauth`, coming back to the page's `?ai_connect=` link, the Profile's connect panel in
+  `app.js` `showAiKey`, which comes first while the account has no AI); its runs then get
+  `llm.OWN_KEY_VAR` and route only to those keys, under the account's own monthly cap when it
+  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`; its apply agent signs in
+  with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
+  `Workspace.may_run_agent` keeps Apply off without either); `job-pipeline import-account` copies existing files into one account,
   `remove-account` deletes one (never `OWNER_EMAIL`'s), `ui.account_archive` is the page's
   Download my data zip, `--account EMAIL` points a CLI command at an existing account's files
   (`accounts.existing`, `cli._account_environ`), and `job-pipeline accounts` lists them from each
