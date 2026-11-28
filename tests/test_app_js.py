@@ -33,10 +33,12 @@ def run_page(
     locked: bool = False,
     confirm: bool = False,
     storage: dict | None = None,
+    call: list | None = None,
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
-    what localStorage holds when the page loads; confirm: answer every window.confirm OK."""
+    what localStorage holds when the page loads; confirm: answer every window.confirm OK; call:
+    [function name, *args], a page function to call, its result in "called"."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
@@ -46,6 +48,7 @@ def run_page(
         "locked": locked,
         "confirm": confirm,
         "storage": storage or {},
+        "call": call,
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -562,6 +565,98 @@ def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
     assert any("Couldn't make the PDF: Word crashed" in s for s in failed["text"])
 
 
+# Where the drawn page breaks: planPages lays measured blocks (px from each block's top: its
+# height, where its text ends, its space before and the boundaries between its lines) onto
+# sheets with room px each, as a list of sheets of pieces {at: block, from, to}.
+
+ROOM = 100
+
+
+def block(height, *, bottom=None, before=0, lines=1, **flags):
+    """A measured block: lines of equal height filling it below its space before."""
+    bottom = height if bottom is None else bottom
+    step = (bottom - before) / lines
+    cuts = [round(before + step * k, 2) for k in range(1, lines)]
+    return {"height": height, "bottom": bottom, "before": before, "cuts": cuts} | flags
+
+
+def plan(*items):
+    shown = run_page(views([]), call=["planPages", list(items), ROOM])
+    return [[(p["at"], p["from"], p["to"]) for p in sheet] for sheet in shown["called"]]
+
+
+def test_blocks_that_fit_share_a_sheet():
+    assert plan(block(40), block(40)) == [[(0, 0, None), (1, 0, None)]]
+
+
+def test_a_page_break_starts_a_sheet_and_keeps_the_space_before():
+    assert plan(block(10), {"kind": "break"}, block(20, before=5)) == [
+        [(0, 0, None)],
+        [(2, 0, None)],
+    ]
+
+
+def test_a_block_that_runs_past_the_margin_starts_the_next_sheet_without_its_space_before():
+    assert plan(block(70), block(50, before=10)) == [[(0, 0, None)], [(1, 10, None)]]
+
+
+def test_space_after_may_run_past_the_bottom_margin():
+    assert plan(block(105, bottom=95), block(10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
+def test_a_paragraph_taller_than_the_space_left_splits_at_a_line_boundary():
+    assert plan(block(70), block(50, lines=5)) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+
+
+def test_a_paragraph_longer_than_a_sheet_runs_over_as_many_as_it_needs():
+    assert plan(block(250, lines=25)) == [[(0, 0, 100)], [(0, 100, 200)], [(0, 200, None)]]
+
+
+def test_keep_lines_moves_the_paragraph_whole():
+    assert plan(block(70), block(50, lines=5, keep_lines=True)) == [
+        [(0, 0, None)],
+        [(1, 0, None)],
+    ]
+
+
+def test_keep_lines_still_splits_a_paragraph_taller_than_a_sheet():
+    assert plan(block(10), block(150, lines=15, keep_lines=True)) == [
+        [(0, 0, None)],
+        [(1, 0, 100)],
+        [(1, 100, None)],
+    ]
+
+
+def test_widow_control_leaves_no_last_line_alone_at_the_top():
+    assert plan(block(60), block(50, lines=5)) == [[(0, 0, None), (1, 0, 40)], [(1, 40, None)]]
+    assert plan(block(60), block(50, lines=5, widow=True)) == [
+        [(0, 0, None), (1, 0, 30)],
+        [(1, 30, None)],
+    ]
+
+
+def test_widow_control_leaves_no_first_line_alone_at_the_bottom():
+    assert plan(block(85), block(50, lines=5, widow=True)) == [
+        [(0, 0, None)],
+        [(1, 0, None)],
+    ]
+
+
+def test_keep_with_next_moves_a_heading_to_the_sheet_its_paragraph_starts_on():
+    body, heading, para = block(80), block(15, before=5), block(30, lines=3)
+    assert plan(body, heading, para) == [[(0, 0, None), (1, 0, None)], [(2, 0, None)]]
+    kept = heading | {"keep_next": True}
+    assert plan(body, kept, para) == [[(0, 0, None)], [(1, 5, None), (2, 0, None)]]
+
+
+def test_keep_with_next_is_dropped_when_what_it_keeps_together_is_taller_than_a_sheet():
+    kept = block(60, lines=6, keep_next=True)
+    assert plan(block(10), kept, kept, block(10)) == [
+        [(0, 0, None), (1, 0, None), (2, 0, 30)],
+        [(2, 30, None), (3, 0, None)],
+    ]
+
+
 def test_a_piece_without_a_layout_still_shows_its_text():
     shown = run_page(page_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert shown["sheets"] == []
@@ -730,6 +825,101 @@ def test_an_add_the_server_refuses_says_why():
     assert "Couldn't ask for that: the packet already has a cover letter" in shown["text"]
 
 
+FOUND = {
+    "read": True,
+    "materials": ["Resume", "Cover Letter (optional)"],
+    "missing": [
+        {"piece": "letter", "label": "Cover letter",
+         "why": "The form asks for a cover letter (optional)", "details": "Address it to Dana."},
+        {"piece": "answers", "label": "Essay answers", "why": "The form asks 1 essay question",
+         "details": "Why Acme?\nIn 200 words or fewer."},
+    ],
+    "rule": "",
+    "message": "The form asks for what's picked below: check it, then have the AI write it.",
+    "addable": RESUME_ONLY["addable"],
+}  # fmt: skip
+
+
+def check_views(found=None, review=None):
+    out = add_views(review=review)
+    out["/api/review/form"] = FOUND if found is None else found
+    return out
+
+
+def test_checking_the_form_again_marks_and_fills_in_what_it_asks_for():
+    shown = run_page(check_views(), actions=[{"click": "review", "id": 12}, "check-form"])
+    assert [c["body"] for c in shown["calls"] if c["path"] == "/api/review/form"] == [{"id": 12}]
+    add = shown["reviewAdd"]
+    assert add["check"] == {"text": "Check the form again", "disabled": False}
+    assert add["suggested"] == ["letter", "answers"] and add["picked"] == "letter"
+    assert add["details"] == "Address it to Dana."
+    assert "The form asks for a cover letter (optional)" in add["found"]
+    assert "The form asks 1 essay question" in add["found"]
+    assert "The form asks for what's picked below" in add["found"]
+
+
+def test_picking_another_suggested_piece_fills_in_its_essay_questions():
+    shown = run_page(
+        check_views(), actions=[{"click": "review", "id": 12}, "check-form", {"pickAdd": "answers"}]
+    )
+    assert shown["reviewAdd"]["details"] == "Why Acme?\nIn 200 words or fewer."
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+
+
+def test_the_filled_in_questions_are_sent_as_the_person_leaves_them():
+    shown = run_page(
+        check_views(),
+        actions=[
+            {"click": "review", "id": 12}, "check-form", {"add": "answers", "keep": True},
+        ],
+    )  # fmt: skip
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "answers", "details": "Why Acme?\nIn 200 words or fewer."}]
+
+
+def test_what_the_person_typed_is_never_replaced_by_a_suggestion():
+    page = check_views()
+    actions = [{"click": "review", "id": 12}, {"pickAdd": "answers"}]
+    shown = run_page(page, actions=[*actions, "check-form"])
+    assert shown["reviewAdd"]["picked"] == "letter"  # nothing typed yet: the first suggestion
+    typed = {"type": "review-add-details", "text": "My own questions"}
+    shown = run_page(page, actions=[*actions, typed, "check-form", {"pickAdd": "letter"}])
+    assert shown["reviewAdd"]["details"] == "My own questions"
+
+
+def test_a_form_that_cant_be_read_says_so_and_the_add_still_works():
+    unread = {"read": False, "materials": [], "missing": [], "rule": "",
+              "message": "Couldn't read the application form from the job's board.",
+              "addable": RESUME_ONLY["addable"]}  # fmt: skip
+    shown = run_page(
+        check_views(found=unread),
+        actions=[{"click": "review", "id": 12}, "check-form", {"add": "letter"}],
+    )
+    assert shown["reviewAdd"]["found"] == "Couldn't read the application form from the job's board."
+    assert shown["reviewAdd"]["suggested"] == []
+    assert [c["body"]["piece"] for c in shown["calls"] if c["path"] == "/api/review/add"] == [
+        "letter"
+    ]
+
+
+def test_a_check_the_server_refuses_says_why():
+    shown = run_page(
+        check_views(),
+        failing={"/api/review/form": "#12 has no packet folder"},
+        actions=[{"click": "review", "id": 12}, "check-form"],
+    )
+    assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
+
+
+def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
+    ruled = {**FOUND, "missing": FOUND["missing"][:1], "rule": "Do not use AI.",
+             "addable": RESUME_ONLY["addable"][:1]}  # fmt: skip
+    shown = run_page(
+        check_views(found=ruled), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["options"] == ["letter"]
+
+
 def added_views(result: dict, state: str = "done") -> dict:
     """The review of a resume-only packet: an add queued, then running, then ended."""
     before = run(2, [12], "running", what="revise", job=12, step="Writing your cover letter")
@@ -762,6 +952,120 @@ def test_the_add_waits_while_a_run_works_on_the_packet():
     busy = run(2, [12], "running", what="revise", job=12, step="Revising your resume")
     shown = run_page(add_views(runs=[busy]), actions=[{"click": "review", "id": 12}])
     assert shown["reviewAdd"]["disabled"] is True
+
+
+# --- taking out a piece added from the review, and more essay questions ---
+
+WITH_ANSWERS = {
+    **REVIEW,
+    "pieces": [
+        *REVIEW["pieces"],
+        {"piece": "answers", "label": "Essay answers", "file": "answers.md",
+         "text": "## 1. Why Acme?"},
+    ],
+    "addable": [{"piece": "answers", "label": "More essay questions", "more": True}],
+}  # fmt: skip
+
+
+def removable_views(runs=None):
+    """The review of #12, whose cover letter was added from the review (so it may be removed)."""
+    out = review_views(runs=runs)
+    resume, letter = REVIEW["pieces"]
+    added = {**REVIEW, "pieces": [{**resume, "remove": False}, {**letter, "remove": True}]}
+    removed = {**REVIEW, "pieces": [{**resume, "remove": False}], "addable": RESUME_ONLY["addable"]}
+    out["/api/review/12"] = [added, removed]
+    out["/api/review/remove"] = {"removed": "letter", "flags": []}
+    return out
+
+
+def test_the_review_offers_to_remove_only_a_piece_added_from_it():
+    shown = run_page(removable_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewRemove"]["shown"] is False  # the resume came with the build
+    shown = run_page(removable_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["reviewRemove"] == {
+        "shown": True, "disabled": False, "text": "Remove this cover letter"
+    }  # fmt: skip
+
+
+def test_an_older_server_without_remove_shows_no_remove_button():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["reviewRemove"]["shown"] is False
+
+
+def test_remove_asks_first_then_takes_the_piece_out():
+    shown = run_page(
+        removable_views(),
+        actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"],
+        confirm=True,
+    )
+    assert shown["confirms"] == [
+        "Remove the cover letter you added? It's deleted from this packet, with any changes "
+        "made to it."
+    ]
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/remove"]
+    assert sent == [{"id": 12, "piece": "letter"}]
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/12"]) == 2  # reloaded
+    assert "Removed your cover letter" in shown["text"]
+    assert "Jane Doe" in shown["text"]  # the resume shows in its place
+    assert shown["reviewRemove"]["shown"] is False and shown["banner"] == ""
+    assert shown["reviewAdd"]["options"] == ["letter", "answers"]  # it can be added again
+
+
+def test_remove_does_nothing_when_the_person_cancels():
+    shown = run_page(
+        removable_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"]
+    )
+    assert len(shown["confirms"]) == 1
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/remove"]
+
+
+def test_remove_says_why_it_could_not_take_the_piece_out():
+    shown = run_page(
+        removable_views(),
+        failing={"/api/review/remove": "a run is working on #12's packet"},
+        actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"],
+        confirm=True,
+    )
+    assert "Couldn't remove it: a run is working on #12's packet" in shown["text"]
+
+
+def test_remove_waits_while_a_run_works_on_the_packet():
+    revising = run(2, [12], "running", what="revise", job=12, step="Revising your letter")
+    shown = run_page(
+        removable_views(runs=[revising]), actions=[{"click": "review", "id": 12}, {"tab": "letter"}]
+    )
+    assert shown["reviewRemove"]["disabled"] is True
+
+
+def test_a_packet_with_essay_answers_offers_more_questions():
+    shown = run_page(add_views(review=WITH_ANSWERS), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is True
+    assert shown["reviewAdd"]["options"] == ["answers"]
+    assert "More essay questions" in shown["text"]
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+    shown = run_page(
+        add_views(review=WITH_ANSWERS),
+        actions=[{"click": "review", "id": 12}, {"add": "answers", "details": "Why now?"}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "answers", "details": "Why now?"}]
+    assert (
+        "The AI is drafting your new essay questions: the review shows them once it's done"
+        in shown["text"]
+    )
+
+
+def test_more_questions_once_drafted_show_in_the_answers():
+    before = run(2, [12], "running", what="revise", job=12, step="Drafting your essay answers")
+    after = run(2, [12], "done", what="revise", results={"12": {"state": "added", "message": ""}})
+    page = add_views(review=WITH_ANSWERS)
+    page["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    shown = run_page(
+        page,
+        actions=[{"click": "review", "id": 12}, {"add": "answers", "details": "Why now?"}, "poll"],
+    )
+    assert "Added your new essay questions: the preview shows them" in shown["text"]
+    assert "## 1. Why Acme?" in shown["text"]  # the answers tab is shown
 
 
 def test_a_toast_raised_over_an_open_dialog_shows_above_it():
