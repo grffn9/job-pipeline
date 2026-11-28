@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import os
 import sqlite3
@@ -13,7 +14,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from . import (
@@ -1371,22 +1372,31 @@ class _UILimits:
 
     slots: ui.Slots
     ledger: ai_usage.Ledger
-    daily_jobs: int | None = None
+    daily: ui.DailyCaps = dataclasses.field(default_factory=ui.DailyCaps)
+
+
+def _daily_caps() -> ui.DailyCaps:
+    """Each account's cap on packets per day from JOB_PIPELINE_DAILY_APPLY_LIMIT; ValueError
+    for a value that isn't one."""
+    return ui.DailyCaps.parse(os.environ.get(DAILY_APPLY_VAR) or "", DAILY_APPLY_VAR)
 
 
 def _ui_limits() -> _UILimits:
     return _UILimits(
         slots=ui.Slots(_env_count(MAX_RUNS_VAR) or 1),
         ledger=ai_usage.Ledger(_ai_ledger()),
-        daily_jobs=_env_count(DAILY_APPLY_VAR),
+        daily=_daily_caps(),
     )
 
 
 def _limits_line(limits: _UILimits) -> str:
     """What the server says at start about how many agent runs go at once."""
     line = f"Apply and scan runs: at most {limits.slots.limit} at once across accounts"
-    if limits.daily_jobs:
-        line += f"; at most {limits.daily_jobs} packets per account per day"
+    daily, own = limits.daily.default, len(limits.daily.accounts)
+    if daily:
+        line += f"; at most {daily} packets per account per day"
+    if own:
+        line += f"{',' if daily else ';'} {own} account{'s' if own != 1 else ''} with its own cap"
     return line + f" (set {MAX_RUNS_VAR}, {DAILY_APPLY_VAR})"
 
 
@@ -1434,7 +1444,7 @@ def _ui_workspace(
     its runs wait for the server's slots in limits and are recorded under account in the
     server's ledger."""
     limits = limits or _ui_limits()
-    usage = ui.Usage(limits.ledger, account, limits.daily_jobs)
+    usage = ui.Usage(limits.ledger, account, limits.daily.for_account(account))
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
 
@@ -1648,6 +1658,74 @@ def cmd_models(args) -> int:
     deciders = [d.id for d in r.deciders if not d.missing()]
     _print(f"Decision models: {', '.join(deciders) or 'none (set OPENROUTER_API_KEY)'}")
     _print(f"Ledger: {_ai_ledger()}")
+    return 0
+
+
+USAGE_WINDOWS = (("last 7 days", 7), ("last 30 days", 30))
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _usage_counts(counts: ai_usage.RunCounts, cap: int | None = None) -> str:
+    packets = _plural(counts.packets, "packet") + (f" of {cap}" if cap is not None else "")
+    parts = [f"{_plural(counts.apply, 'apply run')} ({packets})"]
+    if counts.revise:
+        parts.append(_plural(counts.revise, "revision"))
+    parts.append(_plural(counts.scan, "scan"))
+    if counts.failed:
+        parts.append(f"{counts.failed} failed")
+    if counts.unfinished:
+        parts.append(f"{counts.unfinished} unfinished")
+    return ", ".join(parts)
+
+
+def _usage_run(run: ai_usage.Run) -> str:
+    when = datetime.fromtimestamp(run.started).strftime("%Y-%m-%d %H:%M")
+    what = f"jobs {', '.join(map(str, run.jobs))}" if run.jobs else ", ".join(run.companies)
+    line = f"  {when}  {run.account}  {run.what}  {what}"
+    if run.unfinished:
+        return line
+    return line + ("  no exit code" if run.code is None else f"  exit code {run.code}")
+
+
+def _usage_lines(ledger: ai_usage.Ledger, caps: ui.DailyCaps) -> list[str]:
+    """Each account's ui runs today (since local midnight) and over the last 7 and 30 days,
+    with its daily cap on packets, then the failed and unfinished runs of the last 30 days."""
+    now = ledger.clock()
+    days = max(n for _, n in USAGE_WINDOWS)
+    runs = ledger.runs(since=now - days * 86400)
+    if not runs:
+        return [f"No ui apply or scan runs in the last {days} days."]
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    windows = [("today", midnight.timestamp())]
+    windows += [(label, now - n * 86400) for label, n in USAGE_WINDOWS]
+    lines = []
+    for account in sorted({r.account for r in runs}):
+        mine = [r for r in runs if r.account == account]
+        lines.append(account)
+        for label, since in windows:
+            counts = ai_usage.RunCounts.of([r for r in mine if r.started >= since])
+            cap = caps.for_account(account) if label == "today" else None
+            lines.append(f"  {label}: {_usage_counts(counts, cap)}")
+    for title, picked in (
+        (f"Failed runs in the last {days} days:", [r for r in runs if r.failed]),
+        ("Unfinished runs (still running, or the server stopped before they ended):",
+         [r for r in runs if r.unfinished]),
+    ):  # fmt: skip
+        if picked:
+            lines += ["", title, *map(_usage_run, picked)]
+    return lines
+
+
+def cmd_usage(args) -> int:
+    """Print each ui account's apply and scan runs and packets from the server's ledger."""
+    caps = _daily_caps()  # a bad value stops here, as it would stop the ui
+    ledger_path = _ai_ledger()
+    for line in _usage_lines(ai_usage.Ledger(ledger_path), caps):
+        _print(line)
+    _print(f"Ledger: {ledger_path} (run entries are kept about 31 days)")
     return 0
 
 
@@ -2252,6 +2330,16 @@ def build_parser() -> argparse.ArgumentParser:
         "models", help="list the AI models --llm auto may use and whether each can run here"
     )
     mo.set_defaults(func=cmd_models)
+
+    us = sub.add_parser(
+        "usage",
+        help="list each ui account's apply and scan runs and packets, and the failed ones",
+        description="Count each ui account's apply runs and the packets they built, its "
+        "revisions and its scans, today and over the last 7 and 30 days, from the usage ledger "
+        f"({AI_LEDGER_VAR}), then list the runs that failed and those with no end recorded. "
+        "The ledger keeps run entries about 31 days.",
+    )
+    us.set_defaults(func=cmd_usage)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)

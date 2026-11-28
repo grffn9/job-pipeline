@@ -3581,6 +3581,23 @@ def test_ui_refuses_a_bad_run_limit(served, monkeypatch, capsys, var, value):
     assert var in capsys.readouterr().out and served.servers == []
 
 
+def test_ui_gives_an_account_its_own_daily_cap(served, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_PIPELINE_DAILY_APPLY_LIMIT", "10,Friend@Example.com=3")
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    assert app.workspace_for(FRIEND).runs.usage.daily_jobs == 3
+    assert app.workspace_for(ME).runs.usage.daily_jobs == 10
+    assert "1 account with its own cap" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["10,5", "10,friend@example.com=lots", "friend@example.com"])
+def test_ui_refuses_a_bad_per_account_cap(served, monkeypatch, capsys, value):
+    monkeypatch.setenv("JOB_PIPELINE_DAILY_APPLY_LIMIT", value)
+    assert cli.main(["ui", "--no-browser"]) == 2
+    out = capsys.readouterr().out
+    assert "JOB_PIPELINE_DAILY_APPLY_LIMIT" in out and served.servers == []
+
+
 def test_ui_starts_for_a_new_account_without_creating_its_database(served):
     # A new user's first stop is the Profile tab: viewing the page writes no job database.
     assert cli.main(["ui", "--no-browser"]) == 0

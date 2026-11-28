@@ -512,6 +512,48 @@ def _no_limit() -> Iterator[None]:
     yield
 
 
+@dataclass(frozen=True)
+class DailyCaps:
+    """The packets each account may start building per day: a cap for every account, and
+    caps of their own for some (by sign-in email or service token name, any case). None: no
+    cap."""
+
+    default: int | None = None
+    accounts: dict[str, int] = field(default_factory=dict)
+
+    def for_account(self, account: str) -> int | None:
+        return self.accounts.get(account.strip().lower(), self.default)
+
+    @classmethod
+    def parse(cls, text: str, name: str) -> DailyCaps:
+        """A cap list such as "10,friend@example.com=3": at most one bare whole number of at
+        least 1 for every account, and account=N (0 or more) for an account's own. ValueError,
+        naming the setting, for anything else."""
+        hint = (
+            f"{name} must be a whole number of at least 1, or a list like 10,friend@example.com=3"
+        )
+        default, own = None, {}
+        if not text.strip():
+            return cls()
+        for part in (p.strip() for p in text.split(",")):
+            account, sep, value = part.rpartition("=")
+            account = account.strip().lower()
+            value = value.strip()
+            if not (value.isascii() and value.isdigit()) or (sep and not account):
+                raise ValueError(f"{hint}, not {part!r}")
+            if not sep:
+                if default is not None or int(value) < 1:
+                    raise ValueError(
+                        f"{hint} (one cap for every account, at least 1), not {text!r}"
+                    )
+                default = int(value)
+            elif account in own:
+                raise ValueError(f"{name} gives {account} two caps")
+            else:
+                own[account] = int(value)
+        return cls(default, own)
+
+
 @dataclass
 class Usage:
     """Where one account's runs are written down: the server's shared ledger (ai_usage.py)
@@ -551,6 +593,8 @@ class Usage:
         if asked <= left:
             return
         packets = "application packet" if cap == 1 else "application packets"
+        if not cap:
+            raise OverLimit("Your account can't build application packets on this server")
         if not left:
             raise OverLimit(
                 f"Your account has used today's {cap} {packets}: Apply works again tomorrow"
