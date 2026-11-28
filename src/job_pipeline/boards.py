@@ -137,21 +137,20 @@ def probe(entry: dict, boards: Mapping[str, Source]) -> int:
 
 
 def write_file(path: Path, text: str) -> None:
-    """Replace path's text in one step, so a reader never sees half a file. On Windows another
-    account's Finder or a scan reading the file holds the replace off a moment: waited out."""
+    """Replace path's text in one step, so a reader never sees half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)
-        onboarding._patiently(lambda: os.replace(tmp, path))
+        os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
 def _read(path: Path) -> str:
-    return onboarding._patiently(lambda: path.read_text(encoding="utf-8") if path.exists() else "")
+    return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
 def _with_entry(text: str, name: str, entry: dict, note: str) -> str:
@@ -192,9 +191,7 @@ class Finder:
         self.can_propose = can_propose or (lambda: True)
 
     def _on_file(self) -> dict[str, dict]:
-        return onboarding._patiently(
-            lambda: load_sources(self.sources) if self.sources.exists() else {}
-        )
+        return load_sources(self.sources) if self.sources.exists() else {}
 
     def __call__(self, company: str) -> dict:
         on_file = self._on_file()
