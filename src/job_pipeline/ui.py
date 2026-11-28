@@ -1328,6 +1328,9 @@ class App:
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
+    # Each job's fit with the causes (prefs mission), in place: (jobs, causes, own_ai) -> None,
+    # as llm.rate_mission scores them.
+    rate_mission: Callable[[list[Job], str, object], None] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
     _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
@@ -2570,8 +2573,39 @@ class Handler(BaseHTTPRequestHandler):
                 row = db.get(job_id)
         except DBError as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
-        rows = job_rows([row], self._prefs(), ws.applications)
+        prefs = self._prefs()
+        if added and not row["mission"]:
+            self._rate_mission(job_id, job, prefs.mission)
+        rows = job_rows([row], prefs, ws.applications)
         return {"job": rows[0] if rows else row, "added": added}
+
+    def _rate_mission(self, job_id: int, job: Job, causes: str) -> None:
+        """Score a job added from the page against the causes, in the background, when the
+        account may use AI. The score is saved as a scan's would be (not as a correction), and
+        only while the job still has none; a failed call leaves 0 (no signal)."""
+        ws, rate = self._ws(), self.app.rate_mission
+        if rate is None or not causes.strip() or not ws.may_use_ai():
+            return
+        own_ai = ws.own_ai
+
+        def work() -> None:
+            log = logging.getLogger(__name__)
+            try:
+                rate([job], causes, own_ai())
+            except LLMError:
+                log.exception("couldn't rate job %s against the causes", job_id)
+                return
+            if not job.mission:
+                return
+            try:
+                with ws.open_db() as db, db.write():
+                    row = db.get(job_id)
+                    if not row["mission"] and "mission" not in row["edited"]:
+                        db.set_fields(job_id, mission=job.mission)
+            except DBError:  # removed since, or the database is busy: no signal, as before
+                log.exception("couldn't save job %s's mission score", job_id)
+
+        self.app.background(work)
 
     def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
         self._send(json.dumps(data).encode("utf-8"), "application/json", status)

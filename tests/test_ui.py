@@ -1901,6 +1901,65 @@ def test_manual_job_can_be_added_from_the_page(site):
     assert status == 201 and duplicate["added"] is False and duplicate["job"]["id"] == job["id"]
 
 
+class FakeRater:
+    """Plays llm.rate_mission for the page's Add job: scores each job, or raises error."""
+
+    def __init__(self, score=4, error=None):
+        self.score, self.error, self.calls = score, error, []
+
+    def __call__(self, jobs, causes, own_ai):
+        self.calls.append(([(j.company, j.title) for j in jobs], causes, own_ai))
+        if self.error:
+            raise llm.LLMError(self.error)
+        for j in jobs:
+            j.mission = self.score
+
+
+MANUAL = {"company": "Manual Co", "title": "Applied AI Engineer"}
+
+
+def added_row(site, body=MANUAL) -> dict:
+    status, _, data = post(site, "/api/add", body)
+    assert status == 201 and data["added"] is True
+    with JobDB(site.db_path) as db:
+        return db.get(data["job"]["id"])
+
+
+def name_causes(site, causes: str) -> None:
+    """The survey's causes answer, which the page's prefs take as mission."""
+    onboarding.Onboarding(site.onboarding).answer("causes", causes)
+
+
+def test_a_job_added_from_the_page_is_rated_against_the_causes(site):
+    site.app.rate_mission = rate = FakeRater(score=4)
+    name_causes(site, "Clean energy")
+    row = added_row(site)
+    assert rate.calls == [([("Manual Co", "Applied AI Engineer")], "Clean energy", None)]
+    assert row["mission"] == 4 and "mission" not in row["edited"]  # a scan's score, not yours
+
+
+@pytest.mark.parametrize("causes, ai", [("", True), ("Clean energy", False)])
+def test_a_job_added_from_the_page_without_causes_or_ai_has_no_mission_signal(site, causes, ai):
+    site.app.rate_mission = rate = FakeRater()
+    name_causes(site, causes)
+    site.ws.ai = ai
+    assert added_row(site)["mission"] == 0 and rate.calls == []
+
+
+def test_a_job_added_from_the_page_is_saved_when_rating_fails(site):
+    site.app.rate_mission = FakeRater(error="all LLM backends failed")
+    name_causes(site, "Clean energy")
+    row = added_row(site)
+    assert (row["company"], row["mission"]) == ("Manual Co", 0)
+
+
+def test_a_job_already_saved_is_not_rated_again_from_the_page(site):
+    site.app.rate_mission = rate = FakeRater()
+    name_causes(site, "Clean energy")
+    added_row(site)
+    assert post(site, "/api/add", MANUAL)[2]["added"] is False and len(rate.calls) == 1
+
+
 def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
     post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
