@@ -1273,6 +1273,10 @@ dialog::backdrop {
   margin: 0;
 }
 
+.doc-clip {
+  overflow: hidden; /* a block split across sheets: only its lines on this sheet show */
+}
+
 .doc-text {
   white-space: pre-wrap;
 }
@@ -1373,6 +1377,20 @@ dialog::backdrop {
 
 .review-add select {
   justify-self: start;
+}
+
+.review-add-check {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+
+.review-add-check .review-note {
+  margin: 0;
+}
+
+.review-add option[data-suggested] {
+  font-weight: 600;
 }
 
 .review-actions {

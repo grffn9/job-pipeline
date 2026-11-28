@@ -42,7 +42,7 @@ from . import prefs as prefs_file
 from .auth import cloudflare_access
 from .companies import attach_sources, load_sources, parse_checklist, tick
 from .company_book import CompanyBook
-from .db import CORRECTABLE, DBError, JobDB, JobNotFound
+from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
 from .match import prefilter
 from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
@@ -721,11 +721,12 @@ def cmd_revise(args) -> int:
         _print(f"  ✗ {_label(row)}: {out.message}")
         return 1
     label = apply.REVISABLE[args.piece]
-    _print(
-        f"Added the {label} to {_label(row)}"
-        if args.add
-        else f"Revised the {label} of {_label(row)}"
-    )
+    if args.add and args.piece == "answers":
+        _print(f"Added the essay questions to {apply.ANSWERS} of {_label(row)}")
+    elif args.add:
+        _print(f"Added the {label} to {_label(row)}")
+    else:
+        _print(f"Revised the {label} of {_label(row)}")
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
@@ -782,10 +783,14 @@ def cmd_apply(args) -> int:
         rows = []
         for job_id in dict.fromkeys(args.ids):
             try:
-                rows.append(db.get(job_id))
+                row = db.get(job_id)
             except JobNotFound as e:
                 _print(f"error: {e}")
                 return 1
+            if row["removed"]:
+                _print(f"error: {removed_message(job_id)}")
+                return 1
+            rows.append(row)
         if args.top is not None:
             rows = _top(db, args, prefs)
             if not rows:
@@ -930,7 +935,9 @@ def _build_packets(
     packets = "packet" if todo == 1 else "packets"
     where = f"with {_agent_line(setup['opts'])} in {applications}"
     if args.dry_run:
-        _print(f"Dry run: would build {todo} {packets} {where}")
+        would = sum(1 for r, a, _ in plan if a == "build" and not _dry_rule(r, setup["opts"]))
+        packets = "packet" if would == 1 else "packets"
+        _print(f"Dry run: would build {would} {packets} {where}")
         return _dry_run(plan, todo, setup)
     sources: dict[str, dict] = {}
     if todo:
@@ -988,7 +995,7 @@ def _run_plan(
             continue
         if action == "agent_fill" and person is not None:
             filled = _agent_fill(
-                row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
+                db, row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
             )
             continue
         out = apply.build(db, row, entry, **setup)
@@ -1003,7 +1010,7 @@ def _run_plan(
         if out.status == "built" and person is not None:
             if getattr(args, "agent_fill", False):
                 filled = _agent_fill(
-                    row, applications / out.packet, entry, person, setup["opts"].agent
+                    db, row, applications / out.packet, entry, person, setup["opts"].agent
                 )
             else:
                 filled = _fill(row, applications / out.packet, entry, person)
@@ -1059,13 +1066,16 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
 
 
 def _agent_fill(
+    db: JobDB,
     row: dict,
     folder: Path,
     entry: dict | None,
     person: applicant.Applicant,
     spec: agent.AgentSpec,
 ) -> int:
-    """Fill the job's application form using a locked-down browser agent."""
+    """Fill the job's application form using a locked-down browser agent. A form the build
+    couldn't read is read first, and a rule on applicants using AI found there stops the fill
+    and is recorded on the job, so `list`, the ui and `export` show why."""
     label = _label(row)
     resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
@@ -1107,7 +1117,14 @@ def _agent_fill(
             return 1
         rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields])
         if rule:
-            _print(f'  - {label}: the posting has a rule on applicants using AI: "{rule}"')
+            try:
+                db.set_ai_rule(row["id"], rule)
+                saved = "recorded on the job, so `list` and the ui show it"
+            except DBError as e:
+                saved = f"couldn't record it: {e}"
+            _print(
+                f'  - {label}: the posting has a rule on applicants using AI: "{rule}" ({saved})'
+            )
             return 1
 
     res = agent_fill.run_agent_fill(
@@ -1170,6 +1187,18 @@ def _dry_letter(materials: str, optional_letters: bool) -> str:
     return "optional, not written (add --optional-letters)"
 
 
+def _dry_rule(row: dict, opts: apply.Options) -> str:
+    """Why the dry run expects a build to skip a job for the AI rule apply recorded on it last
+    time ("" when it builds). The build reads the posting again, so a rule taken down since
+    doesn't stop it."""
+    if not (rule := row.get("ai_rule")):
+        return ""
+    had = f'last checked, the posting had a rule on applicants using AI ("{rule}")'
+    if opts.essays_only:
+        return f"skipped: {had}, and essays are never drafted under one"
+    return "" if opts.force else f"skipped unless --force: {had}"
+
+
 def _dry_run(plan: list, todo: int, setup: dict) -> int:
     """Say what apply would do, from the database alone: no posting is read, no agent run,
     nothing written or opened. A problem the real run would stop on is still exit 2 (only
@@ -1186,12 +1215,17 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
     optional_letters = setup["opts"].optional_letters
     for row, action, why in plan:
-        if action == "build" and setup["opts"].essays_only:
+        if action == "build" and (ruled := _dry_rule(row, setup["opts"])):
+            _print(f"  - {_label(row)}: {ruled}")
+        elif action == "build" and setup["opts"].essays_only:
             packet = apply.packet_for(row)
             _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents)")
         elif action == "build":
             letter = _dry_letter(row["materials"], optional_letters)
-            _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
+            line = f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})"
+            if rule := row.get("ai_rule"):  # only with --force: _dry_rule skips it otherwise
+                line += f' · --force builds it despite its rule on applicants using AI ("{rule}")'
+            _print(line)
         elif action == "open":
             _print(f"  {_label(row)}: would open its packet {apply.packet_for(row)}")
         else:
@@ -1231,9 +1265,10 @@ def _wants_packet(args) -> bool:
 
 
 def _add_link(
-    db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings
+    db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings, causes: str
 ) -> tuple[str, dict | None]:
-    """Add one link of a batch: ("added", its row), ("known", None) or ("failed", None)."""
+    """Add one link of a batch, rated against causes (prefs mission): ("added", its row),
+    ("known", None) or ("failed", None)."""
     shown = llm.one_line(link)
     try:
         link = manual.clean_link(link)
@@ -1246,6 +1281,7 @@ def _add_link(
         return "failed", None
     if args.category:
         entry.job.category = llm.one_line(args.category)
+    manual.rate_mission(entry.job, entry.text, causes, backend)
     job_id, added = db.add_manual(entry.job, date.today().isoformat())
     row = db.get(job_id)
     if not added:
@@ -1260,8 +1296,9 @@ def _add_link(
     return "added", row
 
 
-def _add_batch(args, setup: dict, backend) -> int:
-    """Add every link in --file. Nobody confirms these drafts, so each is printed."""
+def _add_batch(args, setup: dict, backend, causes: str) -> int:
+    """Add every link in --file, each rated against causes (prefs mission). Nobody confirms
+    these drafts, so each is printed."""
     one_job = (args.link, args.company, args.title, args.location, args.posting_file)
     if any(one_job):
         _print("error: --file adds many jobs: a link, --company, --title, --location and "
@@ -1277,7 +1314,7 @@ def _add_batch(args, setup: dict, backend) -> int:
     with _open_db(args, backup=True) as db:
         try:
             for link in links:
-                result, row = _add_link(db, link, args, setup, backend, listings)
+                result, row = _add_link(db, link, args, setup, backend, listings, causes)
                 counts[result] += 1
                 rows += [row] if row else []
         except KeyboardInterrupt:
@@ -1292,13 +1329,14 @@ def _add_batch(args, setup: dict, backend) -> int:
 
 
 def cmd_add(args) -> int:
-    """Enter one job by hand, or a file of links, save it and offer to build its packet."""
+    """Enter one job by hand, or a file of links, rate its fit with your causes (prefs mission)
+    when the AI is on, save it and offer to build its packet."""
     spec = agent.parse(args.agent)
     prefs = _prefs(args)
     setup = _apply_setup(args, prefs, spec)  # a bad setting stops here, before any typing
     backend = llm.posting_chain(args.llm, args.model, ledger=_ai_ledger())
     if args.file:
-        return _add_batch(args, setup, backend)
+        return _add_batch(args, setup, backend, prefs.mission)
     text = manual.read_posting_file(Path(args.posting_file)) if args.posting_file else ""
     given = manual.Given(
         args.link or "", args.company or "", args.title or "", args.location or "",
@@ -1311,6 +1349,7 @@ def cmd_add(args) -> int:
         return 130
     if entry.existing is not None:
         return _already_saved(entry.existing, prefs)
+    manual.rate_mission(entry.job, entry.text, prefs.mission, backend)  # after your corrections
     with _open_db(args, backup=True) as db:
         job_id, added = db.add_manual(entry.job, date.today().isoformat())
         row = db.get(job_id)
@@ -1503,6 +1542,12 @@ def _ui_workspace(
     def propose(company: str, link: str) -> dict:
         return find_board(company, link, own_ai())
 
+    def read_form(row: dict) -> list | None:
+        """The job's application form read again from its board (the review's Check the form
+        again), through sources.yaml as it is now. No agent: a form only a browser can read
+        stays unread."""
+        return posting.read_form(row, posting.lookup(on_file(), row.get("company") or ""))
+
     finder = boards.Finder(
         sources,
         Path(args.companies).resolve(),
@@ -1535,6 +1580,7 @@ def _ui_workspace(
         book=book,
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
+        read_form=read_form,
     )
 
 
@@ -1607,6 +1653,9 @@ def cmd_ui(args) -> int:
         suggest=suggest,
         suggest_titles=lambda fields, own_ai=None: llm.suggest_titles(fields, own_ai or chain),
         draft_commute=lambda home, own_ai=None: llm.draft_commute(home, own_ai or chain),
+        rate_mission=lambda jobs, causes, own_ai=None: llm.rate_mission(
+            jobs, causes, own_ai or chain
+        ),
         hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
         bind_host=os.environ.get("APP_HOST", ui.HOST),
         access=cloudflare_access.Verifier(access_settings),
@@ -2066,7 +2115,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument(
         "--add", action="store_true",
-        help="write a piece the packet doesn't have yet, because the application form asks for it",
+        help="write a piece the packet doesn't have yet, because the application form asks for "
+        "it; for answers the packet has, draft more questions after them",
     )  # fmt: skip
     rv.add_argument("--llm", default="claude", help="the agent: claude (default) or copilot")
     rv.add_argument("--model", help="model for the agent")

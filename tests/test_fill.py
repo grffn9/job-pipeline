@@ -146,7 +146,7 @@ def test_ashby_fills_its_system_fields_and_finds_phone_and_letter_by_label():
         "uuid-phone": "+1 802 555 0100",
         "uuid-letter": str(LETTER),
     }
-    assert "Where are you currently located?" in dict(p.left)
+    assert dict(p.left)["Where are you currently located?"] == "not in your profile"
 
 
 def test_a_preferred_name_is_filled_only_when_the_profile_gives_one():
@@ -184,11 +184,43 @@ def test_unstated_answers_and_links_are_left_blank():
     assert "LinkedIn Profile" not in left  # optional
 
 
-def test_a_question_asking_about_authorization_and_sponsorship_at_once_is_left():
-    label = "Are you authorized to work in the US without the need for visa sponsorship?"
+def test_a_question_asking_authorization_and_sponsorship_in_two_parts_is_left():
+    label = "Are you legally authorized to work in the US and will you require sponsorship?"
     p = fill.plan("greenhouse", [Field(label, "choice", True, "question_9")], ADA, RESUME, None)
     assert "question_9" not in keys(p)
     assert "two questions in one" in dict(p.left)[label]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Are you authorized to work in the US without the need for sponsorship?",
+        "Are you legally authorized to work in the United States without visa sponsorship?",
+        "Are you eligible to work in Canada without requiring sponsorship now or in the future?",
+        "Are you authorized to work in the UK with no need for sponsorship?",
+    ],
+)
+@pytest.mark.parametrize(
+    ("authorized", "sponsorship", "answer"),
+    [(True, False, "Yes"), (True, True, "No"), (False, False, "No"), (False, True, "No")],
+)
+def test_authorized_without_sponsorship_is_answered_from_both_answers(
+    label, authorized, sponsorship, answer
+):
+    person = Applicant("A", "B", "a@b.co", authorized=authorized, sponsorship=sponsorship)
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], person, RESUME, None)
+    assert p.steps == [Step("q", label, "choice", answer)]
+
+
+@pytest.mark.parametrize(("authorized", "sponsorship"), [(True, None), (None, False), (None, None)])
+def test_authorized_without_sponsorship_is_left_when_either_answer_is_unstated(
+    authorized, sponsorship
+):
+    label = "Are you authorized to work in the US without the need for sponsorship?"
+    person = Applicant("A", "B", "a@b.co", authorized=authorized, sponsorship=sponsorship)
+    p = fill.plan("greenhouse", [Field(label, "choice", True, "q")], person, RESUME, None)
+    assert p.steps == []
+    assert dict(p.left)[label] == "work authorization: not in your profile"
 
 
 def test_portfolio_and_website_questions_use_either_link():
@@ -392,3 +424,72 @@ def test_relocation_help_location_and_two_in_one_questions_are_left(label):
     p = fill.plan("greenhouse", [Field(label, "choice", True, "question_9")], MOVER, RESUME, None)
     assert p.steps == []
     assert "yours to answer" in dict(p.left)[label]
+
+
+PLACED = Applicant(
+    "Ada", "Lovelace", "ada@example.com", location="Burlington, VT", current_company="Acme"
+)
+
+
+def test_lever_fills_location_as_an_autocomplete_and_org_as_current_company():
+    p = fill.plan("lever", LEVER, PLACED, RESUME, LETTER)
+    steps = {s.key: s for s in p.steps}
+    assert steps["location"] == Step("location", "Current location", "place", "Burlington, VT")
+    assert steps["org"] == Step("org", "Current company", "text", "Acme")
+    silent = keys(fill.plan("lever", LEVER, SILENT, RESUME, LETTER))
+    assert {"location", "org"}.isdisjoint(silent)
+
+
+def test_ashby_fills_its_location_system_field_as_an_autocomplete():
+    p = fill.plan("ashby", ASHBY, PLACED, RESUME, LETTER)
+    assert (
+        Step("_systemfield_location", "Where are you currently located?", "place", "Burlington, VT")
+        in p.steps
+    )
+    assert "Where are you currently located?" not in dict(p.left)
+
+
+@pytest.mark.parametrize(
+    ("label", "kind"),
+    [
+        ("Location", "short"),
+        ("Location (City)", "short"),
+        ("Current location", "other"),
+        ("Where are you currently located?", "short"),
+        ("Where are you based?", "short"),
+        ("Where do you currently live?", "short"),
+        ("What is the address from which you plan on working?", "short"),
+        ("City and state", "short"),
+    ],
+)
+def test_a_current_location_question_is_typed_from_the_profile(label, kind):
+    field = [Field(label, kind, True, "question_9")]
+    assert fill.plan("greenhouse", field, PLACED, RESUME, None).steps == [
+        Step("question_9", label, "place", "Burlington, VT")
+    ]
+    left = fill.plan("greenhouse", field, SILENT, RESUME, None).left
+    assert left == [(label, "not in your profile")]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Preferred office location",
+        "Which location are you applying for?",
+        "Desired work location",
+        "Where are you willing to relocate to?",
+        "Describe where you see yourself located in five years",
+    ],
+)
+def test_other_location_questions_are_left(label):
+    p = fill.plan("greenhouse", [Field(label, "short", True, "q")], PLACED, RESUME, None)
+    assert p.steps == []
+    assert dict(p.left)[label] == "yours to answer"
+
+
+@pytest.mark.parametrize("label", ["Current company", "Current employer", "Current Company Name"])
+def test_a_current_company_question_is_typed_from_the_profile(label):
+    field = [Field(label, "short", False, "q")]
+    assert fill.plan("greenhouse", field, PLACED, RESUME, None).steps == [
+        Step("q", label, "text", "Acme")
+    ]
