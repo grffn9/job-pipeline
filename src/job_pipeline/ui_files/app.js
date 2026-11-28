@@ -524,6 +524,11 @@ function headerCell(col) {
       "data-key": col.key,
       draggable: "true",
       oncontextmenu: (e) => openColumnMenu(col.key, e),
+      // Chromium on macOS sends no contextmenu for these keys, so open the menu here; on
+      // the platforms that would, preventing the keydown stops that second open.
+      onkeydown: (e) => {
+        if (isMenuKey(e)) openColumnMenu(col.key, e);
+      },
       ondragstart: (e) => {
         state.dragging = col.key;
         th.classList.add("dragging");
@@ -1095,6 +1100,11 @@ function renderStatus() {
 // server's order.
 let columnMenuFor = null; // the key of the column whose menu is open
 
+// The keys that open a context menu from the keyboard: the menu key, or Shift+F10.
+function isMenuKey(e) {
+  return e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+}
+
 function columnsChanged() {
   return state.hidden.size > 0 || loadOrder().length > 0;
 }
@@ -1134,6 +1144,9 @@ function wirePopupMenu(menu, close) {
       items[(moves[e.key] + items.length) % items.length].focus();
     }
   });
+  // A contextmenu that lands on the open menu (a platform that sends it on keyup, after
+  // focus has moved into the menu) must not bring up the browser's own menu over it.
+  menu.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("click", (e) => {
     if (!menu.contains(e.target)) close(false);
   });
@@ -1442,6 +1455,10 @@ function renderReview() {
   const link = $("#review-link");
   link.hidden = !data.url;
   if (data.url) link.setAttribute("href", data.url);
+  // The server opens only a web link; say so when it left the job's stored link out.
+  const skipped = $("#review-skipped");
+  skipped.hidden = !data.skipped;
+  skipped.textContent = data.skipped ? `This job's stored link isn't a web page, so it can't open: ${data.skipped}` : "";
   $("#review-checks").replaceChildren(...data.checks.map((c) => el("li", { text: c })));
   $("#review-checks-box").hidden = !data.checks.length;
   $("#review-tabs").replaceChildren(
@@ -2879,7 +2896,7 @@ function wire() {
     } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);
-    } else if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && state.cell) {
+    } else if (isMenuKey(e) && state.cell) {
       openCellMenu(state.cell, cellElement(state.cell), e);
     }
   });

@@ -1320,15 +1320,20 @@ class Workspace:
         """Whether it may use AI at all: on its own key, or on the server's AI account."""
         return self.ai or self.own_key()
 
-    def sync_profile(self, view: dict, *, force: bool = False) -> dict:
+    def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
         keeping values the person wrote themselves unless force; view plus "profile_sync", how
-        that went."""
+        that went. dry_run only works it out (what is held, and what would change), writing no
+        file and no synced record, as reading the survey on a page load does."""
         if not view.get("complete") or self.prefs_path is None:
             return view
         try:
             outcome = from_survey.sync(
-                self.onboarding, self.prefs_path, self.applicant_path, force=force
+                self.onboarding,
+                self.prefs_path,
+                self.applicant_path,
+                force=force,
+                dry_run=dry_run,
             )
             synced = outcome.view() | {"error": ""}
         except (ValueError, OSError):  # a file that can't be read: nothing written
@@ -1372,6 +1377,9 @@ class App:
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
+    # Each job's fit with the causes (prefs mission), in place: (jobs, causes, own_ai) -> None,
+    # as llm.rate_mission scores them.
+    rate_mission: Callable[[list[Job], str, object], None] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
     _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
@@ -1532,7 +1540,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/companies":
             self._json(self._companies())
         elif path == "/api/onboarding":
-            self._json(self._onboarding().view())
+            # with what a finished survey's sync would keep, so a reload still shows it
+            self._json(self._ws().sync_profile(self._onboarding().view(), dry_run=True))
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/commute":
@@ -2216,14 +2225,15 @@ class Handler(BaseHTTPRequestHandler):
                     disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
-        url = str(row.get("url") or "").strip()
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
         self._json(
             {
                 "id": row["id"],
                 "title": row.get("title") or "",
                 "company": row.get("company") or "",
                 "status": row.get("status") or "",
-                "url": url if apply.is_web_link(url) else "",
+                "url": url,  # the apply page, a web link only
+                "skipped": skipped,  # a stored link left out for not being one, to say so
                 "checks": review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
@@ -2411,19 +2421,16 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     def _open(self, body) -> dict:
-        """What the person's own browser opens for a job: its apply page (a web link only) and
-        its packet's files, which download from PACKET_PATH. Nothing opens on the server: the
+        """What the person's own browser opens for a job: its apply page (a web link only; a
+        stored link that isn't one comes back as "skipped", for the page to say so) and its
+        packet's files, which download from PACKET_PATH. Nothing opens on the server: the
         person may be on another computer."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
         row, folder = self._packet(job_id)
-        url = str(row.get("url") or "").strip()
-        return {
-            "ok": True,
-            "url": url if apply.is_web_link(url) else "",
-            "files": packet_files(folder),
-        }
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
+        return {"ok": True, "url": url, "skipped": skipped, "files": packet_files(folder)}
 
     def _packet(self, job_id: int) -> tuple[dict, Path]:
         """The account's job and its packet folder; refused when it has none."""
@@ -2614,8 +2621,39 @@ class Handler(BaseHTTPRequestHandler):
                 row = db.get(job_id)
         except DBError as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
-        rows = job_rows([row], self._prefs(), ws.applications)
+        prefs = self._prefs()
+        if added and not row["mission"]:
+            self._rate_mission(job_id, job, prefs.mission)
+        rows = job_rows([row], prefs, ws.applications)
         return {"job": rows[0] if rows else row, "added": added}
+
+    def _rate_mission(self, job_id: int, job: Job, causes: str) -> None:
+        """Score a job added from the page against the causes, in the background, when the
+        account may use AI. The score is saved as a scan's would be (not as a correction), and
+        only while the job still has none; a failed call leaves 0 (no signal)."""
+        ws, rate = self._ws(), self.app.rate_mission
+        if rate is None or not causes.strip() or not ws.may_use_ai():
+            return
+        own_ai = ws.own_ai
+
+        def work() -> None:
+            log = logging.getLogger(__name__)
+            try:
+                rate([job], causes, own_ai())
+            except LLMError:
+                log.exception("couldn't rate job %s against the causes", job_id)
+                return
+            if not job.mission:
+                return
+            try:
+                with ws.open_db() as db, db.write():
+                    row = db.get(job_id)
+                    if not row["mission"] and "mission" not in row["edited"]:
+                        db.set_fields(job_id, mission=job.mission)
+            except DBError:  # removed since, or the database is busy: no signal, as before
+                log.exception("couldn't save job %s's mission score", job_id)
+
+        self.app.background(work)
 
     def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
         self._send(json.dumps(data).encode("utf-8"), "application/json", status)

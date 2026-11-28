@@ -1901,6 +1901,65 @@ def test_manual_job_can_be_added_from_the_page(site):
     assert status == 201 and duplicate["added"] is False and duplicate["job"]["id"] == job["id"]
 
 
+class FakeRater:
+    """Plays llm.rate_mission for the page's Add job: scores each job, or raises error."""
+
+    def __init__(self, score=4, error=None):
+        self.score, self.error, self.calls = score, error, []
+
+    def __call__(self, jobs, causes, own_ai):
+        self.calls.append(([(j.company, j.title) for j in jobs], causes, own_ai))
+        if self.error:
+            raise llm.LLMError(self.error)
+        for j in jobs:
+            j.mission = self.score
+
+
+MANUAL = {"company": "Manual Co", "title": "Applied AI Engineer"}
+
+
+def added_row(site, body=MANUAL) -> dict:
+    status, _, data = post(site, "/api/add", body)
+    assert status == 201 and data["added"] is True
+    with JobDB(site.db_path) as db:
+        return db.get(data["job"]["id"])
+
+
+def name_causes(site, causes: str) -> None:
+    """The survey's causes answer, which the page's prefs take as mission."""
+    onboarding.Onboarding(site.onboarding).answer("causes", causes)
+
+
+def test_a_job_added_from_the_page_is_rated_against_the_causes(site):
+    site.app.rate_mission = rate = FakeRater(score=4)
+    name_causes(site, "Clean energy")
+    row = added_row(site)
+    assert rate.calls == [([("Manual Co", "Applied AI Engineer")], "Clean energy", None)]
+    assert row["mission"] == 4 and "mission" not in row["edited"]  # a scan's score, not yours
+
+
+@pytest.mark.parametrize("causes, ai", [("", True), ("Clean energy", False)])
+def test_a_job_added_from_the_page_without_causes_or_ai_has_no_mission_signal(site, causes, ai):
+    site.app.rate_mission = rate = FakeRater()
+    name_causes(site, causes)
+    site.ws.ai = ai
+    assert added_row(site)["mission"] == 0 and rate.calls == []
+
+
+def test_a_job_added_from_the_page_is_saved_when_rating_fails(site):
+    site.app.rate_mission = FakeRater(error="all LLM backends failed")
+    name_causes(site, "Clean energy")
+    row = added_row(site)
+    assert (row["company"], row["mission"]) == ("Manual Co", 0)
+
+
+def test_a_job_already_saved_is_not_rated_again_from_the_page(site):
+    site.app.rate_mission = rate = FakeRater()
+    name_causes(site, "Clean energy")
+    added_row(site)
+    assert post(site, "/api/add", MANUAL)[2]["added"] is False and len(rate.calls) == 1
+
+
 def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
     post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
@@ -2039,7 +2098,7 @@ def test_open_hands_the_browser_the_apply_link_and_the_packets_files(site):
     (folder / "resume").mkdir()
     status, _, data = post(site, "/api/open", {"id": site.ids.ready})
     assert status == 200
-    assert data == {"ok": True, "url": "https://example.com/AI-Engineer",
+    assert data == {"ok": True, "url": "https://example.com/AI-Engineer", "skipped": "",
                     "files": ["4_Acme_AI_Resume.docx", "notes.md"]}  # fmt: skip
     status, _, data = post(site, "/api/open", {"id": site.ids.ml})
     assert status == 409 and data["error"] == f"#{site.ids.ml} has no packet folder"
@@ -2047,11 +2106,24 @@ def test_open_hands_the_browser_the_apply_link_and_the_packets_files(site):
     assert call(site, "POST", "/api/open", {"id": site.ids.ready})[0] == 403  # no token
 
 
-def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site):
+NOT_WEB_LINKS = ["C:\\Windows\\System32\\calc.exe", "file:///etc/passwd", "http:///x",
+                 "https://[bad", "javascript:alert(1)"]  # fmt: skip
+
+
+@pytest.mark.parametrize("link", NOT_WEB_LINKS)
+def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site, link):
+    # The page opens only "url"; "skipped" is the stored link it left out, for the page to say so.
     with JobDB(site.db_path) as db, db.write():
-        db.set_fields(site.ids.ready, url="C:\\Windows\\System32\\calc.exe")
+        db.set_fields(site.ids.ready, url=f" {link} ")
     status, _, data = post(site, "/api/open", {"id": site.ids.ready})
-    assert status == 200 and data["url"] == ""
+    assert status == 200 and (data["url"], data["skipped"]) == ("", link)
+
+
+def test_open_skips_nothing_for_a_job_with_no_link(site):
+    with JobDB(site.db_path) as db, db.write():
+        db.set_fields(site.ids.ready, url="")
+    status, _, data = post(site, "/api/open", {"id": site.ids.ready})
+    assert status == 200 and (data["url"], data["skipped"]) == ("", "")
 
 
 def test_open_starts_nothing_on_the_server(site, monkeypatch):
@@ -2184,7 +2256,7 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
     assert status == 200
     assert (data["id"], data["title"], data["company"]) == (site.ids.ready, "AI Engineer", "Acme")
-    assert data["url"] == "https://example.com/AI-Engineer"
+    assert (data["url"], data["skipped"]) == ("https://example.com/AI-Engineer", "")
     assert data["checks"] == [
         "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
         "check the dates",
@@ -2201,6 +2273,18 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("link", "url", "skipped"),
+    [("", "", ""), *[(link, "", link) for link in NOT_WEB_LINKS]],
+)
+def test_the_review_says_which_stored_link_it_left_out(site, link, url, skipped):
+    packet(site)
+    with JobDB(site.db_path) as db, db.write():
+        db.set_fields(site.ids.ready, url=link)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert (data["url"], data["skipped"]) == (url, skipped)
 
 
 def test_the_review_sends_each_documents_page_layout_to_draw(site):
@@ -5116,6 +5200,68 @@ def test_the_column_menu_opens_from_the_keyboard_and_escape_returns_focus(site, 
     assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
 
 
+def count_column_menu_opens(page) -> None:
+    """Count each time the column menu is filled, in window.columnMenuOpens."""
+    page.evaluate(
+        """() => {
+            window.columnMenuOpens = 0;
+            new MutationObserver((records) => {
+                window.columnMenuOpens += records.filter((r) => r.addedNodes.length).length;
+            }).observe(document.querySelector('#column-menu'), { childList: true });
+        }"""
+    )
+
+
+@pytest.mark.parametrize("init", [{"key": "F10", "shiftKey": True}, {"key": "ContextMenu"}])
+def test_a_menu_key_on_a_header_opens_the_column_menu_without_a_contextmenu_event(
+    site, browser, init
+):
+    # Chromium on macOS sends no contextmenu event for these keys: a bare keydown is all
+    # the page gets, so the header must open its menu from that.
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    count_column_menu_opens(page)
+    sort = f"#grid th[data-key='{key}'] button.sort"
+    page.focus(sort)
+    page.eval_on_selector(
+        sort,
+        "(b, init) => b.dispatchEvent("
+        "new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }))",
+        init,
+    )
+    page.wait_for_selector("#column-menu:not([hidden])")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    assert page.evaluate("() => document.activeElement.closest('#column-menu') !== null")
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#column-menu")
+    assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
+
+
+@pytest.mark.parametrize("press", ["Shift+F10", "ContextMenu"])
+def test_a_menu_key_on_a_header_opens_the_column_menu_once(site, browser, press):
+    # Where the browser also turns the key into a contextmenu event, the menu still opens
+    # only once, and that event never brings up the browser's own menu over it.
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    count_column_menu_opens(page)
+    page.focus(f"#grid th[data-key='{key}'] button.sort")
+    page.keyboard.press(press)
+    page.wait_for_selector("#column-menu:not([hidden])")
+    page.wait_for_timeout(200)
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    late = page.evaluate(
+        """() => {
+            const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+            document.activeElement.dispatchEvent(e);
+            return e.defaultPrevented;
+        }"""
+    )
+    assert late, "a contextmenu that lands on the open menu must not show the browser's menu"
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+
+
 def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
@@ -5526,6 +5672,103 @@ def test_the_companies_header_does_not_cover_the_first_row(site, browser):
     )
 
 
+# --- the Profile tab's own AI key panel in a browser ---
+
+
+def open_profile(page) -> None:
+    page.click("#account-button")
+    page.click("#menu-profile")
+    assert shown_tabs(page) == ["tab-setup"]
+
+
+def ai_key_page(site, browser):
+    """The page on Profile for an account that may not use the server's AI, on a server that
+    can keep the account's own key."""
+    site.ws.ai = False
+    site.ws.credential = accounts.Credential(site.tmp_path / "own-key", SECRET)
+    page = jobs_page(site, browser)
+    open_profile(page)
+    page.wait_for_selector("#ai-key", state="visible")
+    return page
+
+
+def apply_button(site) -> str:
+    return f"#grid tr[data-id='{site.ids.ml}'] button.apply"
+
+
+@pytest.mark.parametrize("credential", ["none", "no secret"])
+def test_the_ai_key_panel_stays_hidden_without_the_servers_secret(site, browser, credential):
+    site.ws.ai = False
+    if credential == "no secret":
+        site.ws.credential = accounts.Credential(site.tmp_path / "own-key", None)
+    page = jobs_page(site, browser)
+    with page.expect_response(lambda r: r.url.endswith("/api/ai-key")):
+        page.reload()  # the panel's answer has come back
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.wait_for_load_state("networkidle")
+    open_profile(page)
+    assert page.get_attribute("#ai-key", "hidden") is not None
+    assert page.is_hidden("#ai-key")
+    page.click("#tab-btn-jobs")
+    title = page.get_attribute(apply_button(site), "title")
+    assert "isn't allowed" in title and "Profile" not in title  # no key to offer
+
+
+def test_saving_an_ai_key_says_it_is_saved_and_never_shows_it_again(site, browser):
+    page = ai_key_page(site, browser)
+    assert page.inner_text("#ai-key-save") == "Save key" and page.is_hidden("#ai-key-remove")
+    page.fill("#ai-key-input", API_KEY)
+    page.click("#ai-key-save")
+    page.wait_for_selector("#ai-key-remove", state="visible")
+    assert page.inner_text("#ai-key-save") == "Replace key"
+    assert "key is saved" in page.inner_text("#ai-key-status")
+    assert page.input_value("#ai-key-input") == ""
+    assert page.is_hidden("#ai-key-error") and site.ws.credential.saved()
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    open_profile(page)
+    page.wait_for_selector("#ai-key-remove", state="visible")
+    assert page.inner_text("#ai-key-save") == "Replace key"
+    assert page.input_value("#ai-key-input") == ""
+    kept = page.evaluate(
+        "() => document.documentElement.outerHTML"
+        " + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"
+    )
+    assert API_KEY not in kept
+
+
+def test_a_refused_ai_key_shows_the_servers_error_and_saves_nothing(site, browser):
+    page = ai_key_page(site, browser)
+    page.fill("#ai-key-input", "hello")
+    page.click("#ai-key-save")
+    page.wait_for_selector("#ai-key-error", state="visible")
+    refused = post(site, "/api/ai-key", {"key": "hello"})[2]["error"]
+    assert page.inner_text("#ai-key-error") == refused
+    assert "isn't an Anthropic API key" in refused
+    assert not site.ws.credential.saved()
+    assert page.is_hidden("#ai-key-remove") and page.inner_text("#ai-key-save") == "Save key"
+
+
+def test_saving_an_ai_key_turns_apply_on_and_removing_it_turns_apply_off(site, browser):
+    page = ai_key_page(site, browser)
+    button = apply_button(site)
+    page.click("#tab-btn-jobs")
+    assert page.is_disabled(button)
+    open_profile(page)
+    page.fill("#ai-key-input", API_KEY)
+    page.click("#ai-key-save")
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"{button}:not([disabled])")  # no reload
+    assert page.get_attribute(button, "title") == "Build this job's application packet"
+    open_profile(page)
+    page.click("#ai-key-remove")
+    page.wait_for_selector("#ai-key-remove", state="hidden")
+    assert page.inner_text("#ai-key-save") == "Save key" and not site.ws.credential.saved()
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"{button}[disabled]")
+    assert page.get_attribute(button, "title").startswith("Apply needs AI:")
+
+
 # --- finishing the survey fills the account's prefs and applicant profile ---
 
 
@@ -5606,6 +5849,38 @@ def test_using_the_answers_replaces_the_kept_values(site):
     # the survey wrote it now, so a later save updates it without holding it again
     _, _, again = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
     assert again["profile_sync"]["held"] == []
+
+
+def test_reloading_the_profile_reports_the_kept_values_without_writing_anything(site):
+    finish_with_a_kept_home(site)
+    prefs_before = site.ws.prefs_path.read_text(encoding="utf-8")
+    answers = site.ws.onboarding.folder / "answers.json"
+    answers_before = answers.read_bytes()
+    status, _, view = call(site, "GET", "/api/onboarding")
+    assert status == 200 and view["complete"]
+    synced = view["profile_sync"]
+    assert (synced["held"], synced["written"], synced["error"]) == (["prefs.yaml"], [], "")
+    assert {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
+            "conflict": True} in synced["changes"]  # fmt: skip
+    assert site.ws.prefs_path.read_text(encoding="utf-8") == prefs_before
+    assert answers.read_bytes() == answers_before  # no synced record written either
+
+
+def test_a_dry_run_sync_writes_no_file_or_synced_record(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.applicant_path = site.tmp_path / "applicant.yaml"
+    set_up_profile(site)  # finished without a save route syncing it
+    view = site.ws.sync_profile(site.ws.onboarding.view(), dry_run=True)
+    assert view["profile_sync"]["written"] == [] and view["profile_sync"]["changes"]
+    assert not site.ws.prefs_path.exists() and not site.ws.applicant_path.exists()
+    assert site.ws.onboarding.synced() == {}
+
+
+def test_reloading_an_unfinished_survey_reports_no_profile_sync(unfinished):
+    unfinished.ws.prefs_path = unfinished.tmp_path / "prefs.yaml"
+    status, _, view = call(unfinished, "GET", "/api/onboarding")
+    assert status == 200 and "profile_sync" not in view
+    assert not unfinished.ws.prefs_path.exists()
 
 
 def test_using_the_answers_needs_the_page_token_and_a_finished_survey(unfinished):
