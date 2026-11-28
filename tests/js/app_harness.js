@@ -50,9 +50,13 @@
 // review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
 // Undo last change, "remove" presses the button that removes a piece added from the review
 // (`reviewRemove` in the output: whether it is shown and disabled, and its text),
-// {add: piece, details} picks that piece under Found another application
-// requirement?, types details and asks the AI to write it (`reviewAdd` in the output: whether
-// that section shows, its pieces, its details box's label and whether its button is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
+// {add: piece, details} picks that piece under Found another application requirement?, types
+// details (keep: true leaves the box as it is) and asks the AI to write it, "check-form"
+// presses Check the form again, {pickAdd: piece} only picks that piece and {type: element id,
+// text} types text into that box (`reviewAdd` in the output: whether that section shows, its
+// pieces, its details box's label and whether its button is disabled, the pieces marked as the
+// form asking for them, the picked piece, the details box's text, what the form check found and
+// the check button's text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
@@ -412,6 +416,16 @@ async function main() {
       node("review-form").fire("submit");
     } else if (action === "undo") {
       node("review-undo").fire("click");
+    } else if (action === "check-form") {
+      node("review-add-check").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.type !== undefined) {
+      node(action.type).value = action.text;
+      node(action.type).fire("input");
+    } else if (action.pickAdd !== undefined) {
+      const select = node("review-add-piece");
+      select.value = action.pickAdd;
+      select.fire("change");
     } else if (action === "remove") {
       node("review-remove").fire("click");
       for (let i = 0; i < 10; i++) await tick();
@@ -419,7 +433,7 @@ async function main() {
       const select = node("review-add-piece");
       select.value = action.add;
       select.fire("change");
-      node("review-add-details").value = action.details ?? "";
+      if (action.details !== undefined || !action.keep) node("review-add-details").value = action.details ?? "";
       node("review-add-form").fire("submit");
       for (let i = 0; i < 10; i++) await tick();
     } else if (action === "load") {
@@ -671,6 +685,13 @@ async function main() {
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
         label: node("review-add-details-label").textContent,
         disabled: Boolean(node("review-add-submit").disabled),
+        suggested: node("review-add-piece")
+          .children.filter((n) => n.tag === "option" && n.dataset.suggested !== undefined)
+          .map((n) => n.attrs.value),
+        picked: node("review-add-piece").value,
+        details: node("review-add-details").value,
+        found: node("review-add-found").hidden ? "" : node("review-add-found").textContent,
+        check: { text: node("review-add-check").textContent, disabled: Boolean(node("review-add-check").disabled) },
       },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),

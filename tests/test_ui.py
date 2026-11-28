@@ -26,6 +26,7 @@ from job_pipeline import (
     ui,
 )
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
+from job_pipeline.forms import Field
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.sources import Source
@@ -2692,6 +2693,126 @@ def test_remove_waits_while_a_run_works_on_the_packet(site, monkeypatch):
     assert call(site, "POST", "/api/review/remove", body)[0] == 403  # no page token
 
 
+# --- Check the form again: a fresh read of the form suggests what the packet lacks ---
+
+FORM = [
+    Field("Resume/CV", "file", True, "resume"),
+    Field("Cover letter", "file", False, "cover_letter", "Address it to the hiring team."),
+    Field("Why do you want to work at Acme?", "long", True, "q1", "In 200 words or\n\nfewer."),
+    Field("Describe a  system you built.", "long", True, "q2"),
+    Field("LinkedIn", "url", False, "q3"),
+]
+HAS_RESUME = [{"piece": "resume"}]
+
+
+def test_form_check_suggests_the_letter_and_essays_a_packet_lacks():
+    got = ui.form_check(FORM, HAS_RESUME)
+    assert got["read"] is True
+    assert got["materials"] == ["Resume", "Cover Letter (optional)"]
+    assert got["missing"] == [
+        {"piece": "letter", "label": "Cover letter",
+         "why": "The form asks for a cover letter (optional)",
+         "details": "Address it to the hiring team."},
+        {"piece": "answers", "label": "Essay answers", "why": "The form asks 2 essay questions",
+         "details": "Why do you want to work at Acme?\nIn 200 words or fewer.\n\n"
+                    "Describe a system you built."},
+    ]  # fmt: skip
+    assert got["rule"] == "" and got["message"].startswith("The form asks for")
+
+
+def test_the_essay_questions_it_fills_in_read_back_as_the_forms_questions():
+    details = ui.form_check(FORM, HAS_RESUME)["missing"][1]["details"]
+    assert [(f.label, f.description) for f in apply.essay_fields(details)] == [
+        ("Why do you want to work at Acme?", "In 200 words or fewer."),
+        ("Describe a system you built.", ""),
+    ]
+
+
+def test_form_check_suggests_nothing_the_packet_already_has():
+    pieces = [{"piece": "resume"}, {"piece": "letter"}, {"piece": "answers"}]
+    got = ui.form_check(FORM, pieces)
+    assert got["read"] is True and got["missing"] == []
+    assert got["message"] == "The form doesn't ask for anything this packet lacks."
+    assert ui.form_check([Field("Resume", "file", True)], HAS_RESUME)["missing"] == []
+
+
+def test_form_check_never_suggests_essays_under_a_rule_on_using_ai():
+    got = ui.form_check(FORM, HAS_RESUME, "Do not use AI to write your answers.")
+    assert [m["piece"] for m in got["missing"]] == ["letter"]
+    assert "rule on applicants using AI" in got["message"]
+    on_form = [*FORM, Field("AI policy", "choice", True, "q9",
+                            "Do not use AI tools to write your application.")]  # fmt: skip
+    got = ui.form_check(on_form, HAS_RESUME)
+    assert got["rule"] and [m["piece"] for m in got["missing"]] == ["letter"]
+
+
+def test_a_form_that_cant_be_read_says_so():
+    got = ui.form_check(None, HAS_RESUME)
+    assert (got["read"], got["missing"], got["materials"]) == (False, [], [])
+    assert got["message"] == ui.FORM_UNREAD
+
+
+class FakeForm:
+    """Stands in for the board read of a job's application form."""
+
+    def __init__(self, reply=None):
+        self.reply, self.calls = reply, []
+
+    def __call__(self, row):
+        self.calls.append(row["id"])
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+def test_check_the_form_again_suggests_what_the_packet_lacks(site):
+    packet(site, letter=False, answers=False)
+    site.ws.read_form = form = FakeForm(FORM)
+    status, _, data = post(site, "/api/review/form", {"id": site.ids.ready})
+    assert status == 200 and form.calls == [site.ids.ready]
+    assert data["read"] is True
+    assert [m["piece"] for m in data["missing"]] == ["letter", "answers"]
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]
+    assert site.launch.calls == []  # a read of the form: no run, no agent
+
+
+def test_a_rule_the_form_shows_is_recorded_and_its_essays_not_offered(site):
+    packet(site, letter=False, answers=False)
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    site.ws.read_form = FakeForm([*FORM, rule])
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert [p["piece"] for p in data["addable"]] == ["letter"]
+    with site.ws.open_db() as db:
+        assert "Do not use AI" in db.get(site.ids.ready)["ai_rule"]
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
+    assert post(site, "/api/review/add", body)[0] == 409
+
+
+@pytest.mark.parametrize("reply", [None, RuntimeError("board changed")])
+def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply):
+    packet(site, letter=False)
+    site.ws.read_form = FakeForm(reply)
+    status, _, data = post(site, "/api/review/form", {"id": site.ids.ready})
+    assert status == 200 and data["read"] is False and data["message"] == ui.FORM_UNREAD
+    assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]  # more questions
+    assert post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 202
+
+
+def test_a_server_that_reads_no_forms_says_so(site):
+    packet(site, letter=False)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["read"] is False and data["message"] == ui.NO_FORM_READER
+
+
+def test_checking_the_form_needs_a_job_with_a_packet(site):
+    packet(site)
+    site.ws.read_form = form = FakeForm(FORM)
+    assert post(site, "/api/review/form", {})[0] == 400
+    assert post(site, "/api/review/form", {"id": site.ids.ml})[0] == 409
+    assert call(site, "POST", "/api/review/form", {"id": site.ids.ready})[0] == 403
+    assert form.calls == []
+
+
 def revised(site, piece="resume"):
     """The ready job's packet after one revision of piece: the version it replaced is kept."""
     from test_apply_build import write_docx
@@ -3652,6 +3773,22 @@ def test_ui_caches_each_accounts_review_pdfs_in_its_own_runs_folder(served):
     assert me.previews.folder == folder_of(ME) / "runs" / "previews"  # never in a packet
     assert friend.previews.folder == folder_of(FRIEND) / "runs" / "previews"
     assert me.previews.exporters is None  # the installed exporters, read at each render
+
+
+def test_ui_reads_each_jobs_form_from_its_board_in_sources_yaml(served, monkeypatch):
+    seen = []
+
+    def fake_read_form(row, entry):
+        seen.append((row["company"], entry))
+        return [Field("Resume", "file", True, "resume")]
+
+    monkeypatch.setattr(cli.posting, "read_form", fake_read_form)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(ME)
+    entry = cli.load_sources(Path("sources.yaml"))["Anthropic"]
+    assert ws.read_form({"company": "anthropic"}) == [Field("Resume", "file", True, "resume")]
+    assert ws.read_form({"company": "Nobody Inc"}) is not None
+    assert seen == [("anthropic", entry), ("Nobody Inc", None)]
 
 
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):

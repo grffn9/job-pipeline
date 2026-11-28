@@ -108,7 +108,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   that the person found the form asks for, the review's Found another application requirement?,
   or for a packet with answers.md drafts more essay questions after the ones there (kept for
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
-  `apply.was_added` reads from notes.md's Revisions), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
