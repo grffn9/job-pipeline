@@ -413,6 +413,9 @@ async function main() {
       accountMenu.fire("keydown", { key: action.menuKey, target: accountMenu });
     } else if (action === "poll") {
       await window.jobPipeline.refreshRuns();
+    } else if (action === "scan-poll") {
+      await window.jobPipeline.refreshScan();
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action === "skip-questions") {
       node("questions-skip").fire("click");
     } else if (action.answers) {
@@ -671,6 +674,7 @@ async function main() {
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
       bannerIn: banner.parent ? banner.parent.attrs.id : "",
+      toast: node("toast").hidden ? "" : node("toast-text").textContent,
       text: shown(),
       confirms,
       calls,

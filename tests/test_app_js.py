@@ -190,6 +190,76 @@ def test_the_scan_button_names_the_companies_tabs_checked_companies():
     assert not any("Scan selected companies" in t for t in shown["text"])
 
 
+def scan_done(*companies, state: str = "done") -> dict:
+    """A finished page Scan with how each (name, state, message) company went."""
+    rows = [{"name": n, "state": st, "jobs": 2 if st == "done" else None, "source": None,
+             "message": m} for n, st, m in companies]  # fmt: skip
+    count = lambda st: sum(r["state"] == st for r in rows)  # noqa: E731
+    summary = {"scanned": count("done"), "skipped": count("skipped"), "failed": count("failed"),
+               "companies": rows}  # fmt: skip
+    return {"state": state, "companies": [r["name"] for r in rows], "code": 1, "error": "",
+            "summary": summary, "output": "ran scan"}  # fmt: skip
+
+
+RUNNING_SCAN = {"state": "running", "companies": ["Fidelity", "Broken", "Globex"]}
+MIXED_SCAN = scan_done(("Fidelity", "done", "2 jobs"), ("Broken", "failed", "board is down"),
+                       ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+
+
+def finished_scan(view: dict) -> dict:
+    """The page as a scan it saw running finishes with view."""
+    return run_page(views([job(1)]) | {"/api/scan": [RUNNING_SCAN, view]}, actions=["scan-poll"])
+
+
+def test_a_scan_with_problems_says_what_it_scanned_skipped_and_failed():
+    shown = finished_scan(MIXED_SCAN)
+    toast = shown["toast"]
+    assert toast.startswith("Scan finished with problems")
+    assert "1 company scanned, 1 skipped (no job board), 1 failed" in toast
+    assert "try it again" not in toast
+    text = " | ".join(shown["text"])
+    assert "Broken: board is down" in text and "Globex: no job board on file yet" in text
+
+
+def test_a_clean_scan_says_how_many_companies_it_scanned():
+    shown = finished_scan(scan_done(("Fidelity", "done", "2 jobs"), ("Zeta", "done", "1 job")))
+    assert shown["toast"] == "Scan complete: 2 companies scanned; jobs are ranked below"
+    assert any("Last scan: 2 companies scanned" in s for s in shown["text"])
+
+
+def test_a_scan_where_every_company_failed_names_each_reason_not_a_retry():
+    view = scan_done(("Broken", "failed", "board is down"),
+                     ("Globex", "skipped", "no job board on file yet"), state="failed")  # fmt: skip
+    shown = finished_scan(view)
+    assert shown["toast"].startswith("Scan failed: no company could be scanned")
+    assert "try it again" not in shown["toast"]
+    assert any("Broken: board is down" in s for s in shown["text"])
+
+
+def test_a_scan_that_could_not_run_still_says_try_it_again():
+    shown = finished_scan({"state": "failed", "companies": ["Acme"], "error": "couldn't run scan",
+                           "summary": None, "output": ""})  # fmt: skip
+    assert shown["toast"] == "Scan couldn't run; try it again"
+
+
+def test_a_finished_scan_reloads_the_jobs_and_companies():
+    shown = finished_scan(MIXED_SCAN)
+    assert requested(shown, "/api/jobs") == 2 and requested(shown, "/api/companies") == 2
+
+
+def test_the_last_scans_summary_shows_when_the_page_opens():
+    shown = run_page(views([job(1)]) | {"/api/scan": MIXED_SCAN})
+    assert any("Last scan: 1 company scanned, 1 skipped (no job board), 1 failed" in s
+               for s in shown["text"])  # fmt: skip
+    assert any("Broken: board is down" in s for s in shown["text"])
+    assert shown["toast"] == ""  # nothing finished while the page watched
+
+
+def test_no_scan_yet_shows_no_summary():
+    shown = run_page(views([job(1)]))
+    assert not any(s.startswith("Last scan") for s in shown["text"])
+
+
 def test_the_jobs_tab_has_no_columns_dropdown():
     jobs = tab_html("jobs")
     assert 'id="columns-menu"' not in jobs
