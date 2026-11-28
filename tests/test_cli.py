@@ -2141,6 +2141,96 @@ def test_apply_agent_fill_resumes_reading_the_form_after_a_blocker(blocked, monk
     assert len(blocked.holds) == 1 and len(blocked.agent_runs) == 1
 
 
+def unread_form_packet(name):
+    """A ready packet whose notes say the form wasn't read, so --agent-fill reads it first."""
+    folder = packet_files(name)
+    (folder / "notes.md").write_text(
+        "The application form wasn't read: check the apply page for questions.\n",
+        encoding="utf-8",
+    )
+    return folder
+
+
+def test_apply_agent_fill_records_an_ai_rule_on_a_form_it_had_to_read(filling, monkeypatch, capsys):
+    from job_pipeline import agent_fill
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    unread_form_packet("3_Acme_AIEngineer")
+    page = "Apply to Acme.\nAI-generated applications will be rejected.\n"
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: ([], page, None))
+
+    def no_fill(*a, **kw):
+        raise AssertionError("must not fill a form with a rule on applicants using AI")
+
+    monkeypatch.setattr(agent_fill, "run_agent_fill", no_fill)
+
+    assert run_apply(filling, "3", "--agent-fill") == 1
+    out = capsys.readouterr().out
+    assert '"AI-generated applications will be rejected."' in out
+    assert "recorded on the job" in out
+    with JobDB(filling.db) as db:
+        row = db.get(3)
+    assert row["ai_rule"] == "AI-generated applications will be rejected."
+    assert row["status"] == "ready"
+    assert cli.main(["list", "--db", str(filling.db)]) == 0
+    [line] = [x for x in capsys.readouterr().out.splitlines() if x.startswith(f"{3:>5}")]
+    assert line.endswith(" · AI rule")
+
+
+def test_apply_agent_fill_still_stops_when_the_rule_cannot_be_recorded(
+    filling, monkeypatch, capsys
+):
+    from job_pipeline import agent_fill
+    from job_pipeline.db import DBError
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    unread_form_packet("3_Acme_AIEngineer")
+    page = "AI-generated applications will be rejected."
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: ([], page, None))
+    monkeypatch.setattr(agent_fill, "run_agent_fill", lambda *a, **kw: 1 / 0)
+
+    def locked(self, job_id, rule):
+        raise DBError("database is locked")
+
+    monkeypatch.setattr(JobDB, "set_ai_rule", locked)
+    assert run_apply(filling, "3", "--agent-fill") == 1
+    out = capsys.readouterr().out
+    assert '"AI-generated applications will be rejected."' in out
+    assert "couldn't record it: database is locked" in out
+
+
+def test_apply_dry_run_says_a_job_with_a_recorded_ai_rule_is_skipped_unless_forced(
+    applying, capsys
+):
+    with JobDB(applying.db) as db:
+        db.set_ai_rule(2, "Do not use AI")
+        db.mark_ready(1, "1_Acme_MLEngineer")
+        db.set_ai_rule(1, "No AI-written applications")
+    assert run_apply(applying, "2", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert (
+        "  - #2 Zeta — Forward Deployed Engineer: skipped unless --force: last checked, the "
+        'posting had a rule on applicants using AI ("Do not use AI")'
+    ) in out
+    assert "-> 2_Zeta" not in out
+    assert "Dry run: would build 0 packets" in out
+
+    assert run_apply(applying, "2", "--dry-run", "--force") == 0
+    out = capsys.readouterr().out
+    assert "  #2 Zeta — Forward Deployed Engineer -> 2_Zeta_ForwardDeployedEngineer " in out
+    assert '--force builds it despite its rule on applicants using AI ("Do not use AI")' in out
+
+    assert run_apply(applying, "1", "--dry-run", "--essays-only", "--force") == 0
+    out = capsys.readouterr().out
+    assert (
+        "  - #1 Acme — ML Engineer: skipped: last checked, the posting had a rule on applicants "
+        'using AI ("No AI-written applications"), and essays are never drafted under one'
+    ) in out
+    assert applying.built == []
+
+
 # --- --account: the command line on one ui account's own files ---
 
 

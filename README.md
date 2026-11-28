@@ -350,8 +350,13 @@ it, and notes the removal in notes.md; a piece the build wrote never offers it. 
 already has essay answers and the form asks more, pick **More essay questions** and paste them:
 the AI drafts them after the answers already there, which stay as they were, with each new one's
 length against its limit (`job-pipeline revise <id> answers --add --request "..."`), and **Undo
-last change** takes them back off. Neither works while a run is working on the packet. Essays are
-never drafted for a posting with a rule on applicants using AI. **Download for submission** downloads the pieces in one zip, and each piece
+last change** takes them back off. Neither works while a run is working on the packet.
+**Check the form again**, in the same section, reads the job's application form from its board
+once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
+with the essay questions and their help text filled in for you to check; a form only a browser
+can read says so, and you pick what it asks for yourself. Essays are never drafted for a posting
+with a rule on applicants using AI, and a rule the form shows is recorded on the job.
+**Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
 the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
@@ -602,6 +607,10 @@ Build application packet now? [Y/n]:
   uses only models with no tools beyond web search (the APIs, and those two CLIs, whose no-tools
   mode is built in), because a posting is untrusted text.
   With `--llm none`, or if the AI fails, you type the details yourself.
+- **Mission.** With causes in prefs `mission` and the AI on, the same AI rates the job's fit with
+  them 1-5, as a scan does (for the `mission` rank key). The page's Add job does this too, from
+  the company and title, once the job is saved. With no causes, `--llm none` or an AI that
+  couldn't answer, the job is saved unrated and ranks as neutral.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
   instead of adding another. A merely similar title is a new job.
@@ -741,7 +750,9 @@ is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan
 
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
-real run would stop on. `--open` opens a job's apply page and packet folder, after building it
+real run would stop on. A job an earlier build or `--agent-fill` found a rule on applicants
+using AI for shows as skipped unless `--force` (the real run reads the posting again, so a rule
+taken down since doesn't stop it). `--open` opens a job's apply page and packet folder, after building it
 or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
@@ -830,7 +841,9 @@ How it works:
 1. **Reads the form first**: The agent opens the job's application page in a visible browser and
    extracts the form questions, fields, and page text. This allows the AI-rule check to run on the
    form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
-   answers into `answers.md`.
+   answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
+   now stops the fill and is recorded on the job, so `list`, the ui and `export` show
+   `AI rule`.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, uploads the packet's
@@ -941,7 +954,7 @@ kept.
   "growth-stage company" or a growth team don't count. A posting that lists none ranks in the
   middle (between 2 and 3 points), not last.
 - `mission`: jobs whose company and work best fit the causes in `mission` first. While
-  scanning, an AI (the `mission` task of `--llm auto`) rates each match 1-5: 5 serves those
+  scanning (and for a job you add yourself), an AI (the `mission` task of `--llm auto`) rates each match 1-5: 5 serves those
   causes directly, 3 is neutral or unrelated, 1 works against them. A job with no rating (no
   `mission` text, `--llm none`, or an AI that couldn't answer) ranks as neutral (3), not last.
 - `balance`: postings that lean toward work-life balance first: a point for each of flexible
