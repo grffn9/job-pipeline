@@ -86,6 +86,7 @@ def jobs_view(jobs: list[dict], **extra) -> dict:
                 {"key": "company", "label": "Company"},
                 {"key": "title", "label": "Position"},
             ],
+            "layout": {"order": [], "hidden": []},
             "jobs": jobs,
             "statuses": list(ui.STATUSES),
             "ai": True,
@@ -1861,6 +1862,17 @@ def four_views(jobs: list[dict] | None = None) -> dict:
     return views(jobs or [job(1)]) | {"/api/jobs": jobs_view(jobs or [job(1)], columns=FOUR)}
 
 
+def four_views_with_layout(order=(), hidden=()) -> dict:
+    """four_views, with the account's saved column layout as /api/jobs gives it."""
+    layout = {"order": list(order), "hidden": list(hidden)}
+    return four_views() | {"/api/jobs": jobs_view([job(1)], columns=FOUR, layout=layout)}
+
+
+def columns_calls(shown: dict) -> list[dict]:
+    """Each column layout the page saved to the account, in order."""
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/columns"]
+
+
 def test_dropping_a_column_header_on_another_swaps_them():
     shown = run_page(four_views(), actions=[{"drag": "company", "drop": "status"}])
     assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
@@ -1869,7 +1881,7 @@ def test_dropping_a_column_header_on_another_swaps_them():
 def test_dropping_a_column_header_on_itself_changes_nothing():
     shown = run_page(four_views(), actions=[{"drag": "title", "drop": "title"}])
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
-    assert ORDER_KEY not in shown["storage"]
+    assert columns_calls(shown) == []
 
 
 def test_right_clicking_a_header_opens_its_column_menu():
@@ -1923,41 +1935,39 @@ def test_hide_in_the_column_menu_drops_the_column_and_remembers_it():
         four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Hide Position"}]
     )
     assert shown["heads"] == ["Company", "Status", "Notes"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["title"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": ["title"]}
     assert shown["columnMenu"]["open"] is False
     assert any("1 column hidden" in t and "right-click a header" in t for t in shown["text"])
 
 
 def test_the_column_menu_offers_each_hidden_column_back():
-    hidden = {HIDDEN_KEY: json.dumps(["title", "notes"])}
-    shown = run_page(four_views(), storage=hidden, actions=[{"rightClick": "status"}])
+    hidden = four_views_with_layout(hidden=["title", "notes"])
+    shown = run_page(hidden, actions=[{"rightClick": "status"}])
     assert shown["columnMenu"]["items"] == [
         "Hide Status", "Move left", "Move right",
         "Show Position", "Show Notes", "Show all columns", "Reset columns",
     ]  # fmt: skip
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        hidden,
         actions=[{"rightClick": "status"}, {"columnItem": "Show Position"}],
     )
     assert shown["heads"] == ["Company", "Position", "Status"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["notes"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": ["notes"]}
 
 
 def test_show_all_columns_brings_every_hidden_column_back():
-    hidden = {HIDDEN_KEY: json.dumps(["title", "notes"])}
+    hidden = four_views_with_layout(hidden=["title", "notes"])
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        hidden,
         actions=[{"rightClick": "status"}, {"columnItem": "Show all columns"}],
     )
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == []
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": []}
 
 
 def test_the_last_shown_column_cant_be_hidden():
-    hidden = {HIDDEN_KEY: json.dumps(["title", "status", "notes"])}
-    shown = run_page(four_views(), storage=hidden, actions=[{"rightClick": "company"}])
+    hidden = four_views_with_layout(hidden=["title", "status", "notes"])
+    shown = run_page(hidden, actions=[{"rightClick": "company"}])
     assert "Hide Company" in shown["columnMenu"]["off"]
 
 
@@ -1967,10 +1977,9 @@ def test_column_menu_moves_swap_with_the_neighbouring_shown_column():
     shown = run_page(four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Move right"}])
     assert shown["heads"] == ["Company", "Status", "Position", "Notes"]
     # a hidden column between them is stepped over, not swapped with
-    hidden = {HIDDEN_KEY: json.dumps(["title"])}
+    hidden = four_views_with_layout(hidden=["title"])
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        hidden,
         actions=[{"rightClick": "status"}, {"columnItem": "Move left"}],
     )
     assert shown["heads"] == ["Status", "Company", "Notes"]
@@ -1990,35 +1999,35 @@ def test_escape_or_a_click_elsewhere_closes_the_column_menu():
     assert shown["columnMenu"]["open"] is False
 
 
-def test_the_column_order_is_saved_and_used_on_the_next_visit():
+def test_a_dragged_column_order_is_saved_to_the_account():
     moved = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}])
-    saved = moved["storage"][ORDER_KEY]
-    assert json.loads(saved) == ["notes", "title", "status", "company"]
-    again = run_page(four_views(), storage={ORDER_KEY: saved})
+    assert columns_calls(moved)[-1] == {
+        "order": ["notes", "title", "status", "company"],
+        "hidden": [],
+    }
+
+
+def test_the_accounts_saved_order_is_used_on_the_next_visit():
+    again = run_page(four_views_with_layout(order=["notes", "title", "status", "company"]))
     assert again["heads"] == ["Notes", "Position", "Status", "Company"]
 
 
 def test_a_saved_order_skips_gone_columns_and_puts_new_ones_where_the_server_has_them():
-    saved = json.dumps(["status", "gone", "company"])  # title and notes are new since it was saved
-    shown = run_page(four_views(), storage={ORDER_KEY: saved})
+    # title and notes are new since the order was saved; "gone" no longer exists
+    shown = run_page(four_views_with_layout(order=["status", "gone", "company"]))
     assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
 
 
-@pytest.mark.parametrize("saved", ["not json", '{"a": 1}', "[1, null]"])
-def test_a_broken_saved_order_falls_back_to_the_servers_order(saved):
-    shown = run_page(four_views(), storage={ORDER_KEY: saved})
-    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
-
-
 def test_hidden_columns_keep_their_place_when_shown_columns_swap():
-    hidden = {HIDDEN_KEY: json.dumps(["title"])}
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        four_views_with_layout(hidden=["title"]),
         actions=[{"drag": "company", "drop": "status"}, {"rightClick": "status"}],
     )
     assert shown["heads"] == ["Status", "Company", "Notes"]
-    assert json.loads(shown["storage"][ORDER_KEY]) == ["status", "title", "company", "notes"]
+    assert columns_calls(shown)[-1] == {
+        "order": ["status", "title", "company", "notes"],
+        "hidden": ["title"],
+    }
 
 
 def test_reset_columns_puts_back_the_servers_order_and_shows_every_column():
@@ -2027,10 +2036,39 @@ def test_reset_columns_puts_back_the_servers_order_and_shows_every_column():
         {"rightClick": "title"},
         {"columnItem": "Reset columns"},
     ]
-    shown = run_page(four_views(), storage={HIDDEN_KEY: json.dumps(["status"])}, actions=actions)
+    shown = run_page(four_views_with_layout(hidden=["status"]), actions=actions)
+    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": []}
+
+
+def test_a_layout_saved_before_the_account_change_is_moved_to_the_account_once():
+    storage = {ORDER_KEY: json.dumps(["status", "company"]), HIDDEN_KEY: json.dumps(["title"])}
+    shown = run_page(four_views(), storage=storage)
+    assert columns_calls(shown) == [{"order": ["status", "company"], "hidden": ["title"]}]
+    assert ORDER_KEY not in shown["storage"] and HIDDEN_KEY not in shown["storage"]
+    assert shown["heads"] == ["Status", "Company", "Notes"]
+
+
+def test_a_local_layout_is_kept_until_the_account_has_it():
+    storage = {ORDER_KEY: json.dumps(["status", "company"]), HIDDEN_KEY: json.dumps(["title"])}
+    shown = run_page(four_views(), failing={"/api/columns": "disk full"}, storage=storage)
+    assert shown["heads"] == ["Status", "Company", "Notes"]  # used for now all the same
+    assert ORDER_KEY in shown["storage"] and HIDDEN_KEY in shown["storage"]  # tried again next time
+
+
+def test_the_accounts_layout_wins_over_one_left_in_the_browser():
+    storage = {ORDER_KEY: json.dumps(["status", "company"])}
+    shown = run_page(four_views_with_layout(hidden=["notes"]), storage=storage)
+    assert columns_calls(shown) == []
+    assert shown["heads"] == ["Company", "Position", "Status"]
+    assert ORDER_KEY not in shown["storage"]
+
+
+@pytest.mark.parametrize("saved", ["not json", '{"a": 1}', "[1, null]"])
+def test_a_broken_local_layout_falls_back_to_the_servers_order(saved):
+    shown = run_page(four_views(), storage={ORDER_KEY: saved})
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
     assert ORDER_KEY not in shown["storage"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == []
 
 
 def test_the_column_menu_has_no_reset_when_nothing_was_changed():

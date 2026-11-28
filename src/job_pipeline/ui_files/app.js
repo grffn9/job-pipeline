@@ -5,6 +5,10 @@
 "use strict";
 
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
+// Pre-#196 keys: the column layout used to live in the browser's localStorage, so it didn't
+// follow the account to another computer and was shared by every account signed in from the
+// same browser. loadJobs() moves a layout found under these keys to the account once, and
+// clears them once the account has one.
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order you put them
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
@@ -47,7 +51,8 @@ const state = {
   query: "",
   statusFilter: new Set(),
   showFiltered: false, // jobs your prefs rule out stay hidden unless you ask for them
-  hidden: loadHidden(),
+  hidden: new Set(), // column keys, as loaded from the account (loadJobs)
+  layoutOrder: [], // the account's saved column order (keys), as loaded from the account
   dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
   active: new Map(), // job id -> {state: "queued" | "running" | "waiting", run}: its run now
@@ -117,33 +122,47 @@ async function api(path, body) {
   return data;
 }
 
-function loadHidden() {
-  try {
-    const list = JSON.parse(localStorage.getItem(HIDDEN_KEY) || "[]");
-    return new Set(Array.isArray(list) ? list : []);
-  } catch {
-    return new Set();
+// A layout found under the pre-#196 localStorage keys, or null if neither key is set (an
+// account with nothing to migrate).
+function localLayout() {
+  if (localStorage.getItem(HIDDEN_KEY) === null && localStorage.getItem(ORDER_KEY) === null) {
+    return null;
   }
+  const list = (key) => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key) || "null");
+      return Array.isArray(parsed) ? parsed.filter((k) => typeof k === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  return { order: list(ORDER_KEY), hidden: list(HIDDEN_KEY) };
 }
 
-function saveHidden() {
-  localStorage.setItem(HIDDEN_KEY, JSON.stringify([...state.hidden]));
+// Save the account's column order and hidden columns; [] for either resets it to the
+// server's own order. One save at a time, in the order asked, so the last change is the one
+// kept. Resolves to the saved layout, or null when it failed (shown as a toast); callers other
+// than loadJobs don't wait for it.
+let layoutSaves = Promise.resolve();
+function saveLayout(order, hidden) {
+  const save = async () => {
+    try {
+      const data = await api("/api/columns", { order, hidden });
+      return data.layout || { order, hidden };
+    } catch (e) {
+      showError(`Couldn't save your columns: ${e.message}`);
+      return null;
+    }
+  };
+  layoutSaves = layoutSaves.then(save);
+  return layoutSaves;
 }
 
-function loadOrder() {
-  try {
-    const list = JSON.parse(localStorage.getItem(ORDER_KEY) || "[]");
-    return Array.isArray(list) ? list.filter((k) => typeof k === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-// The server's columns in the order you saved: the saved columns take the places the server
-// gives them, in your order, and a column added since keeps the server's place for it.
-function orderColumns(columns) {
+// The server's columns in the saved order: the saved columns take the places the server
+// gives them, in that order, and a column added since keeps the server's place for it.
+function orderColumns(columns, order) {
   const keys = new Set(columns.map((c) => c.key));
-  const saved = loadOrder().filter((k) => keys.has(k));
+  const saved = order.filter((k) => keys.has(k));
   const placed = new Set(saved);
   const byKey = new Map(columns.map((c) => [c.key, c]));
   let next = 0;
@@ -158,7 +177,8 @@ function swapColumns(a, b) {
   const cols = [...state.columns];
   [cols[i], cols[j]] = [cols[j], cols[i]];
   state.columns = cols;
-  localStorage.setItem(ORDER_KEY, JSON.stringify(cols.map((c) => c.key)));
+  state.layoutOrder = cols.map((c) => c.key);
+  saveLayout(state.layoutOrder, [...state.hidden]);
   renderGrid();
 }
 
@@ -1316,7 +1336,7 @@ function isMenuKey(e) {
 }
 
 function columnsChanged() {
-  return state.hidden.size > 0 || loadOrder().length > 0;
+  return state.hidden.size > 0 || state.layoutOrder.length > 0;
 }
 
 function openPopupMenu(menu, label, items, e, anchor) {
@@ -1420,16 +1440,16 @@ function setHidden(keys, hide) {
     if (hide) state.hidden.add(k);
     else state.hidden.delete(k);
   }
-  saveHidden();
+  saveLayout(state.layoutOrder, [...state.hidden]);
   renderGrid();
 }
 
 function resetColumns() {
   state.hidden.clear();
   state.sort = null;
-  saveHidden();
-  localStorage.removeItem(ORDER_KEY);
+  state.layoutOrder = [];
   state.columns = [...state.serverColumns];
+  saveLayout([], []);
   renderGrid();
 }
 
@@ -2647,8 +2667,26 @@ async function loadJobs() {
   if (state.locked) return;
   try {
     const data = await api("/api/jobs");
+    if (!state.columns.length) {
+      let layout = data.layout || { order: [], hidden: [] };
+      const local = localLayout();
+      let moved = true;
+      const none = !layout.order.length && !layout.hidden.length;
+      if (none && local && (local.order.length || local.hidden.length)) {
+        const saved = await saveLayout(local.order, local.hidden);
+        moved = saved !== null;
+        layout = saved || local;
+      }
+      if (moved) {
+        // keep the old keys until the account has them, so a failed move is tried again
+        localStorage.removeItem(HIDDEN_KEY);
+        localStorage.removeItem(ORDER_KEY);
+      }
+      state.layoutOrder = layout.order;
+      state.hidden = new Set(layout.hidden);
+    }
     Object.assign(state, {
-      columns: orderColumns(data.columns),
+      columns: orderColumns(data.columns, state.layoutOrder),
       serverColumns: data.columns,
       jobs: data.jobs,
       statuses: data.statuses,

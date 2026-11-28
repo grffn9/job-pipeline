@@ -59,6 +59,7 @@ from . import (
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .auth import users as app_users
+from .column_prefs import ColumnPrefs
 from .comp import Pay
 from .company_book import CompanyBook
 from .db import (
@@ -1427,6 +1428,7 @@ SET_UP_POSTS = (
             "/api/jobs/remove",
             "/api/jobs/restore",
             "/api/jobs/unmark",
+            "/api/columns",
         }
     )
     | COMPANY_POSTS
@@ -1508,10 +1510,14 @@ class Workspace:
     # Where the browser agent's reads of forms the board can't serve go, and their runs'
     # flags; None: this server can't run the browser agent (agent_fill.unavailable).
     browser_forms: BrowserForms | None = None
+    # The Jobs table's saved column order and hidden columns; None: kept with its survey.
+    columns: ColumnPrefs | None = None
 
     def __post_init__(self) -> None:
         if self.book is None:
             self.book = CompanyBook(self.onboarding.folder)
+        if self.columns is None:
+            self.columns = ColumnPrefs(self.onboarding.folder)
         self.runs.after_build = self.prerender
 
     def prerender(self, ids: list[int]) -> None:
@@ -2037,6 +2043,7 @@ class Handler(BaseHTTPRequestHandler):
         shown = self._shown(rows)
         return {
             "columns": COLUMNS,
+            "layout": ws.columns.load(),
             "jobs": job_rows(shown, prefs, ws.applications),
             "hidden": len(rows) - len(shown),
             "removed": len(self._shown(self._stored(removed=True)[0])),
@@ -2117,6 +2124,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._unmark(body))
         elif path == "/api/order":
             self._json(self._order(body))
+        elif path == "/api/columns":
+            self._json(self._save_columns(body))
         elif path == "/api/add":
             self._json(self._add_manual(body), HTTPStatus.CREATED)
         elif path == "/api/companies/add":
@@ -3306,6 +3315,14 @@ class Handler(BaseHTTPRequestHandler):
             hidden = [r["id"] for r in db.list() if norm(r.get("company")) in off] if off else []
             db.set_order(ids, keep=hidden)
         return {"ok": True}
+
+    def _save_columns(self, body) -> dict:
+        """Save the Jobs table's column order and hidden columns for the signed-in account:
+        {"order": [column key, ..., left to right], "hidden": [column key, ...]}; [] for
+        either resets it to the server's own order (ColumnPrefs.save)."""
+        order = body.get("order") if isinstance(body, dict) else None
+        hidden = body.get("hidden") if isinstance(body, dict) else None
+        return {"layout": self._ws().columns.save(order, hidden)}
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url, how you learned of

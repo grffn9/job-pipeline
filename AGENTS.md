@@ -55,7 +55,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   each request's Access assertion.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
-  job's `position`; the jobs view itself stays in rank order) and
+  job's `position`; the jobs view itself stays in rank order) with its column order and hidden
+  columns saved per account (`column_prefs.py`'s `ColumnPrefs`, `/api/columns`, a columns.json
+  beside the survey's companies.json; a layout from before this was saved per account is moved
+  there once from the browser's localStorage and the localStorage keys are then removed,
+  `app.js`'s `loadJobs`) and
   Apply and Rebuild buttons that queue `job-pipeline apply` processes (their dialog's only
   switches are `ui.APPLY_SWITCHES`, never free-form flags; at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; a run waiting for answers lends
