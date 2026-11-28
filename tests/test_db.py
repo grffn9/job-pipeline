@@ -1842,6 +1842,30 @@ def test_remove_company_keeps_removed_jobs_so_adding_it_again_does_not_bring_the
         assert db.list() == []
 
 
+def test_several_jobs_are_removed_and_restored_together(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("A"), make("B"), make("C")], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.remove_jobs([ids["A"], ids["C"]], "2026-11-20")
+        assert [r["title"] for r in db.list()] == ["B"]
+        assert sorted(r["title"] for r in db.list(removed=True)) == ["A", "C"]
+        db.restore_jobs([ids["A"], ids["C"]])
+        assert sorted(r["title"] for r in db.list()) == ["A", "B", "C"]
+
+
+def test_removing_or_restoring_several_with_one_missing_changes_nothing(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("A"), make("B")], "2026-11-14")
+        ids = [r["id"] for r in db.list()]
+        with pytest.raises(JobNotFound, match="No job with id 99"):
+            db.remove_jobs([ids[0], 99], "2026-11-20")
+        assert len(db.list()) == 2
+        db.remove_jobs(ids, "2026-11-20")
+        with pytest.raises(JobNotFound, match="No job with id 99"):
+            db.restore_jobs([ids[0], 99])
+        assert db.list() == []
+
+
 def test_removing_a_job_backs_up_the_database_first(tmp_path):
     backups = tmp_path / "backups"
     with JobDB(tmp_path / "jobs.db") as db:
@@ -1899,3 +1923,25 @@ def test_a_rescan_never_changes_the_status_or_packet_of_a_job_you_started_on(tmp
         after = db.get(job_id)
         assert (after["status"], after["packet"]) == ("ready", "0001-acme-ml-engineer")
         assert len(db.list()) == 1
+
+
+def test_list_ranks_survey_titles_in_their_order_when_given(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                make("Similar role", company="Alpha", category="Similar"),
+                make("Ops", company="Alpha", category="Operations Analyst"),
+                make("Fin", company="Zeta", category="Financial Analyst"),
+                make("FDE", company="Zeta", category="FDE"),
+            ],
+            "2026-11-14",
+        )
+        # no titles: the survey categories tie after the AI ones, by company
+        assert [r["title"] for r in db.list()] == ["FDE", "Similar role", "Ops", "Fin"]
+        titles = ("Financial Analyst", "Operations Analyst")
+        assert [r["title"] for r in db.list(titles=titles)] == [
+            "Fin",
+            "Ops",
+            "FDE",
+            "Similar role",
+        ]

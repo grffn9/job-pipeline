@@ -330,6 +330,18 @@ def placeholders(text: str) -> list[str]:
 
 
 _ANSWERS_SHAPE = {"answers": [{"number": 1, "answer": "..."}]}  # what parse_answers reads
+# How the locked-down shell takes commands (agent.SHELL_ALLOW). Live agents that chained
+# `cd x; ls; cat ...` were refused, read that as every command being blocked and saved nothing,
+# or tried to rm their own scripts to leave no files behind.
+_SHELL_RULES = (
+    "The shell runs one command per shell call, and only "
+    + ", ".join(f"`{c.split()[0]}`" for c in agent.SHELL_ALLOW[1:])
+    + " and that `uv run` form: no `cd`, `cat`, `echo` or `rm`, and no `;`, `&&`, `|`, "
+    "redirects or heredocs, which get the whole call refused. A refused command doesn't mean "
+    "the shell is blocked: run the plain command on its own. Read files with the Read tool and "
+    "write scripts with the Write tool. job-pipeline deletes .work/ once the build is done, so "
+    "leave your scripts there rather than deleting them."
+)
 
 
 def run_note(
@@ -458,6 +470,7 @@ def run_note(
     points += [
         "Run Python as `uv run --no-project --with <package> python <script>`. Keep scripts and "
         "scratch files in .work/, and don't use git.",
+        _SHELL_RULES,
         "Don't export to PDF or count pages yourself"
         + (
             ": once you finish, job-pipeline renders the saved file to PDF and counts its pages, "
@@ -578,18 +591,37 @@ def _last_answer(text: str) -> int:
     return max((int(n) for n in _ANSWER_RE.findall(text)), default=0)
 
 
+_QUESTION_RE = re.compile(r"^## \d+\. (.+)$", re.M)
+
+
+def answered_questions(text: str) -> list[str]:
+    """The questions answers.md answers, in order: each "## 1. ..." heading's question, on one
+    line. A heading inside a fenced draft is part of that draft, not a question."""
+    return [_line(q) for q in _QUESTION_RE.findall(_FENCE_RE.sub("", text))]
+
+
+_HELP_RE = re.compile(r"^help text:\s*", re.I)
+
+
 def essay_fields(text: str) -> list[forms.Field]:
     """The essay questions an applicant pasted from an application form, as required long
     answers: separated by blank lines, each block's first line is the question and the rest
-    its help text ("In 200 words or fewer."); with no blank line, each line is a question."""
+    its help text ("In 200 words or fewer."); with no blank line, each line is a question. A
+    line that starts "Help text:" (as answers.md and the review's form check write it) is
+    always help text for the question above it."""
     text = _tidy(text).strip()
     blocks = _BLANK_LINE_RE.split(text) if _BLANK_LINE_RE.search(text) else text.split("\n")
-    fields = []
+    groups: list[list[str]] = []
     for block in blocks:
         lines = [line.strip() for line in block.split("\n") if line.strip()]
-        if lines:
-            label, about = lines[0], " ".join(lines[1:])
-            fields.append(forms.Field(label, "long", True, f"added-{len(fields) + 1}", about))
+        if lines and groups and _HELP_RE.match(lines[0]):
+            groups[-1] += lines
+        elif lines:
+            groups.append(lines)
+    fields = []
+    for label, *about in groups:
+        help_text = " ".join(_HELP_RE.sub("", line) for line in about)
+        fields.append(forms.Field(label, "long", True, f"added-{len(fields) + 1}", help_text))
     return fields
 
 
@@ -1160,12 +1192,13 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         out.message = f"#{row['id']} has no packet to undo a change in"
         return out
     out.packet = folder.name
-    label, file = REVISABLE[piece], piece_file(folder, piece)
+    label = REVISABLE[piece]
     lock = folder / LOCK
     if why := _claim(lock):
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece)  # once the lock is held: no rename moves it now
         earlier = earlier_version(folder, piece)
         if earlier is None:
             out.message = f"there's no earlier {label} to go back to"
@@ -1248,12 +1281,12 @@ def remove(row: dict, piece: str, *, applications: Path, today: date | None = No
         out.message = f"#{row['id']} has no packet to remove a {label} from"
         return out
     out.packet = folder.name
-    file = piece_file(folder, piece)
     lock = folder / LOCK
     if why := _claim(lock):
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece)  # once the lock is held: no rename moves it now
         if not (folder / file).is_file():
             out.message = f"the packet has no {label} to remove"
             return out
@@ -1323,10 +1356,6 @@ def revise(
         out.message = f"#{row['id']} has no packet to revise: build it first"
         return out
     name = out.packet = folder.name
-    file = piece_file(folder, piece, person)
-    if not (folder / file).is_file():
-        out.message = f"the packet has no {REVISABLE[piece]} to revise"
-        return out
     job = _Job(
         db=db,
         row=row,
@@ -1346,6 +1375,10 @@ def revise(
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece, person)  # once the lock is held: no rename moves it now
+        if not (folder / file).is_file():
+            out.message = f"the packet has no {REVISABLE[piece]} to revise"
+            return out
         out = job.revise(piece, file, request)
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:
         out.message = str(e)
@@ -1388,10 +1421,6 @@ def add(
         out.message = f"#{row['id']} has no packet to add a {label} to: build it first"
         return out
     name = out.packet = folder.name
-    file = piece_file(folder, piece, person)
-    if (folder / file).exists() and piece != "answers":  # more questions go after the answers
-        out.message = f"the packet already has a {label}: ask the AI to change it instead"
-        return out
     essays = essay_fields(details) if piece == "answers" else []
     if piece == "answers" and not essays:
         out.message = "paste the essay questions the application form asks"
@@ -1422,6 +1451,10 @@ def add(
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece, person)  # once the lock is held: no run writes it now
+        if (folder / file).exists() and piece != "answers":  # more questions: after the answers
+            out.message = f"the packet already has a {label}: ask the AI to change it instead"
+            return out
         out = job.add(piece, file, details)
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:
         out.message = str(e)
@@ -2371,14 +2404,20 @@ def is_web_link(link: str) -> bool:
         return False
 
 
+def browser_link(url: str | None) -> tuple[str, str]:
+    """A job's stored link sorted for the browser: (the web link it may open, the link left out
+    for not being one). Either or both are "", both stripped of surrounding space."""
+    url = (url or "").strip()
+    return (url, "") if is_web_link(url) else ("", url)
+
+
 def open_packet(url: str, folder: Path) -> str:
     """Open the job's apply page in the browser and its packet folder in the file manager,
     without waiting for either. Only a web link reaches the browser: on Windows it opens with
     os.startfile, which would run a stored path or file: link to a program. Returns the link
     it skipped for not being one ("" when there was none to skip)."""
-    url = (url or "").strip()
-    skipped = "" if not url or is_web_link(url) else url
-    if url and not skipped:
+    url, skipped = browser_link(url)
+    if url:
         webbrowser.open(url)
     _reveal(folder)
     return skipped
