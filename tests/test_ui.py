@@ -4819,6 +4819,26 @@ def test_the_column_menu_opens_from_the_keyboard_and_escape_returns_focus(site, 
     assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
 
 
+@pytest.mark.parametrize("press", ["Shift+F10", "ContextMenu"])
+def test_a_menu_key_on_a_header_fills_the_column_menu_once_and_keeps_focus_in_it(
+    site, browser, press
+):
+    # Windows Chromium also sends a contextmenu event for these keys; it must not open the
+    # menu a second time (or the browser's own menu over it).
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    page.evaluate(
+        "() => { window.fills = 0; new MutationObserver(() => window.fills++)"
+        ".observe(document.querySelector('#column-menu'), {childList: true}); }"
+    )
+    page.focus(f"#grid th[data-key='{key}'] button.sort")
+    page.keyboard.press(press)
+    page.wait_for_selector("#column-menu:not([hidden])")
+    page.wait_for_timeout(200)  # time for any later contextmenu event
+    assert page.evaluate("() => window.fills") == 1
+    assert page.evaluate("() => document.activeElement.textContent").startswith("Hide ")
+
+
 def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)

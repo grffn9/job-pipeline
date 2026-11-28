@@ -524,6 +524,12 @@ function headerCell(col) {
       "data-key": col.key,
       draggable: "true",
       oncontextmenu: (e) => openColumnMenu(col.key, e),
+      // Not every browser turns these keys into a contextmenu event (macOS ones and headless
+      // Chromium don't), so they open the menu here; one that does sends it to the menu's
+      // focused item, which keeps it from opening twice.
+      onkeydown: (e) => {
+        if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) openColumnMenu(col.key, e);
+      },
       ondragstart: (e) => {
         state.dragging = col.key;
         th.classList.add("dragging");
@@ -1134,6 +1140,9 @@ function wirePopupMenu(menu, close) {
       items[(moves[e.key] + items.length) % items.length].focus();
     }
   });
+  // The browser's own menu would cover this one: the contextmenu some browsers send after the
+  // key that opened it lands on its focused item.
+  menu.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("click", (e) => {
     if (!menu.contains(e.target)) close(false);
   });

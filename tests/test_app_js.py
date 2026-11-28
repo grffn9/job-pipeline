@@ -1340,6 +1340,44 @@ def test_right_clicking_a_header_opens_its_column_menu():
     assert shown["columnMenu"]["off"] == []
 
 
+@pytest.mark.parametrize(
+    "press", [{"hit": "F10", "shift": True}, {"hit": "ContextMenu"}], ids=["shift-f10", "menu-key"]
+)
+def test_the_menu_keys_on_a_header_open_its_column_menu_on_the_first_item(press):
+    shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["prevented"] is True  # not the browser's own menu
+    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right"]
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_other_keys_on_a_header_leave_the_column_menu_shut():
+    for press in [{"hit": "F10"}, {"hit": "Enter"}, {"hit": "a", "shift": True}]:
+        shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+        assert shown["columnMenu"]["open"] is False, press
+
+
+def test_the_browsers_own_contextmenu_after_the_key_doesnt_open_the_menu_again():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "F10", "shift": True}, "focused-contextmenu"],
+    )
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["opens"] == 1
+    assert shown["columnMenu"]["prevented"] is True
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_escape_puts_the_keyboard_back_on_the_header_the_menu_key_opened_it_from():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "ContextMenu"}, {"columnKey": "Escape"}],
+    )
+    assert shown["columnMenu"]["open"] is False
+    assert shown["columnMenu"]["focused"] == ""  # the sort button: no role
+    assert shown["focusedSort"] == "title"
+
+
 def test_hide_in_the_column_menu_drops_the_column_and_remembers_it():
     shown = run_page(
         four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Hide Position"}]
