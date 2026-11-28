@@ -1573,6 +1573,14 @@ def test_apply_builds_only_new_jobs(site):
     assert site.launch.calls == []
 
 
+def test_apply_refuses_a_removed_job(site):
+    assert post(site, "/api/jobs/remove", {"id": site.ids.ml})[0] == 200
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.fde, site.ids.ml]})
+    assert status == 409
+    assert data["error"] == f"#{site.ids.ml} was removed: restore it first"
+    assert site.launch.calls == []
+
+
 def stored(site, job_id: int) -> dict:
     with JobDB(site.db_path) as db:
         return db.get(job_id)
@@ -1721,6 +1729,22 @@ def test_the_days_first_edit_backs_up_the_database(site):
     (backup,) = folder.glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
+
+
+def test_an_edit_keeps_an_unticked_companys_jobs_out_of_the_table(site):
+    ids = site.ids
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/update", {"id": ids.ml, "notes": "x"})
+    assert status == 200 and data["job"]["notes"] == "x"
+    assert {j["id"] for j in data["jobs"]} == {ids.gone, ids.ready, ids.ml, ids.uk}
+
+
+def test_editing_a_hidden_job_still_returns_it(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/update", {"id": site.ids.fde, "notes": "x"})
+    assert status == 200 and data["job"]["id"] == site.ids.fde
+    assert data["job"]["notes"] == "x"
+    assert site.ids.fde not in {j["id"] for j in data["jobs"]}
 
 
 def test_unmarking_a_corrected_field_removes_it_from_edited_and_backs_up_db(site):
@@ -2919,6 +2943,26 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "Machine Learning" in files["survey/answers.json"].decode("utf-8")
     assert files["packets/4_Acme_AI/4_Acme_AI Resume.docx"] == b"PK resume"
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
+
+
+def test_the_download_keeps_removed_jobs_in_a_sheet_of_their_own(site):
+    assert "removed-jobs.xlsx" not in export(site)[2]  # none removed yet
+    assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200  # one applied to
+    with JobDB(site.db_path) as db:
+        title = db.get(site.ids.uk)["title"]
+    files = export(site)[2]
+    assert sheet_titles(files["removed-jobs.xlsx"]) == [title]
+    assert title not in sheet_titles(files["jobs.xlsx"])
+
+
+def test_an_account_whose_jobs_are_all_removed_still_has_data_to_download(site):
+    with JobDB(site.db_path) as db:
+        for row in db.list():
+            db.remove(row["id"], "2026-11-20")
+    shutil.rmtree(site.onboarding, ignore_errors=True)
+    status, _, files = export(site)
+    assert status == 200 and sheet_titles(files["jobs.xlsx"]) == []
+    assert sheet_titles(files["removed-jobs.xlsx"])
 
 
 def test_the_download_lists_jobs_in_the_order_you_dragged_them(site, tmp_path):
