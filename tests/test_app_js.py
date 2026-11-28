@@ -150,13 +150,25 @@ def test_index_html_has_no_place_for_the_database_path():
     assert "apply-cmd" not in page
 
 
-def test_the_apply_confirm_and_tooltip_have_no_command_line():
-    shown = run_page(views([job(12), job(14)]), actions=["apply", "apply-selected"])
-    assert len(shown["confirms"]) == 2
-    assert "#12 Acme — ML Engineer 12" in shown["confirms"][0]
-    assert "#14 Acme" in shown["confirms"][1]
-    assert_no_cli_details(shown["confirms"])
+def test_the_apply_dialog_and_tooltip_have_no_command_line():
+    shown = run_page(views([job(12), job(14)]), actions=["apply"])
+    assert shown["confirms"] == []  # the page's own dialog asks, with this run's options
+    assert "Build an application packet" in shown["text"]
+    assert "#12 Acme — ML Engineer 12" in shown["text"]
+    assert_no_cli_details(shown["text"])
     assert "Build this job's application packet" in shown["text"]
+    shown = run_page(views([job(12), job(14)]), actions=["apply-selected"])
+    assert "Build 2 application packets" in shown["text"]
+    assert "#14 Acme — ML Engineer 14" in shown["text"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_a_ready_job_offers_rebuild_with_no_command_line():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    shown = run_page(views([ready, job(14)]))
+    assert "Rebuild" in shown["text"]
+    assert any(s.startswith("Build this job's packet again") for s in shown["text"])
+    assert_no_cli_details(shown["text"])
 
 
 def test_an_empty_jobs_table_points_at_the_companies_tab_and_add_job():
