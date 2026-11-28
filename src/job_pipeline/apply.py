@@ -1559,12 +1559,7 @@ class _Job:
         self._step("Reading the posting")
         p = posting.read(self.row, entry)
         if p.fields is None and self.opts.agent_fill:
-            b = posting.board(self.row, entry)
-            url = (
-                b.source.apply_page(b.params, b.job.job_id)
-                if b and b.source.apply_page
-                else self.row.get("url") or ""
-            )
+            url = posting.apply_url(self.row, entry)
             if url:
                 read_log = self.folder / ".work" / "agent_read"
                 fields, page_text, blocker = agent_fill.read_form(
