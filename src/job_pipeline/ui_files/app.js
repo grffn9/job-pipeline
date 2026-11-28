@@ -1455,6 +1455,10 @@ function renderReview() {
   const link = $("#review-link");
   link.hidden = !data.url;
   if (data.url) link.setAttribute("href", data.url);
+  // The server opens only a web link; say so when it left the job's stored link out.
+  const skipped = $("#review-skipped");
+  skipped.hidden = !data.skipped;
+  skipped.textContent = data.skipped ? `This job's stored link isn't a web page, so it can't open: ${data.skipped}` : "";
   $("#review-checks").replaceChildren(...data.checks.map((c) => el("li", { text: c })));
   $("#review-checks-box").hidden = !data.checks.length;
   $("#review-tabs").replaceChildren(

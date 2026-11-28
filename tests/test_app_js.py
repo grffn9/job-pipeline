@@ -369,6 +369,21 @@ def test_a_built_packet_opens_for_review_over_the_page():
     assert "https://acme.example/jobs/12" in shown["links"]
 
 
+def test_the_review_says_when_it_left_out_a_stored_link_that_is_not_a_web_page():
+    out = review_views()
+    out["/api/review/12"] = REVIEW | {"url": "", "skipped": "https://[bad"}
+    shown = run_page(out, actions=[{"click": "review", "id": 12}])
+    note = [t for t in shown["text"] if "https://[bad" in t]
+    assert note == ["This job's stored link isn't a web page, so it can't open: https://[bad"]
+    assert "https://[bad" not in shown["links"]
+
+
+def test_the_review_says_nothing_about_a_link_it_opens():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert not [t for t in shown["text"] if "isn't a web page" in t]
+    assert "https://acme.example/jobs/12" in shown["links"]
+
+
 def test_the_review_shows_each_piece_in_turn():
     shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert "Dear Acme," in shown["text"] and "Jane Doe" not in shown["text"]
