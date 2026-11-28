@@ -1209,6 +1209,23 @@ def test_rate_mission_asks_nothing_without_causes_or_for_jobs_already_scored():
     assert backend.prompts == [] and scored.mission == 2
 
 
+def test_rate_mission_records_the_causes_each_score_was_rated_against():
+    rated, failed = job(), job()
+    backend = FakeBackend([{"id": 0, "mission": 4}])
+    llm.rate_mission([rated, failed], "climate; public health", backend)
+    assert rated.mission_causes == llm.causes_key("climate; public health")
+    assert rated.mission_causes  # a short, non-empty key
+    assert failed.mission == 0 and failed.mission_causes == ""  # no score, no causes
+
+
+def test_causes_key_changes_only_when_the_causes_do():
+    key = llm.causes_key("Climate;  public health")
+    assert key == llm.causes_key(" climate; public\nhealth ")  # spacing and case aside
+    assert key != llm.causes_key("climate; education")
+    assert len(key) <= 16 and "climate" not in key
+    assert llm.causes_key("   ") == ""
+
+
 def test_rate_mission_asks_in_batches():
     jobs = [job() for _ in range(12)]
     backend = FakeBackend([{"id": n, "mission": 3} for n in range(10)])

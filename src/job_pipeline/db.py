@@ -19,7 +19,7 @@ from .comp import Pay
 from .dedup import group_key
 from .models import CATEGORIES, Job
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
 SOURCE_LABEL = "AI job search"
@@ -89,7 +89,8 @@ V7_COLUMNS = {"culture": "INTEGER NOT NULL DEFAULT 0"}
 # (growth.score; 0 = none, so no signal). Scans set it, and `scan --rescan` fills older rows.
 V8_COLUMNS = {"growth": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 9: how well the company and the work fit the person's causes, 1-5 as
-# the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, `scan --rescan` fills it.
+# the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, and `scan --rescan` fills
+# it, or rates it again once the causes change (V16's mission_causes).
 V9_COLUMNS = {"mission": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 10: how the posting leans on work-life balance, the signals for it
 # minus those against (balance.score; 0 = no signal, or as many each way). Scans set it, and
@@ -111,6 +112,9 @@ V14_COLUMNS = {"entered": "TEXT NOT NULL DEFAULT ''"}
 # removed). A removed job's row stays, so a scan that finds it again (find) leaves it out
 # (add), and list() skips it.
 V15_COLUMNS = {"removed": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 16: the causes the mission score was rated against (llm.causes_key;
+# "" = unknown, or never rated). A scan rated against other causes replaces the score (_merge).
+V16_COLUMNS = {"mission_causes": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -126,6 +130,7 @@ ADDED_COLUMNS = {  # in the order added
     **V13_COLUMNS,
     **V14_COLUMNS,
     **V15_COLUMNS,
+    **V16_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay", "edited"}  # stored as JSON text
 
@@ -222,6 +227,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["culture"] = culture.read(rec.get("culture"))
     rec["growth"] = _count(rec.get("growth"))
     rec["mission"] = _count(rec.get("mission"))
+    rec["mission_causes"] = str(rec.get("mission_causes") or "")
     rec["balance"] = _signed(rec.get("balance"))
     rec["stability"] = stability.read(rec.get("stability"))
     rec["position"] = _count(rec.get("position"))
@@ -337,6 +343,16 @@ def _merge(cur: dict, job: Job) -> dict:
     if cur["url"] and job.url.strip() == cur["url"]:  # other postings' places stay on variants
         scanned |= {"workplace": job.workplace, "countries": list(job.countries)}
     changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
+    if "mission" in changes or (
+        # Rated against causes other than the stored score's (or ones never recorded): the
+        # person's causes changed, so the new score replaces it. One rated against the same
+        # causes stays, and so does every score when this scan rated nothing (no causes).
+        job.mission > 0
+        and job.mission_causes
+        and job.mission_causes != cur.get("mission_causes")
+        and not started(cur)
+    ):
+        changes |= {"mission": int(job.mission), "mission_causes": job.mission_causes}
     own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
     if job.form_read and own_posting and not cur.get("form_read") and not started(cur):
         # The form is what the board actually asks for: it replaces materials this scanner
@@ -348,8 +364,12 @@ def _merge(cur: dict, job: Job) -> dict:
         changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
         if cur.get("entered") == ENTERED_SCAN:
             changes["materials"] = ", ".join(job.materials or ["Resume"])
-    # A field the person corrected stays as they left it, even blank: they know better.
-    return {k: v for k, v in changes.items() if k not in set(cur.get("edited") or ())}
+    # A field the person corrected stays as they left it, even blank: they know better. The
+    # causes a corrected mission score was rated against stay with it.
+    edited = set(cur.get("edited") or ())
+    if "mission" in edited:
+        edited.add("mission_causes")
+    return {k: v for k, v in changes.items() if k not in edited}
 
 
 class JobDB:
@@ -687,6 +707,7 @@ class JobDB:
             culture=culture.read(job.culture),
             growth=max(int(job.growth), 0),
             mission=max(int(job.mission), 0),
+            mission_causes=job.mission_causes if job.mission > 0 else "",
             balance=int(job.balance),
             stability=stability.read(job.stability),
             variants=[_variant(v) for v in job.variants],

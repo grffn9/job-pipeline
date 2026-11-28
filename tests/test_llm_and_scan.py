@@ -1161,6 +1161,24 @@ def test_scan_records_no_mission_signal_without_causes_or_an_ai(monkeypatch):
     assert [j.mission for j in res.matches] == [0]
 
 
+def test_a_rescan_after_the_causes_change_rerates_the_stored_job(monkeypatch, tmp_path):
+    from job_pipeline.db import JobDB
+
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA")]))
+
+    def rescan(causes, score):
+        backend = TaskBackend({"classify": [MATCH], "mission": [{"id": 0, "mission": score}]})
+        res = scan.scan_company(ACME, backend, Prefs(mission=causes))
+        with JobDB(tmp_path / "jobs.db") as db:
+            db.add(res.matches, "2026-11-27")
+            return [r["mission"] for r in db.list()]
+
+    assert rescan("climate", 2) == [2]
+    assert rescan("Climate ", 5) == [2]  # the same causes: the stored score stays
+    assert rescan("public health", 5) == [5]  # new causes: rated again
+    assert rescan("", 1) == [5]  # no causes: nothing rated, nothing replaced
+
+
 def test_mission_ranks_a_companys_matches(monkeypatch):
     monkeypatch.setattr(
         scan,
