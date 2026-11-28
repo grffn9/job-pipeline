@@ -276,6 +276,7 @@ function sortValue(job, key) {
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
   if (key === "title_fit") return job.title_fit_sort ?? null; // your title order, not A to Z
+  if (key === "size") return job.size_sort ?? null; // your company types order; unknown last
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
   return text === "" ? null : text.toLowerCase();

@@ -2425,6 +2425,49 @@ def test_sorting_by_culture_follows_its_score_not_its_label_with_no_signal_last(
     assert down["rows"] == [2, 4, 3, 1, 5]
 
 
+# --- the Company size column: the employer's kind of company, sorted in your order ---
+
+SIZE_COLUMNS = [c for c in ui.COLUMNS if c["key"] in ("company", "title", "size")]
+
+
+def size_views(jobs: list[dict]) -> dict:
+    return views(jobs) | {"/api/jobs": jobs_view(jobs, columns=SIZE_COLUMNS)}
+
+
+def size_jobs() -> list[dict]:
+    # size_sort is the kind's place in your company types (Startup, Scale-up, Large here) and
+    # a kind you left out (Mid-size) after them; None for an unknown kind.
+    return [
+        job(1, size="Large", size_sort=3),
+        job(2, size="", size_sort=None),
+        job(3, size="Startup", size_sort=1),
+        job(4, size="Mid-size", size_sort=4),
+        job(5, size="Scale-up", size_sort=2),
+    ]
+
+
+def test_a_company_size_cell_shows_its_label_and_is_blank_when_unknown():
+    shown = run_page(size_views(size_jobs()))
+    assert "Company size" in shown["heads"]
+    assert column(shown, "size") == ["Large", "", "Startup", "Mid-size", "Scale-up"]
+
+
+def test_sorting_by_company_size_follows_your_company_types_with_unknown_last():
+    up = run_page(size_views(size_jobs()), actions=[{"sort": "Company size"}])
+    assert up["rows"] == [3, 5, 1, 4, 2]  # Startup, Scale-up, Large, Mid-size: not A to Z
+    down = run_page(size_views(size_jobs()), actions=[{"sort": "Company size"}] * 2)
+    assert down["rows"] == [4, 1, 5, 3, 2]  # unknown stays last either way
+
+
+def test_the_company_size_column_can_be_hidden_from_its_column_menu():
+    shown = run_page(
+        size_views(size_jobs()),
+        actions=[{"rightClick": "size"}, {"columnItem": "Hide Company size"}],
+    )
+    assert "Company size" not in shown["heads"]
+    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["size"]
+
+
 # --- removing a job: the row's Remove button ---
 
 
