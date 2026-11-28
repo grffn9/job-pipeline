@@ -340,6 +340,30 @@ def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
     assert scanner.targets == [None, None]  # no survey: the AI/ML roles
 
 
+def test_survey_scan_summary_names_the_surveys_first_title_not_fde(project, scanner, capsys):
+    scanner.matches["Acme"] = [
+        Job("Acme", "Financial Analyst", "https://acme/1", category="Financial Analyst"),
+        Job("Acme", "Budget Analyst", "https://acme/2", category="Budget Analyst"),
+    ]
+    scanner.matches["Zeta"] = []
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Financial Analyst", "Budget Analyst"])
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    out = capsys.readouterr().out
+    assert "2 matches (1 Financial Analyst)" in out
+    assert "\nFinancial Analyst roles:\n  Acme: Financial Analyst" in out
+    assert "FDE" not in out and "Forward-deployed roles" not in out
+    # the scan ranks by the survey's titles, in its order
+    assert {p.titles for p in scanner.prefs} == {("Financial Analyst", "Budget Analyst")}
+
+
+def test_scan_summary_without_a_survey_still_names_fde(project, capsys):
+    assert run(project, "scan", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "1 matches (1 FDE)" in out and "\nForward-deployed roles:\n  Zeta:" in out
+
+
 def test_a_survey_with_no_titles_yet_scans_for_the_ai_ml_roles(project, scanner, capsys):
     assert run(project, "scan", "--dry-run", "--survey", str(project / "not-answered")) == 0
     assert "No job titles in the setup survey" in capsys.readouterr().out

@@ -926,6 +926,8 @@ kept.
   when the job is hybrid; onsite it comes after unknown places), then unknown places, then
   anywhere else. A job's best place counts, its variants' places included.
 - `fde`: category order (FDE, Applied AI/ML, AI Engineer, ML Engineer, AI Automation, Similar).
+  With `titles` (the setup survey's job titles), jobs classified as one of them come first, in
+  the titles' order, ahead of those categories.
 - `comp`: higher base pay first, compared in `comp_band` steps; unknown or non-USD pay last.
   When a posting lists several ranges, the one for its best place counts, else the lowest.
 - `effort`: less work to apply first. A cover letter or writing sample costs 2; a transcript,

@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -17,7 +17,7 @@ from pathlib import Path
 from . import culture, edits, stability
 from .comp import Pay
 from .dedup import group_key
-from .models import CATEGORIES, Job
+from .models import Job, category_priority
 
 SCHEMA_VERSION = 15
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
@@ -867,9 +867,11 @@ class JobDB:
         category: str | None = None,
         status: str | None = None,
         removed: bool = False,
+        titles: Sequence[str] = (),
     ) -> list[dict]:
-        """Jobs FDE-first (category priority), then by company and title: the ones you haven't
-        removed, or with removed=True only the ones you have.
+        """Jobs by category priority (models.category_priority: the setup survey's job titles
+        in their order when titles are given, then FDE first), then by company and title: the
+        ones you haven't removed, or with removed=True only the ones you have.
 
         company and category match case-insensitively anywhere in the value; status exactly.
         """
@@ -883,7 +885,7 @@ class JobDB:
             rows = [r for r in rows if r["status"] == status]
         rows.sort(
             key=lambda r: (
-                CATEGORIES.get(r["category"], len(CATEGORIES)),
+                category_priority(r["category"], titles),
                 r["company_key"],
                 r["title_key"],
                 r["id"],
