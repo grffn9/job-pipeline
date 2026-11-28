@@ -313,6 +313,22 @@ class FakeTitles:
         return {f: [f"{f} Analyst", f"{f} Engineer"] for f in fields}
 
 
+class FakeVariants:
+    """Stands in for the AI step that drafts the other ways each survey title is written."""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.calls: list[list[str]] = []
+        self.backends: list = []
+
+    def __call__(self, titles, backend=None):
+        self.calls.append(titles)
+        self.backends.append(backend)
+        if self.error:
+            raise llm.LLMError(self.error)
+        return {t: [f"Junior {t}"] for t in titles if t != "Auditor"}  # none for Auditor
+
+
 class FakeCommute:
     """Stands in for drafting commute tiers around a home with a browsing AI."""
 
@@ -1001,6 +1017,7 @@ def site(jobs, tmp_path):
     fetch = FakeFetch()
     titles = FakeTitles()
     commute = FakeCommute()
+    variants = FakeVariants()
     ws = ui.Workspace(
         open_db=lambda create=False: JobDB(db_path, create=create),
         prefs=Prefs,
@@ -1019,6 +1036,7 @@ def site(jobs, tmp_path):
         suggest=suggest,
         suggest_titles=titles,
         draft_commute=commute,
+        draft_variants=variants,
         background=lambda work: work(),  # drafting runs before the answer returns
     )
     set_up_profile(SimpleNamespace(onboarding=tmp_path / "onboarding"))  # Jobs and Runs open
@@ -1028,7 +1046,7 @@ def site(jobs, tmp_path):
         app=app, ws=ws, port=server.server_address[1], launch=launch, ids=jobs.ids,
         applications=jobs.applications, db_path=db_path, suggest=suggest, fetch=fetch,
         onboarding=tmp_path / "onboarding", titles=titles, commute=commute, tmp_path=tmp_path,
-        rescan=rescan,
+        rescan=rescan, variants=variants,
     )  # fmt: skip
     server.shutdown()
     server.server_close()
@@ -3240,6 +3258,38 @@ def test_custom_fields_get_ai_drafted_titles_once_and_known_fields_need_no_ai(un
     assert view["titles_suggested"] == {"Space Tech": data["titles"]["Space Tech"]}
 
 
+def test_answering_job_titles_drafts_their_variants_once_each(site):
+    store = onboarding.Onboarding(site.onboarding)
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant", "Auditor"]})
+    assert site.variants.calls == [["Accountant", "Auditor"]]
+    assert store.title_variants() == {"Accountant": ["Junior Accountant"], "Auditor": []}
+    post(site, "/api/onboarding/answer",
+         {"step": "titles", "value": ["Accountant", "Auditor", "Tax Analyst"]})  # fmt: skip
+    assert site.variants.calls[1:] == [["Tax Analyst"]]  # only the new title is drafted
+    post(site, "/api/onboarding/answer", {"step": "experience", "value": "entry"})
+    assert len(site.variants.calls) == 2  # other answers draft nothing
+    target = onboarding.target_for_answers(store.answers(), store.title_variants())
+    assert target.title_match("Junior Tax Analyst") == "Tax Analyst"
+
+
+def test_a_failed_variant_draft_leaves_the_titles_matching_as_before(site):
+    site.app.draft_variants = FakeVariants(error="all LLM backends failed")
+    status, _, _ = post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Auditor"]})
+    assert status == 200  # the answer is saved all the same
+    store = onboarding.Onboarding(site.onboarding)
+    assert store.title_variants() == {} and store.answers()["titles"] == ["Auditor"]
+    site.app.draft_variants = FakeVariants()
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Auditor"]})
+    assert site.app.draft_variants.calls == [["Auditor"]]  # tried again on the next save
+
+
+def test_an_account_without_ai_gets_no_variants_drafted(site):
+    site.ws.ai = False
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant"]})
+    assert site.variants.calls == []
+    assert onboarding.Onboarding(site.onboarding).title_variants() == {}
+
+
 def test_a_failed_title_draft_says_why(site):
     site.app.suggest_titles = FakeTitles(error="all LLM backends failed")
     post(site, "/api/onboarding/answer", {"step": "fields", "value": ["Space Tech"]})
@@ -3854,6 +3904,32 @@ def test_ui_pull_scans_the_surveys_companies_for_its_titles_and_saves_them(finan
         saved = {(r["company"], r["title"], r["category"]) for r in db.list()}
     assert saved == {("Fidelity", "Financial Analyst", "Financial Analyst"),
                      ("Fidelity", "Budget Analyst", "Budget Analyst")}  # fmt: skip
+
+
+def test_ui_pull_also_matches_the_drafted_variants_of_the_survey_titles(finance_board, served):
+    assert cli.main(["ui", "--no-browser", "--sources", str(finance_board)]) == 0
+    app = served.servers[0].app
+    survey_of(FRIEND, titles=["Budget Specialist"], experience="entry")  # no posting's words
+    store = onboarding.Onboarding(folder_of(FRIEND) / "onboarding")
+    store.save_title_variants({"Budget Specialist": ["Budget Analyst"]})
+    pull = app.workspace_for(FRIEND).pull
+    pull.start(["Fidelity"])
+    assert pull.wait_idle(10)
+    with JobDB(folder_of(FRIEND) / "jobs.db") as db:
+        saved = {(r["title"], r["category"]) for r in db.list()}
+    assert saved == {("Budget Analyst", "Budget Specialist")}  # named by the survey title
+
+
+def test_the_ui_drafts_title_variants_with_the_router_or_the_accounts_own_ai(served, monkeypatch):
+    seen = []
+    monkeypatch.setattr(llm, "title_variants", lambda titles, backend: seen.append(
+        (titles, backend)) or {})  # fmt: skip
+    assert cli.main(["ui", "--no-browser"]) == 0
+    draft = served.servers[0].app.draft_variants
+    draft(["Accountant"], "own key")
+    draft(["Auditor"])
+    assert seen[0] == (["Accountant"], "own key")
+    assert seen[1][0] == ["Auditor"] and seen[1][1] is not None  # the server's router
 
 
 REAL_SERVE = ui.serve  # served swaps ui.serve for a fake; this test serves the page for real

@@ -874,14 +874,24 @@ def titles_answered(answers: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(out.values())
 
 
-def target_for_answers(answers: Mapping[str, object]) -> Target | None:
-    """The roles a scan looks for: the survey's job titles and experience level, or None
-    before any title is answered (the scan then keeps its AI/ML roles)."""
+def target_for_answers(
+    answers: Mapping[str, object], variants: Mapping[str, object] | None = None
+) -> Target | None:
+    """The roles a scan looks for: the survey's job titles and experience level, with the
+    other ways each title is written that an AI drafted (variants, Onboarding.title_variants;
+    none: the titles alone), or None before any title is answered (the scan then keeps its
+    AI/ML roles)."""
     titles = titles_answered(answers)
     if not titles:
         return None
     level = answers.get("experience")
-    return Target(titles, level if level in LEVELS else "")
+    drafted = {str(t).lower(): vs for t, vs in (variants or {}).items() if isinstance(vs, list)}
+    written = tuple(
+        (t, vs)
+        for t in titles
+        if (vs := tuple(v for v in drafted.get(t.lower(), []) if isinstance(v, str) and v))
+    )
+    return Target(titles, level if level in LEVELS else "", written)
 
 
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
@@ -988,7 +998,7 @@ class Onboarding:
     def _read(self) -> dict:
         if not self.path.exists():
             return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {},
-                    "synced": {}}  # fmt: skip
+                    "title_variants": {}, "synced": {}}  # fmt: skip
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except ValueError as e:
@@ -1003,12 +1013,13 @@ class Onboarding:
         if isinstance(commute, dict) and isinstance(commute.get("error"), str):
             # a draft that failed before errors were cut to file names may still name a path
             commute = commute | {"error": redact.paths(commute["error"])}
-        synced = data.get("synced")
+        synced, variants = data.get("synced"), data.get("title_variants")
         return {
             "answers": data["answers"],
             "suggested": _counted(data.get("suggested")),
             "commute": commute if isinstance(commute, dict) else None,
             "titles_suggested": titles if isinstance(titles, dict) else {},
+            "title_variants": variants if isinstance(variants, dict) else {},
             "synced": synced if isinstance(synced, dict) else {},
         }
 
@@ -1021,6 +1032,7 @@ class Onboarding:
             "suggested": data["suggested"],
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "title_variants": data["title_variants"],
             "synced": data["synced"],
         }
         text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
@@ -1036,6 +1048,7 @@ class Onboarding:
             "basis": suggest_basis(data["answers"]),
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "title_variants": data["title_variants"],
             "unused_priorities": unused_priorities(data["answers"]),
             "needs_last_name": needs_last_name(data["answers"]),
             "next": upcoming,
@@ -1177,6 +1190,20 @@ class Onboarding:
         with self._lock:
             data = self._read()
             data["titles_suggested"].update({f: list(t) for f, t in drafted.items()})
+            self._write(data)
+            return self._shown(data)
+
+    def title_variants(self) -> dict:
+        """The other ways of writing each survey title an AI drafted: {title: [variants]}
+        ([] for a title drafted with none, so it isn't asked again)."""
+        with self._lock:
+            return self._read()["title_variants"]
+
+    def save_title_variants(self, drafted: Mapping[str, list[str]]) -> dict:
+        """Keep AI-drafted variants of the survey's job titles (match.Target.variants)."""
+        with self._lock:
+            data = self._read()
+            data["title_variants"].update({t: list(vs) for t, vs in drafted.items()})
             self._write(data)
             return self._shown(data)
 

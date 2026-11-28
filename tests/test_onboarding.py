@@ -1028,6 +1028,34 @@ def test_the_scan_target_is_the_surveys_titles_and_level():
     assert onboarding.target_for_answers({"titles": ["Analyst"]}) == match.Target(("Analyst",))
 
 
+def test_the_scan_target_carries_the_drafted_variants_of_the_answered_titles():
+    answers = {"titles": ["FP&A Analyst", "Accountant"], "experience": "entry"}
+    drafted = {
+        "fp&a analyst": ["Financial Planning & Analysis Analyst"],  # any case
+        "Accountant": [],  # drafted, none found
+        "Auditor": ["Internal Auditor"],  # a title no longer answered
+    }
+    assert onboarding.target_for_answers(answers, drafted) == match.Target(
+        ("FP&A Analyst", "Accountant"),
+        "entry",
+        (("FP&A Analyst", ("Financial Planning & Analysis Analyst",)),),
+    )
+    assert onboarding.target_for_answers(answers, {}) == onboarding.target_for_answers(answers)
+
+
+def test_drafted_title_variants_are_kept_per_title_beside_the_answers(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.title_variants() == {} and store.view()["title_variants"] == {}
+    store.save_title_variants({"Accountant": ["Staff Accountant"]})
+    view = store.save_title_variants({"Auditor": []})
+    assert view["title_variants"] == {"Accountant": ["Staff Accountant"], "Auditor": []}
+    saved = json.loads((tmp_path / onboarding.ANSWERS_FILE).read_text(encoding="utf-8"))
+    assert saved["title_variants"] == view["title_variants"]
+    assert Onboarding(tmp_path).title_variants() == view["title_variants"]
+    store.answer("experience", "entry")  # other saves keep them
+    assert Onboarding(tmp_path).title_variants() == view["title_variants"]
+
+
 class FakeScan:
     """Stands in for scan.scan_company: records each company and answers from results."""
 

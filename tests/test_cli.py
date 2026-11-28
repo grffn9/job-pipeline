@@ -340,6 +340,18 @@ def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
     assert scanner.targets == [None, None]  # no survey: the AI/ML roles
 
 
+def test_scan_also_looks_for_the_drafted_variants_of_the_surveys_titles(project, scanner):
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Machine Learning Engineer"])
+    store.save_title_variants({"Machine Learning Engineer": ["ML Engineer"]})
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    want = Target(
+        ("Machine Learning Engineer",), "", (("Machine Learning Engineer", ("ML Engineer",)),)
+    )
+    assert scanner.targets == [want] * 2
+
+
 def test_a_survey_with_no_titles_yet_scans_for_the_ai_ml_roles(project, scanner, capsys):
     assert run(project, "scan", "--dry-run", "--survey", str(project / "not-answered")) == 0
     assert "No job titles in the setup survey" in capsys.readouterr().out
