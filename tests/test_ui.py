@@ -3939,7 +3939,7 @@ def test_the_ai_view_lists_every_provider_how_it_connects_and_which_are_connecte
 ):
     b = "b@example.com"
     shown = providers(accounts_site, b)
-    assert list(shown) == ["anthropic", "openrouter", "openai", "gemini"]
+    assert list(shown) == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini"]
     assert not any(p["connected"] for p in shown.values())
     assert shown["openrouter"]["methods"] == ["oauth", "key"]
     assert shown["openai"]["methods"] == ["key"]
@@ -3964,7 +3964,7 @@ def test_an_account_on_openai_alone_drafts_but_cannot_build_packets(accounts_sit
     status, _, data = as_user(
         accounts_site, b, "POST", "/api/apply", {"ids": [jobs["jobs"][0]["id"]]}
     )
-    assert status == 403 and "Anthropic or OpenRouter" in data["error"]
+    assert status == 403 and "Claude, Anthropic, OpenRouter or GitHub Copilot" in data["error"]
     assert accounts_site.launch.calls == []
     as_user(accounts_site, b, "POST", "/api/onboarding/answer",
             {"step": "fields", "value": ["Space Tech"]})  # fmt: skip
@@ -4041,6 +4041,137 @@ def test_only_the_page_may_finish_a_sign_in(accounts_site):
     status, _, _ = call(accounts_site, "POST", "/api/ai-key/oauth/finish",
                         {"code": "c", "state": "s"}, sent)  # fmt: skip
     assert status == 403
+
+
+# --- connecting a Claude plan (Claude Code's own sign-in) and a Copilot plan (GitHub) ---
+
+
+class FakeClaudeLogin:
+    """claude_login.ClaudeLogin's face: a terminal that signs in when typed "good-code"."""
+
+    def __init__(self, folder, unavailable=""):
+        self.folder, self.reason = folder / "claude-login", unavailable
+        self.state, self.typed, self.on = "idle", [], False
+
+    def unavailable(self):
+        return self.reason
+
+    def connected(self):
+        return self.on
+
+    def environ(self):
+        return {"CLAUDE_CONFIG_DIR": str(self.folder)}
+
+    def start(self):
+        self.state = "running"
+        return self.snapshot()
+
+    def send(self, text):
+        if self.state != "running":
+            raise RuntimeError("no Claude sign-in is open: start one")
+        self.typed.append(text)
+        self.on = text == "good-code"
+        self.state = "signed-in" if self.on else "failed"
+        return self.snapshot()
+
+    def snapshot(self):
+        lines = [
+            "Browser didn't open? Use the url below to sign in:",
+            "https://claude.ai/oauth/authorize?code=true",
+            "Paste code here if prompted >",
+        ]
+        return {"state": self.state, "lines": lines, "error": "", "connected": self.on}
+
+    def cancel(self):
+        self.state = "idle"
+
+    def sign_out(self):
+        self.on = False
+
+
+@pytest.fixture
+def plans_site(accounts_site, monkeypatch):
+    """accounts_site with b's Credential able to sign in to Claude and to GitHub."""
+    b = accounts_site.spaces["b@example.com"]
+    folder = b.credential.path.parent
+    b.credential = accounts.Credential(folder, SECRET, claude=FakeClaudeLogin(folder),
+                                       github=accounts.GitHubApp("Iv1.app"))  # fmt: skip
+    return accounts_site
+
+
+def test_the_ai_view_offers_claude_and_copilot_sign_ins(plans_site):
+    shown = providers(plans_site, "b@example.com")
+    assert list(shown)[:2] == ["claude", "anthropic"] and "copilot" in shown
+    assert shown["claude"]["methods"] == ["terminal"]  # never a pasted token
+    assert shown["copilot"]["methods"] == ["device", "key"]
+    assert shown["claude"]["packets"] and shown["copilot"]["packets"]
+
+
+def test_without_a_github_app_or_claude_code_only_what_works_is_offered(accounts_site):
+    b = accounts_site.spaces["b@example.com"]
+    folder = b.credential.path.parent
+    b.credential = accounts.Credential(
+        folder, SECRET, claude=FakeClaudeLogin(folder, "Claude Code isn't installed on this server")
+    )
+    shown = providers(accounts_site, "b@example.com")
+    assert shown["copilot"]["methods"] == ["key"]
+    assert shown["claude"]["methods"] == []
+    assert shown["claude"]["unavailable"] == "Claude Code isn't installed on this server"
+
+
+def test_an_account_signs_in_to_its_claude_plan_in_the_page_terminal(plans_site):
+    b = "b@example.com"
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/claude", {})
+    assert status == 200 and data["state"] == "running"
+    assert "https://claude.ai/oauth/authorize?code=true" in data["lines"]
+    assert as_user(plans_site, b, "GET", "/api/ai-key/claude")[2]["state"] == "running"
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/claude/type",
+                              {"text": "good-code"})  # fmt: skip
+    assert status == 200 and data["state"] == "signed-in"
+    view = as_user(plans_site, b, "GET", "/api/ai-key")[2]
+    assert {p["id"]: p["connected"] for p in view["providers"]}["claude"] is True
+    assert view["agent"] is True and view["ai"] is True
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/remove", {"provider": "claude"})
+    assert status == 200 and not plans_site.spaces[b].credential.claude.on
+
+
+@pytest.mark.parametrize("body", [{"text": "a\nb"}, {"text": "x" * 3000}, {}, {"text": 5}])
+def test_only_one_line_of_text_is_typed_into_the_claude_terminal(plans_site, body):
+    b = "b@example.com"
+    as_user(plans_site, b, "POST", "/api/ai-key/claude", {})
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/claude/type", body)
+    assert status == 400 and data["error"]
+    assert plans_site.spaces[b].credential.claude.typed == []
+
+
+def test_typing_with_no_claude_sign_in_open_is_refused(plans_site):
+    status, _, data = as_user(plans_site, "b@example.com", "POST", "/api/ai-key/claude/type",
+                              {"text": "x"})  # fmt: skip
+    assert status == 409 and "start one" in data["error"]
+
+
+def test_an_account_signs_in_to_copilot_with_a_github_device_code(plans_site, monkeypatch):
+    token = "gho_" + "c" * 36
+
+    def github(request, timeout=None):
+        if request.full_url == accounts.GITHUB_DEVICE_URL:
+            return io.BytesIO(json.dumps({"device_code": "d", "user_code": "WXYZ-0000",
+                                          "verification_uri": "https://github.com/login/device",
+                                          "interval": 5, "expires_in": 900}).encode())  # fmt: skip
+        if request.full_url == accounts.GITHUB_TOKEN_URL:
+            return io.BytesIO(json.dumps({"access_token": token}).encode())
+        return io.BytesIO(b"{}")  # the token's check
+
+    monkeypatch.setattr(accounts, "urlopen", github)
+    b = "b@example.com"
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/device", {"provider": "copilot"})
+    device = "https://github.com/login/device"
+    assert status == 200
+    assert data == {"user_code": "WXYZ-0000", "interval": 5, "verification_uri": device}
+    status, _, data = as_user(plans_site, b, "POST", "/api/ai-key/device/poll", {})
+    assert status == 200 and data["state"] == "connected" and token not in json.dumps(data)
+    assert {p["id"]: p["connected"] for p in data["providers"]}["copilot"] is True
+    assert data["agent"] is True
 
 
 def test_an_account_on_the_servers_ai_drafts_with_the_servers_backend(accounts_site):
@@ -5176,7 +5307,7 @@ def ai_seams(monkeypatch) -> tuple[list, list]:
     calls, loaded = [], []
     monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier("server", calls))
 
-    def load(path=None, ledger=None, own=None, own_cap=None):
+    def load(path=None, ledger=None, own=None, own_cap=None, own_logins=None):
         loaded.append((ledger, own))
         return Classifier("own", calls)
 
@@ -6850,7 +6981,7 @@ def test_with_no_ai_the_connect_panel_comes_before_the_questions(site, browser):
     stage = page.locator("#survey-stage").bounding_box()
     assert panel["y"] < stage["y"]
     cards = page.eval_on_selector_all("#ai-providers li", "els => els.map(e => e.dataset.provider)")
-    assert cards == ["anthropic", "openrouter", "openai", "gemini"]
+    assert cards == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini"]
     assert page.is_visible("#ai-providers li[data-provider='openrouter'] .ai-sign-in")
 
 

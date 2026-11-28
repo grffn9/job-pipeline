@@ -151,6 +151,19 @@ Access like every other page load, so it needs no Access exemption. The keys are
 encrypted with the secret under `/data/profiles/`; keep the secret out of backups of the volume,
 and know that changing it makes every account connect its AI again.
 
+Two plans connect by their own sign-ins, as their providers allow:
+
+- **Claude Pro or Max** runs the image's unmodified Claude Code in each account's own folder under
+  `/data/profiles/`, signed in by the person through Claude Code's own `claude auth login`.
+  Hosting Claude Code for others this way requires accepting Anthropic's Commercial Terms; see
+  [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
+- **GitHub Copilot** needs a GitHub App of yours: create one at github.com/settings/apps/new with
+  the account permission Copilot Requests (read-only), Enable Device Flow ticked and no webhook,
+  then put its client ID in `.env` as `GITHUB_APP_CLIENT_ID` (and its client secret as
+  `GITHUB_APP_CLIENT_SECRET` if its user tokens expire, so they can be refreshed). The image
+  installs GitHub's `copilot` CLI, which those accounts' runs use. Without an app, people can
+  paste a fine-grained token with the Copilot Requests permission instead.
+
 A server from before this change that set `AI_ALLOWED_EMAILS=*` in `.env` still lends your AI to
 everyone: remove that line to make them bring their own.
 

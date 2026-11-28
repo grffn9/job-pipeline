@@ -14,7 +14,11 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
         fonts-dejavu-core bubblewrap socat \
     && rm -rf /var/lib/apt/lists/*
 ARG CLAUDE_CODE_VERSION=2.1.268
-RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
+# GitHub's Copilot CLI: what an account's own Copilot plan runs through (its Profile's Sign in
+# with GitHub), and the server's own copilot backend.
+ARG COPILOT_CLI_VERSION=1.0.112
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+        "@github/copilot@${COPILOT_CLI_VERSION}" && npm cache clean --force
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PYTHONUNBUFFERED=1
 COPY pyproject.toml uv.lock README.md ./

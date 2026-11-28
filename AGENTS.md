@@ -90,7 +90,12 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
   (`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set) and keeps the AI every other account brings:
-  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, OpenAI, Gemini), encrypted
+  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, Copilot, OpenAI, Gemini;
+  a Claude plan is `claude_login.ClaudeLogin`, the unmodified `claude auth login` in a
+  pseudo-terminal in the account's own `CLAUDE_CONFIG_DIR`, whose credential the app never
+  touches; Copilot signs in by GitHub's device flow, `Credential.start_device` / `poll_device`,
+  through the owner's `GITHUB_APP_CLIENT_ID`; plans run through their CLIs, `Credential.logins`,
+  `Router.load(own_logins=)`, and the packet agent is picked by `llm.OWN_AGENT_VAR`), encrypted
   with `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`, each checked with its provider on save by
   `accounts.check_key`; OpenRouter also connects by OAuth PKCE, `Credential.start_oauth` /
   `finish_oauth`, coming back to the page's `?ai_connect=` link, the Profile's connect panel in

@@ -35,6 +35,12 @@ const state = {
   ownKey: false, // whether this server can keep the account's own AI keys
   agent: true, // whether its AI can build packets (runs Claude): the Apply and review buttons
   aiBusy: false, // a key being saved or removed, or a sign-in starting
+  aiView: null, // the last /api/ai-key view, which the provider cards are drawn from
+  claudeLogin: null, // Claude Code's sign-in terminal while it is open: {state, lines, error}
+  claudeTerm: null, // that terminal's text and input on its card
+  claudeTimer: null,
+  deviceLogin: null, // a GitHub device sign-in under way: {provider, user_code, verification_uri, interval}
+  deviceTimer: null,
   applyOptions: { optional_letters: false, essays: false }, // the server's own, ticked to start
   applying: null, // the Apply dialog's run to start: {ids, rebuild}
   sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
@@ -908,7 +914,7 @@ function applyBlocked(job) {
       ? "Apply needs AI: connect your own in your Profile, or ask the server's owner"
       : "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
   }
-  if (!state.agent) return "Building a packet runs Claude: connect Anthropic or OpenRouter in your Profile";
+  if (!state.agent) return "Building a packet needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in your Profile";
   if (job.status === "ready") return "Its packet is built: Review it, then submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
@@ -2654,10 +2660,11 @@ function showAiKey(view) {
       : "Job suggestions, AI-checked scans and application packets run on your own AI account, billed to you. Connect one: it is stored encrypted and never shown again. You can answer the questions below first and connect it later.";
   } else {
     status = `Connected: ${connected.join(", ")}. Your setup drafts, scans and packets use only your own AI.`;
-    if (!state.agent) status += " To build application packets too, connect Anthropic or OpenRouter.";
+    if (!state.agent) status += " To build application packets too, connect Claude, Anthropic, OpenRouter or GitHub Copilot.";
   }
   $("#ai-key-status").textContent = status;
-  $("#ai-providers").replaceChildren(...providers.map(providerCard));
+  state.aiView = view;
+  renderProviders();
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
@@ -2693,7 +2700,23 @@ function providerCard(p) {
     el("button", { type: "submit", class: p.connected ? "" : "primary", text: p.connected ? "Replace key" : "Save key" }),
     el("a", { href: p.key_url, target: "_blank", rel: "noopener noreferrer", text: "Get a key" }),
   );
-  const oauth = (p.methods || []).includes("oauth");
+  const methods = p.methods || [];
+  const signIn = methods.find((m) => m !== "key");
+  let action = null;
+  if (!p.connected && signIn === "oauth") {
+    action = el("button", { type: "button", class: "primary ai-sign-in", text: `Connect with ${p.label}`, onclick: () => signInTo(p) });
+  } else if (!p.connected && signIn === "device") {
+    action =
+      state.deviceLogin?.provider === p.id
+        ? deviceBox(state.deviceLogin)
+        : el("button", { type: "button", class: "primary ai-sign-in", text: "Sign in with GitHub", onclick: () => signInWithDevice(p) });
+  } else if (!p.connected && signIn === "terminal") {
+    action = state.claudeLogin
+      ? claudeTerminal()
+      : el("button", { type: "button", class: "primary ai-sign-in", text: "Sign in to Claude", onclick: signInToClaude });
+  }
+  const keyForm = methods.includes("key") ? form : null;
+  const unavailable = !p.connected && !methods.length && p.unavailable;
   return el(
     "li",
     { class: p.connected ? "ai-provider connected" : "ai-provider", "data-provider": p.id },
@@ -2707,12 +2730,204 @@ function providerCard(p) {
         : null,
     ),
     el("p", { class: "muted small", text: `${p.note} ${providerUses(p)}`.trim() }),
-    oauth && !p.connected
-      ? el("button", { type: "button", class: "primary ai-sign-in", text: `Connect with ${p.label}`, onclick: () => signInTo(p) })
-      : null,
-    oauth && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
+    unavailable ? el("p", { class: "muted small ai-unavailable", text: p.unavailable }) : null,
+    action,
+    action && keyForm && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
+    keyForm,
+  );
+}
+
+function renderProviders() {
+  $("#ai-providers").replaceChildren(...(state.aiView?.providers || []).map(providerCard));
+}
+
+// --- a Claude plan: Claude Code's own sign-in, in a terminal on its card. The page only shows
+// what Claude Code prints and types what the person types into it, as any terminal would.
+
+function claudeTerminal() {
+  const lines = el("pre", { class: "ai-terminal", "aria-live": "polite", "aria-label": "Claude Code's sign-in" });
+  const input = el("input", {
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    maxlength: "2000",
+    placeholder: "Paste the code Claude shows you",
+    "aria-label": "Type into Claude Code's sign-in",
+  });
+  const form = el(
+    "form",
+    {
+      class: "ai-key-form",
+      onsubmit: (e) => {
+        e.preventDefault();
+        typeIntoClaude(input);
+      },
+    },
+    input,
+    el("button", { type: "submit", class: "primary", text: "Send" }),
+    el("button", { type: "button", text: "Cancel", onclick: cancelClaude }),
+  );
+  state.claudeTerm = { lines, input };
+  drawTerminal(state.claudeLogin);
+  return el(
+    "div",
+    { class: "ai-terminal-box" },
+    el("p", { class: "muted small", text: "Open the link Claude Code shows, sign in to Claude there, then paste the code it gives you below." }),
+    lines,
     form,
   );
+}
+
+function drawTerminal(snap) {
+  if (!state.claudeTerm || !snap) return;
+  state.claudeTerm.lines.replaceChildren(...(snap.lines || []).flatMap((line) => [terminalLine(line), "\n"]));
+}
+
+// A line Claude Code printed, as text, with each https address it names a link.
+function terminalLine(line) {
+  const parts = line.split(/(https:\/\/\S+)/).filter((part) => part !== "");
+  return el(
+    "span",
+    {},
+    ...parts.map((part) =>
+      part.startsWith("https://") ? el("a", { href: part, target: "_blank", rel: "noopener noreferrer", text: part }) : part,
+    ),
+  );
+}
+
+async function signInToClaude() {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
+  try {
+    state.claudeLogin = await api("/api/ai-key/claude", {});
+    renderProviders();
+    pollClaude();
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+function pollClaude() {
+  clearTimeout(state.claudeTimer);
+  if (state.claudeLogin?.state !== "running") return;
+  state.claudeTimer = setTimeout(async () => {
+    try {
+      await claudeChanged(await api("/api/ai-key/claude"));
+    } catch (e) {
+      aiError(e.message);
+    }
+  }, 1000);
+}
+
+async function claudeChanged(snap) {
+  state.claudeLogin = snap;
+  if (snap.state === "running") {
+    drawTerminal(snap);
+    pollClaude();
+    return;
+  }
+  state.claudeLogin = null;
+  state.claudeTerm = null;
+  if (snap.state === "signed-in") {
+    await loadAiKey();
+    if (state.columns.length) renderGrid();
+    toast("Connected your Claude plan");
+    return;
+  }
+  renderProviders();
+  if (snap.state === "failed") aiError(snap.error || "Claude Code didn't finish signing in: try again");
+}
+
+async function typeIntoClaude(input) {
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  try {
+    await claudeChanged(await api("/api/ai-key/claude/type", { text }));
+  } catch (e) {
+    aiError(e.message);
+  }
+}
+
+async function cancelClaude() {
+  clearTimeout(state.claudeTimer);
+  try {
+    await api("/api/ai-key/claude/cancel", {});
+  } catch {
+    // it ends on its own after a while
+  }
+  state.claudeLogin = null;
+  state.claudeTerm = null;
+  renderProviders();
+}
+
+// --- a Copilot plan: GitHub's device sign-in, a code the person types at github.com.
+
+function deviceBox(d) {
+  return el(
+    "div",
+    { class: "ai-device" },
+    el(
+      "p",
+      {},
+      "Go to ",
+      el("a", { href: d.verification_uri, target: "_blank", rel: "noopener noreferrer", text: d.verification_uri }),
+      " and enter ",
+      el("code", { class: "ai-device-code", text: d.user_code }),
+      ". This connects once GitHub says you've signed in.",
+    ),
+    el("button", { type: "button", text: "Cancel", onclick: cancelDevice }),
+  );
+}
+
+async function signInWithDevice(p) {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
+  try {
+    const d = await api("/api/ai-key/device", { provider: p.id });
+    state.deviceLogin = { ...d, provider: p.id, label: p.label };
+    renderProviders();
+    pollDevice();
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+function pollDevice() {
+  clearTimeout(state.deviceTimer);
+  const d = state.deviceLogin;
+  if (!d) return;
+  state.deviceTimer = setTimeout(async () => {
+    if (state.deviceLogin !== d) return;
+    try {
+      const reply = await api("/api/ai-key/device/poll", {});
+      if (reply.state === "connected") {
+        state.deviceLogin = null;
+        showAiKey(reply);
+        if (state.columns.length) renderGrid();
+        toast(`Connected ${d.label}`);
+        return;
+      }
+      d.interval = reply.interval || d.interval;
+      pollDevice();
+    } catch (e) {
+      state.deviceLogin = null;
+      renderProviders();
+      aiError(e.message);
+    }
+  }, (d.interval || 5) * 1000);
+}
+
+function cancelDevice() {
+  clearTimeout(state.deviceTimer);
+  state.deviceLogin = null;
+  renderProviders();
 }
 
 async function loadAiKey() {

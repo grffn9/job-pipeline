@@ -40,6 +40,10 @@ services:
       # Encrypts the AI keys each account connects (`job-pipeline secret-key` makes one): without
       # it, nobody but the owner has AI.
       JOB_PIPELINE_SECRET_KEY: ${JOB_PIPELINE_SECRET_KEY:-}
+      # Your GitHub App (device flow on), for accounts' Sign in with GitHub to their Copilot plan;
+      # the secret only refreshes tokens that expire. Unset: they paste a token instead.
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
+      GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET:-}
     # Docker's default seccomp profile plus the namespace and mount calls bubblewrap needs to
     # sandbox Apply's agent shell; nothing else is loosened.
     security_opt:

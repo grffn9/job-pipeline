@@ -582,14 +582,25 @@ def account_archive(
 AI_CONNECT_PARAM = "ai_connect"  # on the page's link a provider's sign-in comes back to
 
 
-def ai_provider(provider: accounts.Provider, connected: bool) -> dict:
-    """One provider an account may connect, for the page: how, where to get a key, what it
-    opens here, and whether it is connected. Never its key."""
+CLAUDE_TYPED = 2000  # characters of one line typed into the Claude sign-in terminal
+
+
+def ai_provider(provider: accounts.Provider, connected: bool, cred: accounts.Credential) -> dict:
+    """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
+    code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
+    get a key, what it opens here, and whether it is connected. Never its key."""
+    methods = [provider.signin] if provider.signin and cred.can_sign_in(provider.id) else []
+    unavailable = ""
+    if provider.signin == "terminal" and cred.claude is not None:
+        unavailable = cred.claude.unavailable()
+    elif provider.signin == "terminal":
+        unavailable = "This server can't sign in to Claude"
     return {
         "id": provider.id,
         "label": provider.label,
         "connected": connected,
-        "methods": ["oauth", "key"] if provider.oauth else ["key"],
+        "methods": methods + (["key"] if provider.pasted else []),
+        "unavailable": unavailable,
         "key_url": provider.key_url,
         "placeholder": provider.placeholder,
         "packets": provider.agent,  # signs in the agent that builds packets
@@ -1532,8 +1543,8 @@ class Workspace:
         return self.ai or self.own_key()
 
     def may_run_agent(self) -> bool:
-        """Whether it may build packets, which runs the Claude Code agent: on its own keys only
-        when one signs that agent in (Anthropic or OpenRouter), else on the server's AI."""
+        """Whether it may build packets, which runs an agent: on its own AI only when that signs
+        one in (a Claude plan, Anthropic, OpenRouter or a Copilot plan), else on the server's."""
         if self.own_key():
             return self.credential.can_run_agent()
         return self.ai
@@ -1949,6 +1960,8 @@ class Handler(BaseHTTPRequestHandler):
             self._letter_draft()
         elif path == "/api/ai-key":
             self._json(self._ai_key())
+        elif path == "/api/ai-key/claude":
+            self._json(self._claude_login())
         elif path == "/api/scan":
             scan = self._ws().scan_run
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
@@ -2115,6 +2128,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/remove":
             self._json(self._remove_ai_key(body))
+        elif path == "/api/ai-key/device":
+            self._json(self._start_device(body))
+        elif path == "/api/ai-key/device/poll":
+            self._json(self._poll_device())
+        elif path == "/api/ai-key/claude":
+            self._json(self._claude_login(start=True))
+        elif path == "/api/ai-key/claude/type":
+            self._json(self._type_into_claude(body))
+        elif path == "/api/ai-key/claude/cancel":
+            self._claude().cancel()
+            self._json(self._claude_login())
         elif path == "/api/ai-key/oauth":
             self._json(self._start_ai_sign_in(body))
         elif path == "/api/ai-key/oauth/finish":
@@ -2187,8 +2211,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._ws().may_run_agent():
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
-                f"{what} runs Claude, which needs Anthropic or OpenRouter: connect one in your "
-                "Profile",
+                f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
+                "your Profile",
             )
 
     # --- the account's own AI: keys saved and removed here, never sent back ---
@@ -2208,7 +2232,9 @@ class Handler(BaseHTTPRequestHandler):
             "available": True,
             "saved": cred.saved(),
             "error": error,
-            "providers": [ai_provider(p, p.id in connected) for p in accounts.PROVIDERS.values()],
+            "providers": [
+                ai_provider(p, p.id in connected, cred) for p in accounts.PROVIDERS.values()
+            ],
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),
             "cap": {
@@ -2278,6 +2304,53 @@ class Handler(BaseHTTPRequestHandler):
             return {"url": cred.start_oauth(provider, callback)}
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _start_device(self, body) -> dict:
+        """{"provider": one that signs in with a device code}: the code to type, and where."""
+        provider = body.get("provider") if isinstance(body, dict) else None
+        try:
+            return self._credential().start_device(provider)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _poll_device(self) -> dict:
+        """Whether the person finished the device sign-in: {"state": "pending", "interval"},
+        or "connected" with the AI view."""
+        try:
+            done = self._credential().poll_device()
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | done if done["state"] == "connected" else done
+
+    def _claude(self):
+        """The account's Claude Code sign-in (claude_login.ClaudeLogin)."""
+        cred = self._credential()
+        if cred.claude is None or (reason := cred.claude.unavailable()):
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                (reason if cred.claude is not None else "")
+                or "this server can't sign in to Claude",
+            )
+        return cred.claude
+
+    def _claude_login(self, start: bool = False) -> dict:
+        """The Claude sign-in terminal: what Claude Code shows, and whether it has signed in."""
+        claude = self._claude()
+        try:
+            return claude.start() if start else claude.snapshot()
+        except (OSError, RuntimeError) as e:
+            logging.getLogger(__name__).warning("claude auth login: %s", e)
+            raise _Refused(HTTPStatus.CONFLICT, "couldn't start Claude Code's sign-in") from None
+
+    def _type_into_claude(self, body) -> dict:
+        """{"text": one line}: typed into Claude Code's sign-in, as into a terminal."""
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str) or "\n" in text or "\r" in text or len(text) > CLAUDE_TYPED:
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"text": one line to type}')
+        try:
+            return self._claude().send(text)
+        except RuntimeError as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
     def _finish_ai_sign_in(self, body) -> dict:
         """{"code", "state"}: what the provider's sign-in came back with, exchanged for its key."""

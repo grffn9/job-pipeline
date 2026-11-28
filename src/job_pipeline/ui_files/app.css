@@ -1728,6 +1728,62 @@ dialog::backdrop {
   margin-top: 6px;
 }
 
+.ai-terminal-box {
+  margin-top: 10px;
+}
+
+.ai-terminal-box > p {
+  margin: 0 0 6px;
+}
+
+.ai-terminal {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font: 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ai-terminal-box input[type="text"] {
+  flex: 1;
+  min-width: 200px;
+  font: inherit;
+  font-family: var(--mono);
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+.ai-device {
+  margin-top: 10px;
+}
+
+.ai-device p {
+  margin: 0 0 8px;
+}
+
+.ai-device a {
+  overflow-wrap: anywhere;
+}
+
+.ai-device-code {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  user-select: all;
+}
+
 @media (max-width: 600px) {
   .ai-key {
     padding: 16px;

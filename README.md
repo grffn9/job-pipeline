@@ -458,18 +458,41 @@ under them. It offers:
 
 | Provider | Connects with | Builds packets | Searches the web |
 | --- | --- | --- | --- |
+| Claude Pro or Max | **Sign in to Claude**: Claude Code's own sign-in, in a terminal on the card | yes | yes |
 | Anthropic | an API key | yes | yes |
 | OpenRouter | **Connect with OpenRouter** (sign in, OAuth with PKCE), or a key | yes, through OpenRouter | yes, through its web plugin |
+| GitHub Copilot | **Sign in with GitHub** (a device code), or a fine-grained token | yes, with the copilot agent | yes |
 | OpenAI | an API key | no | no |
 | Google Gemini | an API key | no | yes |
 
-Its Apply runs (on Claude Code), AI-checked scans and survey drafts then use only the AI it
-connected, none of the server's AI logins or keys, with their spend and limit pauses in the
-account's own `runs/ai-usage.jsonl`. With several connected, each task goes to the best of them
-(`--llm auto`). Building a packet needs Anthropic or OpenRouter: Claude Code signs in with the
-Anthropic key, else through OpenRouter's Anthropic-compatible endpoint with the OpenRouter key.
-Subscription sign-ins (Claude Pro or Max, ChatGPT, GitHub Copilot) aren't offered: their
-providers don't let other apps use them.
+Its Apply runs, AI-checked scans and survey drafts then use only the AI it connected, none of the
+server's AI logins or keys, with their spend and limit pauses in the account's own
+`runs/ai-usage.jsonl`. With several connected, each task goes to the best of them
+(`--llm auto`). A packet is built by the first of these it has: its Claude plan (Claude Code in
+its own folder), its Anthropic key (Claude Code), OpenRouter (Claude Code through OpenRouter's
+Anthropic-compatible endpoint), or its Copilot plan (the copilot agent).
+
+The plans run through their providers' own CLIs, as each provider allows:
+
+- **Claude Pro or Max.** Anthropic lets a platform host the unmodified Claude Code binary for
+  people who sign in to it with their own plan, but no app may collect, store or relay Claude.ai
+  credentials itself ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+  So Sign in to Claude runs `claude auth login` in a pseudo-terminal with `CLAUDE_CONFIG_DIR` set
+  to the account's own folder (`claude-login/`), shows the page what Claude Code prints, and types
+  what the person types into it. Claude Code keeps the sign-in there; job-pipeline never reads it,
+  and the account's runs point `CLAUDE_CONFIG_DIR` at it with none of the server's sign-ins. Your
+  server must run on macOS or Linux, and hosting Claude Code this way means accepting Anthropic's
+  Commercial Terms. Pro and Max limits assume ordinary individual use, and the plan's limits are
+  shared with the person's own Claude use.
+- **GitHub Copilot.** GitHub documents apps signing each user in to their own Copilot plan. Sign
+  in with GitHub runs GitHub's device flow through your GitHub App (`GITHUB_APP_CLIENT_ID`, see
+  `.env.example`): the person types a code at github.com/login/device, and the token GitHub
+  gives is kept encrypted and handed to the `copilot` CLI as `COPILOT_GITHUB_TOKEN`, refreshed
+  when it expires if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token
+  with the Copilot Requests permission can be pasted instead.
+
+Google (Gemini CLI and Antigravity), OpenAI (ChatGPT plans through Codex) and xAI (SuperGrok)
+don't let other apps use their plan sign-ins, so they connect with API keys.
 
 Connect with OpenRouter sends the browser to OpenRouter's sign-in, which comes back to the page
 (through the same sign-in as every request: Cloudflare Access, or the page's own, whose sign-in

@@ -308,7 +308,8 @@ PROVIDERS: dict[str, Provider] = {
             ANTHROPIC, "Anthropic", "ANTHROPIC_API_KEY", API_KEY_RE,
             "https://console.anthropic.com/settings/keys", KEY_CHECK_URL, "x-api-key",
             placeholder="sk-ant-…", agent=True, web=True,
-            note="Claude models. A Claude Pro or Max sign-in token won't work: use an API key.",
+            note="Claude models, billed per token. For a Claude Pro or Max plan, use Sign in to "
+            "Claude above.",
         ),
         Provider(
             OPENROUTER, "OpenRouter", "OPENROUTER_API_KEY",
@@ -692,10 +693,12 @@ class Credential:
             return token
         if self.github is None or not self.github.client_secret or not meta.get("refresh_token"):
             return token  # runs out: its runs say to sign in again
-        got = _github_post(GITHUB_TOKEN_URL, {
-            "client_id": self.github.client_id, "client_secret": self.github.client_secret,
-            "grant_type": "refresh_token", "refresh_token": meta["refresh_token"],
-        })  # fmt: skip
+        form = {"client_id": self.github.client_id, "client_secret": self.github.client_secret,
+                "grant_type": "refresh_token", "refresh_token": meta["refresh_token"]}  # fmt: skip
+        try:
+            got = _github_post(GITHUB_TOKEN_URL, form)
+        except CredentialError:  # GitHub unreachable: the run says if the token ran out
+            return token
         if not isinstance(got.get("access_token"), str):
             return token
         self._store(COPILOT, got["access_token"], _expiry(got))

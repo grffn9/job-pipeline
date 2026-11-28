@@ -8,15 +8,18 @@ into one, `job-pipeline remove-account` deletes one, `--account EMAIL` points a 
 `update`, `scan`, `apply`, ...) at one account's files, `job-pipeline accounts` lists them, and
 Download my data gives an account a zip of its own data. The server's AI login is used only by
 `OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set (`*`: everyone); with `JOB_PIPELINE_SECRET_KEY`
-set, every account connects its own AI (Anthropic, OpenAI or Gemini keys, or OpenRouter by
-signing in), which its runs and drafts then use alone. Packets download in the
+set, every account connects its own AI (its Claude or Copilot plan by their own sign-ins,
+Anthropic, OpenAI or Gemini keys, or OpenRouter by signing in), which its runs and drafts then
+use alone. Packets download in the
 browser; the server opens nothing.
 
 Remaining limits:
 
 - Every account on the server's AI shares its one claude or copilot login and its plan limits;
-  an account's own AI is an API key, or OpenRouter's sign-in (no Claude, ChatGPT, Copilot or
-  Google sign-in), and building packets on it needs Anthropic or OpenRouter.
+  an account's own AI is an API key, OpenRouter's sign-in, or its Claude or Copilot plan (no
+  ChatGPT, Google or xAI plan sign-in: their providers don't allow it); building packets on it
+  needs a Claude plan, Anthropic, OpenRouter or a Copilot plan, and Claude sign-in needs a POSIX
+  server.
   `JOB_PIPELINE_MAX_RUNS` (default 1) caps the apply and scan processes running at once across
   accounts, `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps each account's packets per day (one
   cap for all, with overrides per account), and every run's start and end is recorded under its
