@@ -33,10 +33,12 @@ def run_page(
     locked: bool = False,
     confirm: bool = False,
     storage: dict | None = None,
+    call: list | None = None,
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
-    what localStorage holds when the page loads; confirm: answer every window.confirm OK."""
+    what localStorage holds when the page loads; confirm: answer every window.confirm OK; call:
+    [function name, *args], a page function to call, its result in "called"."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
@@ -46,6 +48,7 @@ def run_page(
         "locked": locked,
         "confirm": confirm,
         "storage": storage or {},
+        "call": call,
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -548,6 +551,98 @@ def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
     )
     assert len(failed["sheets"]) == 1 and failed["frames"] == []
     assert any("Couldn't make the PDF: Word crashed" in s for s in failed["text"])
+
+
+# Where the drawn page breaks: planPages lays measured blocks (px from each block's top: its
+# height, where its text ends, its space before and the boundaries between its lines) onto
+# sheets with room px each, as a list of sheets of pieces {at: block, from, to}.
+
+ROOM = 100
+
+
+def block(height, *, bottom=None, before=0, lines=1, **flags):
+    """A measured block: lines of equal height filling it below its space before."""
+    bottom = height if bottom is None else bottom
+    step = (bottom - before) / lines
+    cuts = [round(before + step * k, 2) for k in range(1, lines)]
+    return {"height": height, "bottom": bottom, "before": before, "cuts": cuts} | flags
+
+
+def plan(*items):
+    shown = run_page(views([]), call=["planPages", list(items), ROOM])
+    return [[(p["at"], p["from"], p["to"]) for p in sheet] for sheet in shown["called"]]
+
+
+def test_blocks_that_fit_share_a_sheet():
+    assert plan(block(40), block(40)) == [[(0, 0, None), (1, 0, None)]]
+
+
+def test_a_page_break_starts_a_sheet_and_keeps_the_space_before():
+    assert plan(block(10), {"kind": "break"}, block(20, before=5)) == [
+        [(0, 0, None)],
+        [(2, 0, None)],
+    ]
+
+
+def test_a_block_that_runs_past_the_margin_starts_the_next_sheet_without_its_space_before():
+    assert plan(block(70), block(50, before=10)) == [[(0, 0, None)], [(1, 10, None)]]
+
+
+def test_space_after_may_run_past_the_bottom_margin():
+    assert plan(block(105, bottom=95), block(10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
+def test_a_paragraph_taller_than_the_space_left_splits_at_a_line_boundary():
+    assert plan(block(70), block(50, lines=5)) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+
+
+def test_a_paragraph_longer_than_a_sheet_runs_over_as_many_as_it_needs():
+    assert plan(block(250, lines=25)) == [[(0, 0, 100)], [(0, 100, 200)], [(0, 200, None)]]
+
+
+def test_keep_lines_moves_the_paragraph_whole():
+    assert plan(block(70), block(50, lines=5, keep_lines=True)) == [
+        [(0, 0, None)],
+        [(1, 0, None)],
+    ]
+
+
+def test_keep_lines_still_splits_a_paragraph_taller_than_a_sheet():
+    assert plan(block(10), block(150, lines=15, keep_lines=True)) == [
+        [(0, 0, None)],
+        [(1, 0, 100)],
+        [(1, 100, None)],
+    ]
+
+
+def test_widow_control_leaves_no_last_line_alone_at_the_top():
+    assert plan(block(60), block(50, lines=5)) == [[(0, 0, None), (1, 0, 40)], [(1, 40, None)]]
+    assert plan(block(60), block(50, lines=5, widow=True)) == [
+        [(0, 0, None), (1, 0, 30)],
+        [(1, 30, None)],
+    ]
+
+
+def test_widow_control_leaves_no_first_line_alone_at_the_bottom():
+    assert plan(block(85), block(50, lines=5, widow=True)) == [
+        [(0, 0, None)],
+        [(1, 0, None)],
+    ]
+
+
+def test_keep_with_next_moves_a_heading_to_the_sheet_its_paragraph_starts_on():
+    body, heading, para = block(80), block(15, before=5), block(30, lines=3)
+    assert plan(body, heading, para) == [[(0, 0, None), (1, 0, None)], [(2, 0, None)]]
+    kept = heading | {"keep_next": True}
+    assert plan(body, kept, para) == [[(0, 0, None)], [(1, 5, None), (2, 0, None)]]
+
+
+def test_keep_with_next_is_dropped_when_what_it_keeps_together_is_taller_than_a_sheet():
+    kept = block(60, lines=6, keep_next=True)
+    assert plan(block(10), kept, kept, block(10)) == [
+        [(0, 0, None), (1, 0, None), (2, 0, 30)],
+        [(2, 30, None), (3, 0, None)],
+    ]
 
 
 def test_a_piece_without_a_layout_still_shows_its_text():

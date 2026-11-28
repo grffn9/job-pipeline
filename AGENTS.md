@@ -59,7 +59,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`ui.review_pieces`), each .docx as its PDF pages where the server has an exporter
   (`previews.py` renders them with `pages.render`, outside the agent and cached per file
   version in the account's runs folder; until then, or without an exporter, `docx_page.py` reads
-  the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages, and
+  the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages
+  (breaking pages between lines by Word's keep and widow rules, `planPages`), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.

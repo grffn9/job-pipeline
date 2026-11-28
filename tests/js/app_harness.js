@@ -59,6 +59,8 @@
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
 // `sheets` the review's drawn Word pages, each as its texts joined with "|".
+// setup `call: [name, ...args]` calls that function of the page's once it has settled, and
+// the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 "use strict";
 
 const vm = require("node:vm");
@@ -269,6 +271,8 @@ function document_() {
     querySelector,
     querySelectorAll,
     createElement: (tag) => new Node(tag),
+    // no layout here: a range has no line boxes, so no paragraph is split
+    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [] }),
     addEventListener(type, fn) {
       (pageListeners[type] ||= []).push(fn);
     },
@@ -303,6 +307,7 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const {
     script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
+    call = null,
   } = JSON.parse(input);
   const calls = [];
   const confirms = [];
@@ -336,7 +341,7 @@ async function main() {
     prompt: () => "",
     open() {},
   };
-  vm.runInNewContext(script, {
+  const context = {
     window,
     document: document_(),
     fetch,
@@ -349,7 +354,8 @@ async function main() {
     clearTimeout() {},
     setImmediate,
     console,
-  });
+  };
+  vm.runInNewContext(script, context);
   for (let i = 0; i < 10; i++) await tick();
   if (!locked) {
     window.lockTabs(false); // a set-up profile: onboarding.js opens Jobs and Runs
@@ -685,6 +691,7 @@ async function main() {
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),
       storage: Object.fromEntries(store),
+      called: call ? context[call[0]](...call.slice(1)) : null,
     }),
   );
 }

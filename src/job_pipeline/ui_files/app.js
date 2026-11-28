@@ -1791,8 +1791,9 @@ function pdfNote(data, piece, pdf) {
 }
 
 // --- a Word document drawn as white pages, from the layout the server reads (docx_page.py) ---
-// Lines break where the browser breaks them, so it is close to Word, not exact. Every value
-// from the document is set as text or as a style property, never as markup.
+// Lines break where the browser breaks them, so it is close to Word, not exact; pages break
+// between those lines by Word's rules (planPages). Every value from the document is set as
+// text or as a style property, never as markup.
 
 const PX = 4 / 3; // CSS pixels in a point
 const pt = (n) => `${Number(n) || 0}pt`;
@@ -1956,31 +1957,173 @@ function newSheet(pages, page) {
   return body;
 }
 
-// The document's blocks laid onto sheets the size of its pages: a block that runs past the
-// bottom margin starts the next sheet, as does a page break. Then the sheets are scaled to fit.
+// The document's blocks laid onto sheets the size of its pages: each is drawn once on one long
+// sheet and measured, then planPages says which lines of it go on which sheet, and a block
+// split across sheets is drawn on each, clipped to its lines there (drawPiece), so its lines
+// break the same way on both. Then the sheets are scaled to fit.
 function drawPages(preview, layout) {
   const { page } = layout;
   const pages = el("div", { class: "doc-pages" });
   const frame = el("div", { class: "doc-frame" }, pages);
   preview.append(frame);
   const room = (page.height - page.top - page.bottom) * PX;
-  let body = newSheet(pages, page);
-  for (const block of layout.blocks) {
-    if (block.kind === "break") {
-      body = newSheet(pages, page);
-      continue;
-    }
+  const measuring = newSheet(pages, page);
+  const boxes = layout.blocks.map((block) => {
+    if (block.kind === "break") return null;
     const box = drawBlock(block);
-    body.append(box);
+    measuring.append(box);
     placeTabs(box, layout);
-    const measured = box.docText || box;
-    const bottom = (measured.offsetTop || 0) + (measured.offsetHeight || 0);
-    if (bottom > room + 1 && body.children.length > 1) {
-      body = newSheet(pages, page);
-      body.append(box); // moves it
+    return box;
+  });
+  const items = boxes.map((box, i) => (box ? measureBlock(box, layout.blocks[i]) : { kind: "break" }));
+  pages.replaceChildren();
+  const used = new Set();
+  for (const sheet of planPages(items, room)) {
+    const body = newSheet(pages, page);
+    for (const piece of sheet) {
+      const reuse = !used.has(piece.at);
+      used.add(piece.at);
+      drawPiece(body, reuse ? boxes[piece.at] : drawBlock(layout.blocks[piece.at]), piece, reuse ? null : layout);
     }
   }
   fitPages(frame);
+}
+
+// A drawn block's measure, in px from its top: its height, where its text ends (the space after
+// may run past the bottom margin, as in Word), its space before, the boundaries between its
+// lines (a table's, between its rows) and its paragraph's keep and widow flags.
+function measureBlock(box, block) {
+  const { top, height } = box.getBoundingClientRect();
+  const item = { height, bottom: height, before: 0, cuts: [] };
+  if (box.docText) {
+    const text = box.docText.getBoundingClientRect();
+    item.before = text.top - top;
+    item.bottom = text.bottom - top;
+    item.cuts = lineCuts(box.docText, top).filter((c) => c > item.before + 0.5 && c < item.bottom - 0.5);
+    for (const key of ["keep_next", "keep_lines", "widow"]) if (block[key]) item[key] = true;
+  } else if (box.tBodies && box.tBodies[0]) {
+    item.cuts = [...box.tBodies[0].rows].slice(1).map((row) => row.getBoundingClientRect().top - top);
+  }
+  return item;
+}
+
+// Where one line of a paragraph ends and the next begins, in px from origin: the line boxes are
+// the text's rectangles grouped by the line they sit on, and each boundary is halfway between
+// one line's bottom and the next one's top.
+function lineCuts(text, origin) {
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const mid = (r) => (r.top + r.bottom) / 2;
+  const lines = [];
+  for (const r of [...range.getClientRects()].filter((r) => r.height > 0).sort((a, b) => a.top - b.top)) {
+    const line = lines[lines.length - 1];
+    const same = line && ((mid(r) >= line.top && mid(r) <= line.bottom) || (mid(line) >= r.top && mid(line) <= r.bottom));
+    if (same) {
+      line.top = Math.min(line.top, r.top);
+      line.bottom = Math.max(line.bottom, r.bottom);
+    } else lines.push({ top: r.top, bottom: r.bottom });
+  }
+  const cuts = [];
+  for (let i = 1; i < lines.length; i++) cuts.push(Math.round(((lines[i - 1].bottom + lines[i].top) / 2 - origin) * 100) / 100);
+  return cuts;
+}
+
+// Which part of each measured block goes on which sheet, as Word breaks pages: a list of sheets,
+// each a list of pieces {at: the block's index, from, to: px from its top, to null for its end}.
+// A block goes on while its text ends inside the room left; one that doesn't is split at the
+// last line boundary that fits, unless it keeps its lines together; with widow control no line
+// is left alone at the top or bottom of a sheet; keep with next moves a paragraph (and those
+// kept with it) to the sheet the next block starts on; a sheet that begins where the last ran
+// out drops the space before of its first block. A rule is dropped where keeping it would need
+// more than a sheet. items: {kind: "break"} or {height, bottom, before, cuts, keep_next,
+// keep_lines, widow} (measureBlock).
+function planPages(items, room) {
+  const sheets = [[]];
+  let y = 0;
+  let natural = false; // whether this sheet began where the last ran out, not at a page break
+  const fits = (extent) => y + extent <= room + 1;
+  const sheet = () => sheets[sheets.length - 1];
+  const turn = () => {
+    sheets.push([]);
+    y = 0;
+    natural = true;
+  };
+  const start = (item) => (natural && !sheet().length ? item.before || 0 : 0);
+  // The least of a block that must go on the sheet it starts on: a line, two with widow
+  // control, all of it when its lines keep together.
+  const head = (item) => {
+    const n = item.cuts.length;
+    if (!n || item.keep_lines || (item.widow && n < 2)) return item.bottom;
+    return item.cuts[item.widow ? 1 : 0];
+  };
+  // How far a run of keep-with-next blocks from i reaches into the block after it, or null
+  // when nothing follows it to keep with (the end, or a page break).
+  const kept = (i) => {
+    let total = 0;
+    for (let j = i; j < items.length && items[j].kind !== "break"; j++) {
+      if (!items[j].keep_next) return total + head(items[j]);
+      total += items[j].height;
+    }
+    return null;
+  };
+  items.forEach((item, i) => {
+    if (item.kind === "break") {
+      sheets.push([]);
+      y = 0;
+      natural = false;
+      return;
+    }
+    const prev = items[i - 1];
+    if (item.keep_next && sheet().length && !(prev && prev.keep_next)) { // a run's first
+      const reach = kept(i);
+      if (reach !== null && !fits(reach) && reach - (item.before || 0) <= room + 1) turn();
+    }
+    let from = start(item);
+    for (;;) {
+      if (fits(item.bottom - from)) {
+        sheet().push({ at: i, from, to: null });
+        y += item.height - from;
+        return;
+      }
+      const empty = !sheet().length;
+      const left = item.cuts.filter((c) => c > from);
+      const fit = left.filter((c) => fits(c - from)).length;
+      let lines = item.keep_lines && !empty ? 0 : fit;
+      if (item.widow && left.length + 1 - lines === 1) lines -= 1;
+      if (item.widow && lines === 1) lines = 0;
+      if (lines <= 0 && !empty) {
+        turn();
+        from = from || start(item);
+        continue;
+      }
+      if (lines <= 0 && !left.length) {
+        sheet().push({ at: i, from, to: null }); // taller than a sheet with no line to split at
+        y += item.height - from;
+        return;
+      }
+      // on a sheet of its own it takes what fits, at least a line, whatever the rules say
+      const to = left[(lines > 0 ? lines : Math.max(fit, 1)) - 1];
+      sheet().push({ at: i, from, to });
+      turn();
+      from = to;
+    }
+  });
+  return sheets;
+}
+
+// One piece of a block on a sheet: the block whole, or clipped to the part between from and to
+// (px from its top). layout: tabs to size again, for a block drawn anew for this piece.
+function drawPiece(body, box, piece, layout) {
+  if (!piece.from && piece.to === null) {
+    body.append(box);
+  } else {
+    const clip = el("div", { class: "doc-clip" });
+    if (piece.to !== null) clip.style.height = `${piece.to - piece.from}px`;
+    box.style.marginTop = `${-piece.from}px`;
+    clip.append(box);
+    body.append(clip);
+  }
+  if (layout) placeTabs(box, layout);
 }
 
 // Scale the sheets down to the preview's width (never up), keeping their own proportions.

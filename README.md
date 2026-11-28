@@ -293,11 +293,12 @@ Every row ends with a **×** (Remove) button for a job you don't want. It asks f
 the job off the table, and no scan adds it again: the job stays in the database marked removed,
 so a rescan that finds the same posting, a repost at a new link or a level variant of it leaves
 it out. A job you have started on can be removed as well, and the dialog says so; its packet's
-files stay. To remove several at once, tick their rows and press **Remove selected**: one
-confirm lists them all. After a removal the toast offers **Undo**, and **Removed jobs (N)** in
-the toolbar lists every job you removed with a **Restore** button that puts it back as it was.
-Outside the page, `job-pipeline list --removed` shows them and `job-pipeline restore <id>` puts
-one back; adding it again with **Add job** does too.
+files stay, but `apply` won't build it again until you restore it. To remove several at once,
+tick their rows and press **Remove selected**: one confirm lists them all. After a removal the
+toast offers **Undo**, and **Removed jobs (N)** in the toolbar lists every job you removed with a
+**Restore** button that puts it back as it was. Outside the page, `job-pipeline list --removed`
+shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
+too.
 
 A rescan never replaces anything on a job you have started on (one whose status is no longer
 `new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
@@ -383,7 +384,8 @@ already has jobs or packets; the originals are left as they are).
 
 **Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
 the profile is set up), gives the signed-in account a zip of its own data:
-`jobs.xlsx` (its jobs, as `export` writes them), `survey/` (its answers, uploads and company
+`jobs.xlsx` (its jobs, as `export` writes them), `removed-jobs.xlsx` (the jobs it removed, when
+there are any), `survey/` (its answers, uploads and company
 notes) and
 `packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
 folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an

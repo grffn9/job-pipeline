@@ -1309,6 +1309,10 @@ dialog::backdrop {
   margin: 0;
 }
 
+.doc-clip {
+  overflow: hidden; /* a block split across sheets: only its lines on this sheet show */
+}
+
 .doc-text {
   white-space: pre-wrap;
 }
