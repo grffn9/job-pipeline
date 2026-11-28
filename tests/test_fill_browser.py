@@ -128,13 +128,12 @@ def run(url: str, plan: fill.Plan, tmp_path: Path, said: list[str]):
     person; skipped when no browser starts."""
     seen = {}
     try:
-        result = fill.run(
-            url,
-            plan,
+        [result] = fill.run(
+            [fill.Tab(url, plan)],
             profile_dir=tmp_path / "browser-profile",
             headless=True,
             say=said.append,
-            hand_over=lambda page, context: seen.update(page.evaluate(STATE)),
+            hand_over=lambda pages, context: seen.update(pages[0].evaluate(STATE)),
         )
     except fill.FillError as e:
         if "couldn't start a browser" in str(e):
@@ -235,13 +234,12 @@ def test_a_sign_in_or_code_page_is_handed_over_untouched(site, packet, tmp_path,
     url = site("gate.html", f"<!doctype html><title>Apply</title>{page}")
     plan = fill.Plan([fill.Step("first_name", "First name", "text", "Ada")])
     try:
-        result = fill.run(
-            url,
-            plan,
+        [result] = fill.run(
+            [fill.Tab(url, plan)],
             profile_dir=tmp_path / "p",
             headless=True,
             say=lambda _: None,
-            hand_over=lambda page, context: None,
+            hand_over=lambda pages, context: None,
         )
     except fill.FillError as e:
         pytest.skip(str(e))
@@ -264,17 +262,55 @@ def test_a_field_missing_from_the_page_is_reported_not_fatal(site, packet, tmp_p
     assert "Couldn't fill Middle name" in "\n".join(said)
 
 
+def test_several_forms_fill_in_their_own_tabs_of_one_browser(site, packet, tmp_path):
+    resume, letter = packet
+    blocked = site("blocked.html", FORM.replace("<form", CAPTCHA + "<form").replace("INJECT", ""))
+    clear = site("clear.html", FORM.replace("INJECT", ""))
+    plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)
+    said: list[str] = []
+    seen = []
+
+    def hand_over(pages, context):
+        seen.append([(p.url, p.evaluate(STATE)) for p in context.pages])
+
+    try:
+        results = fill.run(
+            [
+                fill.Tab(blocked, plan, heading="  ↗ #1 Acme: filling"),
+                fill.Tab(clear, plan, heading="  ↗ #2 Beta: filling", notes=("    Essays: x",)),
+            ],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=said.append,
+            hand_over=hand_over,
+        )
+    except fill.FillError as e:
+        pytest.skip(str(e))
+    first, second = results
+    assert "CAPTCHA" in first.stopped and first.filled == []  # stops only its own tab
+    assert second.stopped is None and len(second.filled) == 9
+    [tabs] = seen  # handed over once, after every tab was filled
+    assert [url for url, _ in tabs] == [blocked, clear]
+    assert tabs[0][1]["first_name"] == "" and tabs[1][1]["first_name"] == "Ada"
+    assert not any(state["submitted"] or state["submitClicked"] for _, state in tabs)
+    out = "\n".join(said)
+    assert out.index("#1 Acme: filling (tab 1 of 2)") < out.index("Stopped: the page shows")
+    assert out.index("Stopped: the page shows") < out.index("#2 Beta: filling (tab 2 of 2)")
+    assert out.index("    Essays: x") < out.index("Filled 9 of 9 fields")
+    assert out.count("Close the browser") == 1 and out.rstrip().endswith("done.")
+
+
 def test_a_form_that_does_not_load_is_handed_over(packet, tmp_path):
     resume, letter = packet
+    plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)
     said: list[str] = []
     try:
-        result = fill.run(
-            "http://127.0.0.1:9/nothing-here",
-            fill.plan("greenhouse", FIELDS, ADA, resume, letter),
+        [result] = fill.run(
+            [fill.Tab("http://127.0.0.1:9/nothing-here", plan)],
             profile_dir=tmp_path / "p",
             headless=True,
             say=said.append,
-            hand_over=lambda page, context: None,
+            hand_over=lambda pages, context: None,
         )
     except fill.FillError as e:
         pytest.skip(str(e))
