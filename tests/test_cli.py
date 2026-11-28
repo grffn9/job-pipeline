@@ -1920,9 +1920,10 @@ PROFILE = "first_name: Ada\nlast_name: Lovelace\nemail: ada@example.com\n"
 
 @pytest.fixture
 def filling(applying, monkeypatch):
-    """applying, plus job #3 on Acme's Greenhouse board (gh:acme:77), applicant.yaml in the
-    project, a canned form for every board, and fill.run faked: it records each call and
-    returns ns.fill_result."""
+    """applying, plus jobs #3 and #4 on Acme's Greenhouse board (gh:acme:77, gh:acme:88),
+    applicant.yaml in the project, a canned form for every board, and fill.run faked: it
+    records each call (runs) and each tab (fills), and returns fill_results[url], else
+    fill_result, for each tab."""
     from job_pipeline import fill, posting
     from job_pipeline.forms import Field
 
@@ -1935,7 +1936,14 @@ def filling(applying, monkeypatch):
                     "https://acme/3",
                     source="greenhouse",
                     job_id="gh:acme:77",
-                )
+                ),
+                Job(
+                    "Acme",
+                    "Applied Scientist",
+                    "https://acme/4",
+                    source="greenhouse",
+                    job_id="gh:acme:88",
+                ),
             ],
             "2026-11-14",
         )
@@ -1954,11 +1962,17 @@ def filling(applying, monkeypatch):
         return applying.fields
 
     monkeypatch.setattr(posting, "form", fake_form)
-    applying.fills, applying.fill_result = [], fill.Result()
+    applying.fills, applying.fill_result, applying.fill_results = [], fill.Result(), {}
+    applying.runs = []
 
-    def fake_run(url, plan, **kw):
-        applying.fills.append(SimpleNamespace(url=url, plan=plan, **kw))
-        return applying.fill_result
+    def fake_run(tabs, **kw):
+        built = [b.row["id"] for b in applying.built]
+        applying.runs.append(SimpleNamespace(tabs=tabs, built=built, **kw))
+        results = []
+        for tab in tabs:
+            applying.fills.append(SimpleNamespace(url=tab.url, plan=tab.plan, tab=tab, **kw))
+            results.append(applying.fill_results.get(tab.url, applying.fill_result))
+        return results
 
     monkeypatch.setattr(fill, "run", fake_run)
     return applying
@@ -1988,8 +2002,9 @@ def test_apply_fill_fills_a_ready_jobs_form_from_its_packet(filling, capsys):
         "cover_letter": str(folder / "3_Acme_AIEngineer_Cover_Letter.docx"),
     }
     assert call.plan.left == [("Why Acme?", "yours to answer")]
-    out = capsys.readouterr().out
-    assert "#3 Acme — AI Engineer: filling https://job-boards.greenhouse.io/embed/" in out
+    assert call.tab.heading.startswith(
+        "  ↗ #3 Acme — AI Engineer: filling https://job-boards.greenhouse.io/embed/"
+    )
     with JobDB(filling.db) as db:
         assert db.get(3)["status"] == "ready"  # the person submits, then marks it applied
 
@@ -2059,16 +2074,86 @@ def test_apply_fill_needs_the_packets_resume(filling, capsys):
     assert "3_Acme_AIEngineer_Resume.docx isn't in its packet" in capsys.readouterr().out
 
 
+GH = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token="
+
+
+def test_apply_fill_fills_several_jobs_in_tabs_of_one_browser(filling, capsys):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+        db.mark_ready(4, "4_Acme_AppliedScientist")
+    packet_files("3_Acme_AIEngineer")
+    packet_files("4_Acme_AppliedScientist")
+    assert run_apply(filling, "4", "3", "--fill") == 0
+    [run] = filling.runs  # one browser for both
+    assert [t.url for t in run.tabs] == [GH + "88", GH + "77"]  # in the order given
+    assert run.tabs[0].heading.startswith("  ↗ #4 Acme — Applied Scientist: filling ")
+    assert run.tabs[1].heading.startswith("  ↗ #3 Acme — AI Engineer: filling ")
+
+
+def test_apply_top_fill_builds_every_new_job_before_the_browser_opens(filling):
+    packet_files("3_Acme_AIEngineer")  # what the (faked) builds would write
+    packet_files("4_Acme_AppliedScientist")
+    assert run_apply(filling, "--top", "4", "--company", "Acme", "--fill") == 1  # #1: no board
+    built = sorted(b.row["id"] for b in filling.built)
+    assert 3 in built and 4 in built
+    [run] = filling.runs
+    assert sorted(run.built) == built  # everything was built first
+    assert sorted(t.url for t in run.tabs) == [GH + "77", GH + "88"]
+
+
+def test_apply_fill_skips_a_failed_build_or_another_board_and_fills_the_rest(filling, capsys):
+    from job_pipeline import apply
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")  # make_db's job: no board id stored
+    packet_files("1_Acme_MLEngineer")
+    packet_files("4_Acme_AppliedScientist")  # what #4's (faked) build would write
+    filling.results[3] = apply.Outcome(3, "failed", "3_Acme_AIEngineer", "the agent broke")
+    assert run_apply(filling, "1", "3", "4", "--fill") == 1
+    [run] = filling.runs
+    assert [t.url for t in run.tabs] == [GH + "88"]
+    out = capsys.readouterr().out
+    assert "#1 Acme — ML Engineer: --fill works on Greenhouse" in out
+    assert "✗ #3 Acme — AI Engineer: the agent broke" in out
+
+
+def test_apply_fill_exits_1_when_one_tab_was_stopped(filling):
+    from job_pipeline import fill
+
+    for job_id, name in ((3, "3_Acme_AIEngineer"), (4, "4_Acme_AppliedScientist")):
+        with JobDB(filling.db) as db:
+            db.mark_ready(job_id, name)
+        packet_files(name)
+    filling.fill_results[GH + "77"] = fill.Result(stopped="a CAPTCHA")
+    assert run_apply(filling, "3", "4", "--fill") == 1
+    assert len(filling.fills) == 2  # the other tab was still filled
+
+
+def test_apply_fill_opens_no_browser_when_nothing_can_be_filled(filling):
+    from job_pipeline import apply
+
+    filling.results[3] = apply.Outcome(3, "failed", "3_Acme_AIEngineer", "the agent broke")
+    filling.results[4] = apply.Outcome(4, "failed", "4_Acme_AppliedScientist", "it broke")
+    assert run_apply(filling, "3", "4", "--fill") == 1
+    assert filling.runs == []
+
+
+def test_apply_fill_exits_1_when_a_job_is_skipped(filling, capsys):
+    with JobDB(filling.db) as db:
+        db.update(3, status="applied")
+    assert run_apply(filling, "3", "--fill") == 1
+    assert filling.runs == []
+    assert "status is applied" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     "argv",
     [
-        ["1", "2", "--fill"],
-        ["--top", "1", "--fill"],
         ["3", "--fill", "--open"],
         ["3", "--fill", "--dry-run"],
     ],
 )
-def test_apply_fill_takes_one_job_and_no_open_or_dry_run(filling, capsys, argv):
+def test_apply_fill_takes_no_open_or_dry_run(filling, capsys, argv):
     assert run_apply(filling, *argv) == 2
     assert "--fill" in capsys.readouterr().out
     assert filling.built == [] and filling.fills == []
@@ -2099,7 +2184,7 @@ def test_apply_fill_reports_a_browser_that_will_not_start(filling, monkeypatch, 
         db.mark_ready(3, "3_Acme_AIEngineer")
     packet_files("3_Acme_AIEngineer")
 
-    def no_browser(url, plan, **kw):
+    def no_browser(tabs, **kw):
         raise fill.FillError("couldn't start a browser (chrome: not found)")
 
     monkeypatch.setattr(fill, "run", no_browser)

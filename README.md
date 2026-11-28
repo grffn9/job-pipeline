@@ -165,6 +165,7 @@ uv run job-pipeline apply 12 15                # build application packets for j
 uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets would be built
 uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
+uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
@@ -810,7 +811,9 @@ an imported workbook) is skipped with a note, and just the folder opens.
 details and the packet, and stops before Submit. It works on Greenhouse, Lever, Ashby and
 Workable forms, the ones job-pipeline reads with each field's own key; for any other board use
 `--open`. Like `--open`, it builds a `new` job's packet first and fills a `ready` one straight
-away. One job per run.
+away. Several jobs (`apply 12 15 --fill`, `apply --top 3 --fill`) are built first, then each
+job's form opens in its own tab of one browser and is filled in turn; a job that fails to build
+or is on another board is reported and skipped.
 
 Setup, once: `uv sync --extra fill` (Playwright is an optional extra; with pip,
 `pip install 'job-pipeline[fill]'`). It uses Chrome, else Edge, else Playwright's own Chromium
@@ -869,9 +872,10 @@ What it never does:
 - Get past a CAPTCHA, bot check, sign-in, account creation or verification code. When one
   shows, before or during the fill, it stops there and hands the browser to you.
 
-Then it prints what it filled and what's left and waits until you close the browser. Record the
-application with `update <id> --status applied`. It exits 0 when every field it planned was
-tried, 1 when the page stopped it or the board can't be filled, and 2 on a setup problem (no
+Then it prints what it filled and what's left on each form and waits, once, until you close the
+browser. A blocker on one tab stops only that tab. Record each application with
+`update <id> --status applied`. It exits 0 when every job's form was filled without a blocker,
+1 when a page stopped one or a job couldn't be built or filled, and 2 on a setup problem (no
 profile, Playwright or browser).
 
 ### Browser agent fill (apply --agent-fill)

@@ -961,11 +961,12 @@ def cmd_apply(args) -> int:
 
 
 def _fill_problem(args) -> str:
-    """Why these apply arguments can't fill, or "": it fills one job's form in one browser."""
+    """Why these apply arguments can't fill, or "": --fill fills every picked job's form in
+    tabs of one browser, --agent-fill one job's form."""
     if getattr(args, "fill", False) and getattr(args, "agent_fill", False):
         return "use --fill or --agent-fill, not both"
     flag = "--agent-fill" if getattr(args, "agent_fill", False) else "--fill"
-    if args.top is not None or len(set(args.ids)) != 1:
+    if flag == "--agent-fill" and (args.top is not None or len(set(args.ids)) != 1):
         return f"{flag} fills one job's form: give one job id, e.g. `apply 12 {flag}`"
     if args.open:
         return f"{flag} opens the job's form itself: use {flag} or --open, not both"
@@ -1139,10 +1140,23 @@ def _run_plan(
     reporter = setup["opts"].progress or progress.Progress()
     counts: Counter[str] = Counter()
     filled = 0  # the fill's exit code
+    is_fill = person is not None and getattr(args, "fill", False)
+    tabs: list[fill.Tab] = []  # --fill: every form, filled in one browser once all are built
+    unfilled = 0  # --fill: jobs skipped, failed or not fillable
+
+    def to_fill(row: dict, folder: Path, entry: dict | None) -> None:
+        nonlocal unfilled
+        assert person is not None  # is_fill
+        if tab := _fill_tab(row, folder, entry, person):
+            tabs.append(tab)
+        else:
+            unfilled += 1
+
     for row, action, why in plan:
         entry = posting.lookup(sources, row["company"])
         if action == "skip":
             counts["skipped"] += 1
+            unfilled += 1
             reporter.finished(row["id"], "skipped", why)
             _print(f"  - {_label(row)}: {why}")
             continue
@@ -1151,8 +1165,8 @@ def _run_plan(
             _print(f"  ↗ {_label(row)}: opened {apply.packet_for(row)}")
             _open_packet(row, applications / apply.packet_for(row))
             continue
-        if action == "fill" and person is not None:
-            filled = _fill(row, applications / apply.packet_for(row), entry, person)
+        if action == "fill" and is_fill:
+            to_fill(row, applications / apply.packet_for(row), entry)
             continue
         if action == "agent_fill" and person is not None:
             filled = _agent_fill(
@@ -1168,13 +1182,18 @@ def _run_plan(
             break
         if out.status == "built" and args.open:
             _open_packet(row, applications / out.packet)
-        if out.status == "built" and person is not None:
-            if getattr(args, "agent_fill", False):
-                filled = _agent_fill(
-                    db, row, applications / out.packet, entry, person, setup["opts"].agent
-                )
-            else:
-                filled = _fill(row, applications / out.packet, entry, person)
+        if out.status == "built" and is_fill:
+            to_fill(row, applications / out.packet, entry)
+        elif out.status == "built" and person is not None:  # --agent-fill
+            filled = _agent_fill(
+                db, row, applications / out.packet, entry, person, setup["opts"].agent
+            )
+        elif is_fill:
+            unfilled += 1
+    if tabs:
+        filled = _fill(tabs)
+    if is_fill and unfilled and not filled:
+        filled = 1
     opened = f", {counts['opened']} opened" if counts["opened"] else ""
     _print(
         f"Done: {counts['built']} built, {counts['failed']} failed, {counts['skipped']} skipped"
@@ -1184,10 +1203,11 @@ def _run_plan(
     return 1 if counts["failed"] else filled
 
 
-def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applicant) -> int:
-    """Fill the job's hosted form from its packet in a browser and hand it over: 0 when every
-    planned step ran, 1 when the page stopped it or the job can't be filled, 2 when no browser
-    starts."""
+def _fill_tab(
+    row: dict, folder: Path, entry: dict | None, person: applicant.Applicant
+) -> fill.Tab | None:
+    """The job's hosted form and what to fill into it from its packet, or None (said why) when
+    it can't be filled: another board, or no resume in the packet."""
     label = _label(row)
     b = posting.board(row, entry)
     if b is None or b.source.apply_page is None:
@@ -1196,26 +1216,31 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
             f"  - {label}: --fill works on Greenhouse, Lever, Ashby and Workable forms, and "
             f"this job is on {on}: use --open to open its apply page"
         )
-        return 1
+        return None
     resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
-        return 1
+        return None
     letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
     plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
     url = b.source.apply_page(b.params, b.job.job_id)
-    _print(f"  ↗ {label}: filling {url} in a browser")
+    notes = []
     if fields is None:
-        _print(
+        notes.append(
             "    The form couldn't be read first, so only the board's standard fields are tried."
         )
     if (folder / apply.ANSWERS).is_file():
-        _print(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+        notes.append(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+    return fill.Tab(url, plan, f"  ↗ {label}: filling {url} in a browser", tuple(notes))
+
+
+def _fill(tabs: list[fill.Tab]) -> int:
+    """Fill each tab's form in its own tab of one browser and hand it over: 0 when every
+    planned step ran on every form, 1 when a page stopped one, 2 when no browser starts."""
     try:
-        result = fill.run(
-            url,
-            plan,
+        results = fill.run(
+            tabs,
             profile_dir=fill.profile_dir(ROOT),
             channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
             say=_print,
@@ -1223,7 +1248,7 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
     except fill.FillError as e:
         _print(f"error: {e}")
         return 2
-    return 1 if result.stopped else 0
+    return 1 if any(r.stopped for r in results) else 0
 
 
 def _agent_fill(
@@ -2331,8 +2356,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument(
         "--fill",
         action="store_true",
-        help="then fill one job's Greenhouse, Lever, Ashby or Workable form in a browser from "
-        "applicant.yaml and the packet, stopping before Submit (needs the fill extra)",
+        help="then fill each job's Greenhouse, Lever, Ashby or Workable form, in its own tab of "
+        "one browser, from applicant.yaml and the packet, stopping before Submit (needs the "
+        "fill extra)",
     )
     a.add_argument(
         "--agent-fill",
