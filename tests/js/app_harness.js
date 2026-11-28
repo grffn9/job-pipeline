@@ -48,14 +48,15 @@
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
 // review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
-// Undo last change, {add: piece, details} picks that piece under Found another application
-// requirement?, types details (keep: true leaves the box as it is) and asks the AI to write
-// it, "check-form" presses Check the form again, {pickAdd: piece} only picks that piece and
-// {type: element id, text} types text into that box
-// (`reviewAdd` in the output: whether that section shows, its pieces, its details box's label
-// and whether its button is disabled, the pieces marked as the form asking for them, the
-// picked piece, the details box's text, what the form check found and the check button's
-// text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
+// Undo last change, "remove" presses the button that removes a piece added from the review
+// (`reviewRemove` in the output: whether it is shown and disabled, and its text),
+// {add: piece, details} picks that piece under Found another application requirement?, types
+// details (keep: true leaves the box as it is) and asks the AI to write it, "check-form"
+// presses Check the form again, {pickAdd: piece} only picks that piece and {type: element id,
+// text} types text into that box (`reviewAdd` in the output: whether that section shows, its
+// pieces, its details box's label and whether its button is disabled, the pieces marked as the
+// form asking for them, the picked piece, the details box's text, what the form check found and
+// the check button's text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
@@ -419,6 +420,9 @@ async function main() {
       const select = node("review-add-piece");
       select.value = action.pickAdd;
       select.fire("change");
+    } else if (action === "remove") {
+      node("review-remove").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.add !== undefined) {
       const select = node("review-add-piece");
       select.value = action.add;
@@ -665,6 +669,11 @@ async function main() {
         disabled: Boolean(node("review-with-pdfs").disabled),
       },
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
+      reviewRemove: {
+        shown: !node("review-remove").hidden,
+        disabled: Boolean(node("review-remove").disabled),
+        text: node("review-remove").textContent,
+      },
       reviewAdd: {
         shown: !node("review-add").hidden,
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),

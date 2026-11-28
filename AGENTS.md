@@ -33,7 +33,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
-  `/api/jobs/unmark` removes fields from `edited` so future scans can update them again;
+  `/api/jobs/unmark` / `update --unmark` removes fields from `edited` so future scans can update them again;
   `JobDB.remove` marks a job
   `removed` instead of deleting it, so `JobDB.add` leaves it out when a scan finds it again, and
   a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
@@ -104,7 +104,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
   built packet as asked, keeping the version it replaced in `old-revisions/` for `apply.undo`,
   the review's Undo last change, and `apply.add` (`revise --add`) writes a piece the packet lacks
-  that the person found the form asks for, the review's Found another application requirement?, whose Check the form again re-reads the form from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  that the person found the form asks for, the review's Found another application requirement?,
+  or for a packet with answers.md drafts more essay questions after the ones there (kept for
+  undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
+  `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
