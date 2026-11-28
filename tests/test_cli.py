@@ -2463,3 +2463,45 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
     assert "0 new jobs, 1 removed job left out" in out
     with JobDB(db_path) as db:
         assert all(r["company"] != "Acme" for r in db.list())
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    """A prompt library holding exact copies of every bundled prompt (none adapted)."""
+    from job_pipeline import prompts
+
+    folder = tmp_path / "library"
+    folder.mkdir()
+    for prompt in prompts.bundled_prompts().values():
+        (folder / prompt.path.name).write_bytes(prompt.path.read_bytes())
+    monkeypatch.setattr(prompts, "ADAPTED", {})
+    return folder
+
+
+def test_check_prompts_needs_a_prompts_folder(capsys):
+    assert cli.main(["check-prompts"]) == 2
+    assert (
+        "no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)" in capsys.readouterr().out
+    )
+
+
+def test_check_prompts_passes_when_every_copy_matches(library, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_PIPELINE_PROMPTS_DIR", str(library))
+    assert cli.main(["check-prompts"]) == 0
+    out = capsys.readouterr().out
+    assert "  same            profile-resume" in out
+    assert f"5 bundled prompts against {library}: 5 the same, 0 out of step" in out
+
+
+def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
+    edited = library / "resume-bullets.md"
+    edited.write_text(edited.read_text(encoding="utf-8") + "\nOne more rule.\n", "utf-8")
+    assert cli.main(["check-prompts", "--prompts-dir", str(library)]) == 1
+    out = capsys.readouterr().out
+    assert "  differs         resume-bullets: " in out and str(edited) in out
+    assert "+One more rule." not in out  # the diff only on request
+    assert "4 the same, 1 out of step" in out
+    assert cli.main(["check-prompts", "--prompts-dir", str(library), "--diff"]) == 1
+    assert "+One more rule." in capsys.readouterr().out
+    assert cli.main(["check-prompts", "--prompts-dir", str(tmp_path / "nope")]) == 2
+    assert "doesn't exist" in capsys.readouterr().out

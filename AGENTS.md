@@ -110,7 +110,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
   `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
   from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
-  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
+  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
+  against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
   and `manual.rate_mission`, its fit with prefs `mission`; the ui's Add job rates its jobs
@@ -135,6 +136,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Never touch the user's real job database or workbook from tests; tests build their own in
   `tmp_path`.
 - Verify any new `sources.yaml` mapping with `uv run job-pipeline probe` before committing it.
+- Update the bundled prompts in `src/job_pipeline/prompt_files/` alongside the prompt library:
+  most are exact copies, and `cover-letter` and `tailor-resume` are adaptations whose library
+  file's digest is recorded in `prompts.ADAPTED`. When a library prompt changes, update or re-port
+  the bundled one in the same change, then run `uv run job-pipeline check-prompts` (or
+  `JOB_PIPELINE_PROMPTS_DIR=<library> uv run pytest tests/test_prompts.py`) to confirm they match.
 
 ## Auth and deployment
 

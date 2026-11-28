@@ -343,6 +343,32 @@ def cmd_check(args) -> int:
     return 1 if bad else 0
 
 
+def cmd_check_prompts(args) -> int:
+    """Compare each bundled prompt with the same-named one in your prompts folder, so the
+    bundled fallbacks don't fall out of step with your prompt library (or the reverse)."""
+    folder = Path(args.prompts_dir).expanduser() if args.prompts_dir else prompts.prompts_dir(ROOT)
+    if folder is None:
+        _print("error: no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)")
+        return 2
+    try:
+        results = prompts.compare_bundled(folder)
+    except prompts.PromptError as e:
+        _print(f"error: {e}")
+        return 2
+    for r in results:
+        _print(f"  {r.state:<15} {r.name}" + (f": {r.detail}" if r.detail else ""))
+        if args.diff and r.state == "differs":
+            _print(prompts.bundled_diff(r).rstrip("\n"))
+    same = sum(r.state == "same" for r in results)
+    adapted = sum(r.state == "adapted" for r in results)
+    bad = sum(not r.ok for r in results)
+    counts = [f"{same} the same"] + ([f"{adapted} adapted"] if adapted else [])
+    _print(
+        f"{len(results)} bundled prompts against {folder}: {', '.join(counts)}, {bad} out of step"
+    )
+    return 1 if bad else 0
+
+
 def find_root(start: Path) -> Path:
     """The job-pipeline project folder at or above start (where .env, jobs.db and runs/ live);
     start itself when it isn't inside one."""
@@ -2322,6 +2348,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
     c.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     c.set_defaults(func=cmd_check)
+
+    cp = sub.add_parser(
+        "check-prompts",
+        help="check the bundled prompts match your prompt library's copies",
+        description="Compare each prompt shipped with job-pipeline with the same-named one in "
+        "your prompts folder: copies must match, and an adapted prompt's library file must be "
+        "unchanged since it was ported. Changes nothing.",
+    )
+    cp.add_argument(
+        "--prompts-dir",
+        help="your prompts folder (default: JOB_PIPELINE_PROMPTS_DIR, else PROMPTS_DIR)",
+    )
+    cp.add_argument("--diff", action="store_true", help="show how each differing copy differs")
+    cp.set_defaults(func=cmd_check_prompts)
     return p
 
 

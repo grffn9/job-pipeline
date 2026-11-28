@@ -694,7 +694,11 @@ one of the prompts, or no folder at all, falls back to the generic one shipped w
 and the run says which file it used. A prompt can name others it draws on in its frontmatter
 (`uses:`, each with the arguments to fill it in with, as `tailor-resume` and `profile-resume` use `resume-bullets` for each entry's bullets):
 the agent can't reach a prompt library, so each is found the same way and added after the
-prompt, and the prompt it is added to wins where the two differ. Both prompts and the agent's CLI are checked before any
+prompt, and the prompt it is added to wins where the two differ. `uv run job-pipeline
+check-prompts` compares each bundled prompt with the same-named one in your prompts folder (or
+`--prompts-dir`) and lists which differ (`--diff` shows how): most are copies of the prompt
+library's and must match, while `cover-letter` and `tailor-resume` are adapted to job-pipeline,
+so for those it checks the library's file is unchanged since the adaptation was ported. Both prompts and the agent's CLI are checked before any
 posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
 when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
 experiences or an uploaded resume, its uploads and answers are used instead (see the setup
