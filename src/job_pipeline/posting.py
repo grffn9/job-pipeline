@@ -108,6 +108,15 @@ def form(b: Board) -> list[forms.Field] | None:
     return _form(b.source, b.job, b.params)
 
 
+def apply_url(row: dict, entry: dict | None) -> str:
+    """Where row's application form is (a decoded DB row): its board's hosted form page when
+    the board has one, else the job's own link; "" when there is neither."""
+    b = board(row, entry)
+    if b is not None and b.source.apply_page:
+        return b.source.apply_page(b.params, b.job.job_id)
+    return str(row.get("url") or "")
+
+
 def read_form(row: dict, entry: dict | None) -> list[forms.Field] | None:
     """row's application form (a decoded DB row) read again from its board, as read() finds
     the board, and nothing else: no posting text and no page. None when it can't be read."""
