@@ -79,7 +79,7 @@ The same steps work on Windows, macOS and Linux.
      terminal to sign in.
 
    `apply` and `apply --agent-fill` run an agent, so they need Claude Code (or, experimentally
-   for `apply`, Copilot) whatever keys are set. `uv run job-pipeline models` lists which models
+   for `apply`, Copilot, which runs without an OS sandbox) whatever keys are set. `uv run job-pipeline models` lists which models
    can run here and why the others can't. With none at all, scan with `--llm none` (regex only).
 5. **PDF export,** for `apply`'s one-page check, which job-pipeline runs itself: LibreOffice
    (`soffice`) anywhere, or Microsoft Word on Windows. Without either the check is skipped, and
@@ -750,6 +750,21 @@ limits back it up:
   the one-page check runs outside the agent.
   `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
   `--interactive` sessions (you approve what runs) or for Copilot.
+
+**Copilot runs without an OS sandbox, on every platform.** Its file and shell rules and the
+environment allowlist are all that confine it: no web tool, a shell limited to the same command
+names, and only its GitHub token. Copilot's shell rules match a command's first word, so its
+`uv` rule allows any `uv` command, and a `uv run` script can read any file you can (the
+profiles folder, other packets, `~/.ssh`) and reach any site. That is why it stays experimental:
+build with Copilot only from postings you trust, or use claude. Its confinement hasn't been
+checked yet by the live spikes in
+[tests/test_live_agent_confinement.py](tests/test_live_agent_confinement.py), which start
+claude or copilot just as `apply` does and try reading a private file and fetching a URL every
+way they can:
+
+```bash
+JOB_PIPELINE_LIVE_AGENT=1 uv run python -m pytest tests/test_live_agent_confinement.py -s -k copilot
+```
 
 Review each packet before you send it. Word's PDF export can hang when run unattended: the
 check gives up after 2 minutes and ends the hidden Word it started (a Word you already had open
