@@ -706,8 +706,9 @@ def launch(
 
 class Runs:
     """The apply runs an account's page started, oldest first: packet builds, revisions of a
-    packet's documents, and browser reads of a job's application form (`read-form`). They run one at a time in the order asked, as `job-pipeline apply`
-    builds packets: each takes minutes and its own agent session. With slots, a run also
+    packet's documents, and browser reads of a job's application form (`read-form`). They
+    run one at a time in the order asked, as `job-pipeline apply` builds packets: each takes
+    minutes and its own agent session. With slots, a run also
     waits, queued, for one of the server's slots, and gives it back while it waits for the
     person's answers (_Lent); with usage, each run's start and end are recorded and its daily
     cap on packets is kept.
@@ -741,8 +742,9 @@ class Runs:
 
     def submit(self, ids: list[int], args: list[str], what: str = "apply") -> dict:
         """Queue one run of `job-pipeline <args>` for these job ids: what is "apply" (a packet
-        build, which counts toward the daily cap), "revise" or "form" (a browser read). Conflict when one of them is
-        queued or building already; OverLimit when they would pass the account's daily cap."""
+        build, which counts toward the daily cap), "revise" or "form" (a browser read).
+        Conflict when one of them is queued or building already; OverLimit when they would
+        pass the account's daily cap."""
         if what not in RUN_KINDS:
             raise ValueError(f"unknown run kind {what!r}")
         with self._lock:
