@@ -1223,6 +1223,134 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
     return out
 
 
+def _open_in_word(folder: Path, file: str) -> bool:
+    """Whether Word holds file open: it keeps a "~$" lock file beside it, named after the file
+    with up to its first two characters replaced."""
+    return any((folder / f"~${file[cut:]}").exists() for cut in range(3))
+
+
+def rename_documents(row: dict, *, applications: Path, person: str) -> Outcome:
+    """Name the resume and cover letter of a job's packet, built before the applicant's name
+    was known ("<packet>_Resume.docx"), after person ("Jane_Doe_Resume.docx", as a build now
+    names them) without running the agent: the versions revisions kept in REVISIONS, CHECKED's
+    entries and notes.md's mentions are renamed too, so undo and --essays-only keep working.
+    Outcome "renamed" (files: the new names), "unchanged" when they already have them, or
+    "failed" with why, the packet then as it was: a document open in Word or a name another
+    file already has; "skipped" with why while another run works on the packet."""
+    out = Outcome(row["id"], "failed")
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to rename documents in"
+        return out
+    out.packet = folder.name
+    stem = file_stem(person)
+    if not stem:
+        out.message = "there's no applicant name to name the documents after"
+        return out
+    names = [
+        (old, new)
+        for piece in ONE_PAGE_KINDS
+        if (old := piece_file(folder, piece)) != (new := f"{stem}{_PIECE_SUFFIX[piece]}")
+        and (folder / old).is_file()
+    ]
+    if not names:
+        out.status = "unchanged"
+        return out
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.status, out.message = "skipped", why
+        return out
+    try:
+        moves = _renames(folder, names)  # raises _Failed, with why, before anything moves
+        texts = _renamed_texts(folder, names)
+        done: list[tuple[Path, Path]] = []
+        try:
+            for source, target in moves:
+                try:
+                    os.replace(source, target)
+                except OSError as e:
+                    raise _Failed(f"couldn't rename {source.name} (is it open in Word?)") from e
+                done.append((source, target))
+            for path, (_, new) in texts.items():
+                path.write_bytes(new)
+        except (_Failed, OSError) as e:
+            for path, (old, _) in texts.items():
+                try:
+                    path.write_bytes(old)
+                except OSError:
+                    pass
+            for source, target in reversed(done):
+                try:
+                    os.replace(target, source)
+                except OSError:
+                    pass
+            if isinstance(e, _Failed):
+                raise
+            raise _Failed(f"couldn't update {e.filename or 'the packet'}: {e}") from e
+    except (_Failed, OSError) as e:  # OSError: the packet folder didn't read
+        out.message = str(e)
+        return out
+    finally:
+        lock.unlink(missing_ok=True)
+    out.status, out.files = "renamed", [new for _, new in names]
+    return out
+
+
+def _renames(folder: Path, names: list[tuple[str, str]]) -> list[tuple[Path, Path]]:
+    """Every (source, target) renaming names (old, new) in folder takes: the documents and the
+    versions REVISIONS keeps of them. Raises _Failed, with why, when a document is open in
+    Word or a target name is already taken."""
+    moves = []
+    for old, new in names:
+        if _open_in_word(folder, old):
+            raise _Failed(f"couldn't rename {old}: it's open in Word (close it and try again)")
+        moves.append((folder / old, folder / new))
+        moves += [
+            (p, p.with_name(f"{n}-{new}")) for n, p in _versions(folder) if p.name == f"{n}-{old}"
+        ]
+    for source, target in moves:
+        if target.exists() and not (source.exists() and os.path.samefile(source, target)):
+            where = target.relative_to(folder).as_posix()
+            raise _Failed(f"couldn't rename {source.name}: the packet already has a {where}")
+    return moves
+
+
+def _renamed_texts(folder: Path, names: list[tuple[str, str]]) -> dict[Path, tuple[bytes, bytes]]:
+    """CHECKED and notes.md as they are now and with the old names replaced by the new, for
+    those that mention one, as bytes so putting one back leaves it exactly as it was."""
+    texts = {}
+    for path in (folder / CHECKED, folder / NOTES):
+        try:
+            data = path.read_bytes()
+            text = data.decode("utf-8")
+        except (OSError, ValueError):  # none, or unreadable: nothing in it to rename
+            continue
+        if path.name == CHECKED:
+            new = _renamed_record(text, dict(names))
+        else:
+            new = text
+            for old, name in names:
+                new = new.replace(old, name)
+        if new != text:
+            texts[path] = (data, new.encode("utf-8"))
+    return texts
+
+
+def _renamed_record(text: str, names: dict[str, str]) -> str:
+    """CHECKED's text with each document entry's file renamed by names; as it was when it
+    doesn't read as a record."""
+    try:
+        record = json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    items = record.get("documents") if isinstance(record, dict) else None
+    changed = False
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("file"), str) and item["file"] in names:
+            item["file"], changed = names[item["file"]], True
+    return json.dumps(record, indent=2) + "\n" if changed else text
+
+
 # The Revisions lines add and remove write for a whole piece ("- 2026-11-21 added the cover
 # letter: ..."); "added 2 more questions to the essay answers" is not one.
 _ADDED_RE = re.compile(
