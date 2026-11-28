@@ -90,12 +90,13 @@ def _dry_run_line(job, prefs: Prefs) -> str:
 
 
 def _survey_target(folder: str | None):
-    """The job titles and level a --survey folder's answers ask for; None without --survey or
-    before any title is answered (the scan then looks for the AI/ML roles)."""
+    """The job titles (with the variants an AI drafted for them) and level a --survey folder's
+    answers ask for; None without --survey or before any title is answered (the scan then
+    looks for the AI/ML roles)."""
     if not folder:
         return None
     store = onboarding.Onboarding(Path(folder))
-    target = onboarding.target_for_answers(store.answers())
+    target = onboarding.target_for_answers(store.answers(), store.title_variants())
     if target is None:
         _print(f"No job titles in the setup survey at {folder} yet: scanning for AI/ML roles.")
     return target
@@ -1823,7 +1824,7 @@ def _ui_workspace(
         backend = own_ai()
         if backend is None and ai:
             backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger())
-        target = onboarding.target_for_answers(answers)
+        target = onboarding.target_for_answers(answers, store.title_variants())
         return scan_company(company, backend, prefs, target=target)
 
     def save(matches: list) -> None:
@@ -1928,7 +1929,8 @@ def cmd_ui(args) -> int:
         _print(f"error: {e}")
         return 2
     # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers and finding job boards may browse; job titles need no web. Each goes to
+    # commute tiers and finding job boards may browse; job titles and their variants need no
+    # web. Each goes to
     # the best model here, or to the account's own AI (own_ai) when it has its own key.
     chain = router.Router.load(ledger=_ai_ledger())
     settings = boards.board_settings()
@@ -1962,6 +1964,7 @@ def cmd_ui(args) -> int:
         suggest=suggest,
         suggest_titles=lambda fields, own_ai=None: llm.suggest_titles(fields, own_ai or chain),
         draft_commute=lambda home, own_ai=None: llm.draft_commute(home, own_ai or chain),
+        draft_variants=lambda titles, own_ai=None: llm.title_variants(titles, own_ai or chain),
         rate_mission=lambda jobs, causes, own_ai=None: llm.rate_mission(
             jobs, causes, own_ai or chain
         ),

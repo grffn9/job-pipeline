@@ -96,13 +96,28 @@ def _words(text: str) -> set[str]:
     return out
 
 
+def is_variant(variant: str, title: str) -> bool:
+    """Whether variant is another way of writing title that a scan may also match: other words
+    (not the same words, nor only some of them, which is a broader role), and no level the
+    title doesn't name ("Sr. Accountant" for "Accountant"). "Staff" counts as a title, not a
+    level: "Staff Accountant" is an entry role."""
+    want, words = _words(title), _words(variant)
+    if not words or words == want or words < want:
+        return False
+    if excluded_level(title):
+        return True  # the title names its level itself
+    return not excluded_level(re.sub(r"\bstaff\b", " ", variant, flags=re.I), within=title)
+
+
 @dataclass(frozen=True)
 class Target:
-    """The roles a person's setup survey asks for: job titles in their order, and a LEVELS
-    value ("" when unanswered: today's entry and mid level)."""
+    """The roles a person's setup survey asks for: job titles in their order, a LEVELS value
+    ("" when unanswered: today's entry and mid level), and the other ways each title is
+    written (variants: (title, (variant, ...)) pairs an AI drafted, none until then)."""
 
     titles: tuple[str, ...]
     level: str = ""
+    variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def ai(self) -> bool:
@@ -113,20 +128,38 @@ class Target:
     def accepted_levels(self) -> tuple[str, ...]:
         return ACCEPTED_LEVELS.get(self.level, ACCEPTED_LEVELS[""])
 
-    def title_match(self, title: str) -> str | None:
-        """The first survey title whose every word is in this posting title, in any order."""
+    def _variants(self, title: str) -> tuple[str, ...]:
+        return next((vs for t, vs in self.variants if t.lower() == title.lower()), ())
+
+    def matched(self, title: str) -> tuple[str, str] | None:
+        """(survey title, the words it matched by) for the first survey title whose every
+        word, or every word of one of its variants, is in this posting title, in any order.
+        Of those, the form with the most words ("Staff Accountant" over "Accountant"), whose
+        words never count as a level."""
         have = _words(title)
         for t in self.titles:
-            want = _words(t)
-            if want and want <= have:
-                return t
+            forms = [w for w in (t, *self._variants(t)) if (want := _words(w)) and want <= have]
+            if forms:
+                written = max(forms, key=lambda w: len(_words(w)))
+                return t, t if written == t else f"{t} {written}"
         return None
+
+    def title_match(self, title: str) -> str | None:
+        """The survey title this posting title matches (see matched), or None."""
+        hit = self.matched(title)
+        return hit[0] if hit else None
+
+    def within(self, title: str) -> str:
+        """The words of the survey title (and variant) this posting matched, which never count
+        as a level (see excluded_level); "" when it matches none."""
+        hit = self.matched(title)
+        return hit[1] if hit else ""
 
     def screen(self, title: str, ai_native: bool = False) -> bool:
         """The title prefilter for this target (see prefilter)."""
-        hit = self.title_match(title)
+        hit = self.matched(title)
         if hit:
-            return not excluded_level(title, self.level, hit)
+            return not excluded_level(title, self.level, hit[1])
         return self.ai and _ai_title(title, ai_native) and not excluded_level(title, self.level)
 
     def rule_match(self, title: str) -> tuple[str, str] | None:
@@ -140,10 +173,14 @@ class Target:
         return (category, "intern" if intern else "unknown") if category else None
 
     def queries(self, broad: list[str]) -> list[str]:
-        """Keyword searches for a board too large to list: the titles, plus the broad AI
-        searches (broad) for an AI target, each once, at most QUERY_LIMIT."""
+        """Keyword searches for a board too large to list: the titles, the broad AI searches
+        (broad) for an AI target, then the variants (each title's first, then each one's
+        second...), each once, at most QUERY_LIMIT."""
         out: dict[str, str] = {}
-        for q in [*self.titles, *(broad if self.ai else [])]:
+        drafted = [self._variants(t) for t in self.titles]
+        rounds = [vs[n] for n in range(max(map(len, drafted), default=0)) for vs in drafted
+                  if n < len(vs)]  # fmt: skip
+        for q in [*self.titles, *(broad if self.ai else []), *rounds]:
             out.setdefault(q.strip().lower(), q.strip())
         return [q for k, q in out.items() if k][:QUERY_LIMIT]
 

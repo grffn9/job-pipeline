@@ -388,6 +388,18 @@ def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
     assert scanner.targets == [None, None]  # no survey: the AI/ML roles
 
 
+def test_scan_also_looks_for_the_drafted_variants_of_the_surveys_titles(project, scanner):
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Machine Learning Engineer"])
+    store.save_title_variants({"Machine Learning Engineer": ["ML Engineer"]})
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    want = Target(
+        ("Machine Learning Engineer",), "", (("Machine Learning Engineer", ("ML Engineer",)),)
+    )
+    assert scanner.targets == [want] * 2
+
+
 def test_survey_scan_summary_names_the_surveys_first_title_not_fde(project, scanner, capsys):
     scanner.matches["Acme"] = [
         Job("Acme", "Financial Analyst", "https://acme/1", category="Financial Analyst"),

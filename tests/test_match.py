@@ -1,9 +1,11 @@
 import pytest
 
 from job_pipeline.match import (
+    QUERY_LIMIT,
     Target,
     clearance_snippets,
     clearance_status,
+    is_variant,
     prefilter,
     rule_category,
     rule_deadline,
@@ -517,3 +519,76 @@ def test_survey_titles_are_the_searches_for_large_boards():
     assert FINANCE.queries(broad) == ["Financial Analyst", "FP&A Analyst"]
     ai = Target(("Machine Learning Engineer",), "entry")
     assert ai.queries(broad) == ["Machine Learning Engineer", "LLM"]  # each search once
+
+
+# --- the other ways a survey title is written (Target.variants, drafted by an AI) ---
+
+VARIED = Target(
+    ("FP&A Analyst", "Machine Learning Engineer", "Accountant"),
+    "entry",
+    variants=(
+        ("FP&A Analyst", ("Financial Planning & Analysis Analyst", "Financial Planning Analyst")),
+        ("Machine Learning Engineer", ("ML Engineer",)),
+        ("Accountant", ("Staff Accountant",)),
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "title, survey_title",
+    [
+        ("Analyst, Financial Planning & Analysis", "FP&A Analyst"),
+        ("ML Engineer II", "Machine Learning Engineer"),
+        ("Staff Accountant", "Accountant"),  # "Staff" is the variant's word, not a level
+    ],
+)
+def test_a_variant_title_passes_and_is_named_by_the_survey_title(title, survey_title):
+    assert prefilter(job(title), target=VARIED)
+    assert VARIED.title_match(title) == survey_title
+    assert VARIED.rule_match(title) == (survey_title, "unknown")
+
+
+def test_a_variant_still_keeps_to_the_survey_level():
+    assert not prefilter(job("Senior ML Engineer"), target=VARIED)
+    assert not prefilter(job("Sr. Staff Accountant"), target=VARIED)
+    assert prefilter(
+        job("Senior ML Engineer"), target=Target(VARIED.titles, "senior", VARIED.variants)
+    )
+
+
+@pytest.mark.parametrize(
+    "variant, title, kept",
+    [
+        ("ML Engineer", "Machine Learning Engineer", True),
+        ("Staff Accountant", "Accountant", True),  # a title convention, not a level
+        ("Sr. Accountant", "Accountant", False),  # adds a level the title doesn't have
+        ("Accounting Intern", "Accountant", False),
+        ("Sr. Financial Analyst", "Senior Financial Analyst", True),  # the title's own level
+        ("Engineer", "Machine Learning Engineer", False),  # broader than the title
+        ("Engineer, Machine Learning", "Machine Learning Engineer", False),  # the same words
+    ],
+)
+def test_a_variant_must_name_the_same_role_at_the_same_level(variant, title, kept):
+    assert is_variant(variant, title) is kept
+
+
+def test_without_variants_matching_is_as_it_was():
+    plain = Target(VARIED.titles, "entry")
+    assert not prefilter(job("Analyst, Financial Planning & Analysis"), target=plain)
+    assert not prefilter(job("Staff Accountant"), target=plain)  # "Staff" is a senior word
+
+
+def test_large_boards_search_the_titles_first_then_the_variants_within_the_limit():
+    broad = ["LLM"]
+    assert VARIED.queries(broad) == [
+        "FP&A Analyst", "Machine Learning Engineer", "Accountant", "LLM",
+        "Financial Planning & Analysis Analyst", "ML Engineer", "Staff Accountant",
+        "Financial Planning Analyst",
+    ]  # fmt: skip
+    many = Target(
+        tuple(f"Role {n}" for n in range(10)),
+        variants=tuple((f"Role {n}", tuple(f"Role {n} v{k}" for k in range(5))) for n in range(10)),
+    )
+    searched = many.queries([])
+    assert len(searched) == QUERY_LIMIT and searched[:10] == list(many.titles)
+    assert searched[10:20] == [f"Role {n} v0" for n in range(10)]  # each title's first variant

@@ -1111,6 +1111,27 @@ def test_a_large_board_is_searched_for_the_survey_titles(monkeypatch):
     assert asked[1] == scan.SEARCH_QUERIES
 
 
+def test_a_large_board_is_searched_for_the_titles_variants_and_a_variant_posting_is_kept(
+    monkeypatch,
+):
+    asked = []
+
+    def fetch(params, queries):
+        asked.append(list(queries))
+        return [Job("", "Analyst, Financial Planning & Analysis", "https://acme.example/1")]
+
+    src = Source("fake", fetch, ("board",), searchable=True)
+    monkeypatch.setattr(scan, "registry", lambda: {"fake": src})
+    target = match.Target(
+        ("FP&A Analyst",), "mid", (("FP&A Analyst", ("Financial Planning & Analysis Analyst",)),)
+    )
+    res = scan.scan_company(ACME, None, target=target)
+    assert asked == [["FP&A Analyst", "Financial Planning & Analysis Analyst"]]
+    assert [(j.title, j.category) for j in res.matches] == [
+        ("Analyst, Financial Planning & Analysis", "FP&A Analyst")
+    ]
+
+
 def test_a_careers_site_scan_looks_for_the_survey_titles_at_its_level(monkeypatch):
     found = [{"title": "Senior Budget Analyst", "url": "https://acme.example/1"},
              {"title": "Budget Analyst", "url": "https://acme.example/2"}]  # fmt: skip

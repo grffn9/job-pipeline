@@ -1549,11 +1549,14 @@ class App:
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
+    # Other ways each survey job title is written: (titles) -> {title: [variants]}.
+    draft_variants: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Each job's fit with the causes (prefs mission), in place: (jobs, causes, own_ai) -> None,
     # as llm.rate_mission scores them.
     rate_mission: Callable[[list[Job], str, object], None] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
-    _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
+    # drafts running: (folder, home) for commute tiers, (folder, "title variants")
+    _drafting: set = field(default_factory=set, init=False)
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -1839,6 +1842,8 @@ class Handler(BaseHTTPRequestHandler):
             view = self._onboarding().answer(step_id, body.get("value"))
             if step_id == "personal":
                 self._draft_commute(self._onboarding())
+            elif step_id == "titles":
+                self._draft_variants(self._onboarding())
             self._json(self._ws().sync_profile(view))
         elif path == "/api/onboarding/skip":
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
@@ -2181,6 +2186,35 @@ class Handler(BaseHTTPRequestHandler):
                 store.save_commute(place, error=redact.paths(str(e)) or type(e).__name__)
             else:
                 ws.sync_profile(view)  # a finished survey's prefs get the tiers too
+            finally:
+                with self.app._drafting_lock:
+                    self.app._drafting.discard(key)
+
+        self.app.background(work)
+
+    def _draft_variants(self, store: survey.Onboarding) -> None:
+        """Draft the other ways each answered job title is written, in the background, once
+        per title (a title drafted with none is kept as [] and not asked again). Without AI,
+        or if the draft fails, the scan matches the titles alone; the next titles save tries
+        again."""
+        ws = self._ws()
+        draft = self.app.draft_variants if ws.may_use_ai() else None
+        drafted = {t.lower() for t in store.title_variants()}
+        missing = [t for t in survey.titles_answered(store.answers()) if t.lower() not in drafted]
+        if draft is None or not missing:
+            return
+        key = (str(store.folder), "title variants")
+        with self.app._drafting_lock:
+            if key in self.app._drafting:
+                return
+            self.app._drafting.add(key)
+
+        def work() -> None:
+            try:
+                found = draft(missing, ws.own_ai())
+                store.save_title_variants({t: list(found.get(t) or []) for t in missing})
+            except Exception:  # noqa: BLE001 - the titles still match by their own words
+                logging.getLogger(__name__).exception("couldn't draft job title variants")
             finally:
                 with self.app._drafting_lock:
                     self.app._drafting.discard(key)
