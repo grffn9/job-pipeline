@@ -1195,6 +1195,13 @@ dialog::backdrop {
   padding: 0 4px;
 }
 
+.review-skipped {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
 .review-checks {
   padding: 8px 12px;
   border-radius: 8px;
@@ -1413,6 +1420,20 @@ dialog::backdrop {
 
 .review-add select {
   justify-self: start;
+}
+
+.review-add-check {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+
+.review-add-check .review-note {
+  margin: 0;
+}
+
+.review-add option[data-suggested] {
+  font-weight: 600;
 }
 
 .review-actions {

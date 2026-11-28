@@ -1923,3 +1923,25 @@ def test_a_rescan_never_changes_the_status_or_packet_of_a_job_you_started_on(tmp
         after = db.get(job_id)
         assert (after["status"], after["packet"]) == ("ready", "0001-acme-ml-engineer")
         assert len(db.list()) == 1
+
+
+def test_list_ranks_survey_titles_in_their_order_when_given(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                make("Similar role", company="Alpha", category="Similar"),
+                make("Ops", company="Alpha", category="Operations Analyst"),
+                make("Fin", company="Zeta", category="Financial Analyst"),
+                make("FDE", company="Zeta", category="FDE"),
+            ],
+            "2026-11-14",
+        )
+        # no titles: the survey categories tie after the AI ones, by company
+        assert [r["title"] for r in db.list()] == ["FDE", "Similar role", "Ops", "Fin"]
+        titles = ("Financial Analyst", "Operations Analyst")
+        assert [r["title"] for r in db.list(titles=titles)] == [
+            "Fin",
+            "Ops",
+            "FDE",
+            "Similar role",
+        ]

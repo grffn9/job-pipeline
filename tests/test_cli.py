@@ -340,6 +340,30 @@ def test_scan_looks_for_a_setup_surveys_titles_and_level(project, scanner):
     assert scanner.targets == [None, None]  # no survey: the AI/ML roles
 
 
+def test_survey_scan_summary_names_the_surveys_first_title_not_fde(project, scanner, capsys):
+    scanner.matches["Acme"] = [
+        Job("Acme", "Financial Analyst", "https://acme/1", category="Financial Analyst"),
+        Job("Acme", "Budget Analyst", "https://acme/2", category="Budget Analyst"),
+    ]
+    scanner.matches["Zeta"] = []
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Financial Analyst", "Budget Analyst"])
+    assert run(project, "scan", "--dry-run", "--survey", str(survey)) == 0
+    out = capsys.readouterr().out
+    assert "2 matches (1 Financial Analyst)" in out
+    assert "\nFinancial Analyst roles:\n  Acme: Financial Analyst" in out
+    assert "FDE" not in out and "Forward-deployed roles" not in out
+    # the scan ranks by the survey's titles, in its order
+    assert {p.titles for p in scanner.prefs} == {("Financial Analyst", "Budget Analyst")}
+
+
+def test_scan_summary_without_a_survey_still_names_fde(project, capsys):
+    assert run(project, "scan", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "1 matches (1 FDE)" in out and "\nForward-deployed roles:\n  Zeta:" in out
+
+
 def test_a_survey_with_no_titles_yet_scans_for_the_ai_ml_roles(project, scanner, capsys):
     assert run(project, "scan", "--dry-run", "--survey", str(project / "not-answered")) == 0
     assert "No job titles in the setup survey" in capsys.readouterr().out
@@ -821,15 +845,45 @@ def test_from_survey_dry_run_writes_nothing(tmp_path, capsys):
     assert not (tmp_path / "prefs.yaml").exists() and not (tmp_path / "applicant.yaml").exists()
 
 
-def test_from_survey_for_an_account_uses_its_own_files(tmp_path, monkeypatch, capsys):
+def survey_account(root, email):
+    """A ui account under root's profiles folder with the survey answered."""
     from job_pipeline import accounts, onboarding
 
-    monkeypatch.setattr(cli, "ROOT", tmp_path)
-    paths = accounts.own_paths(onboarding.profiles_folder(tmp_path), {"email": "ada@example.com"})
+    paths = accounts.own_paths(onboarding.profiles_folder(root), {"email": email})
     survey_in(paths.onboarding)
-    assert cli.main(["prefs", "from-survey", "--email", "Ada@Example.com"]) == 0
+    return paths
+
+
+@pytest.mark.parametrize("flag", ["--account", "--email"])  # --email: the older spelling
+def test_from_survey_for_an_account_uses_its_own_files(tmp_path, monkeypatch, capsys, flag):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    paths = survey_account(tmp_path, "ada@example.com")
+    assert cli.main(["prefs", "from-survey", flag, "Ada@Example.com"]) == 0
     assert load_prefs(paths.prefs).home == "Boston, MA"
     assert paths.applicant.exists()
+    assert "ada@example.com" in (paths.folder / "account.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("flag", ["--account", "--email"])
+def test_from_survey_refuses_an_unknown_account_and_makes_nothing(
+    tmp_path, monkeypatch, capsys, flag
+):
+    from job_pipeline import onboarding
+
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    assert cli.main(["prefs", "from-survey", flag, "nobody@example.com"]) == 2
+    assert "error: No account for nobody@example.com" in capsys.readouterr().out
+    assert not onboarding.profiles_folder(tmp_path).exists()
+
+
+@pytest.mark.parametrize("other", ["--prefs", "--applicant"])
+def test_from_survey_for_an_account_refuses_other_files(tmp_path, monkeypatch, capsys, other):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    paths = survey_account(tmp_path, "ada@example.com")
+    given = str(tmp_path / "elsewhere.yaml")
+    assert cli.main(["prefs", "from-survey", "--account", "ada@example.com", other, given]) == 2
+    assert "--account uses the account's own" in capsys.readouterr().out
+    assert not (tmp_path / "elsewhere.yaml").exists() and not paths.prefs.exists()
 
 
 def test_from_survey_without_answers_says_so(tmp_path, capsys):
@@ -2021,6 +2075,96 @@ def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
     assert run_apply(filling, "3", "--agent-fill") == 1
     out = capsys.readouterr().out
     assert "stopped by a CAPTCHA" in out
+
+
+def unread_form_packet(name):
+    """A ready packet whose notes say the form wasn't read, so --agent-fill reads it first."""
+    folder = packet_files(name)
+    (folder / "notes.md").write_text(
+        "The application form wasn't read: check the apply page for questions.\n",
+        encoding="utf-8",
+    )
+    return folder
+
+
+def test_apply_agent_fill_records_an_ai_rule_on_a_form_it_had_to_read(filling, monkeypatch, capsys):
+    from job_pipeline import agent_fill
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    unread_form_packet("3_Acme_AIEngineer")
+    page = "Apply to Acme.\nAI-generated applications will be rejected.\n"
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: ([], page, None))
+
+    def no_fill(*a, **kw):
+        raise AssertionError("must not fill a form with a rule on applicants using AI")
+
+    monkeypatch.setattr(agent_fill, "run_agent_fill", no_fill)
+
+    assert run_apply(filling, "3", "--agent-fill") == 1
+    out = capsys.readouterr().out
+    assert '"AI-generated applications will be rejected."' in out
+    assert "recorded on the job" in out
+    with JobDB(filling.db) as db:
+        row = db.get(3)
+    assert row["ai_rule"] == "AI-generated applications will be rejected."
+    assert row["status"] == "ready"
+    assert cli.main(["list", "--db", str(filling.db)]) == 0
+    [line] = [x for x in capsys.readouterr().out.splitlines() if x.startswith(f"{3:>5}")]
+    assert line.endswith(" · AI rule")
+
+
+def test_apply_agent_fill_still_stops_when_the_rule_cannot_be_recorded(
+    filling, monkeypatch, capsys
+):
+    from job_pipeline import agent_fill
+    from job_pipeline.db import DBError
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+    unread_form_packet("3_Acme_AIEngineer")
+    page = "AI-generated applications will be rejected."
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: ([], page, None))
+    monkeypatch.setattr(agent_fill, "run_agent_fill", lambda *a, **kw: 1 / 0)
+
+    def locked(self, job_id, rule):
+        raise DBError("database is locked")
+
+    monkeypatch.setattr(JobDB, "set_ai_rule", locked)
+    assert run_apply(filling, "3", "--agent-fill") == 1
+    out = capsys.readouterr().out
+    assert '"AI-generated applications will be rejected."' in out
+    assert "couldn't record it: database is locked" in out
+
+
+def test_apply_dry_run_says_a_job_with_a_recorded_ai_rule_is_skipped_unless_forced(
+    applying, capsys
+):
+    with JobDB(applying.db) as db:
+        db.set_ai_rule(2, "Do not use AI")
+        db.mark_ready(1, "1_Acme_MLEngineer")
+        db.set_ai_rule(1, "No AI-written applications")
+    assert run_apply(applying, "2", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert (
+        "  - #2 Zeta — Forward Deployed Engineer: skipped unless --force: last checked, the "
+        'posting had a rule on applicants using AI ("Do not use AI")'
+    ) in out
+    assert "-> 2_Zeta" not in out
+    assert "Dry run: would build 0 packets" in out
+
+    assert run_apply(applying, "2", "--dry-run", "--force") == 0
+    out = capsys.readouterr().out
+    assert "  #2 Zeta — Forward Deployed Engineer -> 2_Zeta_ForwardDeployedEngineer " in out
+    assert '--force builds it despite its rule on applicants using AI ("Do not use AI")' in out
+
+    assert run_apply(applying, "1", "--dry-run", "--essays-only", "--force") == 0
+    out = capsys.readouterr().out
+    assert (
+        "  - #1 Acme — ML Engineer: skipped: last checked, the posting had a rule on applicants "
+        'using AI ("No AI-written applications"), and essays are never drafted under one'
+    ) in out
+    assert applying.built == []
 
 
 # --- --account: the command line on one ui account's own files ---
