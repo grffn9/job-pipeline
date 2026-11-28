@@ -42,7 +42,7 @@ from . import progress as progress_
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
 from .llm import SIGNED_OUT, LLMError
-from .prefs import Prefs
+from .prefs import Prefs, resolve_prefs_path
 
 # Where a title's qualifiers start: "Engineer, Applied AI", "Engineer (LLM)", "Engineer - NYC",
 # "Engineer / Scientist". A slash glued between words joins them instead ("AI/ML Engineer").
@@ -869,14 +869,35 @@ class Options:
     progress: progress_.Progress | None = None
 
 
+# More paths a sandboxed agent's shell must not read, separated by os.pathsep (relative to the
+# project unless absolute): the ui sets it to the server's own private_roots for each run it
+# starts, whose JOB_PIPELINE_DB and the rest name the account's files instead.
+PRIVATE_VAR = "JOB_PIPELINE_PRIVATE"
+
+
+def database_files(db: Path) -> tuple[Path, ...]:
+    """A SQLite database and the journal SQLite writes beside it while it changes."""
+    return (db, db.with_name(db.name + "-journal"), db.with_name(db.name + "-wal"))
+
+
 def private_roots(root: Path, environ: Mapping[str, str] | None = None) -> tuple[Path, ...]:
     """What a sandboxed agent's shell must not read besides its own packet: the profiles
-    folder (every account's files), the applications folder and the project's .env."""
-    return (
+    folder (every account's files), the applications folder, the project's .env and the
+    server's own job database, runs folder, prefs and applicant files, resolved as the CLI
+    resolves them (JOB_PIPELINE_DB, _RUNS, _PREFS, _APPLICANT), plus any PRIVATE_VAR lists."""
+    env = os.environ if environ is None else environ
+    listed = (env.get(PRIVATE_VAR) or "").split(os.pathsep)
+    roots = (
         onboarding.profiles_folder(root, environ),
         applications_root(root, environ),
         root / ".env",
+        *database_files(_env_dir(root, "JOB_PIPELINE_DB", "jobs.db", environ)),
+        _env_dir(root, "JOB_PIPELINE_RUNS", "runs", environ),
+        resolve_prefs_path(None, env.get("JOB_PIPELINE_PREFS"), root)[0],
+        applicant.profile_path(root, environ),
+        *(root / Path(p.strip()).expanduser() for p in listed if p.strip()),
     )
+    return tuple(dict.fromkeys(roots))
 
 
 class Runner:
