@@ -1722,6 +1722,22 @@ def test_the_days_first_edit_backs_up_the_database(site):
         assert db.get(site.ids.ml)["status"] == "new"  # the database as it was before
 
 
+def test_an_edit_keeps_an_unticked_companys_jobs_out_of_the_table(site):
+    ids = site.ids
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/update", {"id": ids.ml, "notes": "x"})
+    assert status == 200 and data["job"]["notes"] == "x"
+    assert {j["id"] for j in data["jobs"]} == {ids.gone, ids.ready, ids.ml, ids.uk}
+
+
+def test_editing_a_hidden_job_still_returns_it(site):
+    list_companies(site, company("Acme"), company("Zeta", selected=False))
+    status, _, data = post(site, "/api/update", {"id": site.ids.fde, "notes": "x"})
+    assert status == 200 and data["job"]["id"] == site.ids.fde
+    assert data["job"]["notes"] == "x"
+    assert site.ids.fde not in {j["id"] for j in data["jobs"]}
+
+
 def test_unmarking_a_corrected_field_removes_it_from_edited_and_backs_up_db(site):
     site.ws.backups = site.tmp_path / "runs"
     folder = site.ws.backups / date.today().isoformat() / "backup"
@@ -2166,11 +2182,12 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     ]
     assert [{k: v for k, v in p.items() if k != "page"} for p in data["pieces"]] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
-         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "pdf": ""},
+         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "remove": False, "pdf": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
-         "text": "Dear Acme,\nI want to [why].", "undo": False, "pdf": ""},
+         "text": "Dear Acme,\nI want to [why].", "undo": False, "remove": False, "pdf": ""},
         {"piece": "answers", "label": "Essay answers", "file": "answers.md",
-         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False, "pdf": ""},
+         "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False, "remove": False,
+         "pdf": ""},
     ]  # fmt: skip
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
@@ -2522,7 +2539,9 @@ def test_the_review_offers_to_add_what_the_packet_lacks(site):
         {"piece": "answers", "label": "Essay answers"},
     ]
     packet(site)
-    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == []
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == [
+        {"piece": "answers", "label": "More essay questions", "more": True},
+    ]
 
 
 def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
@@ -2530,6 +2549,8 @@ def test_the_review_never_offers_essays_under_a_rule_on_using_ai(site):
     set_ai_rule(site, site.ids.ready, "Do not use AI to write your answers.")
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
     assert [p["piece"] for p in data["addable"]] == ["letter"]
+    packet(site)  # no more questions either
+    assert call(site, "GET", f"/api/review/{site.ids.ready}")[2]["addable"] == []
     body = {"id": site.ids.ready, "piece": "answers", "details": "Why Acme?"}
     status, _, data = post(site, "/api/review/add", body)
     assert status == 409 and "rule on applicants using AI" in data["error"]
@@ -2584,6 +2605,83 @@ def test_only_a_piece_the_packet_lacks_can_be_added(site):
         call(site, "POST", "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 403
     )
     assert site.launch.calls == []
+
+
+def test_more_essay_questions_are_asked_of_the_ai_for_a_packet_with_answers(site):
+    packet(site)
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why now?"}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 202 and site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1][:5] == [
+        "revise", str(site.ids.ready), "answers", "--add", "--request=Why now?"
+    ]  # fmt: skip
+
+
+def test_more_essay_questions_wait_while_a_run_works_on_the_packet(site, monkeypatch):
+    packet(site)
+    monkeypatch.setattr(site.ws.runs, "active_ids", lambda: {site.ids.ready})
+    body = {"id": site.ids.ready, "piece": "answers", "details": "Why now?"}
+    status, _, data = post(site, "/api/review/add", body)
+    assert status == 409 and "working on" in data["error"]
+    assert site.launch.calls == []
+
+
+def added(site, piece="letter"):
+    """The ready job's packet, with piece added from the review (notes.md's Revisions says)."""
+    folder = packet(site)
+    notes = folder / "notes.md"
+    label = apply.REVISABLE[piece]
+    notes.write_text(
+        notes.read_text(encoding="utf-8") + f"\n## Revisions\n\n- 2026-11-21 added the {label}\n",
+        encoding="utf-8",
+    )
+    return folder
+
+
+def test_the_review_offers_to_remove_only_a_piece_added_from_it(site):
+    added(site)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["remove"]) for p in data["pieces"]] == [
+        ("resume", False), ("letter", True), ("answers", False)
+    ]  # fmt: skip
+
+
+def test_remove_deletes_the_added_piece_and_notes_it(site):
+    folder = added(site)
+    status, _, data = post(site, "/api/review/remove", {"id": site.ids.ready, "piece": "letter"})
+    assert (status, data) == (200, {"removed": "letter", "flags": []})
+    assert not (folder / "4_Acme_AI_Cover_Letter.docx").exists()
+    assert "removed the cover letter" in (folder / "notes.md").read_text(encoding="utf-8")
+    review = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["piece"] for p in review["pieces"]] == ["resume", "answers"]
+    assert [p["piece"] for p in review["addable"]] == ["letter", "answers"]
+    assert site.launch.calls == []  # on the spot: no run, no AI
+
+
+def test_remove_refuses_a_piece_the_build_wrote(site):
+    folder = added(site)
+    status, _, data = post(site, "/api/review/remove", {"id": site.ids.ready, "piece": "resume"})
+    assert status == 409 and "only remove a piece you added" in data["error"]
+    assert server_paths(data, site.tmp_path) == []
+    assert (folder / "4_Acme_AI_Resume.docx").is_file()
+    assert post(site, "/api/review/remove", {"id": site.ids.ml, "piece": "letter"})[0] == 409
+
+
+@pytest.mark.parametrize("body", [{"id": 4, "piece": "photo"}, {"id": 4}, {"piece": "letter"}])
+def test_remove_needs_a_job_and_a_piece(site, body):
+    added(site)
+    body = {**body, "id": site.ids.ready} if "id" in body else body
+    assert post(site, "/api/review/remove", body)[0] == 400
+
+
+def test_remove_waits_while_a_run_works_on_the_packet(site, monkeypatch):
+    folder = added(site)
+    monkeypatch.setattr(site.ws.runs, "active_ids", lambda: {site.ids.ready})
+    status, _, data = post(site, "/api/review/remove", {"id": site.ids.ready, "piece": "letter"})
+    assert status == 409 and "working on" in data["error"]
+    assert (folder / "4_Acme_AI_Cover_Letter.docx").is_file()
+    body = {"id": site.ids.ready, "piece": "letter"}
+    assert call(site, "POST", "/api/review/remove", body)[0] == 403  # no page token
 
 
 def revised(site, piece="resume"):
