@@ -33,6 +33,8 @@ const state = {
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
   ownKey: false, // whether this server can keep the account's own AI key
+  applyOptions: { optional_letters: false, essays: false }, // the server's own, ticked to start
+  applying: null, // the Apply dialog's run to start: {ids, rebuild}
   sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
   query: "",
   statusFilter: new Set(),
@@ -685,6 +687,17 @@ function actionsFor(job) {
   } else if (a) {
     const words = runWords(a);
     out.push(el("span", { class: `badge ${a.state}`, title: words, text: words }));
+  } else if (job.status === "ready") {
+    out.push(
+      el("button", {
+        type: "button",
+        class: "rebuild",
+        disabled: !state.ai,
+        title: state.ai ? "Build this job's packet again: the one it has now moves to an old- folder" : applyBlocked(job),
+        text: "Rebuild",
+        onclick: () => applyTo([job], true),
+      }),
+    );
   } else {
     const why = job.can_apply && state.ai ? "" : applyBlocked(job);
     out.push(
@@ -1484,25 +1497,56 @@ function buildableSelected() {
   return state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j));
 }
 
-async function applyTo(jobs) {
+// Apply (new jobs) or Rebuild (ready ones): the dialog names the jobs and says what happens,
+// with this run's options ticked as the server would build them, and starts the run on Build.
+function applyTo(jobs, rebuild = false) {
   if (!jobs.length) return;
-  const ids = jobs.map((j) => j.id);
-  const ok = window.confirm(
-    `Build ${ids.length === 1 ? "an application packet" : `${ids.length} application packets`} for:\n\n` +
-      `${jobLines(jobs)}\n\nThey're built in the background, one packet at a time, and each ` +
-      "row shows how its packet is going. Each takes minutes and uses your agent's plan. If the AI " +
-      "has questions for you, the row asks you to answer them. You review and submit each one yourself.",
+  const n = jobs.length;
+  const packets = n === 1 ? "an application packet" : `${n} application packets`;
+  $("#apply-title").textContent = rebuild ? `Rebuild ${packets}` : `Build ${packets}`;
+  const list = $("#apply-jobs");
+  list.replaceChildren(
+    ...jobs.slice(0, 12).map((j) => el("li", { text: `#${j.id} ${j.company} — ${j.title}` })),
   );
-  if (!ok) return;
+  if (n > 12) list.append(el("li", { text: `…and ${n - 12} more` }));
+  $("#apply-note").textContent =
+    (rebuild
+      ? "Each packet is written again from the start. The one it has now moves to an old- folder " +
+        "inside its packet folder, and comes back if the rebuild doesn't finish. "
+      : "") +
+    "They're built in the background, one packet at a time, and each row shows how its packet " +
+    "is going. Each takes minutes and uses your agent's plan. If the AI has questions for you, " +
+    "the row asks you to answer them. You review and submit each one yourself.";
+  $("#apply-optional-letters").checked = state.applyOptions.optional_letters === true;
+  $("#apply-essays").checked = state.applyOptions.essays === true;
+  $("#apply-go").textContent = rebuild ? "Rebuild" : "Build";
+  state.applying = { ids: jobs.map((j) => j.id), rebuild };
+  openDialog($("#apply-dialog"));
+  $("#apply-go").focus();
+}
+
+async function startApply(event) {
+  event.preventDefault();
+  const applying = state.applying;
+  closeDialog($("#apply-dialog"));
+  if (!applying) return;
+  const { ids, rebuild } = applying;
+  const body = {
+    ids,
+    optional_letters: $("#apply-optional-letters").checked,
+    essays: $("#apply-essays").checked,
+  };
+  if (rebuild) body.rebuild = true;
   try {
-    const { run } = await api("/api/apply", { ids });
+    const { run } = await api("/api/apply", body);
     ids.forEach((id) => state.selected.delete(id));
     const which = run.ids.map((id) => `#${id}`).join(", ");
-    toast(`Building ${run.ids.length === 1 ? "the packet" : "packets"} for ${which}: each row shows how it's going`);
+    const verb = rebuild ? "Rebuilding" : "Building";
+    toast(`${verb} ${run.ids.length === 1 ? "the packet" : "packets"} for ${which}: each row shows how it's going`);
     await refreshRuns();
     schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
-    showError(`Couldn't start apply: ${e.message}`);
+    showError(`Couldn't start ${rebuild ? "the rebuild" : "apply"}: ${e.message}`);
   }
 }
 
@@ -2559,6 +2603,7 @@ async function loadJobs() {
       jobs: data.jobs,
       statuses: data.statuses,
       ai: data.ai !== false,
+      applyOptions: { ...state.applyOptions, ...(data.apply_options || {}) },
       hasData: data.has_data === true,
       hiddenJobs: Number(data.hidden) || 0,
       removedCount: Number(data.removed) || 0,
@@ -3196,6 +3241,9 @@ function wire() {
   });
   $("#review-dialog").addEventListener("close", () => (state.review = null));
   $("#add-job-form").addEventListener("submit", addJob);
+  $("#apply-form").addEventListener("submit", startApply);
+  $("#apply-cancel").addEventListener("click", () => closeDialog($("#apply-dialog")));
+  $("#apply-dialog").addEventListener("close", () => (state.applying = null));
   $("#ai-key-form").addEventListener("submit", saveAiKey);
   $("#ai-key-remove").addEventListener("click", removeAiKey);
   $("#ai-cap-form").addEventListener("submit", saveAiCap);

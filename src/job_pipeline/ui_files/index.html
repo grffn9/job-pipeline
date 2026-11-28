@@ -210,6 +210,23 @@
       </div>
     </form>
   </dialog>
+  <!-- Apply and Rebuild: which jobs, and the options for that run (app.js applyTo). -->
+  <dialog id="apply-dialog" aria-labelledby="apply-title">
+    <form id="apply-form" class="apply-form" method="dialog">
+      <h2 id="apply-title"></h2>
+      <ul class="apply-jobs" id="apply-jobs"></ul>
+      <p class="muted" id="apply-note"></p>
+      <fieldset class="apply-options">
+        <legend>For this run</legend>
+        <label class="toggle"><input type="checkbox" id="apply-optional-letters"> Write cover letters the posting marks optional</label>
+        <label class="toggle"><input type="checkbox" id="apply-essays"> Draft answers to the form's essay questions</label>
+      </fieldset>
+      <div class="dialog-actions">
+        <button type="button" id="apply-cancel">Cancel</button>
+        <button type="submit" class="primary" id="apply-go"></button>
+      </div>
+    </form>
+  </dialog>
   <!-- The questions a run's AI asks, opened from its row's Answer questions (app.js). -->
   <!-- The jobs you removed, each with a Restore button (app.js openRemoved). -->
   <dialog id="removed-dialog" aria-labelledby="removed-title">

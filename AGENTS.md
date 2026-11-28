@@ -47,7 +47,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
   job's `position`; the jobs view itself stays in rank order) and
-  Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
+  Apply and Rebuild buttons that queue `job-pipeline apply` processes (their dialog's only
+  switches are `ui.APPLY_SWITCHES`, never free-form flags; at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; a run waiting for answers lends
   its slot back, `ui._Lent` and `progress.lend`/`grant`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference; Profile, Data

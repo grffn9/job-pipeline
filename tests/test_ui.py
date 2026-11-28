@@ -1713,6 +1713,70 @@ def test_apply_builds_only_new_jobs(site):
     assert site.launch.calls == []
 
 
+def test_rebuild_builds_a_ready_jobs_packet_again(site):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ready], "rebuild": True})
+    assert status == 202 and data["run"]["ids"] == [site.ids.ready]
+    assert site.ws.runs.wait_idle(10)
+    assert site.launch.calls == [
+        ["apply", str(site.ids.ready), "--rebuild", "--db", str(site.db_path), "--llm", "claude"]
+    ]
+
+
+def test_rebuild_takes_only_ready_jobs(site):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml], "rebuild": True})
+    assert status == 409
+    assert data["error"] == f"#{site.ids.ml} is new, not ready: only ready packets are rebuilt here"
+    assert post(site, "/api/apply", {"ids": [site.ids.uk], "rebuild": True})[0] == 409  # applied
+    assert site.launch.calls == []
+
+
+def test_apply_takes_the_optional_letter_and_essay_switches_for_that_run(site):
+    body = {"ids": [site.ids.ml], "optional_letters": True, "essays": True}
+    assert post(site, "/api/apply", body)[0] == 202
+    assert site.ws.runs.wait_idle(10)
+    tail = ["--db", str(site.db_path), "--llm", "claude", "--optional-letters", "--essays"]
+    assert site.launch.calls == [["apply", str(site.ids.ml), *tail]]
+
+
+def test_a_switch_left_off_turns_off_the_servers_own_default(site):
+    site.ws.apply_args = [*site.ws.apply_args, "--optional-letters", "--essays"]
+    body = {"ids": [site.ids.ml], "optional_letters": False, "essays": True}
+    assert post(site, "/api/apply", body)[0] == 202
+    assert site.ws.runs.wait_idle(10)
+    tail = ["--db", str(site.db_path), "--llm", "claude", "--essays"]
+    assert site.launch.calls == [["apply", str(site.ids.ml), *tail]]
+    # Without the switches a run gets the server's defaults, and the jobs say what they are.
+    assert call(site, "GET", "/api/jobs")[2]["apply_options"] == {
+        "optional_letters": True, "essays": True,
+    }  # fmt: skip
+    assert post(site, "/api/apply", {"ids": [site.ids.fde]})[0] == 202
+    assert site.ws.runs.wait_idle(10)
+    assert site.launch.calls[-1][-2:] == ["--optional-letters", "--essays"]
+
+
+def test_the_jobs_say_which_apply_switches_are_on_by_default(site):
+    assert call(site, "GET", "/api/jobs")[2]["apply_options"] == {
+        "optional_letters": False, "essays": False,
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"force": True},  # --force stays terminal-only
+        {"args": ["--force"]},
+        {"essays_only": True},
+        {"rebuild": "yes"},
+        {"essays": 1},
+        {"optional_letters": None},
+    ],
+)
+def test_apply_refuses_any_option_but_its_known_switches(site, extra):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ready], "rebuild": True} | extra)
+    assert status == 400 and data["error"]
+    assert site.launch.calls == []
+
+
 def test_apply_refuses_a_removed_job(site):
     assert post(site, "/api/jobs/remove", {"id": site.ids.ml})[0] == 200
     status, _, data = post(site, "/api/apply", {"ids": [site.ids.fde, site.ids.ml]})
@@ -6146,12 +6210,15 @@ def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browse
     page.check(f"#grid input[data-id='{ids.ready}']")  # ticked to remove: only new jobs are built
     assert page.inner_text("#apply-selected") == "Apply to 2 jobs"
     assert page.inner_text("#remove-selected") == "Remove 3 jobs"
-    page.once("dialog", lambda d: d.dismiss())  # Cancel on the confirm: nothing starts
     page.click("#apply-selected")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert page.inner_text("#apply-title") == "Build 2 application packets"
+    page.click("#apply-cancel")  # Cancel: nothing starts
+    page.wait_for_selector("#apply-dialog", state="hidden")
     assert site.launch.calls == [] and site.ws.runs.snapshot() == []
     site.launch.release.clear()  # hold the run so the page can show it building
-    page.once("dialog", lambda d: d.accept())
     page.click("#apply-selected")
+    page.click("#apply-go")
     page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge")
     words = {page.inner_text(f"#grid tr[data-id='{i}'] .badge") for i in (ids.ml, ids.fde)}
     assert words <= {"Queued", "Starting…"}  # FakeLaunch reports no step: the row says so
@@ -6162,18 +6229,37 @@ def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browse
     assert page.is_disabled("#apply-selected")  # the picked jobs are building
     site.launch.release.set()
     page.wait_for_selector(f"#grid tr[data-id='{ids.ml}'] .badge", state="detached", timeout=10000)
-    page.once("dialog", lambda d: d.accept())
     page.click(f"#grid tr[data-id='{ids.fde2}'] button.apply")  # one row's own Apply
+    page.check("#apply-essays")  # this run drafts the essays too
+    page.click("#apply-go")
     wait_for(lambda: len(site.launch.calls) == 2)
-    assert site.launch.calls[-1] == ["apply", str(ids.fde2), *tail]
+    assert site.launch.calls[-1] == ["apply", str(ids.fde2), *tail, "--essays"]
+
+
+def test_a_ready_packet_is_rebuilt_from_its_row_with_the_options_picked(site, browser):
+    site.ws.apply_args = [*site.ws.apply_args, "--essays"]  # the server drafts essays by default
+    page = jobs_page(site, browser)
+    row = f"#grid tr[data-id='{site.ids.ready}']"
+    assert page.query_selector(f"{row} button.apply") is None  # built: Rebuild, not Apply
+    page.click(f"{row} button.rebuild")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert page.inner_text("#apply-title") == "Rebuild an application packet"
+    assert "old- folder" in page.inner_text("#apply-note")
+    assert page.is_checked("#apply-essays") and not page.is_checked("#apply-optional-letters")
+    page.uncheck("#apply-essays")
+    page.check("#apply-optional-letters")
+    page.click("#apply-go")
+    wait_for(lambda: site.launch.calls)
+    tail = ["--db", str(site.db_path), "--llm", "claude", "--optional-letters"]
+    assert site.launch.calls == [["apply", str(site.ids.ready), "--rebuild", *tail]]
 
 
 def test_a_run_that_asks_waits_for_your_answers_in_a_dialog(site, browser):
     seen = []
     site.launch.during = asking(seen, job=site.ids.ml)
     page = jobs_page(site, browser)
-    page.once("dialog", lambda d: d.accept())
     page.click(f"#grid tr[data-id='{site.ids.ml}'] button.apply")
+    page.click("#apply-go")
     button = f"#grid tr[data-id='{site.ids.ml}'] button.answer"
     page.wait_for_selector(button, timeout=30000)  # the page polls every 2 s; slow under load
     assert page.is_hidden("#questions-dialog")  # it waits for you to press the button

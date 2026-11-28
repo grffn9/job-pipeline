@@ -1345,6 +1345,9 @@ ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_at
 LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
+# The apply switches the page may turn on or off for one run (/api/apply), by request key.
+# Nothing else reaches the command line from the page: --force stays terminal-only.
+APPLY_SWITCHES = {"optional_letters": "--optional-letters", "essays": "--essays"}
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
 REVIEW_ZIP = "packet.zip"
 REVIEW_PDF_ZIP = "packet-with-pdfs.zip"  # its pieces and each .docx's PDF
@@ -1805,6 +1808,8 @@ class Handler(BaseHTTPRequestHandler):
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
+            # Which apply switches a run gets unless the person picks (the Apply dialog's ticks).
+            "apply_options": {k: f in ws.apply_args for k, f in APPLY_SWITCHES.items()},
             "has_data": has_account_data(rows, ws.onboarding.folder, ws.applications),
         }
 
@@ -2377,10 +2382,20 @@ class Handler(BaseHTTPRequestHandler):
     # --- apply and open ---
 
     def _apply(self, body) -> dict:
-        """Queue `job-pipeline apply <ids>` for new jobs: one run, built in the order given."""
+        """Queue `job-pipeline apply <ids>`: one run, built in the order given. New jobs are
+        built; with "rebuild": true, ready ones are built again (--rebuild, the old packet
+        moving to old-N/). "optional_letters" and "essays" (true or false) turn those switches
+        on or off for this run, else it gets the server's own; no other option is taken."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')
+        unknown = set(body) - {"ids", "rebuild", *APPLY_SWITCHES}
+        if unknown or not all(isinstance(body[k], bool) for k in set(body) - {"ids"}):
+            known = ", ".join(f'"{k}"' for k in ("rebuild", *APPLY_SWITCHES))
+            raise _Refused(HTTPStatus.BAD_REQUEST, f"apply takes only {known}, each true or false")
+        rebuild = body.get("rebuild", False)
+        need = "ready" if rebuild else "new"
+        only = "only ready packets are rebuilt" if rebuild else "only new jobs are built"
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
         self._need_ai("Building an application packet")
@@ -2390,12 +2405,15 @@ class Handler(BaseHTTPRequestHandler):
                 status = row["status"]
                 if row["removed"]:
                     raise _Refused(HTTPStatus.CONFLICT, removed_message(job_id))
-                if status != "new":
+                if status != need:
                     raise _Refused(
-                        HTTPStatus.CONFLICT,
-                        f"#{job_id} is {status}, not new: only new jobs are built here",
+                        HTTPStatus.CONFLICT, f"#{job_id} is {status}, not {need}: {only} here"
                     )
-        args = ["apply", *map(str, ids), *ws.apply_args]
+        flags = list(ws.apply_args)
+        for key, flag in APPLY_SWITCHES.items():
+            if key in body:
+                flags = [f for f in flags if f != flag] + ([flag] if body[key] else [])
+        args = ["apply", *map(str, ids), *(["--rebuild"] if rebuild else []), *flags]
         try:
             return ws.runs.submit(ids, args)
         except Conflict as e:

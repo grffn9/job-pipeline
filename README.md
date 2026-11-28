@@ -323,10 +323,15 @@ un-mark (such as `notes` or `status`, which scans never change) prints the field
 saves nothing.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds the ticked
-jobs that can be built in one run. It asks first, then runs `job-pipeline apply <ids>` in the background exactly as you would,
-one run at a time in the order asked, with the page's `--llm`, `--model`, `--timeout`,
-`--optional-letters`, `--essays` and `--sources`, and the account's own database and prefs (the agent is headless: `--interactive`
-needs a terminal). While it builds, the job's row says what it is doing ("Reading the posting",
+jobs that can be built in one run. A `ready` job has **Rebuild** instead, which builds its packet again
+(`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder).
+Either asks first in a dialog that names the jobs and lets you tick, for that run alone, whether
+to write cover letters the posting marks optional (`--optional-letters`) and draft the form's
+essay answers (`--essays`); they start ticked as `ui` was started. It then runs
+`job-pipeline apply <ids>` in the background exactly as you would, one run at a time in the order
+asked, with the page's `--llm`, `--model`, `--timeout` and `--sources`, and the account's own
+database and prefs (the agent is headless: `--interactive` needs a terminal, and `--force` is
+terminal-only too). While it builds, the job's row says what it is doing ("Reading the posting",
 "Tailoring your resume", "Writing your cover letter", …), and the job turns `ready` when its
 packet is built.
 
@@ -374,8 +379,7 @@ so it is off there. Essays are never drafted for a posting with a rule on applic
 a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
-apply page; nothing opens on the computer running the server. Only `new` jobs can be built from
-the page; rebuild a `ready` one with `job-pipeline apply <id> --rebuild`. Each run's output is
+apply page; nothing opens on the computer running the server. Each run's output is
 saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
 
 Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
