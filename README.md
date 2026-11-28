@@ -612,6 +612,10 @@ Build application packet now? [Y/n]:
   uses only models with no tools beyond web search (the APIs, and those two CLIs, whose no-tools
   mode is built in), because a posting is untrusted text.
   With `--llm none`, or if the AI fails, you type the details yourself.
+- **Mission.** With causes in prefs `mission` and the AI on, the same AI rates the job's fit with
+  them 1-5, as a scan does (for the `mission` rank key). The page's Add job does this too, from
+  the company and title, once the job is saved. With no causes, `--llm none` or an AI that
+  couldn't answer, the job is saved unrated and ranks as neutral.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
   instead of adding another. A merely similar title is a new job.
@@ -751,7 +755,9 @@ is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan
 
 `--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
 postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
-real run would stop on. `--open` opens a job's apply page and packet folder, after building it
+real run would stop on. A job an earlier build or `--agent-fill` found a rule on applicants
+using AI for shows as skipped unless `--force` (the real run reads the posting again, so a rule
+taken down since doesn't stop it). `--open` opens a job's apply page and packet folder, after building it
 or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
@@ -783,6 +789,8 @@ phone: "+1 802 555 0100"     # quoted
 links:                       # any of linkedin, github, website, portfolio, twitter
   linkedin: https://www.linkedin.com/in/your-name
   github: https://github.com/your-name
+location: Burlington, VT     # optional: where you live now, as you'd type it on a form
+current_company: Acme        # optional
 work_authorization:          # optional: leave one out to answer it yourself on each form
   authorized: yes            # legally authorized to work in the job's country
   sponsorship: no            # will need visa sponsorship, now or later
@@ -794,10 +802,17 @@ What it fills:
 - Name, email, phone and links, by the board's own field keys (Greenhouse `first_name`, Lever
   `name` and `urls[LinkedIn]`, Ashby `_systemfield_name`, Workable `firstname`, ...) and, for a
   board's custom questions, by label ("LinkedIn Profile", "Phone Number").
+- Your `location` in Lever's and Ashby's location fields and in questions about where you live
+  now ("Where are you currently located?", "What is the address from which you plan on
+  working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
+  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
+  the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
-  states, and never one that asks both at once. The answers are for the job's country: check
-  them on each form.
+  states. One that asks "authorized to work without the need for sponsorship?" is answered yes
+  only when you are authorized and won't need sponsorship, and left when either answer is
+  missing; other questions that ask both at once are left. The answers are for the job's
+  country: check them on each form.
 - A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
   about relocation assistance or where you live now are left for you.
 
@@ -840,7 +855,9 @@ How it works:
 1. **Reads the form first**: The agent opens the job's application page in a visible browser and
    extracts the form questions, fields, and page text. This allows the AI-rule check to run on the
    form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
-   answers into `answers.md`.
+   answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
+   now stops the fill and is recorded on the job, so `list`, the ui and `export` show
+   `AI rule`.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, uploads the packet's
@@ -940,7 +957,7 @@ kept.
   "growth-stage company" or a growth team don't count. A posting that lists none ranks in the
   middle (between 2 and 3 points), not last.
 - `mission`: jobs whose company and work best fit the causes in `mission` first. While
-  scanning, an AI (the `mission` task of `--llm auto`) rates each match 1-5: 5 serves those
+  scanning (and for a job you add yourself), an AI (the `mission` task of `--llm auto`) rates each match 1-5: 5 serves those
   causes directly, 3 is neutral or unrelated, 1 works against them. A job with no rating (no
   `mission` text, `--llm none`, or an AI that couldn't answer) ranks as neutral (3), not last.
 - `balance`: postings that lean toward work-life balance first: a point for each of flexible
