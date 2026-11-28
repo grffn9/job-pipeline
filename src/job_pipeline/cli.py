@@ -1588,8 +1588,8 @@ def _ui_workspace(
             scan_args,
             slots=limits.slots,
             usage=usage,
-            on_done=book.record_scan,
-        ),  # fmt: skip
+            on_done=book.record_scan,  # the Companies tab's Status for each company
+        ),
         ai=ai,
         credential=credential,
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
