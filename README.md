@@ -1219,3 +1219,7 @@ with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
 ```bash
 uv run playwright install chromium
 ```
+
+Each browser test has a time limit (`BROWSER_TIMEOUT` in `tests/conftest.py`, through
+pytest-timeout), so one that hangs fails instead of stalling the suite. Windows has no alarm
+signal, so there the limit ends the whole run and prints each thread's stack.
