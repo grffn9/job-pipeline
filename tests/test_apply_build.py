@@ -2705,6 +2705,147 @@ def test_undo_needs_a_packet_and_a_piece(env):
     assert out.status == "failed" and "resume, letter or answers" in out.message
 
 
+# --- removing a piece added from the review, and adding more essay questions ---
+
+
+def remove(env, piece):
+    with JobDB(env.db_path, create=False) as db:
+        row = db.get(1)
+    return apply.remove(row, piece, applications=env.apps, today=date(2026, 11, 22))
+
+
+def test_a_piece_added_from_the_review_can_be_removed_and_the_removal_is_noted(env):
+    built(env, form=RESUME_FORM)
+    folder = env.folder()
+    assert not apply.was_added(folder, "letter")
+    add(env, "letter", "To Dana Lee", FakeRunner([Run(("Dear Dana Lee",))]))
+    assert apply.was_added(folder, "letter")
+    assert not apply.was_added(folder, "resume")  # the build wrote it
+    out = remove(env, "letter")
+    assert (out.status, out.message, out.files) == ("removed", "", [LETTER])
+    assert not (folder / LETTER).exists() and not (folder / ".lock").exists()
+    assert not apply.was_added(folder, "letter")
+    notes = (folder / "notes.md").read_text(encoding="utf-8")
+    assert notes.endswith(
+        "- 2026-11-21 added the cover letter: To Dana Lee\n- 2026-11-22 removed the cover letter\n"
+    )
+    record = json.loads((folder / ".checked.json").read_text(encoding="utf-8"))
+    assert [d["kind"] for d in record["documents"]] == ["resume"]  # never reused by --essays-only
+
+
+def test_only_a_piece_added_from_the_review_can_be_removed(env):
+    built(env)
+    before = tree(env.folder())
+    out = remove(env, "letter")
+    assert out.status == "failed" and "only remove a piece you added" in out.message
+    out = remove(env, "resume")
+    assert out.status == "failed" and "only remove a piece you added" in out.message
+    assert tree(env.folder()) == before
+
+
+def test_removing_an_added_piece_takes_its_revisions_with_it(env):
+    built(env, form=RESUME_FORM)
+    revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))
+    add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))
+    revise(env, "letter", "Warmer", FakeRunner([Run(("Dear Acme, warmly",))]))
+    assert apply.earlier_version(env.folder(), "letter") is not None
+    assert remove(env, "letter").status == "removed"
+    assert apply.earlier_version(env.folder(), "letter") is None
+    assert apply.earlier_version(env.folder(), "resume") is not None  # the resume's stay
+
+
+def test_a_removed_piece_can_be_added_and_removed_again(env):
+    built(env, form=RESUME_FORM)
+    add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))
+    assert remove(env, "letter").status == "removed"
+    out = remove(env, "letter")
+    assert out.status == "failed" and "no cover letter" in out.message
+    out, _ = add(env, "letter", "", FakeRunner([Run(("Dear Acme, again",))]))
+    assert out.status == "added", out.message
+    assert apply.was_added(env.folder(), "letter")
+    assert remove(env, "letter").status == "removed"
+
+
+def test_a_rebuild_forgets_what_was_added(env):
+    built(env, form=RESUME_FORM)
+    add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))
+    env.posting = Posting(POSTING, LETTER_FORM, "describe")
+    out, _ = env.build(rebuild=True)
+    assert out.status == "built", out.message
+    assert not apply.was_added(env.folder(), "letter")  # this build wrote its letter
+
+
+def test_remove_waits_for_a_run_working_on_the_packet(env):
+    built(env, form=RESUME_FORM)
+    add(env, "letter", "", FakeRunner([Run(("Dear Acme",))]))
+    (env.folder() / ".lock").touch()
+    out = remove(env, "letter")
+    assert out.status == "failed" and "another job-pipeline run" in out.message
+    assert (env.folder() / LETTER).is_file()
+
+
+def test_remove_needs_a_packet_and_a_piece(env):
+    out = remove(env, "letter")
+    assert out.status == "failed" and "no packet" in out.message
+    built(env)
+    out = remove(env, "photo")
+    assert out.status == "failed" and "resume, letter or answers" in out.message
+
+
+def essays_built(env):
+    """A packet built with ESSAY_FORM's two essays drafted into answers.md."""
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, _ = env.build(FakeRunner([Run(), Run(answers=answers(WHY, STORY))]), essays=True)
+    assert out.status == "built", out.message
+    return env.folder() / "answers.md"
+
+
+def test_more_essay_questions_are_drafted_after_the_answers_already_there(env):
+    path = essays_built(env)
+    before = path.read_text(encoding="utf-8")
+
+    def meddle():  # the agent rewrites answers.md: the drafts already there must stay
+        path.write_text("# Something else\n", encoding="utf-8")
+
+    pasted = "What would you build first?\nIn 50 words or fewer.\n\nWhy now?"
+    runner = FakeRunner([Run(answers=answers("A ranker for [team].", ""), during=meddle)])
+    out, runner = add(env, "answers", pasted, runner)
+    assert (out.status, out.message, out.files, out.drafted) == ("added", "", ["answers.md"], 1)
+    assert "1. What would you build first?\n   In 50 words or fewer." in runner.prompts[0]
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith(before)
+    assert text[len(before) :] == (
+        "\n## 3. What would you build first?\n\nHelp text: In 50 words or fewer.\n\n"
+        "```text\nA ranker for [team].\n```\n\nLength: 4 of 50 words\n\n"
+        "## 4. Why now?\n\n(no draft: write this one yourself)\n"
+    )
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "- 2026-11-21 added 2 more questions to the essay answers\n" in notes
+    assert "  - answers.md has blanks to fill: [team]\n" in notes
+    assert not apply.was_added(env.folder(), "answers")  # the build wrote answers.md
+    assert undo(env, "answers").status == "undone"  # Undo last change takes them back
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_a_failed_run_for_more_questions_leaves_the_answers_as_they_were(env):
+    path = essays_built(env)
+    before = tree(env.folder())
+    out, _ = add(env, "answers", "Why now?", FakeRunner([Run(answers="not json")]))
+    assert out.status == "failed" and "aren't readable" in out.message
+    assert tree(env.folder()) == before
+    assert apply.earlier_version(env.folder(), "answers") is None
+    assert path.is_file()
+
+
+def test_more_questions_are_never_drafted_under_a_rule_on_using_ai(env):
+    essays_built(env)
+    with JobDB(env.db_path, create=False) as db:
+        db.set_ai_rule(1, BAN)
+    out, runner = add(env, "answers", "Why now?")
+    assert out.status == "failed" and "rule on applicants using AI" in out.message
+    assert runner.prompts == []
+
+
 def test_a_rebuild_moves_the_kept_versions_aside_with_the_last_packet(env):
     built(env)
     revise(env, "resume", "Shorter", FakeRunner([Run(("Jane Doe", "Shorter."))]))

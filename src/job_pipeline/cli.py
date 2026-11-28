@@ -694,11 +694,12 @@ def cmd_revise(args) -> int:
         _print(f"  ✗ {_label(row)}: {out.message}")
         return 1
     label = apply.REVISABLE[args.piece]
-    _print(
-        f"Added the {label} to {_label(row)}"
-        if args.add
-        else f"Revised the {label} of {_label(row)}"
-    )
+    if args.add and args.piece == "answers":
+        _print(f"Added the essay questions to {apply.ANSWERS} of {_label(row)}")
+    elif args.add:
+        _print(f"Added the {label} to {_label(row)}")
+    else:
+        _print(f"Revised the {label} of {_label(row)}")
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
@@ -2029,7 +2030,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument(
         "--add", action="store_true",
-        help="write a piece the packet doesn't have yet, because the application form asks for it",
+        help="write a piece the packet doesn't have yet, because the application form asks for "
+        "it; for answers the packet has, draft more questions after them",
     )  # fmt: skip
     rv.add_argument("--llm", default="claude", help="the agent: claude (default) or copilot")
     rv.add_argument("--model", help="model for the agent")

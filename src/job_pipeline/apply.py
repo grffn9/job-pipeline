@@ -570,6 +570,12 @@ def parse_answers(text: str, count: int) -> list[str]:
 
 
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+_ANSWER_RE = re.compile(r"^## (\d+)\. ", re.M)
+
+
+def _last_answer(text: str) -> int:
+    """The number of answers.md's last question ("## 2. ..."); 0 when it has none."""
+    return max((int(n) for n in _ANSWER_RE.findall(text)), default=0)
 
 
 def essay_fields(text: str) -> list[forms.Field]:
@@ -1184,6 +1190,106 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
     return out
 
 
+# The Revisions lines add and remove write for a whole piece ("- 2026-11-21 added the cover
+# letter: ..."); "added 2 more questions to the essay answers" is not one.
+_ADDED_RE = re.compile(
+    r"^- \d{4}-\d{2}-\d{2} (added|removed) the (resume|cover letter|essay answers)(?::|$)", re.M
+)
+
+
+def was_added(folder: Path, piece: str) -> bool:
+    """Whether piece (REVISABLE) of this packet folder is one add wrote, from the review: the
+    last line notes.md's Revisions list has for it says it was added, not removed, and the
+    file is there. A rebuild starts a new notes.md, so what it writes never counts."""
+    if piece not in REVISABLE or not (folder / piece_file(folder, piece)).is_file():
+        return False
+    try:
+        notes = (folder / NOTES).read_text(encoding="utf-8")
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+        return False
+    _, found, revisions = notes.partition("\n## Revisions\n")
+    last = None
+    for m in _ADDED_RE.finditer(revisions if found else ""):
+        if m[2] == REVISABLE[piece]:
+            last = m[1]
+    return last == "added"
+
+
+def _drop_checked(folder: Path, piece: str) -> None:
+    """Take piece's entry out of the packet's CHECKED record, so --essays-only never reuses a
+    document that is gone."""
+    path = folder / CHECKED
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (ValueError, RecursionError):  # a damaged record: --essays-only ignores it anyway
+        return
+    items = found.get("documents") if isinstance(found, dict) else None
+    if not isinstance(items, list):
+        return
+    kept = [i for i in items if not (isinstance(i, dict) and i.get("kind") == piece)]
+    if len(kept) != len(items):
+        path.write_text(json.dumps({**found, "documents": kept}, indent=2) + "\n", "utf-8")
+
+
+def remove(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
+    """Delete one piece of a job's built packet that add wrote (was_added), from the page's
+    review, with the versions its revisions kept, and note the removal in notes.md; a piece
+    the build wrote is never removed. Outcome "removed", or "failed" with why (the packet is
+    then as it was)."""
+    out = Outcome(row["id"], "failed")
+    if piece not in REVISABLE:
+        out.message = "pick the resume, letter or answers to remove"
+        return out
+    label = REVISABLE[piece]
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to remove a {label} from"
+        return out
+    out.packet = folder.name
+    file = piece_file(folder, piece)
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.message = why
+        return out
+    try:
+        if not (folder / file).is_file():
+            out.message = f"the packet has no {label} to remove"
+            return out
+        if not was_added(folder, piece):
+            out.message = (
+                f"you can only remove a piece you added from the review: the {label} came "
+                "with the packet"
+            )
+            return out
+        try:
+            (folder / file).unlink()
+        except OSError:
+            out.message = f"couldn't remove the {label} (is {file} open in Word?)"
+            return out
+        for n, kept in _versions(folder):
+            if kept.name == f"{n}-{file}":
+                kept.unlink(missing_ok=True)
+        try:
+            (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
+        except OSError:
+            pass
+        try:
+            _drop_checked(folder, piece)
+        except OSError:
+            out.flags.append(f"couldn't take the {label} out of {CHECKED}")
+        day = (today or date.today()).isoformat()
+        try:
+            _add_revisions(folder, row, [f"- {day} removed the {label}"])
+        except OSError:
+            out.flags.append(f"couldn't note the removal in {NOTES}")
+    finally:
+        lock.unlink(missing_ok=True)
+    out.status, out.files = "removed", [file]
+    return out
+
+
 def revise(
     db: JobDB,
     row: dict,
@@ -1267,9 +1373,10 @@ def add(
     """Write a piece a job's built packet lacks (its resume, cover letter or essay answers)
     because the applicant found the application form asks for it too, from the page's review.
     details is what they noted the form asks for it (may be ""); for the essay answers, the
-    questions themselves (essay_fields). It is written and checked as a build writes it, and
-    the packet keeps its status. Outcome "added", or "failed" with why (the packet is then as
-    it was). person (applicant_name) names a new document, as a build names it."""
+    questions themselves (essay_fields), which a packet that has answers.md gets drafted after
+    the answers already there, left as they are. It is written and checked as a build writes
+    it, and the packet keeps its status. Outcome "added", or "failed" with why (the packet is
+    then as it was). person (applicant_name) names a new document, as a build names it."""
     out = Outcome(row["id"], "failed")
     details = (details or "").strip()
     if piece not in REVISABLE:
@@ -1282,7 +1389,7 @@ def add(
         return out
     name = out.packet = folder.name
     file = piece_file(folder, piece, person)
-    if (folder / file).exists():
+    if (folder / file).exists() and piece != "answers":  # more questions go after the answers
         out.message = f"the packet already has a {label}: ask the AI to change it instead"
         return out
     essays = essay_fields(details) if piece == "answers" else []
@@ -1350,6 +1457,7 @@ class _Job:
     essays: list[forms.Field] = field(default_factory=list)  # the form's required essays
     rule: str | None = None  # the posting's rule on applicants using AI, built with --force
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
+    first: int = 1  # the number answers.md gives the first of essays (more questions: after)
     checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
     found: str | None = None  # adding a document the form also asks for: what it asks (add)
@@ -1766,10 +1874,11 @@ class _Job:
         if entry.get("page_check"):
             self._checked_page(entry["page_check"], entry.get("page_flag"))
 
-    def _draft_answers(self, resume: str) -> None:
+    def _draft_answers(self, resume: str | None, kept: str | None = None) -> None:
         """Run the packet's letter prompt in questions mode on the form's essays (for a survey
         packet, the profile one, drawing on its experiences), then write answers.md from the
-        drafts it saved, with each one's length against its limit."""
+        drafts it saved, with each one's length against its limit; after kept, the answers.md
+        there was before, when more questions are added to it."""
         path = self.folder / ANSWERS_FILE
         path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
         self._step(_STEPS["questions"])
@@ -1780,7 +1889,11 @@ class _Job:
             self.drafts = parse_answers(path.read_text(encoding="utf-8-sig"), len(self.essays))
         except (OSError, ValueError) as e:  # UnicodeDecodeError is a ValueError
             raise _Failed(f"the agent's answers in {ANSWERS_FILE} aren't readable: {e}") from None
-        (self.folder / ANSWERS).write_text(self._answers_text(), encoding="utf-8")
+        if kept is None:
+            text = self._answers_text()
+        else:
+            text = kept.rstrip() + "\n\n" + "\n".join(self._answer_lines()).rstrip() + "\n"
+        (self.folder / ANSWERS).write_text(text, encoding="utf-8")
 
     def _answers_text(self) -> str:
         """answers.md: each question with its help text, its draft ready to copy, and the
@@ -1793,7 +1906,13 @@ class _Job:
             "each [placeholder] and keep to the limit, then paste each answer into the form.",
             "",
         ]
-        for i, (f, draft) in enumerate(zip(self.essays, self.drafts or [], strict=True), 1):
+        return "\n".join(lines + self._answer_lines()).rstrip() + "\n"
+
+    def _answer_lines(self) -> list[str]:
+        """answers.md's lines for each essay, numbered from self.first."""
+        lines: list[str] = []
+        pairs = zip(self.essays, self.drafts or [], strict=True)
+        for i, (f, draft) in enumerate(pairs, self.first):
             lines += [f"## {i}. {_line(f.label)}", ""]
             if about := _line(f.description):
                 lines += [f"Help text: {about}", ""]
@@ -1805,7 +1924,7 @@ class _Job:
                 fence += "`"
             length, _ = answer_length(draft, forms.answer_limit(f))
             lines += [f"{fence}text", draft, fence, "", f"Length: {length}", ""]
-        return "\n".join(lines).rstrip() + "\n"
+        return lines
 
     def _run(
         self,
@@ -1980,10 +2099,25 @@ class _Job:
             kept = record.read_bytes()
         except OSError:
             kept = None
+        path = self.folder / file
+        more = piece == "answers" and path.is_file()  # more questions, after those there
+        before = self.folder / WORK / f"before-{file}"
+        saved = False  # whether before holds the answers.md there was, to put back on a failure
         try:
+            if more:
+                before.parent.mkdir(exist_ok=True)
+                shutil.copyfile(path, before)
+                saved = True
             self._copy_resume()
             if piece == "answers":
-                self._draft_answers(sent)
+                answered = None
+                if more:
+                    try:
+                        answered = path.read_text(encoding="utf-8")
+                    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+                        raise _Failed(f"couldn't read the {file} already there") from None
+                    self.first = _last_answer(answered) + 1
+                self._draft_answers(sent, answered)
                 docs = [("questions", ANSWERS, "\n\n".join(self.drafts or []))]
                 what = f"{len(self.essays)} question{'s' if len(self.essays) > 1 else ''}"
             else:
@@ -1995,11 +2129,23 @@ class _Job:
                 docs = [(piece, file, self._final_text(file))]
                 what = _line(details)
             self._review(docs)
-            lines = [f"- {self.today.isoformat()} added the {REVISABLE[piece]}"]
-            lines[0] += f": {what}" if what else ""
+            if more:
+                lines = [f"- {self.today.isoformat()} added {what.replace(' ', ' more ', 1)} "
+                         "to the essay answers"]  # fmt: skip
+            else:
+                lines = [f"- {self.today.isoformat()} added the {REVISABLE[piece]}"]
+                lines[0] += f": {what}" if what else ""
             _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
+            if more:  # Undo last change takes the new questions back off
+                _keep_version(self.folder, file, before)
         except BaseException:
-            (self.folder / file).unlink(missing_ok=True)
+            if saved:
+                try:
+                    os.replace(before, path)
+                except OSError:
+                    pass  # the failed add's file stays; the message says what failed
+            elif not more:
+                path.unlink(missing_ok=True)
             try:
                 if kept is None:
                     record.unlink(missing_ok=True)
@@ -2060,7 +2206,7 @@ class _Job:
             f"the form has {n} required essay {questions}: drafts in {ANSWERS} to review before "
             "you paste them in (see below)"
         )
-        for i, (f, draft) in enumerate(zip(self.essays, self.drafts, strict=True), 1):
+        for i, (f, draft) in enumerate(zip(self.essays, self.drafts, strict=True), self.first):
             if not draft:
                 flag(f"{ANSWERS} has no draft for question {i}: write it yourself")
                 continue
