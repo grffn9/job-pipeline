@@ -1351,6 +1351,9 @@ class Workspace:
     company_scans: CompanyScans | None = None
     # The review's PDF of each packet .docx, cached outside its packets; None: no PDFs.
     previews: Previews | None = None
+    # The applicant's name (apply.applicant_name), read as each review opens: a packet built
+    # before it was known has its documents renamed after it then. "": they keep their names.
+    person: Callable[[], str] = lambda: ""
     # Reads a job's application form again (a DB row -> its fields, None when it can't be
     # read), outside any agent, for the review's Check the form again; None: this server can't.
     read_form: Callable[[dict], list[forms.Field] | None] | None = None
@@ -2284,6 +2287,7 @@ class Handler(BaseHTTPRequestHandler):
         if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
         row, folder = self._packet(int(job_id))
+        renamed = self._rename_documents(row) if what == "" else ""
         previews = self._ws().previews
         can_pdf = previews is not None and previews.available()
         pieces = review_pieces(folder, pdf=can_pdf)
@@ -2327,13 +2331,30 @@ class Handler(BaseHTTPRequestHandler):
                 "status": row.get("status") or "",
                 "url": url,  # the apply page, a web link only
                 "skipped": skipped,  # a stored link left out for not being one, to say so
-                "checks": review_checks(folder),
+                "checks": ([renamed] if renamed else []) + review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
                 "addable": addable_pieces(pieces, row.get("ai_rule")),
                 "files": packet_files(folder),
             }
         )
+
+    def _rename_documents(self, row: dict) -> str:
+        """Name the documents of a packet built before the applicant's name was known after
+        it (apply.rename_documents), as its review opens, so what they download carries it.
+        "" once they have it (or with no name to give them, or while a run works on the
+        packet, until the review opens again); else why not, for the review's checks, cut of
+        server paths."""
+        ws = self._ws()
+        person = ws.person()
+        if not apply.file_stem(person):
+            return ""
+        out = apply.rename_documents(row, applications=ws.applications, person=person)
+        if out.status != "failed":
+            return ""
+        logging.getLogger(__name__).warning("#%s: %s", row["id"], out.message)
+        why = redact.paths(out.message)
+        return f"Your documents are still named after the job, not you: {why}"
 
     def _pdf(self, folder: Path, piece: dict) -> Path:
         """The cached PDF of one of folder's review pieces, rendered first if this version of

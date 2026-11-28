@@ -2038,7 +2038,7 @@ function drawTable(t) {
   })));
   const body = el("tbody");
   for (const row of t.rows) {
-    body.append(el("tr", {}, ...row.map((cell) => {
+    body.append(el("tr", {}, ...row.cells.map((cell) => {
       const td = el("td", cell.span > 1 ? { colspan: cell.span } : {});
       for (const block of cell.blocks) td.append(drawBlock(block));
       return td;
@@ -2124,7 +2124,10 @@ function drawPages(preview, layout) {
 
 // A drawn block's measure, in px from its top: its height, where its text ends (the space after
 // may run past the bottom margin, as in Word), its space before, the boundaries between its
-// lines (a table's, between its rows) and its paragraph's keep and widow flags.
+// lines and its paragraph's keep and widow flags. A table's boundaries are those between its
+// rows and, in a row that may split (not cant_split, nor a header row), between its lines
+// (rowCuts); header: where its leading header rows end, which repeat atop each sheet it runs
+// onto (when there are rows after them).
 function measureBlock(box, block) {
   const { top, height } = box.getBoundingClientRect();
   const item = { height, bottom: height, before: 0, cuts: [] };
@@ -2135,15 +2138,22 @@ function measureBlock(box, block) {
     item.cuts = lineCuts(box.docText, top).filter((c) => c > item.before + 0.5 && c < item.bottom - 0.5);
     for (const key of ["keep_next", "keep_lines", "widow"]) if (block[key]) item[key] = true;
   } else if (box.tBodies && box.tBodies[0]) {
-    item.cuts = [...box.tBodies[0].rows].slice(1).map((row) => row.getBoundingClientRect().top - top);
+    const rows = [...box.tBodies[0].rows];
+    const flags = (r) => (block.rows && block.rows[r]) || {};
+    let lead = 0;
+    while (lead < rows.length && flags(lead).header) lead++;
+    if (lead && lead < rows.length) item.header = rows[lead].getBoundingClientRect().top - top;
+    rows.forEach((row, r) => {
+      if (r) item.cuts.push(row.getBoundingClientRect().top - top);
+      if (!flags(r).cant_split && !flags(r).header) item.cuts.push(...rowCuts(row, top));
+    });
+    item.cuts.sort((a, b) => a - b);
   }
   return item;
 }
 
-// Where one line of a paragraph ends and the next begins, in px from origin: the line boxes are
-// the text's rectangles grouped by the line they sit on, and each boundary is halfway between
-// one line's bottom and the next one's top.
-function lineCuts(text, origin) {
+// The lines of a paragraph's text, top to bottom: its rectangles grouped by the line they sit on.
+function lineBoxes(text) {
   const range = document.createRange();
   range.selectNodeContents(text);
   const mid = (r) => (r.top + r.bottom) / 2;
@@ -2156,9 +2166,32 @@ function lineCuts(text, origin) {
       line.bottom = Math.max(line.bottom, r.bottom);
     } else lines.push({ top: r.top, bottom: r.bottom });
   }
-  const cuts = [];
-  for (let i = 1; i < lines.length; i++) cuts.push(Math.round(((lines[i - 1].bottom + lines[i].top) / 2 - origin) * 100) / 100);
-  return cuts;
+  return lines;
+}
+
+// Halfway between one line's bottom and the next one's top, in px from origin.
+const between = (lines, origin) =>
+  lines.slice(1).map((line, i) => Math.round(((lines[i].bottom + line.top) / 2 - origin) * 100) / 100);
+
+// Where one line of a paragraph ends and the next begins, in px from origin.
+function lineCuts(text, origin) {
+  return between(lineBoxes(text), origin);
+}
+
+// Where a table row may split, in px from origin: between two lines of one of its cells (in a
+// paragraph or from one to the next), where no line of any cell runs across, as Word splits
+// each cell between its own lines.
+function rowCuts(row, origin) {
+  const { top, bottom } = row.getBoundingClientRect();
+  const lines = [];
+  const cuts = new Set();
+  for (const cell of row.cells) {
+    const own = [...cell.querySelectorAll(".doc-text")].flatMap(lineBoxes).sort((a, b) => a.top - b.top);
+    lines.push(...own);
+    for (const cut of between(own, origin)) cuts.add(cut);
+  }
+  const across = (y) => lines.some((l) => l.top < y - 0.5 && l.bottom > y + 0.5);
+  return [...cuts].filter((c) => c + origin > top + 0.5 && c + origin < bottom - 0.5 && !across(c + origin));
 }
 
 // Which part of each measured block goes on which sheet, as Word breaks pages: a list of sheets,
@@ -2168,8 +2201,9 @@ function lineCuts(text, origin) {
 // is left alone at the top or bottom of a sheet; keep with next moves a paragraph (and those
 // kept with it) to the sheet the next block starts on; a sheet that begins where the last ran
 // out drops the space before of its first block. A rule is dropped where keeping it would need
-// more than a sheet. items: {kind: "break"} or {height, bottom, before, cuts, keep_next,
-// keep_lines, widow} (measureBlock).
+// more than a sheet. A table that runs onto another sheet starts it with its header rows again,
+// a piece {at, from: 0, to: header, header: true}. items: {kind: "break"} or {height, bottom,
+// before, cuts, keep_next, keep_lines, widow, header} (measureBlock).
 function planPages(items, room) {
   const sheets = [[]];
   let y = 0;
@@ -2213,12 +2247,16 @@ function planPages(items, room) {
     }
     let from = start(item);
     for (;;) {
+      if (item.header && from >= item.header && !sheet().length && item.header < room) {
+        sheet().push({ at: i, from: 0, to: item.header, header: true });
+        y += item.header;
+      }
       if (fits(item.bottom - from)) {
         sheet().push({ at: i, from, to: null });
         y += item.height - from;
         return;
       }
-      const empty = !sheet().length;
+      const empty = sheet().every((piece) => piece.header); // nothing on it but repeated headers
       const left = item.cuts.filter((c) => c > from);
       const fit = left.filter((c) => fits(c - from)).length;
       let lines = item.keep_lines && !empty ? 0 : fit;

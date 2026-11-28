@@ -61,7 +61,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`previews.py` renders them with `pages.render`, outside the agent and cached per file
   version in the account's runs folder; until then, or without an exporter, `docx_page.py` reads
   the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages
-  (breaking pages between lines by Word's keep and widow rules, `planPages`), and
+  (breaking pages between lines by Word's keep and widow rules, splitting a table's rows
+  between their lines unless they can't split and repeating its header rows, `planPages`), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.
@@ -115,7 +116,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`;
   one the board can't serve may be read by the browser agent as a `form` run, `job-pipeline
   read-form --out` into `ui.BrowserForms` in the account's runs folder, where a server has
-  `agent_fill.unavailable()` None), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  `agent_fill.unavailable()` None; and
+  `apply.rename_documents` names an older packet's documents after the applicant without the
+  agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
+  `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
