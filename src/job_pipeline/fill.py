@@ -10,8 +10,8 @@ EEO, demographic and self-identification questions are never touched; legal and 
 questions, essays and everything else are left. blocker() spots a CAPTCHA or bot check, a
 sign-in or account step, or a verification code, which stop the fill: it never tries one.
 run() does the typing with Playwright (the optional "fill" extra) in a dedicated browser
-profile, then hands the browser over. Nothing here ever clicks Submit, and while it fills, any
-form submission the page would make is blocked.
+profile, one form per tab of one browser, then hands the browser over. Nothing here ever
+clicks Submit, and while it fills, any form submission the page would make is blocked.
 """
 
 from __future__ import annotations
@@ -625,7 +625,7 @@ def _launch(p: Any, profile: Path, channel: str | None, headless: bool) -> Any:
     )
 
 
-def _wait_for_close(page: Any, context: Any) -> None:
+def _wait_for_close(pages: list[Any], context: Any) -> None:
     """Leave the browser to the person until they close every tab of it, or the browser (on
     macOS, closing the window leaves the browser running)."""
     try:
@@ -657,61 +657,98 @@ def _report(plan: Plan, result: Result, say: Callable[[str], None]) -> None:
             say(f"    - {' '.join(label.split())} ({why})")
     if result.stopped:
         say("  Take it from here in the browser: complete that step yourself, finish the form,")
-        say("  then Submit it yourself. Close the browser when you're done.")
+        say("  then Submit it yourself.")
     else:
-        say("  Check every field and answer what's left, then Submit it yourself. Close the")
-        say("  browser when you're done.")
+        say("  Check every field and answer what's left, then Submit it yourself.")
+
+
+@dataclass(frozen=True)
+class Tab:
+    """One form to fill in its own tab: its url and plan, and the lines said before it (a
+    heading naming the job, then notes such as where its essay drafts are)."""
+
+    url: str
+    plan: Plan
+    heading: str = ""
+    notes: tuple[str, ...] = ()
+
+
+def _fill_page(page: Any, tab: Tab) -> Result:
+    """Load tab's form in page and carry out its plan, stopping at a blocker on the page."""
+    result = Result()
+    try:
+        page.goto(tab.url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
+    except Exception as e:  # noqa: BLE001 - offline, or the board is down: hand it over
+        result.stopped, result.loaded = f"the form didn't load: {_first_line(e)}", False
+        return result
+    _settle(page)
+    _wait_for_form(page, tab.plan)
+    result.stopped = _blocked(page)
+    if result.stopped:
+        return result
+    page.evaluate(_GUARD, True)
+    for step in tab.plan.steps:
+        try:
+            done = _do(page, step)
+        except Exception:  # noqa: BLE001 - hidden, disabled or redrawn: skip it
+            done = False
+        (result.filled if done else result.missing).append(step)
+        result.stopped = _blocked(page)
+        if result.stopped:
+            break
+    try:
+        page.evaluate(_GUARD, False)  # the person's own Submit must work
+    except Exception:  # noqa: BLE001 - the page went away: nothing to release
+        pass
+    return result
 
 
 def run(
-    url: str,
-    plan: Plan,
+    tabs: list[Tab],
     *,
     profile_dir: Path,
     channel: str | None = None,
     headless: bool = False,
     say: Callable[[str], None] = print,
-    hand_over: Callable[[Any, Any], None] | None = None,
-) -> Result:
-    """Open url in a browser on profile_dir, carry out plan's steps, report, and hand the
-    browser over (by default: wait for the person to close it). A blocker on the page, before
-    or after any step, stops the fill there. FillError when no browser can start."""
+    hand_over: Callable[[list[Any], Any], None] | None = None,
+) -> list[Result]:
+    """Open each tab's form in its own tab of one browser on profile_dir, one after another:
+    carry out its plan and report on it. A blocker on a page, before or after any step, stops
+    that tab's fill there and only that tab's. Then hand the browser over once (by default:
+    wait for the person to close it). One Result per tab, in order. FillError when no browser
+    can start."""
     check()
     from playwright.sync_api import sync_playwright
 
-    result = Result()
+    results: list[Result] = []
     with sync_playwright() as p:
         context = _launch(p, profile_dir, channel, headless)
         try:
-            page = context.pages[0] if context.pages else context.new_page()
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
-            except Exception as e:  # noqa: BLE001 - offline, or the board is down: hand it over
-                result.stopped, result.loaded = f"the form didn't load: {_first_line(e)}", False
-            else:
-                _settle(page)
-                _wait_for_form(page, plan)
-                result.stopped = _blocked(page)
-            if not result.stopped:
-                page.evaluate(_GUARD, True)
-                for step in plan.steps:
-                    try:
-                        done = _do(page, step)
-                    except Exception:  # noqa: BLE001 - hidden, disabled or redrawn: skip it
-                        done = False
-                    (result.filled if done else result.missing).append(step)
-                    result.stopped = _blocked(page)
-                    if result.stopped:
-                        break
+            pages: list[Any] = []
+            for i, tab in enumerate(tabs):
+                if tab.heading:
+                    say(tab.heading + (f" (tab {i + 1} of {len(tabs)})" if len(tabs) > 1 else ""))
+                for note in tab.notes:
+                    say(note)
                 try:
-                    page.evaluate(_GUARD, False)  # the person's own Submit must work
-                except Exception:  # noqa: BLE001 - the page went away: nothing to release
-                    pass
-            _report(plan, result, say)
-            (hand_over or _wait_for_close)(page, context)
+                    blank = context.pages[0] if not pages and context.pages else None
+                    page = blank or context.new_page()
+                except Exception as e:  # noqa: BLE001 - the person closed the browser
+                    why = f"the browser closed before this form opened: {_first_line(e)}"
+                    result = Result(stopped=why, loaded=False)
+                else:
+                    pages.append(page)
+                    result = _fill_page(page, tab)
+                results.append(result)
+                _report(tab.plan, result, say)
+            if len(tabs) > 1:
+                say("Each form is in its own tab. Close the browser when you're done.")
+            else:
+                say("Close the browser when you're done.")
+            (hand_over or _wait_for_close)(pages, context)
         finally:
             try:
                 context.close()
             except Exception:  # noqa: BLE001 - the person already closed it
                 pass
-    return result
+    return results
