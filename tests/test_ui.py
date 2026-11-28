@@ -2813,6 +2813,114 @@ def test_checking_the_form_needs_a_job_with_a_packet(site):
     assert form.calls == []
 
 
+# --- reading a form its board can't serve with the browser agent, as a run ---
+
+
+def browser_forms(site):
+    """The site's server can read forms with the browser agent: its reads kept in forms/."""
+    site.ws.browser_forms = ui.BrowserForms(site.tmp_path / "forms", ["--db", "jobs.db"])
+    return site.ws.browser_forms
+
+
+def test_a_form_the_board_cant_read_is_offered_to_the_browser_agent(site):
+    packet(site, letter=False, answers=False)
+    site.ws.read_form = FakeForm(None)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["read"] is False and data["browser"] is False  # this server can't
+    assert data["message"] == ui.FORM_UNREAD
+    browser_forms(site)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["read"] is False and data["browser"] is True
+    assert data["message"] == ui.FORM_UNREAD_BROWSER
+    site.ws.read_form = FakeForm(FORM)  # a form the board reads needs no browser
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert (data["read"], data["browser"], data["source"]) == (True, False, "board")
+
+
+def test_an_account_without_ai_is_never_offered_the_browser_read(site):
+    packet(site, letter=False)
+    site.ws.read_form, site.ws.ai = FakeForm(None), False
+    browser_forms(site)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["browser"] is False and data["message"] == ui.FORM_UNREAD
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 403
+    assert site.launch.calls == []
+
+
+def test_reading_the_form_in_a_browser_queues_a_run(site):
+    packet(site, letter=False, answers=False)
+    forms_kept = browser_forms(site)
+    status, _, data = post(site, "/api/review/form/browser", {"id": site.ids.ready})
+    assert status == 202 and data["run"]["what"] == "form"
+    assert site.ws.runs.wait_idle(10)
+    out = str(forms_kept.path(site.ids.ready))
+    assert site.launch.calls == [
+        ["read-form", str(site.ids.ready), "--out", out, "--headless", "--db", "jobs.db"]
+    ]
+
+
+def test_once_the_browser_read_is_done_the_check_marks_what_the_form_asks(site):
+    from job_pipeline import agent_fill
+
+    packet(site, letter=False, answers=False)
+    site.ws.read_form = FakeForm(None)
+    kept = browser_forms(site).path(site.ids.ready)
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    agent_fill.save_form(kept, [*FORM, rule], url="https://apply.example/4")
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert (data["read"], data["source"]) == (True, "browser")
+    assert [m["piece"] for m in data["missing"]] == ["letter"]  # no essays under the rule
+    assert data["missing"][0]["details"] == "Address it to the hiring team."
+    assert data["browser"] is True  # it may be read again
+    with site.ws.open_db() as db:
+        assert "Do not use AI" in db.get(site.ids.ready)["ai_rule"]
+
+
+def test_a_server_without_the_browser_agent_refuses_the_browser_read(site):
+    packet(site)
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 409
+    browser_forms(site)
+    assert post(site, "/api/review/form/browser", {})[0] == 400
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ml})[0] == 409  # no packet
+    assert call(site, "POST", "/api/review/form/browser", {"id": site.ids.ready})[0] == 403
+    assert site.launch.calls == []
+
+
+def test_a_browser_read_waits_while_a_run_works_on_the_packet(site):
+    packet(site)
+    browser_forms(site)
+    site.ws.runs = ui.Runs(launch := FakeLaunch(hold=True), site.tmp_path / "logs")
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 202
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 409
+    launch.release.set()
+    assert site.ws.runs.wait_idle(10)
+
+
+def test_browser_reads_are_logged_and_never_count_toward_the_daily_cap(tmp_path):
+    ledger = ai_usage.Ledger(tmp_path / "usage.jsonl")
+    runs = ui.Runs(FakeLaunch(), tmp_path / "logs", usage=ui.Usage(ledger, "a@example.com", 1))
+    built = []
+    runs.after_build = built.append
+    runs.submit([3], ["read-form", "3"], what="form")
+    runs.submit([4], ["read-form", "4"], what="form")  # past a cap of 1: not a packet
+    assert runs.wait_idle(10)
+    assert [(e["what"], e["event"]) for e in ledger.entries()] == [
+        ("form", "start"), ("form", "end"), ("form", "start"), ("form", "end")
+    ]  # fmt: skip
+    runs.submit([5], ["apply", "5"])  # the day's one packet is still there
+    assert runs.wait_idle(10)
+    time.sleep(0.2)
+    assert built == [[5]]  # only a build's documents are pre-rendered
+
+
+def test_a_broken_browser_read_is_no_read(tmp_path):
+    kept = ui.BrowserForms(tmp_path / "forms", [])
+    assert kept.fields(4) is None
+    kept.path(4).parent.mkdir(parents=True)
+    kept.path(4).write_text("{", encoding="utf-8")
+    assert kept.fields(4) is None
+
+
 def revised(site, piece="resume"):
     """The ready job's packet after one revision of piece: the version it replaced is kept."""
     from test_apply_build import write_docx
@@ -3773,6 +3881,23 @@ def test_ui_caches_each_accounts_review_pdfs_in_its_own_runs_folder(served):
     assert me.previews.folder == folder_of(ME) / "runs" / "previews"  # never in a packet
     assert friend.previews.folder == folder_of(FRIEND) / "runs" / "previews"
     assert me.previews.exporters is None  # the installed exporters, read at each render
+
+
+def test_ui_reads_forms_in_a_browser_only_where_the_server_can(served, monkeypatch, capsys):
+    off = "JOB_PIPELINE_BROWSER_AGENT isn't on"
+    monkeypatch.setattr(cli.agent_fill, "unavailable", lambda: off)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert served.servers[0].app.workspace_for(ME).browser_forms is None
+    assert f"Browser form reads: off ({off}" in capsys.readouterr().out
+    monkeypatch.setattr(cli.agent_fill, "unavailable", lambda: None)
+    assert cli.main(["ui", "--no-browser", "--llm", "copilot", "--model", "gpt-5"]) == 0
+    me = served.servers[1].app.workspace_for(ME).browser_forms
+    assert me.folder == folder_of(ME) / "runs" / "forms"  # never in a packet
+    assert me.args == ["--db", str(folder_of(ME) / "jobs.db"),
+                       "--sources", str(Path("sources.yaml").resolve())]  # fmt: skip
+    assert "Browser form reads: on" in capsys.readouterr().out
+    assert cli.main(["ui", "--no-browser", "--llm", "claude:sonnet"]) == 0
+    assert served.servers[2].app.workspace_for(ME).browser_forms.args[-2:] == ["--model", "sonnet"]
 
 
 def test_ui_reads_each_jobs_form_from_its_board_in_sources_yaml(served, monkeypatch):

@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from . import (
@@ -732,6 +732,80 @@ def cmd_revise(args) -> int:
     return 0
 
 
+def cmd_read_form(args) -> int:
+    """Read a job's application form with the browser agent (Claude Code + Playwright MCP),
+    for a form its board can't serve: show what it asks, or keep it at --out for the page's
+    review (its browser read). A rule on applicants using AI found there is recorded on the
+    job, as a build records it. Nothing is filled in or sent."""
+    try:
+        spec = agent.parse("claude", args.model)
+        agent._exe("claude")
+    except llm.LLMError as e:
+        _print(f"error: {e}")
+        return 2
+    reporter = progress.FileProgress(Path(args.progress)) if args.progress else None
+
+    def failed(label: str, why: str) -> int:
+        if reporter is not None:
+            reporter.finished(args.id, "failed", why)
+        _print(f"  ✗ {label}: {why}")
+        return 1
+
+    with _open_db(args, create=False) as db:
+        try:
+            row = db.get(args.id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        label = _label(row)
+        on_file = load_sources(Path(args.sources)) if Path(args.sources).exists() else {}
+        url = posting.apply_url(row, posting.lookup(on_file, row.get("company") or ""))
+        if not url:
+            return failed(label, "the job has no link to its application form")
+        if reporter is not None:
+            reporter.step(args.id, "Reading the application form in a browser")
+        _print(f"  ↗ {label}: reading {url} with the browser agent (Claude Code + Playwright MCP)")
+        stamp = f"{datetime.now():%H%M%S}"
+        log_dir = _runs_root() / date.today().isoformat() / f"read-form-{args.id}-{stamp}"
+        try:
+            with agent.hangup_interrupts():
+                fields, page_text, blocker = agent_fill.read_form(
+                    url,
+                    spec,
+                    log_dir=log_dir,
+                    browser_channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
+                    user_data_dir=fill.profile_dir(ROOT),
+                    timeout=args.timeout * 60,
+                    visible=not args.headless,
+                )
+        except KeyboardInterrupt:
+            _print("Stopped.")
+            return 130
+        except (llm.LLMError, OSError) as e:
+            return failed(label, f"the browser agent couldn't run: {e}")
+        if blocker:
+            return failed(label, f"the browser agent stopped at {blocker}")
+        if not fields:
+            return failed(label, "the browser agent found no form fields on the page")
+        rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields]) or ""
+        if rule and not row.get("ai_rule"):
+            db.set_ai_rule(args.id, rule)
+    if args.out:
+        agent_fill.save_form(Path(args.out), fields, url=url, rule=rule)
+    else:
+        for f in fields:
+            need = "required" if f.required else "optional"
+            about = f": {f.description}" if f.description else ""
+            _print(f"  - {f.label} ({f.kind}, {need}){about}")
+    count = f"{len(fields)} field{'s' if len(fields) != 1 else ''}"
+    if reporter is not None:
+        reporter.finished(args.id, "read", f"Read the application form: {count}")
+    _print(f"Read the application form of {label}: {count}")
+    if rule:
+        _print(f'  - the posting has a rule on applicants using AI: "{rule}"')
+    return 0
+
+
 def cmd_apply(args) -> int:
     """Build application packets for the jobs picked by id or with --top."""
     if bool(args.ids) == (args.top is not None):
@@ -1080,12 +1154,7 @@ def _agent_fill(
     answers_file = folder / apply.ANSWERS
     answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
 
-    b = posting.board(row, entry)
-    url = (
-        b.source.apply_page(b.params, b.job.job_id)
-        if b and b.source.apply_page
-        else row.get("url") or ""
-    )
+    url = posting.apply_url(row, entry)
     if not url:
         _print(f"  - {label}: no apply URL found for this job")
         return 1
@@ -1355,6 +1424,22 @@ def _ui_revise_args(args, db_path: Path, prefs: Path) -> list[str]:
     return [a for a in _ui_apply_args(args, db_path, prefs) if a not in drop]
 
 
+def _ui_form_args(args, db_path: Path) -> list[str]:
+    """The flags each browser read of a form the page's review starts gets after its id,
+    --out and --headless: the account's database, sources.yaml, and the ui's model when its
+    agent is claude (the browser agent always is)."""
+    out = ["--db", str(db_path), "--sources", str(Path(args.sources).resolve())]
+    spec = agent.parse(args.llm, args.model)
+    return out + (["--model", spec.model] if spec.name == "claude" and spec.model else [])
+
+
+def _browser_forms_line(why: str | None) -> str:
+    """What the server says at start about reading forms in a browser from the review."""
+    if why is None:
+        return "Browser form reads: on (the review reads forms its board can't serve)"
+    return f"Browser form reads: off ({why}; see {agent_fill.BROWSER_AGENT_VAR} in .env.example)"
+
+
 MAX_RUNS_VAR = "JOB_PIPELINE_MAX_RUNS"
 DAILY_APPLY_VAR = "JOB_PIPELINE_DAILY_APPLY_LIMIT"
 
@@ -1523,6 +1608,9 @@ def _ui_workspace(
     book = CompanyBook(paths.onboarding)  # the Companies tab's notes and how each scan went
     pull = onboarding.Pull(fetch, on_done=book.record_scan)
     rescans = ui.CompanyScans(fetch, slots=limits.slots, usage=usage, on_done=book.record_scan)
+    browser_forms = None
+    if agent_fill.unavailable() is None:  # outside every packet folder, as previews are
+        browser_forms = ui.BrowserForms(paths.runs / "forms", _ui_form_args(args, paths.db))
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
@@ -1544,6 +1632,7 @@ def _ui_workspace(
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
         read_form=read_form,
+        browser_forms=browser_forms,
     )
 
 
@@ -1630,6 +1719,7 @@ def cmd_ui(args) -> int:
         _print(_ai_line(policy))
         _print(_own_keys_line(secret))
         _print(_limits_line(limits))
+        _print(_browser_forms_line(agent_fill.unavailable()))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:
@@ -2090,6 +2180,27 @@ def build_parser() -> argparse.ArgumentParser:
     _progress_flag(rv)
     _account_flag(rv)
     rv.set_defaults(func=cmd_revise)
+
+    rf = sub.add_parser(
+        "read-form",
+        help="read a job's application form with a browser agent (for boards whose form "
+        "can't be read otherwise)",
+        description="Have a locked-down browser agent (Claude Code + Playwright MCP) read the "
+        "job's application form and list what it asks. Nothing is filled in or sent.",
+    )
+    rf.add_argument("id", type=int, metavar="ID", help="a job id from `job-pipeline list`")
+    rf.add_argument("--out", metavar="FILE", help="keep what it read in this JSON file")
+    rf.add_argument("--headless", action="store_true", help="run the browser without a window")
+    rf.add_argument("--model", help="model for the agent")
+    rf.add_argument(
+        "--timeout", type=_minutes, default=5.0, metavar="MIN",
+        help="minutes the read may take (default 5)",
+    )  # fmt: skip
+    rf.add_argument("--db", help=DB_HELP)
+    rf.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
+    _progress_flag(rf)
+    _account_flag(rf)
+    rf.set_defaults(func=cmd_read_form)
 
     ad = sub.add_parser(
         "add",
