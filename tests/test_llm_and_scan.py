@@ -1161,6 +1161,24 @@ def test_scan_records_no_mission_signal_without_causes_or_an_ai(monkeypatch):
     assert [j.mission for j in res.matches] == [0]
 
 
+def test_a_rescan_after_the_causes_change_rerates_the_stored_job(monkeypatch, tmp_path):
+    from job_pipeline.db import JobDB
+
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA")]))
+
+    def rescan(causes, score):
+        backend = TaskBackend({"classify": [MATCH], "mission": [{"id": 0, "mission": score}]})
+        res = scan.scan_company(ACME, backend, Prefs(mission=causes))
+        with JobDB(tmp_path / "jobs.db") as db:
+            db.add(res.matches, "2026-11-27")
+            return [r["mission"] for r in db.list()]
+
+    assert rescan("climate", 2) == [2]
+    assert rescan("Climate ", 5) == [2]  # the same causes: the stored score stays
+    assert rescan("public health", 5) == [5]  # new causes: rated again
+    assert rescan("", 1) == [5]  # no causes: nothing rated, nothing replaced
+
+
 def test_mission_ranks_a_companys_matches(monkeypatch):
     monkeypatch.setattr(
         scan,
@@ -1173,6 +1191,81 @@ def test_mission_ranks_a_companys_matches(monkeypatch):
     )
     res = scan.scan_company(ACME, backend, Prefs(mission="climate", rank=("mission",)))
     assert [(j.title, j.mission) for j in res.matches] == [("ML Engineer", 5), ("AI Engineer", 2)]
+
+
+# --- the company-level culture signal: fills a posting that says nothing about its team ---
+
+
+class CultureBackend(FakeBackend):
+    """Answers classify and enrich like FakeBackend, and the company culture task with company."""
+
+    def __init__(self, verdicts, enrich=None, company=None):
+        super().__init__(verdicts, enrich)
+        self.company, self.tasks = company, []
+
+    def run(self, prompt, web=False, task=None):
+        self.tasks.append(task)
+        if task == "company_culture":
+            self.prompts.append(prompt)
+            return json.dumps(self.company)
+        return super().run(prompt, web, task)
+
+
+def culture_scan(monkeypatch, enrich, company, n=2):
+    postings = [posting(f"AI Engineer {i}", "Boston, MA", "Build agents.") for i in range(n)]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    verdicts = [{"id": i, "match": True, "level": "entry", "category": "Similar"} for i in range(n)]
+    backend = CultureBackend(verdicts, enrich=enrich, company=company)
+    res = scan.scan_company(ACME, backend)
+    return {j.title: j.culture for j in res.matches}, backend
+
+
+def test_a_posting_with_no_culture_signal_takes_its_companys(monkeypatch):
+    scores, backend = culture_scan(monkeypatch, [], {"culture": 3}, n=1)
+    assert scores == {"AI Engineer 0": 3}
+    assert backend.tasks.count("company_culture") == 1
+
+
+def test_the_postings_own_culture_score_wins_over_the_companys(monkeypatch):
+    enrich = [{"id": 0, "culture": 1}, {"id": 1, "culture": 0}]
+    scores, _ = culture_scan(monkeypatch, enrich, {"culture": 3})
+    assert scores == {"AI Engineer 0": 1, "AI Engineer 1": 3}
+
+
+def test_the_company_culture_is_asked_once_per_scan_not_once_per_job(monkeypatch):
+    scores, backend = culture_scan(monkeypatch, [], {"culture": 2}, n=3)
+    assert set(scores.values()) == {2}
+    assert backend.tasks.count("company_culture") == 1
+
+
+def test_the_company_culture_is_not_asked_when_every_posting_has_its_own(monkeypatch):
+    enrich = [{"id": 0, "culture": 3}, {"id": 1, "culture": 1}]
+    scores, backend = culture_scan(monkeypatch, enrich, {"culture": 2})
+    assert scores == {"AI Engineer 0": 3, "AI Engineer 1": 1}
+    assert "company_culture" not in backend.tasks
+
+
+def test_a_company_with_no_culture_signal_leaves_the_postings_at_no_signal(monkeypatch):
+    scores, _ = culture_scan(monkeypatch, [], {"culture": 0})
+    assert set(scores.values()) == {0}
+
+
+def test_the_company_culture_read_uses_the_careers_site_the_scan_reads(monkeypatch):
+    jobs = [Job("", "AI Engineer", "https://acme.com/jobs/1", source="llm", description="x")]
+    monkeypatch.setattr(llm, "scan_site", lambda *a, **kw: jobs)
+    verdicts = [{"id": 0, "match": True, "level": "entry", "category": "Similar"}]
+    backend = CultureBackend(verdicts, company={"culture": 3})
+    company = Company("Acme", source="llm", params={"careers_url": "https://acme.com/careers"})
+    (j,) = scan.scan_company(company, backend).matches
+    assert j.culture == 3
+    assert "https://acme.com/careers" in backend.prompts[-1]
+
+
+def test_without_the_ai_no_company_culture_is_recorded(monkeypatch):
+    postings = [posting("AI Engineer", "Boston, MA", "Build agents.")]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    (j,) = scan.scan_company(ACME, None).matches
+    assert j.culture == 0
 
 
 # --- the company's own job security (llm.rate_company_stability) when a posting says nothing ---

@@ -26,7 +26,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `job-pipeline usage` reports; per-account daily packet caps are `ui.DailyCaps`), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
-  `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key),
+  `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key;
+  a posting's 0 takes `llm.company_culture`, the company's own pages, once per company per scan),
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),

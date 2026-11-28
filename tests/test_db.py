@@ -360,6 +360,7 @@ NEW_COLUMNS = V2_ONLY | {
     "culture",
     "growth",
     "mission",
+    "mission_causes",
     "balance",
     "stability",
     "entered",
@@ -1386,6 +1387,82 @@ def test_rescan_fills_a_rows_missing_mission_but_never_replaces_it(tmp_path):
         assert db.list()[0]["mission"] == 2
         assert db.add([make("ML Engineer", mission=5)], "2026-11-28").updated == []
         assert db.list()[0]["mission"] == 2
+
+
+def test_rescan_rerates_mission_after_the_causes_change(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        assert row["mission_causes"] == "aaa"
+        again = make("ML Engineer", mission=5, mission_causes="bbb")
+        assert db.add([again], "2026-11-27").updated == [row["id"]]
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (5, "bbb")
+
+
+def test_rescan_keeps_mission_rated_against_the_same_causes(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        again = make("ML Engineer", mission=5, mission_causes="aaa")
+        assert db.add([again], "2026-11-27").updated == []
+        assert db.get(row["id"])["mission"] == 2
+
+
+def test_rescan_rerates_a_mission_stored_before_its_causes_were_recorded(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2)], "2026-11-26")  # causes unknown
+        (row,) = db.list()
+        db.add([make("ML Engineer", mission=4, mission_causes="aaa")], "2026-11-27")
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (4, "aaa")
+
+
+def test_clearing_the_causes_leaves_stored_mission_alone(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        assert db.add([make("ML Engineer")], "2026-11-27").updated == []  # rated nothing
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (2, "aaa")
+
+
+def test_new_causes_never_replace_a_mission_corrected_by_hand(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        db.update(row["id"], mission="4")
+        db.add([make("ML Engineer", mission=1, mission_causes="bbb")], "2026-11-27")
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (4, "aaa")
+
+
+def test_new_causes_never_replace_mission_on_a_started_job(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        db.update(row["id"], status="applied")
+        db.add([make("ML Engineer", mission=5, mission_causes="bbb")], "2026-11-27")
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (2, "aaa")
+
+
+def test_a_v15_database_gains_the_mission_causes_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer", mission=3)], "2026-11-26")
+    conn = sqlite3.connect(path)  # back to version 15: before the causes were recorded
+    conn.execute("ALTER TABLE jobs DROP COLUMN mission_causes")
+    conn.execute("UPDATE schema_version SET version = 15")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["mission_causes"] == ""  # read before the upgrade: unknown
+        db.add([make("ML Engineer", mission=5, mission_causes="aaa")], "2026-11-27")
+        assert db.list()[0]["mission"] == 5
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "mission_causes" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v15.db"))
 
 
 @pytest.mark.parametrize("typed, read", [("lots", 0), ("4", 4), (-1, 0), (9, 9)])

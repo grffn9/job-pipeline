@@ -1637,6 +1637,65 @@ def test_apply_dry_run_says_whether_an_optional_letter_is_written(applying, caps
     )
 
 
+def _store_form(db_path, job_id: int, essays: int) -> None:
+    with JobDB(db_path) as db:
+        db.conn.execute("UPDATE jobs SET form_read = 1, essays = ? WHERE id = ?", (essays, job_id))
+        db.conn.commit()
+
+
+def test_apply_dry_run_with_essays_says_how_many_answers_would_be_drafted(applying, capsys):
+    _store_form(applying.db, 1, 2)  # job 2's form was never read
+    assert run_apply(applying, "1", "2", "--dry-run", "--essays") == 0
+    out = capsys.readouterr().out
+    assert "-> 1_Acme_MLEngineer (cover letter: none; essays: 2 to draft)\n" in out
+    assert "-> 2_Zeta_ForwardDeployedEngineer (cover letter: none; essays: form not read)\n" in (
+        out
+    )
+    assert "an AI rule there skips the essay drafts" in out
+    assert "form and AI-rule checks run only when building" in out
+    assert applying.built == []
+
+    _store_form(applying.db, 1, 1)
+    _store_form(applying.db, 2, 0)
+    assert run_apply(applying, "1", "2", "--dry-run", "--essays") == 0
+    out = capsys.readouterr().out
+    assert "-> 1_Acme_MLEngineer (cover letter: none; essays: 1 to draft)\n" in out
+    assert "-> 2_Zeta_ForwardDeployedEngineer (cover letter: none; essays: none on the form)\n" in (
+        out
+    )
+
+
+def test_apply_dry_run_without_essays_hints_at_a_stored_forms_essays(applying, capsys):
+    _store_form(applying.db, 1, 2)
+    _store_form(applying.db, 2, 1)
+    assert run_apply(applying, "1", "2", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert (
+        "-> 1_Acme_MLEngineer (cover letter: none; 2 essays on the form: "
+        "add --essays to draft them)\n"
+    ) in out
+    assert (
+        "-> 2_Zeta_ForwardDeployedEngineer (cover letter: none; 1 essay on the form: "
+        "add --essays to draft it)\n"
+    ) in out
+    assert "essay drafts" not in out  # the closing note's AI-rule line is for --essays
+
+    _store_form(applying.db, 1, 0)
+    assert run_apply(applying, "1", "--dry-run") == 0
+    assert "-> 1_Acme_MLEngineer (cover letter: none)\n" in capsys.readouterr().out
+
+
+def test_apply_dry_run_says_essays_are_not_drafted_under_a_stored_ai_rule(applying, capsys):
+    _store_form(applying.db, 1, 2)
+    with JobDB(applying.db) as db:
+        db.set_ai_rule(1, "No AI tools")
+    assert run_apply(applying, "1", "--dry-run", "--force", "--essays") == 0
+    out = capsys.readouterr().out
+    assert "(cover letter: none; essays: not drafted under its AI rule) · --force builds" in out
+    assert run_apply(applying, "1", "--dry-run", "--force") == 0
+    assert "add --essays" not in capsys.readouterr().out
+
+
 LETTER_WITH_AN_ARGUMENT = """\
 ---
 arguments:
