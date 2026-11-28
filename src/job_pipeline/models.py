@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from .comp import Pay
@@ -13,6 +14,18 @@ CATEGORIES = {
     "AI Automation": 4,
     "Similar": 5,
 }
+
+
+def category_priority(category: str, titles: Sequence[str] = ()) -> int:
+    """Lower is better: a category naming one of the setup survey's job titles (titles, most
+    wanted first; any case) ranks in their order, then the AI categories in CATEGORIES order
+    ("Similar" last of them), then anything else. No titles: just CATEGORIES order."""
+    want = " ".join(str(category or "").split()).lower()
+    for i, title in enumerate(titles):
+        if want and " ".join(str(title).split()).lower() == want:
+            return i
+    return len(titles) + CATEGORIES.get(category or "", len(CATEGORIES))
+
 
 # Where an application stands, in the order it usually moves. "ready": `job-pipeline apply` built
 # its application packet (tailored resume and cover letter) and it waits for you to submit it.
@@ -70,7 +83,7 @@ class Job:
 
     @property
     def priority(self) -> int:
-        return CATEGORIES.get(self.category, len(CATEGORIES))
+        return category_priority(self.category)
 
     def key(self) -> str:
         return self.job_id or self.url

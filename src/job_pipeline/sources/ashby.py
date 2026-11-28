@@ -65,12 +65,25 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
 # The posting API has no form, so details() asks the GraphQL API behind jobs.ashbyhq.com.
 # It is undocumented: any error or unexpected shape leaves the job as it was.
 GRAPHQL = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting"
-_FORM_QUERY = (
-    "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) "
-    "{ jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, "
-    "jobPostingId: $jobPostingId) { id applicationForm { sections { fieldEntries "
-    "{ isRequired field } } } } }"
-)
+_FORM = "applicationForm { sections { fieldEntries { isRequired field } } }"
+# What the same query returns about the posting itself, checked live on the openai and
+# snowflake boards (2026-11-27): title, locationName, secondaryLocationNames (a list of names),
+# workplaceType (Remote/Hybrid/OnSite, as the listing's) and descriptionHtml. There is no
+# descriptionPlain, jobUrl, isRemote, address or secondaryLocations, and a posting the board no
+# longer has comes back as jobPosting: null. (It also has isListed, employmentType,
+# departmentName and compensationTierSummary, a summary line rather than the listing's tiers.)
+_TEXT = "title locationName secondaryLocationNames workplaceType descriptionHtml"
+
+
+def _query(*parts: str) -> str:
+    return (
+        "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) "
+        "{ jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, "
+        f"jobPostingId: $jobPostingId) {{ id {' '.join(parts)} }} }}"
+    )
+
+
+_FORM_QUERY = _query(_FORM)
 # Ashby field types as forms.Field kinds. "String" is any free text, short or long.
 _KINDS = {
     "File": "file",
@@ -105,20 +118,86 @@ def _fields(data: object) -> list[forms.Field] | None:
     return out or None
 
 
-def form(job: Job, params: dict) -> list[forms.Field] | None:
-    """The application form's fields (one request), or None when there is none to read."""
+def _ask(job: Job, params: dict, query: str) -> object:
+    """ApiJobPosting's reply for job (one request). Raises FetchError."""
     posting_id = job.job_id.rsplit(":", 1)[-1]
     # org is URL-encoded for fetch() ("Acme%20AI"); this API wants the plain name.
     org = unquote(params["org"])
     body = {
         "operationName": "ApiJobPosting",
         "variables": {"organizationHostedJobsPageName": org, "jobPostingId": posting_id},
-        "query": _FORM_QUERY,
+        "query": query,
     }
+    return post_json(GRAPHQL, body)
+
+
+def form(job: Job, params: dict) -> list[forms.Field] | None:
+    """The application form's fields (one request), or None when there is none to read."""
     try:
-        return _fields(post_json(GRAPHQL, body))
+        return _fields(_ask(job, params, _FORM_QUERY))
     except FetchError:
         return None
+
+
+_GONE = object()  # the reply says the board no longer has the posting
+
+
+def _posting(data: object, org: str) -> Job | object | None:
+    """The posting in a read_one reply as fetch() would list it, _GONE when the board no longer
+    has it, or None when the reply isn't in the shape checked live."""
+    if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
+        return None
+    p = data["data"].get("jobPosting", _GONE)
+    if p is None:
+        return _GONE
+    if not isinstance(p, dict) or not p.get("id") or not isinstance(p.get("descriptionHtml"), str):
+        return None
+    loc = str(p.get("locationName") or "").strip()
+    names = p.get("secondaryLocationNames")
+    extra = []
+    for name in names if isinstance(names, list) else []:
+        name = str(name or "").strip()
+        if name and name != loc and name not in extra:
+            extra.append(name)
+    return Job(
+        company="",
+        title=str(p.get("title") or "").strip(),
+        url=f"https://jobs.ashbyhq.com/{org}/{p['id']}",
+        location=loc,
+        description=html_to_text(p["descriptionHtml"]),
+        source="ashby",
+        job_id=f"ashby:{org}:{p['id']}",
+        extra_locations=extra,
+        workplace=_WORKPLACES.get(str(p.get("workplaceType") or ""), ""),
+    )
+
+
+def _listed(job: Job, params: dict) -> Job | None:
+    """job as the board's listing has it: the whole board, so only when the query fails."""
+    try:
+        return next((j for j in fetch(params, []) if j.job_id == job.job_id), None)
+    except FetchError:
+        return None
+
+
+def read_one(
+    job: Job, params: dict, with_form: bool
+) -> tuple[Job | None, list[forms.Field] | None]:
+    """The posting and, when asked, its form from one ApiJobPosting query, so apply never
+    downloads the board's listing (14 MB on openai's). (None, None) when the board no longer
+    has it. A reply in any other shape (the API is undocumented) falls back to what apply
+    read before: the listing for the posting and form() for its form."""
+    query = _query(_TEXT, _FORM) if with_form else _query(_TEXT)
+    try:
+        data = _ask(job, params, query)
+    except FetchError:
+        data = None
+    found = _posting(data, params["org"])
+    if found is _GONE:
+        return None, None
+    if isinstance(found, Job):
+        return found, (_fields(data) if with_form else None)
+    return _listed(job, params), (form(job, params) if with_form else None)
 
 
 def details(job: Job, params: dict) -> None:
@@ -145,5 +224,12 @@ def apply_page(params: dict, job_id: str) -> str:
 
 
 SOURCE = Source(
-    "ashby", fetch, ("org",), details=details, form=form, link=link, apply_page=apply_page
+    "ashby",
+    fetch,
+    ("org",),
+    details=details,
+    form=form,
+    link=link,
+    apply_page=apply_page,
+    read_one=read_one,
 )

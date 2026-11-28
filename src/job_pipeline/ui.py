@@ -15,6 +15,7 @@ import math
 import mimetypes
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -342,6 +343,69 @@ def _one_line(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
+def _cut(text: str, limit: int) -> str:
+    """text, or as much of it as fits in limit characters with "…" after it, cut between
+    words where that keeps most of it."""
+    if len(text) <= limit:
+        return text
+    head = text[: limit - 1]
+    space = head.rfind(" ")
+    if not text[limit - 1].isspace() and space > limit // 2:
+        head = head[:space]
+    return head.rstrip() + "…"
+
+
+HELP = "Help text: "  # the line under a question that apply.essay_fields reads as its help
+
+
+def _essay_block(field: forms.Field, limit: int | None = None) -> str:
+    """One essay question as the add reads it (apply.essay_fields): the question, then its help
+    text on a "Help text:" line, cut to fit in limit characters when given."""
+    label, about = _one_line(field.label), _one_line(field.description)
+    block = f"{label}\n{HELP}{about}" if about else label
+    if limit is None or len(block) <= limit:
+        return block
+    room = limit - len(label) - 1 - len(HELP)
+    return f"{label}\n{HELP}{_cut(about, room)}" if about and room >= 2 else _cut(label, limit)
+
+
+def _fit_essays(essays: list[forms.Field]) -> tuple[str, list[forms.Field]]:
+    """The essay questions to fill in for one add, blank lines between them, as many whole
+    ones as fit in MAX_REQUEST characters (the first cut to fit should it alone run over),
+    and the ones left over for a second pass."""
+    blocks: list[str] = []
+    for n, f in enumerate(essays):
+        block = _essay_block(f)
+        if len("\n\n".join([*blocks, block])) > MAX_REQUEST:
+            if blocks:
+                return "\n\n".join(blocks), essays[n:]
+            block = _essay_block(f, MAX_REQUEST)
+        blocks.append(block)
+    return "\n\n".join(blocks), []
+
+
+def _question_key(text: str) -> str:
+    """A question compared loosely: case, spacing and punctuation aside."""
+    return " ".join(re.findall(r"\w+", str(text or "").casefold()))
+
+
+def _unanswered(essays: list[forms.Field], pieces: list[dict]) -> list[forms.Field] | None:
+    """The essays the packet's answers.md doesn't answer yet (all of them for a packet with
+    none), by its question headings; None when its text can't be compared."""
+    answers = next((p for p in pieces if p["piece"] == "answers"), None)
+    if answers is None:
+        return essays
+    text = answers.get("text")
+    if not isinstance(text, str) or text == UNREADABLE:
+        return None
+    done = {_question_key(q) for q in apply.answered_questions(text)}
+    return [f for f in essays if _question_key(f.label) not in done]
+
+
+def _questions(n: int) -> str:
+    return f"{n} essay question{'s' if n != 1 else ''}"
+
+
 def form_check(
     fields: list[forms.Field] | None, pieces: list[dict], ai_rule: str | None = None
 ) -> dict:
@@ -349,9 +413,12 @@ def form_check(
     section: {read, materials, missing, rule, message}. missing is each piece the form asks
     for that pieces (review_pieces) lacks, in order, as {piece, label, why, details}: details
     pre-fills what the person sends to add it (the cover letter's help text, or the essay
-    questions, each with its help text, as apply.essay_fields reads them back). No essays
-    under a rule on applicants using AI: ai_rule (the job's recorded one), else one the form's
-    questions state (rule). fields None: the form wasn't read."""
+    questions, each with its help text, as apply.essay_fields reads them back), never more
+    than the add takes (MAX_REQUEST: the message names the questions left for a second pass).
+    For a packet with essay answers, the required essays its answers.md doesn't answer yet
+    are More essay questions ({..., "more": True}). No essays under a rule on applicants using
+    AI: ai_rule (the job's recorded one), else one the form's questions state (rule). fields
+    None: the form wasn't read."""
     if fields is None:
         return {"read": False, "materials": [], "missing": [], "rule": "", "message": FORM_UNREAD}
     materials = forms.summarize(fields).materials
@@ -359,36 +426,53 @@ def form_check(
     have = {p["piece"] for p in pieces}
     missing = []
     if "Resume" in materials and "resume" not in have:
-        missing.append(("resume", "The form asks for a resume", ""))
+        missing.append({"piece": "resume", "why": "The form asks for a resume", "details": ""})
     letter = next((m for m in materials if m.startswith("Cover Letter")), None)
     if letter and "letter" not in have:
         about = [f.description for f in fields if forms.document(f) == "Cover Letter"]
         why = "The form asks for a cover letter" + letter.removeprefix("Cover Letter").lower()
-        missing.append(("letter", why, "\n".join(_one_line(a) for a in about if a.strip())))
+        details = _cut("\n".join(_one_line(a) for a in about if a.strip()), MAX_REQUEST)
+        missing.append({"piece": "letter", "why": why, "details": details})
     essays = [f for f in fields if forms.is_essay(f)]
-    if essays and "answers" not in have and not rule:
-        blocks = [
-            "\n".join(t for t in (_one_line(f.label), _one_line(f.description)) if t)
-            for f in essays
-        ]
-        count = f"{len(essays)} essay question{'s' if len(essays) != 1 else ''}"
-        missing.append(("answers", f"The form asks {count}", "\n\n".join(blocks)))
+    unanswered = _unanswered(essays, pieces)
+    ask = unanswered or []
+    more = "answers" in have
+    left: list[forms.Field] = []
+    if ask and not rule:
+        details, left = _fit_essays(ask)
+        why = f"The form asks {_questions(len(ask))}"
+        if more:
+            why += " your essay answers don't answer yet"
+        extra = {"label": MORE_QUESTIONS, "more": True} if more else {}
+        missing.append({"piece": "answers", **extra, "why": why, "details": details})
     if missing:
         message = "The form asks for what's picked below: check it, then have the AI write it."
     else:
         message = "The form doesn't ask for anything this packet lacks."
-    if essays and "answers" not in have and rule:
+    if left:
+        now, rest = len(ask) - len(left), len(left)
+        named = ", ".join(f'"{_one_line(f.label)}"' for f in left)
+        message += (
+            " That's more than one add takes: add "
+            + (f"these {now}" if now != 1 else "this one")
+            + " first, then check the form again for the other "
+            + (str(rest) if rest != 1 else "one")
+            + f" ({named})."
+        )
+    if ask and rule:
         message += (
             " It also asks essay questions, but the posting has a rule on applicants using AI, "
             "so job-pipeline doesn't draft them."
         )
+    elif more and essays and unanswered == []:
+        n = len(essays)
+        message += " Your essay answers already answer " + (
+            f"all {n} of its essay questions." if n != 1 else "its essay question."
+        )
     return {
         "read": True,
         "materials": materials,
-        "missing": [
-            {"piece": piece, "label": PIECE_LABELS[piece], "why": why, "details": details}
-            for piece, why, details in missing
-        ],
+        "missing": [{"label": PIECE_LABELS[m["piece"]], **m} for m in missing],
         "rule": rule,
         "message": message,
     }
@@ -1139,6 +1223,8 @@ DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before clos
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
+# GET: the cover letter style drafted for a skipped letter; + "/remove" (POST): discard it
+LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
@@ -1157,7 +1243,9 @@ SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is se
 # What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
 # until its setup survey is complete, as the page hides them until then. The survey, sign-in,
 # AI key and scan routes it needs stay open.
-SET_UP_GETS = frozenset({"/api/jobs", "/api/runs", "/api/companies"})  # + PACKET_, REVIEW_PATH
+SET_UP_GETS = frozenset(
+    {"/api/jobs", "/api/jobs/removed", "/api/runs", "/api/companies"}
+)  # + PACKET_, REVIEW_PATH
 COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
@@ -1176,6 +1264,7 @@ SET_UP_POSTS = (
             "/api/order",
             "/api/add",
             "/api/jobs/remove",
+            "/api/jobs/restore",
             "/api/jobs/unmark",
         }
     )
@@ -1222,7 +1311,7 @@ class Workspace:
     prefs_path: Path | None = None
     applicant_path: Path | None = None
     credential: accounts.Credential | None = None  # its own AI key; None: none can be kept
-    # Where a table edit backs up its database first, once a day, as `update` does:
+    # Where a table edit or added job backs up its database first, once a day, as the CLI does:
     # <backups>/<YYYY-MM-DD>/backup. None: edits make no backup.
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
@@ -1236,6 +1325,9 @@ class Workspace:
     company_scans: CompanyScans | None = None
     # The review's PDF of each packet .docx, cached outside its packets; None: no PDFs.
     previews: Previews | None = None
+    # The applicant's name (apply.applicant_name), read as each review opens: a packet built
+    # before it was known has its documents renamed after it then. "": they keep their names.
+    person: Callable[[], str] = lambda: ""
     # Reads a job's application form again (a DB row -> its fields, None when it can't be
     # read), outside any agent, for the review's Check the form again; None: this server can't.
     read_form: Callable[[dict], list[forms.Field] | None] | None = None
@@ -1277,15 +1369,20 @@ class Workspace:
         """Whether it may use AI at all: on its own key, or on the server's AI account."""
         return self.ai or self.own_key()
 
-    def sync_profile(self, view: dict, *, force: bool = False) -> dict:
+    def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
         keeping values the person wrote themselves unless force; view plus "profile_sync", how
-        that went."""
+        that went. dry_run only works it out (what is held, and what would change), writing no
+        file and no synced record, as reading the survey on a page load does."""
         if not view.get("complete") or self.prefs_path is None:
             return view
         try:
             outcome = from_survey.sync(
-                self.onboarding, self.prefs_path, self.applicant_path, force=force
+                self.onboarding,
+                self.prefs_path,
+                self.applicant_path,
+                force=force,
+                dry_run=dry_run,
             )
             synced = outcome.view() | {"error": ""}
         except (ValueError, OSError):  # a file that can't be read: nothing written
@@ -1487,18 +1584,23 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"user": self._user(), "authenticated": True, "ai": self._ws().may_use_ai()})
         elif path == "/api/jobs":
             self._json(self._jobs())
+        elif path == "/api/jobs/removed":
+            self._json(self._removed_jobs())
         elif path == "/api/runs":
             self._json({"runs": self._ws().runs.snapshot()})
         elif path == "/api/companies":
             self._json(self._companies())
         elif path == "/api/onboarding":
-            self._json(self._onboarding().view())
+            # with what a finished survey's sync would keep, so a reload still shows it
+            self._json(self._ws().sync_profile(self._onboarding().view(), dry_run=True))
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/commute":
             self._json(self._commute(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
+        elif path == LETTER_DRAFT_PATH:
+            self._letter_draft()
         elif path == "/api/ai-key":
             self._json(self._ai_key())
         elif path == "/api/scan":
@@ -1518,14 +1620,23 @@ class Handler(BaseHTTPRequestHandler):
         store = self._onboarding()
         return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
 
-    def _stored(self) -> tuple[list[dict], bool]:
-        """The account's stored jobs, and whether it has no database yet (viewing the page
-        never creates one)."""
+    def _stored(self, removed: bool = False) -> tuple[list[dict], bool]:
+        """The account's stored jobs (with removed, only the ones the person removed), and
+        whether it has no database yet (viewing the page never creates one)."""
         try:
             with self._ws().open_db() as db:
-                return db.list(), False
+                return db.list(removed=removed), False
         except NoDatabase:
             return [], True
+
+    def _removed_jobs(self) -> dict:
+        """The jobs the person removed, most recently removed first, for the page's Removed
+        jobs list: {"jobs": [{id, company, title, status, url, removed (its date)}]}. Those of
+        unchecked companies are left out, as the table leaves them out."""
+        rows, _ = self._stored(removed=True)
+        rows = sorted(self._shown(rows), key=lambda r: (r["removed"], r["id"]), reverse=True)
+        keys = ("id", "company", "title", "status", "url", "removed")
+        return {"jobs": [{k: r.get(k) or "" for k in keys} for r in rows]}
 
     def _unticked(self) -> set[str]:
         """The norm()ed names of the companies unchecked on the Companies tab, whose jobs the
@@ -1564,6 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
             "columns": COLUMNS,
             "jobs": job_rows(shown, prefs, ws.applications),
             "hidden": len(rows) - len(shown),
+            "removed": len(self._shown(self._stored(removed=True)[0])),
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
@@ -1607,6 +1719,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
         elif path == "/api/onboarding/use-answers":
             self._json(self._use_answers())
+        elif path == f"{LETTER_DRAFT_PATH}/remove":
+            self._json(self._onboarding().drop_letter_draft())
         elif path == "/api/onboarding/companies":
             self._json(self._suggest(body), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/company-count":
@@ -1624,6 +1738,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._edit(body))
         elif path == "/api/jobs/remove":
             self._json(self._remove_job(body))
+        elif path == "/api/jobs/restore":
+            self._json(self._restore_jobs(body))
         elif path == "/api/jobs/unmark":
             self._json(self._unmark(body))
         elif path == "/api/order":
@@ -2053,9 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
         ws.book.forget(known)
         deleted = kept = 0
         try:
-            with ws.open_db() as db:
-                if ws.backups is not None:
-                    db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            with self._write_db() as db:
                 deleted, kept = db.remove_company(known)
         except NoDatabase:
             pass  # no jobs to delete
@@ -2142,6 +2256,7 @@ class Handler(BaseHTTPRequestHandler):
         if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
         row, folder = self._packet(int(job_id))
+        renamed = self._rename_documents(row) if what == "" else ""
         previews = self._ws().previews
         can_pdf = previews is not None and previews.available()
         pieces = review_pieces(folder, pdf=can_pdf)
@@ -2176,21 +2291,39 @@ class Handler(BaseHTTPRequestHandler):
                     disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
-        url = str(row.get("url") or "").strip()
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
         self._json(
             {
                 "id": row["id"],
                 "title": row.get("title") or "",
                 "company": row.get("company") or "",
                 "status": row.get("status") or "",
-                "url": url if apply.is_web_link(url) else "",
-                "checks": review_checks(folder),
+                "url": url,  # the apply page, a web link only
+                "skipped": skipped,  # a stored link left out for not being one, to say so
+                "checks": ([renamed] if renamed else []) + review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
                 "addable": addable_pieces(pieces, row.get("ai_rule")),
                 "files": packet_files(folder),
             }
         )
+
+    def _rename_documents(self, row: dict) -> str:
+        """Name the documents of a packet built before the applicant's name was known after
+        it (apply.rename_documents), as its review opens, so what they download carries it.
+        "" once they have it (or with no name to give them, or while a run works on the
+        packet, until the review opens again); else why not, for the review's checks, cut of
+        server paths."""
+        ws = self._ws()
+        person = ws.person()
+        if not apply.file_stem(person):
+            return ""
+        out = apply.rename_documents(row, applications=ws.applications, person=person)
+        if out.status != "failed":
+            return ""
+        logging.getLogger(__name__).warning("#%s: %s", row["id"], out.message)
+        why = redact.paths(out.message)
+        return f"Your documents are still named after the job, not you: {why}"
 
     def _pdf(self, folder: Path, piece: dict) -> Path:
         """The cached PDF of one of folder's review pieces, rendered first if this version of
@@ -2371,19 +2504,16 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     def _open(self, body) -> dict:
-        """What the person's own browser opens for a job: its apply page (a web link only) and
-        its packet's files, which download from PACKET_PATH. Nothing opens on the server: the
+        """What the person's own browser opens for a job: its apply page (a web link only; a
+        stored link that isn't one comes back as "skipped", for the page to say so) and its
+        packet's files, which download from PACKET_PATH. Nothing opens on the server: the
         person may be on another computer."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
         row, folder = self._packet(job_id)
-        url = str(row.get("url") or "").strip()
-        return {
-            "ok": True,
-            "url": url if apply.is_web_link(url) else "",
-            "files": packet_files(folder),
-        }
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
+        return {"ok": True, "url": url, "skipped": skipped, "files": packet_files(folder)}
 
     def _packet(self, job_id: int) -> tuple[dict, Path]:
         """The account's job and its packet folder; refused when it has none."""
@@ -2407,6 +2537,16 @@ class Handler(BaseHTTPRequestHandler):
         data = (folder / name).read_bytes()
         kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         self._send(data, kind, disposition=f"attachment; filename*=UTF-8''{quote(name)}")
+
+    def _letter_draft(self) -> None:
+        """GET LETTER_DRAFT_PATH: the cover letter style drafted for the signed-in account's
+        skipped letter, from its own survey folder, as an attachment."""
+        path = self._onboarding().letter_draft()
+        if path is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, "no cover letter style was drafted for you")
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as body:
+            self._send_file(body, kind, f"attachment; filename*=UTF-8''{quote(path.name)}")
 
     def _export(self) -> None:
         """GET EXPORT_PATH: the signed-in account's jobs, survey, uploads and packets as one
@@ -2492,12 +2632,27 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     @contextmanager
-    def _edit_db(self) -> Iterator[JobDB]:
-        """Open the account's job DB for a write, with daily backup and 404/400 mapping."""
+    def _write_db(self, create: bool = False) -> Iterator[JobDB]:
+        """Open the account's job DB for a write that first backs it up, once a day, to
+        <Workspace.backups>/<today>/backup, as the CLI's writes do. With create, a missing
+        database is created instead, with no backup: an empty one has nothing to keep."""
         ws = self._ws()
-        with ws.open_db() as db:
+        try:
+            db = ws.open_db()
+        except NoDatabase:
+            if not create:
+                raise
+            db = ws.open_db(create=True)
+        else:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+        with db:
+            yield db
+
+    @contextmanager
+    def _edit_db(self) -> Iterator[JobDB]:
+        """Open the account's job DB for a write (_write_db), with 404/400 mapping."""
+        with self._write_db() as db:
             try:
                 yield db
             except JobNotFound as e:
@@ -2524,18 +2679,31 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
 
     def _remove_job(self, body) -> dict:
-        """Remove one job the person doesn't want: {"id": job id}. It leaves the table, and a
-        scan that finds it again leaves it out (JobDB.remove); a job they applied to may go too.
-        The day's first change backs up the database, as an edit does. Returns the table
-        ranked again (jobs)."""
-        job_id = body.get("id") if isinstance(body, dict) else None
-        if not _is_id(job_id):
-            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        """Remove jobs the person doesn't want: {"id": job id} or {"ids": [job id, ...]}. They
+        leave the table, and a scan that finds one again leaves it out (JobDB.remove_jobs); a
+        job they applied to may go too. One that isn't there (404) removes none. The day's
+        first change backs up the database, as an edit does."""
+        ids = _job_ids(body)
+        out = self._removed_or_restored(
+            ids, lambda db: db.remove_jobs(ids, date.today().isoformat())
+        )
+        return out | ({"id": ids[0]} if "id" in body else {})
+
+    def _restore_jobs(self, body) -> dict:
+        """Put removed jobs back as they were: {"ids": [job id, ...]} (or {"id": job id}), as
+        the toast's Undo and the Removed jobs list do (JobDB.restore_jobs). One that isn't
+        there (404) restores none."""
+        ids = _job_ids(body)
+        return self._removed_or_restored(ids, lambda db: db.restore_jobs(ids))
+
+    def _removed_or_restored(self, ids: list[int], change) -> dict:
+        """Make change (a removal or restore of ids) in one backed-up write, then return the
+        table ranked again (jobs) and how many removed jobs the Removed jobs list holds."""
         with self._edit_db() as db:
-            db.remove(job_id, date.today().isoformat())
-            rows = db.list()
-        table = job_rows(self._shown(rows), self._prefs(), self._ws().applications)
-        return {"ok": True, "id": job_id, "jobs": table}
+            change(db)
+            rows, gone = db.list(), db.list(removed=True)
+        jobs = job_rows(self._shown(rows), self._prefs(), self._ws().applications)
+        return {"ok": True, "ids": ids, "jobs": jobs, "removed": len(self._shown(gone))}
 
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
@@ -2554,7 +2722,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url, how you learned of
-        it (learned_via) and notes optional."""
+        it (learned_via) and notes optional. The day's first change backs up the database,
+        as an edit does; a new account's first job creates it (_write_db)."""
         if not isinstance(body, dict):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
         title = str(body.get("title") or "").strip()
@@ -2567,7 +2736,7 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
-            with ws.open_db(create=True) as db:
+            with self._write_db(create=True) as db:
                 job_id, added = db.add_manual(job, date.today().isoformat(), learned_via)
                 if notes:
                     db.update(job_id, notes=notes)
@@ -2653,3 +2822,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def _is_id(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _job_ids(body) -> list[int]:
+    """The job ids a remove or restore names: {"id": job id} or {"ids": [job id, ...]} (each
+    once, in order). 400 for anything else."""
+    if isinstance(body, dict) and "ids" not in body and _is_id(body.get("id")):
+        return [body["id"]]
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
+        raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id} or {"ids": [job id, ...]}')
+    return list(dict.fromkeys(ids))

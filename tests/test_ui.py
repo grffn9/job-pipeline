@@ -1157,6 +1157,19 @@ def test_adding_a_job_without_a_database_creates_it(new_site):
     ]
 
 
+def test_adding_the_first_job_to_a_new_account_makes_no_empty_backup(new_site):
+    new_site.ws.backups = new_site.tmp_path / "runs"
+    body = {"company": "Manual Co", "title": "Applied AI Engineer"}
+    assert post(new_site, "/api/add", body)[0] == 201
+    assert new_site.missing.is_file()
+    assert not new_site.ws.backups.exists()  # nothing was there to keep
+    # Once it exists, the next add backs it up first, as an edit would.
+    assert post(new_site, "/api/add", {"company": "Other Co", "title": "ML Engineer"})[0] == 201
+    (backup,) = (new_site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert [r["title"] for r in db.list()] == ["Applied AI Engineer"]
+
+
 # --- the Companies tab ---
 
 
@@ -1406,6 +1419,8 @@ JOB_ROUTES = [
     ("POST", "/api/update", {"id": 1, "status": "applied"}),
     ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/jobs/remove", {"id": 1}),
+    ("POST", "/api/jobs/restore", {"ids": [1]}),
+    ("GET", "/api/jobs/removed", None),
     ("POST", "/api/jobs/unmark", {"id": 1, "fields": ["pay"]}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
@@ -1901,6 +1916,26 @@ def test_manual_job_can_be_added_from_the_page(site):
     assert status == 201 and duplicate["added"] is False and duplicate["job"]["id"] == job["id"]
 
 
+def test_the_days_first_added_job_backs_up_the_database(site):
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    first = {"company": "Manual Co", "title": "Applied AI Engineer", "notes": "met them"}
+    assert post(site, "/api/add", first)[0] == 201
+    assert post(site, "/api/add", {"company": "Other Co", "title": "ML Engineer"})[0] == 201
+    (backup,) = folder.glob("jobs-*.db")  # one backup for the day
+    with JobDB(backup) as db:  # the database as it was before the first add
+        assert {r["company"] for r in db.list()} == {"Acme", "Zeta"}
+
+
+def test_a_refused_add_writes_nothing_and_makes_no_backup(site):
+    site.ws.backups = site.tmp_path / "runs"
+    before = len(call(site, "GET", "/api/jobs")[2]["jobs"])
+    for body in ({"company": "Manual Co"}, {"title": "Applied AI Engineer"}):
+        assert post(site, "/api/add", body)[0] == 400
+    assert len(call(site, "GET", "/api/jobs")[2]["jobs"]) == before
+    assert not site.ws.backups.exists()
+
+
 class FakeRater:
     """Plays llm.rate_mission for the page's Add job: scores each job, or raises error."""
 
@@ -2099,7 +2134,7 @@ def test_open_hands_the_browser_the_apply_link_and_the_packets_files(site):
     (folder / "resume").mkdir()
     status, _, data = post(site, "/api/open", {"id": site.ids.ready})
     assert status == 200
-    assert data == {"ok": True, "url": "https://example.com/AI-Engineer",
+    assert data == {"ok": True, "url": "https://example.com/AI-Engineer", "skipped": "",
                     "files": ["4_Acme_AI_Resume.docx", "notes.md"]}  # fmt: skip
     status, _, data = post(site, "/api/open", {"id": site.ids.ml})
     assert status == 409 and data["error"] == f"#{site.ids.ml} has no packet folder"
@@ -2107,11 +2142,24 @@ def test_open_hands_the_browser_the_apply_link_and_the_packets_files(site):
     assert call(site, "POST", "/api/open", {"id": site.ids.ready})[0] == 403  # no token
 
 
-def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site):
+NOT_WEB_LINKS = ["C:\\Windows\\System32\\calc.exe", "file:///etc/passwd", "http:///x",
+                 "https://[bad", "javascript:alert(1)"]  # fmt: skip
+
+
+@pytest.mark.parametrize("link", NOT_WEB_LINKS)
+def test_open_never_hands_the_browser_a_link_that_is_not_a_web_page(site, link):
+    # The page opens only "url"; "skipped" is the stored link it left out, for the page to say so.
     with JobDB(site.db_path) as db, db.write():
-        db.set_fields(site.ids.ready, url="C:\\Windows\\System32\\calc.exe")
+        db.set_fields(site.ids.ready, url=f" {link} ")
     status, _, data = post(site, "/api/open", {"id": site.ids.ready})
-    assert status == 200 and data["url"] == ""
+    assert status == 200 and (data["url"], data["skipped"]) == ("", link)
+
+
+def test_open_skips_nothing_for_a_job_with_no_link(site):
+    with JobDB(site.db_path) as db, db.write():
+        db.set_fields(site.ids.ready, url="")
+    status, _, data = post(site, "/api/open", {"id": site.ids.ready})
+    assert status == 200 and (data["url"], data["skipped"]) == ("", "")
 
 
 def test_open_starts_nothing_on_the_server(site, monkeypatch):
@@ -2244,7 +2292,7 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}")
     assert status == 200
     assert (data["id"], data["title"], data["company"]) == (site.ids.ready, "AI Engineer", "Acme")
-    assert data["url"] == "https://example.com/AI-Engineer"
+    assert (data["url"], data["skipped"]) == ("https://example.com/AI-Engineer", "")
     assert data["checks"] == [
         "4_Acme_AI_Cover_Letter.docx has blanks to fill: [why]",
         "check the dates",
@@ -2261,6 +2309,18 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
     assert server_paths(data, site.tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("link", "url", "skipped"),
+    [("", "", ""), *[(link, "", link) for link in NOT_WEB_LINKS]],
+)
+def test_the_review_says_which_stored_link_it_left_out(site, link, url, skipped):
+    packet(site)
+    with JobDB(site.db_path) as db, db.write():
+        db.set_fields(site.ids.ready, url=link)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert (data["url"], data["skipped"]) == (url, skipped)
 
 
 def test_the_review_sends_each_documents_page_layout_to_draw(site):
@@ -2288,6 +2348,39 @@ def test_the_review_finds_documents_named_after_the_applicant(site):
         ("resume", "Jane_Doe_Resume.docx"),
         ("letter", "Jane_Doe_Cover_Letter.docx"),
     ]
+
+
+def test_opening_the_review_names_an_old_packets_documents_after_the_applicant(site):
+    folder = packet(site, answers=False)
+    site.ws.person = lambda: "Jane Doe"
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["file"]) for p in data["pieces"]] == [
+        ("resume", "Jane_Doe_Resume.docx"),
+        ("letter", "Jane_Doe_Cover_Letter.docx"),
+    ]
+    assert data["checks"][0] == "Jane_Doe_Cover_Letter.docx has blanks to fill: [why]"
+    assert not (folder / "4_Acme_AI_Resume.docx").exists()
+
+
+def test_a_review_whose_documents_cant_be_renamed_says_why_and_shows_them_as_they_are(site):
+    folder = packet(site, answers=False)
+    (folder / "~$Acme_AI_Resume.docx").write_text("Word lock", encoding="utf-8")
+    site.ws.person = lambda: "Jane Doe"
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["file"] for p in data["pieces"]] == [
+        "4_Acme_AI_Resume.docx",
+        "4_Acme_AI_Cover_Letter.docx",
+    ]
+    assert "named after the job" in data["checks"][0]
+    assert "4_Acme_AI_Resume.docx" in data["checks"][0] and "open in Word" in data["checks"][0]
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_a_review_with_no_applicant_name_keeps_the_documents_names(site):
+    packet(site, answers=False)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert data["pieces"][0]["file"] == "4_Acme_AI_Resume.docx"
+    assert len(data["checks"]) == 2
 
 
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
@@ -2774,7 +2867,7 @@ def test_form_check_suggests_the_letter_and_essays_a_packet_lacks():
          "why": "The form asks for a cover letter (optional)",
          "details": "Address it to the hiring team."},
         {"piece": "answers", "label": "Essay answers", "why": "The form asks 2 essay questions",
-         "details": "Why do you want to work at Acme?\nIn 200 words or fewer.\n\n"
+         "details": "Why do you want to work at Acme?\nHelp text: In 200 words or fewer.\n\n"
                     "Describe a system you built."},
     ]  # fmt: skip
     assert got["rule"] == "" and got["message"].startswith("The form asks for")
@@ -2786,6 +2879,10 @@ def test_the_essay_questions_it_fills_in_read_back_as_the_forms_questions():
         ("Why do you want to work at Acme?", "In 200 words or fewer."),
         ("Describe a system you built.", ""),
     ]
+    one = ui.form_check(FORM[2:3], HAS_RESUME)["missing"][0]["details"]
+    assert [(f.label, f.description) for f in apply.essay_fields(one)] == [
+        ("Why do you want to work at Acme?", "In 200 words or fewer."),
+    ]  # one question with help text and no blank line is still one question
 
 
 def test_form_check_suggests_nothing_the_packet_already_has():
@@ -2810,6 +2907,88 @@ def test_a_form_that_cant_be_read_says_so():
     got = ui.form_check(None, HAS_RESUME)
     assert (got["read"], got["missing"], got["materials"]) == (False, [], [])
     assert got["message"] == ui.FORM_UNREAD
+
+
+ANSWERED_Q1 = (
+    "# Essay answers: AI Engineer at Acme\n\n"
+    "## 1. Why do you want to work at  Acme\n\nHelp text: In 200 words or fewer.\n\n"
+    "```text\nAgents.\n## 2. Describe a system you built.\n```\n\nLength: 1 of 200 words\n"
+)
+
+
+def with_answers(text):
+    return [*HAS_RESUME, {"piece": "letter"}, {"piece": "answers", "text": text}]
+
+
+def test_answered_questions_reads_answers_md_headings_not_its_drafts():
+    assert apply.answered_questions(ANSWERED_Q1) == ["Why do you want to work at Acme"]
+    assert apply.answered_questions("## 1. A?\n\n## 12. B?\n## Notes\n") == ["A?", "B?"]
+    assert apply.answered_questions("") == []
+
+
+def test_form_check_offers_more_questions_with_only_the_unanswered_ones():
+    got = ui.form_check(FORM, with_answers(ANSWERED_Q1))
+    assert got["missing"] == [
+        {"piece": "answers", "label": ui.MORE_QUESTIONS, "more": True,
+         "why": "The form asks 1 essay question your essay answers don't answer yet",
+         "details": "Describe a system you built."},
+    ]  # fmt: skip
+    assert got["message"].startswith("The form asks for what's picked below")
+
+
+def test_form_check_says_when_the_essay_answers_answer_every_question():
+    both = ANSWERED_Q1 + "\n## 2. Describe a system you built.\n\n```text\nA queue.\n```\n"
+    got = ui.form_check(FORM, with_answers(both))
+    assert got["missing"] == []
+    assert "Your essay answers already answer all 2 of its essay questions." in got["message"]
+    assert ui.form_check(FORM[1:3], with_answers(ANSWERED_Q1))["message"].endswith(
+        "Your essay answers already answer its essay question."
+    )
+
+
+def test_form_check_never_offers_more_questions_under_a_rule_on_using_ai():
+    got = ui.form_check(FORM, with_answers(ANSWERED_Q1), "Do not use AI to write your answers.")
+    assert got["missing"] == []
+    assert "rule on applicants using AI" in got["message"]
+
+
+def test_form_check_leaves_essays_alone_when_answers_md_cant_be_read():
+    got = ui.form_check(FORM, with_answers(ui.UNREADABLE))
+    assert got["missing"] == []
+
+
+def long_essays(n, size):
+    return [Field(f"Question {i}?", "long", True, f"q{i}", "x" * size) for i in range(1, n + 1)]
+
+
+def test_filled_in_essays_stay_within_the_adds_limit_and_name_the_rest():
+    got = ui.form_check(long_essays(5, 600), HAS_RESUME)
+    (essays,) = got["missing"]
+    assert len(essays["details"]) <= ui.MAX_REQUEST
+    assert [f.label for f in apply.essay_fields(essays["details"])] == [
+        "Question 1?", "Question 2?", "Question 3?",
+    ]  # fmt: skip
+    assert essays["why"] == "The form asks 5 essay questions"
+    assert (
+        "That's more than one add takes: add these 3 first, then check the form again for "
+        'the other 2 ("Question 4?", "Question 5?").'
+    ) in got["message"]
+
+
+def test_one_essay_too_long_for_an_add_is_cut_to_fit():
+    got = ui.form_check(long_essays(2, 3000), HAS_RESUME)
+    details = got["missing"][0]["details"]
+    assert len(details) <= ui.MAX_REQUEST and details.endswith("…")
+    assert [f.label for f in apply.essay_fields(details)] == ["Question 1?"]
+    assert '"Question 2?"' in got["message"]
+
+
+def test_a_long_cover_letter_help_text_is_cut_to_the_limit():
+    form = [Field("Cover letter", "file", True, "cover_letter", "Tell us why. " * 400)]
+    (letter,) = ui.form_check(form, HAS_RESUME)["missing"]
+    assert len(letter["details"]) <= ui.MAX_REQUEST
+    assert letter["details"].startswith("Tell us why. Tell us why.")
+    assert letter["details"].endswith("…")
 
 
 class FakeForm:
@@ -2856,6 +3035,17 @@ def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply
     assert status == 200 and data["read"] is False and data["message"] == ui.FORM_UNREAD
     assert [p["piece"] for p in data["addable"]] == ["letter", "answers"]  # more questions
     assert post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 202
+
+
+def test_check_the_form_again_offers_only_the_questions_answers_md_lacks(site):
+    packet(site, letter=False)  # answers.md answers "Why Acme?"
+    form = [Field("Why Acme?", "long", True, "q1"), Field("Why you?", "long", True, "q2")]
+    site.ws.read_form = FakeForm(form)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    (more,) = data["missing"]
+    assert (more["piece"], more["more"], more["details"]) == ("answers", True, "Why you?")
+    body = {"id": site.ids.ready, "piece": "answers", "details": more["details"]}
+    assert post(site, "/api/review/add", body)[0] == 202
 
 
 def test_a_server_that_reads_no_forms_says_so(site):
@@ -3392,6 +3582,19 @@ def test_an_account_cannot_download_another_accounts_packet(accounts_site):
     assert as_user(accounts_site, "b@example.com", "GET", f"/api/packet/{job_id}/x.docx")[0] == 409
 
 
+def test_an_account_downloads_only_its_own_drafted_cover_letter(accounts_site):
+    for email, data in (("a@example.com", b"PK A's"), ("b@example.com", None)):
+        as_user(accounts_site, email, "POST", "/api/onboarding/skip", {"step": "cover_letter"})
+        if data:
+            folder = accounts_site.spaces[email].onboarding.folder
+            (folder / "cover_letter.docx").write_bytes(data)
+    a = as_user(accounts_site, "a@example.com", "GET", "/api/onboarding/letter-draft")
+    assert a[0] == 200
+    assert as_user(accounts_site, "b@example.com", "GET", "/api/onboarding/letter-draft")[0] == 404
+    as_user(accounts_site, "b@example.com", "POST", "/api/onboarding/letter-draft/remove", {})
+    assert (accounts_site.spaces["a@example.com"].onboarding.folder / "cover_letter.docx").exists()
+
+
 @pytest.mark.parametrize("name", ["app.js", "onboarding.js"])
 def test_page_never_renders_job_data_as_html(name):
     # Titles, notes and reasons come from scraped postings, and company suggestions from an AI:
@@ -3453,6 +3656,42 @@ def test_the_style_uploads_can_be_skipped_but_not_a_needed_question(site):
     assert status == 200 and data["answers"]["resume"] is None
     status, _, data = post(site, "/api/onboarding/skip", {"step": "fields"})
     assert status == 400 and "can't be skipped" in data["error"]
+
+
+def test_the_drafted_cover_letter_downloads_from_the_survey(site):
+    assert call(site, "GET", "/api/onboarding/letter-draft")[0] == 404  # nothing drafted
+    post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    (site.onboarding / "cover_letter.docx").write_bytes(DOCX)  # an earlier build's draft
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", "/api/onboarding/letter-draft", headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and body == DOCX
+    assert resp.getheader("Content-Disposition") == (
+        "attachment; filename*=UTF-8''cover_letter.docx"
+    )
+    assert resp.getheader("Content-Type").startswith(
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+
+
+def test_an_uploaded_cover_letter_is_not_the_drafted_one_to_download(site):
+    assert upload(site, "cover_letter", DOCX, name="Mine.docx")[0] == 200
+    assert call(site, "GET", "/api/onboarding/letter-draft")[0] == 404
+
+
+def test_the_drafted_cover_letter_can_be_dropped_for_the_standard_style(site):
+    post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    (site.onboarding / "cover_letter.docx").write_bytes(DOCX)
+    assert call(site, "POST", "/api/onboarding/letter-draft/remove", {})[0] == 403  # no token
+    assert (site.onboarding / "cover_letter.docx").exists()
+    status, _, data = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    assert status == 200 and data["letter_drafted"] is True  # skipping again keeps it
+    status, _, data = post(site, "/api/onboarding/letter-draft/remove", {})
+    assert status == 200 and data["letter_drafted"] is False
+    assert data["answers"]["cover_letter"] is None
+    assert not (site.onboarding / "cover_letter.docx").exists()
 
 
 def test_survey_changes_need_the_pages_token(unfinished):
@@ -3813,6 +4052,17 @@ def test_ui_serves_each_account_and_opens_the_page(served, capsys):
     out = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in out and "Stopped." in out
     assert "AI: test@example.com" in out
+
+
+def test_ui_names_each_accounts_documents_after_its_own_applicant(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    (folder_of(ME) / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\n", encoding="utf-8"
+    )
+    assert me.person() == "Jane Doe"
+    assert friend.person() == ""  # never another account's name
 
 
 def test_ui_gives_each_account_its_company_notes_and_rescans(served):
@@ -5419,7 +5669,9 @@ def test_apply_sends_the_ids_picked_and_shows_the_run_until_it_ends(site, browse
     page.check(f"#grid input[data-id='{ids.ml}']")
     page.check(f"#grid input[data-id='{ids.fde}']")
     assert page.inner_text("#apply-selected") == "Apply to 2 jobs"
-    assert page.is_disabled(f"#grid input[data-id='{ids.ready}']")  # only new jobs are built
+    page.check(f"#grid input[data-id='{ids.ready}']")  # ticked to remove: only new jobs are built
+    assert page.inner_text("#apply-selected") == "Apply to 2 jobs"
+    assert page.inner_text("#remove-selected") == "Remove 3 jobs"
     page.once("dialog", lambda d: d.dismiss())  # Cancel on the confirm: nothing starts
     page.click("#apply-selected")
     assert site.launch.calls == [] and site.ws.runs.snapshot() == []
@@ -5631,6 +5883,103 @@ def test_the_companies_header_does_not_cover_the_first_row(site, browser):
     )
 
 
+# --- the Profile tab's own AI key panel in a browser ---
+
+
+def open_profile(page) -> None:
+    page.click("#account-button")
+    page.click("#menu-profile")
+    assert shown_tabs(page) == ["tab-setup"]
+
+
+def ai_key_page(site, browser):
+    """The page on Profile for an account that may not use the server's AI, on a server that
+    can keep the account's own key."""
+    site.ws.ai = False
+    site.ws.credential = accounts.Credential(site.tmp_path / "own-key", SECRET)
+    page = jobs_page(site, browser)
+    open_profile(page)
+    page.wait_for_selector("#ai-key", state="visible")
+    return page
+
+
+def apply_button(site) -> str:
+    return f"#grid tr[data-id='{site.ids.ml}'] button.apply"
+
+
+@pytest.mark.parametrize("credential", ["none", "no secret"])
+def test_the_ai_key_panel_stays_hidden_without_the_servers_secret(site, browser, credential):
+    site.ws.ai = False
+    if credential == "no secret":
+        site.ws.credential = accounts.Credential(site.tmp_path / "own-key", None)
+    page = jobs_page(site, browser)
+    with page.expect_response(lambda r: r.url.endswith("/api/ai-key")):
+        page.reload()  # the panel's answer has come back
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    page.wait_for_load_state("networkidle")
+    open_profile(page)
+    assert page.get_attribute("#ai-key", "hidden") is not None
+    assert page.is_hidden("#ai-key")
+    page.click("#tab-btn-jobs")
+    title = page.get_attribute(apply_button(site), "title")
+    assert "isn't allowed" in title and "Profile" not in title  # no key to offer
+
+
+def test_saving_an_ai_key_says_it_is_saved_and_never_shows_it_again(site, browser):
+    page = ai_key_page(site, browser)
+    assert page.inner_text("#ai-key-save") == "Save key" and page.is_hidden("#ai-key-remove")
+    page.fill("#ai-key-input", API_KEY)
+    page.click("#ai-key-save")
+    page.wait_for_selector("#ai-key-remove", state="visible")
+    assert page.inner_text("#ai-key-save") == "Replace key"
+    assert "key is saved" in page.inner_text("#ai-key-status")
+    assert page.input_value("#ai-key-input") == ""
+    assert page.is_hidden("#ai-key-error") and site.ws.credential.saved()
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    open_profile(page)
+    page.wait_for_selector("#ai-key-remove", state="visible")
+    assert page.inner_text("#ai-key-save") == "Replace key"
+    assert page.input_value("#ai-key-input") == ""
+    kept = page.evaluate(
+        "() => document.documentElement.outerHTML"
+        " + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"
+    )
+    assert API_KEY not in kept
+
+
+def test_a_refused_ai_key_shows_the_servers_error_and_saves_nothing(site, browser):
+    page = ai_key_page(site, browser)
+    page.fill("#ai-key-input", "hello")
+    page.click("#ai-key-save")
+    page.wait_for_selector("#ai-key-error", state="visible")
+    refused = post(site, "/api/ai-key", {"key": "hello"})[2]["error"]
+    assert page.inner_text("#ai-key-error") == refused
+    assert "isn't an Anthropic API key" in refused
+    assert not site.ws.credential.saved()
+    assert page.is_hidden("#ai-key-remove") and page.inner_text("#ai-key-save") == "Save key"
+
+
+def test_saving_an_ai_key_turns_apply_on_and_removing_it_turns_apply_off(site, browser):
+    page = ai_key_page(site, browser)
+    button = apply_button(site)
+    page.click("#tab-btn-jobs")
+    assert page.is_disabled(button)
+    open_profile(page)
+    page.fill("#ai-key-input", API_KEY)
+    page.click("#ai-key-save")
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"{button}:not([disabled])")  # no reload
+    assert page.get_attribute(button, "title") == "Build this job's application packet"
+    open_profile(page)
+    page.click("#ai-key-remove")
+    page.wait_for_selector("#ai-key-remove", state="hidden")
+    assert page.inner_text("#ai-key-save") == "Save key" and not site.ws.credential.saved()
+    page.click("#tab-btn-jobs")
+    page.wait_for_selector(f"{button}[disabled]")
+    assert page.get_attribute(button, "title").startswith("Apply needs AI:")
+
+
 # --- finishing the survey fills the account's prefs and applicant profile ---
 
 
@@ -5711,6 +6060,38 @@ def test_using_the_answers_replaces_the_kept_values(site):
     # the survey wrote it now, so a later save updates it without holding it again
     _, _, again = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
     assert again["profile_sync"]["held"] == []
+
+
+def test_reloading_the_profile_reports_the_kept_values_without_writing_anything(site):
+    finish_with_a_kept_home(site)
+    prefs_before = site.ws.prefs_path.read_text(encoding="utf-8")
+    answers = site.ws.onboarding.folder / "answers.json"
+    answers_before = answers.read_bytes()
+    status, _, view = call(site, "GET", "/api/onboarding")
+    assert status == 200 and view["complete"]
+    synced = view["profile_sync"]
+    assert (synced["held"], synced["written"], synced["error"]) == (["prefs.yaml"], [], "")
+    assert {"file": "prefs.yaml", "key": "home", "old": "Arden, ME", "new": "Boston, MA",
+            "conflict": True} in synced["changes"]  # fmt: skip
+    assert site.ws.prefs_path.read_text(encoding="utf-8") == prefs_before
+    assert answers.read_bytes() == answers_before  # no synced record written either
+
+
+def test_a_dry_run_sync_writes_no_file_or_synced_record(site):
+    site.ws.prefs_path = site.tmp_path / "prefs.yaml"
+    site.ws.applicant_path = site.tmp_path / "applicant.yaml"
+    set_up_profile(site)  # finished without a save route syncing it
+    view = site.ws.sync_profile(site.ws.onboarding.view(), dry_run=True)
+    assert view["profile_sync"]["written"] == [] and view["profile_sync"]["changes"]
+    assert not site.ws.prefs_path.exists() and not site.ws.applicant_path.exists()
+    assert site.ws.onboarding.synced() == {}
+
+
+def test_reloading_an_unfinished_survey_reports_no_profile_sync(unfinished):
+    unfinished.ws.prefs_path = unfinished.tmp_path / "prefs.yaml"
+    status, _, view = call(unfinished, "GET", "/api/onboarding")
+    assert status == 200 and "profile_sync" not in view
+    assert not unfinished.ws.prefs_path.exists()
 
 
 def test_using_the_answers_needs_the_page_token_and_a_finished_survey(unfinished):
@@ -5806,3 +6187,104 @@ def test_the_days_first_removal_backs_up_the_database(site):
     (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["removed"] == ""
+
+
+# --- removing several jobs, and putting removed jobs back (/api/jobs/restore) ---
+
+
+def test_removing_several_jobs_takes_them_all_off_the_table(site):
+    ids = [site.ids.fde, site.ids.ml]
+    status, _, data = post(site, "/api/jobs/remove", {"ids": ids})
+    assert status == 200 and data["ok"] is True and data["ids"] == ids
+    assert not set(ids) & {j["id"] for j in data["jobs"]}
+    assert data["removed"] == 2
+    with JobDB(site.db_path) as db:
+        assert {r["id"] for r in db.list(removed=True)} == set(ids)
+
+
+def test_removing_several_with_one_not_there_removes_none(site):
+    status, _, data = post(site, "/api/jobs/remove", {"ids": [site.ids.fde, 999]})
+    assert status == 404 and "999" in data["error"]
+    with JobDB(site.db_path) as db:
+        assert db.list(removed=True) == []
+
+
+@pytest.mark.parametrize("body", [{"ids": []}, {"ids": [0]}, {"ids": "1"}, {"ids": [1, "2"]}])
+def test_removing_several_needs_job_ids(site, body):
+    status, _, data = post(site, "/api/jobs/remove", body)
+    assert status == 400 and "id" in data["error"]
+
+
+def test_the_jobs_view_counts_the_removed_jobs(site):
+    assert call(site, "GET", "/api/jobs")[2]["removed"] == 0
+    post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    assert call(site, "GET", "/api/jobs")[2]["removed"] == 1
+
+
+def test_the_removed_jobs_list_shows_what_was_removed_and_when(site):
+    assert call(site, "GET", "/api/jobs/removed")[2] == {"jobs": []}
+    post(site, "/api/jobs/remove", {"id": site.ids.uk})
+    status, _, data = call(site, "GET", "/api/jobs/removed")
+    assert status == 200
+    (gone,) = data["jobs"]
+    assert gone["id"] == site.ids.uk and gone["title"] == "AI Automation Engineer"
+    assert gone["company"] == "Acme" and gone["status"] == "applied"
+    assert gone["removed"] == date.today().isoformat()
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_the_removed_jobs_list_leaves_out_unticked_companies_like_the_table(site):
+    post(site, "/api/jobs/remove", {"ids": [site.ids.fde, site.ids.ml]})
+    list_companies(site)
+    post(site, "/api/companies/select", {"name": "Zeta", "selected": False})
+    assert [j["id"] for j in call(site, "GET", "/api/jobs/removed")[2]["jobs"]] == [site.ids.ml]
+    assert call(site, "GET", "/api/jobs")[2]["removed"] == 1
+
+
+def test_restoring_puts_removed_jobs_back_on_the_table(site):
+    ids = [site.ids.fde, site.ids.uk]
+    post(site, "/api/jobs/remove", {"ids": ids})
+    status, _, data = post(site, "/api/jobs/restore", {"ids": ids})
+    assert status == 200 and data["ok"] is True and data["ids"] == ids
+    assert set(ids) <= {j["id"] for j in data["jobs"]}
+    assert data["removed"] == 0
+    assert call(site, "GET", "/api/jobs/removed")[2] == {"jobs": []}
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.uk)["status"] == "applied"  # back as it was
+
+
+def test_restoring_one_job_by_its_id_works_too(site):
+    post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    status, _, data = post(site, "/api/jobs/restore", {"id": site.ids.fde})
+    assert status == 200 and data["ids"] == [site.ids.fde]
+
+
+@pytest.mark.parametrize("body", [{}, {"ids": []}, {"id": "3"}, {"ids": [True]}, [1]])
+def test_restoring_needs_job_ids(site, body):
+    status, _, data = post(site, "/api/jobs/restore", body)
+    assert status == 400 and "id" in data["error"]
+
+
+def test_restoring_a_job_that_is_not_there_is_not_found_and_restores_none(site):
+    post(site, "/api/jobs/remove", {"id": site.ids.fde})
+    status, _, data = post(site, "/api/jobs/restore", {"ids": [site.ids.fde, 999]})
+    assert status == 404 and "job-pipeline" not in data["error"]
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.fde)["removed"]
+
+
+def test_restoring_or_listing_removed_jobs_without_a_database_creates_nothing(new_site):
+    assert post(new_site, "/api/jobs/restore", {"ids": [1]})[0] == 404
+    status, _, data = call(new_site, "GET", "/api/jobs/removed")
+    assert status == 200 and data == {"jobs": []}
+    assert not new_site.missing.exists()
+
+
+def test_the_days_first_restore_backs_up_the_database(site):
+    with JobDB(site.db_path) as db:
+        db.remove(site.ids.ml, "2026-11-20")
+    site.ws.backups = site.tmp_path / "runs"
+    assert post(site, "/api/jobs/restore", {"ids": [site.ids.ml]})[0] == 200
+    (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.ml)["removed"] == "2026-11-20"

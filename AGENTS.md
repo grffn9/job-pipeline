@@ -29,13 +29,16 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
-  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key),
+  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
+  `llm.rate_company_stability` judges the employer, once per company per scan, when a posting gives none),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
   `/api/jobs/unmark` / `update --unmark` removes fields from `edited` so future scans can update them again;
-  `JobDB.remove` marks a job
-  `removed` instead of deleting it, so `JobDB.add` leaves it out when a scan finds it again, and
+  `JobDB.remove` / `remove_jobs` marks jobs
+  `removed` instead of deleting them, so `JobDB.add` leaves them out when a scan finds them again
+  (`JobDB.restore_jobs`, the ui's Undo and Removed jobs list via `/api/jobs/restore` and
+  `/api/jobs/removed`, puts them back), and
   a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
   text the ui shows (the full error goes to the log), `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
@@ -58,7 +61,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`previews.py` renders them with `pages.render`, outside the agent and cached per file
   version in the account's runs folder; until then, or without an exporter, `docx_page.py` reads
   the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages
-  (breaking pages between lines by Word's keep and widow rules, `planPages`), and
+  (breaking pages between lines by Word's keep and widow rules, splitting a table's rows
+  between their lines unless they can't split and repeating its header rows, `planPages`), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.
@@ -98,7 +102,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
   (with the experiences in setup-answers.json and only the files they list copied beside it),
-  which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style); `apply.resume_prompt` runs the
+  which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style; a `cover_letter.docx` an earlier build drafted is kept when the step is skipped again, and `/api/onboarding/letter-draft` downloads it or, + `/remove`, discards it); `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets (its
   frontmatter `uses:` the `resume-bullets` prompt for the bullets: `prompts.compose` adds it), and
   `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
@@ -109,8 +113,12 @@ and builds per-job application packets (tailored resume and cover letter) for th
   or for a packet with answers.md drafts more essay questions after the ones there (kept for
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
   `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
-  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
-  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`; and
+  `apply.rename_documents` names an older packet's documents after the applicant without the
+  agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
+  `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
+  against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
   and `manual.rate_mission`, its fit with prefs `mission`; the ui's Add job rates its jobs
@@ -135,6 +143,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Never touch the user's real job database or workbook from tests; tests build their own in
   `tmp_path`.
 - Verify any new `sources.yaml` mapping with `uv run job-pipeline probe` before committing it.
+- Update the bundled prompts in `src/job_pipeline/prompt_files/` alongside the prompt library:
+  most are exact copies, and `cover-letter` and `tailor-resume` are adaptations whose library
+  file's digest is recorded in `prompts.ADAPTED`. When a library prompt changes, update or re-port
+  the bundled one in the same change, then run `uv run job-pipeline check-prompts` (or
+  `JOB_PIPELINE_PROMPTS_DIR=<library> uv run pytest tests/test_prompts.py`) to confirm they match.
 
 ## Auth and deployment
 
