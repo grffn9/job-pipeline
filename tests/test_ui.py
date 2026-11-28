@@ -4819,6 +4819,68 @@ def test_the_column_menu_opens_from_the_keyboard_and_escape_returns_focus(site, 
     assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
 
 
+def count_column_menu_opens(page) -> None:
+    """Count each time the column menu is filled, in window.columnMenuOpens."""
+    page.evaluate(
+        """() => {
+            window.columnMenuOpens = 0;
+            new MutationObserver((records) => {
+                window.columnMenuOpens += records.filter((r) => r.addedNodes.length).length;
+            }).observe(document.querySelector('#column-menu'), { childList: true });
+        }"""
+    )
+
+
+@pytest.mark.parametrize("init", [{"key": "F10", "shiftKey": True}, {"key": "ContextMenu"}])
+def test_a_menu_key_on_a_header_opens_the_column_menu_without_a_contextmenu_event(
+    site, browser, init
+):
+    # Chromium on macOS sends no contextmenu event for these keys: a bare keydown is all
+    # the page gets, so the header must open its menu from that.
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    count_column_menu_opens(page)
+    sort = f"#grid th[data-key='{key}'] button.sort"
+    page.focus(sort)
+    page.eval_on_selector(
+        sort,
+        "(b, init) => b.dispatchEvent("
+        "new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }))",
+        init,
+    )
+    page.wait_for_selector("#column-menu:not([hidden])")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    assert page.evaluate("() => document.activeElement.closest('#column-menu') !== null")
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#column-menu")
+    assert page.evaluate("() => document.activeElement.closest('th').dataset.key") == key
+
+
+@pytest.mark.parametrize("press", ["Shift+F10", "ContextMenu"])
+def test_a_menu_key_on_a_header_opens_the_column_menu_once(site, browser, press):
+    # Where the browser also turns the key into a contextmenu event, the menu still opens
+    # only once, and that event never brings up the browser's own menu over it.
+    page = jobs_page(site, browser)
+    key = header_keys(page)[2]
+    count_column_menu_opens(page)
+    page.focus(f"#grid th[data-key='{key}'] button.sort")
+    page.keyboard.press(press)
+    page.wait_for_selector("#column-menu:not([hidden])")
+    page.wait_for_timeout(200)
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    late = page.evaluate(
+        """() => {
+            const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+            document.activeElement.dispatchEvent(e);
+            return e.defaultPrevented;
+        }"""
+    )
+    assert late, "a contextmenu that lands on the open menu must not show the browser's menu"
+    assert page.evaluate("() => window.columnMenuOpens") == 1
+
+
 def test_pressing_a_header_after_a_drag_still_sorts_by_it(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
