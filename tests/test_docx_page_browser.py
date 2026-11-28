@@ -121,3 +121,42 @@ def test_a_table_too_long_for_its_sheet_splits_between_rows(page, tmp_path):
     body += f'<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{rows}</w:tbl>'
     got = sheets(page, tmp_path, body)
     assert got == [[*(f"line {n}" for n in range(1, 24)), "row 1", "row 2"], ["row 3", "row 4"]]
+
+
+def table(*rows):
+    """A one-column table of rows, each (paragraph, trPr children)."""
+    trs = "".join(f"<w:tr><w:trPr>{trpr}</w:trPr><w:tc>{p}</w:tc></w:tr>" for p, trpr in rows)
+    return f'<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{trs}</w:tbl>'
+
+
+def test_a_table_split_across_sheets_repeats_its_header_rows_atop_the_next(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    rows = [(para("head"), "<w:tblHeader/>")] + [(para(f"row {n}"), "") for n in range(1, 5)]
+    got = sheets(page, tmp_path, body + table(*rows))
+    assert got == [
+        [*(f"line {n}" for n in range(1, 24)), "head", "row 1"],
+        ["head", "row 2", "row 3", "row 4"],
+    ]
+
+
+def test_a_row_taller_than_the_space_left_splits_between_its_lines(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    got = sheets(page, tmp_path, body + table((para("a", "b", "c", "d"), "")))
+    assert got == [[*(f"line {n}" for n in range(1, 24)), "a", "b"], ["c", "d"]]
+
+
+def test_a_row_that_cannot_split_moves_whole_to_the_next_sheet(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    got = sheets(page, tmp_path, body + table((para("a", "b", "c", "d"), "<w:cantSplit/>")))
+    assert got == [[f"line {n}" for n in range(1, 24)], ["a", "b", "c", "d"]]
+
+
+def test_a_row_splits_only_where_no_cell_has_a_line_across_the_cut(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    tall = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="1000" w:lineRule="exact"/>'
+    tall += "</w:pPr><w:r><w:t>big</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>big2</w:t></w:r></w:p>"
+    cells = f"<w:tc>{para('a', 'b', 'c', 'd')}</w:tc><w:tc>{tall}</w:tc>"
+    grid = '<w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>'
+    got = sheets(page, tmp_path, body + f"<w:tbl>{grid}<w:tr>{cells}</w:tr></w:tbl>")
+    # 73 pt left: a cut at 25 pt would slice the 50 pt line "big", so it cuts at 50 pt
+    assert got == [[*(f"line {n}" for n in range(1, 24)), "a", "b", "big"], ["c", "d", "big2"]]

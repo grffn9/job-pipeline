@@ -103,6 +103,11 @@
                 title="Forget the order you moved the rows into and show them best first">Back to rank order</button>
         <button type="button" id="add-job">Add job</button>
         <button type="button" id="refresh">Refresh</button>
+        <!-- Shown once the account has removed jobs, to put any back (app.js openRemoved). -->
+        <button type="button" id="removed-jobs" hidden
+                title="See the jobs you removed and put any back">Removed jobs</button>
+        <button type="button" id="remove-selected" disabled
+                title="Remove the ticked jobs: a scan won't add them again">Remove selected</button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
       </div>
       <!-- The setup survey's company pull, while it is still adding jobs (app.js showPullProgress). -->
@@ -180,8 +185,9 @@
     </section>
   </main>
 
-  <!-- A popover, so it shows over an open dialog too (app.js toast). -->
-  <div class="toast" id="toast" role="status" popover="manual" hidden></div>
+  <!-- A popover, so it shows over an open dialog too (app.js toast); its button is a removal's Undo. -->
+  <div class="toast" id="toast" role="status" popover="manual" hidden><span id="toast-text"></span><button
+       type="button" class="toast-action" id="toast-action" hidden>Undo</button></div>
   <div class="col-help-pop" id="col-help" role="dialog" aria-labelledby="col-help-title" hidden>
     <strong id="col-help-title"></strong>
     <p id="col-help-text"></p>
@@ -204,6 +210,17 @@
     </form>
   </dialog>
   <!-- The questions a run's AI asks, opened from its row's Answer questions (app.js). -->
+  <!-- The jobs you removed, each with a Restore button (app.js openRemoved). -->
+  <dialog id="removed-dialog" aria-labelledby="removed-title">
+    <div class="questions">
+      <h2 id="removed-title">Removed jobs</h2>
+      <p class="muted">Scans leave these out. Restore one to put it back on your table as it was.</p>
+      <ul class="removed-list" id="removed-list"></ul>
+      <div class="dialog-actions">
+        <button type="button" class="primary" id="removed-close">Done</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="questions-dialog" aria-labelledby="questions-title">
     <form id="questions-form" class="questions" method="dialog">
       <h2 id="questions-title"></h2>
@@ -226,6 +243,7 @@
         <a id="review-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a>
         <button type="button" class="review-x" id="review-close" aria-label="Close the review">×</button>
       </header>
+      <p class="review-skipped" id="review-skipped" hidden></p>
       <section class="review-checks" id="review-checks-box" aria-labelledby="review-checks-title" hidden>
         <h3 id="review-checks-title">Check before you submit</h3>
         <ul id="review-checks"></ul>

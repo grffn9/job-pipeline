@@ -84,10 +84,21 @@ every account is the same, yours included.
 
 The company sources and checklist every account's scans share live on the volume too, at
 `/data/sources.yaml` and `/data/companies.md` (`JOB_PIPELINE_SOURCES`, `JOB_PIPELINE_COMPANIES`).
-On first start each is copied from the repo's own file in the image; after that the volume's
-copy is kept as it is, so the job boards the Setup survey finds (each marked `# Found in Setup`)
-survive rebuilds. A rebuild never merges new repo entries into it. To bring the found boards back
-into the repo, copy the files out and commit what you want to keep:
+On first start each is copied from the repo's own file in the image. After that the volume's
+copy is never replaced, so the job boards the Setup survey finds (each marked `# Found in Setup`)
+survive rebuilds; instead, every start merges in what the repo added since:
+
+- A company the repo's `sources.yaml` maps and the volume's copy lacks is appended to it, with
+  the comment above it in the repo. The copy's own comments and entries stay as they are.
+- A company both files map differently keeps the volume's mapping, and the start log names it
+  (`Kept /data/sources.yaml's own mapping for ...`). To take the repo's mapping, delete that
+  company's entry from the volume's copy and restart `app`.
+- A company the repo's `companies.md` lists and the volume's checklist lacks is added unticked
+  under the same heading (so the next scan picks it up). Existing items and their ticks are
+  left alone.
+
+Names are compared ignoring case. Entries the repo deletes are not removed from the volume. To
+bring the found boards back into the repo, copy the files out and commit what you want to keep:
 
 ```sh
 docker compose cp app:/data/sources.yaml sources.yaml
@@ -95,9 +106,8 @@ docker compose cp app:/data/companies.md companies.md
 git diff
 ```
 
-To take the repo's newer files instead, copy them in the other way (`docker compose cp
-sources.yaml app:/data/sources.yaml`), or delete the volume's copy and restart `app` to seed it
-again.
+To replace a volume copy with the repo's file outright (dropping the boards Setup found), delete
+the volume's copy and restart `app` to seed it again.
 
 To change membership, update both the Access policy and `ALLOWED_EMAILS`, then restart `app`.
 

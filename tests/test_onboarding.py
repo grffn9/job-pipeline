@@ -530,6 +530,76 @@ def test_a_skipped_cover_letter_has_no_style_file_until_one_was_drafted_earlier(
     assert (dest / "cover_letter_template.docx").read_bytes() == DOCX
 
 
+def test_skipping_the_cover_letter_again_keeps_the_drafted_style(tmp_path):
+    store = Onboarding(tmp_path)
+    store.skip("cover_letter")
+    (tmp_path / "cover_letter.docx").write_bytes(DOCX)  # an earlier build's draft
+    view = store.skip("cover_letter")
+    assert (tmp_path / "cover_letter.docx").read_bytes() == DOCX
+    assert view["letter_drafted"] is True
+    assert store.letter_draft() == tmp_path / "cover_letter.docx"
+
+
+def test_skipping_an_uploaded_cover_letter_still_drops_the_upload(tmp_path):
+    # An upload of a .docx is saved under the draft's own name: skipping it deletes it.
+    store = Onboarding(tmp_path)
+    store.save_file("cover_letter", "mine.docx", DOCX)
+    view = store.skip("cover_letter")
+    assert not (tmp_path / "cover_letter.docx").exists()
+    assert view["letter_drafted"] is False and store.letter_draft() is None
+
+
+def test_dropping_the_drafted_letter_means_the_standard_style_from_then_on(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    store.skip("cover_letter")
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)
+    view = store.drop_letter_draft()
+    assert not (tmp_path / "survey" / "cover_letter.docx").exists()
+    assert view["letter_drafted"] is False
+    assert view["answers"]["cover_letter"] is None  # still skipped
+    assert store.copy_sources(tmp_path / "dest")["letter"] is None
+    assert store.drop_letter_draft()["letter_drafted"] is False  # nothing left: no error
+
+
+def test_dropping_the_draft_never_deletes_an_uploaded_letter(tmp_path):
+    store = Onboarding(tmp_path)
+    store.save_file("cover_letter", "mine.docx", DOCX)
+    view = store.drop_letter_draft()
+    assert (tmp_path / "cover_letter.docx").read_bytes() == DOCX
+    assert view["answers"]["cover_letter"]["name"] == "mine.docx"
+
+
+def test_the_next_save_removes_the_old_resume_staging_folder_and_nothing_else(tmp_path):
+    # Builds before the packet copied its own sources staged them in the survey's resume/.
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    staging = tmp_path / "survey" / "resume"
+    staging.mkdir()
+    for name in ("resume.docx", "cover_letter.pdf", "setup-answers.json"):
+        (staging / name).write_bytes(b"old")
+    store.answer("fields", ["Space Tech"])
+    assert not staging.exists()
+    assert (tmp_path / "survey" / "resume.docx").read_bytes() == DOCX
+    left = sorted(p.name for p in (tmp_path / "survey").iterdir())
+    assert left == ["answers.json", "resume.docx"]
+
+
+@pytest.mark.parametrize("extra", ["notes.txt", "sub/"])
+def test_a_resume_folder_holding_anything_else_is_left_alone(tmp_path, extra):
+    store = Onboarding(tmp_path / "survey")
+    folder = tmp_path / "survey" / "resume"
+    folder.mkdir(parents=True)
+    (folder / "resume.docx").write_bytes(b"mine")
+    if extra.endswith("/"):
+        (folder / extra.rstrip("/")).mkdir()
+    else:
+        (folder / extra).write_bytes(b"mine")
+    store.answer("fields", ["Space Tech"])
+    assert (folder / "resume.docx").read_bytes() == b"mine"
+    assert (folder / extra.rstrip("/")).exists()
+
+
 def test_uploading_a_cover_letter_replaces_the_draft(tmp_path):
     store = Onboarding(tmp_path)
     store.skip("cover_letter")
