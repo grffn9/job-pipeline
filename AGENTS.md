@@ -22,14 +22,16 @@ and builds per-job application packets (tailored resume and cover letter) for th
   enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
   to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
   adapters in `ai_adapters.py`, spend and limit pauses in the shared `ai_usage.py` ledger, which
-  never holds prompt text and also records each ui apply and scan run by account), `prefs.py` prefs.yaml load/validate/write, `location.py` place
+  never holds prompt text and also records each ui apply and scan run by account, which
+  `job-pipeline usage` reports; per-account daily packet caps are `ui.DailyCaps`), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
   `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key),
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
-  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key),
+  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
+  `llm.rate_company_stability` judges the employer, once per company per scan, when a posting gives none),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
@@ -61,7 +63,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`previews.py` renders them with `pages.render`, outside the agent and cached per file
   version in the account's runs folder; until then, or without an exporter, `docx_page.py` reads
   the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages
-  (breaking pages between lines by Word's keep and widow rules, `planPages`), and
+  (breaking pages between lines by Word's keep and widow rules, splitting a table's rows
+  between their lines unless they can't split and repeating its header rows, `planPages`), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.
@@ -69,7 +72,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
   notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
-  the server's slots, logged as a scan run). Companies that only appear in stored jobs follow
+  the server's slots, logged as a scan run); its Scan checked companies is `ui.ScanRun`, which
+  reads the scan's `--summary` file (`ui.scan_summary`: each company scanned, skipped or failed)
+  and records each outcome in the book too. Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
@@ -112,7 +117,13 @@ and builds per-job application packets (tailored resume and cover letter) for th
   or for a packet with answers.md drafts more essay questions after the ones there (kept for
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
   `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
-  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`;
+  one the board can't serve may be read by the browser agent as a `form` run, `job-pipeline
+  read-form --out` into `ui.BrowserForms` in the account's runs folder, where a server has
+  `agent_fill.unavailable()` None; and
+  `apply.rename_documents` names an older packet's documents after the applicant without the
+  agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
+  `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
@@ -124,7 +135,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
-  SmartRecruiters, Eightfold, llm), fill-only.
+  SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
+  read, for the review's Read it in a browser.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow

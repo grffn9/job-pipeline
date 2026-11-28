@@ -983,6 +983,20 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
+.scan-summary {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.scan-summary p,
+.scan-summary ul {
+  margin: 0;
+}
+
+.scan-summary ul {
+  padding-left: 1.25em;
+}
+
 .companies-grid tr.heads th {
   top: 0; /* no letters row above it, as the Jobs table has */
 }

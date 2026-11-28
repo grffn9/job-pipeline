@@ -211,6 +211,76 @@ def test_the_scan_button_names_the_companies_tabs_checked_companies():
     assert not any("Scan selected companies" in t for t in shown["text"])
 
 
+def scan_done(*companies, state: str = "done") -> dict:
+    """A finished page Scan with how each (name, state, message) company went."""
+    rows = [{"name": n, "state": st, "jobs": 2 if st == "done" else None, "source": None,
+             "message": m} for n, st, m in companies]  # fmt: skip
+    count = lambda st: sum(r["state"] == st for r in rows)  # noqa: E731
+    summary = {"scanned": count("done"), "skipped": count("skipped"), "failed": count("failed"),
+               "companies": rows}  # fmt: skip
+    return {"state": state, "companies": [r["name"] for r in rows], "code": 1, "error": "",
+            "summary": summary, "output": "ran scan"}  # fmt: skip
+
+
+RUNNING_SCAN = {"state": "running", "companies": ["Fidelity", "Broken", "Globex"]}
+MIXED_SCAN = scan_done(("Fidelity", "done", "2 jobs"), ("Broken", "failed", "board is down"),
+                       ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+
+
+def finished_scan(view: dict) -> dict:
+    """The page as a scan it saw running finishes with view."""
+    return run_page(views([job(1)]) | {"/api/scan": [RUNNING_SCAN, view]}, actions=["scan-poll"])
+
+
+def test_a_scan_with_problems_says_what_it_scanned_skipped_and_failed():
+    shown = finished_scan(MIXED_SCAN)
+    toast = shown["toast"]
+    assert toast.startswith("Scan finished with problems")
+    assert "1 company scanned, 1 skipped (no job board), 1 failed" in toast
+    assert "try it again" not in toast
+    text = " | ".join(shown["text"])
+    assert "Broken: board is down" in text and "Globex: no job board on file yet" in text
+
+
+def test_a_clean_scan_says_how_many_companies_it_scanned():
+    shown = finished_scan(scan_done(("Fidelity", "done", "2 jobs"), ("Zeta", "done", "1 job")))
+    assert shown["toast"] == "Scan complete: 2 companies scanned; jobs are ranked below"
+    assert any("Last scan: 2 companies scanned" in s for s in shown["text"])
+
+
+def test_a_scan_where_every_company_failed_names_each_reason_not_a_retry():
+    view = scan_done(("Broken", "failed", "board is down"),
+                     ("Globex", "skipped", "no job board on file yet"), state="failed")  # fmt: skip
+    shown = finished_scan(view)
+    assert shown["toast"].startswith("Scan failed: no company could be scanned")
+    assert "try it again" not in shown["toast"]
+    assert any("Broken: board is down" in s for s in shown["text"])
+
+
+def test_a_scan_that_could_not_run_still_says_try_it_again():
+    shown = finished_scan({"state": "failed", "companies": ["Acme"], "error": "couldn't run scan",
+                           "summary": None, "output": ""})  # fmt: skip
+    assert shown["toast"] == "Scan couldn't run; try it again"
+
+
+def test_a_finished_scan_reloads_the_jobs_and_companies():
+    shown = finished_scan(MIXED_SCAN)
+    assert requested(shown, "/api/jobs") == 2 and requested(shown, "/api/companies") == 2
+
+
+def test_the_last_scans_summary_shows_when_the_page_opens():
+    shown = run_page(views([job(1)]) | {"/api/scan": MIXED_SCAN})
+    assert any("Last scan: 1 company scanned, 1 skipped (no job board), 1 failed" in s
+               for s in shown["text"])  # fmt: skip
+    assert any("Broken: board is down" in s for s in shown["text"])
+    assert shown["toast"] == ""  # nothing finished while the page watched
+
+
+def test_no_scan_yet_shows_no_summary():
+    shown = run_page(views([job(1)]))
+    assert not any(s.startswith("Last scan") for s in shown["text"])
+
+
 def test_the_jobs_tab_has_no_columns_dropdown():
     jobs = tab_html("jobs")
     assert 'id="columns-menu"' not in jobs
@@ -681,6 +751,21 @@ def test_keep_with_next_is_dropped_when_what_it_keeps_together_is_taller_than_a_
     ]
 
 
+def test_a_table_split_across_sheets_repeats_its_header_rows_atop_the_next():
+    table = block(60, lines=6, header=10)  # rows 10 px tall, the first a header row
+    assert plan(block(70), table) == [[(0, 0, None), (1, 0, 30)], [(1, 0, 10), (1, 30, None)]]
+    assert plan(block(70), block(60, lines=6)) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+
+
+def test_a_table_longer_than_two_sheets_repeats_its_header_rows_on_each():
+    table = block(250, lines=25, header=10)
+    assert plan(table) == [[(0, 0, 100)], [(0, 0, 10), (0, 100, 190)], [(0, 0, 10), (0, 190, None)]]
+
+
+def test_a_table_moved_whole_to_the_next_sheet_has_its_header_rows_once():
+    assert plan(block(95), block(30, lines=3, header=10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
 def test_a_piece_without_a_layout_still_shows_its_text():
     shown = run_page(page_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert shown["sheets"] == []
@@ -935,6 +1020,20 @@ def test_a_check_the_server_refuses_says_why():
     assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
 
 
+def test_checking_the_form_marks_more_essay_questions_with_only_the_unanswered_ones():
+    more = {"piece": "answers", "label": "More essay questions", "more": True}
+    review = {**REVIEW, "addable": [more]}
+    found = {**FOUND, "addable": [more],
+             "missing": [{**more, "why": "The form asks 1 essay question your essay answers "
+                                         "don't answer yet", "details": "Why you?"}]}  # fmt: skip
+    actions = [{"click": "review", "id": 12}, "check-form"]
+    shown = run_page(check_views(found=found, review=review), actions=actions)
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["answers"] and add["picked"] == "answers"
+    assert add["details"] == "Why you?"
+    assert "your essay answers don't answer yet" in add["found"]
+
+
 def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
     ruled = {**FOUND, "missing": FOUND["missing"][:1], "rule": "Do not use AI.",
              "addable": RESUME_ONLY["addable"][:1]}  # fmt: skip
@@ -942,6 +1041,105 @@ def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
         check_views(found=ruled), actions=[{"click": "review", "id": 12}, "check-form"]
     )
     assert shown["reviewAdd"]["options"] == ["letter"]
+
+
+UNREAD_BROWSER = {
+    "read": False, "materials": [], "missing": [], "rule": "", "source": "", "browser": True,
+    "message": "Couldn't read the application form from the job's board. The AI can read it "
+               "in a browser instead.",
+    "addable": RESUME_ONLY["addable"],
+}  # fmt: skip
+
+
+def test_a_form_the_board_cant_read_offers_a_browser_read():
+    shown = run_page(
+        check_views(found=UNREAD_BROWSER), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["browser"] == {
+        "shown": True, "text": "Read it in a browser", "disabled": False
+    }  # fmt: skip
+    assert "The AI can read it in a browser instead." in shown["reviewAdd"]["found"]
+
+
+def test_no_browser_read_is_offered_unless_the_server_says_so():
+    shown = run_page(check_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["browser"]["shown"] is False  # before any check
+    unread = {**UNREAD_BROWSER, "browser": False}
+    shown = run_page(
+        check_views(found=unread), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["browser"]["shown"] is False
+
+
+def browser_views(result: dict, state: str = "done", found=None) -> dict:
+    """#12's review: its board can't read the form, a browser read is queued, runs, then
+    ends; the check after it finds what the form asks (found)."""
+    before = run(3, [12], "running", what="form", job=12,
+                 step="Reading the application form in a browser")  # fmt: skip
+    after = run(3, [12], state, what="form", results={"12": result})
+    out = check_views(found=[UNREAD_BROWSER, {**FOUND, "source": "browser", "browser": True}])
+    if found is not None:
+        out["/api/review/form"] = found
+    out["/api/review/form/browser"] = {"run": before}
+    out["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    return out
+
+
+def test_reading_the_form_in_a_browser_marks_what_it_asks_once_done():
+    page = browser_views({"state": "read", "message": "Read the application form: 5 fields"})
+    actions = [{"click": "review", "id": 12}, "check-form", "read-form-in-browser"]
+    shown = run_page(page, actions=actions)
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/form/browser"]
+    assert sent == [{"id": 12}]
+    assert (
+        "The AI is reading the form in a browser: the review marks what it asks for once it's "
+        "done" in shown["text"]
+    )
+    assert shown["reviewAdd"]["browser"]["disabled"] is True  # while it reads
+    shown = run_page(page, actions=[*actions, "poll"])
+    checks = [c for c in shown["calls"] if c["path"] == "/api/review/form"]
+    assert len(checks) == 2  # checked again once the read was done
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["letter", "answers"] and add["details"] == "Address it to Dana."
+
+
+def test_a_browser_read_that_stopped_says_why_inside_the_review():
+    page = browser_views(
+        {"state": "failed", "message": "the browser agent stopped at a sign-in or account step"},
+        "failed",
+    )
+    actions = [{"click": "review", "id": 12}, "check-form", "read-form-in-browser", "poll"]
+    shown = run_page(page, actions=actions)
+    assert (
+        "Couldn't read the form in a browser: the browser agent stopped at a sign-in or "
+        "account step" in shown["text"]
+    )
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/form"]) == 1
+    assert shown["banner"] == ""
+
+
+def test_a_browser_read_that_ends_before_the_page_sees_it_run_still_says_how_it_went():
+    page = browser_views({"state": "failed", "message": "claude isn't signed in"}, "failed")
+    page["/api/runs"] = [{"runs": []}, {"runs": [page["/api/runs"][2]["runs"][0]]}]
+    shown = run_page(
+        page, actions=[{"click": "review", "id": 12}, "check-form", "read-form-in-browser"]
+    )
+    assert "Couldn't read the form in a browser: claude isn't signed in" in shown["text"]
+    assert shown["reviewAdd"]["browser"] == {
+        "shown": True, "text": "Read it in a browser", "disabled": False
+    }  # fmt: skip
+
+
+def test_a_browser_read_the_server_refuses_says_why():
+    shown = run_page(
+        check_views(found=UNREAD_BROWSER),
+        failing={"/api/review/form/browser": "This server can't read forms in a browser"},
+        actions=[{"click": "review", "id": 12}, "check-form", "read-form-in-browser"],
+    )
+    assert (
+        "Couldn't read the form in a browser: This server can't read forms in a browser"
+        in shown["text"]
+    )
 
 
 def added_views(result: dict, state: str = "done") -> dict:

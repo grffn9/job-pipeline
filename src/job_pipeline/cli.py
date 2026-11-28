@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import os
 import sqlite3
@@ -13,8 +14,10 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+
+import yaml
 
 from . import (
     accounts,
@@ -35,12 +38,20 @@ from . import (
     progress,
     prompts,
     rank,
+    redact,
     router,
     ui,
 )
 from . import prefs as prefs_file
 from .auth import cloudflare_access
-from .companies import attach_sources, load_sources, parse_checklist, tick
+from .companies import (
+    attach_sources,
+    load_sources,
+    merge_checklist,
+    merge_sources,
+    parse_checklist,
+    tick,
+)
 from .company_book import CompanyBook
 from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
 from .match import prefilter
@@ -147,6 +158,10 @@ def cmd_scan(args) -> int:
         chosen = [c for c in chosen if args.category.lower() in c.category.lower()]
     skipped = [c.name for c in chosen if c.name in missing]
     off = [c.name for c in chosen if c.source == "none"]
+    outcomes = ScanOutcomes(args.summary, [c.name for c in chosen])
+    for c in chosen:
+        if c.name in missing or c.source == "none":
+            outcomes.skipped(c)
     chosen = [c for c in chosen if c.name not in missing and c.source != "none"]
     if skipped:
         _print(f"No sources.yaml entry (skipped): {', '.join(skipped)}")
@@ -157,6 +172,7 @@ def cmd_scan(args) -> int:
             _print("Nothing to scan: none of the survey's companies has a job board on file yet.")
         else:
             _print("Nothing to scan (all ticked? use --rescan or --only).")
+        outcomes.write()
         return 0
 
     backend = None if args.llm == "none" else router.backend_for(args.llm, args.model, _ai_ledger())
@@ -183,6 +199,7 @@ def cmd_scan(args) -> int:
                 _write_report(run_dir, res)
                 if res.error:
                     totals["errors"] += 1
+                    outcomes.failed(c, res.error)
                     _print(f"  ✗ {c.name}: {res.error}")
                     continue
                 totals["matches"] += len(res.matches)
@@ -196,6 +213,7 @@ def cmd_scan(args) -> int:
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
+                    outcomes.done(c, len(res.matches))
                     for j in res.matches:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
@@ -206,13 +224,16 @@ def cmd_scan(args) -> int:
                     updated.extend(added.updated)
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
+                    outcomes.failed(c, f"matches not saved: {e}")
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
                     continue
+                outcomes.done(c, len(res.matches))
                 if not args.no_tick:
                     tick(Path(args.companies), c.name)
     finally:
         if db is not None:
             db.close()
+        outcomes.write()
 
     changed = (
         f", {len(updated)} existing jobs updated ({', '.join(f'#{i}' for i in updated)})"
@@ -237,6 +258,50 @@ def cmd_scan(args) -> int:
         for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
+
+
+class ScanOutcomes:
+    """How each company of a scan went, for --summary: a JSON file of each one's outcome in
+    the order they were chosen (name, state: "done" | "skipped" | "failed", jobs, message, as
+    onboarding.outcome gives a pull's, without server paths) and how many companies were
+    scanned, skipped and failed. Nothing is written without a path."""
+
+    def __init__(self, path: str | None, names: list[str]):
+        self._path = Path(path) if path else None
+        self._order = list(names)
+        self._found: dict[str, dict] = {}
+
+    def _keep(self, company: Company, state: str, jobs: int | None, message: str) -> None:
+        self._found[company.name] = {
+            "name": company.name,
+            "state": state,
+            "jobs": jobs,
+            "source": (company.source or None) if state != "skipped" else None,
+            "message": redact.paths(message),
+        }
+
+    def done(self, company: Company, jobs: int) -> None:
+        self._keep(company, "done", jobs, f"{jobs} job" if jobs == 1 else f"{jobs} jobs")
+
+    def skipped(self, company: Company) -> None:
+        self._keep(company, "skipped", None, "no job board on file yet")
+
+    def failed(self, company: Company, error: str) -> None:
+        self._keep(company, "failed", None, str(error) or "the scan failed")
+
+    def write(self) -> None:
+        if self._path is None:
+            return
+        companies = [self._found[n] for n in self._order if n in self._found]
+        states = Counter(c["state"] for c in companies)
+        summary = {
+            "scanned": states["done"],
+            "skipped": states["skipped"],
+            "failed": states["failed"],
+            "companies": companies,
+        }
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
 
 def _is_lead(job, lead: str) -> bool:
@@ -410,13 +475,39 @@ def _data_default(var: str) -> str:
     return str(path) if path else DATA_FILES[var]
 
 
+def _merge_data_file(var: str, target: Path, seed: Path) -> None:
+    """Add the companies the project's copy has and target lacks to target, keeping everything
+    target has (its comments, the boards Setup found, its ticks and its own mappings)."""
+    try:
+        text, repo = target.read_text(encoding="utf-8"), seed.read_text(encoding="utf-8")
+        if var == SOURCES_VAR:
+            merged, added, conflicts = merge_sources(text, repo)
+        else:
+            (merged, added), conflicts = merge_checklist(text, repo), []
+        if merged != text:
+            boards.write_file(target, merged)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
+        _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
+        return
+    if added:
+        _print(f"Added {', '.join(added)} to {target} from {seed} ({var})")
+    if conflicts:
+        _print(f"Kept {target}'s own mapping for {', '.join(conflicts)}, which {seed} maps "
+               f"differently ({var})")  # fmt: skip
+
+
 def _seed_data_files() -> None:
     """Copy the project's sources.yaml and companies.md to where JOB_PIPELINE_SOURCES and
     JOB_PIPELINE_COMPANIES point (the hosted app's data volume) when no copy is there yet. An
-    existing copy, with the boards Setup found since, is never overwritten."""
+    existing copy, with the boards Setup found since, is never overwritten: the companies the
+    project's copy has and it lacks are added to it instead (`_merge_data_file`)."""
     for var, name in DATA_FILES.items():
         target, seed = _env_file(var), ROOT / name
-        if target is None or target.exists() or not seed.is_file():
+        if target is None or not seed.is_file():
+            continue
+        if target.exists():
+            if target.resolve() != seed.resolve():
+                _merge_data_file(var, target, seed)
             continue
         try:
             data = seed.read_bytes()
@@ -763,6 +854,119 @@ def cmd_revise(args) -> int:
     return 0
 
 
+def cmd_read_form(args) -> int:
+    """Read a job's application form with the browser agent (Claude Code + Playwright MCP),
+    for a form its board can't serve: show what it asks, or keep it at --out for the page's
+    review (its browser read). A rule on applicants using AI found there is recorded on the
+    job, as a build records it. Nothing is filled in or sent."""
+    try:
+        spec = agent.parse("claude", args.model)
+        agent._exe("claude")
+    except llm.LLMError as e:
+        _print(f"error: {e}")
+        return 2
+    reporter = progress.FileProgress(Path(args.progress)) if args.progress else None
+
+    def failed(label: str, why: str) -> int:
+        if reporter is not None:
+            reporter.finished(args.id, "failed", why)
+        _print(f"  ✗ {label}: {why}")
+        return 1
+
+    with _open_db(args, create=False) as db:
+        try:
+            row = db.get(args.id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        label = _label(row)
+        on_file = load_sources(Path(args.sources)) if Path(args.sources).exists() else {}
+        url = posting.apply_url(row, posting.lookup(on_file, row.get("company") or ""))
+        if not url:
+            return failed(label, "the job has no link to its application form")
+        if reporter is not None:
+            reporter.step(args.id, "Reading the application form in a browser")
+        _print(f"  ↗ {label}: reading {url} with the browser agent (Claude Code + Playwright MCP)")
+        stamp = f"{datetime.now():%H%M%S}"
+        log_dir = _runs_root() / date.today().isoformat() / f"read-form-{args.id}-{stamp}"
+        try:
+            with agent.hangup_interrupts():
+                fields, page_text, blocker = agent_fill.read_form(
+                    url,
+                    spec,
+                    log_dir=log_dir,
+                    browser_channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
+                    user_data_dir=fill.profile_dir(ROOT),
+                    timeout=args.timeout * 60,
+                    visible=not args.headless,
+                )
+        except KeyboardInterrupt:
+            _print("Stopped.")
+            return 130
+        except (llm.LLMError, OSError) as e:
+            return failed(label, f"the browser agent couldn't run: {e}")
+        if blocker:
+            return failed(label, f"the browser agent stopped at {blocker}")
+        if not fields:
+            return failed(label, "the browser agent found no form fields on the page")
+        rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields]) or ""
+        if rule and not row.get("ai_rule"):
+            db.set_ai_rule(args.id, rule)
+    if args.out:
+        agent_fill.save_form(Path(args.out), fields, url=url, rule=rule)
+    else:
+        for f in fields:
+            need = "required" if f.required else "optional"
+            about = f": {f.description}" if f.description else ""
+            _print(f"  - {f.label} ({f.kind}, {need}){about}")
+    count = f"{len(fields)} field{'s' if len(fields) != 1 else ''}"
+    if reporter is not None:
+        reporter.finished(args.id, "read", f"Read the application form: {count}")
+    _print(f"Read the application form of {label}: {count}")
+    if rule:
+        _print(f'  - the posting has a rule on applicants using AI: "{rule}"')
+    return 0
+
+
+def cmd_rename_documents(args) -> int:
+    """Name the resume and cover letter of packets built before the applicant's name was known
+    after the applicant, without running the agent (the review does it as it opens, too)."""
+    person = apply.applicant_name(ROOT)
+    if not apply.file_stem(person):
+        _print(
+            "error: there's no applicant name to name the documents after: set first_name and "
+            f"last_name in {applicant.profile_path(ROOT)}, or finish the setup survey"
+        )
+        return 2
+    applications = apply.applications_root(ROOT)
+    with _open_db(args, create=False) as db:
+        try:
+            rows = [db.get(i) for i in dict.fromkeys(args.ids)]
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        if not args.ids:
+            rows = db.list() + db.list(removed=True)
+    rows = [r for r in rows if r.get("packet")]
+    counts = dict.fromkeys(("renamed", "unchanged", "left"), 0)
+    for row in rows:
+        out = apply.rename_documents(row, applications=applications, person=person)
+        if out.status == "renamed":
+            _print(f"  ✓ {_label(row)}: {', '.join(out.files)}")
+            counts["renamed"] += 1
+        elif out.status == "unchanged":
+            counts["unchanged"] += 1
+        else:
+            _print(f"  ✗ {_label(row)}: {out.message}")
+            counts["left"] += 1
+    plural = "" if counts["renamed"] == 1 else "s"
+    _print(
+        f"Renamed the documents of {counts['renamed']} packet{plural}; "
+        f"{counts['unchanged']} already named after you; {counts['left']} left as they were"
+    )
+    return 1 if counts["left"] else 0
+
+
 def cmd_apply(args) -> int:
     """Build application packets for the jobs picked by id or with --top."""
     if bool(args.ids) == (args.top is not None):
@@ -831,11 +1035,12 @@ def cmd_apply(args) -> int:
 
 
 def _fill_problem(args) -> str:
-    """Why these apply arguments can't fill, or "": it fills one job's form in one browser."""
+    """Why these apply arguments can't fill, or "": --fill fills every picked job's form in
+    tabs of one browser, --agent-fill one job's form."""
     if getattr(args, "fill", False) and getattr(args, "agent_fill", False):
         return "use --fill or --agent-fill, not both"
     flag = "--agent-fill" if getattr(args, "agent_fill", False) else "--fill"
-    if args.top is not None or len(set(args.ids)) != 1:
+    if flag == "--agent-fill" and (args.top is not None or len(set(args.ids)) != 1):
         return f"{flag} fills one job's form: give one job id, e.g. `apply 12 {flag}`"
     if args.open:
         return f"{flag} opens the job's form itself: use {flag} or --open, not both"
@@ -1009,10 +1214,23 @@ def _run_plan(
     reporter = setup["opts"].progress or progress.Progress()
     counts: Counter[str] = Counter()
     filled = 0  # the fill's exit code
+    is_fill = person is not None and getattr(args, "fill", False)
+    tabs: list[fill.Tab] = []  # --fill: every form, filled in one browser once all are built
+    unfilled = 0  # --fill: jobs skipped, failed or not fillable
+
+    def to_fill(row: dict, folder: Path, entry: dict | None) -> None:
+        nonlocal unfilled
+        assert person is not None  # is_fill
+        if tab := _fill_tab(row, folder, entry, person):
+            tabs.append(tab)
+        else:
+            unfilled += 1
+
     for row, action, why in plan:
         entry = posting.lookup(sources, row["company"])
         if action == "skip":
             counts["skipped"] += 1
+            unfilled += 1
             reporter.finished(row["id"], "skipped", why)
             _print(f"  - {_label(row)}: {why}")
             continue
@@ -1021,8 +1239,8 @@ def _run_plan(
             _print(f"  ↗ {_label(row)}: opened {apply.packet_for(row)}")
             _open_packet(row, applications / apply.packet_for(row))
             continue
-        if action == "fill" and person is not None:
-            filled = _fill(row, applications / apply.packet_for(row), entry, person)
+        if action == "fill" and is_fill:
+            to_fill(row, applications / apply.packet_for(row), entry)
             continue
         if action == "agent_fill" and person is not None:
             filled = _agent_fill(
@@ -1038,13 +1256,18 @@ def _run_plan(
             break
         if out.status == "built" and args.open:
             _open_packet(row, applications / out.packet)
-        if out.status == "built" and person is not None:
-            if getattr(args, "agent_fill", False):
-                filled = _agent_fill(
-                    db, row, applications / out.packet, entry, person, setup["opts"].agent
-                )
-            else:
-                filled = _fill(row, applications / out.packet, entry, person)
+        if out.status == "built" and is_fill:
+            to_fill(row, applications / out.packet, entry)
+        elif out.status == "built" and person is not None:  # --agent-fill
+            filled = _agent_fill(
+                db, row, applications / out.packet, entry, person, setup["opts"].agent
+            )
+        elif is_fill:
+            unfilled += 1
+    if tabs:
+        filled = _fill(tabs)
+    if is_fill and unfilled and not filled:
+        filled = 1
     opened = f", {counts['opened']} opened" if counts["opened"] else ""
     _print(
         f"Done: {counts['built']} built, {counts['failed']} failed, {counts['skipped']} skipped"
@@ -1054,10 +1277,11 @@ def _run_plan(
     return 1 if counts["failed"] else filled
 
 
-def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applicant) -> int:
-    """Fill the job's hosted form from its packet in a browser and hand it over: 0 when every
-    planned step ran, 1 when the page stopped it or the job can't be filled, 2 when no browser
-    starts."""
+def _fill_tab(
+    row: dict, folder: Path, entry: dict | None, person: applicant.Applicant
+) -> fill.Tab | None:
+    """The job's hosted form and what to fill into it from its packet, or None (said why) when
+    it can't be filled: another board, or no resume in the packet."""
     label = _label(row)
     b = posting.board(row, entry)
     if b is None or b.source.apply_page is None:
@@ -1066,26 +1290,31 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
             f"  - {label}: --fill works on Greenhouse, Lever, Ashby and Workable forms, and "
             f"this job is on {on}: use --open to open its apply page"
         )
-        return 1
+        return None
     resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
-        return 1
+        return None
     letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
     plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
     url = b.source.apply_page(b.params, b.job.job_id)
-    _print(f"  ↗ {label}: filling {url} in a browser")
+    notes = []
     if fields is None:
-        _print(
+        notes.append(
             "    The form couldn't be read first, so only the board's standard fields are tried."
         )
     if (folder / apply.ANSWERS).is_file():
-        _print(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+        notes.append(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+    return fill.Tab(url, plan, f"  ↗ {label}: filling {url} in a browser", tuple(notes))
+
+
+def _fill(tabs: list[fill.Tab]) -> int:
+    """Fill each tab's form in its own tab of one browser and hand it over: 0 when every
+    planned step ran on every form, 1 when a page stopped one, 2 when no browser starts."""
     try:
-        result = fill.run(
-            url,
-            plan,
+        results = fill.run(
+            tabs,
             profile_dir=fill.profile_dir(ROOT),
             channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
             say=_print,
@@ -1093,7 +1322,7 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
     except fill.FillError as e:
         _print(f"error: {e}")
         return 2
-    return 1 if result.stopped else 0
+    return 1 if any(r.stopped for r in results) else 0
 
 
 def _agent_fill(
@@ -1116,12 +1345,7 @@ def _agent_fill(
     answers_file = folder / apply.ANSWERS
     answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
 
-    b = posting.board(row, entry)
-    url = (
-        b.source.apply_page(b.params, b.job.job_id)
-        if b and b.source.apply_page
-        else row.get("url") or ""
-    )
+    url = posting.apply_url(row, entry)
     if not url:
         _print(f"  - {label}: no apply URL found for this job")
         return 1
@@ -1420,6 +1644,22 @@ def _ui_revise_args(args, db_path: Path, prefs: Path) -> list[str]:
     return [a for a in _ui_apply_args(args, db_path, prefs) if a not in drop]
 
 
+def _ui_form_args(args, db_path: Path) -> list[str]:
+    """The flags each browser read of a form the page's review starts gets after its id,
+    --out and --headless: the account's database, sources.yaml, and the ui's model when its
+    agent is claude (the browser agent always is)."""
+    out = ["--db", str(db_path), "--sources", str(Path(args.sources).resolve())]
+    spec = agent.parse(args.llm, args.model)
+    return out + (["--model", spec.model] if spec.name == "claude" and spec.model else [])
+
+
+def _browser_forms_line(why: str | None) -> str:
+    """What the server says at start about reading forms in a browser from the review."""
+    if why is None:
+        return "Browser form reads: on (the review reads forms its board can't serve)"
+    return f"Browser form reads: off ({why}; see {agent_fill.BROWSER_AGENT_VAR} in .env.example)"
+
+
 MAX_RUNS_VAR = "JOB_PIPELINE_MAX_RUNS"
 DAILY_APPLY_VAR = "JOB_PIPELINE_DAILY_APPLY_LIMIT"
 
@@ -1441,22 +1681,31 @@ class _UILimits:
 
     slots: ui.Slots
     ledger: ai_usage.Ledger
-    daily_jobs: int | None = None
+    daily: ui.DailyCaps = dataclasses.field(default_factory=ui.DailyCaps)
+
+
+def _daily_caps() -> ui.DailyCaps:
+    """Each account's cap on packets per day from JOB_PIPELINE_DAILY_APPLY_LIMIT; ValueError
+    for a value that isn't one."""
+    return ui.DailyCaps.parse(os.environ.get(DAILY_APPLY_VAR) or "", DAILY_APPLY_VAR)
 
 
 def _ui_limits() -> _UILimits:
     return _UILimits(
         slots=ui.Slots(_env_count(MAX_RUNS_VAR) or 1),
         ledger=ai_usage.Ledger(_ai_ledger()),
-        daily_jobs=_env_count(DAILY_APPLY_VAR),
+        daily=_daily_caps(),
     )
 
 
 def _limits_line(limits: _UILimits) -> str:
     """What the server says at start about how many agent runs go at once."""
     line = f"Apply and scan runs: at most {limits.slots.limit} at once across accounts"
-    if limits.daily_jobs:
-        line += f"; at most {limits.daily_jobs} packets per account per day"
+    daily, own = limits.daily.default, len(limits.daily.accounts)
+    if daily:
+        line += f"; at most {daily} packets per account per day"
+    if own:
+        line += f"{',' if daily else ';'} {own} account{'s' if own != 1 else ''} with its own cap"
     return line + f" (set {MAX_RUNS_VAR}, {DAILY_APPLY_VAR})"
 
 
@@ -1504,7 +1753,7 @@ def _ui_workspace(
     its runs wait for the server's slots in limits and are recorded under account in the
     server's ledger."""
     limits = limits or _ui_limits()
-    usage = ui.Usage(limits.ledger, account, limits.daily_jobs)
+    usage = ui.Usage(limits.ledger, account, limits.daily.for_account(account))
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
 
@@ -1588,6 +1837,9 @@ def _ui_workspace(
     book = CompanyBook(paths.onboarding)  # the Companies tab's notes and how each scan went
     pull = onboarding.Pull(fetch, on_done=book.record_scan)
     rescans = ui.CompanyScans(fetch, slots=limits.slots, usage=usage, on_done=book.record_scan)
+    browser_forms = None
+    if agent_fill.unavailable() is None:  # outside every packet folder, as previews are
+        browser_forms = ui.BrowserForms(paths.runs / "forms", _ui_form_args(args, paths.db))
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
@@ -1598,7 +1850,14 @@ def _ui_workspace(
         onboarding=store,
         pull=pull,
         database=str(paths.db),
-        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args, slots=limits.slots, usage=usage),
+        scan_run=ui.ScanRun(
+            launch_from_ui,
+            log_dir,
+            scan_args,
+            slots=limits.slots,
+            usage=usage,
+            on_done=book.record_scan,  # the Companies tab's Status for each company
+        ),
         ai=ai,
         credential=credential,
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
@@ -1608,7 +1867,9 @@ def _ui_workspace(
         book=book,
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
+        person=lambda: apply.applicant_name(ROOT, env),  # its applicant profile, else survey
         read_form=read_form,
+        browser_forms=browser_forms,
     )
 
 
@@ -1698,6 +1959,7 @@ def cmd_ui(args) -> int:
         _print(_ai_line(policy))
         _print(_own_keys_line(secret))
         _print(_limits_line(limits))
+        _print(_browser_forms_line(agent_fill.unavailable()))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:
@@ -1728,6 +1990,74 @@ def cmd_models(args) -> int:
     deciders = [d.id for d in r.deciders if not d.missing()]
     _print(f"Decision models: {', '.join(deciders) or 'none (set OPENROUTER_API_KEY)'}")
     _print(f"Ledger: {_ai_ledger()}")
+    return 0
+
+
+USAGE_WINDOWS = (("last 7 days", 7), ("last 30 days", 30))
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _usage_counts(counts: ai_usage.RunCounts, cap: int | None = None) -> str:
+    packets = _plural(counts.packets, "packet") + (f" of {cap}" if cap is not None else "")
+    parts = [f"{_plural(counts.apply, 'apply run')} ({packets})"]
+    if counts.revise:
+        parts.append(_plural(counts.revise, "revision"))
+    parts.append(_plural(counts.scan, "scan"))
+    if counts.failed:
+        parts.append(f"{counts.failed} failed")
+    if counts.unfinished:
+        parts.append(f"{counts.unfinished} unfinished")
+    return ", ".join(parts)
+
+
+def _usage_run(run: ai_usage.Run) -> str:
+    when = datetime.fromtimestamp(run.started).strftime("%Y-%m-%d %H:%M")
+    what = f"jobs {', '.join(map(str, run.jobs))}" if run.jobs else ", ".join(run.companies)
+    line = f"  {when}  {run.account}  {run.what}  {what}"
+    if run.unfinished:
+        return line
+    return line + ("  no exit code" if run.code is None else f"  exit code {run.code}")
+
+
+def _usage_lines(ledger: ai_usage.Ledger, caps: ui.DailyCaps) -> list[str]:
+    """Each account's ui runs today (since local midnight) and over the last 7 and 30 days,
+    with its daily cap on packets, then the failed and unfinished runs of the last 30 days."""
+    now = ledger.clock()
+    days = max(n for _, n in USAGE_WINDOWS)
+    runs = ledger.runs(since=now - days * 86400)
+    if not runs:
+        return [f"No ui apply or scan runs in the last {days} days."]
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    windows = [("today", midnight.timestamp())]
+    windows += [(label, now - n * 86400) for label, n in USAGE_WINDOWS]
+    lines = []
+    for account in sorted({r.account for r in runs}):
+        mine = [r for r in runs if r.account == account]
+        lines.append(account)
+        for label, since in windows:
+            counts = ai_usage.RunCounts.of([r for r in mine if r.started >= since])
+            cap = caps.for_account(account) if label == "today" else None
+            lines.append(f"  {label}: {_usage_counts(counts, cap)}")
+    for title, picked in (
+        (f"Failed runs in the last {days} days:", [r for r in runs if r.failed]),
+        ("Unfinished runs (still running, or the server stopped before they ended):",
+         [r for r in runs if r.unfinished]),
+    ):  # fmt: skip
+        if picked:
+            lines += ["", title, *map(_usage_run, picked)]
+    return lines
+
+
+def cmd_usage(args) -> int:
+    """Print each ui account's apply and scan runs and packets from the server's ledger."""
+    caps = _daily_caps()  # a bad value stops here, as it would stop the ui
+    ledger_path = _ai_ledger()
+    for line in _usage_lines(ai_usage.Ledger(ledger_path), caps):
+        _print(line)
+    _print(f"Ledger: {ledger_path} (run entries are kept about 31 days)")
     return 0
 
 
@@ -2010,6 +2340,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="scan the companies the --survey kept ticked in Setup instead of the --companies "
         "checklist (which is left unticked)",
     )
+    s.add_argument(
+        "--summary",
+        metavar="PATH",
+        help="also write how each company went (scanned, skipped for having no job board, or "
+        "failed, with the reason) to this JSON file",
+    )
     s.set_defaults(func=cmd_scan)
 
     pr = sub.add_parser("probe", help="test one source, e.g. probe greenhouse board=anthropic")
@@ -2110,8 +2446,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument(
         "--fill",
         action="store_true",
-        help="then fill one job's Greenhouse, Lever, Ashby or Workable form in a browser from "
-        "applicant.yaml and the packet, stopping before Submit (needs the fill extra)",
+        help="then fill each job's Greenhouse, Lever, Ashby or Workable form, in its own tab of "
+        "one browser, from applicant.yaml and the packet, stopping before Submit (needs the "
+        "fill extra)",
     )
     a.add_argument(
         "--agent-fill",
@@ -2162,6 +2499,42 @@ def build_parser() -> argparse.ArgumentParser:
     _progress_flag(rv)
     _account_flag(rv)
     rv.set_defaults(func=cmd_revise)
+
+    rf = sub.add_parser(
+        "read-form",
+        help="read a job's application form with a browser agent (for boards whose form "
+        "can't be read otherwise)",
+        description="Have a locked-down browser agent (Claude Code + Playwright MCP) read the "
+        "job's application form and list what it asks. Nothing is filled in or sent.",
+    )
+    rf.add_argument("id", type=int, metavar="ID", help="a job id from `job-pipeline list`")
+    rf.add_argument("--out", metavar="FILE", help="keep what it read in this JSON file")
+    rf.add_argument("--headless", action="store_true", help="run the browser without a window")
+    rf.add_argument("--model", help="model for the agent")
+    rf.add_argument(
+        "--timeout", type=_minutes, default=5.0, metavar="MIN",
+        help="minutes the read may take (default 5)",
+    )  # fmt: skip
+    rf.add_argument("--db", help=DB_HELP)
+    rf.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
+    _progress_flag(rf)
+    _account_flag(rf)
+    rf.set_defaults(func=cmd_read_form)
+
+    rn = sub.add_parser(
+        "rename-documents",
+        help="name built packets' resumes and cover letters after you, without a rebuild",
+        description="Rename the resume and cover letter of packets built before your name was "
+        "known (<packet>_Resume.docx) to First_Last_Resume.docx, as builds now name them, "
+        "with their kept versions, so review, undo and --essays-only keep working. A document "
+        "open in Word, or a name already taken, leaves that packet as it was.",
+    )
+    rn.add_argument(
+        "ids", type=int, nargs="*", metavar="id", help="job ids (default: every built packet)"
+    )
+    rn.add_argument("--db", help=DB_HELP)
+    _account_flag(rn)
+    rn.set_defaults(func=cmd_rename_documents)
 
     ad = sub.add_parser(
         "add",
@@ -2343,6 +2716,16 @@ def build_parser() -> argparse.ArgumentParser:
         "models", help="list the AI models --llm auto may use and whether each can run here"
     )
     mo.set_defaults(func=cmd_models)
+
+    us = sub.add_parser(
+        "usage",
+        help="list each ui account's apply and scan runs and packets, and the failed ones",
+        description="Count each ui account's apply runs and the packets they built, its "
+        "revisions and its scans, today and over the last 7 and 30 days, from the usage ledger "
+        f"({AI_LEDGER_VAR}), then list the runs that failed and those with no end recorded. "
+        "The ledger keeps run entries about 31 days.",
+    )
+    us.set_defaults(func=cmd_usage)
 
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)

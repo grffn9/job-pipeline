@@ -1770,7 +1770,62 @@ function renderReviewAdd() {
   const whys = addable.map((p) => formAsks(r, p.piece)).filter(Boolean).map((m) => `${m.why}.`);
   found.textContent = r.formCheck ? [...whys, r.formCheck.message || ""].join(" ").trim() : "";
   found.hidden = !found.textContent;
+  const browser = $("#review-add-browser");
+  browser.hidden = !(r.formCheck && r.formCheck.browser);
+  browser.textContent = r.reading ? "Reading the form in a browser…" : "Read it in a browser";
+  browser.disabled = Boolean(r.reading) || state.active.has(r.id) || !state.ai;
   renderAddDetails();
+}
+
+// Read it in a browser: for a form its board can't serve (Workday, say), the server queues a
+// run in which the AI reads the form in a browser, which takes minutes. Once it is done the
+// review checks the form again, and that check marks what the browser read found.
+async function readFormInBrowser() {
+  const r = state.review;
+  if (!r || r.reading) return;
+  const error = $("#review-add-error");
+  error.hidden = true;
+  r.reading = true;
+  renderReviewAdd();
+  try {
+    await api("/api/review/form/browser", { id: r.id });
+    toast("The AI is reading the form in a browser: the review marks what it asks for once it's done");
+    await refreshRuns();
+    schedulePoll();
+    if (state.review === r && !state.active.has(r.id)) {
+      // it ended before the page saw it run: say how it went all the same
+      const ended = state.runs.find((x) => x.what === "form" && x.ids.includes(r.id));
+      if (ended) await tellEnded(r.id, ended.id);
+      else r.reading = false;
+      renderReviewAdd();
+    }
+  } catch (e) {
+    r.reading = false;
+    if (state.review !== r) return;
+    error.textContent = `Couldn't read the form in a browser: ${e.message}`;
+    error.hidden = false;
+    renderReviewAdd();
+  }
+}
+
+// A browser read of a job's form ended: check the form again in its open review, which then
+// marks what the form asks for, or say why it stopped.
+async function tellFormRead(id, read, why) {
+  const r = state.review;
+  if (!r || r.id !== id) {
+    if (read) toast(`Read #${id}'s application form: its review marks what it asks for`);
+    else showError(`Couldn't read #${id}'s application form: ${why}`);
+    return;
+  }
+  r.reading = false;
+  if (read) {
+    await checkForm();
+    return;
+  }
+  const error = $("#review-add-error");
+  error.textContent = `Couldn't read the form in a browser: ${why}`;
+  error.hidden = false;
+  renderReviewAdd();
 }
 
 // Check the form again: the server reads the job's application form from its board (no agent,
@@ -2027,7 +2082,7 @@ function drawTable(t) {
   })));
   const body = el("tbody");
   for (const row of t.rows) {
-    body.append(el("tr", {}, ...row.map((cell) => {
+    body.append(el("tr", {}, ...row.cells.map((cell) => {
       const td = el("td", cell.span > 1 ? { colspan: cell.span } : {});
       for (const block of cell.blocks) td.append(drawBlock(block));
       return td;
@@ -2113,7 +2168,10 @@ function drawPages(preview, layout) {
 
 // A drawn block's measure, in px from its top: its height, where its text ends (the space after
 // may run past the bottom margin, as in Word), its space before, the boundaries between its
-// lines (a table's, between its rows) and its paragraph's keep and widow flags.
+// lines and its paragraph's keep and widow flags. A table's boundaries are those between its
+// rows and, in a row that may split (not cant_split, nor a header row), between its lines
+// (rowCuts); header: where its leading header rows end, which repeat atop each sheet it runs
+// onto (when there are rows after them).
 function measureBlock(box, block) {
   const { top, height } = box.getBoundingClientRect();
   const item = { height, bottom: height, before: 0, cuts: [] };
@@ -2124,15 +2182,22 @@ function measureBlock(box, block) {
     item.cuts = lineCuts(box.docText, top).filter((c) => c > item.before + 0.5 && c < item.bottom - 0.5);
     for (const key of ["keep_next", "keep_lines", "widow"]) if (block[key]) item[key] = true;
   } else if (box.tBodies && box.tBodies[0]) {
-    item.cuts = [...box.tBodies[0].rows].slice(1).map((row) => row.getBoundingClientRect().top - top);
+    const rows = [...box.tBodies[0].rows];
+    const flags = (r) => (block.rows && block.rows[r]) || {};
+    let lead = 0;
+    while (lead < rows.length && flags(lead).header) lead++;
+    if (lead && lead < rows.length) item.header = rows[lead].getBoundingClientRect().top - top;
+    rows.forEach((row, r) => {
+      if (r) item.cuts.push(row.getBoundingClientRect().top - top);
+      if (!flags(r).cant_split && !flags(r).header) item.cuts.push(...rowCuts(row, top));
+    });
+    item.cuts.sort((a, b) => a - b);
   }
   return item;
 }
 
-// Where one line of a paragraph ends and the next begins, in px from origin: the line boxes are
-// the text's rectangles grouped by the line they sit on, and each boundary is halfway between
-// one line's bottom and the next one's top.
-function lineCuts(text, origin) {
+// The lines of a paragraph's text, top to bottom: its rectangles grouped by the line they sit on.
+function lineBoxes(text) {
   const range = document.createRange();
   range.selectNodeContents(text);
   const mid = (r) => (r.top + r.bottom) / 2;
@@ -2145,9 +2210,32 @@ function lineCuts(text, origin) {
       line.bottom = Math.max(line.bottom, r.bottom);
     } else lines.push({ top: r.top, bottom: r.bottom });
   }
-  const cuts = [];
-  for (let i = 1; i < lines.length; i++) cuts.push(Math.round(((lines[i - 1].bottom + lines[i].top) / 2 - origin) * 100) / 100);
-  return cuts;
+  return lines;
+}
+
+// Halfway between one line's bottom and the next one's top, in px from origin.
+const between = (lines, origin) =>
+  lines.slice(1).map((line, i) => Math.round(((lines[i].bottom + line.top) / 2 - origin) * 100) / 100);
+
+// Where one line of a paragraph ends and the next begins, in px from origin.
+function lineCuts(text, origin) {
+  return between(lineBoxes(text), origin);
+}
+
+// Where a table row may split, in px from origin: between two lines of one of its cells (in a
+// paragraph or from one to the next), where no line of any cell runs across, as Word splits
+// each cell between its own lines.
+function rowCuts(row, origin) {
+  const { top, bottom } = row.getBoundingClientRect();
+  const lines = [];
+  const cuts = new Set();
+  for (const cell of row.cells) {
+    const own = [...cell.querySelectorAll(".doc-text")].flatMap(lineBoxes).sort((a, b) => a.top - b.top);
+    lines.push(...own);
+    for (const cut of between(own, origin)) cuts.add(cut);
+  }
+  const across = (y) => lines.some((l) => l.top < y - 0.5 && l.bottom > y + 0.5);
+  return [...cuts].filter((c) => c + origin > top + 0.5 && c + origin < bottom - 0.5 && !across(c + origin));
 }
 
 // Which part of each measured block goes on which sheet, as Word breaks pages: a list of sheets,
@@ -2157,8 +2245,9 @@ function lineCuts(text, origin) {
 // is left alone at the top or bottom of a sheet; keep with next moves a paragraph (and those
 // kept with it) to the sheet the next block starts on; a sheet that begins where the last ran
 // out drops the space before of its first block. A rule is dropped where keeping it would need
-// more than a sheet. items: {kind: "break"} or {height, bottom, before, cuts, keep_next,
-// keep_lines, widow} (measureBlock).
+// more than a sheet. A table that runs onto another sheet starts it with its header rows again,
+// a piece {at, from: 0, to: header, header: true}. items: {kind: "break"} or {height, bottom,
+// before, cuts, keep_next, keep_lines, widow, header} (measureBlock).
 function planPages(items, room) {
   const sheets = [[]];
   let y = 0;
@@ -2202,12 +2291,16 @@ function planPages(items, room) {
     }
     let from = start(item);
     for (;;) {
+      if (item.header && from >= item.header && !sheet().length && item.header < room) {
+        sheet().push({ at: i, from: 0, to: item.header, header: true });
+        y += item.header;
+      }
       if (fits(item.bottom - from)) {
         sheet().push({ at: i, from, to: null });
         y += item.height - from;
         return;
       }
-      const empty = !sheet().length;
+      const empty = sheet().every((piece) => piece.header); // nothing on it but repeated headers
       const left = item.cuts.filter((c) => c > from);
       const fit = left.filter((c) => fits(c - from)).length;
       let lines = item.keep_lines && !empty ? 0 : fit;
@@ -2287,6 +2380,7 @@ function renderReviewBusy() {
   $("#review-add-piece").disabled = Boolean(a);
   $("#review-add-details").disabled = Boolean(a);
   $("#review-add-check").disabled = Boolean(a) || Boolean(r.checking);
+  $("#review-add-browser").disabled = Boolean(a) || Boolean(r.reading) || !state.ai;
 }
 
 function closeReview() {
@@ -2401,15 +2495,57 @@ function renderScanButton() {
   else button.title = "Scan every company ticked on this tab";
 }
 
+// How many companies a scan's summary (the server's `scan --summary`) scanned, skipped for having
+// no job board and failed, as one phrase: "2 companies scanned, 1 skipped (no job board), 1 failed".
+function scanCounts(summary) {
+  const parts = [`${plural(summary.scanned || 0, "company", "companies")} scanned`];
+  if (summary.skipped) parts.push(`${summary.skipped} skipped (no job board)`);
+  if (summary.failed) parts.push(`${summary.failed} failed`);
+  return parts.join(", ");
+}
+
+// What a finished scan's toast says. A scan that saved some companies while others failed or had
+// no board finished with problems: trying it again won't help, so the summary says which.
+function scanMessage(scan) {
+  const summary = scan.summary;
+  if (!summary) {
+    return scan.state === "done" ? "Scan complete: jobs are ranked below" : "Scan couldn't run; try it again";
+  }
+  if (scan.state === "failed") return "Scan failed: no company could be scanned (see why on the Companies tab)";
+  if (summary.skipped || summary.failed) {
+    return `Scan finished with problems: ${scanCounts(summary)} (see which on the Companies tab)`;
+  }
+  return `Scan complete: ${scanCounts(summary)}; jobs are ranked below`;
+}
+
+// The Companies tab's note on the last scan: its counts, then each company it skipped or that
+// failed, with the reason (set as text: the names and reasons come from the scan).
+function renderScanSummary() {
+  const box = $("#scan-summary");
+  if (!box) return;
+  const scan = state.scan;
+  const summary = scan && (scan.state === "done" || scan.state === "failed") ? scan.summary : null;
+  box.hidden = !summary;
+  if (!summary) return;
+  const problems = (summary.companies || []).filter((c) => c.state !== "done");
+  box.replaceChildren(
+    el("p", { text: `Last scan: ${scanCounts(summary)}.` }),
+    problems.length
+      ? el("ul", {}, problems.map((c) => el("li", { class: c.state, text: `${c.name}: ${c.message}` })))
+      : null,
+  );
+}
+
 async function refreshScan() {
   const next = await api("/api/scan");
   const before = state.scan && state.scan.state;
   state.scan = next;
   renderScanButton();
+  renderScanSummary();
   const wasBusy = before === "running" || before === "queued";
   if (wasBusy && (next.state === "done" || next.state === "failed") && !state.locked) {
-    await loadJobs();
-    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; try it again");
+    await Promise.all([loadJobs(), loadCompanies()]);
+    toast(scanMessage(next));
   }
 }
 
@@ -2562,6 +2698,10 @@ async function tellEnded(id, runId) {
   if (!run) return;
   const result = (run.results || {})[String(id)];
   const why = (result && result.message) || run.error || "the run stopped before it finished";
+  if (run.what === "form") {
+    await tellFormRead(id, Boolean(result && result.state === "read"), why);
+    return;
+  }
   if (run.what === "revise") {
     const made = result && ["revised", "added"].includes(result.state);
     const r = state.review;
@@ -3036,6 +3176,7 @@ function wire() {
     renderAddDetails();
   });
   $("#review-add-check").addEventListener("click", checkForm);
+  $("#review-add-browser").addEventListener("click", readFormInBrowser);
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
@@ -3110,7 +3251,7 @@ async function start() {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wire();
-    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns };
+    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns, refreshScan };
     state.ai = auth.ai !== false;
     showCell();
     loadAiKey();

@@ -219,9 +219,9 @@ def test_find_root_walks_up_to_the_project(tmp_path):
 def test_sources_and_companies_come_from_env_relative_to_the_project(project, monkeypatch):
     data = project / "data"
     data.mkdir()
-    (data / "companies.md").write_text("## AI\n- [ ] Zeta\n", encoding="utf-8")
+    (data / "companies.md").write_text("## AI\n- [x] Acme\n- [ ] Zeta\n", encoding="utf-8")
     (data / "sources.yaml").write_text(
-        "Zeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
+        "Acme:\n  source: none\nZeta:\n  source: greenhouse\n  board: zeta\n", encoding="utf-8"
     )
     monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(data / "companies.md"))  # absolute
     monkeypatch.setenv("JOB_PIPELINE_SOURCES", "data/sources.yaml")  # relative to the project
@@ -254,6 +254,54 @@ def test_an_existing_env_copy_is_never_overwritten(project, monkeypatch):
     assert cli.main(["check"]) == 0
     assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
     assert (volume / "companies.md").exists()
+
+
+def test_new_project_entries_are_merged_into_an_existing_env_copy(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = (
+        "# My notes\nAcme:\n  source: greenhouse\n  board: acme\n\n"
+        "# Found in Setup\nOrbit:\n  source: none\n"
+    )
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    (volume / "companies.md").write_text("## AI\n- [x] Acme\n\n## Added in Setup\n- [ ] Orbit\n",
+                                         encoding="utf-8")  # fmt: skip
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == (
+        kept + "\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    )
+    assert (volume / "companies.md").read_text(encoding="utf-8") == (
+        "## AI\n- [x] Acme\n- [ ] Zeta\n\n## Added in Setup\n- [ ] Orbit\n"
+    )
+    out = capsys.readouterr().out
+    assert "Added Zeta to" in out and str(volume / "sources.yaml") in out
+    assert str(volume / "companies.md") in out
+
+
+def test_a_mapping_that_differs_keeps_the_env_copy_and_names_it(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = "Acme:\n  source: lever\n  company: acme\nZeta:\n  source: greenhouse\n  board: zeta\n"
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    assert cli.main(["check"]) == 0
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
+    out = capsys.readouterr().out
+    assert "Acme" in out and "kept" in out.lower() and "Zeta" not in out
+
+
+def test_an_unreadable_env_copy_is_left_as_it_is(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    (volume / "sources.yaml").write_text("- not a mapping\n", encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    cli.main(["check"])
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == "- not a mapping\n"
+    assert "warning: can't merge" in capsys.readouterr().out
 
 
 def test_nothing_is_seeded_without_a_project_copy(project, monkeypatch, capsys):
@@ -418,6 +466,64 @@ def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, 
     assert run(project, *args) == 1  # an error, but Zeta is still saved
     with JobDB(db_path) as db:
         assert [r["company"] for r in db.list()] == ["Zeta"]
+
+
+def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypatch):
+    with (project / "sources.yaml").open("a", encoding="utf-8") as f:
+        f.write("Initech:\n  source: none\n")
+    survey = survey_picks(project, ("Acme", True), ("Globex", True), ("zeta", True),
+                          ("Initech", True))  # fmt: skip
+    fake = cli.scan_company
+
+    def acme_down(company, backend, prefs=None, target=None):
+        if company.name == "Acme":
+            return Result(company, error=f"board is down; see {project / 'acme.log'}")
+        return fake(company, backend, prefs, target)
+
+    monkeypatch.setattr(cli, "scan_company", acme_down)
+    summary = project / "logs" / "scan.summary.json"
+    args = ("scan", "--db", str(project / "pat.db"), "--survey", str(survey),
+            "--survey-companies", "--summary", str(summary))  # fmt: skip
+    assert run(project, *args) == 1
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert (saved["scanned"], saved["skipped"], saved["failed"]) == (1, 2, 1)
+    assert [(c["name"], c["state"], c["jobs"], c["message"]) for c in saved["companies"]] == [
+        ("Acme", "failed", None, "board is down; see acme.log"),  # no server paths
+        ("Globex", "skipped", None, "no job board on file yet"),
+        ("Zeta", "done", 1, "1 job"),  # under its sources.yaml name
+        ("Initech", "skipped", None, "no job board on file yet"),
+    ]
+
+
+def test_scan_summary_counts_matches_it_could_not_save_as_failed(project, monkeypatch):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    real_add = JobDB.add
+
+    def locked_for_acme(self, jobs, today):
+        if jobs and jobs[0].company == "Acme":
+            raise cli.DBError("database is locked")
+        return real_add(self, jobs, today)
+
+    monkeypatch.setattr(JobDB, "add", locked_for_acme)
+    summary = project / "scan.summary.json"
+    args = ("scan", "--db", str(project / "pat.db"), "--survey", str(survey),
+            "--survey-companies", "--summary", str(summary), "--workers", "1")  # fmt: skip
+    assert run(project, *args) == 1
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert {c["name"]: (c["state"], c["message"]) for c in saved["companies"]} == {
+        "Acme": ("failed", "matches not saved: database is locked"),
+        "Zeta": ("done", "1 job"),
+    }
+
+
+def test_scan_summary_when_no_company_has_a_board_yet(project, scanner):
+    survey = survey_picks(project, ("Globex", True))
+    summary = project / "scan.summary.json"
+    args = ("scan", "--survey", str(survey), "--survey-companies", "--summary", str(summary))
+    assert run(project, *args) == 0
+    saved = json.loads(summary.read_text(encoding="utf-8"))
+    assert (saved["scanned"], saved["skipped"], saved["failed"]) == (0, 1, 0)
+    assert saved["companies"][0]["name"] == "Globex" and scanner.prefs == []
 
 
 def test_scan_survey_companies_only_narrows_the_surveys_picks(project, scanner, capsys):
@@ -1127,6 +1233,60 @@ def adding(revising, monkeypatch):
     return revising
 
 
+@pytest.fixture
+def old_packets(tmp_path):
+    """make_db's two jobs, each with a packet built before the applicant's name was known."""
+    from test_apply_build import write_docx
+
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        for row in db.list():
+            name = f"{row['id']}_{row['company']}"
+            write_docx(cli.ROOT / "applications" / name / f"{name}_Resume.docx", ["Jane Doe"])
+            db.mark_ready(row["id"], name)
+    (cli.ROOT / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\n", encoding="utf-8"
+    )
+    return path
+
+
+def test_rename_documents_names_every_old_packets_documents_after_the_applicant(
+    old_packets, capsys
+):
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 0
+    out = capsys.readouterr().out
+    assert "#1 Acme — ML Engineer: Jane_Doe_Resume.docx" in out
+    assert "#2 Zeta — Forward Deployed Engineer: Jane_Doe_Resume.docx" in out
+    for name in ("1_Acme", "2_Zeta"):
+        assert (cli.ROOT / "applications" / name / "Jane_Doe_Resume.docx").is_file()
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 0
+    assert "already named after you" in capsys.readouterr().out
+
+
+def test_rename_documents_renames_only_the_jobs_named(old_packets, capsys):
+    assert cli.main(["rename-documents", "2", "--db", str(old_packets)]) == 0
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+    assert (cli.ROOT / "applications" / "2_Zeta" / "Jane_Doe_Resume.docx").is_file()
+    assert cli.main(["rename-documents", "999", "--db", str(old_packets)]) == 1
+    assert "No job with id 999" in capsys.readouterr().out
+
+
+def test_rename_documents_says_why_a_packet_was_left_as_it_was(old_packets, capsys):
+    (cli.ROOT / "applications" / "1_Acme" / "~$Acme_Resume.docx").write_text("lock")
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 1
+    out = capsys.readouterr().out
+    assert "✗ #1 Acme — ML Engineer" in out and "open in Word" in out
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+    assert (cli.ROOT / "applications" / "2_Zeta" / "Jane_Doe_Resume.docx").is_file()
+
+
+def test_rename_documents_needs_the_applicants_name(old_packets, capsys):
+    (cli.ROOT / "applicant.yaml").unlink()
+    assert cli.main(["rename-documents", "--db", str(old_packets)]) == 2
+    assert "applicant.yaml" in capsys.readouterr().out
+    assert (cli.ROOT / "applications" / "1_Acme" / "1_Acme_Resume.docx").is_file()
+
+
 def test_revise_add_writes_a_piece_the_form_also_asks_for(adding, capsys):
     from job_pipeline import progress
 
@@ -1760,9 +1920,10 @@ PROFILE = "first_name: Ada\nlast_name: Lovelace\nemail: ada@example.com\n"
 
 @pytest.fixture
 def filling(applying, monkeypatch):
-    """applying, plus job #3 on Acme's Greenhouse board (gh:acme:77), applicant.yaml in the
-    project, a canned form for every board, and fill.run faked: it records each call and
-    returns ns.fill_result."""
+    """applying, plus jobs #3 and #4 on Acme's Greenhouse board (gh:acme:77, gh:acme:88),
+    applicant.yaml in the project, a canned form for every board, and fill.run faked: it
+    records each call (runs) and each tab (fills), and returns fill_results[url], else
+    fill_result, for each tab."""
     from job_pipeline import fill, posting
     from job_pipeline.forms import Field
 
@@ -1775,7 +1936,14 @@ def filling(applying, monkeypatch):
                     "https://acme/3",
                     source="greenhouse",
                     job_id="gh:acme:77",
-                )
+                ),
+                Job(
+                    "Acme",
+                    "Applied Scientist",
+                    "https://acme/4",
+                    source="greenhouse",
+                    job_id="gh:acme:88",
+                ),
             ],
             "2026-11-14",
         )
@@ -1794,11 +1962,17 @@ def filling(applying, monkeypatch):
         return applying.fields
 
     monkeypatch.setattr(posting, "form", fake_form)
-    applying.fills, applying.fill_result = [], fill.Result()
+    applying.fills, applying.fill_result, applying.fill_results = [], fill.Result(), {}
+    applying.runs = []
 
-    def fake_run(url, plan, **kw):
-        applying.fills.append(SimpleNamespace(url=url, plan=plan, **kw))
-        return applying.fill_result
+    def fake_run(tabs, **kw):
+        built = [b.row["id"] for b in applying.built]
+        applying.runs.append(SimpleNamespace(tabs=tabs, built=built, **kw))
+        results = []
+        for tab in tabs:
+            applying.fills.append(SimpleNamespace(url=tab.url, plan=tab.plan, tab=tab, **kw))
+            results.append(applying.fill_results.get(tab.url, applying.fill_result))
+        return results
 
     monkeypatch.setattr(fill, "run", fake_run)
     return applying
@@ -1828,8 +2002,9 @@ def test_apply_fill_fills_a_ready_jobs_form_from_its_packet(filling, capsys):
         "cover_letter": str(folder / "3_Acme_AIEngineer_Cover_Letter.docx"),
     }
     assert call.plan.left == [("Why Acme?", "yours to answer")]
-    out = capsys.readouterr().out
-    assert "#3 Acme — AI Engineer: filling https://job-boards.greenhouse.io/embed/" in out
+    assert call.tab.heading.startswith(
+        "  ↗ #3 Acme — AI Engineer: filling https://job-boards.greenhouse.io/embed/"
+    )
     with JobDB(filling.db) as db:
         assert db.get(3)["status"] == "ready"  # the person submits, then marks it applied
 
@@ -1899,16 +2074,86 @@ def test_apply_fill_needs_the_packets_resume(filling, capsys):
     assert "3_Acme_AIEngineer_Resume.docx isn't in its packet" in capsys.readouterr().out
 
 
+GH = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token="
+
+
+def test_apply_fill_fills_several_jobs_in_tabs_of_one_browser(filling, capsys):
+    with JobDB(filling.db) as db:
+        db.mark_ready(3, "3_Acme_AIEngineer")
+        db.mark_ready(4, "4_Acme_AppliedScientist")
+    packet_files("3_Acme_AIEngineer")
+    packet_files("4_Acme_AppliedScientist")
+    assert run_apply(filling, "4", "3", "--fill") == 0
+    [run] = filling.runs  # one browser for both
+    assert [t.url for t in run.tabs] == [GH + "88", GH + "77"]  # in the order given
+    assert run.tabs[0].heading.startswith("  ↗ #4 Acme — Applied Scientist: filling ")
+    assert run.tabs[1].heading.startswith("  ↗ #3 Acme — AI Engineer: filling ")
+
+
+def test_apply_top_fill_builds_every_new_job_before_the_browser_opens(filling):
+    packet_files("3_Acme_AIEngineer")  # what the (faked) builds would write
+    packet_files("4_Acme_AppliedScientist")
+    assert run_apply(filling, "--top", "4", "--company", "Acme", "--fill") == 1  # #1: no board
+    built = sorted(b.row["id"] for b in filling.built)
+    assert 3 in built and 4 in built
+    [run] = filling.runs
+    assert sorted(run.built) == built  # everything was built first
+    assert sorted(t.url for t in run.tabs) == [GH + "77", GH + "88"]
+
+
+def test_apply_fill_skips_a_failed_build_or_another_board_and_fills_the_rest(filling, capsys):
+    from job_pipeline import apply
+
+    with JobDB(filling.db) as db:
+        db.mark_ready(1, "1_Acme_MLEngineer")  # make_db's job: no board id stored
+    packet_files("1_Acme_MLEngineer")
+    packet_files("4_Acme_AppliedScientist")  # what #4's (faked) build would write
+    filling.results[3] = apply.Outcome(3, "failed", "3_Acme_AIEngineer", "the agent broke")
+    assert run_apply(filling, "1", "3", "4", "--fill") == 1
+    [run] = filling.runs
+    assert [t.url for t in run.tabs] == [GH + "88"]
+    out = capsys.readouterr().out
+    assert "#1 Acme — ML Engineer: --fill works on Greenhouse" in out
+    assert "✗ #3 Acme — AI Engineer: the agent broke" in out
+
+
+def test_apply_fill_exits_1_when_one_tab_was_stopped(filling):
+    from job_pipeline import fill
+
+    for job_id, name in ((3, "3_Acme_AIEngineer"), (4, "4_Acme_AppliedScientist")):
+        with JobDB(filling.db) as db:
+            db.mark_ready(job_id, name)
+        packet_files(name)
+    filling.fill_results[GH + "77"] = fill.Result(stopped="a CAPTCHA")
+    assert run_apply(filling, "3", "4", "--fill") == 1
+    assert len(filling.fills) == 2  # the other tab was still filled
+
+
+def test_apply_fill_opens_no_browser_when_nothing_can_be_filled(filling):
+    from job_pipeline import apply
+
+    filling.results[3] = apply.Outcome(3, "failed", "3_Acme_AIEngineer", "the agent broke")
+    filling.results[4] = apply.Outcome(4, "failed", "4_Acme_AppliedScientist", "it broke")
+    assert run_apply(filling, "3", "4", "--fill") == 1
+    assert filling.runs == []
+
+
+def test_apply_fill_exits_1_when_a_job_is_skipped(filling, capsys):
+    with JobDB(filling.db) as db:
+        db.update(3, status="applied")
+    assert run_apply(filling, "3", "--fill") == 1
+    assert filling.runs == []
+    assert "status is applied" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     "argv",
     [
-        ["1", "2", "--fill"],
-        ["--top", "1", "--fill"],
         ["3", "--fill", "--open"],
         ["3", "--fill", "--dry-run"],
     ],
 )
-def test_apply_fill_takes_one_job_and_no_open_or_dry_run(filling, capsys, argv):
+def test_apply_fill_takes_no_open_or_dry_run(filling, capsys, argv):
     assert run_apply(filling, *argv) == 2
     assert "--fill" in capsys.readouterr().out
     assert filling.built == [] and filling.fills == []
@@ -1939,7 +2184,7 @@ def test_apply_fill_reports_a_browser_that_will_not_start(filling, monkeypatch, 
         db.mark_ready(3, "3_Acme_AIEngineer")
     packet_files("3_Acme_AIEngineer")
 
-    def no_browser(url, plan, **kw):
+    def no_browser(tabs, **kw):
         raise fill.FillError("couldn't start a browser (chrome: not found)")
 
     monkeypatch.setattr(fill, "run", no_browser)
@@ -2463,6 +2708,89 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
     assert "0 new jobs, 1 removed job left out" in out
     with JobDB(db_path) as db:
         assert all(r["company"] != "Acme" for r in db.list())
+
+
+# --- read-form: the browser agent reads a job's application form (the review's browser read) ---
+
+AI_FIELD = ("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+
+
+@pytest.fixture
+def reading(applying, monkeypatch):
+    """applying's setup with agent_fill.read_form faked: it records what it was given and
+    returns reading.reply (fields, page text, blocker)."""
+    from job_pipeline import agent_fill, forms
+
+    applying.reads = []
+    applying.reply = (
+        [forms.Field("Resume", "file", True, "resume"), forms.Field(*AI_FIELD)],
+        "page",
+        None,
+    )
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        applying.reads.append(SimpleNamespace(url=url, spec=spec, log_dir=log_dir, **kw))
+        return applying.reply
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    return applying
+
+
+def run_read_form(ns, *argv):
+    return cli.main(
+        ["read-form", *argv, "--db", str(ns.db), "--sources", str(ns.tmp / "sources.yaml")]
+    )
+
+
+def test_read_form_keeps_what_the_browser_agent_read(reading, capsys):
+    from job_pipeline import agent_fill, posting, progress
+
+    out, folder = reading.tmp / "forms" / "1.json", reading.tmp / "run4"
+    argv = ["1", "--out", str(out), "--headless", "--model", "sonnet", "--progress", str(folder)]
+    assert run_read_form(reading, *argv) == 0
+    (call,) = reading.reads
+    with JobDB(reading.db) as db:
+        row = db.get(1)
+    entry = cli.load_sources(reading.tmp / "sources.yaml")["Acme"]
+    assert call.url == posting.apply_url(row, entry)
+    assert (call.spec.name, call.spec.model, call.visible) == ("claude", "sonnet", False)
+    assert call.log_dir != out.parent  # the agent's logs and folder are its run's
+    assert not call.log_dir.is_relative_to(reading.tmp / "applications")
+    assert agent_fill.load_form(out) == reading.reply[0]
+    assert "Do not use AI" in row["ai_rule"]  # recorded on the job, as a build does
+    assert progress.read(folder)["results"]["1"]["state"] == "read"
+    assert "Read the application form of #1" in capsys.readouterr().out
+
+
+def test_read_form_shows_the_form_without_out(reading, capsys):
+    assert run_read_form(reading, "1") == 0
+    shown = capsys.readouterr().out
+    assert "Resume (file, required)" in shown and "AI policy" in shown
+    assert reading.reads[0].visible is True  # from the terminal: a browser the person sees
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        (([], "", "a sign-in or account step"), "stopped at a sign-in or account step"),
+        (([], "nothing here", None), "found no form fields"),
+    ],
+)
+def test_a_read_that_stops_says_why_and_keeps_no_read(reading, capsys, reply, why):
+    from job_pipeline import progress
+
+    reading.reply = reply
+    out, folder = reading.tmp / "forms" / "1.json", reading.tmp / "run5"
+    assert run_read_form(reading, "1", "--out", str(out), "--progress", str(folder)) == 1
+    assert not out.exists()
+    result = progress.read(folder)["results"]["1"]
+    assert result["state"] == "failed" and why in result["message"]
+    assert why in capsys.readouterr().out
+
+
+def test_read_form_of_a_job_that_isnt_there(reading, capsys):
+    assert run_read_form(reading, "999") == 1
+    assert reading.reads == []
 
 
 @pytest.fixture

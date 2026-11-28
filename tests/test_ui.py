@@ -240,11 +240,13 @@ class FakeLaunch:
     """Stands in for the job-pipeline process: records its arguments, writes a log line and exits
     with the next code. With hold, each run waits until the test releases it."""
 
-    def __init__(self, *codes: int, hold: bool = False, during=None):
+    def __init__(self, *codes: int, hold: bool = False, during=None, summary=None):
         self.codes = list(codes)
         self.calls: list[list[str]] = []  # each run's arguments, without its --progress folder
         self.progress: list[Path] = []  # each apply run's --progress folder
         self.during = during  # called with the run's progress folder while it "runs"
+        self.summary = summary  # what a scan run writes to its --summary file (text or JSON)
+        self.summaries: list[Path] = []  # each scan run's --summary file
         self.release = threading.Event()
         if not hold:
             self.release.set()
@@ -257,6 +259,13 @@ class FakeLaunch:
             del args[at : at + 2]
             if self.during:
                 self.during(self.progress[-1])
+        if "--summary" in args:
+            at = args.index("--summary")
+            self.summaries.append(Path(args[at + 1]))
+            del args[at : at + 2]
+            if self.summary is not None:
+                text = self.summary if isinstance(self.summary, str) else json.dumps(self.summary)
+                self.summaries[-1].write_text(text, encoding="utf-8")
         self.calls.append(args)
         log.write_text(f"ran {' '.join(args)}\n", encoding="utf-8")
         self.release.wait(10)
@@ -541,6 +550,97 @@ def test_a_scan_that_cannot_start_fails_and_logs_the_reason_for_the_server(tmp_p
     assert view["state"] == "failed" and view["error"] == "couldn't run scan"
     assert server_paths(view, tmp_path) == []
     assert logged_file(caplog) == str(tmp_path / "bin" / "jp")
+
+
+def scan_summary(*companies) -> dict:
+    """What `scan --summary` writes for these (name, state, message) companies."""
+    rows = [{"name": n, "state": st, "jobs": 2 if st == "done" else None, "message": m}
+            for n, st, m in companies]  # fmt: skip
+    count = lambda state: sum(r["state"] == state for r in rows)  # noqa: E731
+    return {"scanned": count("done"), "skipped": count("skipped"), "failed": count("failed"),
+            "companies": rows}  # fmt: skip
+
+
+MIXED = scan_summary(("Fidelity", "done", "2 jobs"), ("Broken", "failed", "board is down"),
+                     ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+
+
+def test_a_scan_that_saved_some_companies_finishes_with_each_ones_outcome(tmp_path):
+    recorded = []
+    launch = FakeLaunch(1, summary=MIXED)  # exit 1: Broken failed
+    scan = ui.ScanRun(launch, tmp_path / "logs", ["scan"],
+                      on_done=lambda name, outcome: recorded.append((name, outcome)))  # fmt: skip
+    scan.start(["Fidelity", "Broken", "Globex"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert view["state"] == "done" and view["code"] == 1  # finished, with problems
+    assert (view["summary"]["scanned"], view["summary"]["skipped"]) == (1, 1)
+    assert view["summary"]["failed"] == 1
+    assert [(c["name"], c["state"], c["message"]) for c in view["summary"]["companies"]] == [
+        ("Fidelity", "done", "2 jobs"),
+        ("Broken", "failed", "board is down"),
+        ("Globex", "skipped", "no job board on file yet"),
+    ]
+    assert [(n, o["state"], o["message"]) for n, o in recorded] == [
+        ("Fidelity", "done", "2 jobs"),
+        ("Broken", "failed", "board is down"),
+        ("Globex", "skipped", "no job board on file yet"),
+    ]
+    assert launch.summaries[0].parent == tmp_path / "logs"  # next to the run's log
+    assert server_paths(view, tmp_path) == []
+
+
+def test_a_scan_where_every_company_failed_is_a_failed_run_with_the_reasons(tmp_path):
+    summary = scan_summary(("Broken", "failed", "board is down"),
+                           ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+    scan = ui.ScanRun(FakeLaunch(1, summary=summary), tmp_path / "logs", ["scan"])
+    scan.start(["Broken", "Globex"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert view["state"] == "failed" and view["summary"]["failed"] == 1
+
+
+def test_a_scan_with_no_board_anywhere_finishes_and_says_so(tmp_path):
+    summary = scan_summary(("Globex", "skipped", "no job board on file yet"))
+    scan = ui.ScanRun(FakeLaunch(0, summary=summary), tmp_path / "logs", ["scan"])
+    scan.start(["Globex"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert view["state"] == "done" and view["summary"]["skipped"] == 1
+
+
+def test_a_scan_without_a_readable_summary_goes_by_its_exit_code(tmp_path):
+    for summary, code, state in ((None, 1, "failed"), ("{not json", 1, "failed"),
+                                 ('{"companies": "x"}', 0, "done")):  # fmt: skip
+        scan = ui.ScanRun(FakeLaunch(code, summary=summary), tmp_path / state, ["scan"])
+        scan.start(["Acme"])
+        assert scan.wait_idle(10)
+        view = scan.snapshot()
+        assert view["state"] == state and view["summary"] is None
+
+
+def test_a_scan_summary_shows_no_server_paths_and_only_known_states(tmp_path):
+    summary = scan_summary(("Acme", "failed", f"see {tmp_path / 'acme.log'}"),
+                           ("Zeta", "exploded", "?"))  # fmt: skip
+    summary["companies"].append("not a company")
+    scan = ui.ScanRun(FakeLaunch(1, summary=summary), tmp_path / "logs", ["scan"])
+    scan.start(["Acme", "Zeta"])
+    assert scan.wait_idle(10)
+    view = scan.snapshot()
+    assert [(c["name"], c["state"], c["message"]) for c in view["summary"]["companies"]] == [
+        ("Acme", "failed", "see acme.log")
+    ]
+    assert view["summary"]["failed"] == 1 and server_paths(view, tmp_path) == []
+
+
+def test_a_scan_whose_outcomes_cannot_be_recorded_still_finishes(tmp_path):
+    def broken(name, outcome):
+        raise OSError("disk full")
+
+    scan = ui.ScanRun(FakeLaunch(1, summary=MIXED), tmp_path / "logs", ["scan"], on_done=broken)
+    scan.start(["Fidelity"])
+    assert scan.wait_idle(10)
+    assert scan.snapshot()["state"] == "done"
 
 
 # --- the server's limits: agent processes at once, the usage log, the daily apply cap ---
@@ -2413,6 +2513,39 @@ def test_the_review_finds_documents_named_after_the_applicant(site):
     ]
 
 
+def test_opening_the_review_names_an_old_packets_documents_after_the_applicant(site):
+    folder = packet(site, answers=False)
+    site.ws.person = lambda: "Jane Doe"
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [(p["piece"], p["file"]) for p in data["pieces"]] == [
+        ("resume", "Jane_Doe_Resume.docx"),
+        ("letter", "Jane_Doe_Cover_Letter.docx"),
+    ]
+    assert data["checks"][0] == "Jane_Doe_Cover_Letter.docx has blanks to fill: [why]"
+    assert not (folder / "4_Acme_AI_Resume.docx").exists()
+
+
+def test_a_review_whose_documents_cant_be_renamed_says_why_and_shows_them_as_they_are(site):
+    folder = packet(site, answers=False)
+    (folder / "~$Acme_AI_Resume.docx").write_text("Word lock", encoding="utf-8")
+    site.ws.person = lambda: "Jane Doe"
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert [p["file"] for p in data["pieces"]] == [
+        "4_Acme_AI_Resume.docx",
+        "4_Acme_AI_Cover_Letter.docx",
+    ]
+    assert "named after the job" in data["checks"][0]
+    assert "4_Acme_AI_Resume.docx" in data["checks"][0] and "open in Word" in data["checks"][0]
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_a_review_with_no_applicant_name_keeps_the_documents_names(site):
+    packet(site, answers=False)
+    data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
+    assert data["pieces"][0]["file"] == "4_Acme_AI_Resume.docx"
+    assert len(data["checks"]) == 2
+
+
 def test_the_review_shows_only_the_pieces_a_packet_has(site):
     packet(site, letter=False, answers=False)
     data = call(site, "GET", f"/api/review/{site.ids.ready}")[2]
@@ -2897,7 +3030,7 @@ def test_form_check_suggests_the_letter_and_essays_a_packet_lacks():
          "why": "The form asks for a cover letter (optional)",
          "details": "Address it to the hiring team."},
         {"piece": "answers", "label": "Essay answers", "why": "The form asks 2 essay questions",
-         "details": "Why do you want to work at Acme?\nIn 200 words or fewer.\n\n"
+         "details": "Why do you want to work at Acme?\nHelp text: In 200 words or fewer.\n\n"
                     "Describe a system you built."},
     ]  # fmt: skip
     assert got["rule"] == "" and got["message"].startswith("The form asks for")
@@ -2909,6 +3042,10 @@ def test_the_essay_questions_it_fills_in_read_back_as_the_forms_questions():
         ("Why do you want to work at Acme?", "In 200 words or fewer."),
         ("Describe a system you built.", ""),
     ]
+    one = ui.form_check(FORM[2:3], HAS_RESUME)["missing"][0]["details"]
+    assert [(f.label, f.description) for f in apply.essay_fields(one)] == [
+        ("Why do you want to work at Acme?", "In 200 words or fewer."),
+    ]  # one question with help text and no blank line is still one question
 
 
 def test_form_check_suggests_nothing_the_packet_already_has():
@@ -2933,6 +3070,88 @@ def test_a_form_that_cant_be_read_says_so():
     got = ui.form_check(None, HAS_RESUME)
     assert (got["read"], got["missing"], got["materials"]) == (False, [], [])
     assert got["message"] == ui.FORM_UNREAD
+
+
+ANSWERED_Q1 = (
+    "# Essay answers: AI Engineer at Acme\n\n"
+    "## 1. Why do you want to work at  Acme\n\nHelp text: In 200 words or fewer.\n\n"
+    "```text\nAgents.\n## 2. Describe a system you built.\n```\n\nLength: 1 of 200 words\n"
+)
+
+
+def with_answers(text):
+    return [*HAS_RESUME, {"piece": "letter"}, {"piece": "answers", "text": text}]
+
+
+def test_answered_questions_reads_answers_md_headings_not_its_drafts():
+    assert apply.answered_questions(ANSWERED_Q1) == ["Why do you want to work at Acme"]
+    assert apply.answered_questions("## 1. A?\n\n## 12. B?\n## Notes\n") == ["A?", "B?"]
+    assert apply.answered_questions("") == []
+
+
+def test_form_check_offers_more_questions_with_only_the_unanswered_ones():
+    got = ui.form_check(FORM, with_answers(ANSWERED_Q1))
+    assert got["missing"] == [
+        {"piece": "answers", "label": ui.MORE_QUESTIONS, "more": True,
+         "why": "The form asks 1 essay question your essay answers don't answer yet",
+         "details": "Describe a system you built."},
+    ]  # fmt: skip
+    assert got["message"].startswith("The form asks for what's picked below")
+
+
+def test_form_check_says_when_the_essay_answers_answer_every_question():
+    both = ANSWERED_Q1 + "\n## 2. Describe a system you built.\n\n```text\nA queue.\n```\n"
+    got = ui.form_check(FORM, with_answers(both))
+    assert got["missing"] == []
+    assert "Your essay answers already answer all 2 of its essay questions." in got["message"]
+    assert ui.form_check(FORM[1:3], with_answers(ANSWERED_Q1))["message"].endswith(
+        "Your essay answers already answer its essay question."
+    )
+
+
+def test_form_check_never_offers_more_questions_under_a_rule_on_using_ai():
+    got = ui.form_check(FORM, with_answers(ANSWERED_Q1), "Do not use AI to write your answers.")
+    assert got["missing"] == []
+    assert "rule on applicants using AI" in got["message"]
+
+
+def test_form_check_leaves_essays_alone_when_answers_md_cant_be_read():
+    got = ui.form_check(FORM, with_answers(ui.UNREADABLE))
+    assert got["missing"] == []
+
+
+def long_essays(n, size):
+    return [Field(f"Question {i}?", "long", True, f"q{i}", "x" * size) for i in range(1, n + 1)]
+
+
+def test_filled_in_essays_stay_within_the_adds_limit_and_name_the_rest():
+    got = ui.form_check(long_essays(5, 600), HAS_RESUME)
+    (essays,) = got["missing"]
+    assert len(essays["details"]) <= ui.MAX_REQUEST
+    assert [f.label for f in apply.essay_fields(essays["details"])] == [
+        "Question 1?", "Question 2?", "Question 3?",
+    ]  # fmt: skip
+    assert essays["why"] == "The form asks 5 essay questions"
+    assert (
+        "That's more than one add takes: add these 3 first, then check the form again for "
+        'the other 2 ("Question 4?", "Question 5?").'
+    ) in got["message"]
+
+
+def test_one_essay_too_long_for_an_add_is_cut_to_fit():
+    got = ui.form_check(long_essays(2, 3000), HAS_RESUME)
+    details = got["missing"][0]["details"]
+    assert len(details) <= ui.MAX_REQUEST and details.endswith("…")
+    assert [f.label for f in apply.essay_fields(details)] == ["Question 1?"]
+    assert '"Question 2?"' in got["message"]
+
+
+def test_a_long_cover_letter_help_text_is_cut_to_the_limit():
+    form = [Field("Cover letter", "file", True, "cover_letter", "Tell us why. " * 400)]
+    (letter,) = ui.form_check(form, HAS_RESUME)["missing"]
+    assert len(letter["details"]) <= ui.MAX_REQUEST
+    assert letter["details"].startswith("Tell us why. Tell us why.")
+    assert letter["details"].endswith("…")
 
 
 class FakeForm:
@@ -2981,6 +3200,17 @@ def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply
     assert post(site, "/api/review/add", {"id": site.ids.ready, "piece": "letter"})[0] == 202
 
 
+def test_check_the_form_again_offers_only_the_questions_answers_md_lacks(site):
+    packet(site, letter=False)  # answers.md answers "Why Acme?"
+    form = [Field("Why Acme?", "long", True, "q1"), Field("Why you?", "long", True, "q2")]
+    site.ws.read_form = FakeForm(form)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    (more,) = data["missing"]
+    assert (more["piece"], more["more"], more["details"]) == ("answers", True, "Why you?")
+    body = {"id": site.ids.ready, "piece": "answers", "details": more["details"]}
+    assert post(site, "/api/review/add", body)[0] == 202
+
+
 def test_a_server_that_reads_no_forms_says_so(site):
     packet(site, letter=False)
     data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
@@ -2994,6 +3224,114 @@ def test_checking_the_form_needs_a_job_with_a_packet(site):
     assert post(site, "/api/review/form", {"id": site.ids.ml})[0] == 409
     assert call(site, "POST", "/api/review/form", {"id": site.ids.ready})[0] == 403
     assert form.calls == []
+
+
+# --- reading a form its board can't serve with the browser agent, as a run ---
+
+
+def browser_forms(site):
+    """The site's server can read forms with the browser agent: its reads kept in forms/."""
+    site.ws.browser_forms = ui.BrowserForms(site.tmp_path / "forms", ["--db", "jobs.db"])
+    return site.ws.browser_forms
+
+
+def test_a_form_the_board_cant_read_is_offered_to_the_browser_agent(site):
+    packet(site, letter=False, answers=False)
+    site.ws.read_form = FakeForm(None)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["read"] is False and data["browser"] is False  # this server can't
+    assert data["message"] == ui.FORM_UNREAD
+    browser_forms(site)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["read"] is False and data["browser"] is True
+    assert data["message"] == ui.FORM_UNREAD_BROWSER
+    site.ws.read_form = FakeForm(FORM)  # a form the board reads needs no browser
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert (data["read"], data["browser"], data["source"]) == (True, False, "board")
+
+
+def test_an_account_without_ai_is_never_offered_the_browser_read(site):
+    packet(site, letter=False)
+    site.ws.read_form, site.ws.ai = FakeForm(None), False
+    browser_forms(site)
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert data["browser"] is False and data["message"] == ui.FORM_UNREAD
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 403
+    assert site.launch.calls == []
+
+
+def test_reading_the_form_in_a_browser_queues_a_run(site):
+    packet(site, letter=False, answers=False)
+    forms_kept = browser_forms(site)
+    status, _, data = post(site, "/api/review/form/browser", {"id": site.ids.ready})
+    assert status == 202 and data["run"]["what"] == "form"
+    assert site.ws.runs.wait_idle(10)
+    out = str(forms_kept.path(site.ids.ready))
+    assert site.launch.calls == [
+        ["read-form", str(site.ids.ready), "--out", out, "--headless", "--db", "jobs.db"]
+    ]
+
+
+def test_once_the_browser_read_is_done_the_check_marks_what_the_form_asks(site):
+    from job_pipeline import agent_fill
+
+    packet(site, letter=False, answers=False)
+    site.ws.read_form = FakeForm(None)
+    kept = browser_forms(site).path(site.ids.ready)
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    agent_fill.save_form(kept, [*FORM, rule], url="https://apply.example/4")
+    data = post(site, "/api/review/form", {"id": site.ids.ready})[2]
+    assert (data["read"], data["source"]) == (True, "browser")
+    assert [m["piece"] for m in data["missing"]] == ["letter"]  # no essays under the rule
+    assert data["missing"][0]["details"] == "Address it to the hiring team."
+    assert data["browser"] is True  # it may be read again
+    with site.ws.open_db() as db:
+        assert "Do not use AI" in db.get(site.ids.ready)["ai_rule"]
+
+
+def test_a_server_without_the_browser_agent_refuses_the_browser_read(site):
+    packet(site)
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 409
+    browser_forms(site)
+    assert post(site, "/api/review/form/browser", {})[0] == 400
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ml})[0] == 409  # no packet
+    assert call(site, "POST", "/api/review/form/browser", {"id": site.ids.ready})[0] == 403
+    assert site.launch.calls == []
+
+
+def test_a_browser_read_waits_while_a_run_works_on_the_packet(site):
+    packet(site)
+    browser_forms(site)
+    site.ws.runs = ui.Runs(launch := FakeLaunch(hold=True), site.tmp_path / "logs")
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 202
+    assert post(site, "/api/review/form/browser", {"id": site.ids.ready})[0] == 409
+    launch.release.set()
+    assert site.ws.runs.wait_idle(10)
+
+
+def test_browser_reads_are_logged_and_never_count_toward_the_daily_cap(tmp_path):
+    ledger = ai_usage.Ledger(tmp_path / "usage.jsonl")
+    runs = ui.Runs(FakeLaunch(), tmp_path / "logs", usage=ui.Usage(ledger, "a@example.com", 1))
+    built = []
+    runs.after_build = built.append
+    runs.submit([3], ["read-form", "3"], what="form")
+    runs.submit([4], ["read-form", "4"], what="form")  # past a cap of 1: not a packet
+    assert runs.wait_idle(10)
+    assert [(e["what"], e["event"]) for e in ledger.entries()] == [
+        ("form", "start"), ("form", "end"), ("form", "start"), ("form", "end")
+    ]  # fmt: skip
+    runs.submit([5], ["apply", "5"])  # the day's one packet is still there
+    assert runs.wait_idle(10)
+    time.sleep(0.2)
+    assert built == [[5]]  # only a build's documents are pre-rendered
+
+
+def test_a_broken_browser_read_is_no_read(tmp_path):
+    kept = ui.BrowserForms(tmp_path / "forms", [])
+    assert kept.fields(4) is None
+    kept.path(4).parent.mkdir(parents=True)
+    kept.path(4).write_text("{", encoding="utf-8")
+    assert kept.fields(4) is None
 
 
 def revised(site, piece="resume"):
@@ -3987,6 +4325,17 @@ def test_ui_serves_each_account_and_opens_the_page(served, capsys):
     assert "AI: test@example.com" in out
 
 
+def test_ui_names_each_accounts_documents_after_its_own_applicant(served):
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
+    (folder_of(ME) / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\n", encoding="utf-8"
+    )
+    assert me.person() == "Jane Doe"
+    assert friend.person() == ""  # never another account's name
+
+
 def test_ui_gives_each_account_its_company_notes_and_rescans(served):
     assert cli.main(["ui", "--no-browser"]) == 0
     app = served.servers[0].app
@@ -4005,6 +4354,23 @@ def test_ui_caches_each_accounts_review_pdfs_in_its_own_runs_folder(served):
     assert me.previews.folder == folder_of(ME) / "runs" / "previews"  # never in a packet
     assert friend.previews.folder == folder_of(FRIEND) / "runs" / "previews"
     assert me.previews.exporters is None  # the installed exporters, read at each render
+
+
+def test_ui_reads_forms_in_a_browser_only_where_the_server_can(served, monkeypatch, capsys):
+    off = "JOB_PIPELINE_BROWSER_AGENT isn't on"
+    monkeypatch.setattr(cli.agent_fill, "unavailable", lambda: off)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert served.servers[0].app.workspace_for(ME).browser_forms is None
+    assert f"Browser form reads: off ({off}" in capsys.readouterr().out
+    monkeypatch.setattr(cli.agent_fill, "unavailable", lambda: None)
+    assert cli.main(["ui", "--no-browser", "--llm", "copilot", "--model", "gpt-5"]) == 0
+    me = served.servers[1].app.workspace_for(ME).browser_forms
+    assert me.folder == folder_of(ME) / "runs" / "forms"  # never in a packet
+    assert me.args == ["--db", str(folder_of(ME) / "jobs.db"),
+                       "--sources", str(Path("sources.yaml").resolve())]  # fmt: skip
+    assert "Browser form reads: on" in capsys.readouterr().out
+    assert cli.main(["ui", "--no-browser", "--llm", "claude:sonnet"]) == 0
+    assert served.servers[2].app.workspace_for(ME).browser_forms.args[-2:] == ["--model", "sonnet"]
 
 
 def test_ui_reads_each_jobs_form_from_its_board_in_sources_yaml(served, monkeypatch):
@@ -4074,6 +4440,23 @@ def test_ui_refuses_a_bad_run_limit(served, monkeypatch, capsys, var, value):
     monkeypatch.setenv(var, value)
     assert cli.main(["ui", "--no-browser"]) == 2
     assert var in capsys.readouterr().out and served.servers == []
+
+
+def test_ui_gives_an_account_its_own_daily_cap(served, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_PIPELINE_DAILY_APPLY_LIMIT", "10,Friend@Example.com=3")
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    assert app.workspace_for(FRIEND).runs.usage.daily_jobs == 3
+    assert app.workspace_for(ME).runs.usage.daily_jobs == 10
+    assert "1 account with its own cap" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["10,5", "10,friend@example.com=lots", "friend@example.com"])
+def test_ui_refuses_a_bad_per_account_cap(served, monkeypatch, capsys, value):
+    monkeypatch.setenv("JOB_PIPELINE_DAILY_APPLY_LIMIT", value)
+    assert cli.main(["ui", "--no-browser"]) == 2
+    out = capsys.readouterr().out
+    assert "JOB_PIPELINE_DAILY_APPLY_LIMIT" in out and served.servers == []
 
 
 def test_ui_starts_for_a_new_account_without_creating_its_database(served):
@@ -4392,7 +4775,20 @@ def test_ui_scan_scans_the_surveys_companies_for_its_titles_and_saves_them(
     assert "--survey-companies" in args and "--companies" not in args  # not the server's list
     assert "No sources.yaml entry (skipped): Globex" in view["output"]
     assert "✗ Broken: RuntimeError: board is down" in view["output"]  # the rest still scanned
-    assert view["state"] == "failed"  # Broken's error is the run's
+    assert view["state"] == "done" and view["code"] == 1  # finished, with Broken's problem
+    assert [(c["name"], c["state"], c["message"]) for c in view["summary"]["companies"]] == [
+        ("Fidelity", "done", "2 jobs"),
+        ("Broken", "failed", "RuntimeError: board is down"),
+        ("Globex", "skipped", "no job board on file yet"),
+    ]
+    book = app.workspace_for(ME).book  # what the Companies tab shows for each one
+    kept = {n: book.entry(n)["scan"] for n in ("Fidelity", "Broken", "Globex", "Vanguard")}
+    assert {n: s and (s["state"], s["source"], s["message"]) for n, s in kept.items()} == {
+        "Fidelity": ("done", "fake", "2 jobs"),
+        "Broken": ("failed", "fake", "RuntimeError: board is down"),
+        "Globex": ("skipped", None, "no job board on file yet"),
+        "Vanguard": None,  # unticked: not scanned
+    }
     with JobDB(folder_of(ME) / "jobs.db") as db:
         saved = {(r["company"], r["title"]) for r in db.list()}
     assert saved == {("Fidelity", "Financial Analyst"), ("Fidelity", "Budget Analyst")}

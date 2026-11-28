@@ -96,7 +96,7 @@ the next LLM in the chain takes over.
 ### AI models
 
 `--llm auto`, the default, works like [model-switchboard](https://github.com/grffn9/model-switchboard):
-each AI task (classify, enrich, rate the mission fit, read a pasted posting, suggest job titles
+each AI task (classify, enrich, rate the mission fit, judge an employer's job security, read a pasted posting, suggest job titles
 or companies, draft commute tiers, browse a careers site) goes to the best model that can run here, and to the next
 best if that one fails. [`ai_models.yaml`](src/job_pipeline/ai_models.yaml) lists the models with
 a 0-10 skill per task, their price and whether they can search the web. A model can run when its
@@ -165,7 +165,9 @@ uv run job-pipeline apply 12 15                # build application packets for j
 uv run job-pipeline apply --top 3 --category FDE --dry-run   # which packets would be built
 uv run job-pipeline apply 12 --open            # open job 12's apply page and packet folder
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
+uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline read-form 12               # list what job 12's form asks, read by a browser agent
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
 uv run job-pipeline revise 12 answers --add --request "Why now?"   # draft more essay questions after the answers
@@ -361,9 +363,20 @@ length against its limit (`job-pipeline revise <id> answers --add --request "...
 last change** takes them back off. Neither works while a run is working on the packet.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
-with the essay questions and their help text filled in for you to check; a form only a browser
-can read says so, and you pick what it asks for yourself. Essays are never drafted for a posting
-with a rule on applicants using AI, and a rule the form shows is recorded on the job.
+with the essay questions and their help text filled in for you to check. For a packet with essay
+answers it compares the form's required essays with the questions answers.md answers, marks
+**More essay questions** with only the unanswered ones filled in, and says when every one is
+answered. It never fills in more than one add takes (2000 characters): when the questions run
+longer, it fills in the first ones and names the rest, to add with a second check once those are
+written. A help text line starts "Help text:", which keeps a lone question's help text with it.
+A form only a browser can read says so, and you pick what it asks for yourself. On a server that
+runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and `npx` on PATH and a
+browser Playwright can start), it then offers **Read it in a browser**: a run, queued and logged
+like the others, in which the agent reads the form in a headless browser (`job-pipeline read-form
+<id>`, a few minutes, nothing filled in or sent), after which the same check marks what that read
+found. The server says at start whether it is on; the Docker image has no browser for Playwright,
+so it is off there. Essays are never drafted for a posting with a rule on applicants using AI, and
+a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Each run's output is
@@ -424,8 +437,15 @@ own account's queue and show as queued. A build waiting for the person's answers
 questions doesn't count: it gives its slot back meanwhile and, once answered, waits its turn
 for one again ("Waiting for a free slot"). `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
 application packets each account may start building per day; past it the page says how many
-are left. Each run's start and end, account, jobs and exit code are appended to the usage ledger
-(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend.
+are left. A list gives some accounts caps of their own: `10,friend@example.com=3` caps everyone
+at 10 and friend@example.com at 3 (`friend@example.com=3` alone caps only that account, and `=0`
+turns Apply off for one). A value that isn't a cap list stops `job-pipeline ui` at start. Each
+run's start and end, account, jobs and exit code are appended to the usage ledger
+(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend. `job-pipeline usage` reads them back: each
+account's apply runs, packets, revisions and scans today and over the last 7 and 30 days, then
+the runs that failed (a non-zero exit code, or none) and those with no end recorded. Once the
+ledger passes 2 MB, entries older than 31 days are dropped, run entries included, so the report
+reaches back about a month.
 
 With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
 instead save its own Anthropic API key under the survey in its Profile tab. Its Apply runs (on
@@ -511,8 +531,10 @@ experience level) instead of the AI/ML roles, and the AI classifier judges each 
 them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
 the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`
 (`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
-no board yet is listed as skipped in the run's log, one that fails doesn't stop the rest, and
-before you pick companies in Setup the page asks you to. With no job titles answered, a scan
+no board yet is skipped and one that fails doesn't stop the rest. When it finishes, the Companies
+tab says how many companies it scanned, skipped and failed, names each skipped or failed one with
+the reason, and updates each company's Status (`scan --summary PATH` writes the same as JSON).
+Before you pick companies in Setup the page asks you to. With no job titles answered, a scan
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit
 priorities
@@ -683,6 +705,13 @@ the draft's length counted against any word or character limit the question stat
 `--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
 defaults to today).
 
+A packet built before your name was known has its documents named after the packet
+(`3_Google_SoftwareEngineerII_Resume.docx`). Opening its review renames them after you, and
+`job-pipeline rename-documents [id ...]` does the same for every built packet (or the ones
+named) from the terminal, without running the agent. The versions the review's Undo keeps and
+the `.checked.json` record are renamed with them. A document open in Word, or a name another
+file in the packet already has, leaves that packet as it was and says why.
+
 When only the essay run fails (a timeout, an agent error, no answers saved), the resume and
 letter that passed their checks stay in the packet folder, and `job-pipeline apply <id>
 --essays-only` drafts just the answers for them, without running the resume and letter again.
@@ -793,7 +822,9 @@ an imported workbook) is skipped with a note, and just the folder opens.
 details and the packet, and stops before Submit. It works on Greenhouse, Lever, Ashby and
 Workable forms, the ones job-pipeline reads with each field's own key; for any other board use
 `--open`. Like `--open`, it builds a `new` job's packet first and fills a `ready` one straight
-away. One job per run.
+away. Several jobs (`apply 12 15 --fill`, `apply --top 3 --fill`) are built first, then each
+job's form opens in its own tab of one browser and is filled in turn; a job that fails to build
+or is on another board is reported and skipped.
 
 Setup, once: `uv sync --extra fill` (Playwright is an optional extra; with pip,
 `pip install 'job-pipeline[fill]'`). It uses Chrome, else Edge, else Playwright's own Chromium
@@ -852,9 +883,10 @@ What it never does:
 - Get past a CAPTCHA, bot check, sign-in, account creation or verification code. When one
   shows, before or during the fill, it stops there and hands the browser to you.
 
-Then it prints what it filled and what's left and waits until you close the browser. Record the
-application with `update <id> --status applied`. It exits 0 when every field it planned was
-tried, 1 when the page stopped it or the board can't be filled, and 2 on a setup problem (no
+Then it prints what it filled and what's left on each form and waits, once, until you close the
+browser. A blocker on one tab stops only that tab. Record each application with
+`update <id> --status applied`. It exits 0 when every job's form was filled without a blocker,
+1 when a page stopped one or a job couldn't be built or filled, and 2 on a setup problem (no
 profile, Playwright or browser).
 
 ### Browser agent fill (apply --agent-fill)
@@ -997,7 +1029,12 @@ kept.
   seasonal role (in its title or posting) is temporary. A permanent or tenure-track role, a
   civil service post, or an employer whose name marks it as public (a university or college, a
   city, state or government department, a national laboratory) is stable; a temporary role at
-  one is still temporary. Most postings say neither, so they rank in the middle, not last.
+  one is still temporary. When a posting says neither and the AI is on, an AI (the `stability`
+  task of `--llm auto`, once per company per scan) judges the employer from what is widely
+  known about it: stable for a large or long-established company or a public employer with no
+  recent large layoffs, temporary-like (`-1`) for an early-stage startup, recent layoffs or
+  financial trouble. A posting's own signal always wins. Postings with no signal either way
+  (and every such posting with `--llm none`) rank in the middle, not last.
 - `title`: jobs whose title fits a higher entry in `titles` first, then jobs that fit none. A
   job fits the title the AI classifier matched it to (its category, when scanned for your
   survey's titles) and the first title whose every word is in the posting's title, in any
@@ -1014,8 +1051,8 @@ Changing prefs re-orders `list` and `export` straight away, without a rescan. Fi
 while scanning and never remove stored jobs. After changing filters, `scan --rescan` refreshes
 stored jobs' pay/workplace/clearance/benefits/culture/growth/mission/balance/stability (filling in
 the ones a row
-doesn't have yet; culture and mission only with the AI on, and a mission rating already stored
-isn't redone after you change `mission`).
+doesn't have yet; culture, mission and the employer's job security only with the AI on, and a
+mission rating already stored isn't redone after you change `mission`).
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
 towns within about 35 (A), 35-60 (B) and 60-90 (C) minutes' weekday drive, and writes `home`
@@ -1046,7 +1083,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
-| `stability` | job security: `1` stable (permanent role or public employer), `-1` temporary (contract, temporary, fixed-term or seasonal), `0` no signal |
+| `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
 | `status` | `new`, `ready` (packet built, waiting for you to submit), `applied`, `interviewing`, `offer` or `rejected` |
 | `packet` | the application packet's folder name inside the applications folder, set by `apply` |
