@@ -2710,6 +2710,89 @@ def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, caps
         assert all(r["company"] != "Acme" for r in db.list())
 
 
+# --- read-form: the browser agent reads a job's application form (the review's browser read) ---
+
+AI_FIELD = ("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+
+
+@pytest.fixture
+def reading(applying, monkeypatch):
+    """applying's setup with agent_fill.read_form faked: it records what it was given and
+    returns reading.reply (fields, page text, blocker)."""
+    from job_pipeline import agent_fill, forms
+
+    applying.reads = []
+    applying.reply = (
+        [forms.Field("Resume", "file", True, "resume"), forms.Field(*AI_FIELD)],
+        "page",
+        None,
+    )
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        applying.reads.append(SimpleNamespace(url=url, spec=spec, log_dir=log_dir, **kw))
+        return applying.reply
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    return applying
+
+
+def run_read_form(ns, *argv):
+    return cli.main(
+        ["read-form", *argv, "--db", str(ns.db), "--sources", str(ns.tmp / "sources.yaml")]
+    )
+
+
+def test_read_form_keeps_what_the_browser_agent_read(reading, capsys):
+    from job_pipeline import agent_fill, posting, progress
+
+    out, folder = reading.tmp / "forms" / "1.json", reading.tmp / "run4"
+    argv = ["1", "--out", str(out), "--headless", "--model", "sonnet", "--progress", str(folder)]
+    assert run_read_form(reading, *argv) == 0
+    (call,) = reading.reads
+    with JobDB(reading.db) as db:
+        row = db.get(1)
+    entry = cli.load_sources(reading.tmp / "sources.yaml")["Acme"]
+    assert call.url == posting.apply_url(row, entry)
+    assert (call.spec.name, call.spec.model, call.visible) == ("claude", "sonnet", False)
+    assert call.log_dir != out.parent  # the agent's logs and folder are its run's
+    assert not call.log_dir.is_relative_to(reading.tmp / "applications")
+    assert agent_fill.load_form(out) == reading.reply[0]
+    assert "Do not use AI" in row["ai_rule"]  # recorded on the job, as a build does
+    assert progress.read(folder)["results"]["1"]["state"] == "read"
+    assert "Read the application form of #1" in capsys.readouterr().out
+
+
+def test_read_form_shows_the_form_without_out(reading, capsys):
+    assert run_read_form(reading, "1") == 0
+    shown = capsys.readouterr().out
+    assert "Resume (file, required)" in shown and "AI policy" in shown
+    assert reading.reads[0].visible is True  # from the terminal: a browser the person sees
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        (([], "", "a sign-in or account step"), "stopped at a sign-in or account step"),
+        (([], "nothing here", None), "found no form fields"),
+    ],
+)
+def test_a_read_that_stops_says_why_and_keeps_no_read(reading, capsys, reply, why):
+    from job_pipeline import progress
+
+    reading.reply = reply
+    out, folder = reading.tmp / "forms" / "1.json", reading.tmp / "run5"
+    assert run_read_form(reading, "1", "--out", str(out), "--progress", str(folder)) == 1
+    assert not out.exists()
+    result = progress.read(folder)["results"]["1"]
+    assert result["state"] == "failed" and why in result["message"]
+    assert why in capsys.readouterr().out
+
+
+def test_read_form_of_a_job_that_isnt_there(reading, capsys):
+    assert run_read_form(reading, "999") == 1
+    assert reading.reads == []
+
+
 @pytest.fixture
 def library(tmp_path, monkeypatch):
     """A prompt library holding exact copies of every bundled prompt (none adapted)."""

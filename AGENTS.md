@@ -116,7 +116,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   or for a packet with answers.md drafts more essay questions after the ones there (kept for
   undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
   `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
-  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`; and
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`;
+  one the board can't serve may be read by the browser agent as a `form` run, `job-pipeline
+  read-form --out` into `ui.BrowserForms` in the account's runs folder, where a server has
+  `agent_fill.unavailable()` None; and
   `apply.rename_documents` names an older packet's documents after the applicant without the
   agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
   `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
@@ -131,7 +134,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
-  SmartRecruiters, Eightfold, llm), fill-only.
+  SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
+  read, for the review's Read it in a browser.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow

@@ -1726,7 +1726,62 @@ function renderReviewAdd() {
   const whys = addable.map((p) => formAsks(r, p.piece)).filter(Boolean).map((m) => `${m.why}.`);
   found.textContent = r.formCheck ? [...whys, r.formCheck.message || ""].join(" ").trim() : "";
   found.hidden = !found.textContent;
+  const browser = $("#review-add-browser");
+  browser.hidden = !(r.formCheck && r.formCheck.browser);
+  browser.textContent = r.reading ? "Reading the form in a browser…" : "Read it in a browser";
+  browser.disabled = Boolean(r.reading) || state.active.has(r.id) || !state.ai;
   renderAddDetails();
+}
+
+// Read it in a browser: for a form its board can't serve (Workday, say), the server queues a
+// run in which the AI reads the form in a browser, which takes minutes. Once it is done the
+// review checks the form again, and that check marks what the browser read found.
+async function readFormInBrowser() {
+  const r = state.review;
+  if (!r || r.reading) return;
+  const error = $("#review-add-error");
+  error.hidden = true;
+  r.reading = true;
+  renderReviewAdd();
+  try {
+    await api("/api/review/form/browser", { id: r.id });
+    toast("The AI is reading the form in a browser: the review marks what it asks for once it's done");
+    await refreshRuns();
+    schedulePoll();
+    if (state.review === r && !state.active.has(r.id)) {
+      // it ended before the page saw it run: say how it went all the same
+      const ended = state.runs.find((x) => x.what === "form" && x.ids.includes(r.id));
+      if (ended) await tellEnded(r.id, ended.id);
+      else r.reading = false;
+      renderReviewAdd();
+    }
+  } catch (e) {
+    r.reading = false;
+    if (state.review !== r) return;
+    error.textContent = `Couldn't read the form in a browser: ${e.message}`;
+    error.hidden = false;
+    renderReviewAdd();
+  }
+}
+
+// A browser read of a job's form ended: check the form again in its open review, which then
+// marks what the form asks for, or say why it stopped.
+async function tellFormRead(id, read, why) {
+  const r = state.review;
+  if (!r || r.id !== id) {
+    if (read) toast(`Read #${id}'s application form: its review marks what it asks for`);
+    else showError(`Couldn't read #${id}'s application form: ${why}`);
+    return;
+  }
+  r.reading = false;
+  if (read) {
+    await checkForm();
+    return;
+  }
+  const error = $("#review-add-error");
+  error.textContent = `Couldn't read the form in a browser: ${why}`;
+  error.hidden = false;
+  renderReviewAdd();
 }
 
 // Check the form again: the server reads the job's application form from its board (no agent,
@@ -2281,6 +2336,7 @@ function renderReviewBusy() {
   $("#review-add-piece").disabled = Boolean(a);
   $("#review-add-details").disabled = Boolean(a);
   $("#review-add-check").disabled = Boolean(a) || Boolean(r.checking);
+  $("#review-add-browser").disabled = Boolean(a) || Boolean(r.reading) || !state.ai;
 }
 
 function closeReview() {
@@ -2597,6 +2653,10 @@ async function tellEnded(id, runId) {
   if (!run) return;
   const result = (run.results || {})[String(id)];
   const why = (result && result.message) || run.error || "the run stopped before it finished";
+  if (run.what === "form") {
+    await tellFormRead(id, Boolean(result && result.state === "read"), why);
+    return;
+  }
   if (run.what === "revise") {
     const made = result && ["revised", "added"].includes(result.state);
     const r = state.review;
@@ -3071,6 +3131,7 @@ function wire() {
     renderAddDetails();
   });
   $("#review-add-check").addEventListener("click", checkForm);
+  $("#review-add-browser").addEventListener("click", readFormInBrowser);
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);

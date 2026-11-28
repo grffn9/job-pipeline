@@ -57,7 +57,8 @@
 // (`reviewRemove` in the output: whether it is shown and disabled, and its text),
 // {add: piece, details} picks that piece under Found another application requirement?, types
 // details (keep: true leaves the box as it is) and asks the AI to write it, "check-form"
-// presses Check the form again, {pickAdd: piece} only picks that piece and {type: element id,
+// presses Check the form again, "read-form-in-browser" presses Read it in a browser (`browser` in
+// `reviewAdd`: whether it shows, its text and whether it is disabled), {pickAdd: piece} only picks that piece and {type: element id,
 // text} types text into that box (`reviewAdd` in the output: whether that section shows, its
 // pieces, its details box's label and whether its button is disabled, the pieces marked as the
 // form asking for them, the picked piece, the details box's text, what the form check found and
@@ -433,6 +434,9 @@ async function main() {
     } else if (action === "check-form") {
       node("review-add-check").fire("click");
       for (let i = 0; i < 10; i++) await tick();
+    } else if (action === "read-form-in-browser") {
+      node("review-add-browser").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.type !== undefined) {
       node(action.type).value = action.text;
       node(action.type).fire("input");
@@ -736,6 +740,11 @@ async function main() {
         details: node("review-add-details").value,
         found: node("review-add-found").hidden ? "" : node("review-add-found").textContent,
         check: { text: node("review-add-check").textContent, disabled: Boolean(node("review-add-check").disabled) },
+        browser: {
+          shown: !node("review-add-browser").hidden,
+          text: node("review-add-browser").textContent,
+          disabled: Boolean(node("review-add-browser").disabled),
+        },
       },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
