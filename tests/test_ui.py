@@ -3085,6 +3085,19 @@ def test_an_account_cannot_download_another_accounts_packet(accounts_site):
     assert as_user(accounts_site, "b@example.com", "GET", f"/api/packet/{job_id}/x.docx")[0] == 409
 
 
+def test_an_account_downloads_only_its_own_drafted_cover_letter(accounts_site):
+    for email, data in (("a@example.com", b"PK A's"), ("b@example.com", None)):
+        as_user(accounts_site, email, "POST", "/api/onboarding/skip", {"step": "cover_letter"})
+        if data:
+            folder = accounts_site.spaces[email].onboarding.folder
+            (folder / "cover_letter.docx").write_bytes(data)
+    a = as_user(accounts_site, "a@example.com", "GET", "/api/onboarding/letter-draft")
+    assert a[0] == 200
+    assert as_user(accounts_site, "b@example.com", "GET", "/api/onboarding/letter-draft")[0] == 404
+    as_user(accounts_site, "b@example.com", "POST", "/api/onboarding/letter-draft/remove", {})
+    assert (accounts_site.spaces["a@example.com"].onboarding.folder / "cover_letter.docx").exists()
+
+
 @pytest.mark.parametrize("name", ["app.js", "onboarding.js"])
 def test_page_never_renders_job_data_as_html(name):
     # Titles, notes and reasons come from scraped postings, and company suggestions from an AI:
@@ -3146,6 +3159,42 @@ def test_the_style_uploads_can_be_skipped_but_not_a_needed_question(site):
     assert status == 200 and data["answers"]["resume"] is None
     status, _, data = post(site, "/api/onboarding/skip", {"step": "fields"})
     assert status == 400 and "can't be skipped" in data["error"]
+
+
+def test_the_drafted_cover_letter_downloads_from_the_survey(site):
+    assert call(site, "GET", "/api/onboarding/letter-draft")[0] == 404  # nothing drafted
+    post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    (site.onboarding / "cover_letter.docx").write_bytes(DOCX)  # an earlier build's draft
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", "/api/onboarding/letter-draft", headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and body == DOCX
+    assert resp.getheader("Content-Disposition") == (
+        "attachment; filename*=UTF-8''cover_letter.docx"
+    )
+    assert resp.getheader("Content-Type").startswith(
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+
+
+def test_an_uploaded_cover_letter_is_not_the_drafted_one_to_download(site):
+    assert upload(site, "cover_letter", DOCX, name="Mine.docx")[0] == 200
+    assert call(site, "GET", "/api/onboarding/letter-draft")[0] == 404
+
+
+def test_the_drafted_cover_letter_can_be_dropped_for_the_standard_style(site):
+    post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    (site.onboarding / "cover_letter.docx").write_bytes(DOCX)
+    assert call(site, "POST", "/api/onboarding/letter-draft/remove", {})[0] == 403  # no token
+    assert (site.onboarding / "cover_letter.docx").exists()
+    status, _, data = post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    assert status == 200 and data["letter_drafted"] is True  # skipping again keeps it
+    status, _, data = post(site, "/api/onboarding/letter-draft/remove", {})
+    assert status == 200 and data["letter_drafted"] is False
+    assert data["answers"]["cover_letter"] is None
+    assert not (site.onboarding / "cover_letter.docx").exists()
 
 
 def test_survey_changes_need_the_pages_token(unfinished):

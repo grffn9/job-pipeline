@@ -10,7 +10,8 @@
 // With fake_timers, a timer with a delay waits for a "wait" action,
 // which runs every timer pending then (one poll round); without, timers are real. The output's
 // `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
-// each labelled button, `sliders` each slider, `numbers` each number input, `summary`,
+// each labelled button, `links` each link's text, href and download name, `sliders` each
+// slider, `numbers` each number input, `summary`,
 // `sections` and `overview` what the summary shows, and `progress` each pull progress the
 // survey handed the Jobs tab (window.showPullProgress).
 "use strict";
@@ -236,6 +237,9 @@ async function main() {
   const buttons = [...root.walk()]
     .filter((n) => n.tag === "button" && n.attrs["aria-label"])
     .map((n) => ({ label: n.attrs["aria-label"], disabled: "disabled" in n.attrs, pressed: n.attrs["aria-pressed"] }));
+  const links = [...root.walk()]
+    .filter((n) => n.tag === "a" && !n.hidden)
+    .map((n) => ({ text: n.textContent, href: n.attrs.href, download: n.attrs.download }));
   const sliders = [...root.walk()]
     .filter((n) => n.tag === "input" && n.attrs.type === "range")
     .map((n) => ({
@@ -280,6 +284,7 @@ async function main() {
       sections,
       overview,
       buttons,
+      links,
       sliders,
       numbers,
       reloads,

@@ -509,7 +509,8 @@ picking the two or three that best fit the job (from your resume when no experie
 and takes only its style from your cover letter upload: its layout, tone and length, never what
 it says. If you skipped the upload, no style is drafted and no extra run is made: each letter
 uses the prompt's standard style (a `cover_letter.docx` an earlier version drafted for you is
-still followed as your style guide until you upload your own). An
+still followed as your style guide until you upload your own: the Profile page downloads it,
+skipping the question again keeps it, and "Use a standard style instead" discards it). An
 account's own `resume/` folder
 (`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
 matching `sources.yaml` entry to be scanned.
