@@ -1276,15 +1276,20 @@ class Workspace:
         """Whether it may use AI at all: on its own key, or on the server's AI account."""
         return self.ai or self.own_key()
 
-    def sync_profile(self, view: dict, *, force: bool = False) -> dict:
+    def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
         keeping values the person wrote themselves unless force; view plus "profile_sync", how
-        that went."""
+        that went. dry_run only works it out (what is held, and what would change), writing no
+        file and no synced record, as reading the survey on a page load does."""
         if not view.get("complete") or self.prefs_path is None:
             return view
         try:
             outcome = from_survey.sync(
-                self.onboarding, self.prefs_path, self.applicant_path, force=force
+                self.onboarding,
+                self.prefs_path,
+                self.applicant_path,
+                force=force,
+                dry_run=dry_run,
             )
             synced = outcome.view() | {"error": ""}
         except (ValueError, OSError):  # a file that can't be read: nothing written
@@ -1491,7 +1496,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/companies":
             self._json(self._companies())
         elif path == "/api/onboarding":
-            self._json(self._onboarding().view())
+            # with what a finished survey's sync would keep, so a reload still shows it
+            self._json(self._ws().sync_profile(self._onboarding().view(), dry_run=True))
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/commute":
