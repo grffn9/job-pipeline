@@ -311,7 +311,7 @@ def test_a_file_that_is_not_a_word_document_is_refused(tmp_path, content):
 
 
 def test_keep_with_next_keep_lines_and_widow_control_come_through(tmp_path):
-    ppr = '<w:keepNext/><w:keepLines/><w:widowControl/>'
+    ppr = "<w:keepNext/><w:keepLines/><w:widowControl/>"
     [p] = blocks(docx(tmp_path, para("Heading", ppr=ppr)))
     assert (p["keep_next"], p["keep_lines"], p["widow"]) == (True, True, True)
 
@@ -339,7 +339,9 @@ def test_contextual_spacing_drops_the_space_between_paragraphs_of_the_same_style
         '<w:spacing w:before="120" w:after="240"/></w:pPr></w:style>'
     )
     bullet, body = '<w:pStyle w:val="Bullet"/>', '<w:pStyle w:val="Body"/>'
-    doc = para("a", ppr=bullet) + para("b", ppr=bullet) + para("c", ppr=bullet) + para("d", ppr=body)
+    doc = (
+        para("a", ppr=bullet) + para("b", ppr=bullet) + para("c", ppr=bullet) + para("d", ppr=body)
+    )
     got = blocks(docx(tmp_path, doc, styles=styles))
     assert [(p["before"], p["after"]) for p in got] == [(6, 0), (0, 0), (0, 12), (6, 12)]
 
