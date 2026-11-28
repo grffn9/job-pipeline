@@ -603,18 +603,14 @@ def cmd_build_commute(args) -> int:
 
 def _survey_files(args) -> tuple[Path, Path, Path]:
     """The survey folder, prefs file and applicant profile `prefs from-survey` works on: an
-    account's own (--email), else --survey with the usual prefs file and applicant profile;
-    --prefs and --applicant pick others."""
-    if args.email:
-        email = args.email.strip().lower()
-        if "@" not in email:
-            raise ValueError(f"{args.email!r} isn't an email: give the account's sign-in email")
-        paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
-        folder, prefs, person = paths.onboarding, paths.prefs, paths.applicant
-    else:
-        folder = Path(args.survey).expanduser()
-        prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
-        person = applicant.profile_path(ROOT)
+    existing account's own (--account, which main has already checked), else --survey with
+    the usual prefs file and applicant profile, or the --prefs and --applicant given."""
+    if args.account:
+        paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
+        return paths.onboarding, paths.prefs, paths.applicant
+    folder = Path(args.survey).expanduser()
+    prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
+    person = applicant.profile_path(ROOT)
     if args.prefs:
         prefs = Path(args.prefs).expanduser()
     if args.applicant:
@@ -1746,6 +1742,10 @@ def _account_environ(args) -> dict[str, str]:
         raise accounts.AccountError(
             "--account uses the account's own database and prefs: drop --db and --prefs"
         )
+    if getattr(args, "applicant", None):  # prefs from-survey
+        raise accounts.AccountError(
+            "--account uses the account's own applicant profile: drop --applicant"
+        )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
     if args.cmd == "scan":  # as the ui scans for it
@@ -2159,12 +2159,18 @@ def build_parser() -> argparse.ArgumentParser:
         "keys and comments stay; a file whose own values differ is left alone unless --force.",
     )
     where = fs.add_mutually_exclusive_group(required=True)
-    where.add_argument("--email", help="a ui account's sign-in email: use its own files")
+    where.add_argument(
+        "--account", "--email", dest="account", metavar="EMAIL",
+        help=ACCOUNT_HELP + " (--email is its older spelling)",
+    )  # fmt: skip
     where.add_argument("--survey", help="the survey's folder (the one holding answers.json)")
-    fs.add_argument("--prefs", help="prefs file to fill (default: the account's, else the usual)")
+    fs.add_argument(
+        "--prefs",
+        help="with --survey: prefs file to fill (default: JOB_PIPELINE_PREFS or prefs.yaml)",
+    )
     fs.add_argument(
         "--applicant",
-        help="applicant profile to fill (default: the account's, else JOB_PIPELINE_APPLICANT "
+        help="with --survey: applicant profile to fill (default: JOB_PIPELINE_APPLICANT "
         "or applicant.yaml)",
     )
     fs.add_argument("--force", action="store_true", help="replace values that differ")

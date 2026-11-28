@@ -170,7 +170,7 @@ uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the age
 uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
 
 uv run job-pipeline prefs build-commute --home "Burlington, VT"   # draft commute tiers (web LLM)
-uv run job-pipeline prefs from-survey --email you@example.com   # prefs + applicant from the survey
+uv run job-pipeline prefs from-survey --account you@example.com   # prefs + applicant from the survey
 
 uv run job-pipeline ui                         # every job and command in a web page, Apply buttons
 ```
@@ -381,7 +381,8 @@ email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (loca
 `DEV_AUTH_EMAIL`'s).
 
 To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
-`list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx` and `prefs build-commute` then
+`list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx`, `prefs build-commute` and
+`prefs from-survey` then
 work on that account's database, prefs, packets, applicant and browser profile and run logs
 instead of the command line's own, and `apply` builds from its own `resume/`, else its Setup uploads. It
 can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
@@ -546,12 +547,14 @@ Jobs table. Values the survey wrote earlier are updated freely. To do the same f
 line:
 
 ```sh
-uv run job-pipeline prefs from-survey --email you@example.com --dry-run   # what would change
-uv run job-pipeline prefs from-survey --email you@example.com --force     # replace your values too
+uv run job-pipeline prefs from-survey --account you@example.com --dry-run   # what would change
+uv run job-pipeline prefs from-survey --account you@example.com --force     # replace your values too
 uv run job-pipeline prefs from-survey --survey path/to/onboarding --prefs prefs.yaml
 ```
 
-`--email` uses that account's own files; `--survey` reads a survey folder into the prefs file and
+`--account` uses that account's own survey, prefs and applicant profile (`--email` still works
+as its older spelling) and, like the other commands' `--account`, refuses an account that hasn't
+signed in yet and can't be combined with `--prefs` or `--applicant`; `--survey` reads a survey folder into the prefs file and
 applicant profile you name (by default `JOB_PIPELINE_PREFS` / `prefs.yaml` and
 `JOB_PIPELINE_APPLICANT` / `applicant.yaml`). It exits 1 when a file was held.
 
