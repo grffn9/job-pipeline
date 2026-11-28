@@ -2602,7 +2602,9 @@ class Handler(BaseHTTPRequestHandler):
                 with ws.open_db() as db, db.write():
                     row = db.get(job_id)
                     if not row["mission"] and "mission" not in row["edited"]:
-                        db.set_fields(job_id, mission=job.mission)
+                        db.set_fields(
+                            job_id, mission=job.mission, mission_causes=job.mission_causes
+                        )
             except DBError:  # removed since, or the database is busy: no signal, as before
                 log.exception("couldn't save job %s's mission score", job_id)
 

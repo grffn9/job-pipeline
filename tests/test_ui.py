@@ -1912,7 +1912,7 @@ class FakeRater:
         if self.error:
             raise llm.LLMError(self.error)
         for j in jobs:
-            j.mission = self.score
+            j.mission, j.mission_causes = self.score, llm.causes_key(causes)
 
 
 MANUAL = {"company": "Manual Co", "title": "Applied AI Engineer"}
@@ -1936,6 +1936,7 @@ def test_a_job_added_from_the_page_is_rated_against_the_causes(site):
     row = added_row(site)
     assert rate.calls == [([("Manual Co", "Applied AI Engineer")], "Clean energy", None)]
     assert row["mission"] == 4 and "mission" not in row["edited"]  # a scan's score, not yours
+    assert row["mission_causes"] == llm.causes_key("Clean energy")  # so a rescan keeps it
 
 
 @pytest.mark.parametrize("causes, ai", [("", True), ("Clean energy", False)])
