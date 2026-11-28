@@ -899,6 +899,20 @@ def test_a_check_the_server_refuses_says_why():
     assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
 
 
+def test_checking_the_form_marks_more_essay_questions_with_only_the_unanswered_ones():
+    more = {"piece": "answers", "label": "More essay questions", "more": True}
+    review = {**REVIEW, "addable": [more]}
+    found = {**FOUND, "addable": [more],
+             "missing": [{**more, "why": "The form asks 1 essay question your essay answers "
+                                         "don't answer yet", "details": "Why you?"}]}  # fmt: skip
+    actions = [{"click": "review", "id": 12}, "check-form"]
+    shown = run_page(check_views(found=found, review=review), actions=actions)
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["answers"] and add["picked"] == "answers"
+    assert add["details"] == "Why you?"
+    assert "your essay answers don't answer yet" in add["found"]
+
+
 def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
     ruled = {**FOUND, "missing": FOUND["missing"][:1], "rule": "Do not use AI.",
              "addable": RESUME_ONLY["addable"][:1]}  # fmt: skip
