@@ -1170,6 +1170,20 @@ def _dry_letter(materials: str, optional_letters: bool) -> str:
     return "optional, not written (add --optional-letters)"
 
 
+def _dry_essays(row: dict, essays: bool) -> str:
+    """The dry run's essays part ("" for none), from the form the database stored: with
+    --essays how many answers would be drafted, without it a hint when the form has some."""
+    n = row.get("essays", 0) if row.get("form_read") else 0
+    if essays:
+        if not row.get("form_read"):
+            return "; essays: form not read"
+        return f"; essays: {n} to draft" if n else "; essays: none on the form"
+    if not n:
+        return ""
+    some, them = ("essays", "them") if n > 1 else ("essay", "it")
+    return f"; {n} {some} on the form: add --essays to draft {them}"
+
+
 def _dry_run(plan: list, todo: int, setup: dict) -> int:
     """Say what apply would do, from the database alone: no posting is read, no agent run,
     nothing written or opened. A problem the real run would stop on is still exit 2 (only
@@ -1184,21 +1198,22 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(problem[0].upper() + problem[1:])
     elif todo:
         _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
-    optional_letters = setup["opts"].optional_letters
+    optional_letters, essays = setup["opts"].optional_letters, setup["opts"].essays
     for row, action, why in plan:
         if action == "build" and setup["opts"].essays_only:
             packet = apply.packet_for(row)
             _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents)")
         elif action == "build":
-            letter = _dry_letter(row["materials"], optional_letters)
+            letter = _dry_letter(row["materials"], optional_letters) + _dry_essays(row, essays)
             _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
         elif action == "open":
             _print(f"  {_label(row)}: would open its packet {apply.packet_for(row)}")
         else:
             _print(f"  - {_label(row)}: {why}")
+    rule = ", and an AI rule there skips the essay drafts" if essays else ""
     _print(
         "The application form and AI-rule checks run only when building, so a packet may "
-        "still be skipped or get a cover letter."
+        f"still be skipped or get a cover letter{rule}."
     )
     return 2 if problem else 0
 
