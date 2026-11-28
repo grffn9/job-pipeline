@@ -5335,8 +5335,8 @@ class TracedBrowser:
         self.browser = browser
         self.contexts = []
 
-    def new_page(self):
-        context = self.browser.new_context()
+    def new_page(self, **context_options):
+        context = self.browser.new_context(**context_options)
         context.tracing.start(screenshots=True, snapshots=True)
         self.contexts.append(context)
         return context.new_page()
@@ -5685,8 +5685,8 @@ def set_up_profile(site, *, last: bool = True) -> None:
     store.skip("cover_letter")
 
 
-def open_page(browser, site):
-    page = browser.new_page()
+def open_page(browser, site, **context_options):
+    page = browser.new_page(**context_options)
     page.goto(f"http://127.0.0.1:{site.port}/")
     page.wait_for_selector("#survey-q", state="attached")  # the survey has loaded
     return page
@@ -5824,10 +5824,11 @@ def test_a_page_that_cant_start_says_why_and_throws_nothing(site, browser):
 # --- the Jobs tab in a browser: what the table shows and what its clicks do ---
 
 
-def jobs_page(site, browser):
-    """The page on a set-up profile, open on Jobs with the table drawn."""
+def jobs_page(site, browser, **context_options):
+    """The page on a set-up profile, open on Jobs with the table drawn (context_options go to
+    Playwright's new_context, such as has_touch for a phone)."""
     set_up_profile(site)
-    page = open_page(browser, site)
+    page = open_page(browser, site, **context_options)
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert shown_tabs(page) == ["tab-jobs"]
     return page
@@ -5898,6 +5899,33 @@ def test_alt_and_the_down_arrow_swap_the_selected_row_with_the_next(site, browse
     wait_for(lambda: stored_order(site) == swapped)
     assert row_ids(page) == swapped
     assert page.locator("#grid td.sel").count() == 1  # the cell stays selected, in its new row
+
+
+PHONE = {"has_touch": True, "is_mobile": True, "viewport": {"width": 480, "height": 800}}
+
+
+def test_a_row_moves_with_a_tap_on_its_move_buttons_on_a_touch_screen(site, browser):
+    page = jobs_page(site, browser, **PHONE)
+    ranked = row_ids(page)
+    first, second = ranked[0], ranked[1]
+    up, down = f"[aria-label='Move #{first} up']", f"[aria-label='Move #{first} down']"
+    assert page.is_visible(down) and page.is_disabled(up) and page.is_enabled(down)
+    assert page.is_disabled(f"[aria-label='Move #{ranked[-1]} down']")
+    page.tap(down)
+    swapped = [second, first, *ranked[2:]]
+    wait_for(lambda: stored_order(site) == swapped)  # saved through /api/order
+    assert row_ids(page) == swapped
+    page.tap(up)
+    wait_for(lambda: stored_order(site) == ranked)
+    assert row_ids(page) == ranked
+
+
+def test_the_move_buttons_stay_hidden_with_a_mouse(site, browser):
+    page = jobs_page(site, browser)
+    first = row_ids(page)[0]
+    assert page.locator(f"[aria-label='Move #{first} down']").count() == 1
+    assert not page.is_visible(f"[aria-label='Move #{first} down']")
+    assert page.inner_text(f"#grid tr[data-id='{first}'] td.rownum") == "1"
 
 
 def test_back_to_rank_order_forgets_the_order_after_asking(site, browser):

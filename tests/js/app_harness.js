@@ -33,7 +33,9 @@
 // {restoreRemoved: id} presses Restore on that job in the Removed jobs list. setup
 // `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
-// key: {id: {key: text}}) and `orderReset` (whether Back to rank order shows).
+// key: {id: {key: text}}), `orderReset` (whether Back to rank order shows) and `moveButtons`
+// (each row's touch move buttons: {id: {upLabel, downLabel, upDisabled, downDisabled}};
+// {click: "move-up" | "move-down", id} presses one).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
 // right-clicks that column's header (the column menu opens), {columnItem: text} presses the
 // open column menu's item with that text, {columnKey: key} presses a key in the open column
@@ -761,6 +763,23 @@ async function main() {
         .map((r) => r.dataset.company),
       storage: Object.fromEntries(store),
       called: call ? context[call[0]](...call.slice(1)) : null,
+      moveButtons: Object.fromEntries(
+        body.children
+          .filter((n) => n.dataset.id !== undefined)
+          .map((tr) => {
+            const up = tr.querySelector("button.move-up");
+            const down = tr.querySelector("button.move-down");
+            return [
+              Number(tr.dataset.id),
+              {
+                upLabel: up ? up.getAttribute("aria-label") : null,
+                downLabel: down ? down.getAttribute("aria-label") : null,
+                upDisabled: Boolean(up && up.disabled),
+                downDisabled: Boolean(down && down.disabled),
+              },
+            ];
+          }),
+      ),
     }),
   );
 }

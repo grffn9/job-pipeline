@@ -643,6 +643,36 @@ function cycleSort(key) {
   renderGrid();
 }
 
+// Up/down buttons for a touch screen (app.css shows them only on a coarse pointer): HTML5 drag
+// needs a mouse and Alt+↑/↓ needs a keyboard, so a phone or tablet has neither; reuse moveRow's
+// swap, same as Alt+↑/↓ does.
+function rowMoveButtons(job, i) {
+  const prev = state.visible[i - 1];
+  const next = state.visible[i + 1];
+  return el(
+    "div",
+    { class: "row-move" },
+    el("button", {
+      type: "button",
+      class: "move-up",
+      text: "▲",
+      "aria-label": `Move #${job.id} up`,
+      title: `Move #${job.id} up`,
+      disabled: !prev,
+      onclick: prev ? () => moveRow(job.id, prev.id, "swap") : undefined,
+    }),
+    el("button", {
+      type: "button",
+      class: "move-down",
+      text: "▼",
+      "aria-label": `Move #${job.id} down`,
+      title: `Move #${job.id} down`,
+      disabled: !next,
+      onclick: next ? () => moveRow(job.id, next.id, "swap") : undefined,
+    }),
+  );
+}
+
 function rowFor(job, i, cols) {
   const tr = el("tr", { class: job.filtered ? "dim" : undefined, "data-id": job.id });
   if (job.filtered) tr.title = `Ruled out by your preferences: ${job.filtered}`;
@@ -658,7 +688,12 @@ function rowFor(job, i, cols) {
     },
   });
   tr.append(
-    el("td", { class: "rownum sticky-0", text: String(i + 1), draggable: "true", title: MOVE_HINT }),
+    el(
+      "td",
+      { class: "rownum sticky-0", draggable: "true", title: MOVE_HINT },
+      el("span", { class: "rownum-n", text: String(i + 1) }),
+      rowMoveButtons(job, i),
+    ),
     el("td", { class: "sticky-1 center" }, box),
     el("td", { class: "sticky-2 actions" }, actionsFor(job)),
   );

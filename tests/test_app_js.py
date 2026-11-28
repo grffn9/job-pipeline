@@ -2640,3 +2640,60 @@ def test_the_jobs_toolbar_has_remove_selected_and_removed_jobs():
     assert 'id="remove-selected"' in html and 'id="removed-jobs"' in html
     page = INDEX.read_text(encoding="utf-8")
     assert 'id="removed-dialog"' in page and 'id="toast-action"' in page
+
+
+# --- touch-friendly move buttons: a phone or tablet has no mouse to drag with, and no Alt key ---
+
+
+def move_buttons(shown: dict) -> dict[int, dict]:
+    return {int(k): v for k, v in shown["moveButtons"].items()}
+
+
+def test_every_row_has_touch_move_buttons_with_accessible_names():
+    buttons = move_buttons(run_page(views(four_jobs())))
+    assert buttons[1]["upLabel"] == "Move #1 up"
+    assert buttons[1]["downLabel"] == "Move #1 down"
+    assert buttons[3]["upLabel"] == "Move #3 up"
+
+
+def test_the_top_and_bottom_rows_move_buttons_are_disabled():
+    buttons = move_buttons(run_page(views(four_jobs())))
+    assert buttons[1] == {
+        "upLabel": "Move #1 up", "downLabel": "Move #1 down",
+        "upDisabled": True, "downDisabled": False,
+    }  # fmt: skip
+    assert buttons[4] == {
+        "upLabel": "Move #4 up", "downLabel": "Move #4 down",
+        "upDisabled": False, "downDisabled": True,
+    }  # fmt: skip
+    assert buttons[2]["upDisabled"] is False
+    assert buttons[2]["downDisabled"] is False
+
+
+def test_pressing_a_rows_move_down_button_swaps_it_with_the_row_below():
+    shown = run_page(views(four_jobs()), actions=[{"click": "move-down", "id": 1}])
+    assert shown["rows"] == [2, 1, 3, 4]
+    assert orders(shown) == [[2, 1, 3, 4]]
+
+
+def test_pressing_a_rows_move_up_button_swaps_it_with_the_row_above():
+    shown = run_page(views(four_jobs()), actions=[{"click": "move-up", "id": 3}])
+    assert shown["rows"] == [1, 3, 2, 4]
+    assert orders(shown) == [[1, 3, 2, 4]]
+
+
+def test_the_disabled_move_buttons_at_either_end_do_nothing():
+    shown = run_page(
+        views(four_jobs()),
+        actions=[{"click": "move-up", "id": 1}, {"click": "move-down", "id": 4}],
+    )
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert orders(shown) == []
+
+
+def test_row_move_buttons_are_hidden_unless_the_pointer_is_coarse():
+    css = (Path(ui.__file__).parent / "ui_files" / "app.css").read_text(encoding="utf-8")
+    assert "@media (pointer: coarse)" in css
+    before, _, after = css.partition("@media (pointer: coarse)")
+    assert ".row-move {\n  display: none;\n}" in before
+    assert ".row-move {\n    display: flex;" in after
