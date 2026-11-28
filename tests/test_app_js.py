@@ -2505,7 +2505,7 @@ def test_the_company_size_column_can_be_hidden_from_its_column_menu():
         actions=[{"rightClick": "size"}, {"columnItem": "Hide Company size"}],
     )
     assert "Company size" not in shown["heads"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["size"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": ["size"]}
 
 
 # --- removing a job: the row's Remove button ---
