@@ -779,6 +779,37 @@ main {
   cursor: grab;
 }
 
+/* Touch-friendly row move buttons (app.js rowMoveButtons): HTML5 drag needs a mouse and
+   Alt+↑/↓ needs a keyboard, so a phone or tablet has neither; shown only on a coarse pointer,
+   never cluttering a mouse or trackpad. */
+.grid td.rownum .row-move {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .grid td.rownum {
+    padding: 2px;
+  }
+
+  .grid td.rownum .rownum-n {
+    display: none;
+  }
+
+  .grid td.rownum .row-move {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .grid td.rownum .row-move button {
+    width: 100%;
+    height: 18px;
+    padding: 0;
+    line-height: 1;
+    font-size: 10px;
+  }
+}
+
 .grid tbody tr.dragging td {
   opacity: 0.45;
 }
