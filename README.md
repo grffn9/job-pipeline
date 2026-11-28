@@ -222,8 +222,8 @@ what was filtered out.
 ### Browsing in a web page (job-pipeline ui)
 
 `job-pipeline ui` serves a page on this computer (`http://127.0.0.1:8737/`, `--port` or
-`APP_PORT` to change it, `--no-browser` to not open it). Every visitor signs in; on your own
-computer the development sign-in does it for you. It needs two lines in `.env`, which
+`APP_PORT` to change it, `--no-browser` to not open it). Every visitor signs in first: the page
+opens on its sign-in screen ([Signing in](#signing-in)). It needs two lines in `.env`, which
 `.env.example` already has:
 
 ```
@@ -231,10 +231,11 @@ APP_ENV=development
 DEV_AUTH_EMAIL=you@example.com
 ```
 
-That email is the account you use (see [Accounts](#accounts)). Leave `APP_HOSTNAME` and the
-other Cloudflare settings unset: they are only for [hosting it](docs/DEPLOY.md). If `ui` stops
-with "missing required Cloudflare Access configuration", one of the two lines is missing; if the
-browser opens your public hostname and times out, `APP_HOSTNAME` is set.
+That email is the server's owner, the account you use and the one that manages everyone else's
+(see [Accounts](#accounts)); the first time, choose **Create an account** with it. Leave
+`APP_HOSTNAME` and the Cloudflare settings unset: they are only for [hosting it](docs/DEPLOY.md).
+If `ui` stops with "needs OWNER_EMAIL", `DEV_AUTH_EMAIL` is missing; if the browser opens your
+public hostname and times out, `APP_HOSTNAME` is set.
 
 The page has three tabs:
 
@@ -392,8 +393,8 @@ account starts on Profile with no jobs, and its database is made by its first sc
 
 #### Accounts
 
-Hosted behind Cloudflare Access ([the deployment guide](docs/DEPLOY.md)), every allowed email is
-its own account. Each has its own folder, `profiles/<account>/` (or under
+Every email that signs in ([Signing in](#signing-in)) is its own account, whether with the
+page's own sign-in or, hosted, Cloudflare Access ([the deployment guide](docs/DEPLOY.md)). Each has its own folder, `profiles/<account>/` (or under
 `JOB_PIPELINE_PROFILES`), with its job database, prefs, survey answers and uploads, packets,
 applicant and browser profile, and run logs, and its own apply queue and scan. Nobody sees or
 changes another account's jobs, runs or packets.
@@ -409,9 +410,10 @@ the profile is set up), gives the signed-in account a zip of its own data:
 `jobs.xlsx` (its jobs, as `export` writes them), `removed-jobs.xlsx` (the jobs it removed, when
 there are any), `survey/` (its answers, uploads and company
 notes) and
-`packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS`, delete their
-folder with `job-pipeline remove-account EMAIL`: it asks you to type the email again, refuses an
-email still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s account (locally,
+`packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS` (or their sign-in
+is turned off on the Account page), delete their folder with `job-pipeline remove-account EMAIL`:
+it asks you to type the email again, refuses an email still in `ALLOWED_EMAILS` or one that can
+still sign in to the page (and removes a turned-off sign-in with the folder), and never removes `OWNER_EMAIL`'s account (locally,
 `DEV_AUTH_EMAIL`'s). Both commands take `--token NAME` instead of `EMAIL` for a Cloudflare Access
 service token's account (removing one is refused while `ALLOWED_SERVICE_TOKENS` lists it).
 
@@ -491,13 +493,38 @@ rescans, counted against its own ledger. Apply runs are billed to the key direct
 Code and don't count toward the cap. The cap is kept in the account's folder (`ai-cap.json`),
 apart from the keys, and stays when they are replaced or removed.
 
-#### Profile setup
+#### Signing in
 
-There is no account to create and no password to set: the page has no sign-in of its own. Hosted,
-Cloudflare Access signs you in before the page opens (an invited email and a one-time PIN; see
-[the deployment guide](docs/DEPLOY.md)). On your own computer the development sign-in does it,
-with `APP_ENV=development` and `DEV_AUTH_EMAIL` in `.env` (see
-[above](#browsing-in-a-web-page-job-pipeline-ui)). The email you sign in with is your account.
+The page opens on its sign-in screen. Who signs people in is `AUTH_PROVIDER` in `.env`:
+
+- `app` (the default on your own computer, `APP_ENV=development`): accounts of the page's own,
+  with an email and a password. The screen has **Sign in**, **Create an account** and **Use a
+  reset code**; a browser stays signed in for 30 days, or until **Sign out** in the profile
+  picture's menu, and signing in again opens the same account and its jobs. The owner
+  (`OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally) creates their own account first: locally with no
+  code, hosted with the one-time link the server prints at start. Anyone else needs an invite
+  code from the owner to create an account, unless `SIGN_UP=open` lets anyone who can reach the
+  server create one.
+- `cloudflare` (the default anywhere else): Cloudflare Access signs you in before the page
+  opens (an invited email and a one-time PIN; see [the deployment guide](docs/DEPLOY.md)), and
+  the page has no sign-in screen of its own. With `APP_ENV=development` and `DEV_AUTH_EMAIL`, its
+  development sign-in signs you in as that email with no screen at all, as before.
+
+**Account**, in the profile picture's menu with `app`, shows who is signed in, signs out, and
+changes your password (your other browsers are signed out then). For the owner it also has
+**People**: everyone's account, status and last sign-in, **Make an invite code** for an email,
+**Reset password** (a reset code for someone who forgot theirs), **Turn sign-in off** (signs them
+out at once, until turned back on) and **Remove sign-in**. The page sends no email: hand each
+code over yourself, as the code or as the link it comes with; each works once, for 7 days. After
+5 failed tries in 15 minutes an email waits before it may try again.
+
+From a terminal, `job-pipeline users` lists the accounts, `job-pipeline users invite EMAIL`
+makes an invite code, and `job-pipeline users reset EMAIL` a reset code, which is also how the
+owner gets back in after forgetting their own password. The accounts live in `users.db` in the
+profiles folder: passwords as salted scrypt hashes, and sessions and codes as hashes only.
+Removing a sign-in keeps the account's files; `job-pipeline remove-account EMAIL` deletes those.
+
+#### Profile setup
 
 An account with no profile yet opens on the **Profile** tab, which walks through the survey
 below. Once it is complete, the same tab shows your answers to edit.

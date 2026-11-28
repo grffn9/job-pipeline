@@ -4,7 +4,8 @@ asks a new user what they are looking for.
 
 Each signed-in account works in its own Workspace (accounts.py says where its files are): its
 jobs, survey, apply and scan runs and packets. A request only ever reaches the Workspace of the
-identity Cloudflare Access verified for it."""
+identity signed in for it: the one Cloudflare Access verified, or, on a server with its own
+sign-in (App.users, AUTH_PROVIDER=app), the account whose session cookie it carries."""
 
 from __future__ import annotations
 
@@ -30,11 +31,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 from . import (
     accounts,
@@ -56,6 +58,7 @@ from . import (
 )
 from . import onboarding as survey
 from .auth import cloudflare_access
+from .auth import users as app_users
 from .comp import Pay
 from .company_book import CompanyBook
 from .db import (
@@ -1419,7 +1422,18 @@ STATIC = {  # path -> (file in ui_files, content type)
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/onboarding.js": ("onboarding.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/signin.js": ("signin.js", "text/javascript; charset=utf-8"),
+    "/account.js": ("account.js", "text/javascript; charset=utf-8"),
 }
+# The server's own sign-in (App.users): its pages, which carry the page token as index.html does.
+SIGN_IN_PAGE, ACCOUNT_PAGE = "/signin", "/account"
+PAGES = {SIGN_IN_PAGE: "signin.html", ACCOUNT_PAGE: "account.html"}
+# What a signed-out visitor may reach: the sign-in page and what it loads, and its actions.
+PUBLIC_GETS = frozenset({SIGN_IN_PAGE, "/signin.js", "/app.css", "/api/auth/options"})
+PUBLIC_POSTS = frozenset({"/api/auth/signin", "/api/auth/signup", "/api/auth/reset"})
+SIGN_IN_FIRST = "You're signed out: sign in again."
+NO_SIGN_IN = "this server signs in with Cloudflare Access, not accounts of its own"
+OWNER_ONLY = "Only the server's owner manages accounts."
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -1577,6 +1591,10 @@ class App:
     hostname: str | None = None
     bind_host: str = HOST
     access: cloudflare_access.Verifier | None = None
+    # The server's own sign-in (AUTH_PROVIDER=app): its accounts, which then replace Cloudflare
+    # Access; None: every request carries an Access assertion instead.
+    users: app_users.UserStore | None = None
+    local_owner: bool = False  # the owner makes their account without a code (running locally)
     # Job titles for fields with no built-in list: (fields) -> {field: [titles]}.
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
@@ -1700,6 +1718,12 @@ class Handler(BaseHTTPRequestHandler):
             # 127.0.0.1 (DNS rebinding) then can't read the job list or the page's token.
             if (self.headers.get("Host") or "").strip().lower() not in self._origins():
                 raise _Refused(HTTPStatus.FORBIDDEN, "unexpected Host header")
+            path = self.path.split("?", 1)[0]
+            if self.app.users is not None:
+                if not self._signed_in(path):
+                    return
+                route(path)
+                return
             verifier = self.app.access or cloudflare_access.Verifier(cloudflare_access.settings())
             assertion = self.headers.get(cloudflare_access.HEADER)
             if not assertion and not verifier.config.bypass:
@@ -1709,9 +1733,11 @@ class Handler(BaseHTTPRequestHandler):
             except cloudflare_access.AccessError as exc:
                 logging.getLogger(__name__).warning("Cloudflare Access rejected request: %s", exc)
                 raise _Refused(HTTPStatus.FORBIDDEN, "forbidden") from None
-            route(self.path.split("?", 1)[0])
+            route(path)
         except _Refused as e:
             self._json({"error": str(e)}, e.status)
+        except app_users.SignInError as e:
+            self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
         except accounts.AccountError as e:
             self._json({"error": str(e)}, HTTPStatus.FORBIDDEN)
         except NoDatabase:  # a new account: it has no jobs to read yet
@@ -1728,7 +1754,169 @@ class Handler(BaseHTTPRequestHandler):
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
             self._json({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
+    # --- the server's own sign-in (App.users) ---
+
+    def _signed_in(self, path: str) -> bool:
+        """Set self.user from the request's session cookie. A signed-out visitor may reach only
+        the sign-in page and its actions: a page sends them there, anything else is refused 401.
+        False when the answer has been sent."""
+        self._session = self._cookie_token()
+        found = self.app.users.session(self._session)
+        if found is not None:
+            self.user = {"email": found["email"], "name": found["name"]}
+            return True
+        public = PUBLIC_GETS if self.command == "GET" else PUBLIC_POSTS
+        if path in public:
+            return True
+        if self.command == "GET" and path in ("/", ACCOUNT_PAGE):
+            # An AI provider's sign-in coming back (?ai_connect=) arrives without the
+            # SameSite=Strict cookie: the sign-in page carries its code on to the app.
+            self._redirect(SIGN_IN_PAGE + (self._ai_return() if path == "/" else ""))
+            return False
+        raise _Refused(HTTPStatus.UNAUTHORIZED, SIGN_IN_FIRST)
+
+    def _ai_return(self) -> str:
+        """The request's query when it is an AI provider's sign-in coming back (?ai_connect=),
+        to carry on to the app, which finishes it; else ""."""
+        query = self.path.partition("?")[2]
+        return f"?{query}" if AI_CONNECT_PARAM in parse_qs(query) else ""
+
+    def _cookie_token(self) -> str:
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie") or "")
+        except CookieError:
+            return ""
+        morsel = jar.get(app_users.COOKIE)
+        return morsel.value if morsel else ""
+
+    def _give_session(self, token: str) -> None:
+        """Set (or, with "", clear) the browser's session cookie on this answer: script can't
+        read it, other sites' requests don't carry it, and on the public hostname (https at
+        the Cloudflare edge) it is sent over https only."""
+        age = app_users.SESSION_SECONDS if token else 0
+        parts = [f"{app_users.COOKIE}={token}", "Path=/", "HttpOnly", "SameSite=Strict"]
+        parts.append(f"Max-Age={age}")
+        if self.app.hostname:
+            parts.append("Secure")
+        self._set_cookie = "; ".join(parts)
+
+    def _store(self) -> app_users.UserStore:
+        if self.app.users is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, NO_SIGN_IN)
+        return self.app.users
+
+    def _is_owner(self) -> bool:
+        user = self._user() or {}
+        return self.app.users is not None and user.get("email") == self.app.users.owner
+
+    def _need_owner(self) -> app_users.UserStore:
+        store = self._store()
+        if not self._is_owner():
+            raise _Refused(HTTPStatus.FORBIDDEN, OWNER_ONLY)
+        return store
+
+    def _page(self, path: str) -> None:
+        """The sign-in or Account page: the first sends a signed-in visitor to the app, and a
+        server without its own sign-in has neither."""
+        if self.app.users is None or (path == SIGN_IN_PAGE and self._user()):
+            self._redirect("/" + self._ai_return())
+            return
+        text = (resources.files("job_pipeline") / "ui_files" / PAGES[path]).read_text(
+            encoding="utf-8"
+        )
+        self._send(
+            text.replace("{{TOKEN}}", self.app.token).encode("utf-8"), "text/html; charset=utf-8"
+        )
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _me(self) -> dict:
+        provider = "app" if self.app.users is not None else "cloudflare"
+        return {
+            "user": self._user(),
+            "authenticated": True,
+            "ai": self._ws().may_use_ai(),
+            "agent": self._ws().may_run_agent(),  # may build packets (runs Claude)
+            "provider": provider,
+            "owner": self._is_owner(),
+        }
+
+    def _start_session(self, email: str, password: str) -> dict:
+        store = self._store()
+        token = store.sign_in(email, password)
+        self._give_session(token)
+        return {"user": store.session(token)}
+
+    def _auth_post(self, path: str, body) -> bool:
+        """The sign-in page's and Account page's actions; False for any other path."""
+        text = _texts(body)
+        if path == "/api/auth/signin":
+            self._json(self._start_session(text("email"), text("password")))
+        elif path == "/api/auth/signup":
+            store = self._store()
+            made = store.sign_up(
+                text("email"), text("name"), text("password"), code=text("code"),
+                owner_without_code=self.app.local_owner,
+            )  # fmt: skip
+            self._json(self._start_session(made["email"], text("password")), HTTPStatus.CREATED)
+        elif path == "/api/auth/reset":
+            self._store().reset_password(text("email"), text("code"), text("password"))
+            self._json(self._start_session(text("email"), text("password")))
+        elif path == "/api/auth/signout":
+            self._store().sign_out(self._session)
+            self._give_session("")
+            self._json({"signed_out": True})
+        elif path == "/api/auth/password":
+            store = self._store()
+            email = (self._user() or {})["email"]
+            store.change_password(email, text("current"), text("password"), keep=self._session)
+            self._json({"changed": True})
+        elif path == "/api/users/invite":
+            store = self._need_owner()
+            code = store.invite(text("email"))
+            self._json(store.listing() | {"code": code})
+        elif path == "/api/users/cancel-invite":
+            store = self._need_owner()
+            store.cancel_invite(text("email"))
+            self._json(store.listing())
+        elif path == "/api/users/reset":
+            store = self._need_owner()
+            code = store.reset_code(text("email"))
+            self._json(store.listing() | {"code": code})
+        elif path == "/api/users/disable":
+            store = self._need_owner()
+            store.set_disabled(text("email"), (body or {}).get("disabled") is True)
+            self._json(store.listing())
+        elif path == "/api/users/remove":
+            store = self._need_owner()
+            store.remove(text("email"))
+            self._json(store.listing())
+        else:
+            return False
+        return True
+
     def _get(self, path: str) -> None:
+        if path in PAGES:
+            self._page(path)
+            return
+        if path == "/api/auth/options":
+            store = self.app.users
+            if store is None:
+                self._json({"provider": "cloudflare"})
+            else:
+                self._json(
+                    {"provider": "app", "sign_up": "open" if store.open_sign_up else "invite"}
+                )
+            return
+        if path == "/api/users":
+            self._json(self._need_owner().listing())
+            return
         if path in STATIC:
             name, kind = STATIC[path]
             text = (resources.files("job_pipeline") / "ui_files" / name).read_text(encoding="utf-8")
@@ -1739,15 +1927,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in SET_UP_GETS or path.startswith((PACKET_PATH, REVIEW_PATH)):
             self._need_profile()
         if path == "/api/auth/me":
-            ws = self._ws()
-            self._json(
-                {
-                    "user": self._user(),
-                    "authenticated": True,
-                    "ai": ws.may_use_ai(),
-                    "agent": ws.may_run_agent(),
-                }
-            )
+            self._json(self._me())
         elif path == "/api/jobs":
             self._json(self._jobs())
         elif path == "/api/jobs/removed":
@@ -1862,6 +2042,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in SET_UP_POSTS:
             self._need_profile()
         body = self._body()
+        if path.startswith(("/api/auth/", "/api/users/")) and self._auth_post(path, body):
+            return
         if path == "/api/apply":
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/open":
@@ -3145,6 +3327,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
             del self._set_cookie
         self.end_headers()
+
+
+def _texts(body) -> Callable[[str], str]:
+    """A reader of a JSON object's string fields: "" for a missing or non-string one."""
+    data = body if isinstance(body, dict) else {}
+
+    def text(name: str) -> str:
+        value = data.get(name)
+        return value if isinstance(value, str) else ""
+
+    return text
 
 
 def _is_id(value) -> bool:

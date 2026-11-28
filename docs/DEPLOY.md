@@ -176,4 +176,38 @@ restart `cloudflared`.
 
 Check the lock-down with a private browser (it should show Access sign-in), an unlisted email
 (it should be refused), and `curl` to the host public IP on port 8737 (it should fail). A direct
-container request with no JWT or a forged JWT gets HTTP 403. There are no exempt routes.
+container request with no JWT or a forged JWT gets HTTP 403. There are no exempt routes
+(with `AUTH_PROVIDER=app` there are; see the last section).
+
+## Signing in with the app's own accounts instead
+
+Instead of Cloudflare Access's invited emails and one-time PINs, the page can have accounts of
+its own (`AUTH_PROVIDER=app`; see the README's Signing in section): it then opens on its own
+sign-in screen, people create an account with an email and a password (with an invite code you
+give them, unless `SIGN_UP=open`), and you manage them on the Account page's People section or
+with `job-pipeline users`. The tunnel stays as it is; only who checks the sign-in changes.
+
+1. In `.env`, set `AUTH_PROVIDER=app` and `OWNER_EMAIL` (your own email). `CF_ACCESS_*` and
+   `ALLOWED_EMAILS` are then not read. Leave `SIGN_UP` unset (invite codes only) unless anyone
+   who can reach the hostname may create an account; with `AI_ALLOWED_EMAILS=*` (the compose
+   default) those accounts would all use the server's AI, so set a list there first.
+2. In Cloudflare Zero Trust, change the Access application's policy to **Bypass** for everyone
+   (or delete the application), so Access no longer asks for a PIN in front of the page's own
+   sign-in screen. The page ignores Access assertions in this mode.
+3. Restart `app` and read its log: `docker compose logs app` prints a one-time link,
+   `Owner setup: create you@example.com's account at .../signin#invite=...`. Open it on the
+   public hostname, not the container's address, and create your account. Until you do, every
+   restart prints a new link and the old one stops working.
+4. Invite each person from **Account → People → Make an invite code** and send them the link
+   yourself; the server sends no email. **Reset password** makes a code for someone who forgot
+   theirs; if you forget your own, `docker compose exec app job-pipeline users reset
+   you@example.com` prints one.
+
+The accounts are kept in `/data/profiles/users.db` on the volume (salted scrypt password hashes;
+sessions and codes as hashes only), which the Apply agent's sandbox can't read. On the public
+hostname the session cookie is `Secure`, `HttpOnly` and `SameSite=Strict`. In this mode the
+sign-in page, `/signin.js`, `/app.css`, `/api/auth/options` and the sign-in, sign-up and
+reset actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`); every other
+route needs one, and a request with none gets 401 (a page is sent to `/signin`). To go back to
+Access, set `AUTH_PROVIDER=cloudflare`, restore the Access policy and restart: the accounts' files
+are untouched either way.
