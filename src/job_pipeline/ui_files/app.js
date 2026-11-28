@@ -100,6 +100,11 @@ async function api(path, body) {
   } catch {
     // not JSON: the status line says what happened
   }
+  if (resp.status === 401) {
+    // signed out (the session ended, or the owner turned this sign-in off): sign in again
+    location.assign("/signin");
+    throw new Error(data.error || "You're signed out.");
+  }
   if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
   return data;
 }
@@ -3147,6 +3152,23 @@ function wireMenu() {
   });
 }
 
+// On a server with accounts of its own (auth.provider "app"), the menu offers the Account page,
+// and Sign out ends this browser's session there and goes back to the sign-in page. Behind
+// Cloudflare Access, Sign out stays Access's own logout link.
+function wireSignIn(auth) {
+  if (auth.provider !== "app") return;
+  $("#menu-account").hidden = false;
+  $("#menu-sign-out").addEventListener("click", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/auth/signout", {});
+    } catch {
+      // signed out already: the sign-in page is next either way
+    }
+    location.assign("/signin");
+  });
+}
+
 // The setup survey's company pull, still adding jobs: onboarding.js hands over each snapshot
 // as {done, total, jobs} (companies checked, companies in all, jobs saved so far), or null
 // once there is no pull running. The Jobs tab says how far it has got, and an empty table
@@ -3308,6 +3330,7 @@ async function start() {
   try {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
+    wireSignIn(auth);
     wire();
     window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns, refreshScan };
     state.ai = auth.ai !== false;
