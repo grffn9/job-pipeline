@@ -908,6 +908,105 @@ def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
     assert shown["reviewAdd"]["options"] == ["letter"]
 
 
+UNREAD_BROWSER = {
+    "read": False, "materials": [], "missing": [], "rule": "", "source": "", "browser": True,
+    "message": "Couldn't read the application form from the job's board. The AI can read it "
+               "in a browser instead.",
+    "addable": RESUME_ONLY["addable"],
+}  # fmt: skip
+
+
+def test_a_form_the_board_cant_read_offers_a_browser_read():
+    shown = run_page(
+        check_views(found=UNREAD_BROWSER), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["browser"] == {
+        "shown": True, "text": "Read it in a browser", "disabled": False
+    }  # fmt: skip
+    assert "The AI can read it in a browser instead." in shown["reviewAdd"]["found"]
+
+
+def test_no_browser_read_is_offered_unless_the_server_says_so():
+    shown = run_page(check_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["browser"]["shown"] is False  # before any check
+    unread = {**UNREAD_BROWSER, "browser": False}
+    shown = run_page(
+        check_views(found=unread), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["browser"]["shown"] is False
+
+
+def browser_views(result: dict, state: str = "done", found=None) -> dict:
+    """#12's review: its board can't read the form, a browser read is queued, runs, then
+    ends; the check after it finds what the form asks (found)."""
+    before = run(3, [12], "running", what="form", job=12,
+                 step="Reading the application form in a browser")  # fmt: skip
+    after = run(3, [12], state, what="form", results={"12": result})
+    out = check_views(found=[UNREAD_BROWSER, {**FOUND, "source": "browser", "browser": True}])
+    if found is not None:
+        out["/api/review/form"] = found
+    out["/api/review/form/browser"] = {"run": before}
+    out["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    return out
+
+
+def test_reading_the_form_in_a_browser_marks_what_it_asks_once_done():
+    page = browser_views({"state": "read", "message": "Read the application form: 5 fields"})
+    actions = [{"click": "review", "id": 12}, "check-form", "read-form-in-browser"]
+    shown = run_page(page, actions=actions)
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/form/browser"]
+    assert sent == [{"id": 12}]
+    assert (
+        "The AI is reading the form in a browser: the review marks what it asks for once it's "
+        "done" in shown["text"]
+    )
+    assert shown["reviewAdd"]["browser"]["disabled"] is True  # while it reads
+    shown = run_page(page, actions=[*actions, "poll"])
+    checks = [c for c in shown["calls"] if c["path"] == "/api/review/form"]
+    assert len(checks) == 2  # checked again once the read was done
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["letter", "answers"] and add["details"] == "Address it to Dana."
+
+
+def test_a_browser_read_that_stopped_says_why_inside_the_review():
+    page = browser_views(
+        {"state": "failed", "message": "the browser agent stopped at a sign-in or account step"},
+        "failed",
+    )
+    actions = [{"click": "review", "id": 12}, "check-form", "read-form-in-browser", "poll"]
+    shown = run_page(page, actions=actions)
+    assert (
+        "Couldn't read the form in a browser: the browser agent stopped at a sign-in or "
+        "account step" in shown["text"]
+    )
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/form"]) == 1
+    assert shown["banner"] == ""
+
+
+def test_a_browser_read_that_ends_before_the_page_sees_it_run_still_says_how_it_went():
+    page = browser_views({"state": "failed", "message": "claude isn't signed in"}, "failed")
+    page["/api/runs"] = [{"runs": []}, {"runs": [page["/api/runs"][2]["runs"][0]]}]
+    shown = run_page(
+        page, actions=[{"click": "review", "id": 12}, "check-form", "read-form-in-browser"]
+    )
+    assert "Couldn't read the form in a browser: claude isn't signed in" in shown["text"]
+    assert shown["reviewAdd"]["browser"] == {
+        "shown": True, "text": "Read it in a browser", "disabled": False
+    }  # fmt: skip
+
+
+def test_a_browser_read_the_server_refuses_says_why():
+    shown = run_page(
+        check_views(found=UNREAD_BROWSER),
+        failing={"/api/review/form/browser": "This server can't read forms in a browser"},
+        actions=[{"click": "review", "id": 12}, "check-form", "read-form-in-browser"],
+    )
+    assert (
+        "Couldn't read the form in a browser: This server can't read forms in a browser"
+        in shown["text"]
+    )
+
+
 def added_views(result: dict, state: str = "done") -> dict:
     """The review of a resume-only packet: an add queued, then running, then ended."""
     before = run(2, [12], "running", what="revise", job=12, step="Writing your cover letter")
