@@ -738,6 +738,7 @@ NOTES = "notes.md"
 # The versions revisions replaced, as <n>-<file> (n counting up), for the review's undo: a
 # folder, so the review, its zip and the data export (top-level files only) leave them out.
 REVISIONS = "old-revisions"
+MAX_VERSIONS = 10  # versions kept per piece: the oldest is deleted when a newer one is kept
 ANSWERS = "answers.md"  # the drafts of the form's essay answers, with --essays
 ANSWERS_FILE = f"{WORK}/answers.json"  # where the questions run saves them, for answers.md
 QUESTIONS_FILE = f"{WORK}/questions.json"  # where a run that can ask saves its questions
@@ -1199,10 +1200,18 @@ def earlier_version(folder: Path, piece: str) -> Path | None:
 
 
 def _keep_version(folder: Path, file: str, source: Path) -> None:
-    """Move source, the version of file a revision replaced, into REVISIONS as the newest."""
+    """Move source, the version of file a revision replaced, into REVISIONS as the newest, and
+    delete file's oldest versions beyond MAX_VERSIONS (one that can't be deleted waits for the
+    next revision, which never fails for it)."""
     n = max((n for n, _ in _versions(folder)), default=0) + 1
     (folder / REVISIONS).mkdir(exist_ok=True)
     os.replace(source, folder / REVISIONS / f"{n}-{file}")
+    mine = sorted((k, p) for k, p in _versions(folder) if p.name == f"{k}-{file}")
+    for _, old in mine[: max(len(mine) - MAX_VERSIONS, 0)]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
 
 
 def _add_revisions(folder: Path, row: dict, lines: list[str]) -> None:

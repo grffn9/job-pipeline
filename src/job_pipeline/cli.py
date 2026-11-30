@@ -828,12 +828,38 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
     }
 
 
+def _undo_revision(args) -> int:
+    """`revise --undo`: apply.undo on one piece of a built packet, which needs no agent."""
+    with _open_db(args, create=False) as db:
+        try:
+            row = db.get(args.id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+    out = apply.undo(row, args.piece, applications=apply.applications_root(ROOT))
+    if out.status != "undone":
+        _print(f"  ✗ {_label(row)}: {out.message}")
+        return 1
+    _print(f"Put back the earlier {apply.REVISABLE[args.piece]} of {_label(row)}")
+    for flag in out.flags:
+        _print(f"  - {flag}")
+    return 0
+
+
 def cmd_revise(args) -> int:
     """Change one piece of a built packet (resume, cover letter or essay answers) as asked, or
     with --add write one it lacks that the application form asks for: what the page's review
-    starts."""
+    starts. With --undo, put back the version its last change replaced."""
+    if args.undo:
+        if args.add or args.request:
+            _print("--undo goes on its own: leave out --request and --add")
+            return 2
+        return _undo_revision(args)
     if not args.add and not (args.request or "").strip():
-        _print("Say what to change with --request, or write a missing piece with --add")
+        _print(
+            "Say what to change with --request, write a missing piece with --add, or put back "
+            "the last version with --undo"
+        )
         return 2
     spec = agent.parse(args.llm, args.model)
     setup = _apply_setup(args, _prefs(args), spec)
@@ -2746,6 +2772,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--add", action="store_true",
         help="write a piece the packet doesn't have yet, because the application form asks for "
         "it; for answers the packet has, draft more questions after them",
+    )  # fmt: skip
+    rv.add_argument(
+        "--undo", action="store_true",
+        help="instead, put back the version the last change replaced (one change at a time)",
     )  # fmt: skip
     rv.add_argument("--llm", default="claude", help="the agent: claude (default) or copilot")
     rv.add_argument("--model", help="model for the agent")

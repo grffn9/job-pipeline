@@ -169,6 +169,7 @@ uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one 
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
 uv run job-pipeline read-form 12               # list what job 12's form asks, read by a browser agent
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
+uv run job-pipeline revise 12 letter --undo                       # put back the version its last change replaced
 uv run job-pipeline revise 12 letter --add     # write a piece the packet lacks that the form asks for
 uv run job-pipeline revise 12 answers --add --request "Why now?"   # draft more essay questions after the answers
 
@@ -348,8 +349,9 @@ list), and the resume, cover letter and essay answers to read one at a time. Und
 AI to change it in your own words ("Lead with the agents project"): it revises that document
 alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
 does, and the review shows the new version. Each revision keeps the version it replaced in the
-packet's `old-revisions/` folder: **Undo last change** puts it back (and notes the undo in
-notes.md), one change at a time; a rebuild moves those versions aside with the last packet, and
+packet's `old-revisions/` folder (the last 10 for each piece; the oldest is deleted when an
+11th is kept): **Undo last change** puts it back (and notes the undo in notes.md), one change
+at a time, as does `job-pipeline revise <id> resume|letter|answers --undo`; a rebuild moves those versions aside with the last packet, and
 the review's zip and Download my data leave them out. If you open the application and find it
 asks for something the packet doesn't have (the build couldn't read the form, say, and wrote
 only a resume), **Found another application requirement?** in the review has the AI write it:

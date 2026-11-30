@@ -6933,12 +6933,39 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     assert href == f"/api/review/{site.ids.ready}/packet.zip"
     page.click("#review-tabs button[data-piece='letter']")
     assert "Dear Acme," in page.inner_text("#review-preview")
+    letter = site.applications / "4_Acme_AI" / "4_Acme_AI_Cover_Letter.docx"
+
+    def revising(folder):  # the revise run: keeps the letter it replaces, writes the new one
+        from test_apply_build import write_docx
+
+        from job_pipeline import progress
+
+        kept = letter.parent / apply.REVISIONS
+        kept.mkdir()
+        os.replace(letter, kept / f"1-{letter.name}")
+        write_docx(letter, ["Dear Acme,", "Warmer opening."])
+        progress.FileProgress(folder).finished(site.ids.ready, "revised", "")
+
+    site.launch.during = revising
     page.fill("#review-request", "Warmer opening")
     page.click("#review-revise")
     wait_for(lambda: site.launch.calls)
     assert site.launch.calls[-1][:4] == [
         "revise", str(site.ids.ready), "letter", "--request=Warmer opening"
     ]  # fmt: skip
+    page.wait_for_function(
+        "() => document.querySelector('#review-preview').innerText.includes('Warmer opening.')",
+        timeout=30000,  # the page polls every 2 s; slow under load
+    )
+    page.once("dialog", lambda d: d.accept())  # the confirm: the change is discarded
+    page.click("#review-undo")
+    page.wait_for_function(
+        "() => document.querySelector('#review-preview').innerText.includes('I want to [why].')",
+        timeout=30000,
+    )
+    assert "Warmer opening." not in page.inner_text("#review-preview")
+    assert "Put back your cover letter" in page.inner_text("#review-busy")
+    assert page.is_hidden("#review-undo")  # nothing earlier is left to go back to
     page.click("#review-done")
     page.wait_for_selector("#review-dialog", state="hidden")
 
