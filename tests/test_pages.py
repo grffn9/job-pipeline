@@ -1,15 +1,18 @@
 """pages: render a .docx to PDF outside the agent and count its pages.
 
 No test runs LibreOffice or Word: the exporters are fakes, and the two real ones are checked
-through the command they would run, with subprocess.run replaced.
+through the command they would run, with subprocess.run replaced. The one exception opts in
+(JOB_PIPELINE_REAL_WORD=1 on a Windows machine with Word) and opens the real Word once.
 """
 
 import base64
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 from pypdf import PdfWriter
+from test_apply_build import write_docx
 
 from job_pipeline import pages
 
@@ -409,3 +412,13 @@ def test_word_that_fails_without_timing_out_ends_nothing(tmp_path, word_run):
     with pytest.raises(pages.ExportError, match="exited with code 1"):
         pages.word(tmp_path / "doc.docx", tmp_path)
     assert len(calls) == 1
+
+
+@pytest.mark.skipif(
+    not (pages.WINDOWS and os.environ.get("JOB_PIPELINE_REAL_WORD")),
+    reason="opens the real Word: set JOB_PIPELINE_REAL_WORD=1 on Windows with Word installed",
+)
+def test_real_word_counts_the_pages_of_a_docx(tmp_path):
+    """The script as Word runs it, end to end (#249 was an error only a real Word showed)."""
+    src = write_docx(tmp_path / "doc.docx", ["One short page."])
+    assert pages.count(src, {"Word": pages.word}) == pages.Rendered(1, "Word")
