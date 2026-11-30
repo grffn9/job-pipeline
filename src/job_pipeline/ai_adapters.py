@@ -39,19 +39,29 @@ class LimitError(LLMError):
 
 
 class Reply(str):
-    """A model's text, plus what the call used: tokens in and out, and web searches."""
+    """A model's text, plus what the call used: tokens in and out, and web searches, and the
+    USD the provider says it billed (usd; None when it doesn't say, so the price table is used)."""
 
     input_tokens: int = 0
     output_tokens: int = 0
     searches: int = 0
+    usd: float | None = None
 
     @classmethod
-    def of(cls, text: str, input_tokens=0, output_tokens=0, searches=0) -> Reply:
+    def of(cls, text: str, input_tokens=0, output_tokens=0, searches=0, usd=None) -> Reply:
         reply = cls(text)
         reply.input_tokens = int(input_tokens or 0)
         reply.output_tokens = int(output_tokens or 0)
         reply.searches = int(searches or 0)
+        reply.usd = _billed(usd)
         return reply
+
+
+def _billed(value) -> float | None:
+    """A reply's reported cost in USD, or None when it isn't a usable amount."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if 0 <= value < float("inf") else None
 
 
 class Answers(dict):
@@ -91,7 +101,7 @@ def api_key(env: str, given: str = "") -> str:
 
 def run_cli(spec, prompt: str, web: bool) -> str:
     """The CLI backends job-pipeline always had, in their no-tools (or web-only) modes."""
-    backend = Backend(spec.cli, spec.model or None)
+    backend = Backend(spec.cli, spec.model or None, env=spec.login)
     try:
         return backend.run(prompt, web=web)
     except LLMError as e:
@@ -194,10 +204,15 @@ def _post(url: str, body: dict, headers: dict, what: str, timeout: float = TIMEO
 
 
 def run_openai(spec, prompt: str, web: bool) -> str:
-    """Chat completions on OpenAI or any host that speaks its API. No web search."""
-    if web:
+    """Chat completions on OpenAI or any host that speaks its API, with the backend's extra
+    body (OpenRouter's provider settings). Web search only on a backend marked web, through
+    OpenRouter's web plugin."""
+    if web and not spec.web:
         raise LLMError(f"{spec.model} has no web search here")
-    body: dict = {"model": spec.model, "messages": [{"role": "user", "content": prompt}]}
+    body: dict = {**spec.extra_body, "model": spec.model,
+                  "messages": [{"role": "user", "content": prompt}]}  # fmt: skip
+    if web:
+        body["plugins"] = [{"id": "web"}]
     if spec.effort:
         body["reasoning_effort"] = spec.effort
     reply = _post(
@@ -216,7 +231,13 @@ def run_openai(spec, prompt: str, web: bool) -> str:
     if not text.strip():
         raise LLMError(f"{spec.model} returned nothing")
     usage = reply.get("usage") or {}
-    return Reply.of(text, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+    return Reply.of(
+        text,
+        usage.get("prompt_tokens"),
+        usage.get("completion_tokens"),
+        1 if web else 0,
+        usage.get("cost"),  # OpenRouter's billed USD, web searches included
+    )
 
 
 def run_gemini(spec, prompt: str, web: bool) -> str:

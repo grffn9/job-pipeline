@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -22,7 +23,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import onboarding
-from .companies import is_job_board, load_sources, parse_checklist
+from .companies import add_item, is_job_board, load_sources, parse_checklist
 from .llm import LLMError, one_line
 from .sources import SEARCH_QUERIES, Source, registry
 
@@ -34,6 +35,8 @@ NOTE_LIMIT = 300  # characters of the agent's note kept in the comment and on th
 HINT_LIMIT = 600  # characters of an llm source's hint
 HOST_RE = re.compile(r"(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 PRIVATE_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".test")
+RETRIES = 5  # tries at a file Windows refuses while another thread opens or replaces it
+RETRY_WAIT = 0.05  # seconds before the first try again; each later one waits longer
 
 Propose = Callable[[str, str], object]  # (company, careers link) -> the agent's answer
 
@@ -136,21 +139,35 @@ def probe(entry: dict, boards: Mapping[str, Source]) -> int:
     return len(src.fetch(params, SEARCH_QUERIES[:3] if src.searchable else []))
 
 
-def _write(path: Path, text: str) -> None:
+def _retrying[T](step: Callable[[], T]) -> T:
+    """step's result, tried again briefly while it raises PermissionError: on Windows, opening a
+    file another thread is replacing, or replacing one another thread has open, is refused for
+    a moment. POSIX never refuses either. The last refusal is raised."""
+    for attempt in range(RETRIES):
+        try:
+            return step()
+        except PermissionError:
+            if attempt == RETRIES - 1:
+                raise
+            time.sleep(RETRY_WAIT * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def write_file(path: Path, text: str) -> None:
     """Replace path's text in one step, so a reader never sees half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)
-        os.replace(tmp, path)
+        _retrying(lambda: os.replace(tmp, path))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
 def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    return _retrying(lambda: path.read_text(encoding="utf-8")) if path.exists() else ""
 
 
 def _with_entry(text: str, name: str, entry: dict, note: str) -> str:
@@ -167,23 +184,7 @@ def _with_company(text: str, name: str) -> str:
     """companies.md with name under the survey's heading, unless it is listed already."""
     if any(c.name.lower() == name.lower() for c in parse_checklist(text)):
         return text
-    item = f"- [ ] {name}\n"
-    heading = f"### {SURVEY_HEADING}"
-    lines = text.splitlines(keepends=True)
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    at = next((i for i, line in enumerate(lines) if line.rstrip() == heading), None)
-    if at is None:
-        lead = [] if not lines else ["\n"] if lines[-1].strip() else []
-        start = [] if lines else ["# Companies\n", "\n"]
-        return "".join([*start, *lines, *lead, f"{heading}\n", item])
-    end = at + 1  # after the heading's last item, before the next heading
-    for i in range(at + 1, len(lines)):
-        if lines[i].lstrip().startswith("#"):
-            break
-        if lines[i].strip():
-            end = i + 1
-    return "".join([*lines[:end], item, *lines[end:]])
+    return add_item(text, name, [f"### {SURVEY_HEADING}"])
 
 
 class Finder:
@@ -207,7 +208,11 @@ class Finder:
         self.can_propose = can_propose or (lambda: True)
 
     def _on_file(self) -> dict[str, dict]:
-        return load_sources(self.sources) if self.sources.exists() else {}
+        # Read under the save lock, so no other account's save replaces the file mid-read.
+        with _SAVING:
+            if not self.sources.exists():
+                return {}
+            return _retrying(lambda: load_sources(self.sources))
 
     def __call__(self, company: str) -> dict:
         on_file = self._on_file()
@@ -252,10 +257,10 @@ class Finder:
             if not isinstance(parsed, dict):
                 raise BoardError(f"{self.sources.name} isn't a list of companies")
             if name.lower() not in {str(k).lower() for k in parsed}:  # not saved meanwhile
-                _write(self.sources, _with_entry(text, name, entry, note))
+                write_file(self.sources, _with_entry(text, name, entry, note))
             listed = _read(self.companies)
             if (updated := _with_company(listed, name)) != listed:
-                _write(self.companies, updated)
+                write_file(self.companies, updated)
 
 
 def _row(state: str, message: str, source: str | None = None) -> dict:

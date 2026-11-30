@@ -360,6 +360,7 @@ NEW_COLUMNS = V2_ONLY | {
     "culture",
     "growth",
     "mission",
+    "mission_causes",
     "balance",
     "stability",
     "entered",
@@ -1388,6 +1389,82 @@ def test_rescan_fills_a_rows_missing_mission_but_never_replaces_it(tmp_path):
         assert db.list()[0]["mission"] == 2
 
 
+def test_rescan_rerates_mission_after_the_causes_change(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        assert row["mission_causes"] == "aaa"
+        again = make("ML Engineer", mission=5, mission_causes="bbb")
+        assert db.add([again], "2026-11-27").updated == [row["id"]]
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (5, "bbb")
+
+
+def test_rescan_keeps_mission_rated_against_the_same_causes(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        again = make("ML Engineer", mission=5, mission_causes="aaa")
+        assert db.add([again], "2026-11-27").updated == []
+        assert db.get(row["id"])["mission"] == 2
+
+
+def test_rescan_rerates_a_mission_stored_before_its_causes_were_recorded(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2)], "2026-11-26")  # causes unknown
+        (row,) = db.list()
+        db.add([make("ML Engineer", mission=4, mission_causes="aaa")], "2026-11-27")
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (4, "aaa")
+
+
+def test_clearing_the_causes_leaves_stored_mission_alone(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        assert db.add([make("ML Engineer")], "2026-11-27").updated == []  # rated nothing
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (2, "aaa")
+
+
+def test_new_causes_never_replace_a_mission_corrected_by_hand(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        db.update(row["id"], mission="4")
+        db.add([make("ML Engineer", mission=1, mission_causes="bbb")], "2026-11-27")
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (4, "aaa")
+
+
+def test_new_causes_never_replace_mission_on_a_started_job(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", mission=2, mission_causes="aaa")], "2026-11-26")
+        (row,) = db.list()
+        db.update(row["id"], status="applied")
+        db.add([make("ML Engineer", mission=5, mission_causes="bbb")], "2026-11-27")
+        row = db.get(row["id"])
+        assert (row["mission"], row["mission_causes"]) == (2, "aaa")
+
+
+def test_a_v15_database_gains_the_mission_causes_column_at_its_first_write(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer", mission=3)], "2026-11-26")
+    conn = sqlite3.connect(path)  # back to version 15: before the causes were recorded
+    conn.execute("ALTER TABLE jobs DROP COLUMN mission_causes")
+    conn.execute("UPDATE schema_version SET version = 15")
+    conn.commit()
+    conn.close()
+    with JobDB(path) as db:
+        assert db.list()[0]["mission_causes"] == ""  # read before the upgrade: unknown
+        db.add([make("ML Engineer", mission=5, mission_causes="aaa")], "2026-11-27")
+        assert db.list()[0]["mission"] == 5
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "mission_causes" in columns(path)
+    assert list(tmp_path.glob("jobs-*-v15.db"))
+
+
 @pytest.mark.parametrize("typed, read", [("lots", 0), ("4", 4), (-1, 0), (9, 9)])
 def test_hand_typed_mission_reads_as_a_number(tmp_path, typed, read):
     path = tmp_path / "jobs.db"
@@ -1704,3 +1781,244 @@ def test_tracking_your_progress_is_not_a_correction(tmp_path):
         (row,) = db.list()
         db.update(row["id"], status="applied", notes="sent", submitted="2026-11-20")
         assert db.get(row["id"])["edited"] == []
+
+
+def test_unmark_edited_lets_the_next_scan_fill_and_merge_again(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        pay = Pay(120000, 150000)
+        db.add(
+            [make("ML Engineer", url="https://acme/1", pay=pay, benefits=1, location="Boston, MA")],
+            "2026-11-14",
+        )
+        (row,) = db.list()
+        db.update(row["id"], pay="", benefits="3", locations="Cambridge, MA")
+        assert db.get(row["id"])["edited"] == ["pay", "benefits", "locations"]
+        db.unmark_edited(row["id"], "pay", "locations", "clearance")  # clearance wasn't marked
+        assert db.get(row["id"])["edited"] == ["benefits"]
+        again = make(
+            "ML Engineer",
+            url="https://acme/1",
+            pay=pay,
+            benefits=2,
+            location="Austin, TX",
+        )
+        res = db.add([again], "2026-11-15")
+        assert res.updated == [row["id"]]
+        after = db.get(row["id"])
+        assert after["pay"] == pay.to_dict()
+        assert after["locations"] == ["Cambridge, MA", "Austin, TX"]
+        assert after["benefits"] == 3  # still protected
+
+
+def test_unmark_edited_validates_job_and_fields(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        with pytest.raises(JobNotFound):
+            db.unmark_edited(999, "pay")
+        with pytest.raises(DBError):
+            db.unmark_edited(row["id"])
+        for bad in ("notes", "status", "scan_date", "position"):
+            with pytest.raises(DBError, match="un-mark"):
+                db.unmark_edited(row["id"], bad)
+
+
+# --- removing a job: it stays removed, however a scan finds it again ---
+
+
+def test_a_removed_job_leaves_the_list_and_a_rescan_does_not_bring_it_back(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1"), make("AI Engineer")], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.remove(ids["ML Engineer"], "2026-11-20")
+        assert [r["title"] for r in db.list()] == ["AI Engineer"]
+        # The same posting, a repost at a new link, and a level variant: all the same role.
+        again = [
+            make("ML Engineer", url="https://acme/1"),
+            make("ML Engineer", url="https://acme/2"),
+            make("ML Engineer II", url="https://acme/3"),
+        ]
+        res = db.add(again, "2026-11-21")
+        assert (res.added, res.updated, res.removed) == (0, [], 3)
+        assert [r["title"] for r in db.list()] == ["AI Engineer"]
+        (gone,) = db.list(removed=True)
+        assert (gone["id"], gone["removed"], gone["variants"]) == (
+            ids["ML Engineer"],
+            "2026-11-20",
+            [],
+        )
+
+
+def test_a_removed_job_survives_reopening_the_database(tmp_path):
+    path = tmp_path / "jobs.db"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        db.remove(db.list()[0]["id"], "2026-11-20")
+    with JobDB(path) as again:
+        assert again.add([make("ML Engineer")], "2026-11-21").added == 0
+        assert again.list() == []
+
+
+def test_restore_puts_a_removed_job_back_as_it_was(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        (row,) = db.list()
+        db.update(row["id"], notes="maybe later")
+        db.remove(row["id"], "2026-11-20")
+        db.restore(row["id"])
+        (back,) = db.list()
+        assert back["removed"] == "" and back["notes"] == "maybe later"
+        assert db.list(removed=True) == []
+
+
+def test_remove_and_restore_need_a_job_that_is_there(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        with pytest.raises(JobNotFound, match="No job with id 9"):
+            db.remove(9, "2026-11-20")
+        with pytest.raises(JobNotFound, match="No job with id 9"):
+            db.restore(9)
+
+
+def test_removing_twice_keeps_the_first_date(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        job_id = db.list()[0]["id"]
+        db.remove(job_id, "2026-11-20")
+        db.remove(job_id, "2026-11-25")
+        assert db.get(job_id)["removed"] == "2026-11-20"
+
+
+def test_a_removed_job_gives_up_its_place_in_your_order(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("A"), make("B"), make("C")], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.set_order([ids["C"], ids["A"], ids["B"]])
+        db.remove(ids["A"], "2026-11-20")
+        assert db.get(ids["A"])["position"] == 0
+        db.restore(ids["A"])
+        assert db.get(ids["A"])["position"] == 0  # back unplaced, in rank order
+
+
+def test_adding_a_removed_job_by_hand_brings_it_back(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1")], "2026-11-14")
+        job_id = db.list()[0]["id"]
+        db.remove(job_id, "2026-11-20")
+        manual = Job("Anthropic", "ML Engineer", "https://acme/1")
+        assert db.add_manual(manual, "2026-11-21") == (job_id, True)
+        assert [r["id"] for r in db.list()] == [job_id]
+
+
+def test_remove_company_keeps_removed_jobs_so_adding_it_again_does_not_bring_them_back(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", company="Acme"), make("AI Engineer", company="Acme")], "d")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.remove(ids["ML Engineer"], "2026-11-20")
+        assert db.remove_company("Acme") == (1, 0)  # the removed job is neither deleted nor kept
+        assert db.add([make("ML Engineer", company="Acme")], "2026-11-21").added == 0
+        assert db.list() == []
+
+
+def test_several_jobs_are_removed_and_restored_together(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("A"), make("B"), make("C")], "2026-11-14")
+        ids = {r["title"]: r["id"] for r in db.list()}
+        db.remove_jobs([ids["A"], ids["C"]], "2026-11-20")
+        assert [r["title"] for r in db.list()] == ["B"]
+        assert sorted(r["title"] for r in db.list(removed=True)) == ["A", "C"]
+        db.restore_jobs([ids["A"], ids["C"]])
+        assert sorted(r["title"] for r in db.list()) == ["A", "B", "C"]
+
+
+def test_removing_or_restoring_several_with_one_missing_changes_nothing(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("A"), make("B")], "2026-11-14")
+        ids = [r["id"] for r in db.list()]
+        with pytest.raises(JobNotFound, match="No job with id 99"):
+            db.remove_jobs([ids[0], 99], "2026-11-20")
+        assert len(db.list()) == 2
+        db.remove_jobs(ids, "2026-11-20")
+        with pytest.raises(JobNotFound, match="No job with id 99"):
+            db.restore_jobs([ids[0], 99])
+        assert db.list() == []
+
+
+def test_removing_a_job_backs_up_the_database_first(tmp_path):
+    backups = tmp_path / "backups"
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+    with JobDB(tmp_path / "jobs.db", backup_dir=backups) as db:
+        db.remove(db.list()[0]["id"], "2026-11-20")
+    (copy,) = backups.iterdir()
+    with JobDB(copy) as old:
+        assert [r["title"] for r in old.list()] == ["ML Engineer"]
+
+
+# --- a scan never replaces anything on a job you have started on ---
+
+
+@pytest.mark.parametrize("started", ["ready", "applied", "interviewing", "phone screen", "packet"])
+def test_a_rescan_never_replaces_the_materials_of_a_job_you_started_on(tmp_path, started):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", materials=["Resume"])], "2026-11-14")
+        job_id = db.list()[0]["id"]
+        if started == "packet":
+            db.mark_ready(job_id, "0001-acme-ml-engineer")
+        else:
+            db.update(job_id, status=started)
+        before = db.get(job_id)
+        form = make(
+            "ML Engineer", url="https://acme/1", materials=["Resume", "Cover letter"],
+            form_read=True, essays=2,
+        )  # fmt: skip
+        assert db.add([form], "2026-11-21").updated == []
+        assert db.get(job_id) == before
+
+
+def test_a_rescan_still_reads_the_form_into_a_job_you_have_not_started(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1", materials=["Resume"])], "2026-11-14")
+        job_id = db.list()[0]["id"]
+        form = make(
+            "ML Engineer", url="https://acme/1", materials=["Resume", "Cover letter"],
+            form_read=True, essays=2,
+        )  # fmt: skip
+        db.add([form], "2026-11-21")
+        after = db.get(job_id)
+        assert (after["materials"], after["form_read"], after["essays"]) == (
+            "Resume, Cover letter", True, 2,
+        )  # fmt: skip
+
+
+def test_a_rescan_never_changes_the_status_or_packet_of_a_job_you_started_on(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([make("ML Engineer", url="https://acme/1")], "2026-11-14")
+        job_id = db.list()[0]["id"]
+        db.mark_ready(job_id, "0001-acme-ml-engineer")
+        res = db.add([make("ML Engineer", url="https://acme/1", deadline="2026-12-31")], "d")
+        assert res.added == 0
+        after = db.get(job_id)
+        assert (after["status"], after["packet"]) == ("ready", "0001-acme-ml-engineer")
+        assert len(db.list()) == 1
+
+
+def test_list_ranks_survey_titles_in_their_order_when_given(tmp_path):
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add(
+            [
+                make("Similar role", company="Alpha", category="Similar"),
+                make("Ops", company="Alpha", category="Operations Analyst"),
+                make("Fin", company="Zeta", category="Financial Analyst"),
+                make("FDE", company="Zeta", category="FDE"),
+            ],
+            "2026-11-14",
+        )
+        # no titles: the survey categories tie after the AI ones, by company
+        assert [r["title"] for r in db.list()] == ["FDE", "Similar role", "Ops", "Fin"]
+        titles = ("Financial Analyst", "Operations Analyst")
+        assert [r["title"] for r in db.list(titles=titles)] == [
+            "Fin",
+            "Ops",
+            "FDE",
+            "Similar role",
+        ]

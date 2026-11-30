@@ -4,6 +4,8 @@ questions, through two small files in the run's own folder."""
 import json
 import threading
 
+import pytest
+
 from job_pipeline import progress
 
 
@@ -174,21 +176,80 @@ def test_a_run_nobody_lends_a_slot_goes_straight_on(tmp_path):
     assert got["answers"] == ["Yes"]
 
 
-def test_a_grant_that_never_comes_lets_the_run_go_on_after_the_slot_wait(tmp_path):
-    """A server that stopped meanwhile never grants: the run goes on rather than wait forever."""
-    progress.lend(tmp_path)
-    now = [0.0]
+def answering_sleep(folder, now, step, grants=None):
+    """A sleep that answers round 1 and, while the run waits for a slot, moves the fake clock on
+    step seconds; grants(n), when given, writes the server's nth look at the run."""
+    looks = [0]
 
     def sleep(_):
-        if progress.read(tmp_path)["state"] == "waiting":
-            progress.answer(tmp_path, 1, ["Yes"])
-        else:
-            now[0] += 100  # waiting for a slot: time passes and no grant comes
+        if progress.read(folder)["state"] == "waiting":
+            progress.answer(folder, 1, ["Yes"])
+            return
+        now[0] += step
+        looks[0] += 1
+        if grants:
+            grants(looks[0])
 
-    files = progress.FileProgress(tmp_path, slot_wait=500, clock=lambda: now[0], sleep=sleep)
+    return sleep
+
+
+def test_a_slot_that_stays_queued_for_a_live_server_ends_after_the_slot_wait(tmp_path):
+    """A server that beats but never has a slot (a long queue) is waited for, up to slot_wait."""
+    progress.lend(tmp_path)
+    now = [0.0]
+    sleep = answering_sleep(tmp_path, now, 10, lambda n: progress.grant(tmp_path, 0, n))
+    files = progress.FileProgress(
+        tmp_path, slot_wait=500, beat_wait=90, clock=lambda: now[0], sleep=sleep
+    )
     assert files.ask(12, "resume", ["Q?"]) == ["Yes"]
     assert now[0] >= 500
     assert progress.read(tmp_path)["state"] == "running"
+
+
+def test_a_server_that_stops_beating_ends_the_wait_for_a_grant_within_the_beat_wait(tmp_path):
+    progress.lend(tmp_path)
+    now = [0.0]
+
+    def beats_then_stops(n):
+        if n <= 3:  # the server is there for the first 30 seconds
+            progress.grant(tmp_path, 0, n)
+
+    sleep = answering_sleep(tmp_path, now, 10, beats_then_stops)
+    files = progress.FileProgress(
+        tmp_path, slot_wait=4 * 3600, beat_wait=90, clock=lambda: now[0], sleep=sleep
+    )
+    files.step(12, "Tailoring your resume")
+    with pytest.raises(progress.ServerGone):
+        files.ask(12, "resume", ["Q?"])
+    assert 120 <= now[0] <= 140  # the last beat at 30s, plus the 90s without one
+    found = progress.read(tmp_path)
+    assert (found["state"], found["step"]) == ("running", "Tailoring your resume")
+
+
+def test_a_grant_still_ends_the_wait_when_the_server_has_stopped_beating(tmp_path):
+    progress.lend(tmp_path)
+    now = [0.0]
+    sleep = answering_sleep(
+        tmp_path, now, 10, lambda n: progress.grant(tmp_path, 1, 0) if n == 5 else None
+    )
+    files = progress.FileProgress(tmp_path, beat_wait=90, clock=lambda: now[0], sleep=sleep)
+    assert files.ask(12, "resume", ["Q?"]) == ["Yes"]
+
+
+def test_a_run_that_lost_its_server_asks_no_more_questions(tmp_path):
+    progress.lend(tmp_path)
+    now = [0.0]
+    files = progress.FileProgress(
+        tmp_path, beat_wait=90, clock=lambda: now[0], sleep=answering_sleep(tmp_path, now, 100)
+    )
+    with pytest.raises(progress.ServerGone):
+        files.ask(12, "resume", ["Q?"])
+    assert files.server_gone
+    before = now[0]
+    with pytest.raises(progress.ServerGone):
+        files.ask(14, "resume", ["Another?"])
+    assert now[0] == before  # it didn't wait again
+    assert progress.read(tmp_path)["questions"] == []
 
 
 def test_the_questions_asked_are_kept_to_a_readable_number_and_length(tmp_path):

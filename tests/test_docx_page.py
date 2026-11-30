@@ -274,11 +274,36 @@ def test_a_table_has_its_column_widths_cells_and_whether_it_has_borders(tmp_path
     [table] = blocks(docx(tmp_path, body))
     assert table["kind"] == "table"
     assert table["cols"] == [144, 288] and table["borders"] is True
-    first, second = table["rows"]
+    first, second = (row["cells"] for row in table["rows"])
     assert [c["span"] for c in first] == [1, 1] and [c["span"] for c in second] == [2]
     assert [[r["text"] for b in c["blocks"] for r in b["runs"]] for c in first] == [
         ["Skills"], ["Python", "SQL"]
     ]  # fmt: skip
+    assert table["rows"][0].keys() == {"cells"}  # no flags a row doesn't set
+
+
+def row(text, trpr=""):
+    cell = f"<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+    return f"<w:tr><w:trPr>{trpr}</w:trPr>{cell}</w:tr>"
+
+
+def test_a_table_marks_its_leading_header_rows_and_only_those(tmp_path):
+    rows = row("a", "<w:tblHeader/>") + row("b", '<w:tblHeader w:val="1"/>') + row("c")
+    rows += row("d", "<w:tblHeader/>")  # not at the top: Word doesn't repeat it
+    [table] = blocks(docx(tmp_path, f"<w:tbl>{rows}</w:tbl>"))
+    assert [r.get("header", False) for r in table["rows"]] == [True, True, False, False]
+
+
+def test_a_header_row_switched_off_is_not_a_header(tmp_path):
+    rows = row("a", '<w:tblHeader w:val="0"/>') + row("b")
+    [table] = blocks(docx(tmp_path, f"<w:tbl>{rows}</w:tbl>"))
+    assert [r.get("header", False) for r in table["rows"]] == [False, False]
+
+
+def test_a_table_marks_the_rows_that_cannot_split(tmp_path):
+    rows = row("a", "<w:cantSplit/>") + row("b") + row("c", '<w:cantSplit w:val="false"/>')
+    [table] = blocks(docx(tmp_path, f"<w:tbl>{rows}</w:tbl>"))
+    assert [r.get("cant_split", False) for r in table["rows"]] == [True, False, False]
 
 
 def test_untrusted_font_names_and_colors_are_cleaned(tmp_path):
@@ -305,3 +330,76 @@ def test_a_file_that_is_not_a_word_document_is_refused(tmp_path, content):
         path.write_bytes(content)
     with pytest.raises(ValueError):
         docx_page.read(path)
+
+
+# --- what pagination needs: keeping lines and paragraphs together, and spacing as Word does ---
+
+
+def test_keep_with_next_keep_lines_and_widow_control_come_through(tmp_path):
+    ppr = "<w:keepNext/><w:keepLines/><w:widowControl/>"
+    [p] = blocks(docx(tmp_path, para("Heading", ppr=ppr)))
+    assert (p["keep_next"], p["keep_lines"], p["widow"]) == (True, True, True)
+
+
+def test_pagination_flags_come_from_the_style_and_can_be_turned_off(tmp_path):
+    styles = (
+        '<w:style w:type="paragraph" w:styleId="H"><w:pPr><w:keepNext/><w:keepLines/>'
+        "<w:widowControl/></w:pPr></w:style>"
+    )
+    body = para("Heading", ppr='<w:pStyle w:val="H"/><w:keepLines w:val="0"/>')
+    [p] = blocks(docx(tmp_path, body, styles=styles))
+    assert (p.get("keep_next"), p.get("keep_lines"), p.get("widow")) == (True, None, True)
+
+
+def test_a_paragraph_without_pagination_flags_carries_none(tmp_path):
+    [p] = blocks(docx(tmp_path, para("Hi")))
+    assert not {"keep_next", "keep_lines", "widow", "contextual"} & p.keys()
+
+
+def test_contextual_spacing_drops_the_space_between_paragraphs_of_the_same_style(tmp_path):
+    styles = (
+        '<w:style w:type="paragraph" w:styleId="Bullet"><w:pPr><w:contextualSpacing/>'
+        '<w:spacing w:before="120" w:after="240"/></w:pPr></w:style>'
+        '<w:style w:type="paragraph" w:styleId="Body"><w:pPr>'
+        '<w:spacing w:before="120" w:after="240"/></w:pPr></w:style>'
+    )
+    bullet, body = '<w:pStyle w:val="Bullet"/>', '<w:pStyle w:val="Body"/>'
+    doc = (
+        para("a", ppr=bullet) + para("b", ppr=bullet) + para("c", ppr=bullet) + para("d", ppr=body)
+    )
+    got = blocks(docx(tmp_path, doc, styles=styles))
+    assert [(p["before"], p["after"]) for p in got] == [(6, 0), (0, 0), (0, 12), (6, 12)]
+
+
+def test_contextual_spacing_only_drops_a_paragraphs_own_space(tmp_path):
+    styles = (
+        '<w:style w:type="paragraph" w:styleId="S"><w:pPr>'
+        '<w:spacing w:before="120" w:after="240"/></w:pPr></w:style>'
+    )
+    ppr = '<w:pStyle w:val="S"/>'
+    doc = para("a", ppr=ppr) + para("b", ppr=ppr + "<w:contextualSpacing/>")
+    got = blocks(docx(tmp_path, doc, styles=styles))
+    assert [(p["before"], p["after"]) for p in got] == [(6, 12), (0, 12)]
+
+
+def test_contextual_spacing_does_not_reach_across_a_table(tmp_path):
+    ppr = "<w:contextualSpacing/>" + '<w:spacing w:before="120" w:after="240"/>'
+    table = "<w:tbl><w:tr><w:tc>" + para("cell") + "</w:tc></w:tr></w:tbl>"
+    got = blocks(docx(tmp_path, para("a", ppr=ppr) + table + para("b", ppr=ppr)))
+    assert [(b["before"], b["after"]) for b in got if b["kind"] == "p"] == [(6, 12), (6, 12)]
+
+
+def test_auto_spacing_is_fourteen_points_as_in_word(tmp_path):
+    ppr = '<w:spacing w:before="0" w:beforeAutospacing="1" w:after="60" w:afterAutospacing="1"/>'
+    [p] = blocks(docx(tmp_path, para("Hi", ppr=ppr)))
+    assert (p["before"], p["after"]) == (14, 14)
+
+
+def test_a_paragraph_split_by_a_page_break_keeps_its_spacing_at_its_ends(tmp_path):
+    body = (
+        '<w:p><w:pPr><w:spacing w:before="120" w:after="240"/></w:pPr>'
+        '<w:r><w:t>end</w:t><w:br w:type="page"/><w:t>start</w:t></w:r></w:p>'
+    )
+    first, _, second = blocks(docx(tmp_path, body))
+    assert (first["before"], first["after"]) == (6, 0)
+    assert (second["before"], second["after"]) == (0, 12)

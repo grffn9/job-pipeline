@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import types
 import urllib.error
 
@@ -53,7 +54,8 @@ def test_the_bundled_model_list_loads_and_covers_every_task_the_prompts_use():
     c = router.load_config()
     assert set(c.tasks) == {"classify", "enrich", "read_posting", "suggest_titles",
                             "suggest_companies", "draft_commute", "scan_site",
-                            "find_board", "mission"}  # fmt: skip
+                            "find_board", "mission", "stability",
+                            "company_culture"}  # fmt: skip
     assert c.max_fallbacks == 3 and c.deciders == ("decide-jev", "decide-microsoft")
     for name, task in c.tasks.items():
         able = [b for b in c.backends if name in b.skills and (b.web or not task.web)]
@@ -70,7 +72,7 @@ def test_with_no_key_and_no_cli_a_task_says_what_to_set(monkeypatch):
         Router.load().run("p", web=True, task="suggest_companies")
     message = str(e.value)
     assert "suggest_companies (it searches the web)" in message
-    assert "ANTHROPIC_API_KEY or GEMINI_API_KEY in .env" in message
+    assert "ANTHROPIC_API_KEY or GEMINI_API_KEY or OPENROUTER_API_KEY in .env" in message
     assert "OPENAI_API_KEY" not in message  # it has no web search here
     assert "claude or copilot CLI" in message
 
@@ -242,6 +244,67 @@ def test_openai_compatible_hosts_get_a_chat_completion(monkeypatch):
     assert sent[0]["headers"]["Authorization"] == "Bearer o-secret"
     with pytest.raises(llm.LLMError, match="no web search"):
         ai_adapters.run_openai(spec("openai", base_url="https://h/v1"), "p", web=True)
+
+
+def test_openrouter_searches_the_web_through_its_web_plugin_and_keeps_no_data(monkeypatch):
+    monkeypatch.setenv("T_KEY", "or-secret")
+    sent = fake_urlopen(
+        monkeypatch,
+        {
+            "choices": [{"message": {"content": "[1]"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        },
+    )
+    b = spec("openai", base_url="https://openrouter.ai/api/v1", web=True,
+             extra_body={"provider": {"data_collection": "deny"}})  # fmt: skip
+    out = ai_adapters.run_openai(b, "p", web=True)
+    assert out == "[1]" and out.searches == 1
+    assert sent[0]["body"]["plugins"] == [{"id": "web"}]
+    assert sent[0]["body"]["provider"] == {"data_collection": "deny"}
+    ai_adapters.run_openai(b, "p", web=False)
+    assert "plugins" not in sent[1]["body"]
+
+
+def test_a_reply_that_says_what_it_cost_is_billed_that(monkeypatch):
+    # OpenRouter puts what it billed in every reply's usage.cost (its usage accounting docs,
+    # 2026-11): web searches included, at whichever engine ran. That beats the price table.
+    monkeypatch.setenv("T_KEY", "or-secret")
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "cost": 0.0123}
+    fake_urlopen(monkeypatch, {"choices": [{"message": {"content": "[1]"}}], "usage": usage})
+    b = spec("openai", base_url="https://openrouter.ai/api/v1", web=True,
+             price_input=2, price_output=10, price_search=0.01)  # fmt: skip
+    out = ai_adapters.run_openai(b, "p", web=True)
+    assert out.usd == 0.0123 and b.cost(out) == 0.0123
+
+
+def test_a_reply_without_a_cost_is_priced_from_the_table(monkeypatch):
+    monkeypatch.setenv("T_KEY", "k")
+    for usage in ({}, {"cost": None}, {"cost": "lots"}, {"cost": -1}, {"cost": True}):
+        reply = {"choices": [{"message": {"content": "[1]"}}],
+                 "usage": {"prompt_tokens": 1000, "completion_tokens": 100} | usage}  # fmt: skip
+        fake_urlopen(monkeypatch, reply)
+        b = spec("openai", base_url="https://h/v1", price_input=2, price_output=10)
+        out = ai_adapters.run_openai(b, "p", web=False)
+        assert out.usd is None and b.cost(out) == pytest.approx(0.003), usage
+
+
+# OpenRouter's listed per-search price for each model's native web search (its /api/v1/models
+# pricing.web_search, read 2026-11-28): its web plugin uses the provider's own search for
+# Anthropic and Google models, not Exa's per-result price.
+OPENROUTER_SEARCH_PRICES = {
+    "anthropic/claude-sonnet-5.5": 0.01,
+    "anthropic/claude-haiku-5.5": 0.01,
+    "google/gemini-3.8-flash": 0.014,
+}
+
+
+def test_openrouter_models_are_priced_at_its_listed_web_search_price():
+    on_openrouter = {
+        b.model: b.price_search
+        for b in router.load_config().backends
+        if b.account == "openrouter" and b.adapter == "openai"
+    }
+    assert on_openrouter == OPENROUTER_SEARCH_PRICES
 
 
 def test_http_errors_say_what_happened_without_the_key(monkeypatch):
@@ -687,6 +750,74 @@ def test_on_an_accounts_own_key_only_the_api_models_it_opens_run(monkeypatch):
     assert r.ranked("suggest_companies", web=True)
 
 
+def test_an_account_on_openrouter_alone_gets_every_task_on_its_key(monkeypatch):
+    # OpenRouter connects by signing in, so it may be the only AI an account has: its models
+    # take every task, web search included, and its decision models pick between them.
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "server's")
+    r = Router.load(own={"OPENROUTER_API_KEY": "sk-or-own"})
+    assert {b.account for b in r.backends} == {"openrouter"}
+    assert all(b.key == "sk-or-own" for b in r.backends)
+    for task in r.tasks.values():
+        assert r.ranked(task.name, web=task.web), f"nothing on OpenRouter for {task.name}"
+    assert r.deciders  # the decision models run on the same key
+
+
+def test_each_connected_provider_opens_only_its_own_models(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    own = {"OPENAI_API_KEY": "sk-own", "GEMINI_API_KEY": "AIza-own", "ANTHROPIC_API_KEY": ""}
+    r = Router.load(own=own)
+    assert {b.account for b in r.backends} == {"openai-api", "gemini-api"}
+    assert r.ranked("suggest_companies", web=True)  # Gemini searches the web
+
+
+def test_a_server_with_direct_keys_prefers_them_to_the_same_model_on_openrouter(monkeypatch):
+    for var in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.setenv(var, "server's")
+    r = Router.load()
+    assert r.ranked("scan_site", web=True)[0].account == "claude-api"
+
+
+def test_an_accounts_own_claude_plan_runs_claude_code_on_its_own_login(monkeypatch):
+    # The CLI backends are signed in to the server owner's plans: on an account's own AI only
+    # the ones it signed in to itself run, each pointed at its own login.
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    login = {"CLAUDE_CONFIG_DIR": "/profiles/pat/claude-login"}
+    r = Router.load(own={}, own_logins={"claude": login})
+    assert [b.id for b in r.backends] == ["claude-cli"]
+    assert r.backends[0].login == login and "claude-login" not in repr(r.backends[0])
+    assert r.ranked("suggest_companies", web=True)
+    seen = {}
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "cli", lambda spec, prompt, web: seen.update(
+        login=spec.login) or '{"ok": true}')  # fmt: skip
+    r.run("p", task="classify")
+    assert seen["login"] == login
+
+
+def test_a_run_on_its_own_copilot_plan_routes_to_the_copilot_cli(monkeypatch):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
+    monkeypatch.setenv(llm.OWN_LOGINS_VAR, "copilot")
+    r = Router.load()
+    assert [b.id for b in r.backends] == ["copilot-cli"]
+
+
+def test_the_cli_adapter_runs_the_cli_with_the_backends_login(monkeypatch):
+    seen = {}
+
+    class FakeBackend:
+        def __init__(self, name, model=None, env=None):
+            seen.update(name=name, env=env)
+
+        def run(self, prompt, web=False):
+            return "ok"
+
+    monkeypatch.setattr(ai_adapters, "Backend", FakeBackend)
+    b = BackendSpec(id="claude-cli", adapter="cli", cli="claude", login={"CLAUDE_CONFIG_DIR": "/x"})
+    assert ai_adapters.run_cli(b, "p", web=False) == "ok"
+    assert seen == {"name": "claude", "env": {"CLAUDE_CONFIG_DIR": "/x"}}
+
+
 def test_a_run_flagged_as_on_its_own_key_routes_to_it(monkeypatch):
     monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
     monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
@@ -700,6 +831,57 @@ def test_an_own_key_router_with_an_empty_key_runs_nothing(monkeypatch):
     monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
     r = Router.load(own={"ANTHROPIC_API_KEY": ""})
     assert r.ranked("classify") == []
+
+
+OWN = {"ANTHROPIC_API_KEY": "sk-ant-own"}
+MONTH = ai_usage.Limit("month", 20)  # the model list's cap on claude-api
+
+
+def test_an_own_key_router_keeps_the_model_lists_cap_until_the_account_sets_one():
+    assert Router.load(own=OWN).limits["claude-api"] == (MONTH,)
+    assert Router.load(own=OWN, own_cap=None).limits["claude-api"] == (MONTH,)
+
+
+def test_an_own_key_router_uses_the_accounts_own_cap_instead(tmp_path):
+    r = Router.load(own=OWN, own_cap=3, ledger=tmp_path / "ai-usage.jsonl")
+    assert r.limits["claude-api"] == (ai_usage.Limit("month", 3),)
+    assert r.limits["openrouter"] == Router.load().limits["openrouter"]  # others untouched
+    b = r.backends[0]
+    assert r.blocked(b) == ""
+    r.ledger.spend(b.account, b.id, 3.5)
+    assert "$3 month budget" in r.blocked(b)
+
+
+def test_an_own_key_router_with_no_cap_has_no_limit_on_the_key(tmp_path):
+    r = Router.load(own=OWN, own_cap=math.inf, ledger=tmp_path / "ai-usage.jsonl")
+    assert r.limits["claude-api"] == ()
+    r.ledger.spend(r.backends[0].account, r.backends[0].id, 500)
+    assert r.blocked(r.backends[0]) == ""
+
+
+def test_the_servers_own_router_never_takes_an_accounts_cap():
+    assert Router.load(own_cap=3).limits["claude-api"] == (MONTH,)
+
+
+@pytest.mark.parametrize(
+    ("value", "limits"),
+    [("", (MONTH,)), ("7.5", (ai_usage.Limit("month", 7.5),)), ("none", ()),
+     ("NONE", ()), ("0", (MONTH,)), ("-4", (MONTH,)), ("lots", (MONTH,)), ("inf", (MONTH,))],
+)  # fmt: skip
+def test_a_run_on_its_own_key_takes_its_cap_from_the_environment(monkeypatch, value, limits):
+    monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-own")
+    monkeypatch.setenv(llm.OWN_CAP_VAR, value)
+    assert Router.load().limits["claude-api"] == limits
+
+
+def test_a_cap_in_the_environment_does_nothing_off_an_own_key(monkeypatch):
+    monkeypatch.setenv(llm.OWN_CAP_VAR, "none")
+    assert Router.load().limits["claude-api"] == (MONTH,)
+
+
+def test_the_model_lists_cap_on_an_own_key_is_what_the_page_shows_as_the_default():
+    assert router.own_default_cap() == 20
 
 
 def test_the_claude_api_adapter_uses_the_backends_own_key(monkeypatch):

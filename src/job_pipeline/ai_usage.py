@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 WINDOWS = {"hour": 3600, "day": 86400, "week": 7 * 86400, "month": 30 * 86400}  # rolling
@@ -34,6 +34,55 @@ class Limit:
     @property
     def seconds(self) -> int:
         return WINDOWS[self.window]
+
+
+@dataclass(frozen=True)
+class Run:
+    """One ui apply, revise or scan run from the ledger: its start, and its end once recorded."""
+
+    account: str
+    what: str  # "apply", "revise" or "scan"
+    started: float
+    ended: float | None  # None: no end recorded, so still running or the server stopped
+    code: int | None  # its exit code; None when it never got one
+    jobs: list = field(default_factory=list)
+    companies: list = field(default_factory=list)
+
+    @property
+    def unfinished(self) -> bool:
+        return self.ended is None
+
+    @property
+    def failed(self) -> bool:
+        """It ended with a non-zero exit code, or with none (it couldn't start)."""
+        return self.ended is not None and self.code != 0
+
+
+@dataclass
+class RunCounts:
+    """How many runs of each kind a set of runs holds, and the packets its apply runs built."""
+
+    apply: int = 0
+    packets: int = 0
+    revise: int = 0
+    scan: int = 0
+    failed: int = 0
+    unfinished: int = 0
+
+    @classmethod
+    def of(cls, runs: list[Run]) -> RunCounts:
+        counts = cls()
+        for run in runs:
+            if run.what == "apply":
+                counts.apply += 1
+                counts.packets += len(run.jobs)
+            elif run.what == "revise":
+                counts.revise += 1
+            elif run.what == "scan":
+                counts.scan += 1
+            counts.failed += run.failed
+            counts.unfinished += run.unfinished
+        return counts
 
 
 class Ledger:
@@ -100,6 +149,32 @@ class Ledger:
             and e.get("what") == what
             and float(e.get("t") or 0) >= since
         ]
+
+    def runs(self, since: float) -> list[Run]:
+        """The ui runs started since an epoch, oldest first, each start paired with its end."""
+        ends = {
+            (e.get("account"), e.get("what"), e.get("started")): e
+            for e in self.entries()
+            if e.get("kind") == "run" and e.get("event") == "end"
+        }
+        out = []
+        for e in self.entries():
+            t = float(e.get("t") or 0)
+            if e.get("kind") != "run" or e.get("event") != "start" or t < since:
+                continue
+            end = ends.get((e.get("account"), e.get("what"), e.get("t")))
+            out.append(
+                Run(
+                    account=str(e.get("account") or ""),
+                    what=str(e.get("what") or ""),
+                    started=t,
+                    ended=None if end is None else float(end.get("t") or 0),
+                    code=None if end is None else end.get("code"),
+                    jobs=list(e.get("jobs") or []),
+                    companies=list(e.get("companies") or []),
+                )
+            )
+        return out
 
     # --- writing
 

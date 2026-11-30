@@ -306,7 +306,7 @@ def test_a_save_that_fails_is_reported(files, monkeypatch):
     def refuse(*a, **kw):
         raise PermissionError("read-only file system")
 
-    monkeypatch.setattr(boards, "_write", refuse)
+    monkeypatch.setattr(boards, "write_file", refuse)
     result = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))("Globex")
     assert result == {
         "state": "failed", "source": None, "jobs": None,
@@ -328,6 +328,55 @@ def test_accounts_finding_at_once_never_lose_or_repeat_an_entry(files):
     assert sorted(n for n in saved if n.startswith("Company")) == sorted(set(names))
     listed = [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
     assert sorted(n for n in listed if n.startswith("Company")) == sorted(set(names))
+
+
+def test_a_read_windows_refuses_once_is_tried_again(files, monkeypatch):
+    # On Windows, opening sources.yaml while another thread replaces it raises PermissionError.
+    real, refused = boards.load_sources, []
+
+    def busy_once(path):
+        if not refused:
+            refused.append(path)
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(boards, "load_sources", busy_once)
+    agent = FakeAgent({"source": "fakeboard", "params": {"slug": "g"}})
+    assert finder(files, agent)("Fidelity")["source"] == "workday"
+    assert refused and agent.asked == []
+
+
+def test_a_read_windows_keeps_refusing_raises(files, monkeypatch):
+    calls = []
+
+    def busy(path):
+        calls.append(path)
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(boards, "load_sources", busy)
+    with pytest.raises(PermissionError):
+        finder(files, FakeAgent())("Fidelity")
+    assert len(calls) == boards.RETRIES
+
+
+def test_a_replace_windows_refuses_once_is_tried_again(tmp_path, monkeypatch):
+    real, refused = boards.os.replace, []
+
+    def busy_once(src, dst):
+        if not refused:
+            refused.append(dst)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(boards.os, "replace", busy_once)
+    target = tmp_path / "sources.yaml"
+    target.write_text("old\n", encoding="utf-8")
+    boards.write_file(target, "new\n")
+    assert refused and target.read_text(encoding="utf-8") == "new\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["sources.yaml"]  # no temp file left
 
 
 def test_the_settings_the_agent_is_told_about_are_the_readable_boards():

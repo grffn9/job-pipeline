@@ -39,14 +39,21 @@
         </button>
         <!-- Hidden until the profile is set up, like Jobs and Companies. -->
         <button type="button" role="menuitem" id="menu-data" data-tab="data" hidden>Data</button>
+        <!-- On a server with accounts of its own (app.js wireSignIn): its Account page, and
+             Sign out ends the session there instead of Cloudflare Access's. -->
+        <a role="menuitem" id="menu-account" href="/account" hidden>Account</a>
         <a role="menuitem" id="menu-sign-out" href="/cdn-cgi/access/logout">Sign out</a>
       </div>
     </div>
   </header>
 
-  <div class="banner" id="banner" role="alert" hidden>
-    <span id="banner-text"></span>
-    <button type="button" id="banner-close" aria-label="Dismiss">×</button>
+  <!-- The banner's home: showError moves it into an open dialog, which a modal keeps the page
+       behind inert, and the dialog's close puts it back here. -->
+  <div id="banner-slot">
+    <div class="banner" id="banner" role="alert" hidden>
+      <span id="banner-text"></span>
+      <button type="button" id="banner-close" aria-label="Dismiss">×</button>
+    </div>
   </div>
 
   <main>
@@ -60,18 +67,26 @@
         <div class="survey-stage" id="survey-stage">
           <p class="muted">Loading the setup questions…</p>
         </div>
-        <!-- Shown when this server can keep an account's own key (app.js loadAiKey). -->
+        <!-- Shown when this server can keep an account's own AI (app.js showAiKey): first, above
+             the questions, while the account has no AI at all, else under them. -->
         <section class="ai-key" id="ai-key" aria-labelledby="ai-key-title" hidden>
-          <h2 id="ai-key-title">Your own AI key</h2>
+          <h2 id="ai-key-title">Your AI</h2>
           <p class="muted" id="ai-key-status"></p>
-          <form class="ai-key-form" id="ai-key-form">
-            <label for="ai-key-input" class="ai-key-label">Anthropic API key</label>
-            <input type="password" id="ai-key-input" autocomplete="off" spellcheck="false"
-                   maxlength="600" placeholder="sk-ant-…">
-            <button type="submit" class="primary" id="ai-key-save">Save key</button>
-            <button type="button" id="ai-key-remove" hidden>Remove key</button>
-          </form>
+          <!-- One card per provider: sign in, paste a key, or disconnect (app.js providerCard). -->
+          <ul class="ai-providers" id="ai-providers" aria-label="AI providers"></ul>
           <p class="survey-error" id="ai-key-error" role="alert" hidden></p>
+          <!-- The monthly cap on the account's own key (app.js showAiCap). -->
+          <form class="ai-key-form" id="ai-cap-form" hidden>
+            <label for="ai-cap-input" class="ai-key-label">Monthly spending cap, per provider</label>
+            <p class="muted small ai-cap-status" id="ai-cap-status"></p>
+            <span class="ai-cap-amount">$
+              <input type="number" id="ai-cap-input" min="0.01" max="100000" step="0.01"
+                     inputmode="decimal" aria-label="Monthly cap in US dollars">
+            </span>
+            <label class="ai-cap-none"><input type="checkbox" id="ai-cap-none"> No cap</label>
+            <button type="submit" id="ai-cap-save">Save cap</button>
+          </form>
+          <p class="survey-error" id="ai-cap-error" role="alert" hidden></p>
         </section>
       </div>
     </section>
@@ -87,6 +102,11 @@
                 title="Forget the order you moved the rows into and show them best first">Back to rank order</button>
         <button type="button" id="add-job">Add job</button>
         <button type="button" id="refresh">Refresh</button>
+        <!-- Shown once the account has removed jobs, to put any back (app.js openRemoved). -->
+        <button type="button" id="removed-jobs" hidden
+                title="See the jobs you removed and put any back">Removed jobs</button>
+        <button type="button" id="remove-selected" disabled
+                title="Remove the ticked jobs: a scan won't add them again">Remove selected</button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
       </div>
       <!-- The setup survey's company pull, while it is still adding jobs (app.js showPullProgress). -->
@@ -95,9 +115,12 @@
         <span class="cell-ref" id="cell-ref">—</span>
         <span class="fx">fx</span>
         <span class="cell-value" id="cell-value"></span>
+        <button type="button" id="cell-reset" class="cell-reset" hidden>Let scans update this again</button>
       </div>
       <!-- A column header's right-click menu: hide or move it, show hidden columns (app.js openColumnMenu). -->
       <div class="column-menu" id="column-menu" role="menu" hidden></div>
+      <!-- A corrected cell's right-click menu: let scans update that field again (app.js openCellMenu). -->
+      <div class="column-menu" id="cell-menu" role="menu" hidden></div>
       <div class="grid-wrap" id="grid-wrap" tabindex="0" aria-label="Jobs table">
         <table class="grid" id="grid">
           <thead></thead>
@@ -123,6 +146,7 @@
         <button type="button" id="scan-selected">Scan checked companies</button>
         <button type="button" id="companies-refresh">Refresh</button>
       </div>
+      <div class="scan-summary small" id="scan-summary" role="status" hidden></div>
       <p class="company-help muted small">
         Untick a company to skip it in scans and hide its jobs from Jobs; tick it again to bring
         them back. Remove takes it off your list for good, with its jobs you haven't acted on.
@@ -161,8 +185,9 @@
     </section>
   </main>
 
-  <!-- A popover, so it shows over an open dialog too (app.js toast). -->
-  <div class="toast" id="toast" role="status" popover="manual" hidden></div>
+  <!-- A popover, so it shows over an open dialog too (app.js toast); its button is a removal's Undo. -->
+  <div class="toast" id="toast" role="status" popover="manual" hidden><span id="toast-text"></span><button
+       type="button" class="toast-action" id="toast-action" hidden>Undo</button></div>
   <div class="col-help-pop" id="col-help" role="dialog" aria-labelledby="col-help-title" hidden>
     <strong id="col-help-title"></strong>
     <p id="col-help-text"></p>
@@ -184,7 +209,35 @@
       </div>
     </form>
   </dialog>
+  <!-- Apply and Rebuild: which jobs, and the options for that run (app.js applyTo). -->
+  <dialog id="apply-dialog" aria-labelledby="apply-title">
+    <form id="apply-form" class="apply-form" method="dialog">
+      <h2 id="apply-title"></h2>
+      <ul class="apply-jobs" id="apply-jobs"></ul>
+      <p class="muted" id="apply-note"></p>
+      <fieldset class="apply-options">
+        <legend>For this run</legend>
+        <label class="toggle"><input type="checkbox" id="apply-optional-letters"> Write cover letters the posting marks optional</label>
+        <label class="toggle"><input type="checkbox" id="apply-essays"> Draft answers to the form's essay questions</label>
+      </fieldset>
+      <div class="dialog-actions">
+        <button type="button" id="apply-cancel">Cancel</button>
+        <button type="submit" class="primary" id="apply-go"></button>
+      </div>
+    </form>
+  </dialog>
   <!-- The questions a run's AI asks, opened from its row's Answer questions (app.js). -->
+  <!-- The jobs you removed, each with a Restore button (app.js openRemoved). -->
+  <dialog id="removed-dialog" aria-labelledby="removed-title">
+    <div class="questions">
+      <h2 id="removed-title">Removed jobs</h2>
+      <p class="muted">Scans leave these out. Restore one to put it back on your table as it was.</p>
+      <ul class="removed-list" id="removed-list"></ul>
+      <div class="dialog-actions">
+        <button type="button" class="primary" id="removed-close">Done</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="questions-dialog" aria-labelledby="questions-title">
     <form id="questions-form" class="questions" method="dialog">
       <h2 id="questions-title"></h2>
@@ -207,6 +260,7 @@
         <a id="review-link" target="_blank" rel="noopener noreferrer" hidden>Open the apply page</a>
         <button type="button" class="review-x" id="review-close" aria-label="Close the review">×</button>
       </header>
+      <p class="review-skipped" id="review-skipped" hidden></p>
       <section class="review-checks" id="review-checks-box" aria-labelledby="review-checks-title" hidden>
         <h3 id="review-checks-title">Check before you submit</h3>
         <ul id="review-checks"></ul>
@@ -219,6 +273,7 @@
           <a id="review-pdf" class="review-file" hidden>Download PDF</a>
           <p class="review-note muted" id="review-pdf-note" role="status" hidden></p>
           <button type="button" id="review-undo" class="review-undo" hidden>Undo last change</button>
+          <button type="button" id="review-remove" class="review-undo" hidden>Remove this piece</button>
           <p class="review-busy" id="review-busy" role="status" hidden></p>
           <form id="review-form" class="review-form">
             <label for="review-request" id="review-request-label">Ask the AI to change it</label>
@@ -227,8 +282,27 @@
             <p class="survey-error" id="review-error" role="alert" hidden></p>
             <button type="submit" id="review-revise">Revise with AI</button>
           </form>
+          <section class="review-add" id="review-add" aria-labelledby="review-add-title" hidden>
+            <h3 id="review-add-title">Found another application requirement?</h3>
+            <p class="review-note muted">If the application form asks for something this packet
+              doesn't have, pick it and the AI writes it for you to review here.</p>
+            <div class="review-add-check">
+              <button type="button" id="review-add-check">Check the form again</button>
+              <button type="button" id="review-add-browser" hidden>Read it in a browser</button>
+              <p class="review-note" id="review-add-found" role="status" hidden></p>
+            </div>
+            <form id="review-add-form" class="review-form">
+              <label for="review-add-piece">The form also asks for</label>
+              <select id="review-add-piece"></select>
+              <label for="review-add-details" id="review-add-details-label">What the form says about it (optional)</label>
+              <textarea id="review-add-details" rows="4" maxlength="2000"></textarea>
+              <p class="survey-error" id="review-add-error" role="alert" hidden></p>
+              <button type="submit" id="review-add-submit">Write it with AI</button>
+            </form>
+          </section>
         </aside>
       </div>
+      <p class="review-note muted" id="review-pdfs-note" role="status" hidden></p>
       <footer class="dialog-actions review-actions">
         <button type="button" id="review-done">Close</button>
         <button type="button" id="review-applied">Mark applied</button>

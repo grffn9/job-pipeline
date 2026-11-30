@@ -32,12 +32,15 @@ tasks:
   mission:
     { web: false, untrusted: false, costWeight: 1.5,
       about: "Rate how well 10 jobs' companies fit a person's causes, 1-5. Runs in bulk." }
+  stability:
+    { web: false, untrusted: false, costWeight: 1.0,
+      about: "Judge one employer's job security (size, age, layoffs) as stable or risky. Once per company per scan." }
   read_posting:
     { web: false, untrusted: true, costWeight: 0.5,
       about: "Pull the fields of one job posting a person pasted. Once per job." }
   suggest_titles:
     { web: false, untrusted: false, costWeight: 0.5,
-      about: "List common job titles for a few fields. Once per setup." }
+      about: "List common job titles for a few fields, or other ways a few titles are written. Once per setup." }
   suggest_companies:
     { web: true, untrusted: false, costWeight: 0.3,
       about: "Research about 100 real employers that fit a job seeker. Once per setup." }
@@ -47,6 +50,9 @@ tasks:
   scan_site:
     { web: true, untrusted: false, costWeight: 1.0,
       about: "Browse one company's careers site for matching jobs. Once per company per scan." }
+  company_culture:
+    { web: true, untrusted: false, costWeight: 1.0,
+      about: "Read one company's own careers and about pages for team and culture signs, 0-3. Once per company per scan." }
   find_board:
     { web: true, untrusted: false, costWeight: 0.5,
       about: "Find one company's careers site and the job board (ATS) behind it. Once per new company in setup." }
@@ -68,16 +74,19 @@ accounts:
       - { window: month, usd: 20 }
   gemini-api: { label: Gemini API (free), kind: free, limitScope: model }
   openai-api: { label: OpenAI API, kind: api }
+  # One key for Claude, GPT and Gemini, and the decision models. A ui account may connect it by
+  # signing in to OpenRouter (OAuth), so it can be all the AI an account has.
   openrouter:
-    label: OpenRouter (decision models)
+    label: OpenRouter
     kind: api
     limits:
-      - { window: month, usd: 5 }
+      - { window: month, usd: 20 }
 
 # skills: 0-10 estimates per task. A task left out means the backend can't do it.
 # web: the backend can search the web. sandboxed: it runs with no tools beyond web search.
 # price: USD per million tokens (0 for a subscription), which lowers the score by costWeight;
-# search: USD per web search. Prices count toward an account's limits.
+# search: USD per web search. Prices count toward an account's limits, unless the reply says
+# what it billed (OpenRouter's usage.cost), which counts instead.
 # bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
 # subscription quota is spent before API money, and Claude quota last.
 # effort: the reasoning effort sent to an API model; left out, the model's default.
@@ -95,6 +104,19 @@ templates:
     web: true
     sandboxed: true
     price: { input: 0, output: 0 }
+  # OpenRouter's chat completions, searching the web through its web plugin, which uses the
+  # model provider's own search for Claude and Gemini (priced per search below, as OpenRouter
+  # lists it; each reply's billed cost is what counts). No provider that keeps prompts serves these. A small negative
+  # bias: with a direct key for the same model, the direct one runs first.
+  openrouter: &openrouter
+    account: openrouter
+    adapter: openai
+    baseUrl: https://openrouter.ai/api/v1
+    apiKeyEnv: OPENROUTER_API_KEY
+    extraBody: { provider: { data_collection: deny } }
+    web: true
+    sandboxed: true
+    bias: -0.2
   openai-api: &openai-api
     account: openai-api
     adapter: openai
@@ -114,9 +136,9 @@ backends:
     sandboxed: true
     bias: 0.5
     skills:
-      { classify: 8, enrich: 8, mission: 8,
+      { classify: 8, enrich: 8, mission: 8, stability: 8,
         read_posting: 8, suggest_titles: 8, suggest_companies: 8,
-        draft_commute: 7, scan_site: 7, find_board: 7 }
+        draft_commute: 7, scan_site: 7, company_culture: 7, find_board: 7 }
   # Gemini's CLIs can't be fully sandboxed, so they never read pasted postings, and agy can't be
   # limited to web search, so they take no web tasks.
   - id: gemini-cli
@@ -128,7 +150,7 @@ backends:
     web: false
     sandboxed: false
     bias: 0.3
-    skills: { classify: 7, enrich: 7, mission: 7, suggest_titles: 7 }
+    skills: { classify: 7, enrich: 7, mission: 7, stability: 7, suggest_titles: 7 }
   - id: claude-cli
     label: Claude Code CLI
     account: claude-code
@@ -138,9 +160,9 @@ backends:
     sandboxed: true
     bias: -1.0
     skills:
-      { classify: 9, enrich: 9, mission: 9,
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
         read_posting: 9, suggest_titles: 9, suggest_companies: 9,
-        draft_commute: 8, scan_site: 9, find_board: 9 }
+        draft_commute: 8, scan_site: 9, company_culture: 9, find_board: 9 }
 
   # Claude API, at the prices on Anthropic's pricing page (2026-11); web search $10 per 1,000.
   - <<: *claude-api
@@ -149,9 +171,9 @@ backends:
     model: claude-opus-5-5
     price: { input: 4, output: 20, search: 0.01 }
     skills:
-      { classify: 9, enrich: 9, mission: 9,
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
         read_posting: 10, suggest_titles: 9, suggest_companies: 10,
-        draft_commute: 10, scan_site: 10, find_board: 10 }
+        draft_commute: 10, scan_site: 10, company_culture: 10, find_board: 10 }
   - <<: *claude-api
     id: claude-api-sonnet-5-5
     label: Claude API · Sonnet 5.5
@@ -159,9 +181,9 @@ backends:
     effort: medium
     price: { input: 2, output: 10, search: 0.01 }
     skills:
-      { classify: 9, enrich: 9, mission: 9,
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
         read_posting: 9, suggest_titles: 9, suggest_companies: 9,
-        draft_commute: 9, scan_site: 9, find_board: 9 }
+        draft_commute: 9, scan_site: 9, company_culture: 9, find_board: 9 }
   # Haiku takes the basic web search tool; the newer one needs Sonnet or Opus.
   - <<: *claude-api
     id: claude-api-haiku-5-5
@@ -171,9 +193,9 @@ backends:
     webTool: web_search_20250305
     price: { input: 0.1, output: 0.5, search: 0.01 }
     skills:
-      { classify: 7, enrich: 8, mission: 8,
+      { classify: 7, enrich: 8, mission: 8, stability: 8,
         read_posting: 8, suggest_titles: 7, suggest_companies: 6,
-        draft_commute: 6, scan_site: 6, find_board: 6 }
+        draft_commute: 6, scan_site: 6, company_culture: 6, find_board: 6 }
 
   # Gemini API free tier, with Google Search grounding for web tasks. Google may use free-tier
   # prompts to improve its products: survey answers and postings sent here are not private.
@@ -182,9 +204,9 @@ backends:
     label: Gemini API · 3.8 Flash
     model: gemini-3.8-flash
     skills:
-      { classify: 7, enrich: 7, mission: 7,
+      { classify: 7, enrich: 7, mission: 7, stability: 7,
         read_posting: 7, suggest_titles: 7, suggest_companies: 7,
-        draft_commute: 8, scan_site: 7, find_board: 7 }
+        draft_commute: 8, scan_site: 7, company_culture: 7, find_board: 7 }
 
   # OpenAI API over chat completions, which has no web search.
   - <<: *openai-api
@@ -192,13 +214,44 @@ backends:
     label: OpenAI API · GPT-6.1 Terra
     model: gpt-6.1-terra
     price: { input: 1, output: 5 }
-    skills: { classify: 8, enrich: 8, mission: 8, read_posting: 8, suggest_titles: 8 }
+    skills: { classify: 8, enrich: 8, mission: 8, stability: 8, read_posting: 8, suggest_titles: 8 }
   - <<: *openai-api
     id: openai-gpt-6-luna
     label: OpenAI API · GPT-6 Luna
     model: gpt-6-luna
     price: { input: 0.1, output: 0.5 }
-    skills: { classify: 6, enrich: 7, mission: 7, read_posting: 7, suggest_titles: 6 }
+    skills: { classify: 6, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 6 }
+
+  # Claude, Gemini and GPT through OpenRouter, at OpenRouter's prices (2026-11), skills as direct.
+  - <<: *openrouter
+    id: openrouter-claude-sonnet-5.5
+    label: OpenRouter · Claude Sonnet 5.5
+    model: anthropic/claude-sonnet-5.5
+    effort: medium
+    price: { input: 2, output: 10, search: 0.01 }
+    skills:
+      { classify: 9, enrich: 9, mission: 9, stability: 9,
+        read_posting: 9, suggest_titles: 9, suggest_companies: 9,
+        draft_commute: 9, scan_site: 9, company_culture: 9, find_board: 9 }
+  - <<: *openrouter
+    id: openrouter-claude-haiku-5.5
+    label: OpenRouter · Claude Haiku 5.5
+    model: anthropic/claude-haiku-5.5
+    effort: low
+    price: { input: 0.1, output: 0.5, search: 0.01 }
+    skills:
+      { classify: 7, enrich: 8, mission: 8, stability: 8,
+        read_posting: 8, suggest_titles: 7, suggest_companies: 6,
+        draft_commute: 6, scan_site: 6, company_culture: 6, find_board: 6 }
+  - <<: *openrouter
+    id: openrouter-gemini-3.8-flash
+    label: OpenRouter · Gemini 3.8 Flash
+    model: google/gemini-3.8-flash
+    price: { input: 0.825, output: 4.125, search: 0.014 }
+    skills:
+      { classify: 7, enrich: 7, mission: 7, stability: 7,
+        read_posting: 7, suggest_titles: 7, suggest_companies: 7,
+        draft_commute: 8, scan_site: 7, company_culture: 7, find_board: 7 }
 
   # Decision models on OpenRouter's Decisions API: they answer typed questions with
   # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they

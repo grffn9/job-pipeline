@@ -3,7 +3,9 @@
 Postings rarely say anything concrete about culture, so no phrase list can score it: the AI reads
 each description and answers on this scale. 0 means no signal (the posting says nothing about the
 team or culture, the AI was off, or its answer was unusable), so the culture rank key ranks it as
-ordinary rather than last (see rank.sort_key).
+ordinary rather than last (see rank.sort_key). A posting with no signal takes its company's score
+when the company's own careers or about pages show one (llm.company_culture, once per company
+per scan); the posting's own score always wins.
 """
 
 from __future__ import annotations
@@ -19,6 +21,15 @@ ASK = (
     'pace, inclusion backed by specifics), 2 for ordinary or mixed, 1 for warning signs ("work '
     'hard, play hard", "like a family", always on call, long hours or constant pressure), 0 '
     "if it says nothing about them (stock values or equal-opportunity text counts as nothing).\n"
+)
+
+COMPANY_ASK = (
+    "- culture: what the company's own pages show about how its teams work and its culture: 3 "
+    "for concrete good signs (a named mentorship or onboarding program, how teams work "
+    "together, a sustainable pace, inclusion backed by specifics such as programs or "
+    'numbers), 2 for ordinary or mixed, 1 for warning signs ("work hard, play hard", "like a '
+    'family", always on, long hours or constant pressure), 0 if the pages say nothing '
+    "concrete (stock values, slogans or equal-opportunity text count as nothing).\n"
 )
 
 

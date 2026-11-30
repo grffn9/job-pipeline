@@ -45,6 +45,9 @@ COMPANY_LIMIT = 200  # companies on the list, picked or not
 UPLOAD_LIMIT = 10 * 1024 * 1024  # bytes in one uploaded template
 LETTER_DRAFT = "cover_letter.docx"  # a style guide an earlier build drafted for a skipped upload
 LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a packet's resume/
+# The folder builds before #120 staged a packet's sources in, inside the survey's own folder:
+# nothing reads it any more, so a save removes it when it holds only what they wrote there.
+OLD_STAGING = "resume"
 # Why a packet can't be built from the survey: apply prints it, and the ui's Runs show it.
 NO_SOURCES = (
     "nothing to write your resume from: add your experiences in Profile (or upload a resume there)"
@@ -874,14 +877,24 @@ def titles_answered(answers: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(out.values())
 
 
-def target_for_answers(answers: Mapping[str, object]) -> Target | None:
-    """The roles a scan looks for: the survey's job titles and experience level, or None
-    before any title is answered (the scan then keeps its AI/ML roles)."""
+def target_for_answers(
+    answers: Mapping[str, object], variants: Mapping[str, object] | None = None
+) -> Target | None:
+    """The roles a scan looks for: the survey's job titles and experience level, with the
+    other ways each title is written that an AI drafted (variants, Onboarding.title_variants;
+    none: the titles alone), or None before any title is answered (the scan then keeps its
+    AI/ML roles)."""
     titles = titles_answered(answers)
     if not titles:
         return None
     level = answers.get("experience")
-    return Target(titles, level if level in LEVELS else "")
+    drafted = {str(t).lower(): vs for t, vs in (variants or {}).items() if isinstance(vs, list)}
+    written = tuple(
+        (t, vs)
+        for t in titles
+        if (vs := tuple(v for v in drafted.get(t.lower(), []) if isinstance(v, str) and v))
+    )
+    return Target(titles, level if level in LEVELS else "", written)
 
 
 # --- saving: answers.json and the uploaded templates in the onboarding folder ---
@@ -920,13 +933,50 @@ def _is_document(ext: str, data: bytes) -> bool:
     return True
 
 
+def _drop_old_staging(folder: Path) -> None:
+    """Remove the survey's OLD_STAGING folder when all it holds are the files old builds wrote
+    in it (resume.<ext>, cover_letter.<ext>, setup-answers.json): a folder holding anything
+    else, or a link, is someone's own and left alone."""
+    staging = folder / OLD_STAGING
+    if staging.is_symlink() or not staging.is_dir():
+        return
+    written = {f"{s}{ext}" for s in ("resume", "cover_letter") for ext in DOCUMENTS}
+    written.add("setup-answers.json")
+    try:
+        entries = list(staging.iterdir())
+        if not all(p.name in written and p.is_file() and not p.is_symlink() for p in entries):
+            return
+        for path in entries:
+            path.unlink()
+        staging.rmdir()
+    except OSError:  # in use, or not ours to remove: the next save tries again
+        logging.getLogger(__name__).warning("couldn't remove the old staging folder %s", staging)
+
+
+BUSY_WAIT = 5.0  # seconds a read or replace waits out a file Windows has busy elsewhere
+
+
+def _patiently[T](do: Callable[[], T]) -> T:
+    """do(), tried again for up to BUSY_WAIT seconds while Windows refuses it with a
+    PermissionError: there a file open elsewhere (another thread or process reading it) can't
+    be replaced, and a file being replaced can't be opened, but never for long."""
+    deadline = time.monotonic() + BUSY_WAIT
+    while True:
+        try:
+            return do()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 def _write_atomic(path: Path, data: bytes) -> None:
     """Write path whole or not at all: a crash mid-write never leaves half a file."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(data)
-        os.replace(tmp, path)
+        _patiently(lambda: os.replace(tmp, path))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -988,9 +1038,9 @@ class Onboarding:
     def _read(self) -> dict:
         if not self.path.exists():
             return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {},
-                    "synced": {}}  # fmt: skip
+                    "title_variants": {}, "synced": {}}  # fmt: skip
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(_patiently(lambda: self.path.read_text(encoding="utf-8")))
         except ValueError as e:
             raise OnboardingError(f"{ANSWERS_FILE} can't be read: {e}") from None
         if (
@@ -1003,12 +1053,13 @@ class Onboarding:
         if isinstance(commute, dict) and isinstance(commute.get("error"), str):
             # a draft that failed before errors were cut to file names may still name a path
             commute = commute | {"error": redact.paths(commute["error"])}
-        synced = data.get("synced")
+        synced, variants = data.get("synced"), data.get("title_variants")
         return {
             "answers": data["answers"],
             "suggested": _counted(data.get("suggested")),
             "commute": commute if isinstance(commute, dict) else None,
             "titles_suggested": titles if isinstance(titles, dict) else {},
+            "title_variants": variants if isinstance(variants, dict) else {},
             "synced": synced if isinstance(synced, dict) else {},
         }
 
@@ -1021,10 +1072,12 @@ class Onboarding:
             "suggested": data["suggested"],
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "title_variants": data["title_variants"],
             "synced": data["synced"],
         }
         text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
         _write_atomic(self.path, text.encode("utf-8"))
+        _drop_old_staging(self.folder)
 
     @staticmethod
     def _view(data: dict) -> dict:
@@ -1036,6 +1089,7 @@ class Onboarding:
             "basis": suggest_basis(data["answers"]),
             "commute": data["commute"],
             "titles_suggested": data["titles_suggested"],
+            "title_variants": data["title_variants"],
             "unused_priorities": unused_priorities(data["answers"]),
             "needs_last_name": needs_last_name(data["answers"]),
             "next": upcoming,
@@ -1043,8 +1097,7 @@ class Onboarding:
         }
 
     def _shown(self, data: dict) -> dict:
-        drafted = _letter_skipped(data["answers"]) and self._letter(data["answers"]) is not None
-        return self._view(data) | {"letter_drafted": drafted}
+        return self._view(data) | {"letter_drafted": self._draft(data["answers"]) is not None}
 
     def view(self) -> dict:
         """The survey, every answer so far, the last company suggestions, and the next step."""
@@ -1124,13 +1177,16 @@ class Onboarding:
             return self._shown(answers)
 
     def skip(self, step_id: str) -> dict:
-        """Skip an optional upload (None: write one for them), dropping any file it had."""
+        """Skip an optional upload (None: use a standard style), dropping any file it had. A
+        cover letter skipped already keeps the style drafted for it, if any: drop_letter_draft
+        is what discards that."""
         spec = step(step_id)
         if not (spec["kind"] == "file" and spec.get("optional")):
             raise SurveyError(f"{spec['label']} is needed: it can't be skipped")
         with self._lock:
             data = self._read()
-            self._drop_files(step_id)
+            draft = self._draft(data["answers"]) if step_id == "cover_letter" else None
+            self._drop_files(step_id, keep=draft.name if draft else "")
             data["answers"][step_id] = None
             self._write(data)
             return self._shown(data)
@@ -1177,6 +1233,20 @@ class Onboarding:
         with self._lock:
             data = self._read()
             data["titles_suggested"].update({f: list(t) for f, t in drafted.items()})
+            self._write(data)
+            return self._shown(data)
+
+    def title_variants(self) -> dict:
+        """The other ways of writing each survey title an AI drafted: {title: [variants]}
+        ([] for a title drafted with none, so it isn't asked again)."""
+        with self._lock:
+            return self._read()["title_variants"]
+
+    def save_title_variants(self, drafted: Mapping[str, list[str]]) -> dict:
+        """Keep AI-drafted variants of the survey's job titles (match.Target.variants)."""
+        with self._lock:
+            data = self._read()
+            data["title_variants"].update({t: list(vs) for t, vs in drafted.items()})
             self._write(data)
             return self._shown(data)
 
@@ -1235,12 +1305,31 @@ class Onboarding:
             return None
         return path if path.is_file() else None
 
+    def _draft(self, answers: dict) -> Path | None:
+        """The drafted cover letter style, when the letter was skipped and one is on disk."""
+        return self._letter(answers) if _letter_skipped(answers) else None
+
     def letter_drafted(self) -> bool:
         """Whether the person skipped the cover letter and an earlier build left a drafted one
         in its place (new builds draft none: a skipped letter uses the prompt's standard style)."""
+        return self.letter_draft() is not None
+
+    def letter_draft(self) -> Path | None:
+        """The cover letter style an earlier build drafted for a skipped letter (LETTER_DRAFT in
+        this folder, which every letter follows), or None. The ui's summary downloads it."""
         with self._lock:
-            answers = self._read()["answers"]
-            return _letter_skipped(answers) and self._letter(answers) is not None
+            return self._draft(self._read()["answers"])
+
+    def drop_letter_draft(self) -> dict:
+        """Discard the drafted cover letter style, so every letter from now on uses the prompt's
+        standard style; the view after it. Only a draft in place of a skipped letter, never an
+        upload (a .docx one is saved under the same name)."""
+        with self._lock:
+            data = self._read()
+            draft = self._draft(data["answers"])
+            if draft is not None:
+                draft.unlink(missing_ok=True)
+            return self._shown(data)
 
     def _sourced_experiences(self, answers: dict, dest: Path) -> list[dict]:
         """The saved experiences for setup-answers.json, each file copied into dest under its

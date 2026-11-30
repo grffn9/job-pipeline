@@ -46,9 +46,20 @@ class Rendered:
     by: str  # the exporter that rendered it
 
 
-def _last_line(text: str) -> str:
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    return lines[-1] if lines else ""
+def _lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _last_line(done: subprocess.CompletedProcess) -> str:
+    """LibreOffice's reason: its last stderr line (warnings come first), else stdout's."""
+    return next((lines[-1] for lines in (_lines(done.stderr), _lines(done.stdout)) if lines), "")
+
+
+def _word_message(done: subprocess.CompletedProcess) -> str:
+    """Word's reason: the script writes Word's error to stdout, and Word's COM errors run
+    over several lines that end with the file's path, so every line is kept, joined by
+    spaces. stderr (PowerShell's own output) is the fallback."""
+    return " ".join(_lines(done.stdout)) or " ".join(_lines(done.stderr))
 
 
 def _run(
@@ -56,6 +67,7 @@ def _run(
     what: str,
     env: Mapping[str, str] | None = None,
     on_timeout: Callable[[], None] | None = None,
+    reason: Callable[[subprocess.CompletedProcess], str] = _last_line,
 ) -> None:
     try:
         done = subprocess.run(
@@ -68,7 +80,7 @@ def _run(
     except OSError as e:
         raise ExportError(f"{what} couldn't start: {e}") from None
     if done.returncode != 0:
-        why = _last_line(done.stderr) or _last_line(done.stdout)
+        why = reason(done)
         raise ExportError(f"{what} exited with code {done.returncode}{why and ': ' + why}")
 
 
@@ -102,7 +114,8 @@ def libreoffice(docx: Path, out: Path) -> Path:
 # Word through COM: hidden, no dialogs, macros forced off (msoAutomationSecurityForceDisable),
 # the file opened read-only and saved as PDF (wdFormatPDF = 17), then Word quit without saving
 # (the [ref] arguments are how PowerShell passes Close's and Quit's by-reference options). An
-# error comes back as one plain line. The paths come from the environment, so the script never
+# error comes back as Word's message on stdout, which can run over several lines
+# (_word_message keeps them all). The paths come from the environment, so the script never
 # changes and no file name is ever parsed as PowerShell. The PID of the Word it started (the one
 # WINWORD process that wasn't running before; Word's Hwnd is empty while hidden) goes to a file
 # as soon as Word is up, so a timeout can end that Word and never one the person had open. Best
@@ -181,7 +194,8 @@ def word(docx: Path, out: Path) -> Path:
     }
     script = base64.b64encode(WORD_SCRIPT.encode("utf-16-le")).decode("ascii")
     _run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-          "-EncodedCommand", script], "Word", env, lambda: _end_word(pidfile))  # fmt: skip
+          "-EncodedCommand", script], "Word", env, lambda: _end_word(pidfile),
+          _word_message)  # fmt: skip
     if not pdf.is_file():
         raise ExportError("Word wrote no PDF (is it installed?)")
     return pdf

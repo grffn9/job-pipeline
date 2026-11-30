@@ -4,14 +4,14 @@ and hand it over before Submit.
 Only Greenhouse, Lever, Ashby and Workable forms, whose fields job-pipeline reads with their board
 keys (the element ids or names on the hosted form). plan() decides, from the form and the
 applicant profile, what goes into which field and what is left for the person: contact fields,
-links, the packet's resume and letter, and the work-authorization and relocation answers the
-profile states.
+links, current location and company, the packet's resume and letter, and the work-authorization
+and relocation answers the profile states.
 EEO, demographic and self-identification questions are never touched; legal and attestation
 questions, essays and everything else are left. blocker() spots a CAPTCHA or bot check, a
 sign-in or account step, or a verification code, which stop the fill: it never tries one.
 run() does the typing with Playwright (the optional "fill" extra) in a dedicated browser
-profile, then hands the browser over. Nothing here ever clicks Submit, and while it fills, any
-form submission the page would make is blocked.
+profile, one form per tab of one browser, then hands the browser over. Nothing here ever
+clicks Submit, and while it fills, any form submission the page would make is blocked.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ SUPPORTED = ("greenhouse", "lever", "ashby", "workable")
 
 # Each board's standard contact inputs, by key: (label, what to type). A read form lists the
 # ones it has, except Lever's, whose standard section form() leaves out. "link:a|b" is the
-# profile's link a, else b.
+# profile's link a, else b. A "location" is typed into an autocomplete (a "place" step).
 _STANDARD: dict[str, dict[str, tuple[str, str]]] = {
     "greenhouse": {
         "first_name": ("First name", "first_name"),
@@ -48,10 +48,13 @@ _STANDARD: dict[str, dict[str, tuple[str, str]]] = {
         "urls[GitHub]": ("GitHub", "link:github"),
         "urls[Twitter]": ("Twitter", "link:twitter"),
         "urls[Portfolio]": ("Portfolio", "link:portfolio|website"),
+        "location": ("Current location", "location"),
+        "org": ("Current company", "current_company"),
     },
     "ashby": {
         "_systemfield_name": ("Name", "full_name"),
         "_systemfield_email": ("Email", "email"),
+        "_systemfield_location": ("Location", "location"),
     },
     "workable": {
         "firstname": ("First name", "first_name"),
@@ -86,6 +89,8 @@ _AUTHORIZED_RE = re.compile(
     r"\bwork (authori[sz]ation|permit)\b"
 )
 _SPONSORSHIP_RE = re.compile(r"\bsponsor\w*")
+# Authorized "without the need for sponsorship": one answer that both of the profile's decide.
+_WITHOUT_SPONSORSHIP_RE = re.compile(r"\b(without|with no|no need (for|of))\b[^,;]*\bsponsor")
 # Willing to move for the job: "relocate", "relocating", or open/willing to "relocation".
 _RELOCATE_RE = re.compile(
     r"\brelocat(e|ing)\b|\b(willing|open|able|prepared|happy|interested)\b.*\brelocation\b"
@@ -106,6 +111,14 @@ _LINK_KINDS = (
 _OTHER_LINK = {"portfolio": "website", "website": "portfolio"}
 _PHONE_RE = re.compile(r"(mobile |cell |primary )?(phone|telephone|mobile|cell)( phone)?( number)?")
 _PREFERRED_RE = re.compile(r"preferred (first )?name\b")
+# Where the person lives now (never where they'd like to work, or would move to).
+_LOCATION_RE = re.compile(
+    r"((your|current|present) )?(location|city)( \(city\))?|city(,| and) state|"
+    r"where (are you|do you) (currently |now )?(located|based|live|reside)( now| currently)?|"
+    r"(what is )?(the|your) address (from which|where) you (plan|intend|will|would)\b.*"
+)
+_COMPANY_RE = re.compile(r"(current|present) (company|employer)( name)?")
+_PLAIN_KINDS = ("short", "long", "other")
 
 LEGAL = "legal or attestation question: yours to answer"
 NOT_STATED = "not in your profile"
@@ -116,7 +129,7 @@ YOURS = "yours to answer"
 class Step:
     key: str  # the board's field key: the element's id, name or data-ui on the form
     label: str
-    action: str  # "text" | "file" | "choice"
+    action: str  # "text" | "place" (typed into an autocomplete) | "file" | "choice"
     value: str  # the text, the file's path, or the option to pick ("Yes"/"No")
 
 
@@ -136,6 +149,10 @@ def _value(person: Applicant, what: str) -> str:
     return str(getattr(person, what) or "")
 
 
+def _action(what: str) -> str:
+    return "place" if what == "location" else "text"
+
+
 def _link_kinds(question: str) -> str:
     """The profile links a link question asks for, "" when it names none."""
     for kind, pattern in _LINK_KINDS:
@@ -146,14 +163,19 @@ def _link_kinds(question: str) -> str:
 
 def _answer(question: str, person: Applicant) -> tuple[str, str]:
     """A choice question's (option, why left): the work-authorization or willing-to-relocate
-    answer the profile states, or ("", why) for anything else."""
+    answer the profile states, or ("", why) for anything else. Authorized "without the need
+    for sponsorship" is Yes only when the person is authorized and won't need sponsorship."""
     authorized = bool(_AUTHORIZED_RE.search(question))
     sponsorship = bool(_SPONSORSHIP_RE.search(question))
     relocate = bool(_RELOCATE_RE.search(question))
-    if authorized and sponsorship:
-        return "", "two questions in one (authorization and sponsorship): yours to answer"
     if relocate and (authorized or sponsorship):
         return "", "two questions in one (relocation and work authorization): yours to answer"
+    if authorized and sponsorship:
+        if not _WITHOUT_SPONSORSHIP_RE.search(question):
+            return "", "two questions in one (authorization and sponsorship): yours to answer"
+        if person.authorized is None or person.sponsorship is None:
+            return "", f"work authorization: {NOT_STATED}"
+        return ("Yes" if person.authorized and not person.sponsorship else "No"), ""
     if relocate:
         if _RELOCATE_OTHER_RE.search(question):
             return "", f"relocation help or where you live: {YOURS}"
@@ -198,6 +220,12 @@ def _step(f: forms.Field, person: Applicant, resume: Path, letter: Path | None) 
     if f.kind == "short" and _PREFERRED_RE.match(q):
         name = person.preferred_name
         return Step(f.key, f.label, "text", name) if name else NOT_STATED
+    if f.kind in _PLAIN_KINDS and _LOCATION_RE.fullmatch(q.rstrip(" *:?")):
+        place = person.location
+        return Step(f.key, f.label, "place", place) if place else NOT_STATED
+    if f.kind in _PLAIN_KINDS and _COMPANY_RE.fullmatch(q.rstrip(" *:?")):
+        company = person.current_company
+        return Step(f.key, f.label, "text", company) if company else NOT_STATED
     return YOURS
 
 
@@ -222,7 +250,7 @@ def plan(
     if fields is None or board == "lever":  # the standard fields the form doesn't list
         for key, (label, what) in standard.items():
             if value := _value(person, what):
-                add(Step(key, label, "text", value))
+                add(Step(key, label, _action(what), value))
         if fields is None:
             add(Step(_RESUME_KEY[board], "Resume", "file", str(resume)))
     for f in fields or []:
@@ -230,8 +258,9 @@ def plan(
             continue
         if f.key in standard:
             got: Step | str = NOT_STATED
-            if value := _value(person, standard[f.key][1]):
-                got = Step(f.key, f.label, "text", value)
+            what = standard[f.key][1]
+            if value := _value(person, what):
+                got = Step(f.key, f.label, _action(what), value)
         else:
             got = _step(f, person, resume, letter)
         if isinstance(got, Step):
@@ -361,6 +390,10 @@ _NEAR_BUTTONS = """e => {
   }
   return [];
 }"""
+# A location box's suggestions: listbox options, or Lever's own location dropdown rows.
+_SUGGESTIONS = "[role=option]:visible, .dropdown-location:visible"
+_AUTOCOMPLETE = """e => e.getAttribute('role') === 'combobox'
+  || e.hasAttribute('aria-autocomplete') || e.hasAttribute('list')"""
 _UNMARK = """() => document.querySelectorAll('[data-job-pipeline-option]')
   .forEach(b => b.removeAttribute('data-job-pipeline-option'))"""
 
@@ -397,16 +430,51 @@ def _find(page: Any, key: str, kind: str = "") -> Any | None:
     return None
 
 
-def _type(page: Any, key: str, value: str) -> bool:
+def _text_box(page: Any, key: str) -> Any | None:
+    """The text input or textarea a board key names, or the first one inside it."""
     el = _find(page, key)
     if el is None:
-        return False
+        return None
     if el.evaluate("e => e.tagName") not in ("INPUT", "TEXTAREA"):
         inner = el.locator("input:not([type=hidden]):not([type=file]), textarea")
-        if not inner.count():
-            return False
-        el = inner.first
+        return inner.first if inner.count() else None
+    return el
+
+
+def _type(page: Any, key: str, value: str) -> bool:
+    el = _text_box(page, key)
+    if el is None:
+        return False
     el.fill(value, timeout=_ACTION_MS)
+    return True
+
+
+def _place(page: Any, key: str, place: str) -> bool:
+    """Type place into a location field. When suggestions show (an autocomplete), pick the
+    first that starts with it; False, the field cleared, when none does, or when an
+    autocomplete shows none. A plain text box keeps the typed text."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    el = _text_box(page, key)
+    if el is None:
+        return False
+    el.click(timeout=_ACTION_MS)
+    el.fill(place, timeout=_ACTION_MS)
+    options = page.locator(_SUGGESTIONS)
+    try:
+        options.first.wait_for(state="visible", timeout=_OPTIONS_MS)
+    except PlaywrightTimeout:
+        if not el.evaluate(_AUTOCOMPLETE):
+            return True
+        el.fill("")
+        return False
+    texts = options.all_inner_texts()
+    pick = next((i for i, text in enumerate(texts) if option_matches(text, place)), None)
+    if pick is None:
+        el.fill("")
+        el.press("Escape")
+        return False
+    options.nth(pick).click(timeout=_ACTION_MS)
     return True
 
 
@@ -494,6 +562,8 @@ def _do(page: Any, step: Step) -> bool:
         return _upload(page, step.key, step.value)
     if step.action == "choice":
         return _choose(page, step.key, step.value)
+    if step.action == "place":
+        return _place(page, step.key, step.value)
     return _type(page, step.key, step.value)
 
 
@@ -555,7 +625,7 @@ def _launch(p: Any, profile: Path, channel: str | None, headless: bool) -> Any:
     )
 
 
-def _wait_for_close(page: Any, context: Any) -> None:
+def _wait_for_close(pages: list[Any], context: Any) -> None:
     """Leave the browser to the person until they close every tab of it, or the browser (on
     macOS, closing the window leaves the browser running)."""
     try:
@@ -587,61 +657,129 @@ def _report(plan: Plan, result: Result, say: Callable[[str], None]) -> None:
             say(f"    - {' '.join(label.split())} ({why})")
     if result.stopped:
         say("  Take it from here in the browser: complete that step yourself, finish the form,")
-        say("  then Submit it yourself. Close the browser when you're done.")
+        say("  then Submit it yourself.")
     else:
-        say("  Check every field and answer what's left, then Submit it yourself. Close the")
-        say("  browser when you're done.")
+        say("  Check every field and answer what's left, then Submit it yourself.")
 
 
-def run(
+@dataclass(frozen=True)
+class Tab:
+    """One form to fill in its own tab: its url and plan, and the lines said before it (a
+    heading naming the job, then notes such as where its essay drafts are)."""
+
+    url: str
+    plan: Plan
+    heading: str = ""
+    notes: tuple[str, ...] = ()
+
+
+def _fill_page(page: Any, tab: Tab) -> Result:
+    """Load tab's form in page and carry out its plan, stopping at a blocker on the page."""
+    result = Result()
+    try:
+        page.goto(tab.url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
+    except Exception as e:  # noqa: BLE001 - offline, or the board is down: hand it over
+        result.stopped, result.loaded = f"the form didn't load: {_first_line(e)}", False
+        return result
+    _settle(page)
+    _wait_for_form(page, tab.plan)
+    result.stopped = _blocked(page)
+    if result.stopped:
+        return result
+    page.evaluate(_GUARD, True)
+    for step in tab.plan.steps:
+        try:
+            done = _do(page, step)
+        except Exception:  # noqa: BLE001 - hidden, disabled or redrawn: skip it
+            done = False
+        (result.filled if done else result.missing).append(step)
+        result.stopped = _blocked(page)
+        if result.stopped:
+            break
+    try:
+        page.evaluate(_GUARD, False)  # the person's own Submit must work
+    except Exception:  # noqa: BLE001 - the page went away: nothing to release
+        pass
+    return result
+
+
+def hold(
     url: str,
-    plan: Plan,
     *,
     profile_dir: Path,
+    until: Callable[[Any], None],
     channel: str | None = None,
     headless: bool = False,
-    say: Callable[[str], None] = print,
-    hand_over: Callable[[Any, Any], None] | None = None,
-) -> Result:
-    """Open url in a browser on profile_dir, carry out plan's steps, report, and hand the
-    browser over (by default: wait for the person to close it). A blocker on the page, before
-    or after any step, stops the fill there. FillError when no browser can start."""
+) -> None:
+    """Open url in a browser on profile_dir for the person, call until(page) while it stays
+    open, then close it, so the profile is free for the next browser (--agent-fill's agent
+    clears nothing itself: the person signs in here and its cookies stay in the profile).
+    Nothing is filled or clicked. FillError when no browser can start."""
     check()
     from playwright.sync_api import sync_playwright
 
-    result = Result()
     with sync_playwright() as p:
         context = _launch(p, profile_dir, channel, headless)
         try:
             page = context.pages[0] if context.pages else context.new_page()
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
-            except Exception as e:  # noqa: BLE001 - offline, or the board is down: hand it over
-                result.stopped, result.loaded = f"the form didn't load: {_first_line(e)}", False
-            else:
-                _settle(page)
-                _wait_for_form(page, plan)
-                result.stopped = _blocked(page)
-            if not result.stopped:
-                page.evaluate(_GUARD, True)
-                for step in plan.steps:
-                    try:
-                        done = _do(page, step)
-                    except Exception:  # noqa: BLE001 - hidden, disabled or redrawn: skip it
-                        done = False
-                    (result.filled if done else result.missing).append(step)
-                    result.stopped = _blocked(page)
-                    if result.stopped:
-                        break
-                try:
-                    page.evaluate(_GUARD, False)  # the person's own Submit must work
-                except Exception:  # noqa: BLE001 - the page went away: nothing to release
-                    pass
-            _report(plan, result, say)
-            (hand_over or _wait_for_close)(page, context)
+            except Exception:  # noqa: BLE001 - offline or slow: the person can still navigate
+                pass
+            until(page)
         finally:
             try:
                 context.close()
             except Exception:  # noqa: BLE001 - the person already closed it
                 pass
-    return result
+
+
+def run(
+    tabs: list[Tab],
+    *,
+    profile_dir: Path,
+    channel: str | None = None,
+    headless: bool = False,
+    say: Callable[[str], None] = print,
+    hand_over: Callable[[list[Any], Any], None] | None = None,
+) -> list[Result]:
+    """Open each tab's form in its own tab of one browser on profile_dir, one after another:
+    carry out its plan and report on it. A blocker on a page, before or after any step, stops
+    that tab's fill there and only that tab's. Then hand the browser over once (by default:
+    wait for the person to close it). One Result per tab, in order. FillError when no browser
+    can start."""
+    check()
+    from playwright.sync_api import sync_playwright
+
+    results: list[Result] = []
+    with sync_playwright() as p:
+        context = _launch(p, profile_dir, channel, headless)
+        try:
+            pages: list[Any] = []
+            for i, tab in enumerate(tabs):
+                if tab.heading:
+                    say(tab.heading + (f" (tab {i + 1} of {len(tabs)})" if len(tabs) > 1 else ""))
+                for note in tab.notes:
+                    say(note)
+                try:
+                    blank = context.pages[0] if not pages and context.pages else None
+                    page = blank or context.new_page()
+                except Exception as e:  # noqa: BLE001 - the person closed the browser
+                    why = f"the browser closed before this form opened: {_first_line(e)}"
+                    result = Result(stopped=why, loaded=False)
+                else:
+                    pages.append(page)
+                    result = _fill_page(page, tab)
+                results.append(result)
+                _report(tab.plan, result, say)
+            if len(tabs) > 1:
+                say("Each form is in its own tab. Close the browser when you're done.")
+            else:
+                say("Close the browser when you're done.")
+            (hand_over or _wait_for_close)(pages, context)
+        finally:
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001 - the person already closed it
+                pass
+    return results

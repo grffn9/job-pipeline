@@ -5,6 +5,10 @@
 "use strict";
 
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').getAttribute("content");
+// Pre-#196 keys: the column layout used to live in the browser's localStorage, so it didn't
+// follow the account to another computer and was shared by every account signed in from the
+// same browser. loadJobs() moves a layout found under these keys to the account once, and
+// clears them once the account has one.
 const HIDDEN_KEY = "job-pipeline.hidden-columns";
 const ORDER_KEY = "job-pipeline.column-order"; // the column keys in the order you put them
 const CUSTOM_STATUSES_KEY = "job-pipeline.custom-statuses";
@@ -14,6 +18,12 @@ const WEB_LINK = /^https?:\/\/\S+$/i;
 // int | list | choice | multi, options, placeholder}): what they track, and what a scan sourced
 // wrong or didn't pull. Status has its own picker; the server checks every value it is sent.
 const EDIT_HINT = "Double-click or press Enter to edit";
+const CORRECTED_HINT = "Corrected by you";
+// Columns that summarize other correctable fields in the database.
+const CELL_FIELDS = {
+  where: ["locations", "countries", "workplace"],
+  materials: ["materials", "essays"],
+};
 const MOVE_HINT =
   "Drag to move this row; hold Shift as you drop to swap it with that row. " +
   "Alt+↑ or Alt+↓ moves the selected row.";
@@ -26,12 +36,23 @@ const state = {
   jobs: [],
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
-  ownKey: false, // whether this server can keep the account's own AI key
+  ownKey: false, // whether this server can keep the account's own AI keys
+  agent: true, // whether its AI can build packets (runs Claude): the Apply and review buttons
+  aiBusy: false, // a key being saved or removed, or a sign-in starting
+  aiView: null, // the last /api/ai-key view, which the provider cards are drawn from
+  claudeLogin: null, // Claude Code's sign-in terminal while it is open: {state, lines, error}
+  claudeTerm: null, // that terminal's text and input on its card
+  claudeTimer: null,
+  deviceLogin: null, // a GitHub device sign-in under way: {provider, user_code, verification_uri, interval}
+  deviceTimer: null,
+  applyOptions: { optional_letters: false, essays: false }, // the server's own, ticked to start
+  applying: null, // the Apply dialog's run to start: {ids, rebuild}
   sort: null, // {key, dir: 1 | -1}; null = your order (each job's position), else rank order
   query: "",
   statusFilter: new Set(),
   showFiltered: false, // jobs your prefs rule out stay hidden unless you ask for them
-  hidden: loadHidden(),
+  hidden: new Set(), // column keys, as loaded from the account (loadJobs)
+  layoutOrder: [], // the account's saved column order (keys), as loaded from the account
   dragging: null, // the key of the column whose header is being dragged
   selected: new Set(),
   active: new Map(), // job id -> {state: "queued" | "running" | "waiting", run}: its run now
@@ -49,6 +70,8 @@ const state = {
   opened: false, // Jobs and its runs have been loaded and their polls started (openJobs)
   hasData: false, // the account has something for Download my data (the jobs view's has_data)
   hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
+  removedCount: 0, // jobs the person removed (of the companies shown), which Removed jobs lists
+  removedList: null, // the Removed jobs dialog's jobs, as /api/jobs/removed gave them, while open
   companies: [], // the Companies tab's list, as the server gives it
   canRescan: true, // whether this server can rescan one company
   companyQuery: "",
@@ -90,37 +113,56 @@ async function api(path, body) {
   } catch {
     // not JSON: the status line says what happened
   }
+  if (resp.status === 401) {
+    // signed out (the session ended, or the owner turned this sign-in off): sign in again
+    location.assign("/signin");
+    throw new Error(data.error || "You're signed out.");
+  }
   if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
   return data;
 }
 
-function loadHidden() {
-  try {
-    const list = JSON.parse(localStorage.getItem(HIDDEN_KEY) || "[]");
-    return new Set(Array.isArray(list) ? list : []);
-  } catch {
-    return new Set();
+// A layout found under the pre-#196 localStorage keys, or null if neither key is set (an
+// account with nothing to migrate).
+function localLayout() {
+  if (localStorage.getItem(HIDDEN_KEY) === null && localStorage.getItem(ORDER_KEY) === null) {
+    return null;
   }
+  const list = (key) => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key) || "null");
+      return Array.isArray(parsed) ? parsed.filter((k) => typeof k === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  return { order: list(ORDER_KEY), hidden: list(HIDDEN_KEY) };
 }
 
-function saveHidden() {
-  localStorage.setItem(HIDDEN_KEY, JSON.stringify([...state.hidden]));
+// Save the account's column order and hidden columns; [] for either resets it to the
+// server's own order. One save at a time, in the order asked, so the last change is the one
+// kept. Resolves to the saved layout, or null when it failed (shown as a toast); callers other
+// than loadJobs don't wait for it.
+let layoutSaves = Promise.resolve();
+function saveLayout(order, hidden) {
+  const save = async () => {
+    try {
+      const data = await api("/api/columns", { order, hidden });
+      return data.layout || { order, hidden };
+    } catch (e) {
+      showError(`Couldn't save your columns: ${e.message}`);
+      return null;
+    }
+  };
+  layoutSaves = layoutSaves.then(save);
+  return layoutSaves;
 }
 
-function loadOrder() {
-  try {
-    const list = JSON.parse(localStorage.getItem(ORDER_KEY) || "[]");
-    return Array.isArray(list) ? list.filter((k) => typeof k === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-// The server's columns in the order you saved: the saved columns take the places the server
-// gives them, in your order, and a column added since keeps the server's place for it.
-function orderColumns(columns) {
+// The server's columns in the saved order: the saved columns take the places the server
+// gives them, in that order, and a column added since keeps the server's place for it.
+function orderColumns(columns, order) {
   const keys = new Set(columns.map((c) => c.key));
-  const saved = loadOrder().filter((k) => keys.has(k));
+  const saved = order.filter((k) => keys.has(k));
   const placed = new Set(saved);
   const byKey = new Map(columns.map((c) => [c.key, c]));
   let next = 0;
@@ -135,7 +177,8 @@ function swapColumns(a, b) {
   const cols = [...state.columns];
   [cols[i], cols[j]] = [cols[j], cols[i]];
   state.columns = cols;
-  localStorage.setItem(ORDER_KEY, JSON.stringify(cols.map((c) => c.key)));
+  state.layoutOrder = cols.map((c) => c.key);
+  saveLayout(state.layoutOrder, [...state.hidden]);
   renderGrid();
 }
 
@@ -161,24 +204,51 @@ function statusOptions() {
   return [...new Set([...state.statuses, ...saved, ...inJobs])];
 }
 
+// A modal dialog keeps the rest of the page inert, so an error raised while one is open is drawn
+// inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
+const DIALOGS = ["#add-job-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog"];
+
 function showError(message) {
   $("#banner-text").textContent = message;
   $("#banner").hidden = false;
+  const open = DIALOGS.map((id) => $(id)).find((dialog) => dialog.hasAttribute("open"));
+  if (open) open.prepend($("#banner"));
+}
+
+function returnBanner() {
+  $("#banner-slot").append($("#banner"));
 }
 
 // The toast is a popover, so it shows in the top layer over any open dialog. Showing it again
-// puts it back on top of whatever opened since (raiseToast).
+// puts it back on top of whatever opened since (raiseToast). action ({label, run}) gives it a
+// button, a removal's Undo, and keeps it up longer so there is time to press it.
 let toastTimer;
-function toast(message) {
+let toastAction = null; // what the toast's button does, while it shows one
+function toast(message, action) {
   const box = $("#toast");
-  box.textContent = message;
+  $("#toast-text").textContent = message;
+  const button = $("#toast-action");
+  toastAction = action ? action.run : null;
+  button.hidden = !action;
+  if (action) button.textContent = action.label;
   box.hidden = false;
   raiseToast();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    box.hidden = true;
-    if (typeof box.hidePopover === "function") box.hidePopover();
-  }, 4000);
+  toastTimer = setTimeout(hideToast, action ? 10000 : 4000);
+}
+
+function hideToast() {
+  const box = $("#toast");
+  box.hidden = true;
+  toastAction = null;
+  if (typeof box.hidePopover === "function") box.hidePopover();
+}
+
+function pressToast() {
+  const run = toastAction;
+  clearTimeout(toastTimer);
+  hideToast();
+  if (run) run();
 }
 
 function raiseToast() {
@@ -234,6 +304,7 @@ function sortValue(job, key) {
   if (key === "culture") return job.culture_sort ?? null; // the score; the cell shows its label
   if (key === "stability") return job.stability_sort ?? null; // stable first; blank sorts last
   if (key === "title_fit") return job.title_fit_sort ?? null; // your title order, not A to Z
+  if (key === "size") return job.size_sort ?? null; // your company types order; unknown last
   if (NUMERIC.has(key)) return job[key] ?? null;
   const text = display(job, key);
   return text === "" ? null : text.toLowerCase();
@@ -381,7 +452,7 @@ function endDrag() {
 }
 
 function canSelect(job) {
-  return state.ai && job.can_apply && !state.active.has(job.id);
+  return state.agent && job.can_apply && !state.active.has(job.id);
 }
 
 // --- the Jobs tab ---
@@ -472,13 +543,15 @@ function keepEditor(open, [start, end]) {
   }
 }
 
+// Every row can be ticked: Apply to selected builds the ticked jobs that can be built, and
+// Remove selected removes them all.
 function selectAllBox() {
-  const selectable = state.visible.filter(canSelect);
+  const selectable = state.visible;
   const box = el("input", {
     type: "checkbox",
     id: "select-all",
-    "aria-label": "Select every new job shown",
-    title: "Select every new job shown",
+    "aria-label": "Select every job shown",
+    title: "Select every job shown",
     disabled: selectable.length === 0,
     checked: selectable.length > 0 && selectable.every((j) => state.selected.has(j.id)),
     onchange: (e) => {
@@ -508,6 +581,11 @@ function headerCell(col) {
       "data-key": col.key,
       draggable: "true",
       oncontextmenu: (e) => openColumnMenu(col.key, e),
+      // Chromium on macOS sends no contextmenu for these keys, so open the menu here; on
+      // the platforms that would, preventing the keydown stops that second open.
+      onkeydown: (e) => {
+        if (isMenuKey(e)) openColumnMenu(col.key, e);
+      },
       ondragstart: (e) => {
         state.dragging = col.key;
         th.classList.add("dragging");
@@ -594,6 +672,36 @@ function cycleSort(key) {
   renderGrid();
 }
 
+// Up/down buttons for a touch screen (app.css shows them only on a coarse pointer): HTML5 drag
+// needs a mouse and Alt+↑/↓ needs a keyboard, so a phone or tablet has neither; reuse moveRow's
+// swap, same as Alt+↑/↓ does.
+function rowMoveButtons(job, i) {
+  const prev = state.visible[i - 1];
+  const next = state.visible[i + 1];
+  return el(
+    "div",
+    { class: "row-move" },
+    el("button", {
+      type: "button",
+      class: "move-up",
+      text: "▲",
+      "aria-label": `Move #${job.id} up`,
+      title: `Move #${job.id} up`,
+      disabled: !prev,
+      onclick: prev ? () => moveRow(job.id, prev.id, "swap") : undefined,
+    }),
+    el("button", {
+      type: "button",
+      class: "move-down",
+      text: "▼",
+      "aria-label": `Move #${job.id} down`,
+      title: `Move #${job.id} down`,
+      disabled: !next,
+      onclick: next ? () => moveRow(job.id, next.id, "swap") : undefined,
+    }),
+  );
+}
+
 function rowFor(job, i, cols) {
   const tr = el("tr", { class: job.filtered ? "dim" : undefined, "data-id": job.id });
   if (job.filtered) tr.title = `Ruled out by your preferences: ${job.filtered}`;
@@ -601,7 +709,6 @@ function rowFor(job, i, cols) {
     type: "checkbox",
     "data-id": job.id,
     "aria-label": `Select #${job.id}`,
-    disabled: !canSelect(job),
     checked: state.selected.has(job.id),
     onchange: (e) => {
       if (e.target.checked) state.selected.add(job.id);
@@ -610,7 +717,12 @@ function rowFor(job, i, cols) {
     },
   });
   tr.append(
-    el("td", { class: "rownum sticky-0", text: String(i + 1), draggable: "true", title: MOVE_HINT }),
+    el(
+      "td",
+      { class: "rownum sticky-0", draggable: "true", title: MOVE_HINT },
+      el("span", { class: "rownum-n", text: String(i + 1) }),
+      rowMoveButtons(job, i),
+    ),
     el("td", { class: "sticky-1 center" }, box),
     el("td", { class: "sticky-2 actions" }, actionsFor(job)),
   );
@@ -644,13 +756,24 @@ function actionsFor(job) {
   } else if (a) {
     const words = runWords(a);
     out.push(el("span", { class: `badge ${a.state}`, title: words, text: words }));
+  } else if (job.status === "ready") {
+    out.push(
+      el("button", {
+        type: "button",
+        class: "rebuild",
+        disabled: !state.agent,
+        title: state.agent ? "Build this job's packet again: the one it has now moves to an old- folder" : applyBlocked(job),
+        text: "Rebuild",
+        onclick: () => applyTo([job], true),
+      }),
+    );
   } else {
-    const why = job.can_apply && state.ai ? "" : applyBlocked(job);
+    const why = job.can_apply && state.agent ? "" : applyBlocked(job);
     out.push(
       el("button", {
         type: "button",
         class: "apply",
-        disabled: !job.can_apply || !state.ai,
+        disabled: !job.can_apply || !state.agent,
         title: why || "Build this job's application packet",
         text: "Apply",
         onclick: () => applyTo([job]),
@@ -679,24 +802,191 @@ function actionsFor(job) {
       }),
     );
   }
+  out.push(
+    el("button", {
+      type: "button",
+      class: "remove-job",
+      title: "Remove this job: it leaves your jobs, and a scan won't add it again",
+      "aria-label": `Remove #${job.id}`,
+      text: "×",
+      onclick: () => removeJob(job),
+    }),
+  );
   return out;
+}
+
+// A job you started on (moved its status on, or had its packet built) can go too, but its
+// confirm says what goes with it: it was the record of that application.
+function isStarted(job) {
+  return job.status !== "new" || Boolean(job.can_open);
+}
+
+// The jobs a confirm names, one per line, up to 12.
+function jobLines(jobs) {
+  const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
+  if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
+  return names.join("\n");
+}
+
+async function removeJob(job) {
+  const record = isStarted(job)
+    ? `
+
+You've marked it ${job.status}: it leaves the table with what you recorded on it ` +
+      "(its packet's files stay)."
+    : "";
+  const ok = window.confirm(
+    `Remove #${job.id} ${job.company} — ${job.title}?
+
+It leaves your jobs, and a scan won't add it again.${record}`,
+  );
+  if (ok) await removeJobs([job]);
+}
+
+// Remove selected: the ticked jobs, after one confirm that names them.
+async function removeSelected() {
+  const jobs = state.jobs.filter((j) => state.selected.has(j.id));
+  if (jobs.length <= 1) {
+    if (jobs.length) await removeJob(jobs[0]);
+    return;
+  }
+  const started = jobs.filter(isStarted).length;
+  const record = started
+    ? `
+
+${started} of them you've started on: they leave the table with what you recorded on ` +
+      "them (their packets' files stay)."
+    : "";
+  const ok = window.confirm(
+    `Remove ${jobs.length} jobs?\n\n${jobLines(jobs)}\n\n` +
+      `They leave your jobs, and a scan won't add them again.${record}`,
+  );
+  if (ok) await removeJobs(jobs);
+}
+
+function jobRefs(ids) {
+  return ids.map((id) => `#${id}`).join(", ");
+}
+
+// Remove jobs in one request; the toast's Undo puts them back.
+async function removeJobs(jobs) {
+  const ids = jobs.map((j) => j.id);
+  const which = jobRefs(ids);
+  try {
+    const data = await api("/api/jobs/remove", ids.length === 1 ? { id: ids[0] } : { ids });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    else state.jobs = state.jobs.filter((j) => !ids.includes(j.id));
+    state.removedCount = typeof data.removed === "number" ? data.removed : state.removedCount + ids.length;
+    ids.forEach((id) => state.selected.delete(id));
+    toast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, {
+      label: "Undo",
+      run: () => restoreJobs(ids),
+    });
+  } catch (e) {
+    showError(`Couldn't remove ${which}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+// Put removed jobs back as they were: the toast's Undo, or Restore in the Removed jobs list.
+async function restoreJobs(ids) {
+  const which = jobRefs(ids);
+  try {
+    const data = await api("/api/jobs/restore", { ids });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    state.removedCount =
+      typeof data.removed === "number" ? data.removed : Math.max(0, state.removedCount - ids.length);
+    if (state.removedList) {
+      state.removedList = state.removedList.filter((j) => !ids.includes(j.id));
+      renderRemoved();
+    }
+    toast(`Put back ${which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
+  } catch (e) {
+    showError(`Couldn't put back ${which}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+// --- the Removed jobs list: the jobs you removed, to put any back ---
+
+async function openRemoved() {
+  const list = $("#removed-list");
+  state.removedList = null;
+  list.replaceChildren(el("li", { class: "muted", text: "Loading…" }));
+  openDialog($("#removed-dialog"));
+  try {
+    const data = await api("/api/jobs/removed");
+    state.removedList = Array.isArray(data.jobs) ? data.jobs : [];
+    state.removedCount = state.removedList.length;
+    renderRemoved();
+    renderStatus();
+  } catch (e) {
+    list.replaceChildren();
+    showError(`Couldn't load your removed jobs: ${e.message}`);
+  }
+}
+
+function renderRemoved() {
+  const list = $("#removed-list");
+  if (!state.removedList) return;
+  if (!state.removedList.length) {
+    list.replaceChildren(
+      el("li", { class: "muted", text: "You haven't removed any jobs. The ones you remove show here, to put back." }),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...state.removedList.map((j) => {
+      const name = `#${j.id} ${j.company} — ${j.title}`;
+      const url = String(j.url || "");
+      return el(
+        "li",
+        {},
+        el(
+          "span",
+          { class: "removed-name" },
+          WEB_LINK.test(url)
+            ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: name })
+            : el("span", { text: name }),
+          el("span", { class: "muted small", text: `${j.status} · removed ${j.removed}` }),
+        ),
+        el("button", {
+          type: "button",
+          class: "restore",
+          "data-id": j.id,
+          title: "Put it back on your table as it was",
+          "aria-label": `Restore #${j.id}`,
+          text: "Restore",
+          onclick: () => restoreJobs([j.id]),
+        }),
+      );
+    }),
+  );
 }
 
 function applyBlocked(job) {
   if (!state.ai) {
     return state.ownKey
-      ? "Apply needs AI: save your own Anthropic API key in your Profile, or ask the server's owner"
+      ? "Apply needs AI: connect your own in your Profile, or ask the server's owner"
       : "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
   }
+  if (!state.agent) return "Building a packet needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in your Profile";
   if (job.status === "ready") return "Its packet is built: Review it, then submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
 
+function editedFields(job, key) {
+  const edited = new Set(Array.isArray(job?.edited) ? job.edited : []);
+  return (CELL_FIELDS[key] || [key]).filter((f) => edited.has(f));
+}
+
 function cellFor(job, col, ci) {
   const text = display(job, col.key);
+  const isCorrected = editedFields(job, col.key).length > 0;
   const classes = [`c-${col.key}`];
   if (NUMERIC.has(col.key)) classes.push("num");
   if (col.edit) classes.push("editable");
+  if (isCorrected) classes.push("corrected");
   if (state.cell && state.cell.id === job.id && state.cell.key === col.key) classes.push("sel");
   const td = el("td", { class: classes.join(" "), "data-col": ci });
   const link = (col.key === "title" || col.key === "url") && WEB_LINK.test(job.url || "");
@@ -707,7 +997,9 @@ function cellFor(job, col, ci) {
   } else {
     td.textContent = text;
   }
-  if (text) td.title = display(job, col.key, true);
+  const full = text ? display(job, col.key, true) : "";
+  if (full) td.title = isCorrected ? `${full}\n${CORRECTED_HINT}` : full;
+  else if (isCorrected) td.title = CORRECTED_HINT;
   else if (col.edit) td.title = EDIT_HINT;
   return td;
 }
@@ -750,6 +1042,18 @@ async function saveEdit(job, fields, done) {
     toast(done);
   } catch (e) {
     showError(`Couldn't update #${job.id}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+async function unmarkEdited(job, col, fields) {
+  try {
+    const data = await api("/api/jobs/unmark", { id: job.id, fields });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    else Object.assign(job, data.job);
+    toast(`Scans can update #${job.id}'s ${col.label.toLowerCase()} again`);
+  } catch (e) {
+    showError(`Couldn't reset #${job.id}'s ${col.label.toLowerCase()}: ${e.message}`);
   }
   renderGrid();
 }
@@ -990,15 +1294,21 @@ function renderChips() {
 }
 
 function renderStatus() {
-  const picked = [...state.selected].filter((id) => state.jobs.some((j) => j.id === id && canSelect(j)));
+  const picked = [...state.selected].filter((id) => state.jobs.some((j) => j.id === id));
   state.selected = new Set(picked);
+  const buildable = buildableSelected();
   const button = $("#apply-selected");
-  button.disabled = picked.length === 0;
-  button.textContent = picked.length ? `Apply to ${plural(picked.length, "job")}` : "Apply to selected";
+  button.disabled = buildable.length === 0;
+  button.textContent = buildable.length ? `Apply to ${plural(buildable.length, "job")}` : "Apply to selected";
+  const remove = $("#remove-selected");
+  remove.disabled = picked.length === 0;
+  remove.textContent = picked.length ? `Remove ${plural(picked.length, "job")}` : "Remove selected";
+  const removed = $("#removed-jobs");
+  removed.hidden = state.removedCount === 0;
+  removed.textContent = `Removed jobs (${state.removedCount})`;
   const all = $("#select-all");
   if (all) {
-    const selectable = state.visible.filter(canSelect);
-    all.checked = selectable.length > 0 && selectable.every((j) => state.selected.has(j.id));
+    all.checked = state.visible.length > 0 && state.visible.every((j) => state.selected.has(j.id));
   }
   const hiddenCols = state.columns.length - state.shown.length;
   const yours = placed();
@@ -1020,14 +1330,65 @@ function renderStatus() {
 // server's order.
 let columnMenuFor = null; // the key of the column whose menu is open
 
+// The keys that open a context menu from the keyboard: the menu key, or Shift+F10.
+function isMenuKey(e) {
+  return e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+}
+
 function columnsChanged() {
-  return state.hidden.size > 0 || loadOrder().length > 0;
+  return state.hidden.size > 0 || state.layoutOrder.length > 0;
+}
+
+function openPopupMenu(menu, label, items, e, anchor) {
+  menu.replaceChildren(...items);
+  menu.setAttribute("aria-label", label);
+  menu.hidden = false;
+  // At the pointer; one opened from the keyboard has no pointer, so under the anchor.
+  let x = e.clientX;
+  let y = e.clientY;
+  const target = anchor || e.currentTarget;
+  if (!x && !y && target && target.getBoundingClientRect) {
+    const box = target.getBoundingClientRect();
+    x = box.left;
+    y = box.bottom;
+  }
+  const size = menu.getBoundingClientRect();
+  const w = typeof window.innerWidth === "number" ? window.innerWidth : Infinity;
+  const h = typeof window.innerHeight === "number" ? window.innerHeight : Infinity;
+  menu.style.left = `${Math.max(0, Math.min(x || 0, w - size.width - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(y || 0, h - size.height - 4))}px`;
+  const first = items.find((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+  if (first) first.focus();
+}
+
+function wirePopupMenu(menu, close) {
+  menu.addEventListener("keydown", (e) => {
+    const items = [...menu.children].filter((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
+    const at = items.indexOf(document.activeElement);
+    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      close(true);
+    } else if (e.key in moves && items.length) {
+      e.preventDefault();
+      items[(moves[e.key] + items.length) % items.length].focus();
+    }
+  });
+  // A contextmenu that lands on the open menu (a platform that sends it on keyup, after
+  // focus has moved into the menu) must not bring up the browser's own menu over it.
+  menu.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("click", (e) => {
+    if (!menu.contains(e.target)) close(false);
+  });
+  // The menu stays where it opened: scrolling the table or the page would leave it behind.
+  document.addEventListener("scroll", () => close(false), true);
 }
 
 function openColumnMenu(key, e) {
   const col = columnOf(key);
   if (!col) return;
   e.preventDefault(); // not the browser's own menu
+  closeCellMenu(false);
   const shown = state.shown;
   const at = shown.findIndex((c) => c.key === key);
   const hidden = state.columns.filter((c) => state.hidden.has(c.key));
@@ -1056,26 +1417,8 @@ function openColumnMenu(key, e) {
     }
   }
   if (columnsChanged()) items.push(sep(), item("Reset columns", false, resetColumns));
-  const menu = $("#column-menu");
-  menu.replaceChildren(...items);
-  menu.setAttribute("aria-label", `${col.label} column`);
-  menu.hidden = false;
   columnMenuFor = key;
-  // At the pointer; one opened from the keyboard has no pointer, so under the header.
-  let x = e.clientX;
-  let y = e.clientY;
-  if (!x && !y && e.currentTarget && e.currentTarget.getBoundingClientRect) {
-    const box = e.currentTarget.getBoundingClientRect();
-    x = box.left;
-    y = box.bottom;
-  }
-  const size = menu.getBoundingClientRect();
-  const w = typeof window.innerWidth === "number" ? window.innerWidth : Infinity;
-  const h = typeof window.innerHeight === "number" ? window.innerHeight : Infinity;
-  menu.style.left = `${Math.max(0, Math.min(x || 0, w - size.width - 4))}px`;
-  menu.style.top = `${Math.max(0, Math.min(y || 0, h - size.height - 4))}px`;
-  const first = items.find((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
-  if (first) first.focus();
+  openPopupMenu($("#column-menu"), `${col.label} column`, items, e);
 }
 
 // Close the column menu; back: put the keyboard back on its column's header.
@@ -1097,38 +1440,53 @@ function setHidden(keys, hide) {
     if (hide) state.hidden.add(k);
     else state.hidden.delete(k);
   }
-  saveHidden();
+  saveLayout(state.layoutOrder, [...state.hidden]);
   renderGrid();
 }
 
 function resetColumns() {
   state.hidden.clear();
   state.sort = null;
-  saveHidden();
-  localStorage.removeItem(ORDER_KEY);
+  state.layoutOrder = [];
   state.columns = [...state.serverColumns];
+  saveLayout([], []);
   renderGrid();
 }
 
 function wireColumnMenu() {
-  const menu = $("#column-menu");
-  menu.addEventListener("keydown", (e) => {
-    const items = [...menu.children].filter((b) => b.getAttribute("role") === "menuitem" && !b.disabled);
-    const at = items.indexOf(document.activeElement);
-    const moves = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 };
-    if (e.key === "Escape" || e.key === "Tab") {
-      e.preventDefault();
-      closeColumnMenu(true);
-    } else if (e.key in moves && items.length) {
-      e.preventDefault();
-      items[(moves[e.key] + items.length) % items.length].focus();
-    }
+  wirePopupMenu($("#column-menu"), closeColumnMenu);
+}
+
+// A corrected cell's right-click menu: offer to let scans update that field again.
+function openCellMenu(cell, td, e) {
+  const job = cell && state.jobs.find((j) => j.id === cell.id);
+  const col = cell && columnOf(cell.key);
+  const fields = job && col ? editedFields(job, col.key) : [];
+  if (!fields.length) return;
+  e.preventDefault();
+  closeColumnMenu(false);
+  const reset = el("button", {
+    type: "button",
+    role: "menuitem",
+    tabindex: "-1",
+    text: "Let scans update this again",
+    onclick: () => {
+      closeCellMenu(false);
+      unmarkEdited(job, col, fields);
+    },
   });
-  document.addEventListener("click", (e) => {
-    if (!menu.contains(e.target)) closeColumnMenu();
-  });
-  // The menu stays where it opened: scrolling the table or the page would leave it behind.
-  document.addEventListener("scroll", () => closeColumnMenu(), true);
+  openPopupMenu($("#cell-menu"), `${col.label} for #${job.id}`, [reset], e, td);
+}
+
+function closeCellMenu(back = false) {
+  const menu = $("#cell-menu");
+  if (menu.hidden) return;
+  menu.hidden = true;
+  if (back) $("#grid-wrap").focus();
+}
+
+function wireCellMenu() {
+  wirePopupMenu($("#cell-menu"), closeCellMenu);
 }
 
 // --- the selected cell, Excel's formula bar ---
@@ -1162,10 +1520,12 @@ function showCell() {
   const cell = state.cell;
   const job = cell && state.jobs.find((j) => j.id === cell.id);
   const col = cell && state.columns.find((c) => c.key === cell.key);
+  const reset = $("#cell-reset");
   if (!job || !col) {
     $("#cell-ref").textContent = "—";
     $("#cell-value").textContent = "Click a cell to see all of it here.";
     $("#cell-value").classList.add("muted");
+    if (reset) reset.hidden = true;
     return;
   }
   const row = state.visible.indexOf(job) + 1;
@@ -1174,6 +1534,7 @@ function showCell() {
   $("#cell-ref").textContent = `${ref}#${job.id} ${col.label}`;
   $("#cell-value").textContent = display(job, col.key, true);
   $("#cell-value").classList.remove("muted");
+  if (reset) reset.hidden = editedFields(job, col.key).length === 0;
 }
 
 function moveCell(dRow, dCol) {
@@ -1201,26 +1562,61 @@ function moveSelectedRow(step) {
 
 // --- actions ---
 
-async function applyTo(jobs) {
-  const ids = jobs.map((j) => j.id);
-  const names = jobs.slice(0, 12).map((j) => `  #${j.id} ${j.company} — ${j.title}`);
-  if (jobs.length > 12) names.push(`  …and ${jobs.length - 12} more`);
-  const ok = window.confirm(
-    `Build ${ids.length === 1 ? "an application packet" : `${ids.length} application packets`} for:\n\n` +
-      `${names.join("\n")}\n\nThey're built in the background, one packet at a time, and each ` +
-      "row shows how its packet is going. Each takes minutes and uses your agent's plan. If the AI " +
-      "has questions for you, the row asks you to answer them. You review and submit each one yourself.",
+// The ticked jobs Apply to selected builds: the ones that can be built now.
+function buildableSelected() {
+  return state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j));
+}
+
+// Apply (new jobs) or Rebuild (ready ones): the dialog names the jobs and says what happens,
+// with this run's options ticked as the server would build them, and starts the run on Build.
+function applyTo(jobs, rebuild = false) {
+  if (!jobs.length) return;
+  const n = jobs.length;
+  const packets = n === 1 ? "an application packet" : `${n} application packets`;
+  $("#apply-title").textContent = rebuild ? `Rebuild ${packets}` : `Build ${packets}`;
+  const list = $("#apply-jobs");
+  list.replaceChildren(
+    ...jobs.slice(0, 12).map((j) => el("li", { text: `#${j.id} ${j.company} — ${j.title}` })),
   );
-  if (!ok) return;
+  if (n > 12) list.append(el("li", { text: `…and ${n - 12} more` }));
+  $("#apply-note").textContent =
+    (rebuild
+      ? "Each packet is written again from the start. The one it has now moves to an old- folder " +
+        "inside its packet folder, and comes back if the rebuild doesn't finish. "
+      : "") +
+    "They're built in the background, one packet at a time, and each row shows how its packet " +
+    "is going. Each takes minutes and uses your agent's plan. If the AI has questions for you, " +
+    "the row asks you to answer them. You review and submit each one yourself.";
+  $("#apply-optional-letters").checked = state.applyOptions.optional_letters === true;
+  $("#apply-essays").checked = state.applyOptions.essays === true;
+  $("#apply-go").textContent = rebuild ? "Rebuild" : "Build";
+  state.applying = { ids: jobs.map((j) => j.id), rebuild };
+  openDialog($("#apply-dialog"));
+  $("#apply-go").focus();
+}
+
+async function startApply(event) {
+  event.preventDefault();
+  const applying = state.applying;
+  closeDialog($("#apply-dialog"));
+  if (!applying) return;
+  const { ids, rebuild } = applying;
+  const body = {
+    ids,
+    optional_letters: $("#apply-optional-letters").checked,
+    essays: $("#apply-essays").checked,
+  };
+  if (rebuild) body.rebuild = true;
   try {
-    const { run } = await api("/api/apply", { ids });
+    const { run } = await api("/api/apply", body);
     ids.forEach((id) => state.selected.delete(id));
     const which = run.ids.map((id) => `#${id}`).join(", ");
-    toast(`Building ${run.ids.length === 1 ? "the packet" : "packets"} for ${which}: each row shows how it's going`);
+    const verb = rebuild ? "Rebuilding" : "Building";
+    toast(`${verb} ${run.ids.length === 1 ? "the packet" : "packets"} for ${which}: each row shows how it's going`);
     await refreshRuns();
     schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
-    showError(`Couldn't start apply: ${e.message}`);
+    showError(`Couldn't start ${rebuild ? "the rebuild" : "apply"}: ${e.message}`);
   }
 }
 
@@ -1324,6 +1720,10 @@ function renderReview() {
   const link = $("#review-link");
   link.hidden = !data.url;
   if (data.url) link.setAttribute("href", data.url);
+  // The server opens only a web link; say so when it left the job's stored link out.
+  const skipped = $("#review-skipped");
+  skipped.hidden = !data.skipped;
+  skipped.textContent = data.skipped ? `This job's stored link isn't a web page, so it can't open: ${data.skipped}` : "";
   $("#review-checks").replaceChildren(...data.checks.map((c) => el("li", { text: c })));
   $("#review-checks-box").hidden = !data.checks.length;
   $("#review-tabs").replaceChildren(
@@ -1344,6 +1744,9 @@ function renderReview() {
     ),
   );
   const piece = data.pieces.find((p) => p.piece === r.piece);
+  // every document's PDF is started as the review opens, not as its tab is picked, so Download
+  // for submission knows whether all of them are there
+  const made = data.pieces.filter((p) => p.pdf).map((p) => ({ piece: p, pdf: reviewPdf(r, p) }));
   const pdf = reviewPdf(r, piece);
   const preview = $("#review-preview");
   const showPdf = pdf && pdf.state === "ready";
@@ -1376,21 +1779,226 @@ function renderReview() {
     pdfLink.setAttribute("download", piece.pdf);
     pdfLink.textContent = `Download ${piece.pdf}`;
   }
+  const failed = made.filter((m) => m.pdf.state === "failed");
+  const making = made.some((m) => m.pdf.state === "rendering");
+  const offerPdfs = made.length > 0 && !failed.length && !making;
   const withPdfs = $("#review-with-pdfs");
-  withPdfs.checked = r.withPdfs;
-  $("#review-with-pdfs-label").hidden = !data.pdf;
-  const zip = data.pdf && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
+  withPdfs.checked = offerPdfs && r.withPdfs;
+  withPdfs.disabled = !offerPdfs;
+  $("#review-with-pdfs-label").hidden = !made.length;
+  const pdfsNote = $("#review-pdfs-note");
+  pdfsNote.textContent = failed.length
+    ? `The PDFs aren't included in the download. ${failed.map((m) => `${m.piece.label}: ${m.pdf.message}`).join(" ")}`
+    : making
+      ? "Making the PDFs… they can be included in the download once they're all ready."
+      : "";
+  pdfsNote.hidden = !pdfsNote.textContent;
+  const zip = offerPdfs && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
   $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
   $("#review-undo").hidden = !(piece && piece.undo);
+  const remove = $("#review-remove");
+  remove.hidden = !(piece && piece.remove);
+  remove.textContent = piece ? `Remove this ${piece.label.toLowerCase()}` : "";
   $("#review-form").hidden = !piece;
   $("#review-request-label").textContent = piece ? `Ask the AI to change your ${piece.label.toLowerCase()}` : "";
   $("#review-applied").hidden = data.status !== "ready";
+  renderReviewAdd();
   renderReviewBusy();
 }
 
+// Found another application requirement?: the pieces the packet lacks, for the person to have
+// the AI write when the application form asks for one the build didn't know about.
+// For a packet with essay answers, "More essay questions" (more: true) drafts the ones pasted
+// after the answers already there.
+const ADD_DETAILS = {
+  answers: {
+    label: "Paste the form's essay questions",
+    placeholder:
+      "One question per line. To keep a question's help text (such as its word limit), put it on the line under the question and leave a blank line between questions.",
+  },
+};
+
+function renderReviewAdd() {
+  const r = state.review;
+  const addable = (r && r.data.addable) || [];
+  $("#review-add").hidden = !addable.length;
+  if (!addable.length) return;
+  if (!addable.some((p) => p.piece === r.addPiece)) r.addPiece = addable[0].piece;
+  const select = $("#review-add-piece");
+  select.replaceChildren(
+    ...addable.map((p) => {
+      const asked = formAsks(r, p.piece);
+      const text = asked ? `${p.label} (the form asks for it)` : p.label;
+      return el("option", { value: p.piece, text, "data-suggested": Boolean(asked) });
+    }),
+  );
+  select.value = r.addPiece;
+  const check = $("#review-add-check");
+  check.textContent = r.checking ? "Checking the form…" : "Check the form again";
+  check.disabled = Boolean(r.checking) || state.active.has(r.id);
+  const found = $("#review-add-found");
+  const whys = addable.map((p) => formAsks(r, p.piece)).filter(Boolean).map((m) => `${m.why}.`);
+  found.textContent = r.formCheck ? [...whys, r.formCheck.message || ""].join(" ").trim() : "";
+  found.hidden = !found.textContent;
+  const browser = $("#review-add-browser");
+  browser.hidden = !(r.formCheck && r.formCheck.browser);
+  browser.textContent = r.reading ? "Reading the form in a browser…" : "Read it in a browser";
+  browser.disabled = Boolean(r.reading) || state.active.has(r.id) || !state.agent;
+  renderAddDetails();
+}
+
+// Read it in a browser: for a form its board can't serve (Workday, say), the server queues a
+// run in which the AI reads the form in a browser, which takes minutes. Once it is done the
+// review checks the form again, and that check marks what the browser read found.
+async function readFormInBrowser() {
+  const r = state.review;
+  if (!r || r.reading) return;
+  const error = $("#review-add-error");
+  error.hidden = true;
+  r.reading = true;
+  renderReviewAdd();
+  try {
+    await api("/api/review/form/browser", { id: r.id });
+    toast("The AI is reading the form in a browser: the review marks what it asks for once it's done");
+    await refreshRuns();
+    schedulePoll();
+    if (state.review === r && !state.active.has(r.id)) {
+      // it ended before the page saw it run: say how it went all the same
+      const ended = state.runs.find((x) => x.what === "form" && x.ids.includes(r.id));
+      if (ended) await tellEnded(r.id, ended.id);
+      else r.reading = false;
+      renderReviewAdd();
+    }
+  } catch (e) {
+    r.reading = false;
+    if (state.review !== r) return;
+    error.textContent = `Couldn't read the form in a browser: ${e.message}`;
+    error.hidden = false;
+    renderReviewAdd();
+  }
+}
+
+// A browser read of a job's form ended: check the form again in its open review, which then
+// marks what the form asks for, or say why it stopped.
+async function tellFormRead(id, read, why) {
+  const r = state.review;
+  if (!r || r.id !== id) {
+    if (read) toast(`Read #${id}'s application form: its review marks what it asks for`);
+    else showError(`Couldn't read #${id}'s application form: ${why}`);
+    return;
+  }
+  r.reading = false;
+  if (read) {
+    await checkForm();
+    return;
+  }
+  const error = $("#review-add-error");
+  error.textContent = `Couldn't read the form in a browser: ${why}`;
+  error.hidden = false;
+  renderReviewAdd();
+}
+
+// Check the form again: the server reads the job's application form from its board (no agent,
+// nothing sent) and says which pieces it asks for that the packet lacks, each with what to send
+// for it filled in (the essay questions with their help text) for the person to check. What
+// they typed themselves is never replaced.
+function formAsks(r, piece) {
+  const missing = (r && r.formCheck && r.formCheck.missing) || [];
+  return missing.find((m) => m.piece === piece) || null;
+}
+
+function fillAddDetails(r) {
+  const box = $("#review-add-details");
+  if (box.value.trim() && box.value !== r.filled) return; // the person's own words stay
+  const asked = formAsks(r, r.addPiece);
+  box.value = asked ? asked.details || "" : "";
+  r.filled = box.value;
+}
+
+async function checkForm() {
+  const r = state.review;
+  if (!r || r.checking) return;
+  const error = $("#review-add-error");
+  error.hidden = true;
+  r.checking = true;
+  renderReviewAdd();
+  try {
+    const found = await api("/api/review/form", { id: r.id });
+    if (state.review !== r) return; // closed or another opened meanwhile
+    r.formCheck = found;
+    if (Array.isArray(found.addable)) r.data.addable = found.addable;
+    const box = $("#review-add-details");
+    const mine = box.value.trim() && box.value !== r.filled;
+    const first = (found.missing || []).find((m) => r.data.addable.some((p) => p.piece === m.piece));
+    if (first && !mine) r.addPiece = first.piece;
+    if (!r.data.addable.some((p) => p.piece === r.addPiece) && r.data.addable.length) {
+      r.addPiece = r.data.addable[0].piece;
+    }
+    fillAddDetails(r);
+  } catch (e) {
+    if (state.review !== r) return;
+    error.textContent = `Couldn't check the form: ${e.message}`;
+    error.hidden = false;
+  } finally {
+    r.checking = false;
+    if (state.review === r) renderReviewAdd();
+  }
+}
+
+// What the review calls a piece being added, in its messages.
+function addedWhat(piece) {
+  return piece.more ? "new essay questions" : piece.label.toLowerCase();
+}
+
+function renderAddDetails() {
+  const r = state.review;
+  const piece = r && (r.data.addable || []).find((p) => p.piece === r.addPiece);
+  if (!piece) return;
+  const what = piece.label.toLowerCase();
+  const words = ADD_DETAILS[piece.piece] || {
+    label: `What the form says about the ${what} (optional)`,
+    placeholder: "e.g. Address it to the hiring manager, in 300 words at most",
+  };
+  $("#review-add-details-label").textContent = words.label;
+  $("#review-add-details").setAttribute("placeholder", words.placeholder);
+}
+
+async function addPiece(event) {
+  event.preventDefault();
+  const r = state.review;
+  const piece = r && (r.data.addable || []).find((p) => p.piece === r.addPiece);
+  if (!piece) return;
+  const error = $("#review-add-error");
+  const details = $("#review-add-details").value.trim();
+  if (piece.piece === "answers" && !details) {
+    error.textContent = "Paste the essay questions from the application form first";
+    error.hidden = false;
+    return;
+  }
+  error.hidden = true;
+  $("#review-error").hidden = true;
+  r.done = null;
+  try {
+    await api("/api/review/add", { id: r.id, piece: piece.piece, details });
+    r.adding = piece; // tellEnded says how it went and shows it once it's written
+    $("#review-add-details").value = "";
+    r.filled = "";
+    toast(
+      piece.more
+        ? "The AI is drafting your new essay questions: the review shows them once it's done"
+        : `The AI is writing your ${addedWhat(piece)}: the review shows it once it's done`,
+    );
+    await refreshRuns();
+    schedulePoll();
+  } catch (e) {
+    error.textContent = `Couldn't ask for that: ${e.message}`;
+    error.hidden = false;
+  }
+}
+
 // A document's PDF, where the server makes them: the server renders it (outside the agent,
-// once per version of the file) the first time it is shown, and the review shows the pages
-// once it's ready, its text until then or if it can't be made. null for a piece with no PDF.
+// once per version of the file; a finished build has already done so) and the review shows the
+// pages once it's ready, its text until then or if it can't be made. null for a piece with no PDF.
 function reviewPdf(r, piece) {
   if (!r.data.pdf || !piece || !piece.pdf) return null;
   if (!r.pdfs[piece.piece]) {
@@ -1411,7 +2019,7 @@ async function renderPdf(r, piece) {
   }
   if (r.pdfs !== pdfs) return; // reloaded meanwhile: the new version renders on its own
   pdfs[piece] = done;
-  if (state.review === r && r.piece === piece) renderReview();
+  if (state.review === r) renderReview(); // the document shown, or what Download offers
 }
 
 function pdfPath(id, piece) {
@@ -1430,8 +2038,9 @@ function pdfNote(data, piece, pdf) {
 }
 
 // --- a Word document drawn as white pages, from the layout the server reads (docx_page.py) ---
-// Lines break where the browser breaks them, so it is close to Word, not exact. Every value
-// from the document is set as text or as a style property, never as markup.
+// Lines break where the browser breaks them, so it is close to Word, not exact; pages break
+// between those lines by Word's rules (planPages). Every value from the document is set as
+// text or as a style property, never as markup.
 
 const PX = 4 / 3; // CSS pixels in a point
 const pt = (n) => `${Number(n) || 0}pt`;
@@ -1543,7 +2152,7 @@ function drawTable(t) {
   })));
   const body = el("tbody");
   for (const row of t.rows) {
-    body.append(el("tr", {}, ...row.map((cell) => {
+    body.append(el("tr", {}, ...row.cells.map((cell) => {
       const td = el("td", cell.span > 1 ? { colspan: cell.span } : {});
       for (const block of cell.blocks) td.append(drawBlock(block));
       return td;
@@ -1595,31 +2204,211 @@ function newSheet(pages, page) {
   return body;
 }
 
-// The document's blocks laid onto sheets the size of its pages: a block that runs past the
-// bottom margin starts the next sheet, as does a page break. Then the sheets are scaled to fit.
+// The document's blocks laid onto sheets the size of its pages: each is drawn once on one long
+// sheet and measured, then planPages says which lines of it go on which sheet, and a block
+// split across sheets is drawn on each, clipped to its lines there (drawPiece), so its lines
+// break the same way on both. Then the sheets are scaled to fit.
 function drawPages(preview, layout) {
   const { page } = layout;
   const pages = el("div", { class: "doc-pages" });
   const frame = el("div", { class: "doc-frame" }, pages);
   preview.append(frame);
   const room = (page.height - page.top - page.bottom) * PX;
-  let body = newSheet(pages, page);
-  for (const block of layout.blocks) {
-    if (block.kind === "break") {
-      body = newSheet(pages, page);
-      continue;
-    }
+  const measuring = newSheet(pages, page);
+  const boxes = layout.blocks.map((block) => {
+    if (block.kind === "break") return null;
     const box = drawBlock(block);
-    body.append(box);
+    measuring.append(box);
     placeTabs(box, layout);
-    const measured = box.docText || box;
-    const bottom = (measured.offsetTop || 0) + (measured.offsetHeight || 0);
-    if (bottom > room + 1 && body.children.length > 1) {
-      body = newSheet(pages, page);
-      body.append(box); // moves it
+    return box;
+  });
+  const items = boxes.map((box, i) => (box ? measureBlock(box, layout.blocks[i]) : { kind: "break" }));
+  pages.replaceChildren();
+  const used = new Set();
+  for (const sheet of planPages(items, room)) {
+    const body = newSheet(pages, page);
+    for (const piece of sheet) {
+      const reuse = !used.has(piece.at);
+      used.add(piece.at);
+      drawPiece(body, reuse ? boxes[piece.at] : drawBlock(layout.blocks[piece.at]), piece, reuse ? null : layout);
     }
   }
   fitPages(frame);
+}
+
+// A drawn block's measure, in px from its top: its height, where its text ends (the space after
+// may run past the bottom margin, as in Word), its space before, the boundaries between its
+// lines and its paragraph's keep and widow flags. A table's boundaries are those between its
+// rows and, in a row that may split (not cant_split, nor a header row), between its lines
+// (rowCuts); header: where its leading header rows end, which repeat atop each sheet it runs
+// onto (when there are rows after them).
+function measureBlock(box, block) {
+  const { top, height } = box.getBoundingClientRect();
+  const item = { height, bottom: height, before: 0, cuts: [] };
+  if (box.docText) {
+    const text = box.docText.getBoundingClientRect();
+    item.before = text.top - top;
+    item.bottom = text.bottom - top;
+    item.cuts = lineCuts(box.docText, top).filter((c) => c > item.before + 0.5 && c < item.bottom - 0.5);
+    for (const key of ["keep_next", "keep_lines", "widow"]) if (block[key]) item[key] = true;
+  } else if (box.tBodies && box.tBodies[0]) {
+    const rows = [...box.tBodies[0].rows];
+    const flags = (r) => (block.rows && block.rows[r]) || {};
+    let lead = 0;
+    while (lead < rows.length && flags(lead).header) lead++;
+    if (lead && lead < rows.length) item.header = rows[lead].getBoundingClientRect().top - top;
+    rows.forEach((row, r) => {
+      if (r) item.cuts.push(row.getBoundingClientRect().top - top);
+      if (!flags(r).cant_split && !flags(r).header) item.cuts.push(...rowCuts(row, top));
+    });
+    item.cuts.sort((a, b) => a - b);
+  }
+  return item;
+}
+
+// The lines of a paragraph's text, top to bottom: its rectangles grouped by the line they sit on.
+function lineBoxes(text) {
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const mid = (r) => (r.top + r.bottom) / 2;
+  const lines = [];
+  for (const r of [...range.getClientRects()].filter((r) => r.height > 0).sort((a, b) => a.top - b.top)) {
+    const line = lines[lines.length - 1];
+    const same = line && ((mid(r) >= line.top && mid(r) <= line.bottom) || (mid(line) >= r.top && mid(line) <= r.bottom));
+    if (same) {
+      line.top = Math.min(line.top, r.top);
+      line.bottom = Math.max(line.bottom, r.bottom);
+    } else lines.push({ top: r.top, bottom: r.bottom });
+  }
+  return lines;
+}
+
+// Halfway between one line's bottom and the next one's top, in px from origin.
+const between = (lines, origin) =>
+  lines.slice(1).map((line, i) => Math.round(((lines[i].bottom + line.top) / 2 - origin) * 100) / 100);
+
+// Where one line of a paragraph ends and the next begins, in px from origin.
+function lineCuts(text, origin) {
+  return between(lineBoxes(text), origin);
+}
+
+// Where a table row may split, in px from origin: between two lines of one of its cells (in a
+// paragraph or from one to the next), where no line of any cell runs across, as Word splits
+// each cell between its own lines.
+function rowCuts(row, origin) {
+  const { top, bottom } = row.getBoundingClientRect();
+  const lines = [];
+  const cuts = new Set();
+  for (const cell of row.cells) {
+    const own = [...cell.querySelectorAll(".doc-text")].flatMap(lineBoxes).sort((a, b) => a.top - b.top);
+    lines.push(...own);
+    for (const cut of between(own, origin)) cuts.add(cut);
+  }
+  const across = (y) => lines.some((l) => l.top < y - 0.5 && l.bottom > y + 0.5);
+  return [...cuts].filter((c) => c + origin > top + 0.5 && c + origin < bottom - 0.5 && !across(c + origin));
+}
+
+// Which part of each measured block goes on which sheet, as Word breaks pages: a list of sheets,
+// each a list of pieces {at: the block's index, from, to: px from its top, to null for its end}.
+// A block goes on while its text ends inside the room left; one that doesn't is split at the
+// last line boundary that fits, unless it keeps its lines together; with widow control no line
+// is left alone at the top or bottom of a sheet; keep with next moves a paragraph (and those
+// kept with it) to the sheet the next block starts on; a sheet that begins where the last ran
+// out drops the space before of its first block. A rule is dropped where keeping it would need
+// more than a sheet. A table that runs onto another sheet starts it with its header rows again,
+// a piece {at, from: 0, to: header, header: true}. items: {kind: "break"} or {height, bottom,
+// before, cuts, keep_next, keep_lines, widow, header} (measureBlock).
+function planPages(items, room) {
+  const sheets = [[]];
+  let y = 0;
+  let natural = false; // whether this sheet began where the last ran out, not at a page break
+  const fits = (extent) => y + extent <= room + 1;
+  const sheet = () => sheets[sheets.length - 1];
+  const turn = () => {
+    sheets.push([]);
+    y = 0;
+    natural = true;
+  };
+  const start = (item) => (natural && !sheet().length ? item.before || 0 : 0);
+  // The least of a block that must go on the sheet it starts on: a line, two with widow
+  // control, all of it when its lines keep together.
+  const head = (item) => {
+    const n = item.cuts.length;
+    if (!n || item.keep_lines || (item.widow && n < 2)) return item.bottom;
+    return item.cuts[item.widow ? 1 : 0];
+  };
+  // How far a run of keep-with-next blocks from i reaches into the block after it, or null
+  // when nothing follows it to keep with (the end, or a page break).
+  const kept = (i) => {
+    let total = 0;
+    for (let j = i; j < items.length && items[j].kind !== "break"; j++) {
+      if (!items[j].keep_next) return total + head(items[j]);
+      total += items[j].height;
+    }
+    return null;
+  };
+  items.forEach((item, i) => {
+    if (item.kind === "break") {
+      sheets.push([]);
+      y = 0;
+      natural = false;
+      return;
+    }
+    const prev = items[i - 1];
+    if (item.keep_next && sheet().length && !(prev && prev.keep_next)) { // a run's first
+      const reach = kept(i);
+      if (reach !== null && !fits(reach) && reach - (item.before || 0) <= room + 1) turn();
+    }
+    let from = start(item);
+    for (;;) {
+      if (item.header && from >= item.header && !sheet().length && item.header < room) {
+        sheet().push({ at: i, from: 0, to: item.header, header: true });
+        y += item.header;
+      }
+      if (fits(item.bottom - from)) {
+        sheet().push({ at: i, from, to: null });
+        y += item.height - from;
+        return;
+      }
+      const empty = sheet().every((piece) => piece.header); // nothing on it but repeated headers
+      const left = item.cuts.filter((c) => c > from);
+      const fit = left.filter((c) => fits(c - from)).length;
+      let lines = item.keep_lines && !empty ? 0 : fit;
+      if (item.widow && left.length + 1 - lines === 1) lines -= 1;
+      if (item.widow && lines === 1) lines = 0;
+      if (lines <= 0 && !empty) {
+        turn();
+        from = from || start(item);
+        continue;
+      }
+      if (lines <= 0 && !left.length) {
+        sheet().push({ at: i, from, to: null }); // taller than a sheet with no line to split at
+        y += item.height - from;
+        return;
+      }
+      // on a sheet of its own it takes what fits, at least a line, whatever the rules say
+      const to = left[(lines > 0 ? lines : Math.max(fit, 1)) - 1];
+      sheet().push({ at: i, from, to });
+      turn();
+      from = to;
+    }
+  });
+  return sheets;
+}
+
+// One piece of a block on a sheet: the block whole, or clipped to the part between from and to
+// (px from its top). layout: tabs to size again, for a block drawn anew for this piece.
+function drawPiece(body, box, piece, layout) {
+  if (!piece.from && piece.to === null) {
+    body.append(box);
+  } else {
+    const clip = el("div", { class: "doc-clip" });
+    if (piece.to !== null) clip.style.height = `${piece.to - piece.from}px`;
+    box.style.marginTop = `${-piece.from}px`;
+    clip.append(box);
+    body.append(clip);
+  }
+  if (layout) placeTabs(box, layout);
 }
 
 // Scale the sheets down to the preview's width (never up), keeping their own proportions.
@@ -1651,10 +2440,17 @@ function renderReviewBusy() {
   const words = a ? runWords(a) : r.done || "";
   busy.hidden = !words;
   busy.textContent = words;
-  $("#review-revise").disabled = Boolean(a) || !state.ai;
-  $("#review-revise").title = state.ai ? "" : applyBlocked({ status: "ready" });
+  $("#review-revise").disabled = Boolean(a) || !state.agent;
+  $("#review-revise").title = state.agent ? "" : applyBlocked({ status: "ready" });
   $("#review-request").disabled = Boolean(a);
   $("#review-undo").disabled = Boolean(a);
+  $("#review-remove").disabled = Boolean(a);
+  $("#review-add-submit").disabled = Boolean(a) || !state.agent;
+  $("#review-add-submit").title = state.agent ? "" : applyBlocked({ status: "ready" });
+  $("#review-add-piece").disabled = Boolean(a);
+  $("#review-add-details").disabled = Boolean(a);
+  $("#review-add-check").disabled = Boolean(a) || Boolean(r.checking);
+  $("#review-add-browser").disabled = Boolean(a) || Boolean(r.reading) || !state.agent;
 }
 
 function closeReview() {
@@ -1709,6 +2505,28 @@ async function undoPiece() {
   }
 }
 
+// Remove this piece: take out a piece added from the review (Found another application
+// requirement?), should it have been added by mistake. A piece the build wrote never offers it.
+async function removePiece() {
+  const r = state.review;
+  const piece = r && r.data.pieces.find((p) => p.piece === r.piece);
+  if (!piece || !piece.remove) return;
+  const what = piece.label.toLowerCase();
+  if (!window.confirm(`Remove the ${what} you added? It's deleted from this packet, with any changes made to it.`)) return;
+  const error = $("#review-error");
+  error.hidden = true;
+  r.done = null;
+  try {
+    await api("/api/review/remove", { id: r.id, piece: piece.piece });
+    r.done = `Removed your ${what}`;
+    await reloadReview();
+  } catch (e) {
+    renderReviewBusy();
+    error.textContent = `Couldn't remove it: ${e.message}`;
+    error.hidden = false;
+  }
+}
+
 async function markReviewedApplied() {
   const r = state.review;
   const job = r && state.jobs.find((j) => j.id === r.id);
@@ -1747,15 +2565,57 @@ function renderScanButton() {
   else button.title = "Scan every company ticked on this tab";
 }
 
+// How many companies a scan's summary (the server's `scan --summary`) scanned, skipped for having
+// no job board and failed, as one phrase: "2 companies scanned, 1 skipped (no job board), 1 failed".
+function scanCounts(summary) {
+  const parts = [`${plural(summary.scanned || 0, "company", "companies")} scanned`];
+  if (summary.skipped) parts.push(`${summary.skipped} skipped (no job board)`);
+  if (summary.failed) parts.push(`${summary.failed} failed`);
+  return parts.join(", ");
+}
+
+// What a finished scan's toast says. A scan that saved some companies while others failed or had
+// no board finished with problems: trying it again won't help, so the summary says which.
+function scanMessage(scan) {
+  const summary = scan.summary;
+  if (!summary) {
+    return scan.state === "done" ? "Scan complete: jobs are ranked below" : "Scan couldn't run; try it again";
+  }
+  if (scan.state === "failed") return "Scan failed: no company could be scanned (see why on the Companies tab)";
+  if (summary.skipped || summary.failed) {
+    return `Scan finished with problems: ${scanCounts(summary)} (see which on the Companies tab)`;
+  }
+  return `Scan complete: ${scanCounts(summary)}; jobs are ranked below`;
+}
+
+// The Companies tab's note on the last scan: its counts, then each company it skipped or that
+// failed, with the reason (set as text: the names and reasons come from the scan).
+function renderScanSummary() {
+  const box = $("#scan-summary");
+  if (!box) return;
+  const scan = state.scan;
+  const summary = scan && (scan.state === "done" || scan.state === "failed") ? scan.summary : null;
+  box.hidden = !summary;
+  if (!summary) return;
+  const problems = (summary.companies || []).filter((c) => c.state !== "done");
+  box.replaceChildren(
+    el("p", { text: `Last scan: ${scanCounts(summary)}.` }),
+    problems.length
+      ? el("ul", {}, problems.map((c) => el("li", { class: c.state, text: `${c.name}: ${c.message}` })))
+      : null,
+  );
+}
+
 async function refreshScan() {
   const next = await api("/api/scan");
   const before = state.scan && state.scan.state;
   state.scan = next;
   renderScanButton();
+  renderScanSummary();
   const wasBusy = before === "running" || before === "queued";
   if (wasBusy && (next.state === "done" || next.state === "failed") && !state.locked) {
-    await loadJobs();
-    toast(next.state === "done" ? "Scan complete: jobs are ranked below" : "Scan finished with errors; try it again");
+    await Promise.all([loadJobs(), loadCompanies()]);
+    toast(scanMessage(next));
   }
 }
 
@@ -1807,14 +2667,35 @@ async function loadJobs() {
   if (state.locked) return;
   try {
     const data = await api("/api/jobs");
+    if (!state.columns.length) {
+      let layout = data.layout || { order: [], hidden: [] };
+      const local = localLayout();
+      let moved = true;
+      const none = !layout.order.length && !layout.hidden.length;
+      if (none && local && (local.order.length || local.hidden.length)) {
+        const saved = await saveLayout(local.order, local.hidden);
+        moved = saved !== null;
+        layout = saved || local;
+      }
+      if (moved) {
+        // keep the old keys until the account has them, so a failed move is tried again
+        localStorage.removeItem(HIDDEN_KEY);
+        localStorage.removeItem(ORDER_KEY);
+      }
+      state.layoutOrder = layout.order;
+      state.hidden = new Set(layout.hidden);
+    }
     Object.assign(state, {
-      columns: orderColumns(data.columns),
+      columns: orderColumns(data.columns, state.layoutOrder),
       serverColumns: data.columns,
       jobs: data.jobs,
       statuses: data.statuses,
       ai: data.ai !== false,
+      agent: canBuild(data),
+      applyOptions: { ...state.applyOptions, ...(data.apply_options || {}) },
       hasData: data.has_data === true,
       hiddenJobs: Number(data.hidden) || 0,
+      removedCount: Number(data.removed) || 0,
     });
     showDownload();
     $("#banner").hidden = true;
@@ -1824,20 +2705,303 @@ async function loadJobs() {
   }
 }
 
-// --- the account's own AI key: sent once when saved, never shown or sent back ---
+// --- the account's own AI: keys sent once when saved, never shown or sent back ---
+
+const AI_CONNECT_PARAM = "ai_connect"; // ui.AI_CONNECT_PARAM: a sign-in came back to this link
+
+// Whether a view (/api/auth/me, /api/jobs, /api/ai-key) says the account may build packets; a
+// server from before own keys could be other than Anthropic says only whether it has AI.
+function canBuild(view) {
+  return "agent" in view ? view.agent !== false : view.ai !== false;
+}
 
 function showAiKey(view) {
   state.ownKey = view.available;
-  $("#ai-key").hidden = !view.available;
+  const section = $("#ai-key");
+  section.hidden = !view.available;
   if (!view.available) return;
-  $("#ai-key-status").textContent = view.saved
-    ? "Your own Anthropic API key is saved. Apply, AI-checked scans and setup drafts use it, billed to your Anthropic account. Paste a new key to replace it."
-    : "Apply, AI-checked scans and setup drafts can run on your own Anthropic API key, billed to your Anthropic account. It is stored encrypted and never shown again.";
-  $("#ai-key-remove").hidden = !view.saved;
-  $("#ai-key-save").textContent = view.saved ? "Replace key" : "Save key";
+  if ("ai" in view) state.ai = view.ai !== false;
+  if ("agent" in view) state.agent = canBuild(view);
+  const providers = view.providers || [];
+  const connected = providers.filter((p) => p.connected).map((p) => p.label);
+  // With no AI at all, connecting one is the first thing the Profile asks for.
+  section.className = state.ai ? "ai-key" : "ai-key first";
+  $("#ai-key-title").textContent = state.ai ? "Your AI" : "Connect your AI to get started";
+  let status;
+  if (!connected.length) {
+    status = state.ai
+      ? "This server lends you its AI. To use your own instead, connect it here: it is billed to your account, stored encrypted, and never shown again."
+      : "Job suggestions, AI-checked scans and application packets run on your own AI account, billed to you. Connect one: it is stored encrypted and never shown again. You can answer the questions below first and connect it later.";
+  } else {
+    status = `Connected: ${connected.join(", ")}. Your setup drafts, scans and packets use only your own AI.`;
+    if (!state.agent) status += " To build application packets too, connect Claude, Anthropic, OpenRouter or GitHub Copilot.";
+  }
+  $("#ai-key-status").textContent = status;
+  state.aiView = view;
+  renderProviders();
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
+  showAiCap(view);
+}
+
+// What a provider opens here, in a line.
+function providerUses(p) {
+  if (p.packets) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.web) return "Runs every AI step except building application packets.";
+  return "Runs setup drafts and AI-checked scans, without web search or application packets.";
+}
+
+function providerCard(p) {
+  const input = el("input", {
+    type: "password",
+    autocomplete: "off",
+    spellcheck: "false",
+    maxlength: "600",
+    placeholder: p.placeholder || "",
+    "aria-label": `${p.label} API key`,
+  });
+  const form = el(
+    "form",
+    {
+      class: "ai-key-form",
+      onsubmit: (e) => {
+        e.preventDefault();
+        saveAiKey(p, input);
+      },
+    },
+    input,
+    el("button", { type: "submit", class: p.connected ? "" : "primary", text: p.connected ? "Replace key" : "Save key" }),
+    el("a", { href: p.key_url, target: "_blank", rel: "noopener noreferrer", text: "Get a key" }),
+  );
+  const methods = p.methods || [];
+  const signIn = methods.find((m) => m !== "key");
+  let action = null;
+  if (!p.connected && signIn === "oauth") {
+    action = el("button", { type: "button", class: "primary ai-sign-in", text: `Connect with ${p.label}`, onclick: () => signInTo(p) });
+  } else if (!p.connected && signIn === "device") {
+    action =
+      state.deviceLogin?.provider === p.id
+        ? deviceBox(state.deviceLogin)
+        : el("button", { type: "button", class: "primary ai-sign-in", text: "Sign in with GitHub", onclick: () => signInWithDevice(p) });
+  } else if (!p.connected && signIn === "terminal") {
+    action = state.claudeLogin
+      ? claudeTerminal()
+      : el("button", { type: "button", class: "primary ai-sign-in", text: "Sign in to Claude", onclick: signInToClaude });
+  }
+  const keyForm = methods.includes("key") ? form : null;
+  const unavailable = !p.connected && !methods.length && p.unavailable;
+  return el(
+    "li",
+    { class: p.connected ? "ai-provider connected" : "ai-provider", "data-provider": p.id },
+    el(
+      "div",
+      { class: "ai-provider-head" },
+      el("strong", { text: p.label }),
+      p.connected ? el("span", { class: "ai-badge", text: "Connected" }) : null,
+      p.connected
+        ? el("button", { type: "button", class: "ai-disconnect", text: "Disconnect", onclick: () => removeAiKey(p) })
+        : null,
+    ),
+    el("p", { class: "muted small", text: `${p.note} ${providerUses(p)}`.trim() }),
+    unavailable ? el("p", { class: "muted small ai-unavailable", text: p.unavailable }) : null,
+    action,
+    action && keyForm && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
+    keyForm,
+  );
+}
+
+function renderProviders() {
+  $("#ai-providers").replaceChildren(...(state.aiView?.providers || []).map(providerCard));
+}
+
+// --- a Claude plan: Claude Code's own sign-in, in a terminal on its card. The page only shows
+// what Claude Code prints and types what the person types into it, as any terminal would.
+
+function claudeTerminal() {
+  const lines = el("pre", { class: "ai-terminal", "aria-live": "polite", "aria-label": "Claude Code's sign-in" });
+  const input = el("input", {
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    maxlength: "2000",
+    placeholder: "Paste the code Claude shows you",
+    "aria-label": "Type into Claude Code's sign-in",
+  });
+  const form = el(
+    "form",
+    {
+      class: "ai-key-form",
+      onsubmit: (e) => {
+        e.preventDefault();
+        typeIntoClaude(input);
+      },
+    },
+    input,
+    el("button", { type: "submit", class: "primary", text: "Send" }),
+    el("button", { type: "button", text: "Cancel", onclick: cancelClaude }),
+  );
+  state.claudeTerm = { lines, input };
+  drawTerminal(state.claudeLogin);
+  return el(
+    "div",
+    { class: "ai-terminal-box" },
+    el("p", { class: "muted small", text: "Open the link Claude Code shows, sign in to Claude there, then paste the code it gives you below." }),
+    lines,
+    form,
+  );
+}
+
+function drawTerminal(snap) {
+  if (!state.claudeTerm || !snap) return;
+  state.claudeTerm.lines.replaceChildren(...(snap.lines || []).flatMap((line) => [terminalLine(line), "\n"]));
+}
+
+// A line Claude Code printed, as text, with each https address it names a link.
+function terminalLine(line) {
+  const parts = line.split(/(https:\/\/\S+)/).filter((part) => part !== "");
+  return el(
+    "span",
+    {},
+    ...parts.map((part) =>
+      part.startsWith("https://") ? el("a", { href: part, target: "_blank", rel: "noopener noreferrer", text: part }) : part,
+    ),
+  );
+}
+
+async function signInToClaude() {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
+  try {
+    state.claudeLogin = await api("/api/ai-key/claude", {});
+    renderProviders();
+    pollClaude();
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+function pollClaude() {
+  clearTimeout(state.claudeTimer);
+  if (state.claudeLogin?.state !== "running") return;
+  state.claudeTimer = setTimeout(async () => {
+    try {
+      await claudeChanged(await api("/api/ai-key/claude"));
+    } catch (e) {
+      aiError(e.message);
+    }
+  }, 1000);
+}
+
+async function claudeChanged(snap) {
+  state.claudeLogin = snap;
+  if (snap.state === "running") {
+    drawTerminal(snap);
+    pollClaude();
+    return;
+  }
+  state.claudeLogin = null;
+  state.claudeTerm = null;
+  if (snap.state === "signed-in") {
+    await loadAiKey();
+    if (state.columns.length) renderGrid();
+    toast("Connected your Claude plan");
+    return;
+  }
+  renderProviders();
+  if (snap.state === "failed") aiError(snap.error || "Claude Code didn't finish signing in: try again");
+}
+
+async function typeIntoClaude(input) {
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  try {
+    await claudeChanged(await api("/api/ai-key/claude/type", { text }));
+  } catch (e) {
+    aiError(e.message);
+  }
+}
+
+async function cancelClaude() {
+  clearTimeout(state.claudeTimer);
+  try {
+    await api("/api/ai-key/claude/cancel", {});
+  } catch {
+    // it ends on its own after a while
+  }
+  state.claudeLogin = null;
+  state.claudeTerm = null;
+  renderProviders();
+}
+
+// --- a Copilot plan: GitHub's device sign-in, a code the person types at github.com.
+
+function deviceBox(d) {
+  return el(
+    "div",
+    { class: "ai-device" },
+    el(
+      "p",
+      {},
+      "Go to ",
+      el("a", { href: d.verification_uri, target: "_blank", rel: "noopener noreferrer", text: d.verification_uri }),
+      " and enter ",
+      el("code", { class: "ai-device-code", text: d.user_code }),
+      ". This connects once GitHub says you've signed in.",
+    ),
+    el("button", { type: "button", text: "Cancel", onclick: cancelDevice }),
+  );
+}
+
+async function signInWithDevice(p) {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
+  try {
+    const d = await api("/api/ai-key/device", { provider: p.id });
+    state.deviceLogin = { ...d, provider: p.id, label: p.label };
+    renderProviders();
+    pollDevice();
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+function pollDevice() {
+  clearTimeout(state.deviceTimer);
+  const d = state.deviceLogin;
+  if (!d) return;
+  state.deviceTimer = setTimeout(async () => {
+    if (state.deviceLogin !== d) return;
+    try {
+      const reply = await api("/api/ai-key/device/poll", {});
+      if (reply.state === "connected") {
+        state.deviceLogin = null;
+        showAiKey(reply);
+        if (state.columns.length) renderGrid();
+        toast(`Connected ${d.label}`);
+        return;
+      }
+      d.interval = reply.interval || d.interval;
+      pollDevice();
+    } catch (e) {
+      state.deviceLogin = null;
+      renderProviders();
+      aiError(e.message);
+    }
+  }, (d.interval || 5) * 1000);
+}
+
+function cancelDevice() {
+  clearTimeout(state.deviceTimer);
+  state.deviceLogin = null;
+  renderProviders();
 }
 
 async function loadAiKey() {
@@ -1848,37 +3012,135 @@ async function loadAiKey() {
   }
 }
 
-async function aiKeyChanged(request, done) {
+function aiError(message) {
   const error = $("#ai-key-error");
-  error.hidden = true;
-  for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = true;
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+async function aiKeyChanged(request, done, label) {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
   try {
-    showAiKey(await request());
-    $("#ai-key-input").value = "";
-    state.ai = (await api("/api/auth/me")).ai !== false;
+    const view = await request();
+    showAiKey(view);
     if (state.columns.length) renderGrid();
-    toast(done);
+    toast(view.checked === false ? `${done}, but ${label} couldn't be reached to check it just now` : done);
+    return true;
   } catch (e) {
-    error.textContent = e.message;
-    error.hidden = false;
+    aiError(e.message);
+    return false;
   } finally {
-    for (const b of [$("#ai-key-save"), $("#ai-key-remove")]) b.disabled = false;
+    state.aiBusy = false;
   }
 }
 
-function saveAiKey(e) {
-  e.preventDefault();
-  const key = $("#ai-key-input").value.trim();
+async function saveAiKey(p, input) {
+  const key = input.value.trim();
   if (!key) {
-    $("#ai-key-error").textContent = "Paste your Anthropic API key first";
-    $("#ai-key-error").hidden = false;
+    aiError(`Paste your ${p.label} API key first`);
     return;
   }
-  aiKeyChanged(() => api("/api/ai-key", { key }), "Saved your AI key");
+  if (await aiKeyChanged(() => api("/api/ai-key", { key, provider: p.id }), `Connected ${p.label}`, p.label)) {
+    input.value = "";
+  }
 }
 
-function removeAiKey() {
-  aiKeyChanged(() => api("/api/ai-key/remove", {}), "Removed your AI key");
+function removeAiKey(p) {
+  aiKeyChanged(() => api("/api/ai-key/remove", { provider: p.id }), `Disconnected ${p.label}`, p.label);
+}
+
+// Sign in on the provider's own site; it sends the browser back to this page with a code.
+async function signInTo(p) {
+  if (state.aiBusy) return;
+  state.aiBusy = true;
+  aiError("");
+  try {
+    const { url } = await api("/api/ai-key/oauth", { provider: p.id });
+    window.location.assign(url);
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+// A sign-in that came back to this page: exchange its code for the key, then tidy the link so
+// a reload doesn't try it again. True when the page came back from one.
+async function finishSignIn() {
+  const here = window.location;
+  const params = new URLSearchParams((here && here.search) || "");
+  if (!params.has(AI_CONNECT_PARAM)) return false;
+  window.history?.replaceState(null, "", here.pathname || "/");
+  const code = params.get("code");
+  if (!code) {
+    await loadAiKey();
+    aiError("The sign-in was cancelled, so nothing was connected");
+    return true;
+  }
+  try {
+    const view = await api("/api/ai-key/oauth/finish", { code, state: params.get("state") || "" });
+    showAiKey(view);
+    const label = (view.providers || []).find((p) => p.id === params.get(AI_CONNECT_PARAM))?.label || "your AI";
+    toast(`Connected ${label}`);
+  } catch (e) {
+    await loadAiKey();
+    aiError(e.message);
+  }
+  return true;
+}
+
+// The monthly cap on the account's own key: its own amount, none, or the server's default.
+function dollars(usd) {
+  return `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+}
+
+function showAiCap(view) {
+  const cap = view.cap || {};
+  $("#ai-cap-form").hidden = !view.saved;
+  $("#ai-cap-error").hidden = true;
+  const none = Boolean(cap.own) && cap.monthly_usd === null;
+  let status;
+  if (none) {
+    status = "No cap: AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
+  } else if (cap.own) {
+    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
+  } else if (cap.default != null) {
+    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
+  } else {
+    status = "This server sets no cap on your AI. Set one to pause its scans and drafts at an amount each month.";
+  }
+  $("#ai-cap-status").textContent = status;
+  $("#ai-cap-none").checked = none;
+  $("#ai-cap-input").disabled = none;
+  const amount = cap.own ? cap.monthly_usd : cap.default;
+  $("#ai-cap-input").value = amount == null ? "" : String(amount);
+}
+
+async function saveAiCap(e) {
+  e.preventDefault();
+  const error = $("#ai-cap-error");
+  error.hidden = true;
+  let monthly = null;
+  if (!$("#ai-cap-none").checked) {
+    monthly = Number($("#ai-cap-input").value);
+    if (!$("#ai-cap-input").value.trim() || !(monthly > 0)) {
+      error.textContent = "Type a monthly amount in US dollars, or tick No cap";
+      error.hidden = false;
+      return;
+    }
+  }
+  $("#ai-cap-save").disabled = true;
+  try {
+    showAiKey(await api("/api/ai-key/cap", { monthly_usd: monthly }));
+    toast(monthly === null ? "Removed the cap on your AI" : `Capped your AI at ${dollars(monthly)} a month per provider`);
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    $("#ai-cap-save").disabled = false;
+  }
 }
 
 // Each job a run is working on now, and what for it: "running" (with the run's step) or
@@ -1906,10 +3168,25 @@ async function tellEnded(id, runId) {
   if (!run) return;
   const result = (run.results || {})[String(id)];
   const why = (result && result.message) || run.error || "the run stopped before it finished";
+  if (run.what === "form") {
+    await tellFormRead(id, Boolean(result && result.state === "read"), why);
+    return;
+  }
   if (run.what === "revise") {
-    const made = result && result.state === "revised";
+    const made = result && ["revised", "added"].includes(result.state);
     const r = state.review;
-    if (r && r.id === id) {
+    if (r && r.id === id && r.adding) {
+      // A piece the form also asked for: say how it went, and show it once it's written.
+      const added = r.adding;
+      const what = addedWhat(added);
+      r.adding = null;
+      r.done = made ? `Added your ${what}: the preview shows ${added.more ? "them" : "it"}` : null;
+      if (made) r.piece = added.piece;
+      const error = $("#review-add-error");
+      error.textContent = made ? "" : `Couldn't add your ${what}: ${why}`;
+      error.hidden = made;
+      await reloadReview();
+    } else if (r && r.id === id) {
       // The review is open over the page's banner: say how it went inside it.
       r.done = made ? "Made your change: the preview shows it" : null;
       const error = $("#review-error");
@@ -1999,8 +3276,10 @@ function companyDetail(c) {
 }
 
 function renderCompanies() {
-  // A redraw while you type a note would lose it: wait until you leave the box.
-  const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest("#company-list");
+  // A redraw while you type a note would lose it: wait until you leave the box. A ticked
+  // checkbox keeps focus but holds nothing to lose, so its row redraws at once.
+  const focus = document.activeElement;
+  const typing = focus && focus.closest && focus.tagName === "TEXTAREA" && focus.closest("#company-list");
   if (typing) {
     state.companiesStale = true;
     return;
@@ -2284,6 +3563,23 @@ function wireMenu() {
   });
 }
 
+// On a server with accounts of its own (auth.provider "app"), the menu offers the Account page,
+// and Sign out ends this browser's session there and goes back to the sign-in page. Behind
+// Cloudflare Access, Sign out stays Access's own logout link.
+function wireSignIn(auth) {
+  if (auth.provider !== "app") return;
+  $("#menu-account").hidden = false;
+  $("#menu-sign-out").addEventListener("click", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/auth/signout", {});
+    } catch {
+      // signed out already: the sign-in page is next either way
+    }
+    location.assign("/signin");
+  });
+}
+
 // The setup survey's company pull, still adding jobs: onboarding.js hands over each snapshot
 // as {done, total, jobs} (companies checked, companies in all, jobs saved so far), or null
 // once there is no pull running. The Jobs tab says how far it has got, and an empty table
@@ -2310,6 +3606,7 @@ function wire() {
   }
   wireMenu();
   $("#banner-close").addEventListener("click", () => ($("#banner").hidden = true));
+  for (const id of DIALOGS) $(id).addEventListener("close", returnBanner);
   let searchTimer;
   $("#search").addEventListener("input", (e) => {
     clearTimeout(searchTimer);
@@ -2356,6 +3653,17 @@ function wire() {
   $("#questions-dialog").addEventListener("close", () => (state.questions = null));
   $("#review-form").addEventListener("submit", revisePiece);
   $("#review-undo").addEventListener("click", undoPiece);
+  $("#review-remove").addEventListener("click", removePiece);
+  $("#review-add-form").addEventListener("submit", addPiece);
+  $("#review-add-piece").addEventListener("change", (e) => {
+    if (!state.review) return;
+    state.review.addPiece = e.target.value;
+    $("#review-add-error").hidden = true;
+    fillAddDetails(state.review);
+    renderAddDetails();
+  });
+  $("#review-add-check").addEventListener("click", checkForm);
+  $("#review-add-browser").addEventListener("click", readFormInBrowser);
   $("#review-close").addEventListener("click", closeReview);
   $("#review-done").addEventListener("click", closeReview);
   $("#review-applied").addEventListener("click", markReviewedApplied);
@@ -2366,13 +3674,29 @@ function wire() {
   });
   $("#review-dialog").addEventListener("close", () => (state.review = null));
   $("#add-job-form").addEventListener("submit", addJob);
-  $("#ai-key-form").addEventListener("submit", saveAiKey);
-  $("#ai-key-remove").addEventListener("click", removeAiKey);
-  $("#apply-selected").addEventListener("click", () => {
-    applyTo(state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j)));
+  $("#apply-form").addEventListener("submit", startApply);
+  $("#apply-cancel").addEventListener("click", () => closeDialog($("#apply-dialog")));
+  $("#apply-dialog").addEventListener("close", () => (state.applying = null));
+  $("#ai-cap-form").addEventListener("submit", saveAiCap);
+  $("#ai-cap-none").addEventListener("change", () => {
+    $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
   });
+  $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
+  $("#remove-selected").addEventListener("click", () => removeSelected());
+  $("#removed-jobs").addEventListener("click", () => openRemoved());
+  $("#removed-close").addEventListener("click", () => closeDialog($("#removed-dialog")));
+  $("#removed-dialog").addEventListener("close", () => (state.removedList = null));
+  $("#toast-action").addEventListener("click", pressToast);
   $("#order-reset").addEventListener("click", resetOrder);
+  $("#cell-reset").addEventListener("click", () => {
+    const cell = state.cell;
+    const job = cell && state.jobs.find((j) => j.id === cell.id);
+    const col = cell && columnOf(cell.key);
+    const fields = job && col ? editedFields(job, col.key) : [];
+    if (fields.length) unmarkEdited(job, col, fields);
+  });
   wireColumnMenu();
+  wireCellMenu();
   const grid = $("#grid-wrap");
   wireDrag(grid);
   grid.addEventListener("click", (e) => {
@@ -2387,6 +3711,12 @@ function wire() {
     selectCell(cell);
     editCell(cell, e.target.closest("td[data-col]"));
   });
+  grid.addEventListener("contextmenu", (e) => {
+    if (e.target.closest("input, select, textarea, .multi-edit")) return;
+    const td = e.target.closest("td[data-col]");
+    const cell = td && cellAt(td);
+    if (cell) openCellMenu(cell, td, e);
+  });
   grid.addEventListener("keydown", (e) => {
     if (e.target.closest("input, button, select")) return;
     const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
@@ -2399,6 +3729,8 @@ function wire() {
     } else if (e.key === "Enter" && state.cell && columnOf(state.cell.key)?.edit) {
       e.preventDefault();
       editCell(state.cell);
+    } else if (isMenuKey(e) && state.cell) {
+      openCellMenu(state.cell, cellElement(state.cell), e);
     }
   });
 }
@@ -2407,11 +3739,13 @@ async function start() {
   try {
     const auth = await api("/api/auth/me");
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
+    wireSignIn(auth);
     wire();
-    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns };
+    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns, refreshScan };
     state.ai = auth.ai !== false;
+    state.agent = canBuild(auth);
     showCell();
-    loadAiKey();
+    if (!(await finishSignIn())) loadAiKey();
     state.started = true;
     openJobs(); // now if onboarding.js has already unlocked the page, else when it does
   } catch (e) {

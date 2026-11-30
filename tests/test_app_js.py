@@ -27,23 +27,30 @@ LOG = "/data/profiles/abc123/logs/20261126-101500-run1.log"
 def run_page(
     views: dict,
     failing: dict | None = None,
+    pending: list[str] | None = None,
     actions: list[str] | None = None,
     *,
     locked: bool = False,
     confirm: bool = False,
     storage: dict | None = None,
+    call: list | None = None,
+    search: str = "",
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
-    what localStorage holds when the page loads; confirm: answer every window.confirm OK."""
+    what localStorage holds when the page loads; confirm: answer every window.confirm OK; call:
+    [function name, *args], a page function to call, its result in "called"."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
         "failing": failing or {},
+        "pending": pending or [],
         "actions": actions or [],
         "locked": locked,
         "confirm": confirm,
         "storage": storage or {},
+        "call": call,
+        "search": search,
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -79,6 +86,7 @@ def jobs_view(jobs: list[dict], **extra) -> dict:
                 {"key": "company", "label": "Company"},
                 {"key": "title", "label": "Position"},
             ],
+            "layout": {"order": [], "hidden": []},
             "jobs": jobs,
             "statuses": list(ui.STATUSES),
             "ai": True,
@@ -148,13 +156,34 @@ def test_index_html_has_no_place_for_the_database_path():
     assert "apply-cmd" not in page
 
 
-def test_the_apply_confirm_and_tooltip_have_no_command_line():
-    shown = run_page(views([job(12), job(14)]), actions=["apply", "apply-selected"])
-    assert len(shown["confirms"]) == 2
-    assert "#12 Acme — ML Engineer 12" in shown["confirms"][0]
-    assert "#14 Acme" in shown["confirms"][1]
-    assert_no_cli_details(shown["confirms"])
+def test_the_apply_dialog_and_tooltip_have_no_command_line():
+    shown = run_page(views([job(12), job(14)]), actions=["apply"])
+    assert shown["confirms"] == []  # the page's own dialog asks, with this run's options
+    assert "Build an application packet" in shown["text"]
+    assert "#12 Acme — ML Engineer 12" in shown["text"]
+    assert_no_cli_details(shown["text"])
     assert "Build this job's application packet" in shown["text"]
+    shown = run_page(views([job(12), job(14)]), actions=["apply-selected"])
+    assert "Build 2 application packets" in shown["text"]
+    assert "#14 Acme — ML Engineer 14" in shown["text"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_build_sends_the_ticked_switches_and_rebuild_for_a_ready_job():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    page = views([ready, job(14)]) | {"/api/apply": {"run": {"ids": [12]}}}
+    shown = run_page(page, actions=[{"click": "rebuild", "id": 12}, "apply-go"])
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/apply"]
+    assert sent == [{"ids": [12], "optional_letters": False, "essays": False, "rebuild": True}]
+    assert any(t.startswith("Rebuilding the packet for #12") for t in shown["text"])
+
+
+def test_a_ready_job_offers_rebuild_with_no_command_line():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    shown = run_page(views([ready, job(14)]))
+    assert "Rebuild" in shown["text"]
+    assert any(s.startswith("Build this job's packet again") for s in shown["text"])
+    assert_no_cli_details(shown["text"])
 
 
 def test_an_empty_jobs_table_points_at_the_companies_tab_and_add_job():
@@ -183,6 +212,76 @@ def test_the_scan_button_names_the_companies_tabs_checked_companies():
     assert "Scan checked companies" in shown["text"]
     assert "Scan every company ticked on this tab" in shown["text"]
     assert not any("Scan selected companies" in t for t in shown["text"])
+
+
+def scan_done(*companies, state: str = "done") -> dict:
+    """A finished page Scan with how each (name, state, message) company went."""
+    rows = [{"name": n, "state": st, "jobs": 2 if st == "done" else None, "source": None,
+             "message": m} for n, st, m in companies]  # fmt: skip
+    count = lambda st: sum(r["state"] == st for r in rows)  # noqa: E731
+    summary = {"scanned": count("done"), "skipped": count("skipped"), "failed": count("failed"),
+               "companies": rows}  # fmt: skip
+    return {"state": state, "companies": [r["name"] for r in rows], "code": 1, "error": "",
+            "summary": summary, "output": "ran scan"}  # fmt: skip
+
+
+RUNNING_SCAN = {"state": "running", "companies": ["Fidelity", "Broken", "Globex"]}
+MIXED_SCAN = scan_done(("Fidelity", "done", "2 jobs"), ("Broken", "failed", "board is down"),
+                       ("Globex", "skipped", "no job board on file yet"))  # fmt: skip
+
+
+def finished_scan(view: dict) -> dict:
+    """The page as a scan it saw running finishes with view."""
+    return run_page(views([job(1)]) | {"/api/scan": [RUNNING_SCAN, view]}, actions=["scan-poll"])
+
+
+def test_a_scan_with_problems_says_what_it_scanned_skipped_and_failed():
+    shown = finished_scan(MIXED_SCAN)
+    toast = shown["toast"]
+    assert toast.startswith("Scan finished with problems")
+    assert "1 company scanned, 1 skipped (no job board), 1 failed" in toast
+    assert "try it again" not in toast
+    text = " | ".join(shown["text"])
+    assert "Broken: board is down" in text and "Globex: no job board on file yet" in text
+
+
+def test_a_clean_scan_says_how_many_companies_it_scanned():
+    shown = finished_scan(scan_done(("Fidelity", "done", "2 jobs"), ("Zeta", "done", "1 job")))
+    assert shown["toast"] == "Scan complete: 2 companies scanned; jobs are ranked below"
+    assert any("Last scan: 2 companies scanned" in s for s in shown["text"])
+
+
+def test_a_scan_where_every_company_failed_names_each_reason_not_a_retry():
+    view = scan_done(("Broken", "failed", "board is down"),
+                     ("Globex", "skipped", "no job board on file yet"), state="failed")  # fmt: skip
+    shown = finished_scan(view)
+    assert shown["toast"].startswith("Scan failed: no company could be scanned")
+    assert "try it again" not in shown["toast"]
+    assert any("Broken: board is down" in s for s in shown["text"])
+
+
+def test_a_scan_that_could_not_run_still_says_try_it_again():
+    shown = finished_scan({"state": "failed", "companies": ["Acme"], "error": "couldn't run scan",
+                           "summary": None, "output": ""})  # fmt: skip
+    assert shown["toast"] == "Scan couldn't run; try it again"
+
+
+def test_a_finished_scan_reloads_the_jobs_and_companies():
+    shown = finished_scan(MIXED_SCAN)
+    assert requested(shown, "/api/jobs") == 2 and requested(shown, "/api/companies") == 2
+
+
+def test_the_last_scans_summary_shows_when_the_page_opens():
+    shown = run_page(views([job(1)]) | {"/api/scan": MIXED_SCAN})
+    assert any("Last scan: 1 company scanned, 1 skipped (no job board), 1 failed" in s
+               for s in shown["text"])  # fmt: skip
+    assert any("Broken: board is down" in s for s in shown["text"])
+    assert shown["toast"] == ""  # nothing finished while the page watched
+
+
+def test_no_scan_yet_shows_no_summary():
+    shown = run_page(views([job(1)]))
+    assert not any(s.startswith("Last scan") for s in shown["text"])
 
 
 def test_the_jobs_tab_has_no_columns_dropdown():
@@ -364,6 +463,21 @@ def test_a_built_packet_opens_for_review_over_the_page():
     assert "https://acme.example/jobs/12" in shown["links"]
 
 
+def test_the_review_says_when_it_left_out_a_stored_link_that_is_not_a_web_page():
+    out = review_views()
+    out["/api/review/12"] = REVIEW | {"url": "", "skipped": "https://[bad"}
+    shown = run_page(out, actions=[{"click": "review", "id": 12}])
+    note = [t for t in shown["text"] if "https://[bad" in t]
+    assert note == ["This job's stored link isn't a web page, so it can't open: https://[bad"]
+    assert "https://[bad" not in shown["links"]
+
+
+def test_the_review_says_nothing_about_a_link_it_opens():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert not [t for t in shown["text"] if "isn't a web page" in t]
+    assert "https://acme.example/jobs/12" in shown["links"]
+
+
 def test_the_review_shows_each_piece_in_turn():
     shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert "Dear Acme," in shown["text"] and "Jane Doe" not in shown["text"]
@@ -413,11 +527,14 @@ def test_the_review_shows_each_document_as_its_rendered_pdf():
     assert "/api/packet/12/12_Acme_Resume.docx" in shown["links"]  # the .docx still downloads
 
 
-def test_the_review_renders_each_documents_pdf_when_it_is_shown():
+def test_the_review_renders_every_documents_pdf_as_it_opens():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
+    assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
     assert shown["frames"] == ["/api/review/12/letter.pdf"]
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
-    assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
+    assert len(renders) == 2  # picking the tab asks for nothing more
 
 
 def test_download_for_submission_includes_the_pdfs_unless_unticked():
@@ -429,6 +546,40 @@ def test_download_for_submission_includes_the_pdfs_unless_unticked():
     )
     assert "/api/review/12/packet.zip" in shown["links"]
     assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+
+
+def test_download_for_submission_offers_the_pdfs_only_once_every_one_is_ready():
+    shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["withPdfs"] == {"shown": True, "checked": True, "disabled": False}
+    shown = run_page(
+        pdf_views(),
+        pending=["/api/review/12/pdf/letter"],  # the resume is ready, the letter still renders
+        actions=[{"click": "review", "id": 12}],
+    )
+    assert shown["withPdfs"]["disabled"] is True
+    assert "/api/review/12/packet.zip" in shown["links"]
+    assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+    assert any("Making the PDFs" in s for s in shown["text"])
+
+
+def test_a_pdf_that_failed_unticks_include_pdfs_and_the_review_says_why():
+    shown = run_page(
+        pdf_views(),
+        failing={"/api/review/12/pdf/letter": "Couldn't make the PDF: Word crashed"},
+        actions=[{"click": "review", "id": 12}],  # the resume, which rendered, is showing
+    )
+    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["withPdfs"] == {"shown": True, "checked": False, "disabled": True}
+    assert "/api/review/12/packet.zip" in shown["links"]
+    assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
+    assert any("Cover letter" in s and "Couldn't make the PDF: Word crashed" in s
+               for s in shown["text"])  # fmt: skip
+    assert shown["banner"] == ""
+
+
+def test_a_server_without_pdfs_hides_include_pdfs():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["withPdfs"]["shown"] is False
 
 
 def test_a_server_without_pdfs_shows_the_text_and_says_why():
@@ -509,6 +660,113 @@ def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
     )
     assert len(failed["sheets"]) == 1 and failed["frames"] == []
     assert any("Couldn't make the PDF: Word crashed" in s for s in failed["text"])
+
+
+# Where the drawn page breaks: planPages lays measured blocks (px from each block's top: its
+# height, where its text ends, its space before and the boundaries between its lines) onto
+# sheets with room px each, as a list of sheets of pieces {at: block, from, to}.
+
+ROOM = 100
+
+
+def block(height, *, bottom=None, before=0, lines=1, **flags):
+    """A measured block: lines of equal height filling it below its space before."""
+    bottom = height if bottom is None else bottom
+    step = (bottom - before) / lines
+    cuts = [round(before + step * k, 2) for k in range(1, lines)]
+    return {"height": height, "bottom": bottom, "before": before, "cuts": cuts} | flags
+
+
+def plan(*items):
+    shown = run_page(views([]), call=["planPages", list(items), ROOM])
+    return [[(p["at"], p["from"], p["to"]) for p in sheet] for sheet in shown["called"]]
+
+
+def test_blocks_that_fit_share_a_sheet():
+    assert plan(block(40), block(40)) == [[(0, 0, None), (1, 0, None)]]
+
+
+def test_a_page_break_starts_a_sheet_and_keeps_the_space_before():
+    assert plan(block(10), {"kind": "break"}, block(20, before=5)) == [
+        [(0, 0, None)],
+        [(2, 0, None)],
+    ]
+
+
+def test_a_block_that_runs_past_the_margin_starts_the_next_sheet_without_its_space_before():
+    assert plan(block(70), block(50, before=10)) == [[(0, 0, None)], [(1, 10, None)]]
+
+
+def test_space_after_may_run_past_the_bottom_margin():
+    assert plan(block(105, bottom=95), block(10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
+def test_a_paragraph_taller_than_the_space_left_splits_at_a_line_boundary():
+    assert plan(block(70), block(50, lines=5)) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+
+
+def test_a_paragraph_longer_than_a_sheet_runs_over_as_many_as_it_needs():
+    assert plan(block(250, lines=25)) == [[(0, 0, 100)], [(0, 100, 200)], [(0, 200, None)]]
+
+
+def test_keep_lines_moves_the_paragraph_whole():
+    assert plan(block(70), block(50, lines=5, keep_lines=True)) == [
+        [(0, 0, None)],
+        [(1, 0, None)],
+    ]
+
+
+def test_keep_lines_still_splits_a_paragraph_taller_than_a_sheet():
+    assert plan(block(10), block(150, lines=15, keep_lines=True)) == [
+        [(0, 0, None)],
+        [(1, 0, 100)],
+        [(1, 100, None)],
+    ]
+
+
+def test_widow_control_leaves_no_last_line_alone_at_the_top():
+    assert plan(block(60), block(50, lines=5)) == [[(0, 0, None), (1, 0, 40)], [(1, 40, None)]]
+    assert plan(block(60), block(50, lines=5, widow=True)) == [
+        [(0, 0, None), (1, 0, 30)],
+        [(1, 30, None)],
+    ]
+
+
+def test_widow_control_leaves_no_first_line_alone_at_the_bottom():
+    assert plan(block(85), block(50, lines=5, widow=True)) == [
+        [(0, 0, None)],
+        [(1, 0, None)],
+    ]
+
+
+def test_keep_with_next_moves_a_heading_to_the_sheet_its_paragraph_starts_on():
+    body, heading, para = block(80), block(15, before=5), block(30, lines=3)
+    assert plan(body, heading, para) == [[(0, 0, None), (1, 0, None)], [(2, 0, None)]]
+    kept = heading | {"keep_next": True}
+    assert plan(body, kept, para) == [[(0, 0, None)], [(1, 5, None), (2, 0, None)]]
+
+
+def test_keep_with_next_is_dropped_when_what_it_keeps_together_is_taller_than_a_sheet():
+    kept = block(60, lines=6, keep_next=True)
+    assert plan(block(10), kept, kept, block(10)) == [
+        [(0, 0, None), (1, 0, None), (2, 0, 30)],
+        [(2, 30, None), (3, 0, None)],
+    ]
+
+
+def test_a_table_split_across_sheets_repeats_its_header_rows_atop_the_next():
+    table = block(60, lines=6, header=10)  # rows 10 px tall, the first a header row
+    assert plan(block(70), table) == [[(0, 0, None), (1, 0, 30)], [(1, 0, 10), (1, 30, None)]]
+    assert plan(block(70), block(60, lines=6)) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+
+
+def test_a_table_longer_than_two_sheets_repeats_its_header_rows_on_each():
+    table = block(250, lines=25, header=10)
+    assert plan(table) == [[(0, 0, 100)], [(0, 0, 10), (0, 100, 190)], [(0, 0, 10), (0, 190, None)]]
+
+
+def test_a_table_moved_whole_to_the_next_sheet_has_its_header_rows_once():
+    assert plan(block(95), block(30, lines=3, header=10)) == [[(0, 0, None)], [(1, 0, None)]]
 
 
 def test_a_piece_without_a_layout_still_shows_its_text():
@@ -613,6 +871,428 @@ def test_a_revision_ending_with_the_review_closed_tells_the_page():
     assert shown["banner"] == "Couldn't change #12's packet: the agent isn't signed in"
 
 
+# --- Found another application requirement?: adding a piece the packet lacks ---
+
+RESUME_ONLY = {
+    **REVIEW,
+    "pieces": REVIEW["pieces"][:1],
+    "addable": [
+        {"piece": "letter", "label": "Cover letter"},
+        {"piece": "answers", "label": "Essay answers"},
+    ],
+}
+
+
+def add_views(runs=None, review=None):
+    out = review_views(runs=runs)
+    out["/api/review/12"] = review if review is not None else RESUME_ONLY
+    out["/api/review/add"] = {"run": run(2, [12], "queued", what="revise")}
+    return out
+
+
+def test_the_review_offers_to_add_what_the_packet_lacks():
+    assert ">Found another application requirement?</h3>" in INDEX.read_text(encoding="utf-8")
+    shown = run_page(add_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is True
+    assert shown["reviewAdd"]["options"] == ["letter", "answers"]
+    assert shown["reviewAdd"]["label"] == "What the form says about the cover letter (optional)"
+    full = {**REVIEW, "addable": []}
+    shown = run_page(add_views(review=full), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is False
+
+
+def test_an_older_server_without_addable_pieces_shows_no_add_section():
+    shown = run_page(add_views(review=REVIEW), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is False
+
+
+def test_adding_a_cover_letter_asks_the_ai_to_write_it():
+    shown = run_page(
+        add_views(),
+        actions=[{"click": "review", "id": 12}, {"add": "letter", "details": "  To Dana Lee "}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "letter", "details": "To Dana Lee"}]
+    assert (
+        "The AI is writing your cover letter: the review shows it once it's done" in shown["text"]
+    )
+    assert shown["banner"] == ""
+
+
+def test_the_details_box_asks_for_the_essay_questions():
+    shown = run_page(
+        add_views(), actions=[{"click": "review", "id": 12}, {"add": "answers", "details": " "}]
+    )
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert "Paste the essay questions from the application form first" in shown["text"]
+
+
+def test_an_add_the_server_refuses_says_why():
+    shown = run_page(
+        add_views(),
+        failing={"/api/review/add": "the packet already has a cover letter"},
+        actions=[{"click": "review", "id": 12}, {"add": "letter"}],
+    )
+    assert "Couldn't ask for that: the packet already has a cover letter" in shown["text"]
+
+
+FOUND = {
+    "read": True,
+    "materials": ["Resume", "Cover Letter (optional)"],
+    "missing": [
+        {"piece": "letter", "label": "Cover letter",
+         "why": "The form asks for a cover letter (optional)", "details": "Address it to Dana."},
+        {"piece": "answers", "label": "Essay answers", "why": "The form asks 1 essay question",
+         "details": "Why Acme?\nIn 200 words or fewer."},
+    ],
+    "rule": "",
+    "message": "The form asks for what's picked below: check it, then have the AI write it.",
+    "addable": RESUME_ONLY["addable"],
+}  # fmt: skip
+
+
+def check_views(found=None, review=None):
+    out = add_views(review=review)
+    out["/api/review/form"] = FOUND if found is None else found
+    return out
+
+
+def test_checking_the_form_again_marks_and_fills_in_what_it_asks_for():
+    shown = run_page(check_views(), actions=[{"click": "review", "id": 12}, "check-form"])
+    assert [c["body"] for c in shown["calls"] if c["path"] == "/api/review/form"] == [{"id": 12}]
+    add = shown["reviewAdd"]
+    assert add["check"] == {"text": "Check the form again", "disabled": False}
+    assert add["suggested"] == ["letter", "answers"] and add["picked"] == "letter"
+    assert add["details"] == "Address it to Dana."
+    assert "The form asks for a cover letter (optional)" in add["found"]
+    assert "The form asks 1 essay question" in add["found"]
+    assert "The form asks for what's picked below" in add["found"]
+
+
+def test_picking_another_suggested_piece_fills_in_its_essay_questions():
+    shown = run_page(
+        check_views(), actions=[{"click": "review", "id": 12}, "check-form", {"pickAdd": "answers"}]
+    )
+    assert shown["reviewAdd"]["details"] == "Why Acme?\nIn 200 words or fewer."
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+
+
+def test_the_filled_in_questions_are_sent_as_the_person_leaves_them():
+    shown = run_page(
+        check_views(),
+        actions=[
+            {"click": "review", "id": 12}, "check-form", {"add": "answers", "keep": True},
+        ],
+    )  # fmt: skip
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "answers", "details": "Why Acme?\nIn 200 words or fewer."}]
+
+
+def test_what_the_person_typed_is_never_replaced_by_a_suggestion():
+    page = check_views()
+    actions = [{"click": "review", "id": 12}, {"pickAdd": "answers"}]
+    shown = run_page(page, actions=[*actions, "check-form"])
+    assert shown["reviewAdd"]["picked"] == "letter"  # nothing typed yet: the first suggestion
+    typed = {"type": "review-add-details", "text": "My own questions"}
+    shown = run_page(page, actions=[*actions, typed, "check-form", {"pickAdd": "letter"}])
+    assert shown["reviewAdd"]["details"] == "My own questions"
+
+
+def test_a_form_that_cant_be_read_says_so_and_the_add_still_works():
+    unread = {"read": False, "materials": [], "missing": [], "rule": "",
+              "message": "Couldn't read the application form from the job's board.",
+              "addable": RESUME_ONLY["addable"]}  # fmt: skip
+    shown = run_page(
+        check_views(found=unread),
+        actions=[{"click": "review", "id": 12}, "check-form", {"add": "letter"}],
+    )
+    assert shown["reviewAdd"]["found"] == "Couldn't read the application form from the job's board."
+    assert shown["reviewAdd"]["suggested"] == []
+    assert [c["body"]["piece"] for c in shown["calls"] if c["path"] == "/api/review/add"] == [
+        "letter"
+    ]
+
+
+def test_a_check_the_server_refuses_says_why():
+    shown = run_page(
+        check_views(),
+        failing={"/api/review/form": "#12 has no packet folder"},
+        actions=[{"click": "review", "id": 12}, "check-form"],
+    )
+    assert "Couldn't check the form: #12 has no packet folder" in shown["text"]
+
+
+def test_checking_the_form_marks_more_essay_questions_with_only_the_unanswered_ones():
+    more = {"piece": "answers", "label": "More essay questions", "more": True}
+    review = {**REVIEW, "addable": [more]}
+    found = {**FOUND, "addable": [more],
+             "missing": [{**more, "why": "The form asks 1 essay question your essay answers "
+                                         "don't answer yet", "details": "Why you?"}]}  # fmt: skip
+    actions = [{"click": "review", "id": 12}, "check-form"]
+    shown = run_page(check_views(found=found, review=review), actions=actions)
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["answers"] and add["picked"] == "answers"
+    assert add["details"] == "Why you?"
+    assert "your essay answers don't answer yet" in add["found"]
+
+
+def test_a_rule_the_form_shows_drops_the_essays_from_the_add_section():
+    ruled = {**FOUND, "missing": FOUND["missing"][:1], "rule": "Do not use AI.",
+             "addable": RESUME_ONLY["addable"][:1]}  # fmt: skip
+    shown = run_page(
+        check_views(found=ruled), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["options"] == ["letter"]
+
+
+UNREAD_BROWSER = {
+    "read": False, "materials": [], "missing": [], "rule": "", "source": "", "browser": True,
+    "message": "Couldn't read the application form from the job's board. The AI can read it "
+               "in a browser instead.",
+    "addable": RESUME_ONLY["addable"],
+}  # fmt: skip
+
+
+def test_a_form_the_board_cant_read_offers_a_browser_read():
+    shown = run_page(
+        check_views(found=UNREAD_BROWSER), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["browser"] == {
+        "shown": True, "text": "Read it in a browser", "disabled": False
+    }  # fmt: skip
+    assert "The AI can read it in a browser instead." in shown["reviewAdd"]["found"]
+
+
+def test_no_browser_read_is_offered_unless_the_server_says_so():
+    shown = run_page(check_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["browser"]["shown"] is False  # before any check
+    unread = {**UNREAD_BROWSER, "browser": False}
+    shown = run_page(
+        check_views(found=unread), actions=[{"click": "review", "id": 12}, "check-form"]
+    )
+    assert shown["reviewAdd"]["browser"]["shown"] is False
+
+
+def browser_views(result: dict, state: str = "done", found=None) -> dict:
+    """#12's review: its board can't read the form, a browser read is queued, runs, then
+    ends; the check after it finds what the form asks (found)."""
+    before = run(3, [12], "running", what="form", job=12,
+                 step="Reading the application form in a browser")  # fmt: skip
+    after = run(3, [12], state, what="form", results={"12": result})
+    out = check_views(found=[UNREAD_BROWSER, {**FOUND, "source": "browser", "browser": True}])
+    if found is not None:
+        out["/api/review/form"] = found
+    out["/api/review/form/browser"] = {"run": before}
+    out["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    return out
+
+
+def test_reading_the_form_in_a_browser_marks_what_it_asks_once_done():
+    page = browser_views({"state": "read", "message": "Read the application form: 5 fields"})
+    actions = [{"click": "review", "id": 12}, "check-form", "read-form-in-browser"]
+    shown = run_page(page, actions=actions)
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/form/browser"]
+    assert sent == [{"id": 12}]
+    assert (
+        "The AI is reading the form in a browser: the review marks what it asks for once it's "
+        "done" in shown["text"]
+    )
+    assert shown["reviewAdd"]["browser"]["disabled"] is True  # while it reads
+    shown = run_page(page, actions=[*actions, "poll"])
+    checks = [c for c in shown["calls"] if c["path"] == "/api/review/form"]
+    assert len(checks) == 2  # checked again once the read was done
+    add = shown["reviewAdd"]
+    assert add["suggested"] == ["letter", "answers"] and add["details"] == "Address it to Dana."
+
+
+def test_a_browser_read_that_stopped_says_why_inside_the_review():
+    page = browser_views(
+        {"state": "failed", "message": "the browser agent stopped at a sign-in or account step"},
+        "failed",
+    )
+    actions = [{"click": "review", "id": 12}, "check-form", "read-form-in-browser", "poll"]
+    shown = run_page(page, actions=actions)
+    assert (
+        "Couldn't read the form in a browser: the browser agent stopped at a sign-in or "
+        "account step" in shown["text"]
+    )
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/form"]) == 1
+    assert shown["banner"] == ""
+
+
+def test_a_browser_read_that_ends_before_the_page_sees_it_run_still_says_how_it_went():
+    page = browser_views({"state": "failed", "message": "claude isn't signed in"}, "failed")
+    page["/api/runs"] = [{"runs": []}, {"runs": [page["/api/runs"][2]["runs"][0]]}]
+    shown = run_page(
+        page, actions=[{"click": "review", "id": 12}, "check-form", "read-form-in-browser"]
+    )
+    assert "Couldn't read the form in a browser: claude isn't signed in" in shown["text"]
+    assert shown["reviewAdd"]["browser"] == {
+        "shown": True, "text": "Read it in a browser", "disabled": False
+    }  # fmt: skip
+
+
+def test_a_browser_read_the_server_refuses_says_why():
+    shown = run_page(
+        check_views(found=UNREAD_BROWSER),
+        failing={"/api/review/form/browser": "This server can't read forms in a browser"},
+        actions=[{"click": "review", "id": 12}, "check-form", "read-form-in-browser"],
+    )
+    assert (
+        "Couldn't read the form in a browser: This server can't read forms in a browser"
+        in shown["text"]
+    )
+
+
+def added_views(result: dict, state: str = "done") -> dict:
+    """The review of a resume-only packet: an add queued, then running, then ended."""
+    before = run(2, [12], "running", what="revise", job=12, step="Writing your cover letter")
+    after = run(2, [12], state, what="revise", results={"12": result})
+    with_letter = {**REVIEW, "addable": [{"piece": "answers", "label": "Essay answers"}]}
+    out = add_views(
+        review=[RESUME_ONLY, with_letter if result["state"] == "added" else RESUME_ONLY]
+    )
+    out["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    return out
+
+
+def test_an_added_piece_shows_in_the_review_once_written():
+    page = added_views({"state": "added", "message": ""})
+    shown = run_page(page, actions=[{"click": "review", "id": 12}, {"add": "letter"}, "poll"])
+    assert "Added your cover letter: the preview shows it" in shown["text"]
+    assert "Dear Acme," in shown["text"] and "Jane Doe" not in shown["text"]  # its tab is shown
+    assert shown["reviewAdd"]["options"] == ["answers"]
+    assert shown["banner"] == ""
+
+
+def test_an_add_that_failed_says_why_inside_the_review():
+    page = added_views({"state": "failed", "message": "the agent isn't signed in"}, "failed")
+    shown = run_page(page, actions=[{"click": "review", "id": 12}, {"add": "letter"}, "poll"])
+    assert "Couldn't add your cover letter: the agent isn't signed in" in shown["text"]
+    assert shown["banner"] == ""
+
+
+def test_the_add_waits_while_a_run_works_on_the_packet():
+    busy = run(2, [12], "running", what="revise", job=12, step="Revising your resume")
+    shown = run_page(add_views(runs=[busy]), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["disabled"] is True
+
+
+# --- taking out a piece added from the review, and more essay questions ---
+
+WITH_ANSWERS = {
+    **REVIEW,
+    "pieces": [
+        *REVIEW["pieces"],
+        {"piece": "answers", "label": "Essay answers", "file": "answers.md",
+         "text": "## 1. Why Acme?"},
+    ],
+    "addable": [{"piece": "answers", "label": "More essay questions", "more": True}],
+}  # fmt: skip
+
+
+def removable_views(runs=None):
+    """The review of #12, whose cover letter was added from the review (so it may be removed)."""
+    out = review_views(runs=runs)
+    resume, letter = REVIEW["pieces"]
+    added = {**REVIEW, "pieces": [{**resume, "remove": False}, {**letter, "remove": True}]}
+    removed = {**REVIEW, "pieces": [{**resume, "remove": False}], "addable": RESUME_ONLY["addable"]}
+    out["/api/review/12"] = [added, removed]
+    out["/api/review/remove"] = {"removed": "letter", "flags": []}
+    return out
+
+
+def test_the_review_offers_to_remove_only_a_piece_added_from_it():
+    shown = run_page(removable_views(), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewRemove"]["shown"] is False  # the resume came with the build
+    shown = run_page(removable_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["reviewRemove"] == {
+        "shown": True, "disabled": False, "text": "Remove this cover letter"
+    }  # fmt: skip
+
+
+def test_an_older_server_without_remove_shows_no_remove_button():
+    shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
+    assert shown["reviewRemove"]["shown"] is False
+
+
+def test_remove_asks_first_then_takes_the_piece_out():
+    shown = run_page(
+        removable_views(),
+        actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"],
+        confirm=True,
+    )
+    assert shown["confirms"] == [
+        "Remove the cover letter you added? It's deleted from this packet, with any changes "
+        "made to it."
+    ]
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/remove"]
+    assert sent == [{"id": 12, "piece": "letter"}]
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/12"]) == 2  # reloaded
+    assert "Removed your cover letter" in shown["text"]
+    assert "Jane Doe" in shown["text"]  # the resume shows in its place
+    assert shown["reviewRemove"]["shown"] is False and shown["banner"] == ""
+    assert shown["reviewAdd"]["options"] == ["letter", "answers"]  # it can be added again
+
+
+def test_remove_does_nothing_when_the_person_cancels():
+    shown = run_page(
+        removable_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"]
+    )
+    assert len(shown["confirms"]) == 1
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/remove"]
+
+
+def test_remove_says_why_it_could_not_take_the_piece_out():
+    shown = run_page(
+        removable_views(),
+        failing={"/api/review/remove": "a run is working on #12's packet"},
+        actions=[{"click": "review", "id": 12}, {"tab": "letter"}, "remove"],
+        confirm=True,
+    )
+    assert "Couldn't remove it: a run is working on #12's packet" in shown["text"]
+
+
+def test_remove_waits_while_a_run_works_on_the_packet():
+    revising = run(2, [12], "running", what="revise", job=12, step="Revising your letter")
+    shown = run_page(
+        removable_views(runs=[revising]), actions=[{"click": "review", "id": 12}, {"tab": "letter"}]
+    )
+    assert shown["reviewRemove"]["disabled"] is True
+
+
+def test_a_packet_with_essay_answers_offers_more_questions():
+    shown = run_page(add_views(review=WITH_ANSWERS), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewAdd"]["shown"] is True
+    assert shown["reviewAdd"]["options"] == ["answers"]
+    assert "More essay questions" in shown["text"]
+    assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+    shown = run_page(
+        add_views(review=WITH_ANSWERS),
+        actions=[{"click": "review", "id": 12}, {"add": "answers", "details": "Why now?"}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/add"]
+    assert sent == [{"id": 12, "piece": "answers", "details": "Why now?"}]
+    assert (
+        "The AI is drafting your new essay questions: the review shows them once it's done"
+        in shown["text"]
+    )
+
+
+def test_more_questions_once_drafted_show_in_the_answers():
+    before = run(2, [12], "running", what="revise", job=12, step="Drafting your essay answers")
+    after = run(2, [12], "done", what="revise", results={"12": {"state": "added", "message": ""}})
+    page = add_views(review=WITH_ANSWERS)
+    page["/api/runs"] = [{"runs": []}, {"runs": [before]}, {"runs": [after]}]
+    shown = run_page(
+        page,
+        actions=[{"click": "review", "id": 12}, {"add": "answers", "details": "Why now?"}, "poll"],
+    )
+    assert "Added your new essay questions: the preview shows them" in shown["text"]
+    assert "## 1. Why Acme?" in shown["text"]  # the answers tab is shown
+
+
 def test_a_toast_raised_over_an_open_dialog_shows_above_it():
     shown = run_page(review_views(), actions=[{"click": "review", "id": 12}, {"revise": "Warmer"}])
     assert shown["top"] == ["review-dialog", "toast"]
@@ -626,6 +1306,55 @@ def test_a_showing_toast_stays_above_a_dialog_opened_after_it():
     page["/api/review/12"] = REVIEW
     shown = run_page(page, actions=["poll", {"click": "review", "id": 12}])
     assert shown["top"] == ["review-dialog", "toast"]
+
+
+def other_build_fails_views() -> dict:
+    """The review of #12 can open, and the poll finds #13's build failed."""
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    before = run(1, [13], "running", job=13, step="Tailoring your resume")
+    failed = {"13": {"state": "failed", "message": "the agent isn't signed in"}}
+    after = run(1, [13], "failed", code=1, results=failed)
+    out = poll_views([ready, job(13)], before, after, [ready, job(13)])
+    out["/api/review/12"] = REVIEW
+    return out
+
+
+OTHER_BUILD_FAILED = "Couldn't build #13's packet: the agent isn't signed in"
+
+
+def test_an_error_raised_while_the_review_is_open_shows_inside_it():
+    shown = run_page(other_build_fails_views(), actions=[{"click": "review", "id": 12}, "poll"])
+    assert "review-dialog" in shown["opened"]
+    assert shown["banner"] == OTHER_BUILD_FAILED
+    assert shown["bannerIn"] == "review-dialog"  # the page behind a modal dialog is inert
+
+
+def test_an_error_raised_with_no_dialog_open_stays_on_the_page():
+    shown = run_page(other_build_fails_views(), actions=["poll"])
+    assert shown["banner"] == OTHER_BUILD_FAILED and shown["bannerIn"] == "banner-slot"
+
+
+def test_the_error_can_be_dismissed_inside_the_open_review():
+    shown = run_page(
+        other_build_fails_views(),
+        actions=[{"click": "review", "id": 12}, "poll", {"press": "banner-close"}],
+    )
+    assert "review-dialog" in shown["opened"] and shown["banner"] == ""
+
+
+def test_an_error_shown_in_the_review_goes_back_to_the_page_when_it_closes():
+    shown = run_page(
+        other_build_fails_views(),
+        actions=[{"click": "review", "id": 12}, "poll", {"press": "review-done"}],
+    )
+    assert "review-dialog" not in shown["opened"]
+    assert shown["banner"] == OTHER_BUILD_FAILED and shown["bannerIn"] == "banner-slot"
+
+
+def test_the_error_banner_has_a_home_on_the_page_to_return_to():
+    page = INDEX.read_text(encoding="utf-8")
+    slot = page[page.index('<div id="banner-slot">') : page.index("<main>")]
+    assert 'id="banner"' in slot and 'id="banner-close"' in slot
 
 
 def test_index_html_shows_the_toast_in_the_top_layer():
@@ -891,6 +1620,104 @@ def test_enter_on_the_cancel_button_does_not_save_the_checklist():
     assert updates(shown) == []
 
 
+def corrected_views(jobs: list[dict], after: list[dict] | None = None) -> dict:
+    cols = [c for c in ui.COLUMNS if c["key"] in (*EDIT_KEYS, "pay", "where")]
+    out = views(jobs)
+    out["/api/jobs"] = jobs_view(jobs, columns=cols)
+    if after is not None:
+        out["/api/jobs/unmark"] = {"ok": True, "id": jobs[0]["id"], "job": after[0], "jobs": after}
+    return out
+
+
+def unmarks(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/unmark"]
+
+
+def test_corrected_cells_are_marked_with_tooltip_and_offer_reset():
+    edited_job = job(
+        12,
+        pay="",
+        where="Boston, MA (A)",
+        notes="met at fair",
+        edited=["pay", "locations"],
+    )
+    reset_job = edited_job | {"edited": ["locations"]}
+    shown = run_page(corrected_views([edited_job]))
+    assert shown["correctedCells"] == [
+        {"id": 12, "key": "where", "title": "Boston, MA (A)\nCorrected by you"},
+        {"id": 12, "key": "pay", "title": "Corrected by you"},
+    ]
+    assert shown["cellReset"]["shown"] is False
+
+    # Right-clicking an uncorrected cell leaves the browser menu alone; selecting it hides reset.
+    plain = run_page(
+        corrected_views([edited_job]),
+        actions=[{"select": "notes", "id": 12}, {"rightClickCell": {"id": 12, "key": "notes"}}],
+    )
+    assert plain["cellMenu"] == {"open": False, "items": [], "prevented": False}
+    assert plain["cellReset"]["shown"] is False
+
+    # Right-clicking a corrected cell offers "Let scans update this again" and un-marks it.
+    opened = run_page(
+        corrected_views([edited_job]),
+        actions=[{"rightClickCell": {"id": 12, "key": "pay"}}],
+    )
+    assert opened["cellMenu"] == {
+        "open": True,
+        "items": ["Let scans update this again"],
+        "prevented": True,
+    }
+    done = run_page(
+        corrected_views([edited_job], [reset_job]),
+        actions=[
+            {"rightClickCell": {"id": 12, "key": "pay"}},
+            {"cellItem": "Let scans update this again"},
+        ],
+    )
+    assert unmarks(done) == [{"id": 12, "fields": ["pay"]}]
+    assert done["cellMenu"]["open"] is False
+    assert [c["key"] for c in done["correctedCells"]] == ["where"]
+    assert "Scans can update #12's pay again" in done["text"]
+
+
+def test_selecting_a_corrected_cell_offers_reset_in_the_formula_bar():
+    edited_job = job(12, where="Boston, MA (A)", edited=["locations", "workplace"])
+    reset_job = edited_job | {"edited": []}
+    shown = run_page(
+        corrected_views([edited_job], [reset_job]),
+        actions=[{"select": "where", "id": 12}],
+    )
+    assert shown["cellReset"] == {"shown": True, "text": "Let scans update this again"}
+
+    done = run_page(
+        corrected_views([edited_job], [reset_job]),
+        actions=[{"select": "where", "id": 12}, {"press": "cell-reset"}],
+    )
+    assert unmarks(done) == [{"id": 12, "fields": ["locations", "workplace"]}]
+    assert done["cellReset"]["shown"] is False
+    assert done["correctedCells"] == []
+
+
+def test_cell_menu_closes_on_escape_and_shows_error_when_reset_fails():
+    edited_job = job(12, pay="$120,000/year", edited=["pay"])
+    closed = run_page(
+        corrected_views([edited_job]),
+        actions=[{"rightClickCell": {"id": 12, "key": "pay"}}, {"cellKey": "Escape"}],
+    )
+    assert closed["cellMenu"]["open"] is False
+
+    failed = run_page(
+        corrected_views([edited_job]),
+        failing={"/api/jobs/unmark": "database locked"},
+        actions=[
+            {"rightClickCell": {"id": 12, "key": "pay"}},
+            {"cellItem": "Let scans update this again"},
+        ],
+    )
+    assert failed["banner"] == "Couldn't reset #12's pay: database locked"
+    assert [c["key"] for c in failed["correctedCells"]] == ["pay"]
+
+
 # --- what shows before the profile is set up ---
 
 
@@ -1035,6 +1862,17 @@ def four_views(jobs: list[dict] | None = None) -> dict:
     return views(jobs or [job(1)]) | {"/api/jobs": jobs_view(jobs or [job(1)], columns=FOUR)}
 
 
+def four_views_with_layout(order=(), hidden=()) -> dict:
+    """four_views, with the account's saved column layout as /api/jobs gives it."""
+    layout = {"order": list(order), "hidden": list(hidden)}
+    return four_views() | {"/api/jobs": jobs_view([job(1)], columns=FOUR, layout=layout)}
+
+
+def columns_calls(shown: dict) -> list[dict]:
+    """Each column layout the page saved to the account, in order."""
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/columns"]
+
+
 def test_dropping_a_column_header_on_another_swaps_them():
     shown = run_page(four_views(), actions=[{"drag": "company", "drop": "status"}])
     assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
@@ -1043,7 +1881,7 @@ def test_dropping_a_column_header_on_another_swaps_them():
 def test_dropping_a_column_header_on_itself_changes_nothing():
     shown = run_page(four_views(), actions=[{"drag": "title", "drop": "title"}])
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
-    assert ORDER_KEY not in shown["storage"]
+    assert columns_calls(shown) == []
 
 
 def test_right_clicking_a_header_opens_its_column_menu():
@@ -1054,46 +1892,82 @@ def test_right_clicking_a_header_opens_its_column_menu():
     assert shown["columnMenu"]["off"] == []
 
 
+@pytest.mark.parametrize(
+    "press", [{"hit": "F10", "shift": True}, {"hit": "ContextMenu"}], ids=["shift-f10", "menu-key"]
+)
+def test_the_menu_keys_on_a_header_open_its_column_menu_on_the_first_item(press):
+    shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["prevented"] is True  # not the browser's own menu
+    assert shown["columnMenu"]["items"] == ["Hide Position", "Move left", "Move right"]
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_other_keys_on_a_header_leave_the_column_menu_shut():
+    for press in [{"hit": "F10"}, {"hit": "Enter"}, {"hit": "a", "shift": True}]:
+        shown = run_page(four_views(), actions=[{"headerKey": "title", **press}])
+        assert shown["columnMenu"]["open"] is False, press
+
+
+def test_the_browsers_own_contextmenu_after_the_key_doesnt_open_the_menu_again():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "F10", "shift": True}, "focused-contextmenu"],
+    )
+    assert shown["columnMenu"]["open"] is True
+    assert shown["columnMenu"]["opens"] == 1
+    assert shown["columnMenu"]["prevented"] is True
+    assert shown["columnMenu"]["focused"] == "menuitem"
+
+
+def test_escape_puts_the_keyboard_back_on_the_header_the_menu_key_opened_it_from():
+    shown = run_page(
+        four_views(),
+        actions=[{"headerKey": "title", "hit": "ContextMenu"}, {"columnKey": "Escape"}],
+    )
+    assert shown["columnMenu"]["open"] is False
+    assert shown["columnMenu"]["focused"] == ""  # the sort button: no role
+    assert shown["focusedSort"] == "title"
+
+
 def test_hide_in_the_column_menu_drops_the_column_and_remembers_it():
     shown = run_page(
         four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Hide Position"}]
     )
     assert shown["heads"] == ["Company", "Status", "Notes"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["title"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": ["title"]}
     assert shown["columnMenu"]["open"] is False
     assert any("1 column hidden" in t and "right-click a header" in t for t in shown["text"])
 
 
 def test_the_column_menu_offers_each_hidden_column_back():
-    hidden = {HIDDEN_KEY: json.dumps(["title", "notes"])}
-    shown = run_page(four_views(), storage=hidden, actions=[{"rightClick": "status"}])
+    hidden = four_views_with_layout(hidden=["title", "notes"])
+    shown = run_page(hidden, actions=[{"rightClick": "status"}])
     assert shown["columnMenu"]["items"] == [
         "Hide Status", "Move left", "Move right",
         "Show Position", "Show Notes", "Show all columns", "Reset columns",
     ]  # fmt: skip
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        hidden,
         actions=[{"rightClick": "status"}, {"columnItem": "Show Position"}],
     )
     assert shown["heads"] == ["Company", "Position", "Status"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == ["notes"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": ["notes"]}
 
 
 def test_show_all_columns_brings_every_hidden_column_back():
-    hidden = {HIDDEN_KEY: json.dumps(["title", "notes"])}
+    hidden = four_views_with_layout(hidden=["title", "notes"])
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        hidden,
         actions=[{"rightClick": "status"}, {"columnItem": "Show all columns"}],
     )
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == []
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": []}
 
 
 def test_the_last_shown_column_cant_be_hidden():
-    hidden = {HIDDEN_KEY: json.dumps(["title", "status", "notes"])}
-    shown = run_page(four_views(), storage=hidden, actions=[{"rightClick": "company"}])
+    hidden = four_views_with_layout(hidden=["title", "status", "notes"])
+    shown = run_page(hidden, actions=[{"rightClick": "company"}])
     assert "Hide Company" in shown["columnMenu"]["off"]
 
 
@@ -1103,10 +1977,9 @@ def test_column_menu_moves_swap_with_the_neighbouring_shown_column():
     shown = run_page(four_views(), actions=[{"rightClick": "title"}, {"columnItem": "Move right"}])
     assert shown["heads"] == ["Company", "Status", "Position", "Notes"]
     # a hidden column between them is stepped over, not swapped with
-    hidden = {HIDDEN_KEY: json.dumps(["title"])}
+    hidden = four_views_with_layout(hidden=["title"])
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        hidden,
         actions=[{"rightClick": "status"}, {"columnItem": "Move left"}],
     )
     assert shown["heads"] == ["Status", "Company", "Notes"]
@@ -1126,35 +1999,35 @@ def test_escape_or_a_click_elsewhere_closes_the_column_menu():
     assert shown["columnMenu"]["open"] is False
 
 
-def test_the_column_order_is_saved_and_used_on_the_next_visit():
+def test_a_dragged_column_order_is_saved_to_the_account():
     moved = run_page(four_views(), actions=[{"drag": "company", "drop": "notes"}])
-    saved = moved["storage"][ORDER_KEY]
-    assert json.loads(saved) == ["notes", "title", "status", "company"]
-    again = run_page(four_views(), storage={ORDER_KEY: saved})
+    assert columns_calls(moved)[-1] == {
+        "order": ["notes", "title", "status", "company"],
+        "hidden": [],
+    }
+
+
+def test_the_accounts_saved_order_is_used_on_the_next_visit():
+    again = run_page(four_views_with_layout(order=["notes", "title", "status", "company"]))
     assert again["heads"] == ["Notes", "Position", "Status", "Company"]
 
 
 def test_a_saved_order_skips_gone_columns_and_puts_new_ones_where_the_server_has_them():
-    saved = json.dumps(["status", "gone", "company"])  # title and notes are new since it was saved
-    shown = run_page(four_views(), storage={ORDER_KEY: saved})
+    # title and notes are new since the order was saved; "gone" no longer exists
+    shown = run_page(four_views_with_layout(order=["status", "gone", "company"]))
     assert shown["heads"] == ["Status", "Position", "Company", "Notes"]
 
 
-@pytest.mark.parametrize("saved", ["not json", '{"a": 1}', "[1, null]"])
-def test_a_broken_saved_order_falls_back_to_the_servers_order(saved):
-    shown = run_page(four_views(), storage={ORDER_KEY: saved})
-    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
-
-
 def test_hidden_columns_keep_their_place_when_shown_columns_swap():
-    hidden = {HIDDEN_KEY: json.dumps(["title"])}
     shown = run_page(
-        four_views(),
-        storage=hidden,
+        four_views_with_layout(hidden=["title"]),
         actions=[{"drag": "company", "drop": "status"}, {"rightClick": "status"}],
     )
     assert shown["heads"] == ["Status", "Company", "Notes"]
-    assert json.loads(shown["storage"][ORDER_KEY]) == ["status", "title", "company", "notes"]
+    assert columns_calls(shown)[-1] == {
+        "order": ["status", "title", "company", "notes"],
+        "hidden": ["title"],
+    }
 
 
 def test_reset_columns_puts_back_the_servers_order_and_shows_every_column():
@@ -1163,10 +2036,39 @@ def test_reset_columns_puts_back_the_servers_order_and_shows_every_column():
         {"rightClick": "title"},
         {"columnItem": "Reset columns"},
     ]
-    shown = run_page(four_views(), storage={HIDDEN_KEY: json.dumps(["status"])}, actions=actions)
+    shown = run_page(four_views_with_layout(hidden=["status"]), actions=actions)
+    assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": []}
+
+
+def test_a_layout_saved_before_the_account_change_is_moved_to_the_account_once():
+    storage = {ORDER_KEY: json.dumps(["status", "company"]), HIDDEN_KEY: json.dumps(["title"])}
+    shown = run_page(four_views(), storage=storage)
+    assert columns_calls(shown) == [{"order": ["status", "company"], "hidden": ["title"]}]
+    assert ORDER_KEY not in shown["storage"] and HIDDEN_KEY not in shown["storage"]
+    assert shown["heads"] == ["Status", "Company", "Notes"]
+
+
+def test_a_local_layout_is_kept_until_the_account_has_it():
+    storage = {ORDER_KEY: json.dumps(["status", "company"]), HIDDEN_KEY: json.dumps(["title"])}
+    shown = run_page(four_views(), failing={"/api/columns": "disk full"}, storage=storage)
+    assert shown["heads"] == ["Status", "Company", "Notes"]  # used for now all the same
+    assert ORDER_KEY in shown["storage"] and HIDDEN_KEY in shown["storage"]  # tried again next time
+
+
+def test_the_accounts_layout_wins_over_one_left_in_the_browser():
+    storage = {ORDER_KEY: json.dumps(["status", "company"])}
+    shown = run_page(four_views_with_layout(hidden=["notes"]), storage=storage)
+    assert columns_calls(shown) == []
+    assert shown["heads"] == ["Company", "Position", "Status"]
+    assert ORDER_KEY not in shown["storage"]
+
+
+@pytest.mark.parametrize("saved", ["not json", '{"a": 1}', "[1, null]"])
+def test_a_broken_local_layout_falls_back_to_the_servers_order(saved):
+    shown = run_page(four_views(), storage={ORDER_KEY: saved})
     assert shown["heads"] == ["Company", "Position", "Status", "Notes"]
     assert ORDER_KEY not in shown["storage"]
-    assert json.loads(shown["storage"][HIDDEN_KEY]) == []
 
 
 def test_the_column_menu_has_no_reset_when_nothing_was_changed():
@@ -1483,3 +2385,564 @@ def test_an_order_that_cant_be_saved_says_so_and_puts_the_rows_back():
     assert shown["banner"] == "Couldn't save the order: database is locked"
     assert shown["rows"] == [1, 2, 3, 4]
     assert shown["orderReset"] is False
+
+
+# --- the signal columns: Benefits and Growth (0-N scores) and Culture (a labelled score) ---
+
+SIGNAL_COLUMNS = [
+    {"key": "company", "label": "Company"},
+    {"key": "title", "label": "Position"},
+    {"key": "benefits", "label": "Benefits"},
+    {"key": "growth", "label": "Growth"},
+    {"key": "culture", "label": "Culture"},
+]
+
+
+def signal_views(jobs: list[dict]) -> dict:
+    return views(jobs) | {"/api/jobs": jobs_view(jobs, columns=SIGNAL_COLUMNS)}
+
+
+def column(shown: dict, key: str) -> list[str]:
+    """That column's cell text in each row, top to bottom."""
+    return [shown["cells"][str(id_)][key] for id_ in shown["rows"]]
+
+
+@pytest.mark.parametrize("key", ["benefits", "growth"])
+def test_a_score_cell_holds_its_number_and_is_blank_without_a_signal(key):
+    scores = {1: 3, 2: 1, 3: 0, 4: None}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(5)]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, key) == ["3", "1", "", "", ""]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_sorting_by_a_score_orders_it_numerically_with_no_signal_last(key, label):
+    # Rank order puts the no-signal rows (0, null, missing) among the scored ones.
+    scores = {1: None, 2: 2, 3: 0, 4: 4, 5: 1}
+    jobs = [job(i, **{key: s}) for i, s in scores.items()] + [job(6)]
+    up = run_page(signal_views(jobs), actions=[{"sort": label}])
+    assert up["rows"] == [5, 2, 4, 1, 3, 6]
+    down = run_page(signal_views(jobs), actions=[{"sort": label}, {"sort": label}])
+    assert down["rows"] == [4, 2, 5, 1, 3, 6]
+
+
+@pytest.mark.parametrize(("key", "label"), [("benefits", "Benefits"), ("growth", "Growth")])
+def test_no_signal_rows_sort_where_blank_text_cells_do(key, label):
+    # The same rows once with a missing score and once with a blank company name.
+    filled = [1, 3, 4]
+    scored = [job(i, **({key: i} if i in filled else {})) for i in range(1, 6)]
+    named = [job(i, company=f"Co {i}" if i in filled else "") for i in range(1, 6)]
+    for clicks in (1, 2):
+        by_score = run_page(signal_views(scored), actions=[{"sort": label}] * clicks)
+        by_name = run_page(signal_views(named), actions=[{"sort": "Company"}] * clicks)
+        assert by_score["rows"] == by_name["rows"]
+        assert by_score["rows"][-2:] == [2, 5]
+
+
+def test_a_culture_cell_shows_its_label_and_is_blank_without_a_signal():
+    jobs = [
+        job(1, culture="good signs", culture_sort=3),
+        job(2, culture="", culture_sort=None),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4),
+    ]
+    shown = run_page(signal_views(jobs))
+    assert column(shown, "culture") == ["good signs", "", "warning signs", ""]
+
+
+def test_sorting_by_culture_follows_its_score_not_its_label_with_no_signal_last():
+    jobs = [
+        job(1, culture="", culture_sort=None),
+        job(2, culture="good signs", culture_sort=3),
+        job(3, culture="warning signs", culture_sort=1),
+        job(4, culture="ordinary", culture_sort=2),
+        job(5),
+    ]
+    up = run_page(signal_views(jobs), actions=[{"sort": "Culture"}])
+    assert up["rows"] == [3, 4, 2, 1, 5]  # warning signs, ordinary, good signs: not A to Z
+    assert column(up, "culture") == ["warning signs", "ordinary", "good signs", "", ""]
+    down = run_page(signal_views(jobs), actions=[{"sort": "Culture"}, {"sort": "Culture"}])
+    assert down["rows"] == [2, 4, 3, 1, 5]
+
+
+# --- the Company size column: the employer's kind of company, sorted in your order ---
+
+SIZE_COLUMNS = [c for c in ui.COLUMNS if c["key"] in ("company", "title", "size")]
+
+
+def size_views(jobs: list[dict]) -> dict:
+    return views(jobs) | {"/api/jobs": jobs_view(jobs, columns=SIZE_COLUMNS)}
+
+
+def size_jobs() -> list[dict]:
+    # size_sort is the kind's place in your company types (Startup, Scale-up, Large here) and
+    # a kind you left out (Mid-size) after them; None for an unknown kind.
+    return [
+        job(1, size="Large", size_sort=3),
+        job(2, size="", size_sort=None),
+        job(3, size="Startup", size_sort=1),
+        job(4, size="Mid-size", size_sort=4),
+        job(5, size="Scale-up", size_sort=2),
+    ]
+
+
+def test_a_company_size_cell_shows_its_label_and_is_blank_when_unknown():
+    shown = run_page(size_views(size_jobs()))
+    assert "Company size" in shown["heads"]
+    assert column(shown, "size") == ["Large", "", "Startup", "Mid-size", "Scale-up"]
+
+
+def test_sorting_by_company_size_follows_your_company_types_with_unknown_last():
+    up = run_page(size_views(size_jobs()), actions=[{"sort": "Company size"}])
+    assert up["rows"] == [3, 5, 1, 4, 2]  # Startup, Scale-up, Large, Mid-size: not A to Z
+    down = run_page(size_views(size_jobs()), actions=[{"sort": "Company size"}] * 2)
+    assert down["rows"] == [4, 1, 5, 3, 2]  # unknown stays last either way
+
+
+def test_the_company_size_column_can_be_hidden_from_its_column_menu():
+    shown = run_page(
+        size_views(size_jobs()),
+        actions=[{"rightClick": "size"}, {"columnItem": "Hide Company size"}],
+    )
+    assert "Company size" not in shown["heads"]
+    assert columns_calls(shown)[-1] == {"order": [], "hidden": ["size"]}
+
+
+# --- removing a job: the row's Remove button ---
+
+
+def removes(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/remove"]
+
+
+def remove_views(jobs: list[dict], left: list[dict]) -> dict:
+    out = views(jobs)
+    out["/api/jobs/remove"] = {"ok": True, "id": jobs[0]["id"], "jobs": left}
+    return out
+
+
+def test_every_row_has_a_remove_button():
+    shown = run_page(views([job(12), job(14, status="applied", can_apply=False)]))
+    assert sum(t.startswith("Remove this job") for t in shown["text"]) == 2
+
+
+def test_removing_a_job_asks_first_then_takes_its_row_away():
+    shown = run_page(
+        remove_views([job(12), job(14)], [job(14)]),
+        actions=[{"click": "remove-job", "id": 12}],
+        confirm=True,
+    )
+    assert removes(shown) == [{"id": 12}]
+    (asked,) = shown["confirms"]
+    assert "#12 Acme — ML Engineer 12" in asked and "won't add it again" in asked
+    assert_no_cli_details(shown["confirms"])
+    assert shown["rows"] == [14]
+    assert any(t.startswith("Removed #12") for t in shown["text"])
+    assert shown["banner"] == ""
+
+
+def test_cancelling_the_removal_keeps_the_job():
+    shown = run_page(
+        remove_views([job(12), job(14)], [job(14)]),
+        actions=[{"click": "remove-job", "id": 12}],
+    )
+    assert removes(shown) == []
+    assert shown["rows"] == [12, 14]
+
+
+def test_removing_a_job_you_started_on_says_its_record_goes_too():
+    started = job(12, status="applied", can_apply=False)
+    shown = run_page(
+        remove_views([started], []), actions=[{"click": "remove-job", "id": 12}], confirm=True
+    )
+    (asked,) = shown["confirms"]
+    assert "You've marked it applied" in asked
+
+
+def test_a_failed_removal_shows_why_and_keeps_the_row():
+    out = views([job(12)])
+    shown = run_page(
+        out | {},
+        failing={"/api/jobs/remove": "No job with id 12"},
+        actions=[{"click": "remove-job", "id": 12}],
+        confirm=True,
+    )
+    assert shown["banner"] == "Couldn't remove #12: No job with id 12"
+    assert shown["rows"] == [12]
+
+
+# --- undoing a removal, the Removed jobs list, and removing ticked rows together ---
+
+
+def restores(shown: dict) -> list[dict]:
+    return [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/restore"]
+
+
+def test_the_removal_toast_offers_undo_which_puts_the_job_back():
+    out = remove_views([job(12), job(14)], [job(14)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 0}
+    shown = run_page(
+        out, actions=[{"click": "remove-job", "id": 12}, {"press": "toast-action"}], confirm=True
+    )
+    assert restores(shown) == [{"ids": [12]}]
+    assert shown["rows"] == [12, 14]
+    assert any(t.startswith("Put back #12") for t in shown["text"])
+    assert shown["banner"] == ""
+
+
+def test_the_toast_shows_undo_only_after_a_removal():
+    shown = run_page(remove_views([job(12)], []), actions=[{"click": "remove-job", "id": 12}],
+                     confirm=True)  # fmt: skip
+    assert "Undo" in shown["text"]
+    applied = views([job(12)]) | {"/api/apply": {"run": {"ids": [12]}}}
+    shown = run_page(applied, actions=["apply", "apply-go"])
+    assert any(t.startswith("Building the packet for #12") for t in shown["text"])
+    assert "Undo" not in shown["text"]
+
+
+def test_a_failed_undo_says_so():
+    shown = run_page(
+        remove_views([job(12)], []),
+        failing={"/api/jobs/restore": "No job with id 12"},
+        actions=[{"click": "remove-job", "id": 12}, {"press": "toast-action"}],
+        confirm=True,
+    )
+    assert shown["banner"] == "Couldn't put back #12: No job with id 12"
+
+
+def removed_views(jobs: list[dict], gone: list[dict]) -> dict:
+    out = views(jobs)
+    out["/api/jobs"] = jobs_view(jobs, removed=len(gone))
+    out["/api/jobs/removed"] = {"jobs": gone}
+    return out
+
+
+def gone(id_: int, **extra) -> dict:
+    return {"id": id_, "company": "Acme", "title": f"ML Engineer {id_}", "status": "new",
+            "url": "", "removed": "2026-11-20"} | extra  # fmt: skip
+
+
+def test_the_removed_jobs_button_says_how_many_and_hides_with_none():
+    assert "Removed jobs (2)" in run_page(removed_views([job(14)], [gone(12), gone(13)]))["text"]
+    assert not any(t.startswith("Removed jobs") for t in run_page(views([job(14)]))["text"])
+
+
+def test_the_removed_jobs_list_shows_each_removed_job_and_restores_one():
+    out = removed_views([job(14)], [gone(12), gone(13, status="applied")])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 1}
+    shown = run_page(out, actions=[{"press": "removed-jobs"}, {"restoreRemoved": 12}])
+    assert "removed-dialog" in shown["opened"]
+    assert "#13 Acme — ML Engineer 13" in shown["text"]
+    assert "applied · removed 2026-11-20" in shown["text"]
+    assert "#12 Acme — ML Engineer 12" not in shown["text"]  # back on the table
+    assert restores(shown) == [{"ids": [12]}]
+    assert shown["rows"] == [12, 14]
+    assert "Removed jobs (1)" in shown["text"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_the_removed_jobs_list_says_when_there_are_none_left():
+    out = removed_views([job(14)], [gone(12)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12], "jobs": [job(12), job(14)], "removed": 0}
+    shown = run_page(out, actions=[{"press": "removed-jobs"}, {"restoreRemoved": 12}])
+    assert any(t.startswith("You haven't removed any jobs") for t in shown["text"])
+
+
+def test_a_failed_removed_jobs_list_shows_why_in_the_dialog():
+    shown = run_page(
+        removed_views([job(14)], [gone(12)]),
+        failing={"/api/jobs/removed": "Database is locked"},
+        actions=[{"press": "removed-jobs"}],
+    )
+    assert shown["banner"] == "Couldn't load your removed jobs: Database is locked"
+    assert shown["bannerIn"] == "removed-dialog"
+
+
+def test_ticked_rows_are_removed_together_after_one_confirm_that_lists_them():
+    out = remove_views([job(12), job(14, status="applied", can_apply=False), job(16)], [job(16)])
+    out["/api/jobs/restore"] = {"ok": True, "ids": [12, 14], "jobs": [job(12), job(16)]}
+    shown = run_page(
+        out,
+        actions=[
+            {"tick": 12},
+            {"tick": 14},
+            {"press": "remove-selected"},
+            {"press": "toast-action"},
+        ],
+        confirm=True,
+    )
+    (asked,) = shown["confirms"]
+    assert "Remove 2 jobs?" in asked
+    assert "#12 Acme — ML Engineer 12" in asked and "#14 Acme — ML Engineer 14" in asked
+    assert "1 of them you've started on" in asked
+    assert removes(shown) == [{"ids": [12, 14]}]
+    assert restores(shown) == [{"ids": [12, 14]}]
+    assert any(t.startswith("Put back #12, #14") for t in shown["text"])
+
+
+def test_removing_ticked_rows_takes_them_off_the_table():
+    shown = run_page(
+        remove_views([job(12), job(14), job(16)], [job(16)]),
+        actions=[{"tick": 12}, {"tick": 14}, {"press": "remove-selected"}],
+        confirm=True,
+    )
+    assert shown["rows"] == [16]
+    assert any(t.startswith("Removed #12, #14") for t in shown["text"])
+    assert "Remove selected" in shown["text"]  # nothing ticked any more
+
+
+def test_cancelling_the_removal_of_ticked_rows_keeps_them():
+    shown = run_page(
+        remove_views([job(12), job(14)], []),
+        actions=[{"tick": 12}, {"tick": 14}, {"press": "remove-selected"}],
+    )
+    assert len(shown["confirms"]) == 1 and removes(shown) == []
+    assert shown["rows"] == [12, 14]
+    assert "Remove 2 jobs" in shown["text"]
+
+
+def test_a_job_you_cant_apply_to_can_still_be_ticked_to_remove_it():
+    shown = run_page(
+        views([job(14, status="applied", can_apply=False)]),
+        actions=[{"tick": 14}, {"press": "apply-selected"}],
+    )
+    assert "Remove 1 job" in shown["text"]
+    assert "Apply to selected" in shown["text"]  # nothing ticked can be built
+    assert shown["confirms"] == []
+
+
+def test_without_ai_rows_can_still_be_ticked_to_remove_them():
+    out = views([job(12)])
+    out["/api/jobs"] = jobs_view([job(12)], ai=False)
+    shown = run_page(out, actions=[{"tick": 12}])
+    assert "Remove 1 job" in shown["text"]
+
+
+def test_the_jobs_toolbar_has_remove_selected_and_removed_jobs():
+    html = tab_html("jobs")
+    assert 'id="remove-selected"' in html and 'id="removed-jobs"' in html
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="removed-dialog"' in page and 'id="toast-action"' in page
+
+
+# --- touch-friendly move buttons: a phone or tablet has no mouse to drag with, and no Alt key ---
+
+
+def move_buttons(shown: dict) -> dict[int, dict]:
+    return {int(k): v for k, v in shown["moveButtons"].items()}
+
+
+def test_every_row_has_touch_move_buttons_with_accessible_names():
+    buttons = move_buttons(run_page(views(four_jobs())))
+    assert buttons[1]["upLabel"] == "Move #1 up"
+    assert buttons[1]["downLabel"] == "Move #1 down"
+    assert buttons[3]["upLabel"] == "Move #3 up"
+
+
+def test_the_top_and_bottom_rows_move_buttons_are_disabled():
+    buttons = move_buttons(run_page(views(four_jobs())))
+    assert buttons[1] == {
+        "upLabel": "Move #1 up", "downLabel": "Move #1 down",
+        "upDisabled": True, "downDisabled": False,
+    }  # fmt: skip
+    assert buttons[4] == {
+        "upLabel": "Move #4 up", "downLabel": "Move #4 down",
+        "upDisabled": False, "downDisabled": True,
+    }  # fmt: skip
+    assert buttons[2]["upDisabled"] is False
+    assert buttons[2]["downDisabled"] is False
+
+
+def test_pressing_a_rows_move_down_button_swaps_it_with_the_row_below():
+    shown = run_page(views(four_jobs()), actions=[{"click": "move-down", "id": 1}])
+    assert shown["rows"] == [2, 1, 3, 4]
+    assert orders(shown) == [[2, 1, 3, 4]]
+
+
+def test_pressing_a_rows_move_up_button_swaps_it_with_the_row_above():
+    shown = run_page(views(four_jobs()), actions=[{"click": "move-up", "id": 3}])
+    assert shown["rows"] == [1, 3, 2, 4]
+    assert orders(shown) == [[1, 3, 2, 4]]
+
+
+def test_the_disabled_move_buttons_at_either_end_do_nothing():
+    shown = run_page(
+        views(four_jobs()),
+        actions=[{"click": "move-up", "id": 1}, {"click": "move-down", "id": 4}],
+    )
+    assert shown["rows"] == [1, 2, 3, 4]
+    assert orders(shown) == []
+
+
+def test_row_move_buttons_are_hidden_unless_the_pointer_is_coarse():
+    css = (Path(ui.__file__).parent / "ui_files" / "app.css").read_text(encoding="utf-8")
+    assert "@media (pointer: coarse)" in css
+    before, _, after = css.partition("@media (pointer: coarse)")
+    assert ".row-move {\n  display: none;\n}" in before
+    assert ".row-move {\n    display: flex;" in after
+
+
+# --- connecting the account's own AI on the Profile ---
+
+
+def provider(id_, label, connected=False, oauth=False, packets=False, web=False):
+    return {"id": id_, "label": label, "connected": connected,
+            "methods": ["oauth", "key"] if oauth else ["key"],
+            "key_url": f"https://{id_}.example/keys", "placeholder": "", "packets": packets,
+            "web": web, "note": f"{label} models."}  # fmt: skip
+
+
+def ai_view(*connected, ai=None, agent=None):
+    providers = [
+        provider("anthropic", "Anthropic", packets=True, web=True),
+        provider("openrouter", "OpenRouter", oauth=True, packets=True, web=True),
+        provider("openai", "OpenAI"),
+    ]
+    for p in providers:
+        p["connected"] = p["id"] in connected
+    has = bool(connected)
+    return {"available": True, "saved": has, "error": "", "providers": providers,
+            "ai": has if ai is None else ai,
+            "agent": bool(set(connected) & {"anthropic", "openrouter"}) if agent is None else agent,
+            "cap": {"monthly_usd": None, "own": False, "default": 20}}  # fmt: skip
+
+
+def no_ai_views(ai_key=None):
+    return views([]) | {
+        "/api/auth/me": {"user": {"email": "b@example.com"}, "ai": False, "agent": False},
+        "/api/ai-key": ai_key or ai_view(),
+    }
+
+
+def test_with_no_ai_the_profile_starts_by_asking_to_connect_one():
+    shown = run_page(no_ai_views(), locked=True)
+    assert shown["aiKey"]["shown"] and "first" in shown["aiKey"]["className"].split()
+    assert shown["aiKey"]["title"] == "Connect your AI to get started"
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards == {"anthropic": ["Save key"], "openai": ["Save key"],
+                     "openrouter": ["Connect with OpenRouter", "Save key"]}  # fmt: skip
+    assert "https://openai.example/keys" in shown["links"]
+    assert_no_cli_details(shown["text"])
+
+
+def test_once_connected_the_ai_panel_moves_under_the_questions_and_can_disconnect():
+    shown = run_page(no_ai_views(ai_view("openai")) | {"/api/auth/me": {"user": {}, "ai": True}})
+    assert shown["aiKey"]["className"] == "ai-key" and shown["aiKey"]["title"] == "Your AI"
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["openai"] == ["Disconnect", "Replace key"]
+    assert any("Claude, Anthropic, OpenRouter or GitHub Copilot" in t for t in shown["text"])
+
+
+def test_a_pasted_key_is_saved_for_its_provider_and_never_kept_on_the_page():
+    key = "sk-proj-" + "o" * 40
+    saved = no_ai_views() | {"/api/ai-key": [ai_view(), ai_view("openai")]}
+    shown = run_page(saved, locked=True, actions=[{"aiKey": "openai", "text": key}])
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key" and c["method"] == "POST"]
+    assert sent["body"] == {"key": key, "provider": "openai"}
+    assert shown["toast"] == "Connected OpenAI"
+    assert key not in json.dumps(shown["text"])
+
+
+def test_connect_with_openrouter_sends_the_browser_to_its_sign_in():
+    url = "https://openrouter.ai/auth?callback_url=x&code_challenge=y"
+    page = no_ai_views() | {"/api/ai-key/oauth": {"url": url}}
+    shown = run_page(
+        page, locked=True, actions=[{"aiButton": "openrouter", "text": "Connect with OpenRouter"}]
+    )
+    assert shown["assigned"] == [url]
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/oauth"]
+    assert sent["body"] == {"provider": "openrouter"}
+
+
+def test_coming_back_from_a_sign_in_finishes_it_and_tidies_the_link():
+    page = no_ai_views() | {"/api/ai-key/oauth/finish": ai_view("openrouter")}
+    shown = run_page(page, locked=True, search="?ai_connect=openrouter&code=abc&state=s1")
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/oauth/finish"]
+    assert sent["body"] == {"code": "abc", "state": "s1"}
+    assert shown["replaced"] == ["/"] and shown["toast"] == "Connected OpenRouter"
+    assert shown["aiKey"]["title"] == "Your AI"
+
+
+def test_a_cancelled_or_failed_sign_in_says_so_on_the_profile():
+    shown = run_page(no_ai_views(), locked=True, search="?ai_connect=openrouter")
+    assert "cancelled" in shown["aiKey"]["error"]
+    failing = {"/api/ai-key/oauth/finish": "that sign-in has expired: connect again"}
+    shown = run_page(no_ai_views(), failing=failing, locked=True,
+                     search="?ai_connect=openrouter&code=abc&state=s1")  # fmt: skip
+    assert "connect again" in shown["aiKey"]["error"]
+
+
+def test_without_claude_the_apply_button_says_what_to_connect():
+    page = views([job(1)]) | {"/api/auth/me": {"user": {}, "ai": True, "agent": False},
+                              "/api/jobs": jobs_view([job(1)], agent=False),
+                              "/api/ai-key": ai_view("openai")}  # fmt: skip
+    shown = run_page(page)
+    assert any("Claude, Anthropic, OpenRouter or GitHub Copilot" in t for t in shown["text"])
+
+
+def plan_view(claude_methods=("terminal",), copilot_methods=("device", "key"), unavailable=""):
+    view = ai_view()
+    claude = provider("claude", "Claude Pro or Max", packets=True, web=True)
+    claude |= {"methods": list(claude_methods), "unavailable": unavailable}
+    copilot = provider("copilot", "GitHub Copilot", packets=True, web=True)
+    copilot["methods"] = list(copilot_methods)
+    view["providers"] = [claude, *view["providers"], copilot]
+    return view
+
+
+TERMINAL = {"state": "running", "error": "", "connected": False,
+            "lines": ["Browser didn't open? Use the url below to sign in:",
+                      "https://claude.ai/oauth/authorize?code=true&state=s",
+                      "Paste code here if prompted >"]}  # fmt: skip
+
+
+def test_claude_signs_in_only_through_claude_codes_own_sign_in():
+    shown = run_page(no_ai_views(plan_view()), locked=True)
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["claude"] == ["Sign in to Claude"]  # no key field
+    assert cards["copilot"] == ["Sign in with GitHub", "Save key"]
+
+
+def test_sign_in_to_claude_shows_claude_codes_link_and_types_the_code_into_it():
+    page = no_ai_views(plan_view()) | {"/api/ai-key/claude": TERMINAL,
+                                       "/api/ai-key/claude/type": TERMINAL}  # fmt: skip
+    click = {"aiButton": "claude", "text": "Sign in to Claude"}
+    shown = run_page(page, locked=True, actions=[click, {"aiKey": "claude", "text": " the-code "}])
+    assert "https://claude.ai/oauth/authorize?code=true&state=s" in shown["links"]
+    assert "Paste code here if prompted >" in shown["text"]
+    (typed,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/claude/type"]
+    assert typed["body"] == {"text": "the-code"}
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["claude"] == ["Send", "Cancel"]
+
+
+def test_claude_signed_in_reloads_the_cards_and_says_so():
+    done = TERMINAL | {"state": "signed-in", "connected": True}
+    after = plan_view()
+    after["providers"][0]["connected"] = True
+    page = no_ai_views([plan_view(), after]) | {"/api/ai-key/claude": TERMINAL,
+                                                "/api/ai-key/claude/type": done}  # fmt: skip
+    page["/api/ai-key"] = [plan_view(), after]
+    actions = [{"aiButton": "claude", "text": "Sign in to Claude"},
+               {"aiKey": "claude", "text": "the-code"}]  # fmt: skip
+    shown = run_page(page, locked=True, actions=actions)
+    assert shown["toast"] == "Connected your Claude plan"
+    assert {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}["claude"] == ["Disconnect"]
+
+
+def test_a_server_that_cant_sign_in_to_claude_says_why():
+    view = plan_view(claude_methods=(), unavailable="Claude Code isn't installed on this server")
+    shown = run_page(no_ai_views(view), locked=True)
+    assert "Claude Code isn't installed on this server" in shown["text"]
+    assert {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}["claude"] == []
+
+
+def test_sign_in_with_github_shows_the_code_to_type_at_github():
+    device = {"user_code": "WXYZ-0000", "verification_uri": "https://github.com/login/device",
+              "interval": 5}  # fmt: skip
+    page = no_ai_views(plan_view()) | {"/api/ai-key/device": device}
+    click = {"aiButton": "copilot", "text": "Sign in with GitHub"}
+    shown = run_page(page, locked=True, actions=[click])
+    (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/device"]
+    assert sent["body"] == {"provider": "copilot"}
+    assert "WXYZ-0000" in shown["text"] and "https://github.com/login/device" in shown["links"]

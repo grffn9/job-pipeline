@@ -244,9 +244,12 @@ def test_xlsx_export_drops_control_characters_and_only_links_web_urls(tmp_path):
     ]
     export(rows, tmp_path / "out.xlsx")
     ws = load_workbook(tmp_path / "out.xlsx").active
-    assert ws.cell(2, 2).value == "MLEngineer"
-    assert ws.cell(2, 4).hyperlink.target == "https://a/1"
-    assert ws.cell(3, 4).value == "file:///C:/Windows/calc.exe" and ws.cell(3, 4).hyperlink is None
+    heads = [c.value for c in ws[1]]
+    title, link = heads.index("Position") + 1, heads.index("Link to Application") + 1
+    assert ws.cell(2, title).value == "MLEngineer"
+    assert ws.cell(2, link).hyperlink.target == "https://a/1"
+    assert ws.cell(3, link).value == "file:///C:/Windows/calc.exe"
+    assert ws.cell(3, link).hyperlink is None
 
 
 def test_export_to_a_bad_path_is_a_clear_error(tmp_path):
@@ -859,6 +862,33 @@ def test_export_shows_the_survey_title_each_job_fits(tmp_path):
     with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
         got = {r["Company"]: r["Title Fit"] for r in csv.DictReader(f)}
     assert got == {"Acme": "AI Engineer", "Beta": ""}
+
+
+def test_export_shows_each_employers_company_size_and_blank_when_unknown(tmp_path):
+    import csv
+
+    from openpyxl import load_workbook
+
+    from job_pipeline.models import Job
+    from job_pipeline.prefs import Prefs
+    from job_pipeline.xlsx_io import export
+
+    with JobDB(tmp_path / "jobs.db") as db:
+        db.add([Job(c, "AI Engineer", f"https://{c}/1") for c in ("Acme", "Beta", "Cora")],
+               "2026-11-14")  # fmt: skip
+        rows = db.list()
+    prefs = Prefs(employer_types=(("Acme", "large"), ("beta", "growth")))
+    export(rows, tmp_path / "out.csv", prefs)
+    with open(tmp_path / "out.csv", encoding="utf-8-sig", newline="") as f:
+        got = {r["Company"]: r["Company Size"] for r in csv.DictReader(f)}
+    assert got == {"Acme": "Large", "Beta": "Scale-up", "Cora": ""}
+    export(rows, tmp_path / "out.xlsx", prefs)
+    ws = load_workbook(tmp_path / "out.xlsx").active
+    heads = [c.value for c in ws[1]]
+    company, size = heads.index("Company"), heads.index("Company Size")
+    assert size == company + 1  # beside the company it describes
+    got = {r[company]: r[size] for r in ws.iter_rows(min_row=2, values_only=True)}
+    assert got == {"Acme": "Large", "Beta": "Scale-up", "Cora": None}  # blank cell
 
 
 def test_export_shows_the_growth_score_and_blank_for_no_signal(tmp_path):

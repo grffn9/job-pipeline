@@ -1,9 +1,10 @@
+import io
 import re
 from pathlib import Path
 
 import pytest
 
-from job_pipeline import ai_adapters, cli, llm, pages
+from job_pipeline import accounts, ai_adapters, cli, llm, pages
 
 
 @pytest.fixture(autouse=True)
@@ -42,9 +43,14 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_PROFILES",
         "JOB_PIPELINE_RUNS",
         "JOB_PIPELINE_ONBOARDING",
+        "JOB_PIPELINE_PRIVATE",
         "AI_ALLOWED_EMAILS",
         "JOB_PIPELINE_SECRET_KEY",
         "JOB_PIPELINE_OWN_AI_KEY",
+        "JOB_PIPELINE_OWN_AI_CAP",
+        "AUTH_PROVIDER",
+        "SIGN_UP",
+        "OWNER_EMAIL",
     ):
         monkeypatch.delenv(var, raising=False)
     return root
@@ -61,6 +67,10 @@ def no_real_ai(monkeypatch):
     def refuse_decision(spec, state, questions):
         raise llm.LLMError(f"tests never call a real AI ({spec.id})")
 
+    def key_accepted(request, timeout=None):  # saving a key checks it: Anthropic accepts it
+        return io.BytesIO(b'{"data": []}')
+
+    monkeypatch.setattr(accounts, "urlopen", key_accepted)
     for name in list(ai_adapters.ADAPTERS):
         monkeypatch.setitem(ai_adapters.ADAPTERS, name, refuse)
     for name in list(ai_adapters.DECIDERS):
@@ -81,6 +91,20 @@ def no_real_exporters(monkeypatch):
     """Keep every test from starting LibreOffice or Word: with no exporter the one-page check
     is skipped, as on a machine without one. A test that wants the check fakes pages.EXPORTERS."""
     monkeypatch.setattr(pages, "EXPORTERS", {})
+
+
+BROWSER_TIMEOUT = 180  # seconds one browser test may take, setup and teardown included
+BROWSER_FIXTURES = {"browser", "page"}
+
+
+def pytest_collection_modifyitems(items):
+    """Give each browser test a time limit (pytest-timeout), so a Playwright action or wait
+    that never returns, as a native drag in headless Chrome on macOS did, fails that test
+    instead of hanging the suite. Playwright's own timeouts don't cover a wedged browser. On
+    Windows, which has no SIGALRM, the limit ends the run with each thread's stack instead."""
+    for item in items:
+        if BROWSER_FIXTURES & set(item.fixturenames) and not item.get_closest_marker("timeout"):
+            item.add_marker(pytest.mark.timeout(BROWSER_TIMEOUT))
 
 
 TRACE_DIR = Path(__file__).resolve().parent.parent / "test-traces"

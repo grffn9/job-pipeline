@@ -2,9 +2,11 @@
 // server, then prints what the page shows as JSON. Used by tests/test_app_js.py; reads its
 // setup from stdin:
 //   {script, views: {path: view}, failing: {path: message}, actions: [action, ...]}
-// `views` maps each API path to what it answers; a path in `failing` answers 500 with that error.
+// `views` maps each API path to what it answers; a path in `failing` answers 500 with that error;
+// a path in `pending` (a list) is never answered. The output's `withPdfs` is the review's Include
+// PDFs box: {shown, checked, disabled}.
 // An action is "apply" (press the first row's Apply button), "apply-selected" (tick every row
-// and press Apply to selected), {click: class, id} (press that row's button of that class),
+// and press Apply to selected), "apply-go" (press Build in the Apply dialog), {click: class, id} (press that row's button of that class),
 // {status: value, id} (pick that row's status), or {edit: column key, id, how: "dblclick" |
 // "enter", value, press: "Enter" | "Escape"} (open that cell's editor by double-clicking it or
 // selecting it and pressing Enter, type value, press the key), {choose: column key, id, value,
@@ -12,7 +14,7 @@
 // key, id, pick: {name: "required" | "optional" | "none"}, press: "save" | "cancel" | "none" |
 // "Escape" | "Enter" | "Enter-optional" | "Enter-cancel" | "blur-outside" | "blur-to-search" |
 // "blur-inside" | "click-inside" | "safari-cancel"} (open that cell's checklist, set each named
-// document, then act on it or leave it open with "none"). Prints {banner, text,
+// document, then act on it or leave it open with "none"). Prints {banner, bannerIn (the id of the element holding the error banner), text,
 // confirms, calls, noEditor, picked}: `picked` is what each checklist had ticked when it
 // opened, `text` every string the page shows (text and title attributes) in the order drawn, `calls` each request {path, method, body}, and `noEditor` the cells whose
 // editor didn't open. "pull:<json>" hands the page a pull's progress as onboarding.js does
@@ -27,16 +29,23 @@
 // the top or bottom half of another row (holding Shift as it drops), {key, alt, id} selects that
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
-// toolbar button. setup `confirm: true` answers every window.confirm OK, else Cancel. The output
-// also has `rows` (the table's job ids, top to bottom) and `orderReset` (whether Back to rank
-// order shows).
+// toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list. setup
+// `confirm: true` answers every window.confirm OK, else Cancel. The output
+// also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
+// key: {id: {key: text}}), `orderReset` (whether Back to rank order shows) and `moveButtons`
+// (each row's touch move buttons: {id: {upLabel, downLabel, upDisabled, downDisabled}};
+// {click: "move-up" | "move-down", id} presses one).
 // Columns: {drag: key, drop: key} drags one column's header onto another's, {rightClick: key}
 // right-clicks that column's header (the column menu opens), {columnItem: text} presses the
 // open column menu's item with that text, {columnKey: key} presses a key in the open column
-// menu, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
+// menu, {headerKey: key, hit, shift} presses the key hit (with Shift) on that column's focused sort
+// button, "focused-contextmenu" fires the contextmenu a browser sends the focused element for
+// those keys, and {select: key, id} clicks a cell. setup `storage` seeds localStorage. The output
 // also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
-// shown items' text, off: the disabled ones' text, prevented: whether the right-click kept
-// the browser's own menu away}), `cellRef` (the formula bar's cell reference) and `storage`
+// shown items' text, off: the disabled ones' text, prevented: whether the right-click or key
+// kept the browser's own menu away, focused: the focused element's role, opens: how many
+// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference) and `storage`
 // (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
@@ -46,11 +55,22 @@
 // Runs: "poll" refreshes them; {click: "answer", id} opens a run's questions, {answers: [...]}
 // types and sends them, "skip-questions" skips them; {click: "review", id} opens a packet's
 // review, {tab: piece} picks a piece, {revise: text} asks the AI to change it, "undo" presses
-// Undo last change, {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
+// Undo last change, "remove" presses the button that removes a piece added from the review
+// (`reviewRemove` in the output: whether it is shown and disabled, and its text),
+// {add: piece, details} picks that piece under Found another application requirement?, types
+// details (keep: true leaves the box as it is) and asks the AI to write it, "check-form"
+// presses Check the form again, "read-form-in-browser" presses Read it in a browser (`browser` in
+// `reviewAdd`: whether it shows, its text and whether it is disabled), {pickAdd: piece} only picks that piece and {type: element id,
+// text} types text into that box (`reviewAdd` in the output: whether that section shows, its
+// pieces, its details box's label and whether its button is disabled, the pieces marked as the
+// form asking for them, the picked piece, the details box's text, what the form check found and
+// the check button's text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
 // `sheets` the review's drawn Word pages, each as its texts joined with "|".
+// setup `call: [name, ...args]` calls that function of the page's once it has settled, and
+// the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 "use strict";
 
 const vm = require("node:vm");
@@ -104,9 +124,17 @@ class Node {
   append(...kids) {
     for (const k of kids) {
       const kid = k instanceof Node ? k : textNode(k);
+      kid.parent?.children.splice(kid.parent.children.indexOf(kid), 1);
       kid.parent = this;
       this.children.push(kid);
     }
+  }
+  prepend(kid) {
+    this.append(kid);
+    this.children.unshift(this.children.pop());
+  }
+  hasAttribute(k) {
+    return k in this.attrs;
   }
   replaceChildren(...kids) {
     this.children = [];
@@ -138,8 +166,10 @@ class Node {
     topLayer.push(this);
   }
   close() {
+    if (!("open" in this.attrs)) return;
     delete this.attrs.open;
     dropFromTop(this);
+    this.fire("close");
   }
   showPopover() {
     if (topLayer.includes(this)) throw new Error("InvalidStateError: the popover is already showing");
@@ -251,6 +281,8 @@ function document_() {
     querySelector,
     querySelectorAll,
     createElement: (tag) => new Node(tag),
+    // no layout here: a range has no line boxes, so no paragraph is split
+    createRange: () => ({ selectNodeContents() {}, getClientRects: () => [] }),
     addEventListener(type, fn) {
       (pageListeners[type] ||= []).push(fn);
     },
@@ -284,14 +316,18 @@ async function main() {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
   const {
-    script, views, failing = {}, actions = [], locked = false, storage = {}, confirm = false,
+    script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
+    call = null, search = "",
   } = JSON.parse(input);
+  const assigned = []; // where the page sent the browser (window.location.assign)
+  const replaced = []; // what it tidied the link to (history.replaceState)
   const calls = [];
   const confirms = [];
   const noEditor = [];
   const picked = [];
   const fetch = async (path, opts = {}) => {
     calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    if (pending.includes(path)) return new Promise(() => {});
     if (path in failing) {
       return { ok: false, status: 500, statusText: "Error", json: async () => ({ error: failing[path] }) };
     }
@@ -301,6 +337,7 @@ async function main() {
     return { ok: true, status: 200, json: async () => answer || {} };
   };
   node("banner").hidden = true; // as in index.html
+  node("banner-slot").append(node("banner"));
   node("download-data").hidden = true;
   node("no-data").hidden = true;
   accountMenu.hidden = true;
@@ -315,8 +352,10 @@ async function main() {
     },
     prompt: () => "",
     open() {},
+    location: { search, pathname: "/", assign: (url) => assigned.push(url) },
+    history: { replaceState: (_state, _title, url) => replaced.push(url) },
   };
-  vm.runInNewContext(script, {
+  const context = {
     window,
     document: document_(),
     fetch,
@@ -328,8 +367,10 @@ async function main() {
     setTimeout: () => 0, // polls and toasts never come back: the page is read once it settles
     clearTimeout() {},
     setImmediate,
+    URLSearchParams,
     console,
-  });
+  };
+  vm.runInNewContext(script, context);
   for (let i = 0; i < 10; i++) await tick();
   if (!locked) {
     window.lockTabs(false); // a set-up profile: onboarding.js opens Jobs and Runs
@@ -340,7 +381,19 @@ async function main() {
   const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
   const columnMenu = node("column-menu");
   columnMenu.hidden = true; // as in index.html
+  let columnMenuOpens = 0;
+  const fillColumnMenu = columnMenu.replaceChildren.bind(columnMenu);
+  columnMenu.replaceChildren = (...kids) => {
+    columnMenuOpens++;
+    fillColumnMenu(...kids);
+  };
+  const cellMenu = node("cell-menu");
+  cellMenu.hidden = true;
+  const cellReset = node("cell-reset");
+  cellReset.hidden = true;
+  cellReset.textContent = "Let scans update this again";
   let prevented = false;
+  let cellPrevented = false;
   const transfer = () => ({ effectAllowed: "", dropEffect: "", setData() {}, getData: () => "" });
   for (const action of actions) {
     if (action === "apply") {
@@ -352,6 +405,9 @@ async function main() {
         box.fire("change");
       }
       querySelector("#apply-selected").fire("click");
+    } else if (action === "apply-go") {
+      node("apply-form").fire("submit"); // Build in the Apply dialog
+      for (let i = 0; i < 10; i++) await tick();
     } else if (typeof action === "string" && action.startsWith("pull:")) {
       window.showPullProgress(JSON.parse(action.slice("pull:".length)));
     } else if (action === "lock" || action === "unlock") {
@@ -368,6 +424,9 @@ async function main() {
       accountMenu.fire("keydown", { key: action.menuKey, target: accountMenu });
     } else if (action === "poll") {
       await window.jobPipeline.refreshRuns();
+    } else if (action === "scan-poll") {
+      await window.jobPipeline.refreshScan();
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action === "skip-questions") {
       node("questions-skip").fire("click");
     } else if (action.answers) {
@@ -382,6 +441,40 @@ async function main() {
       node("review-form").fire("submit");
     } else if (action === "undo") {
       node("review-undo").fire("click");
+    } else if (action === "check-form") {
+      node("review-add-check").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action === "read-form-in-browser") {
+      node("review-add-browser").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.type !== undefined) {
+      node(action.type).value = action.text;
+      node(action.type).fire("input");
+    } else if (action.pickAdd !== undefined) {
+      const select = node("review-add-piece");
+      select.value = action.pickAdd;
+      select.fire("change");
+    } else if (action === "remove") {
+      node("review-remove").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.add !== undefined) {
+      const select = node("review-add-piece");
+      select.value = action.add;
+      select.fire("change");
+      if (action.details !== undefined || !action.keep) node("review-add-details").value = action.details ?? "";
+      node("review-add-form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.aiKey) {
+      // paste a key into a provider's card on the Profile and save it
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiKey);
+      [...card.walk()].find((n) => n.tag === "input").value = action.text;
+      [...card.walk()].find((n) => n.tag === "form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.aiButton) {
+      // a button on a provider's card: its sign-in, or Disconnect
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiButton);
+      [...card.walk()].find((n) => n.tag === "button" && n.textContent === action.text).fire("click");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action === "load") {
       await window.jobPipeline.loadJobs();
     } else if (action.dragRow) {
@@ -497,6 +590,23 @@ async function main() {
     } else if (action.rightClick) {
       const th = head(action.rightClick);
       th.fire("contextmenu", { clientX: 40, clientY: 60, preventDefault: () => (prevented = true) });
+    } else if (action.rightClickCell) {
+      const td = row(action.rightClickCell.id).querySelector(`td.c-${action.rightClickCell.key}`);
+      querySelector("#grid-wrap").fire("contextmenu", {
+        target: td,
+        clientX: 40,
+        clientY: 60,
+        preventDefault: () => (cellPrevented = true),
+      });
+    } else if (action.cellItem) {
+      const item = [...cellMenu.walk()].find(
+        (n) => n.attrs.role === "menuitem" && n.textContent === action.cellItem,
+      );
+      if (!item) throw new Error(`no cell menu item ${action.cellItem}`);
+      item.fire("click");
+      for (const fn of [...(pageListeners.click || [])]) fn({ target: item, preventDefault() {} });
+    } else if (action.cellKey) {
+      cellMenu.fire("keydown", { key: action.cellKey, target: cellMenu });
     } else if (action.columnItem) {
       const item = [...columnMenu.walk()].find(
         (n) => n.attrs.role === "menuitem" && n.textContent === action.columnItem,
@@ -504,6 +614,21 @@ async function main() {
       if (!item) throw new Error(`no column menu item ${action.columnItem}`);
       item.fire("click");
       for (const fn of [...(pageListeners.click || [])]) fn({ target: item, preventDefault() {} });
+    } else if (action.headerKey) {
+      const th = head(action.headerKey);
+      const sort = th.querySelector("button.sort");
+      sort.focus();
+      th.fire("keydown", {
+        target: sort,
+        currentTarget: th,
+        key: action.hit,
+        shiftKey: !!action.shift,
+        preventDefault: () => (prevented = true),
+      });
+    } else if (action === "focused-contextmenu") {
+      // bubbles from the focused element up, as a browser's keyboard contextmenu does
+      const event = { target: focused, clientX: 0, clientY: 0, preventDefault: () => (prevented = true) };
+      for (let n = focused; n; n = n.parent) n.fire("contextmenu", { ...event, currentTarget: n });
     } else if (action.columnKey) {
       columnMenu.fire("keydown", { key: action.columnKey, target: columnMenu });
     } else if (action.drag) {
@@ -535,6 +660,12 @@ async function main() {
       node("company-add-form").fire("submit");
     } else if (action === "companies-load") {
       await window.jobPipeline.loadCompanies();
+    } else if (action.tick) {
+      const box = row(action.tick).querySelector("input[type]");
+      box.checked = true;
+      box.fire("change");
+    } else if (action.restoreRemoved) {
+      node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -549,9 +680,26 @@ async function main() {
   const label = (n) =>
     [...n.walk()].find((k) => k.tag === "button" && k.className === "sort")?.textContent ?? "";
   const menuItemsShown = [...columnMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
+  const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
+  const correctedCells = [];
+  const cells = {};
+  for (const tr of body.children) {
+    if (tr.dataset.id === undefined) continue;
+    const texts = (cells[tr.dataset.id] = {});
+    for (const td of tr.children) {
+      const cls = td.className.split(" ");
+      const key = cls.find((c) => c.startsWith("c-"));
+      if (key) texts[key.slice(2)] = [...td.walk()].map((n) => n.textContent).join("");
+      if (!cls.includes("corrected")) continue;
+      const colCls = cls.find((c) => c.startsWith("c-")) || "";
+      correctedCells.push({ id: Number(tr.dataset.id), key: colCls.slice(2), title: td.attrs.title || "" });
+    }
+  }
   process.stdout.write(
     JSON.stringify({
       banner: banner.hidden ? "" : querySelector("#banner-text").textContent,
+      bannerIn: banner.parent ? banner.parent.attrs.id : "",
+      toast: node("toast").hidden ? "" : node("toast-text").textContent,
       text: shown(),
       confirms,
       calls,
@@ -577,9 +725,48 @@ async function main() {
         items: menuItemsShown.map((n) => n.textContent),
         off: menuItemsShown.filter((n) => n.disabled).map((n) => n.textContent),
         prevented,
+        focused: focused ? focused.attrs.role || "" : "",
+        opens: columnMenuOpens,
       },
+      focusedSort: focused && focused.className === "sort" ? focused.closest("th").dataset.key : "",
+      cellMenu: {
+        open: !cellMenu.hidden,
+        items: cellMenuItems.map((n) => n.textContent),
+        prevented: cellPrevented,
+      },
+      cellReset: { shown: !cellReset.hidden, text: cellReset.textContent },
+      correctedCells,
+      cells,
       cellRef: node("cell-ref").textContent,
+      withPdfs: {
+        shown: !node("review-with-pdfs-label").hidden,
+        checked: Boolean(node("review-with-pdfs").checked),
+        disabled: Boolean(node("review-with-pdfs").disabled),
+      },
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
+      reviewRemove: {
+        shown: !node("review-remove").hidden,
+        disabled: Boolean(node("review-remove").disabled),
+        text: node("review-remove").textContent,
+      },
+      reviewAdd: {
+        shown: !node("review-add").hidden,
+        options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
+        label: node("review-add-details-label").textContent,
+        disabled: Boolean(node("review-add-submit").disabled),
+        suggested: node("review-add-piece")
+          .children.filter((n) => n.tag === "option" && n.dataset.suggested !== undefined)
+          .map((n) => n.attrs.value),
+        picked: node("review-add-piece").value,
+        details: node("review-add-details").value,
+        found: node("review-add-found").hidden ? "" : node("review-add-found").textContent,
+        check: { text: node("review-add-check").textContent, disabled: Boolean(node("review-add-check").disabled) },
+        browser: {
+          shown: !node("review-add-browser").hidden,
+          text: node("review-add-browser").textContent,
+          disabled: Boolean(node("review-add-browser").disabled),
+        },
+      },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
@@ -591,6 +778,38 @@ async function main() {
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
         .map((r) => r.dataset.company),
       storage: Object.fromEntries(store),
+      assigned,
+      replaced,
+      aiKey: {
+        shown: !node("ai-key").hidden,
+        className: node("ai-key").className,
+        title: node("ai-key-title").textContent,
+        error: node("ai-key-error").hidden ? "" : node("ai-key-error").textContent,
+        cards: [...node("ai-providers").walk()]
+          .filter((n) => n.tag === "li")
+          .map((n) => ({
+            id: n.dataset.provider,
+            buttons: [...n.walk()].filter((k) => k.tag === "button").map((k) => k.textContent),
+          })),
+      },
+      called: call ? context[call[0]](...call.slice(1)) : null,
+      moveButtons: Object.fromEntries(
+        body.children
+          .filter((n) => n.dataset.id !== undefined)
+          .map((tr) => {
+            const up = tr.querySelector("button.move-up");
+            const down = tr.querySelector("button.move-down");
+            return [
+              Number(tr.dataset.id),
+              {
+                upLabel: up ? up.getAttribute("aria-label") : null,
+                downLabel: down ? down.getAttribute("aria-label") : null,
+                upDisabled: Boolean(up && up.disabled),
+                downDisabled: Boolean(down && down.disabled),
+              },
+            ];
+          }),
+      ),
     }),
   );
 }

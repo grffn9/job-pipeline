@@ -9,40 +9,68 @@ account's folder is read for another, and none of them uses the server's own --d
 command line's --account works on an account that is already there (existing); each folder's
 account.json names whose it is, so `job-pipeline accounts` can list them (listing).
 
-The AI that apply, scan's classifier and the survey's drafts use runs on the server's own CLI
-login (claude or copilot), so it is spent only for the accounts AI_ALLOWED_EMAILS lists, or for
-everyone signed in with "*". An account may instead save its own Anthropic API key (Credential):
-it is encrypted with the server's JOB_PIPELINE_SECRET_KEY in the account's folder, and that
-account's runs then use it and none of the server's AI logins.
+Each account brings its own AI: it connects Anthropic, OpenRouter (by signing in, or a key),
+OpenAI or Gemini in its Profile (Credential, PROVIDERS). The keys are encrypted with the server's
+JOB_PIPELINE_SECRET_KEY in the account's folder, and that account's runs then use them and none
+of the server's AI logins. The server's own CLI login (claude or copilot) is spent only for its
+owner (OWNER_EMAIL), or for the accounts AI_ALLOWED_EMAILS lists ("*": everyone signed in).
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
+import math
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from . import http  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
 from .db import DBError, JobDB
-from .llm import API_KEY_VARS, OWN_KEY_VAR
+from .llm import (
+    API_KEY_VARS,
+    NO_CAP,
+    OPENROUTER_ANTHROPIC_URL,
+    OWN_AGENT_VAR,
+    OWN_CAP_VAR,
+    OWN_KEY_VAR,
+    OWN_LOGINS_VAR,
+)
 
 AI_VAR = "AI_ALLOWED_EMAILS"
 EVERYONE = "*"
 ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its email or token name}
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
-CREDENTIAL_FILE = "ai-key.enc"
+CREDENTIAL_FILE = "ai-keys.enc"  # {provider id: key}, encrypted
+LEGACY_CREDENTIAL_FILE = "ai-key.enc"  # one Anthropic key, as accounts kept it before
+CAP_FILE = "ai-cap.json"  # the monthly cap the account set on its own key, beside the key file
+MAX_CAP = 100_000  # USD a month: past this, a typo rather than a budget
+# A saved key is checked with one request that bills no tokens: listing Anthropic's models.
+KEY_CHECK_URL = "https://api.anthropic.com/v1/models?limit=1"
+KEY_CHECK_TIMEOUT = 10  # seconds
+ANTHROPIC_VERSION = "2023-06-01"
 KEY_VAR = "ANTHROPIC_API_KEY"  # what an account's own key is, for its runs
 # The server's AI sign-ins, blanked in a run on an account's own key. Blank, not removed: a run
 # loads .env without overriding what is set, so a removed one would come back.
 SERVER_AI_VARS = (*API_KEY_VARS, "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
+# The GitHub tokens the copilot CLI signs in with, in its order: blanked in a run on an
+# account's own AI, but for the account's own Copilot token.
+GITHUB_TOKEN_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+CLAUDE_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")  # win over a config folder
 API_KEY_RE = re.compile(r"sk-ant-(?!oat)[A-Za-z0-9_-]{20,500}")
 
 
@@ -220,32 +248,183 @@ def policy(
     environ: Mapping[str, str] | None = None, development_email: str | None = None
 ) -> Policy:
     """Who may use the server's AI login: AI_ALLOWED_EMAILS, comma-separated, or "*" for
-    everyone signed in. Unset: nobody, except the development bypass's own user locally."""
+    everyone signed in. Unset: the server's owner alone (OWNER_EMAIL) and, locally, the
+    development bypass's own user; everyone else brings their own AI (Credential)."""
     env = os.environ if environ is None else environ
     listed = (env.get(AI_VAR) or "").strip()
     if listed == EVERYONE:
         return Policy(None)
     if listed:
         return Policy(frozenset(e.strip().lower() for e in listed.split(",") if e.strip()))
-    if development_email:
-        return Policy(frozenset({development_email.strip().lower()}))
-    return Policy(frozenset())
+    alone = {e.strip().lower() for e in (env.get(OWNER_VAR), development_email) if e and e.strip()}
+    return Policy(frozenset(alone))
 
 
-# --- an account's own AI key ---
+# --- an account's own AI: the providers it may connect, and their keys ---
+
+
+@dataclass(frozen=True)
+class Provider:
+    """An AI provider an account may connect, how its key looks and is checked, and what it
+    opens in this app."""
+
+    id: str
+    label: str
+    env: str  # the variable its key is, for runs and the model list's apiKeyEnv
+    pattern: re.Pattern[str]
+    key_url: str  # where the person makes a key
+    check_url: str  # a request that bills no tokens, to check a key with
+    auth: str  # the header the key goes in: "x-api-key", "x-goog-api-key" or "bearer"
+    refused: tuple[int, ...] = (401, 403)  # check statuses that mean the key is refused
+    placeholder: str = ""
+    agent: bool = False  # signs in the agent that builds packets (Claude Code, or Copilot's)
+    web: bool = False  # has models that search the web (company suggestions, site scans)
+    # How it connects by signing in, besides a pasted key: "oauth" (a redirect, OpenRouter's
+    # PKCE), "device" (a code typed at the provider, GitHub's device flow) or "terminal" (the
+    # provider's own CLI sign-in, in a page terminal: claude_login); "" for a key only.
+    signin: str = ""
+    pasted: bool = True  # takes a pasted key; False: only its own sign-in
+    note: str = ""
+
+
+OPENROUTER_AUTH_URL = "https://openrouter.ai/auth"
+OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/auth/keys"
+ANTHROPIC = "anthropic"
+OPENROUTER = "openrouter"
+CLAUDE = "claude"  # a Claude Pro or Max plan, signed in to Claude Code
+COPILOT = "copilot"  # a GitHub Copilot plan, through the copilot CLI
+NEVER = re.compile(r"(?!)")
+PROVIDERS: dict[str, Provider] = {
+    p.id: p
+    for p in (
+        Provider(
+            CLAUDE, "Claude Pro or Max", "", NEVER, "https://claude.ai/upgrade", "", "",
+            agent=True, web=True, signin="terminal", pasted=False,
+            note="Your Claude plan, through Claude Code, which you sign in to here with "
+            "Anthropic's own sign-in. It shares your plan's usage limits with your own Claude "
+            "use.",
+        ),
+        Provider(
+            ANTHROPIC, "Anthropic", "ANTHROPIC_API_KEY", API_KEY_RE,
+            "https://console.anthropic.com/settings/keys", KEY_CHECK_URL, "x-api-key",
+            placeholder="sk-ant-…", agent=True, web=True,
+            note="Claude models, billed per token. For a Claude Pro or Max plan, use Sign in to "
+            "Claude above.",
+        ),
+        Provider(
+            OPENROUTER, "OpenRouter", "OPENROUTER_API_KEY",
+            re.compile(r"sk-or-[A-Za-z0-9_-]{20,500}"), "https://openrouter.ai/settings/keys",
+            "https://openrouter.ai/api/v1/key", "bearer", placeholder="sk-or-…", agent=True,
+            web=True, signin="oauth",
+            note="One account for Claude, GPT, Gemini and more, billed to your OpenRouter credit.",
+        ),
+        Provider(
+            COPILOT, "GitHub Copilot", "COPILOT_GITHUB_TOKEN",
+            re.compile(r"(?:gho_|ghu_|github_pat_)[A-Za-z0-9_]{20,300}"),
+            "https://github.com/settings/personal-access-tokens/new", "https://api.github.com/user",
+            "bearer", placeholder="github_pat_…", agent=True, web=True, signin="device",
+            note="Your Copilot plan, through GitHub's Copilot CLI. Or paste a fine-grained token "
+            "with the Copilot Requests permission.",
+        ),
+        Provider(
+            "openai", "OpenAI", "OPENAI_API_KEY",
+            re.compile(r"sk-(?!ant-|or-)[A-Za-z0-9_-]{20,500}"),
+            "https://platform.openai.com/api-keys", "https://api.openai.com/v1/models",
+            "bearer", placeholder="sk-…",
+            note="GPT models.",
+        ),
+        Provider(
+            "gemini", "Google Gemini", "GEMINI_API_KEY",
+            re.compile(r"AIza[A-Za-z0-9_-]{30,100}"), "https://aistudio.google.com/apikey",
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+            "x-goog-api-key", refused=(400, 401, 403), placeholder="AIza…", web=True,
+            note="Gemini models. On the free tier Google may use what is sent to improve its "
+            "products.",
+        ),
+    )
+}  # fmt: skip
+OAUTH_FILE = "ai-oauth.enc"  # a sign-in under way: its PKCE verifier and state
+DEVICE_FILE = "ai-device.enc"  # a GitHub device sign-in under way: its device code
+GITHUB_DEVICE_URL = "https://github.com/login/device/code"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+GITHUB_APP_VARS = ("GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET")
+REFRESH_EARLY = 300  # seconds before an expiring GitHub token runs out that it is refreshed
+# The order the agent that builds packets signs in by: a plan before per-token billing.
+AGENT_ORDER = (CLAUDE, ANTHROPIC, OPENROUTER, COPILOT)
+META = "_meta"  # beside the keys: an expiring GitHub token's refresh token and expiry
+OAUTH_TTL = 600  # seconds: OpenRouter's codes last 10 minutes
+CODE_RE = re.compile(r"[A-Za-z0-9._~-]{1,500}")
+# Claude Code's model names on OpenRouter, for an apply agent that signs in there.
+OPENROUTER_AGENT_MODELS = {
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "anthropic/claude-opus-5.5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "anthropic/claude-sonnet-5.5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "anthropic/claude-haiku-5.5",
+}
 
 
 class CredentialError(Exception):
-    """No server secret to encrypt with, a key that isn't an Anthropic API key, or a saved one
+    """No server secret to encrypt with, a key that isn't one for its provider, or a saved one
     that can't be read."""
 
 
-class Credential:
-    """One account's own Anthropic API key, encrypted at rest in its folder with the server's
-    secret. Never sent to the page: saved(), not the key, is what it shows."""
+@dataclass(frozen=True)
+class GitHubApp:
+    """The server owner's GitHub App (or OAuth App), with the device flow on, that accounts sign
+    in to Copilot through. The secret is needed only to refresh tokens that expire."""
 
-    def __init__(self, folder: Path, secret: str | None):
+    client_id: str
+    client_secret: str = ""
+
+
+def github_app(environ: Mapping[str, str] | None = None) -> GitHubApp | None:
+    """GITHUB_APP_CLIENT_ID (and _SECRET) from the environment; None when unset."""
+    env = os.environ if environ is None else environ
+    client_id, secret = ((env.get(v) or "").strip() for v in GITHUB_APP_VARS)
+    return GitHubApp(client_id, secret) if client_id else None
+
+
+def provider(name: str) -> Provider:
+    """The provider called name. CredentialError for one this app can't connect."""
+    found = PROVIDERS.get(name) if isinstance(name, str) else None
+    if found is None:
+        listed = ", ".join(p.label for p in PROVIDERS.values())
+        raise CredentialError(f"that isn't an AI provider this app connects ({listed})")
+    return found
+
+
+def _a(label: str) -> str:
+    """label with its article: "an Anthropic", "a Google Gemini"."""
+    return f"{'an' if label[0] in 'AEIOU' else 'a'} {label}"
+
+
+def _wrong_provider(key: str, wanted: Provider) -> str:
+    """What to say when key is another provider's, or "" when it is no other's."""
+    for other in PROVIDERS.values():
+        if other.id != wanted.id and other.pattern.fullmatch(key):
+            return (
+                f"that looks like {_a(other.label)} key, not {_a(wanted.label)} one: paste it "
+                f"under {other.label}"
+            )
+    return ""
+
+
+class Credential:
+    """One account's own AI keys, one per provider it connected, encrypted at rest in its
+    folder with the server's secret. Never sent to the page: providers(), not the keys, is what
+    it shows."""
+
+    def __init__(
+        self,
+        folder: Path,
+        secret: str | None,
+        *,
+        github: GitHubApp | None = None,
+        claude=None,  # claude_login.ClaudeLogin: its Claude plan sign-in; None: none here
+    ):
+        self.github, self.claude = github, claude
         self.path = Path(folder) / CREDENTIAL_FILE
+        self._legacy = Path(folder) / LEGACY_CREDENTIAL_FILE  # one Anthropic key, from before
         self._fernet = None
         if secret and secret.strip():
             try:
@@ -261,57 +440,495 @@ class Credential:
         return self._fernet is not None
 
     def saved(self) -> bool:
-        return self.path.is_file()
+        """Whether it has its own AI: a key saved (even one that can no longer be read), or a
+        Claude plan signed in."""
+        return self.path.is_file() or self._legacy.is_file() or self._claude_on()
 
-    def save(self, key: str) -> None:
-        """Encrypt and save key, replacing any saved before."""
+    def _claude_on(self) -> bool:
+        return self.claude is not None and self.claude.connected()
+
+    def can_sign_in(self, provider_id: str) -> bool:
+        """Whether this server can connect provider_id by its sign-in (not only a key)."""
+        wanted = provider(provider_id)
+        if wanted.signin == "device":
+            return self.github is not None
+        if wanted.signin == "terminal":
+            return self.claude is not None and not self.claude.unavailable()
+        return wanted.signin == "oauth"
+
+    def _need_fernet(self, doing: str) -> Fernet:
         if self._fernet is None:
+            raise CredentialError(f"this server can't {doing}: its owner hasn't set {SECRET_VAR}")
+        return self._fernet
+
+    def _read(self) -> dict:
+        """Everything in the key file: the keys and META."""
+        if not (self.path.is_file() or self._legacy.is_file()):
+            return {}
+        fernet = self._need_fernet("read your AI keys")
+        try:
+            if self.path.is_file():
+                data = json.loads(fernet.decrypt(self.path.read_bytes()))
+                if not isinstance(data, dict):
+                    raise ValueError("not a mapping")
+                return data
+            return {ANTHROPIC: fernet.decrypt(self._legacy.read_bytes()).decode("ascii")}
+        except FileNotFoundError:
+            return {}
+        except (InvalidToken, ValueError, UnicodeDecodeError):
             raise CredentialError(
-                f"this server can't keep your own AI key: its owner hasn't set {SECRET_VAR}"
-            )
-        key = (key or "").strip() if isinstance(key, str) else ""
-        if not API_KEY_RE.fullmatch(key):
-            raise CredentialError(
-                "that isn't an Anthropic API key: paste one that starts with sk-ant- from "
-                "console.anthropic.com (a Claude subscription sign-in token won't work)"
-            )
+                "can't read your saved AI keys (the server's secret changed): connect them again"
+            ) from None
+
+    def _read_or_empty(self) -> dict:
+        try:
+            return self._read()
+        except CredentialError:  # unreadable under this secret: they are lost anyway
+            return {}
+
+    def keys(self) -> dict[str, str]:
+        """The saved keys, {provider id: key}. CredentialError when they can't be decrypted."""
+        data = self._read()
+        return {p: str(data[p]) for p in PROVIDERS if isinstance(data.get(p), str)}
+
+    def providers(self) -> list[str]:
+        """The providers connected, a key saved or a plan signed in, in PROVIDERS' order."""
+        keys = self.keys()
+        return [p for p in PROVIDERS if p in keys or (p == CLAUDE and self._claude_on())]
+
+    def _write(self, keys: dict) -> None:
+        keys = {k: v for k, v in keys.items() if k != META or v}
+        if not any(k in PROVIDERS for k in keys):
+            self.path.unlink(missing_ok=True)
+            self._legacy.unlink(missing_ok=True)
+            return
+        fernet = self._need_fernet("keep your own AI key")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         part = self.path.with_name(self.path.name + ".part")
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as out:
-            out.write(self._fernet.encrypt(key.encode("ascii")))
+            out.write(fernet.encrypt(json.dumps(keys).encode("ascii")))
         os.replace(part, self.path)
+        self._legacy.unlink(missing_ok=True)
 
-    def remove(self) -> None:
-        """Delete the saved key from disk, if there is one."""
-        self.path.unlink(missing_ok=True)
+    def save(self, key: str, provider_id: str = ANTHROPIC) -> bool:
+        """Check key with its provider, then encrypt and save it, replacing any saved before
+        for that provider. True when the provider accepted it, False when it couldn't be
+        checked (it is saved anyway); CredentialError, with nothing saved, when the provider
+        refuses it or it isn't one of its keys."""
+        wanted = provider(provider_id)
+        self._need_fernet("keep your own AI key")
+        if not wanted.pasted:
+            raise CredentialError(
+                f"{wanted.label} connects only through its own sign-in: use Sign in to Claude"
+            )
+        key = (key or "").strip() if isinstance(key, str) else ""
+        if not wanted.pattern.fullmatch(key):
+            raise CredentialError(
+                _wrong_provider(key, wanted)
+                or f"that isn't {_a(wanted.label)} API key: paste one from {wanted.key_url}"
+                + (" (a Claude subscription sign-in token won't work)"
+                   if wanted.id == ANTHROPIC else "")
+            )  # fmt: skip
+        checked = check_key(key, wanted.id)
+        self._store(wanted.id, key)
+        return checked
 
-    def key(self) -> str:
-        """The saved key. CredentialError when none is saved or it can't be decrypted."""
+    def _store(self, provider_id: str, key: str, meta: dict | None = None) -> None:
+        """Save one provider's key (and, for an expiring GitHub token, how to refresh it)."""
+        data = self._read_or_empty()
+        metas = {k: v for k, v in (data.get(META) or {}).items() if k != provider_id}
+        if meta:
+            metas[provider_id] = meta
+        self._write(data | {provider_id: key, META: metas})
+
+    def remove(self, provider_id: str | None = None) -> None:
+        """Delete one provider's key, or sign its plan out, or with None all of them."""
+        if provider_id is None or provider_id == CLAUDE:
+            if self.claude is not None:
+                self.claude.sign_out()
+            if provider_id == CLAUDE:
+                return
+        if provider_id is None:
+            self._write({})
+            return
+        provider(provider_id)
+        data = self._read_or_empty()
+        data.pop(provider_id, None)
+        data[META] = {k: v for k, v in (data.get(META) or {}).items() if k != provider_id}
+        self._write(data)
+
+    def key(self, provider_id: str = ANTHROPIC) -> str:
+        """The saved key for a provider. CredentialError when none is saved or it can't be
+        decrypted."""
+        wanted = provider(provider_id)
         if self._fernet is None:
             raise CredentialError(f"can't read your AI key: the server has no {SECRET_VAR}")
+        keys = self.keys()
+        if not keys:
+            raise CredentialError(f"no AI key is saved (connect {wanted.label})")
+        if wanted.id not in keys:
+            raise CredentialError(f"no {wanted.label} key is saved")
+        return keys[wanted.id]
+
+    def own_env(self) -> dict[str, str]:
+        """The saved API keys by the variable each is for the model list: {env var: key}.
+        Plans (Claude's, Copilot's) are logins() instead."""
+        return {PROVIDERS[p].env: k for p, k in self.keys().items() if p != COPILOT}
+
+    def logins(self) -> dict[str, dict[str, str]]:
+        """The plans it signed in to, by the CLI each runs through, with what that CLI's
+        process gets: {"claude": {CLAUDE_CONFIG_DIR}, "copilot": {COPILOT_GITHUB_TOKEN}}. An
+        expiring GitHub token is refreshed first when it is about to run out."""
+        found = {}
+        if self._claude_on():  # and no server sign-in, which would win over the folder's
+            found[CLAUDE] = dict.fromkeys(CLAUDE_SIGN_INS, "") | self.claude.environ()
+        if COPILOT in self.keys():
+            found[COPILOT] = dict.fromkeys(GITHUB_TOKEN_VARS, "") | {
+                PROVIDERS[COPILOT].env: self._fresh_github_token()
+            }
+        return found
+
+    def agent_provider(self) -> str | None:
+        """What the agent that builds packets signs in with (AGENT_ORDER): the Claude plan,
+        the Anthropic key, OpenRouter's, or the Copilot plan. None for none of those (or keys
+        that can't be read)."""
         try:
-            return self._fernet.decrypt(self.path.read_bytes()).decode("ascii")
-        except FileNotFoundError:
-            raise CredentialError("no AI key is saved") from None
-        except (InvalidToken, UnicodeDecodeError):
+            connected = self.providers()
+        except CredentialError:
+            return None
+        return next((p for p in AGENT_ORDER if p in connected), None)
+
+    def can_run_agent(self) -> bool:
+        return self.agent_provider() is not None
+
+    # --- a sign-in under way with a provider that connects by OAuth (OpenRouter's PKCE)
+
+    @property
+    def oauth_path(self) -> Path:
+        return self.path.with_name(OAUTH_FILE)
+
+    # --- GitHub's device flow: the person types a code at github.com/login/device
+
+    @property
+    def device_path(self) -> Path:
+        return self.path.with_name(DEVICE_FILE)
+
+    def _github(self) -> GitHubApp:
+        if self.github is None:
             raise CredentialError(
-                "can't read your saved AI key (the server's secret changed): save it again"
-            ) from None
+                "this server has no GitHub App to sign in to Copilot with: paste a fine-grained "
+                "token with the Copilot Requests permission instead"
+            )
+        return self.github
+
+    def start_device(self, provider_id: str) -> dict:
+        """Begin signing in to GitHub: the code to type and where, and how often to poll."""
+        wanted = provider(provider_id)
+        fernet = self._need_fernet("keep your own AI key")
+        if wanted.signin != "device":
+            raise CredentialError(f"{wanted.label} doesn't sign in with a device code")
+        got = _github_post(GITHUB_DEVICE_URL, {"client_id": self._github().client_id})
+        if not all(isinstance(got.get(k), str) for k in ("device_code", "user_code")):
+            raise CredentialError("GitHub didn't start the sign-in: try again")
+        interval = int(got.get("interval") or 5)
+        pending = {
+            "provider": wanted.id,
+            "device_code": got["device_code"],
+            "at": time.time(),
+            "expires_in": int(got.get("expires_in") or 900),
+            "interval": interval,
+        }
+        self._write_private(self.device_path, fernet.encrypt(json.dumps(pending).encode()))
+        return {
+            "user_code": got["user_code"],
+            "verification_uri": str(
+                got.get("verification_uri") or "https://github.com/login/device"
+            ),
+            "interval": interval,
+        }
+
+    def poll_device(self) -> dict:
+        """Ask GitHub once whether the person finished: {"state": "pending", "interval"} or
+        {"state": "connected", "checked"} (the token saved). CredentialError when they refused,
+        it expired, or no sign-in is under way."""
+        fernet = self._need_fernet("keep your own AI key")
+        again = "that GitHub sign-in has expired or was already used: sign in again"
+        try:
+            pending = json.loads(fernet.decrypt(self.device_path.read_bytes()))
+        except (OSError, InvalidToken, ValueError):
+            raise CredentialError(again) from None
+        if time.time() - float(pending.get("at", 0)) > float(pending.get("expires_in", 900)):
+            self.device_path.unlink(missing_ok=True)
+            raise CredentialError(again)
+        got = _github_post(GITHUB_TOKEN_URL, {"client_id": self._github().client_id,
+                                              "device_code": pending["device_code"],
+                                              "grant_type": DEVICE_GRANT})  # fmt: skip
+        error = got.get("error")
+        if error in ("authorization_pending", "slow_down"):
+            if error == "slow_down":
+                pending["interval"] = int(got.get("interval") or pending["interval"] + 5)
+                self._write_private(self.device_path, fernet.encrypt(json.dumps(pending).encode()))
+            return {"state": "pending", "interval": pending["interval"]}
+        self.device_path.unlink(missing_ok=True)
+        token = got.get("access_token")
+        if error or not isinstance(token, str):
+            raise CredentialError(
+                "GitHub didn't sign you in"
+                + (" (you declined)" if error == "access_denied" else "")
+                + ": sign in again"
+            )
+        checked = check_key(token, pending["provider"])
+        self._store(pending["provider"], token, _expiry(got))
+        return {"state": "connected", "checked": checked}
+
+    def _fresh_github_token(self) -> str:
+        """The saved Copilot token, refreshed first when it expires within REFRESH_EARLY and
+        the server's GitHub App has the secret to refresh it with."""
+        data = self._read()
+        token = str(data.get(COPILOT) or "")
+        meta = (data.get(META) or {}).get(COPILOT) or {}
+        expires = float(meta.get("expires_at") or 0)
+        if not expires or time.time() < expires - REFRESH_EARLY:
+            return token
+        if self.github is None or not self.github.client_secret or not meta.get("refresh_token"):
+            return token  # runs out: its runs say to sign in again
+        form = {"client_id": self.github.client_id, "client_secret": self.github.client_secret,
+                "grant_type": "refresh_token", "refresh_token": meta["refresh_token"]}  # fmt: skip
+        try:
+            got = _github_post(GITHUB_TOKEN_URL, form)
+        except CredentialError:  # GitHub unreachable: the run says if the token ran out
+            return token
+        if not isinstance(got.get("access_token"), str):
+            return token
+        self._store(COPILOT, got["access_token"], _expiry(got))
+        return got["access_token"]
+
+    def _write_private(self, path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(part, path)
+
+    def start_oauth(self, provider_id: str, callback: str) -> str:
+        """Begin connecting a provider by signing in: the link to send the person to, which
+        comes back to callback with a code finish_oauth exchanges for a key. The PKCE verifier
+        and state are kept encrypted beside the keys until then."""
+        wanted = provider(provider_id)
+        fernet = self._need_fernet("keep your own AI key")
+        if wanted.signin != "oauth":
+            raise CredentialError(
+                f"{wanted.label} doesn't connect by this sign-in: paste an API key"
+            )
+        verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        state = secrets.token_urlsafe(24)
+        pending = {"provider": wanted.id, "verifier": verifier, "state": state,
+                   "at": time.time()}  # fmt: skip
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.oauth_path.with_name(OAUTH_FILE + ".part")
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(fernet.encrypt(json.dumps(pending).encode("ascii")))
+        os.replace(part, self.oauth_path)
+        query = {
+            "callback_url": callback,
+            "code_challenge": challenge.decode("ascii").rstrip("="),
+            "code_challenge_method": "S256",
+            "state": state,
+        }
+        return f"{OPENROUTER_AUTH_URL}?{urlencode(query)}"
+
+    def finish_oauth(self, code: str, state: str) -> bool:
+        """Exchange the code a sign-in came back with for the provider's key and save it, as
+        save does (True: checked). The sign-in under way is used up either way: CredentialError
+        when there is none, it expired, its state differs, or the provider refuses the code."""
+        fernet = self._need_fernet("keep your own AI key")
+        again = "that sign-in has expired or was already used: connect again"
+        try:
+            pending = json.loads(fernet.decrypt(self.oauth_path.read_bytes()))
+        except (OSError, InvalidToken, ValueError):
+            raise CredentialError(again) from None
+        finally:
+            self.oauth_path.unlink(missing_ok=True)
+        if (
+            not isinstance(pending, dict)
+            or not isinstance(state, str)
+            or not hmac.compare_digest(state.encode(), str(pending.get("state", "")).encode())
+            or not 0 <= time.time() - float(pending.get("at", 0)) <= OAUTH_TTL
+        ):
+            raise CredentialError(again)
+        wanted = provider(str(pending.get("provider")))
+        verifier = pending.get("verifier")
+        if not isinstance(verifier, str) or not verifier:
+            raise CredentialError(again)
+        if not isinstance(code, str) or not CODE_RE.fullmatch(code):
+            raise CredentialError(f"{wanted.label} sent back no sign-in code: connect again")
+        key = exchange_code(code, verifier)
+        return self.save(key, wanted.id)
+
+    # --- the monthly cap the account set on its own keys, kept beside them, not in them
+
+    @property
+    def cap_path(self) -> Path:
+        return self.path.with_name(CAP_FILE)
+
+    def cap(self) -> float | None:
+        """The account's monthly cap on its own key in USD, math.inf for no cap, or None when
+        it has set none (or the file can't be read): the model list's limits apply."""
+        try:
+            usd = json.loads(self.cap_path.read_text(encoding="utf-8"))["monthly_usd"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        if usd is None:
+            return math.inf
+        if isinstance(usd, bool) or not isinstance(usd, int | float):
+            return None
+        return float(usd) if math.isfinite(usd) and 0 < usd <= MAX_CAP else None
+
+    def set_cap(self, usd: float | None) -> None:
+        """Set the monthly cap on the account's own key: an amount in USD, or None for no
+        cap. CredentialError for anything else."""
+        if usd is not None:
+            if (
+                isinstance(usd, bool)
+                or not isinstance(usd, int | float)
+                or not math.isfinite(usd)
+                or not 0 < usd <= MAX_CAP
+            ):
+                raise CredentialError(
+                    f"a monthly cap is an amount in US dollars above $0 and up to ${MAX_CAP:,}"
+                )
+            usd = round(float(usd), 2) or 0.01
+        self.cap_path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.cap_path.with_name(CAP_FILE + ".part")
+        part.write_text(json.dumps({"monthly_usd": usd}), encoding="utf-8")
+        os.replace(part, self.cap_path)
 
     def environ(self) -> dict[str, str]:
-        """The settings a run on this key gets: the key, the flag that keeps it to the key, and
-        every server AI sign-in (and the secret) blanked."""
-        return dict.fromkeys((*SERVER_AI_VARS, SECRET_VAR), "") | {
-            KEY_VAR: self.key(),
+        """The settings a run on its own AI gets: each key, each plan's login (logins), the
+        flag that keeps it to them, its monthly cap (blank: the model list's), what its packet
+        agent signs in with (OWN_AGENT_VAR), and every server AI sign-in, GitHub token and the
+        secret blanked. CredentialError when it has none, or its keys can't be read."""
+        keys, logins = self.own_env(), self.logins()
+        if not keys and not logins:
+            raise CredentialError("no AI key is saved")
+        cap = self.cap()
+        agent = self.agent_provider() or ""
+        env = dict.fromkeys((*SERVER_AI_VARS, *GITHUB_TOKEN_VARS, SECRET_VAR), "") | keys
+        for login in logins.values():
+            env |= login
+        env |= {
             OWN_KEY_VAR: "1",
+            OWN_CAP_VAR: "" if cap is None else NO_CAP if cap == math.inf else f"{cap:g}",
+            OWN_AGENT_VAR: agent,
+            OWN_LOGINS_VAR: ",".join(logins),
         }
+        if agent == OPENROUTER:
+            env |= OPENROUTER_AGENT_MODELS | {
+                "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC_URL,
+                "ANTHROPIC_AUTH_TOKEN": keys[PROVIDERS[OPENROUTER].env],
+            }
+        return env
+
+
+def check_key(key: str, provider_id: str = ANTHROPIC, timeout: float = KEY_CHECK_TIMEOUT) -> bool:
+    """Whether the provider accepts key, with a request that bills no tokens (listing its
+    models, or reading the key's own limits on OpenRouter): True when it does, False when it
+    couldn't be asked (offline, a timeout, a busy or failing API). CredentialError when it
+    refuses the key."""
+    wanted = provider(provider_id)
+    if wanted.auth == "bearer":
+        headers = {"Authorization": f"Bearer {key}"}
+    else:
+        headers = {wanted.auth: key}
+    if wanted.id == ANTHROPIC:
+        headers["anthropic-version"] = ANTHROPIC_VERSION
+    headers["User-Agent"] = http.USER_AGENT  # GitHub's API refuses a request without one
+    request = Request(wanted.check_url, headers=headers, method="GET")
+    try:
+        with urlopen(request, timeout=timeout):
+            return True
+    except HTTPError as e:
+        if e.code not in wanted.refused:
+            return False
+        if wanted.id == ANTHROPIC:
+            raise CredentialError(
+                "Anthropic refused that key: check it was copied whole, hasn't been revoked, "
+                "and belongs to an organization with API access (console.anthropic.com)"
+            ) from None
+        raise CredentialError(
+            f"{wanted.label} refused that key: check it was copied whole and hasn't been "
+            f"revoked ({wanted.key_url})"
+        ) from None
+    except (OSError, ValueError):  # URLError and timeouts are OSErrors
+        return False
+
+
+def _github_post(url: str, form: dict, timeout: float = KEY_CHECK_TIMEOUT) -> dict:
+    """POST a form to GitHub's OAuth endpoints and read its JSON answer (errors come back as
+    {"error": ...} with a 200). CredentialError when GitHub can't be reached."""
+    request = Request(
+        url,
+        data=urlencode(form).encode("ascii"),
+        headers={"Accept": "application/json", "User-Agent": http.USER_AGENT},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as reply:
+            data = json.loads(reply.read())
+    except HTTPError as e:
+        raise CredentialError(
+            f"GitHub refused the sign-in (HTTP {e.code}): sign in again"
+        ) from None
+    except (OSError, ValueError):
+        raise CredentialError("couldn't reach GitHub: try again") from None
+    return data if isinstance(data, dict) else {}
+
+
+def _expiry(got: dict) -> dict:
+    """How to refresh a GitHub token that expires (a GitHub App's), or {} for one that doesn't."""
+    if not got.get("refresh_token") or not got.get("expires_in"):
+        return {}
+    return {"refresh_token": got["refresh_token"],
+            "expires_at": time.time() + float(got["expires_in"])}  # fmt: skip
+
+
+def exchange_code(code: str, verifier: str, timeout: float = KEY_CHECK_TIMEOUT) -> str:
+    """The OpenRouter key a sign-in's code and PKCE verifier are exchanged for.
+    CredentialError when OpenRouter refuses them or can't be reached."""
+    body = {"code": code, "code_verifier": verifier, "code_challenge_method": "S256"}
+    request = Request(
+        OPENROUTER_KEYS_URL,
+        data=json.dumps(body).encode("ascii"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as reply:
+            data = json.loads(reply.read())
+    except HTTPError as e:
+        raise CredentialError(
+            f"OpenRouter refused the sign-in (HTTP {e.code}): connect again"
+        ) from None
+    except (OSError, ValueError):
+        raise CredentialError("couldn't reach OpenRouter to finish signing in: try again") from None
+    key = data.get("key") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        raise CredentialError("OpenRouter sent back no key: connect again")
+    return key.strip()
 
 
 def credential(folder: Path, environ: Mapping[str, str] | None = None) -> Credential:
-    """The account's Credential, encrypted with SECRET_VAR from the environment."""
+    """The account's Credential, encrypted with SECRET_VAR from the environment, with the
+    server's GitHub App (github_app) and the account's own Claude Code sign-in folder."""
+    from .claude_login import ClaudeLogin
+
     env = os.environ if environ is None else environ
-    return Credential(folder, env.get(SECRET_VAR))
+    claude = ClaudeLogin(Path(folder), environ=env)
+    return Credential(folder, env.get(SECRET_VAR), github=github_app(env), claude=claude)
 
 
 # --- copying a single-user setup's files into one account ---
@@ -381,6 +998,7 @@ def import_files(
 
 OWNER_VAR = "OWNER_EMAIL"
 SIGN_IN_VAR = "ALLOWED_EMAILS"
+TOKEN_SIGN_IN_VAR = "ALLOWED_SERVICE_TOKENS"
 
 
 def owner(environ: Mapping[str, str] | None = None) -> str | None:
@@ -398,6 +1016,14 @@ def may_sign_in(email: str, environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
     listed = {e.strip().lower() for e in (env.get(SIGN_IN_VAR) or "").split(",") if e.strip()}
     return email.strip().lower() in listed
+
+
+def token_may_sign_in(name: str, environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ALLOWED_SERVICE_TOKENS still lets the service token with this common name sign
+    in. Compared as the sign-in check compares it: exactly, case and all."""
+    env = os.environ if environ is None else environ
+    listed = {t.strip() for t in (env.get(TOKEN_SIGN_IN_VAR) or "").split(",") if t.strip()}
+    return name.strip() in listed
 
 
 def _plural(n: int, word: str) -> str:

@@ -170,6 +170,59 @@ def test_a_draft_passes_on_that_the_text_is_not_a_posting():
         manual.draft("", "Sign in to continue.", FakeLLM({"is_posting": False}))
 
 
+class Rater(FakeLLM):
+    """Plays llm.Chain for read_posting (the canned reply) and rate_mission (score, or
+    mission_error to raise), keeping each mission prompt."""
+
+    def __init__(self, reply=None, error=None, score=4, mission_error=None):
+        super().__init__(reply, error)
+        self.score, self.mission_error, self.mission_prompts = score, mission_error, []
+
+    def run(self, prompt, web=False, task=None):
+        if task != "mission":
+            return super().run(prompt, web, task)
+        self.mission_prompts.append(prompt)
+        if self.mission_error:
+            raise llm.LLMError(self.mission_error)
+        return json.dumps([{"id": 0, "mission": self.score}])
+
+
+CAUSES = "climate and clean energy"
+
+
+def test_a_job_is_rated_against_the_causes_from_its_posting():
+    job, backend = Job("Acme", "ML Engineer", LINK), Rater(score=5)
+    manual.rate_mission(job, "We build grid-scale batteries.", CAUSES, backend)
+    assert job.mission == 5
+    (prompt,) = backend.mission_prompts
+    assert CAUSES in prompt and "grid-scale batteries" in prompt and "ML Engineer at Acme" in prompt
+
+
+def test_a_rated_job_records_the_causes_it_was_rated_against():
+    job = Job("Acme", "ML Engineer", LINK)
+    manual.rate_mission(job, "We build grid-scale batteries.", CAUSES, Rater(score=5))
+    assert job.mission_causes == llm.causes_key(CAUSES)  # a rescan with these causes keeps it
+
+
+@pytest.mark.parametrize("causes, ai", [("", True), (CAUSES, False), ("   ", True)])
+def test_no_causes_or_no_ai_leaves_mission_with_no_signal(causes, ai):
+    job, backend = Job("Acme", "ML Engineer", LINK), Rater()
+    manual.rate_mission(job, LONG_POSTING, causes, backend if ai else None)
+    assert (job.mission, backend.mission_prompts) == (0, [])
+
+
+def test_a_failed_rating_leaves_mission_with_no_signal():
+    job = Job("Acme", "ML Engineer", LINK)
+    manual.rate_mission(job, LONG_POSTING, CAUSES, Rater(mission_error="quota"))
+    assert job.mission == 0
+
+
+def test_a_rating_without_a_posting_goes_on_the_company_and_title():
+    job, backend = Job("Acme", "ML Engineer", LINK, description=""), Rater(score=2)
+    manual.rate_mission(job, "", CAUSES, backend)
+    assert job.mission == 2 and "ML Engineer at Acme" in backend.mission_prompts[0]
+
+
 # --- the guided command ---
 
 LINK = "https://example.com/jobs/1"
@@ -236,6 +289,39 @@ def only_row(ns):
     with JobDB(ns.db, create=False) as db:
         (row,) = db.list()
     return row
+
+
+def with_causes(ns, causes=CAUSES):
+    """A prefs file naming these causes, as --prefs flags."""
+    prefs = ns.tmp / "prefs.yaml"
+    prefs.write_text(f"mission: {causes!r}\n" if causes else "{}\n", encoding="utf-8")
+    return ["--prefs", str(prefs)]
+
+
+def test_add_rates_the_new_jobs_mission_fit_against_the_causes(adding):
+    adding.ai = Rater({"company": "Acme", "title": "ML Engineer"}, score=4)
+    adding.answers = [LINK, "", "", "", "", "n"]
+    assert run_add(adding, *with_causes(adding)) == 0
+    row = only_row(adding)
+    assert (row["mission"], row["mission_causes"]) == (4, llm.causes_key(CAUSES))
+    (prompt,) = adding.ai.mission_prompts
+    assert CAUSES in prompt and LONG_POSTING[:200] in prompt
+
+
+@pytest.mark.parametrize("flags, causes", [([], ""), (["--llm", "none"], CAUSES)])
+def test_add_without_causes_or_ai_saves_the_job_with_no_mission_signal(adding, flags, causes):
+    adding.ai = Rater({"company": "Acme", "title": "ML Engineer"})
+    adding.answers = [LINK, "Acme", "ML Engineer", "", "", "n"]
+    assert run_add(adding, *flags, *with_causes(adding, causes)) == 0
+    assert only_row(adding)["mission"] == 0 and adding.ai.mission_prompts == []
+
+
+def test_add_saves_the_job_when_rating_its_mission_fails(adding):
+    adding.ai = Rater({"company": "Acme", "title": "ML Engineer"}, mission_error="quota")
+    adding.answers = [LINK, "", "", "", "", "n"]
+    assert run_add(adding, *with_causes(adding)) == 0
+    row = only_row(adding)
+    assert (row["company"], row["mission"]) == ("Acme", 0)
 
 
 def test_the_guided_flow_offers_the_draft_and_takes_corrections(adding, capsys):
@@ -522,6 +608,23 @@ def test_a_batch_saves_good_links_reports_bad_ones_and_exits_with_an_error(batch
         assert (batch.apps / apply.packet_for(row) / apply.DESCRIPTION).is_file()
 
 
+class TwoRatedJobs(TwoJobs):
+    """TwoJobs, each also rated 3 against the causes."""
+
+    def run(self, prompt, web=False, task=None):
+        if task == "mission":
+            return json.dumps([{"id": 0, "mission": 3}])
+        return super().run(prompt, web, task)
+
+
+def test_a_batch_rates_each_added_jobs_mission_fit(batch):
+    batch.ai = TwoRatedJobs()
+    batch.file.write_text(f"{GOOD_1}\n{GOOD_2}\n", encoding="utf-8")
+    assert run_add(batch, "--file", str(batch.file), *with_causes(batch)) == 0
+    with JobDB(batch.db, create=False) as db:
+        assert [r["mission"] for r in db.list()] == [3, 3]
+
+
 def test_a_batch_skips_saved_links_and_builds_only_with_apply(batch, capsys):
     known = saved_job(batch, GOOD_1)
     batch.file.write_text(f"{GOOD_1}\n{GOOD_2}\n", encoding="utf-8")
@@ -564,10 +667,11 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
     read at 1,024 bytes and loses its Enter, so the paste would never finish."""
     import pty
     import select
+    import termios
 
     long_line = "x" * 1500 + "\t" + "y" * 1500
     db_path = tmp_path / "jobs.db"
-    fd, child_end = pty.openpty()
+    fd, child_end = pty.openpty()  # child_end stays open here too, to read its mode
     child = subprocess.Popen(
         [sys.executable, "-m", "job_pipeline.cli", "add", "--db", str(db_path)]
         + ["--llm", "none", "--no-apply"],
@@ -578,26 +682,41 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
         stderr=child_end,
         start_new_session=True,
     )
-    os.close(child_end)
     os.set_blocking(fd, False)
-    deadline = time.monotonic() + 20
+    step = 60  # seconds for each prompt; the child's start-up alone is slow on a busy machine
     seen = bytearray()
+    shown = bytearray()  # all the terminal printed, for a failure's message
 
     def pump(data: bytes = b"") -> int:
         """Like a terminal window: read the echo while sending, so neither side blocks."""
         ready, writable, _ = select.select([fd], [fd] if data else [], [], 0.05)
         try:
             if ready:
-                seen.extend(os.read(fd, 4096))
+                out = os.read(fd, 4096)
+                seen.extend(out)
+                shown.extend(out)
             return os.write(fd, data[:256]) if writable else 0
         except (BlockingIOError, OSError):  # OSError: the child closed the terminal
             return 0
 
+    def printed() -> str:
+        return shown.decode(errors="replace")[-2000:]
+
+    def reading() -> bool:
+        """Whether readline has the terminal (out of canonical mode). Before that, a line
+        typed is held to the terminal's own limit, 1,024 bytes on macOS, past which the rest
+        and its Enter are dropped; and the posting's prompt is printed before input() runs."""
+        return not termios.tcgetattr(child_end)[3] & termios.ICANON
+
     def answer(prompt: bytes, reply: bytes) -> None:
-        while prompt not in seen and time.monotonic() < deadline:
+        deadline = time.monotonic() + step
+        while not (prompt in seen and reading()):
+            assert time.monotonic() < deadline, f"no {prompt!r} prompt; printed:\n{printed()}"
+            assert child.poll() is None, f"ended before {prompt!r}; printed:\n{printed()}"
             pump()
         del seen[: seen.find(prompt) + len(prompt)]
-        while reply and time.monotonic() < deadline:
+        while reply:
+            assert time.monotonic() < deadline, f"stuck sending {reply[:20]!r}:\n{printed()}"
             reply = reply[pump(reply) :]
 
     try:
@@ -609,12 +728,15 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
         answer(b"Title", b"ML Engineer\r")
         answer(b"Location", b"\r")
         answer(b"Category", b"\r")
+        deadline = time.monotonic() + step
         while child.poll() is None and time.monotonic() < deadline:
             pump()
+        assert child.poll() == 0, f"exit {child.poll()}; printed:\n{printed()}"
     finally:
         child.kill()
         child.wait()
         os.close(fd)
+        os.close(child_end)
     with JobDB(db_path, create=False) as db:
         (row,) = db.list()
     saved = tmp_path / "apps" / apply.packet_for(row) / apply.DESCRIPTION

@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -17,9 +17,9 @@ from pathlib import Path
 from . import culture, edits, stability
 from .comp import Pay
 from .dedup import group_key
-from .models import CATEGORIES, Job
+from .models import Job, category_priority
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 16
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
 SOURCE_LABEL = "AI job search"
@@ -89,7 +89,8 @@ V7_COLUMNS = {"culture": "INTEGER NOT NULL DEFAULT 0"}
 # (growth.score; 0 = none, so no signal). Scans set it, and `scan --rescan` fills older rows.
 V8_COLUMNS = {"growth": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 9: how well the company and the work fit the person's causes, 1-5 as
-# the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, `scan --rescan` fills it.
+# the AI judged it (llm.rate_mission; 0 = no signal). Scans set it, and `scan --rescan` fills
+# it, or rates it again once the causes change (V16's mission_causes).
 V9_COLUMNS = {"mission": "INTEGER NOT NULL DEFAULT 0"}
 # Column added in version 10: how the posting leans on work-life balance, the signals for it
 # minus those against (balance.score; 0 = no signal, or as many each way). Scans set it, and
@@ -107,6 +108,13 @@ V13_COLUMNS = {"edited": "TEXT NOT NULL DEFAULT '[]'"}
 # Column added in version 14: how the row got here (ENTERED_SCAN, ENTERED_MANUAL, or "" for an
 # Excel import), which learned_via said until it became a field you edit.
 V14_COLUMNS = {"entered": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 15: the day (YYYY-MM-DD) the person removed the job ("" = not
+# removed). A removed job's row stays, so a scan that finds it again (find) leaves it out
+# (add), and list() skips it.
+V15_COLUMNS = {"removed": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 16: the causes the mission score was rated against (llm.causes_key;
+# "" = unknown, or never rated). A scan rated against other causes replaces the score (_merge).
+V16_COLUMNS = {"mission_causes": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -121,6 +129,8 @@ ADDED_COLUMNS = {  # in the order added
     **V12_COLUMNS,
     **V13_COLUMNS,
     **V14_COLUMNS,
+    **V15_COLUMNS,
+    **V16_COLUMNS,
 }
 JSON_COLUMNS = {"locations", "countries", "variants", "pay", "edited"}  # stored as JSON text
 
@@ -133,6 +143,7 @@ COLUMNS = {
 KEYS = {"title_key", "company_key"}  # duplicate-check keys, kept in step with title and company
 # What update() changes: what you track and the scanned fields you may correct (edits.FIELDS).
 EDITABLE = frozenset(edits.FIELDS)
+CORRECTABLE = EDITABLE - edits.TRACKING  # scanned fields whose edits are recorded in `edited`
 
 
 class DBError(RuntimeError):
@@ -141,6 +152,11 @@ class DBError(RuntimeError):
 
 class JobNotFound(DBError):
     pass
+
+
+def removed_message(job_id: int) -> str:
+    """Why apply won't build a job the person removed (`restore` puts it back)."""
+    return f"#{job_id} was removed: restore it first"
 
 
 class NoDatabase(DBError):
@@ -216,11 +232,13 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["culture"] = culture.read(rec.get("culture"))
     rec["growth"] = _count(rec.get("growth"))
     rec["mission"] = _count(rec.get("mission"))
+    rec["mission_causes"] = str(rec.get("mission_causes") or "")
     rec["balance"] = _signed(rec.get("balance"))
     rec["stability"] = stability.read(rec.get("stability"))
     rec["position"] = _count(rec.get("position"))
     rec.setdefault("packet", "")
     rec["entered"] = rec.get("entered") or ""
+    rec["removed"] = rec.get("removed") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
     return rec
 
@@ -249,6 +267,13 @@ def _count(value) -> int:
 class AddResult:
     added: int = 0
     updated: list[int] = field(default_factory=list)  # ids of existing rows that changed
+    removed: int = 0  # postings left out because the person removed their job
+
+
+def started(rec: dict) -> bool:
+    """Whether the person has started on the job: moved its status on from "new" (built,
+    applied, interviewing, or a status of their own) or had its packet built."""
+    return (rec.get("status") or "new") != "new" or bool(rec.get("packet"))
 
 
 def _variant(v: dict) -> dict:
@@ -323,17 +348,33 @@ def _merge(cur: dict, job: Job) -> dict:
     if cur["url"] and job.url.strip() == cur["url"]:  # other postings' places stay on variants
         scanned |= {"workplace": job.workplace, "countries": list(job.countries)}
     changes |= {k: v for k, v in scanned.items() if v and not cur.get(k)}
+    if "mission" in changes or (
+        # Rated against causes other than the stored score's (or ones never recorded): the
+        # person's causes changed, so the new score replaces it. One rated against the same
+        # causes stays, and so does every score when this scan rated nothing (no causes).
+        job.mission > 0
+        and job.mission_causes
+        and job.mission_causes != cur.get("mission_causes")
+        and not started(cur)
+    ):
+        changes |= {"mission": int(job.mission), "mission_causes": job.mission_causes}
     own_posting = bool(cur["url"]) and job.url.strip() == cur["url"]
-    if job.form_read and own_posting and not cur.get("form_read"):
+    if job.form_read and own_posting and not cur.get("form_read") and not started(cur):
         # The form is what the board actually asks for: it replaces materials this scanner
         # guessed from the description, never ones typed in. Only the row's own posting
         # counts: find() also matches other postings by title, and their forms may differ.
-        # Excel log rows (entered "") keep theirs, and so do rows added by hand.
+        # Excel log rows (entered "") keep theirs, and so do rows added by hand. A job you have
+        # started on keeps them too: its packet was built for them, and a scan never replaces
+        # anything on it (it may still add a posting or fill in what the row lacks).
         changes |= {"form_read": 1, "essays": max(int(job.essays), 0)}
         if cur.get("entered") == ENTERED_SCAN:
             changes["materials"] = ", ".join(job.materials or ["Resume"])
-    # A field the person corrected stays as they left it, even blank: they know better.
-    return {k: v for k, v in changes.items() if k not in set(cur.get("edited") or ())}
+    # A field the person corrected stays as they left it, even blank: they know better. The
+    # causes a corrected mission score was rated against stay with it.
+    edited = set(cur.get("edited") or ())
+    if "mission" in edited:
+        edited.add("mission_causes")
+    return {k: v for k, v in changes.items() if k not in edited}
 
 
 class JobDB:
@@ -606,12 +647,18 @@ class JobDB:
     def add(self, jobs: list[Job], scan_date: str) -> AddResult:
         """Insert jobs not already in the log and fold the rest into their rows (see _merge).
 
-        Returns how many rows were added and the ids of existing rows that changed.
+        A posting whose row the person removed is left out: removed jobs never come back.
+
+        Returns how many rows were added, the ids of existing rows that changed, and how many
+        postings were left out as removed.
         """
         result = AddResult()
         with self.write():
             for job in jobs:
                 cur = self.find(job)
+                if cur is not None and cur["removed"]:
+                    result.removed += 1
+                    continue
                 if cur is not None:
                     if changes := _merge(cur, job):
                         self.set_fields(cur["id"], **changes)
@@ -625,9 +672,13 @@ class JobDB:
     def add_manual(self, job: Job, entered: str, learned_via: str = "") -> tuple[int, bool]:
         """Save a job entered by hand unless it is already there (see find_exact), in one
         transaction, with how you learned of it. Returns its id and whether it was added; an
-        existing row is not changed."""
+        existing row is not changed, except that one you removed is put back (and counts as
+        added): entering it by hand means you want it after all."""
         with self.write():
             cur = self.find_exact(job.url, job.company, job.title)
+            if cur is not None and cur["removed"]:
+                self.set_fields(cur["id"], removed="")
+                return cur["id"], True
             if cur is not None:
                 return cur["id"], False
             source = job.source or MANUAL_SOURCE
@@ -661,6 +712,7 @@ class JobDB:
             culture=culture.read(job.culture),
             growth=max(int(job.growth), 0),
             mission=max(int(job.mission), 0),
+            mission_causes=job.mission_causes if job.mission > 0 else "",
             balance=int(job.balance),
             stability=stability.read(job.stability),
             variants=[_variant(v) for v in job.variants],
@@ -710,6 +762,27 @@ class JobDB:
                 fields["edited"] = [*before, *new]
             self.set_fields(job_id, **fields)
 
+    def unmark_edited(self, job_id: int, *fields: str) -> None:
+        """Remove fields from a job's edited list so future scans can fill or merge them again.
+
+        Leaves current field values intact. JobNotFound if the job is missing; DBError if no
+        fields are named or any field is not correctable.
+        """
+        if not fields:
+            raise DBError("Name at least one field to un-mark")
+        unknown = set(fields) - CORRECTABLE
+        if unknown:
+            raise DBError(f"Can't un-mark {', '.join(sorted(unknown))}")
+        drop = set(fields)
+        with self.write():
+            row = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise JobNotFound(f"No job with id {job_id}")
+            before = _decode(row)["edited"]
+            after = [k for k in before if k not in drop]
+            if after != before:
+                self.set_fields(job_id, edited=after)
+
     def edit(self, job_id: int, today: str, **fields) -> None:
         """update, as `job-pipeline update` and the ui's table edit a job: marking it applied
         records today (YYYY-MM-DD) as submitted, unless it already has a date or fields give
@@ -738,15 +811,51 @@ class JobDB:
 
     def remove_company(self, company: str) -> tuple[int, int]:
         """Delete a company's jobs that are still untouched: new, with no packet. Jobs you have
-        moved on (built, applied, interviewing...) stay, as the record of your applications.
-        The company matches ignoring case and spacing. Returns (deleted, kept)."""
+        moved on (built, applied, interviewing...) stay, as the record of your applications,
+        and so do the ones you removed (uncounted), so adding the company again doesn't bring
+        them back. The company matches ignoring case and spacing. Returns (deleted, kept)."""
         key = norm(company)
-        untouched = "company_key = ? AND status = 'new' AND packet = ''"
+        untouched = "company_key = ? AND status = 'new' AND packet = '' AND removed = ''"
         with self.write():
             deleted = self.conn.execute(f"DELETE FROM jobs WHERE {untouched}", (key,)).rowcount
-            q = "SELECT COUNT(*) FROM jobs WHERE company_key = ?"
+            q = "SELECT COUNT(*) FROM jobs WHERE company_key = ? AND removed = ''"
             kept = self.conn.execute(q, (key,)).fetchone()[0]
         return deleted, kept
+
+    def remove(self, job_id: int, today: str) -> None:
+        """Remove one job: it leaves list() (and so the ui's table and exports) and gives up
+        its place in your order, while its row stays as the record that you removed it, so a
+        scan that finds it again leaves it out (add). today (YYYY-MM-DD) is kept as when;
+        removing it again keeps the first date. JobNotFound if there is no such job."""
+        self.remove_jobs([job_id], today)
+
+    def remove_jobs(self, job_ids: Iterable[int], today: str) -> None:
+        """Remove several jobs (see remove) in one write: one that isn't there (JobNotFound)
+        changes nothing."""
+        ids = list(dict.fromkeys(job_ids))
+        with self.write():
+            for job_id in ids:
+                self.get(job_id)
+            self.conn.executemany(
+                "UPDATE jobs SET removed = ?, position = 0 WHERE id = ? AND removed = ''",
+                [(today, job_id) for job_id in ids],
+            )
+
+    def restore(self, job_id: int) -> None:
+        """Put a removed job back as it was (unplaced in your order). JobNotFound if there is
+        no such job."""
+        self.restore_jobs([job_id])
+
+    def restore_jobs(self, job_ids: Iterable[int]) -> None:
+        """Put several removed jobs back (see restore) in one write: one that isn't there
+        (JobNotFound) changes nothing."""
+        ids = list(dict.fromkeys(job_ids))
+        with self.write():
+            for job_id in ids:
+                self.get(job_id)
+            self.conn.executemany(
+                "UPDATE jobs SET removed = '' WHERE id = ?", [(job_id,) for job_id in ids]
+            )
 
     def set_ai_rule(self, job_id: int, rule: str) -> None:
         """Record the rule on applicants using AI that apply found in one job's posting, on one
@@ -791,13 +900,21 @@ class JobDB:
         return _decode(row)
 
     def list(
-        self, company: str | None = None, category: str | None = None, status: str | None = None
+        self,
+        company: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        removed: bool = False,
+        titles: Sequence[str] = (),
     ) -> list[dict]:
-        """Jobs FDE-first (category priority), then by company and title.
+        """Jobs by category priority (models.category_priority: the setup survey's job titles
+        in their order when titles are given, then FDE first), then by company and title: the
+        ones you haven't removed, or with removed=True only the ones you have.
 
         company and category match case-insensitively anywhere in the value; status exactly.
         """
         rows = [_decode(r) for r in self.conn.execute("SELECT * FROM jobs")]
+        rows = [r for r in rows if bool(r["removed"]) == removed]
         if company:
             rows = [r for r in rows if norm(company) in r["company_key"]]
         if category:
@@ -806,7 +923,7 @@ class JobDB:
             rows = [r for r in rows if r["status"] == status]
         rows.sort(
             key=lambda r: (
-                CATEGORIES.get(r["category"], len(CATEGORIES)),
+                category_priority(r["category"], titles),
                 r["company_key"],
                 r["title_key"],
                 r["id"],

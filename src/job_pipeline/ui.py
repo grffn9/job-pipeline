@@ -4,7 +4,8 @@ asks a new user what they are looking for.
 
 Each signed-in account works in its own Workspace (accounts.py says where its files are): its
 jobs, survey, apply and scan runs and packets. A request only ever reaches the Workspace of the
-identity Cloudflare Access verified for it."""
+identity signed in for it: the one Cloudflare Access verified, or, on a server with its own
+sign-in (App.users, AUTH_PROVIDER=app), the account whose session cookie it carries."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import math
 import mimetypes
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -23,25 +25,28 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections import deque
-from collections.abc import Callable, Iterator
+from collections import Counter, deque
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 from . import (
     accounts,
+    agent_fill,
     ai_usage,
     apply,
     culture,
     docx_page,
     edits,
+    forms,
     from_survey,
     location,
     pages,
@@ -53,9 +58,20 @@ from . import (
 )
 from . import onboarding as survey
 from .auth import cloudflare_access
+from .auth import users as app_users
+from .column_prefs import ColumnPrefs
 from .comp import Pay
 from .company_book import CompanyBook
-from .db import EDITABLE, MANUAL_SOURCE, DBError, JobDB, JobNotFound, NoDatabase, norm
+from .db import (
+    EDITABLE,
+    MANUAL_SOURCE,
+    DBError,
+    JobDB,
+    JobNotFound,
+    NoDatabase,
+    norm,
+    removed_message,
+)
 from .llm import LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
@@ -101,6 +117,7 @@ COLUMNS = [
         ("title", "Position"),
         ("title_fit", "Title fit"),
         ("company", "Company"),
+        ("size", "Company size"),
         ("where", "Location"),
         ("pay", "Pay"),
         ("effort", "Effort"),
@@ -128,12 +145,13 @@ COLUMNS = [
         ("scan_date", "Found"),
     )
 ]
-# Stored properties the page doesn't show: the duplicate-check keys, which fields were corrected
-# by hand, how the row got here, the classifier's old reasons, and the places and ways of
-# working that the Location column sums up.
+# Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
+# whether it was removed (a shown row never is), the classifier's old reasons, the places
+# and ways of working that the Location column sums up, and the hash of the causes the
+# mission score was rated against.
 _INTERNAL = (
-    "title_key", "company_key", "edited", "entered", "reason", "variants", "locations",
-    "countries", "workplace",
+    "title_key", "company_key", "entered", "removed", "reason", "variants",
+    "locations", "countries", "workplace", "mission_causes",
 )  # fmt: skip
 
 
@@ -144,8 +162,10 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
     text (and pay_sort, its annual USD minimum), effort, culture as text (and culture_sort, its
     score, None for no signal), stability as text (and stability_sort, -1 stable or 1 temporary,
     None for no signal), the prefs job title it fits (title_fit, "" for none, and
-    title_fit_sort, 1 for the most wanted, None for none), why the prefs filter it out (""
-    when they keep it), and whether it can be applied or opened."""
+    title_fit_sort, 1 for the most wanted, None for none), the employer's kind of company in
+    short (size, "" when unknown, and size_sort, its place in prefs.company_types from 1, a kind
+    left out after those, None for unknown), why the prefs filter it out ("" when they keep it),
+    and whether it can be applied or opened."""
     ranked = rank.rank_rows(rows, prefs)
     out = []
     for n, row in enumerate(ranked, start=1):
@@ -171,6 +191,8 @@ def job_rows(rows: list[dict], prefs: Prefs, applications: Path) -> list[dict]:
             "title_fit_sort": prefs.titles.index(summary["title_fit"]) + 1
             if summary["title_fit"]
             else None,
+            "size": summary["size"],
+            "size_sort": int(rank.size_fit(row, prefs)) + 1 if summary["size"] else None,
             "filtered": "" if verdict.keep else verdict.reason or "filtered out",
             "can_apply": row.get("status") == "new",
             "can_open": packet_folder(row, applications) is not None,
@@ -262,15 +284,16 @@ UNREADABLE = "(This file can't be shown here: download it to read it.)"
 
 def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
     """The pieces of a packet to review and submit, in order (resume, cover letter, essay
-    answers), each one the folder has: {piece, label, file, text, page, undo, pdf}, text being
-    what it says, page a .docx's page layout for the review to draw (docx_page.read; None for
-    the essay answers or a document it can't read), undo whether a revision kept the version
-    it replaced, to put back, and pdf the name its PDF downloads as, for a .docx when pdf is
-    set ("" otherwise)."""
+    answers), each one the folder has: {piece, label, file, text, page, undo, remove, pdf},
+    text being what it says, page a .docx's page layout for the review to draw
+    (docx_page.read; None for the essay answers or a document it can't read), undo whether a
+    revision kept the version it replaced, to put back, remove whether the review added it
+    (apply.was_added), so it may be taken out again, and pdf the name its PDF downloads as,
+    for a .docx when pdf is set ("" otherwise)."""
     names = set(packet_files(folder))
     found = []
     for piece, label in PIECE_LABELS.items():
-        file = apply.piece_file(folder.name, piece)
+        file = apply.piece_file(folder, piece)
         if file not in names:
             continue
         try:
@@ -287,12 +310,204 @@ def review_pieces(folder: Path, pdf: bool = False) -> list[dict]:
             except ValueError:
                 pass  # the text is the preview
         undo = apply.earlier_version(folder, piece) is not None
+        remove = apply.was_added(folder, piece)
         pdf_name = pdf_file(file) if pdf and file.endswith(".docx") else ""
         found.append(
             {"piece": piece, "label": label, "file": file, "text": text, "page": page,
-             "undo": undo, "pdf": pdf_name}
+             "undo": undo, "remove": remove, "pdf": pdf_name}
         )  # fmt: skip
     return found
+
+
+MORE_QUESTIONS = "More essay questions"
+
+
+def addable_pieces(pieces: list[dict], ai_rule: str | None = None) -> list[dict]:
+    """The pieces a packet lacks that the review offers to add, should the application form
+    ask for them too ({piece, label}, in order), from review_pieces, and for a packet with
+    essay answers, more questions to draft after them ({..., "more": True}): never the essay
+    answers for a posting with a rule on applicants using AI, as a build never drafts them."""
+    have = {p["piece"] for p in pieces}
+    found = []
+    for piece, label in PIECE_LABELS.items():
+        if piece == "answers" and ai_rule:
+            continue
+        if piece not in have:
+            found.append({"piece": piece, "label": label})
+        elif piece == "answers":
+            found.append({"piece": piece, "label": MORE_QUESTIONS, "more": True})
+    return found
+
+
+FORM_UNREAD = (
+    "Couldn't read the application form from the job's board: some forms can only be read in "
+    "a browser. If it asks for something this packet lacks, pick it below."
+)
+FORM_UNREAD_BROWSER = (
+    "Couldn't read the application form from the job's board. The AI can read it in a "
+    "browser instead, which takes a few minutes; or, if it asks for something this packet "
+    "lacks, pick it below."
+)
+NO_FORM_READER = (
+    "This server can't read application forms. If the form asks for something this packet "
+    "lacks, pick it below."
+)
+
+
+@dataclass
+class BrowserForms:
+    """The browser agent's reads of application forms its board can't serve (`job-pipeline
+    read-form`, which the review queues as a run), one JSON file per job in folder: the
+    account's runs folder, outside every packet, so no packet's agent can write one."""
+
+    folder: Path
+    args: list[str]  # the flags each read-form run gets after its id, --out and --headless
+
+    def path(self, job_id: int) -> Path:
+        return Path(self.folder) / f"{int(job_id)}.json"
+
+    def fields(self, job_id: int) -> list[forms.Field] | None:
+        """The job's last browser read, None when there is none (or it can't be read back)."""
+        return agent_fill.load_form(self.path(job_id))
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _cut(text: str, limit: int) -> str:
+    """text, or as much of it as fits in limit characters with "…" after it, cut between
+    words where that keeps most of it."""
+    if len(text) <= limit:
+        return text
+    head = text[: limit - 1]
+    space = head.rfind(" ")
+    if not text[limit - 1].isspace() and space > limit // 2:
+        head = head[:space]
+    return head.rstrip() + "…"
+
+
+HELP = "Help text: "  # the line under a question that apply.essay_fields reads as its help
+
+
+def _essay_block(field: forms.Field, limit: int | None = None) -> str:
+    """One essay question as the add reads it (apply.essay_fields): the question, then its help
+    text on a "Help text:" line, cut to fit in limit characters when given."""
+    label, about = _one_line(field.label), _one_line(field.description)
+    block = f"{label}\n{HELP}{about}" if about else label
+    if limit is None or len(block) <= limit:
+        return block
+    room = limit - len(label) - 1 - len(HELP)
+    return f"{label}\n{HELP}{_cut(about, room)}" if about and room >= 2 else _cut(label, limit)
+
+
+def _fit_essays(essays: list[forms.Field]) -> tuple[str, list[forms.Field]]:
+    """The essay questions to fill in for one add, blank lines between them, as many whole
+    ones as fit in MAX_REQUEST characters (the first cut to fit should it alone run over),
+    and the ones left over for a second pass."""
+    blocks: list[str] = []
+    for n, f in enumerate(essays):
+        block = _essay_block(f)
+        if len("\n\n".join([*blocks, block])) > MAX_REQUEST:
+            if blocks:
+                return "\n\n".join(blocks), essays[n:]
+            block = _essay_block(f, MAX_REQUEST)
+        blocks.append(block)
+    return "\n\n".join(blocks), []
+
+
+def _question_key(text: str) -> str:
+    """A question compared loosely: case, spacing and punctuation aside."""
+    return " ".join(re.findall(r"\w+", str(text or "").casefold()))
+
+
+def _unanswered(essays: list[forms.Field], pieces: list[dict]) -> list[forms.Field] | None:
+    """The essays the packet's answers.md doesn't answer yet (all of them for a packet with
+    none), by its question headings; None when its text can't be compared."""
+    answers = next((p for p in pieces if p["piece"] == "answers"), None)
+    if answers is None:
+        return essays
+    text = answers.get("text")
+    if not isinstance(text, str) or text == UNREADABLE:
+        return None
+    done = {_question_key(q) for q in apply.answered_questions(text)}
+    return [f for f in essays if _question_key(f.label) not in done]
+
+
+def _questions(n: int) -> str:
+    return f"{n} essay question{'s' if n != 1 else ''}"
+
+
+def form_check(
+    fields: list[forms.Field] | None, pieces: list[dict], ai_rule: str | None = None
+) -> dict:
+    """What a fresh read of the application form says a packet lacks, for the review's add
+    section: {read, materials, missing, rule, message}. missing is each piece the form asks
+    for that pieces (review_pieces) lacks, in order, as {piece, label, why, details}: details
+    pre-fills what the person sends to add it (the cover letter's help text, or the essay
+    questions, each with its help text, as apply.essay_fields reads them back), never more
+    than the add takes (MAX_REQUEST: the message names the questions left for a second pass).
+    For a packet with essay answers, the required essays its answers.md doesn't answer yet
+    are More essay questions ({..., "more": True}). No essays under a rule on applicants using
+    AI: ai_rule (the job's recorded one), else one the form's questions state (rule). fields
+    None: the form wasn't read."""
+    if fields is None:
+        return {"read": False, "materials": [], "missing": [], "rule": "", "message": FORM_UNREAD}
+    materials = forms.summarize(fields).materials
+    rule = ai_rule or apply.ai_rule("", [(f.label, f.description) for f in fields]) or ""
+    have = {p["piece"] for p in pieces}
+    missing = []
+    if "Resume" in materials and "resume" not in have:
+        missing.append({"piece": "resume", "why": "The form asks for a resume", "details": ""})
+    letter = next((m for m in materials if m.startswith("Cover Letter")), None)
+    if letter and "letter" not in have:
+        about = [f.description for f in fields if forms.document(f) == "Cover Letter"]
+        why = "The form asks for a cover letter" + letter.removeprefix("Cover Letter").lower()
+        details = _cut("\n".join(_one_line(a) for a in about if a.strip()), MAX_REQUEST)
+        missing.append({"piece": "letter", "why": why, "details": details})
+    essays = [f for f in fields if forms.is_essay(f)]
+    unanswered = _unanswered(essays, pieces)
+    ask = unanswered or []
+    more = "answers" in have
+    left: list[forms.Field] = []
+    if ask and not rule:
+        details, left = _fit_essays(ask)
+        why = f"The form asks {_questions(len(ask))}"
+        if more:
+            why += " your essay answers don't answer yet"
+        extra = {"label": MORE_QUESTIONS, "more": True} if more else {}
+        missing.append({"piece": "answers", **extra, "why": why, "details": details})
+    if missing:
+        message = "The form asks for what's picked below: check it, then have the AI write it."
+    else:
+        message = "The form doesn't ask for anything this packet lacks."
+    if left:
+        now, rest = len(ask) - len(left), len(left)
+        named = ", ".join(f'"{_one_line(f.label)}"' for f in left)
+        message += (
+            " That's more than one add takes: add "
+            + (f"these {now}" if now != 1 else "this one")
+            + " first, then check the form again for the other "
+            + (str(rest) if rest != 1 else "one")
+            + f" ({named})."
+        )
+    if ask and rule:
+        message += (
+            " It also asks essay questions, but the posting has a rule on applicants using AI, "
+            "so job-pipeline doesn't draft them."
+        )
+    elif more and essays and unanswered == []:
+        n = len(essays)
+        message += " Your essay answers already answer " + (
+            f"all {n} of its essay questions." if n != 1 else "its essay question."
+        )
+    return {
+        "read": True,
+        "materials": materials,
+        "missing": [{"label": PIECE_LABELS[m["piece"]], **m} for m in missing],
+        "rule": rule,
+        "message": message,
+    }
 
 
 def pdf_file(docx: str) -> str:
@@ -323,22 +538,32 @@ def _packet_folders(applications: Path) -> list[Path]:
     return [f for f in folders if f.is_dir() and not f.is_symlink() and not f.name.startswith(".")]
 
 
-def has_account_data(rows: list[dict], survey_folder: Path, applications: Path) -> bool:
-    """Whether account_archive would hold anything of the account's own: a job, a saved
-    survey file or a packet file. A new account has nothing to download yet."""
+def has_account_data(
+    rows: list[dict], survey_folder: Path, applications: Path, removed: Sequence[dict] = ()
+) -> bool:
+    """Whether account_archive would hold anything of the account's own: a job (one it
+    removed counts too), a saved survey file or a packet file. A new account has nothing to
+    download yet."""
     return (
         bool(rows)
+        or bool(removed)
         or bool(own_files(survey_folder))
         or any(own_files(folder) for folder in _packet_folders(applications))
     )
 
 
 def account_archive(
-    rows: list[dict], prefs: Prefs, survey_folder: Path, applications: Path, out: BinaryIO
+    rows: list[dict],
+    prefs: Prefs,
+    survey_folder: Path,
+    applications: Path,
+    out: BinaryIO,
+    removed: Sequence[dict] = (),
 ) -> None:
     """Write to out a zip of one account's data: jobs.xlsx (its jobs in the order it dragged
-    them into, else best first, as `export` writes them), survey/ (its answers.json and uploads)
-    and packets/<folder>/ (each packet's files). out is a file, so an account with many packets
+    them into, else best first, as `export` writes them), removed-jobs.xlsx (the jobs it
+    removed, best first, when there are any), survey/ (its answers.json and uploads) and
+    packets/<folder>/ (each packet's files). out is a file, so an account with many packets
     isn't held in memory."""
     with (
         tempfile.TemporaryDirectory() as tmp,
@@ -347,11 +572,47 @@ def account_archive(
         sheet = Path(tmp) / "jobs.xlsx"
         xlsx_io.export(rank.in_your_order(rank.rank_rows(rows, prefs)), sheet, prefs)
         zf.write(sheet, "jobs.xlsx")
+        if removed:
+            sheet = Path(tmp) / "removed-jobs.xlsx"
+            xlsx_io.export(rank.rank_rows(list(removed), prefs), sheet, prefs)
+            zf.write(sheet, "removed-jobs.xlsx")
         for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")
         for folder in _packet_folders(applications):
             for path in own_files(folder):
                 zf.write(path, f"packets/{folder.name}/{path.name}")
+
+
+# --- the account's own AI, as its Profile shows it ---
+
+AI_CONNECT_PARAM = "ai_connect"  # on the page's link a provider's sign-in comes back to
+
+
+CLAUDE_TYPED = 2000  # characters of one line typed into the Claude sign-in terminal
+
+
+def ai_provider(provider: accounts.Provider, connected: bool, cred: accounts.Credential) -> dict:
+    """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
+    code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
+    get a key, what it opens here, and whether it is connected. Never its key."""
+    methods = [provider.signin] if provider.signin and cred.can_sign_in(provider.id) else []
+    unavailable = ""
+    if provider.signin == "terminal" and cred.claude is not None:
+        unavailable = cred.claude.unavailable()
+    elif provider.signin == "terminal":
+        unavailable = "This server can't sign in to Claude"
+    return {
+        "id": provider.id,
+        "label": provider.label,
+        "connected": connected,
+        "methods": methods + (["key"] if provider.pasted else []),
+        "unavailable": unavailable,
+        "key_url": provider.key_url,
+        "placeholder": provider.placeholder,
+        "packets": provider.agent,  # signs in the agent that builds packets
+        "web": provider.web,  # searches the web: company suggestions and site scans
+        "note": provider.note,
+    }
 
 
 # --- apply runs: what the Apply buttons start, one `job-pipeline apply` process at a time ---
@@ -362,7 +623,9 @@ LOG_TAIL = 64_000  # characters of a scan's output the page shows
 # the server's folders, goes to the server log only.
 FILE_TROUBLE = "the server couldn't read or write your files"
 RUN_FIELDS = ("id", "ids", "what", "state", "code", "error", "started", "ended")  # as shown
-RUN_KINDS = ("apply", "revise")  # a packet build, or a revision of one of its documents
+# a packet build, a revision of one of its documents, or a browser read of its application form
+RUN_KINDS = ("apply", "revise", "form")
+BUILDS = ("apply", "revise")  # the runs that write a packet's documents
 
 
 class Conflict(Exception):
@@ -428,18 +691,42 @@ class _Lent:
     """A Runs run's server slot, lent out while its process waits for the person's answers
     (progress.py): it watches the run's progress folder every poll seconds, frees the slot when
     the run shows "waiting", and once the run wants one again ("slot") takes a turn for it
-    behind the runs already waiting and grants it. Without slots it grants at once."""
+    behind the runs already waiting and grants it. Without slots it grants at once.
 
-    def __init__(self, slots: Slots | None, folder: Path, poll: float):
+    A second thread counts up a beat in the run's slot file every beat seconds, also while the
+    watcher is queued for a slot: a run waiting for its grant that sees no new beat knows this
+    server stopped."""
+
+    def __init__(
+        self, slots: Slots | None, folder: Path, poll: float, beat: float = progress.BEAT_EVERY
+    ):
         self.slots = slots
         self.folder = folder
         self.poll = poll
+        self.beat = beat
         self.held = slots is not None  # the run starts holding the slot it waited for
         self.granted = 0
+        self._beats = 0
+        self._publish = threading.Lock()  # the slot file has these two threads as writers
         self._done = threading.Event()
         progress.lend(folder)
         self._watcher = threading.Thread(target=self._watch, name="ui-run-slot", daemon=True)
+        self._beater = threading.Thread(target=self._beat, name="ui-run-beat", daemon=True)
         self._watcher.start()
+        self._beater.start()
+
+    def _write(self, granted: int, beats: int) -> None:
+        progress.grant(self.folder, granted, beats)
+
+    def _beat(self) -> None:
+        while not self._done.wait(self.beat):
+            with self._publish:
+                try:
+                    self._write(self.granted, self._beats + 1)
+                except OSError:  # the next beat tries again
+                    logging.getLogger(__name__).warning("couldn't write a run's heartbeat")
+                    continue
+                self._beats += 1
 
     def _watch(self) -> None:
         while not self._done.wait(self.poll):
@@ -453,17 +740,19 @@ class _Lent:
                     if not self.slots.acquire(give_up=self._done):
                         return
                     self.held = True
-                try:
-                    progress.grant(self.folder, ask)
-                except OSError:  # tried again at the next poll
-                    logging.getLogger(__name__).warning("couldn't grant a run its slot")
-                    continue
-                self.granted = ask
+                with self._publish:
+                    try:
+                        self._write(ask, self._beats)
+                    except OSError:  # tried again at the next poll
+                        logging.getLogger(__name__).warning("couldn't grant a run its slot")
+                        continue
+                    self.granted = ask
 
     def end(self) -> None:
         """The run's process ended: stop watching and give back the slot if it holds one."""
         self._done.set()
         self._watcher.join()
+        self._beater.join()
         if self.held:
             self.slots.release()
             self.held = False
@@ -472,6 +761,48 @@ class _Lent:
 @contextmanager
 def _no_limit() -> Iterator[None]:
     yield
+
+
+@dataclass(frozen=True)
+class DailyCaps:
+    """The packets each account may start building per day: a cap for every account, and
+    caps of their own for some (by sign-in email or service token name, any case). None: no
+    cap."""
+
+    default: int | None = None
+    accounts: dict[str, int] = field(default_factory=dict)
+
+    def for_account(self, account: str) -> int | None:
+        return self.accounts.get(account.strip().lower(), self.default)
+
+    @classmethod
+    def parse(cls, text: str, name: str) -> DailyCaps:
+        """A cap list such as "10,friend@example.com=3": at most one bare whole number of at
+        least 1 for every account, and account=N (0 or more) for an account's own. ValueError,
+        naming the setting, for anything else."""
+        hint = (
+            f"{name} must be a whole number of at least 1, or a list like 10,friend@example.com=3"
+        )
+        default, own = None, {}
+        if not text.strip():
+            return cls()
+        for part in (p.strip() for p in text.split(",")):
+            account, sep, value = part.rpartition("=")
+            account = account.strip().lower()
+            value = value.strip()
+            if not (value.isascii() and value.isdigit()) or (sep and not account):
+                raise ValueError(f"{hint}, not {part!r}")
+            if not sep:
+                if default is not None or int(value) < 1:
+                    raise ValueError(
+                        f"{hint} (one cap for every account, at least 1), not {text!r}"
+                    )
+                default = int(value)
+            elif account in own:
+                raise ValueError(f"{name} gives {account} two caps")
+            else:
+                own[account] = int(value)
+        return cls(default, own)
 
 
 @dataclass
@@ -513,6 +844,8 @@ class Usage:
         if asked <= left:
             return
         packets = "application packet" if cap == 1 else "application packets"
+        if not cap:
+            raise OverLimit("Your account can't build application packets on this server")
         if not left:
             raise OverLimit(
                 f"Your account has used today's {cap} {packets}: Apply works again tomorrow"
@@ -542,9 +875,10 @@ def launch(
 
 
 class Runs:
-    """The apply runs an account's page started, oldest first: packet builds and revisions of
-    a packet's documents. They run one at a time in the order asked, as `job-pipeline apply`
-    builds packets: each takes minutes and its own agent session. With slots, a run also
+    """The apply runs an account's page started, oldest first: packet builds, revisions of a
+    packet's documents, and browser reads of a job's application form (`read-form`). They
+    run one at a time in the order asked, as `job-pipeline apply` builds packets: each takes
+    minutes and its own agent session. With slots, a run also
     waits, queued, for one of the server's slots, and gives it back while it waits for the
     person's answers (_Lent); with usage, each run's start and end are recorded and its daily
     cap on packets is kept.
@@ -560,12 +894,17 @@ class Runs:
         slots: Slots | None = None,
         usage: Usage | None = None,
         poll: float = 0.5,
+        beat: float = progress.BEAT_EVERY,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self.slots = slots
         self.usage = usage
         self.poll = poll  # seconds between looks at a running run's progress, for its slot
+        self.beat = beat  # seconds between its heartbeats to a run lent its slot
+        # Called in a thread of its own with a run's job ids once it ends well, after its slot
+        # is back and its result is shown: it never holds up a run. Workspace sets it.
+        self.after_build: Callable[[list[int]], None] | None = None
         self._lock = threading.Condition()
         self._runs: list[dict] = []
         self._queue: queue.Queue[dict] = queue.Queue()
@@ -573,8 +912,9 @@ class Runs:
 
     def submit(self, ids: list[int], args: list[str], what: str = "apply") -> dict:
         """Queue one run of `job-pipeline <args>` for these job ids: what is "apply" (a packet
-        build, which counts toward the daily cap) or "revise". Conflict when one of them is
-        queued or building already; OverLimit when they would pass the account's daily cap."""
+        build, which counts toward the daily cap), "revise" or "form" (a browser read).
+        Conflict when one of them is queued or building already; OverLimit when they would
+        pass the account's daily cap."""
         if what not in RUN_KINDS:
             raise ValueError(f"unknown run kind {what!r}")
         with self._lock:
@@ -658,7 +998,7 @@ class Runs:
         code, error, lent = None, "", None
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
-            lent = _Lent(self.slots, folder, self.poll)
+            lent = _Lent(self.slots, folder, self.poll, self.beat)
             code = self._launch([*run["args"], "--progress", str(folder)], log)
         except Exception:  # noqa: BLE001 - the server keeps going; the reason goes to its log
             logging.getLogger(__name__).exception("couldn't start %s run %s", what, run["id"])
@@ -674,6 +1014,15 @@ class Runs:
             state = "done" if code == 0 else "failed"
             run |= {"state": state, "code": code, "error": error, "ended": time.time()}
             self._lock.notify_all()
+        if state == "done" and what in BUILDS and self.after_build is not None:
+            _in_thread(lambda: self._after(self.after_build, list(run["ids"])))
+
+    @staticmethod
+    def _after(hook: Callable[[list[int]], None], ids: list[int]) -> None:
+        try:
+            hook(ids)
+        except Exception:  # noqa: BLE001 - nothing waits on it: the reason goes to the log
+            logging.getLogger(__name__).exception("couldn't pre-render the packets' PDFs")
 
     @staticmethod
     def _status(run: dict) -> dict:
@@ -718,14 +1067,49 @@ class Runs:
         return view
 
 
-# --- the scan run: `job-pipeline scan` triggered from the Jobs tab ---
+# --- the scan run: `job-pipeline scan` triggered from the Companies tab ---
+
+SCAN_OUTCOMES = ("done", "skipped", "failed")  # a company's state in `scan --summary`
+
+
+def scan_summary(path: Path) -> dict | None:
+    """What a scan's --summary file says, as the page shows it: how many companies were
+    scanned, skipped (no job board) and failed, and each one's outcome (name, state, jobs,
+    source, message without server paths) in the order scanned. None when the file is missing
+    or can't be read; a company row that isn't one is left out."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    rows = data.get("companies") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    companies = []
+    for row in rows:
+        name = str(row.get("name") or "").strip() if isinstance(row, dict) else ""
+        if not name or row.get("state") not in SCAN_OUTCOMES:
+            continue
+        jobs = row.get("jobs")
+        companies.append({
+            "name": name,
+            "state": row["state"],
+            "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
+            "source": str(row["source"]) if row.get("source") else None,
+            "message": redact.paths(str(row.get("message") or "")),
+        })  # fmt: skip
+    states = Counter(c["state"] for c in companies)
+    return {"scanned": states["done"], "skipped": states["skipped"], "failed": states["failed"],
+            "companies": companies}  # fmt: skip
 
 
 class ScanRun:
     """A single background scan kicked off from the UI.  One at a time: a queued or running
     scan must finish before a new one starts.  With slots it waits, queued, for one of the
     server's slots; with usage its start and end are recorded.  The UI polls /api/scan (GET)
-    for progress."""
+    for progress.  The scan writes how each company went to a summary file next to its log
+    (`scan --summary`): the view's summary, and on_done(company, outcome) is told each one, as
+    CompanyScans tells it.  A scan that saved some companies while others failed is done (its
+    summary says which failed); one that scanned none and had an error has failed."""
 
     def __init__(
         self,
@@ -734,12 +1118,14 @@ class ScanRun:
         base_args: list[str],
         slots: Slots | None = None,
         usage: Usage | None = None,
+        on_done: Callable[[str, dict], object] | None = None,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self._base_args = list(base_args)
         self.slots = slots
         self.usage = usage
+        self._on_done = on_done
         self._lock = threading.Condition()
         self._run: dict | None = None
 
@@ -761,44 +1147,54 @@ class ScanRun:
                 "code": None,
                 "error": "",
                 "log": log,
+                "summary": None,
             }
-            args = [*self._base_args, "--only", *companies]
+            summary = log.with_name(f"{log.stem}.summary.json")
+            args = [*self._base_args, "--summary", str(summary), "--only", *companies]
             worker = threading.Thread(
-                target=self._work, args=(self._run, args, log), name="ui-scan", daemon=True
-            )
+                target=self._work, args=(self._run, args, log, summary), name="ui-scan",
+                daemon=True,
+            )  # fmt: skip
             worker.start()
             return self._view()
 
-    def _work(self, run: dict, args: list[str], log: Path) -> None:
+    def _work(self, run: dict, args: list[str], log: Path, summary: Path) -> None:
         with self.slots.hold() if self.slots else _no_limit():
-            self._scan(run, args, log)
+            self._scan(run, args, log, summary)
 
-    def _scan(self, run: dict, args: list[str], log: Path) -> None:
+    def _scan(self, run: dict, args: list[str], log: Path, summary_file: Path) -> None:
         with self._lock:
             run |= {"state": "running", "started": time.time()}
         logged = self.usage.started("scan", companies=run["companies"]) if self.usage else None
         code, error = None, ""
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
+            summary_file.unlink(missing_ok=True)  # never an earlier scan's
             code = self._launch(args, log)
         except Exception:  # noqa: BLE001 - the reason goes to the server log
             logging.getLogger(__name__).exception("couldn't start scan")
             error = "couldn't run scan"
         if self.usage:
             self.usage.ended("scan", logged, code)
+        summary = scan_summary(summary_file) if not error else None
+        for company in (summary or {}).get("companies", []) if self._on_done else ():
+            survey.done_with(self._on_done, company["name"], company)
+        finished = code == 0 or bool(summary and summary["scanned"])
         with self._lock:
             run |= {
-                "state": "done" if code == 0 else "failed",
+                "state": "done" if finished else "failed",
                 "code": code,
                 "error": error,
                 "ended": time.time(),
+                "summary": summary,
             }
             self._lock.notify_all()
 
     def _view(self) -> dict:
         if self._run is None:
             return {"state": "idle"}
-        v = {k: self._run[k] for k in ("state", "companies", "started", "ended", "code", "error")}
+        keys = ("state", "companies", "started", "ended", "code", "error", "summary")
+        v = {k: self._run[k] for k in keys}
         try:
             v["output"] = Path(self._run["log"]).read_text(encoding="utf-8", errors="replace")[
                 -LOG_TAIL:
@@ -986,8 +1382,13 @@ DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before clos
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
 UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
 ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
+# GET: the cover letter style drafted for a skipped letter; + "/remove" (POST): discard it
+LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
+# The apply switches the page may turn on or off for one run (/api/apply), by request key.
+# Nothing else reaches the command line from the page: --force stays terminal-only.
+APPLY_SWITCHES = {"optional_letters": "--optional-letters", "essays": "--essays"}
 REVIEW_PATH = "/api/review/"  # + job id: its packet to review; + "/" + REVIEW_ZIP: its pieces
 REVIEW_ZIP = "packet.zip"
 REVIEW_PDF_ZIP = "packet-with-pdfs.zip"  # its pieces and each .docx's PDF
@@ -1004,15 +1405,32 @@ SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is se
 # What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
 # until its setup survey is complete, as the page hides them until then. The survey, sign-in,
 # AI key and scan routes it needs stay open.
-SET_UP_GETS = frozenset({"/api/jobs", "/api/runs", "/api/companies"})  # + PACKET_, REVIEW_PATH
+SET_UP_GETS = frozenset(
+    {"/api/jobs", "/api/jobs/removed", "/api/runs", "/api/companies"}
+)  # + PACKET_, REVIEW_PATH
 COMPANY_POSTS = frozenset(
     {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
      "/api/companies/remove", "/api/companies/rescan"}
 )  # fmt: skip
-# a run's answers, and the review's revisions and undos
-RUN_POSTS = frozenset({"/api/runs/answer", "/api/review/revise", "/api/review/undo"})
+# a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
+RUN_POSTS = frozenset(
+    {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add",
+     "/api/review/remove", "/api/review/form", "/api/review/form/browser"}
+)  # fmt: skip
 SET_UP_POSTS = (
-    frozenset({"/api/apply", "/api/open", "/api/update", "/api/order", "/api/add"})
+    frozenset(
+        {
+            "/api/apply",
+            "/api/open",
+            "/api/update",
+            "/api/order",
+            "/api/add",
+            "/api/jobs/remove",
+            "/api/jobs/restore",
+            "/api/jobs/unmark",
+            "/api/columns",
+        }
+    )
     | COMPANY_POSTS
     | RUN_POSTS
 )
@@ -1022,7 +1440,18 @@ STATIC = {  # path -> (file in ui_files, content type)
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/onboarding.js": ("onboarding.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/signin.js": ("signin.js", "text/javascript; charset=utf-8"),
+    "/account.js": ("account.js", "text/javascript; charset=utf-8"),
 }
+# The server's own sign-in (App.users): its pages, which carry the page token as index.html does.
+SIGN_IN_PAGE, ACCOUNT_PAGE = "/signin", "/account"
+PAGES = {SIGN_IN_PAGE: "signin.html", ACCOUNT_PAGE: "account.html"}
+# What a signed-out visitor may reach: the sign-in page and what it loads, and its actions.
+PUBLIC_GETS = frozenset({SIGN_IN_PAGE, "/signin.js", "/app.css", "/api/auth/options"})
+PUBLIC_POSTS = frozenset({"/api/auth/signin", "/api/auth/signup", "/api/auth/reset"})
+SIGN_IN_FIRST = "You're signed out: sign in again."
+NO_SIGN_IN = "this server signs in with Cloudflare Access, not accounts of its own"
+OWNER_ONLY = "Only the server's owner manages accounts."
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -1056,11 +1485,13 @@ class Workspace:
     prefs_path: Path | None = None
     applicant_path: Path | None = None
     credential: accounts.Credential | None = None  # its own AI key; None: none can be kept
-    # Where a table edit backs up its database first, once a day, as `update` does:
+    # Where a table edit or added job backs up its database first, once a day, as the CLI does:
     # <backups>/<YYYY-MM-DD>/backup. None: edits make no backup.
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
+    # The model list's monthly cap (USD) its own key keeps until it sets one; None: no cap.
+    own_cap_default: float | None = None
     # The flags every revision the review starts gets after its id, piece and request; None:
     # apply_args.
     revise_args: list[str] | None = None
@@ -1070,28 +1501,79 @@ class Workspace:
     company_scans: CompanyScans | None = None
     # The review's PDF of each packet .docx, cached outside its packets; None: no PDFs.
     previews: Previews | None = None
+    # The applicant's name (apply.applicant_name), read as each review opens: a packet built
+    # before it was known has its documents renamed after it then. "": they keep their names.
+    person: Callable[[], str] = lambda: ""
+    # Reads a job's application form again (a DB row -> its fields, None when it can't be
+    # read), outside any agent, for the review's Check the form again; None: this server can't.
+    read_form: Callable[[dict], list[forms.Field] | None] | None = None
+    # Where the browser agent's reads of forms the board can't serve go, and their runs'
+    # flags; None: this server can't run the browser agent (agent_fill.unavailable).
+    browser_forms: BrowserForms | None = None
+    # The Jobs table's saved column order and hidden columns; None: kept with its survey.
+    columns: ColumnPrefs | None = None
 
     def __post_init__(self) -> None:
         if self.book is None:
             self.book = CompanyBook(self.onboarding.folder)
+        if self.columns is None:
+            self.columns = ColumnPrefs(self.onboarding.folder)
+        self.runs.after_build = self.prerender
+
+    def prerender(self, ids: list[int]) -> None:
+        """Render the PDF of each .docx in these jobs' packets now, so the review's first open
+        shows the pages straight away. A document that can't be rendered is only logged: the
+        review then renders it on open, as it would have."""
+        previews = self.previews
+        if previews is None or not previews.available():
+            return
+        for job_id in ids:
+            try:
+                with self.open_db() as db:
+                    row = db.get(job_id)
+            except (JobNotFound, NoDatabase):
+                continue
+            folder = packet_folder(row, self.applications)
+            if folder is None:
+                continue
+            for piece in review_pieces(folder, pdf=True):
+                if not piece["pdf"]:
+                    continue
+                try:
+                    previews.pdf(folder / piece["file"])
+                except (pages.Unavailable, pages.ExportError, OSError) as e:
+                    logging.getLogger(__name__).warning("%s: %s", piece["file"], e)
 
     def own_key(self) -> bool:
-        """Whether it has its own AI key saved, which its runs and drafts then use."""
+        """Whether it has its own AI connected (a key saved for any provider), which its runs
+        and drafts then use instead of the server's AI."""
         return self.credential is not None and self.credential.saved()
 
     def may_use_ai(self) -> bool:
-        """Whether it may use AI at all: on its own key, or on the server's AI account."""
+        """Whether it may use AI at all: on its own keys, or on the server's AI account."""
         return self.ai or self.own_key()
 
-    def sync_profile(self, view: dict, *, force: bool = False) -> dict:
+    def may_run_agent(self) -> bool:
+        """Whether it may build packets, which runs an agent: on its own AI only when that signs
+        one in (a Claude plan, Anthropic, OpenRouter or a Copilot plan), else on the server's."""
+        if self.own_key():
+            return self.credential.can_run_agent()
+        return self.ai
+
+    def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
         """Once the survey is complete, fill the prefs file and applicant profile from it,
         keeping values the person wrote themselves unless force; view plus "profile_sync", how
-        that went."""
+        that went. dry_run only works it out (what is held, and what would change), writing no
+        file and no synced record, as reading the survey on a page load does."""
         if not view.get("complete") or self.prefs_path is None:
             return view
         try:
             outcome = from_survey.sync(
-                self.onboarding, self.prefs_path, self.applicant_path, force=force
+                self.onboarding,
+                self.prefs_path,
+                self.applicant_path,
+                force=force,
+                dry_run=dry_run,
             )
             synced = outcome.view() | {"error": ""}
         except (ValueError, OSError):  # a file that can't be read: nothing written
@@ -1131,12 +1613,25 @@ class App:
     hostname: str | None = None
     bind_host: str = HOST
     access: cloudflare_access.Verifier | None = None
+    # The server's own sign-in (AUTH_PROVIDER=app): its accounts, which then replace Cloudflare
+    # Access; None: every request carries an Access assertion instead.
+    users: app_users.UserStore | None = None
+    local_owner: bool = False  # the owner makes their account without a code (running locally)
     # Job titles for fields with no built-in list: (fields) -> {field: [titles]}.
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
+    # The kind (prefs.COMPANY_TYPES) of a company the person typed in: (name) -> kind; it
+    # raises LLMError when the AI can't say. None: this server doesn't classify them.
+    classify_company: Callable[[str, object], str] | None = None
     # Commute tiers around a home ("City, ST 02108"): {"A": [...], "B": [...], "C": [...]}.
     draft_commute: Callable[[str, object], dict] | None = None
+    # Other ways each survey job title is written: (titles) -> {title: [variants]}.
+    draft_variants: Callable[[list[str], object], dict[str, list[str]]] | None = None
+    # Each job's fit with the causes (prefs mission), in place: (jobs, causes, own_ai) -> None,
+    # as llm.rate_mission scores them.
+    rate_mission: Callable[[list[Job], str, object], None] | None = None
     background: Callable[[Callable[[], None]], None] = _in_thread  # tests run work in place
-    _drafting: set = field(default_factory=set, init=False)  # (folder, home) drafts running
+    # drafts running: (folder, home) for commute tiers, (folder, "title variants")
+    _drafting: set = field(default_factory=set, init=False)
     # folder -> the latest company suggestion: {"state": running|done|failed, "error"}
     _suggesting: dict = field(default_factory=dict, init=False)
     _drafting_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -1248,6 +1743,12 @@ class Handler(BaseHTTPRequestHandler):
             # 127.0.0.1 (DNS rebinding) then can't read the job list or the page's token.
             if (self.headers.get("Host") or "").strip().lower() not in self._origins():
                 raise _Refused(HTTPStatus.FORBIDDEN, "unexpected Host header")
+            path = self.path.split("?", 1)[0]
+            if self.app.users is not None:
+                if not self._signed_in(path):
+                    return
+                route(path)
+                return
             verifier = self.app.access or cloudflare_access.Verifier(cloudflare_access.settings())
             assertion = self.headers.get(cloudflare_access.HEADER)
             if not assertion and not verifier.config.bypass:
@@ -1257,9 +1758,11 @@ class Handler(BaseHTTPRequestHandler):
             except cloudflare_access.AccessError as exc:
                 logging.getLogger(__name__).warning("Cloudflare Access rejected request: %s", exc)
                 raise _Refused(HTTPStatus.FORBIDDEN, "forbidden") from None
-            route(self.path.split("?", 1)[0])
+            route(path)
         except _Refused as e:
             self._json({"error": str(e)}, e.status)
+        except app_users.SignInError as e:
+            self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
         except accounts.AccountError as e:
             self._json({"error": str(e)}, HTTPStatus.FORBIDDEN)
         except NoDatabase:  # a new account: it has no jobs to read yet
@@ -1276,7 +1779,169 @@ class Handler(BaseHTTPRequestHandler):
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
             self._json({"error": redact.paths(str(e))}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
+    # --- the server's own sign-in (App.users) ---
+
+    def _signed_in(self, path: str) -> bool:
+        """Set self.user from the request's session cookie. A signed-out visitor may reach only
+        the sign-in page and its actions: a page sends them there, anything else is refused 401.
+        False when the answer has been sent."""
+        self._session = self._cookie_token()
+        found = self.app.users.session(self._session)
+        if found is not None:
+            self.user = {"email": found["email"], "name": found["name"]}
+            return True
+        public = PUBLIC_GETS if self.command == "GET" else PUBLIC_POSTS
+        if path in public:
+            return True
+        if self.command == "GET" and path in ("/", ACCOUNT_PAGE):
+            # An AI provider's sign-in coming back (?ai_connect=) arrives without the
+            # SameSite=Strict cookie: the sign-in page carries its code on to the app.
+            self._redirect(SIGN_IN_PAGE + (self._ai_return() if path == "/" else ""))
+            return False
+        raise _Refused(HTTPStatus.UNAUTHORIZED, SIGN_IN_FIRST)
+
+    def _ai_return(self) -> str:
+        """The request's query when it is an AI provider's sign-in coming back (?ai_connect=),
+        to carry on to the app, which finishes it; else ""."""
+        query = self.path.partition("?")[2]
+        return f"?{query}" if AI_CONNECT_PARAM in parse_qs(query) else ""
+
+    def _cookie_token(self) -> str:
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie") or "")
+        except CookieError:
+            return ""
+        morsel = jar.get(app_users.COOKIE)
+        return morsel.value if morsel else ""
+
+    def _give_session(self, token: str) -> None:
+        """Set (or, with "", clear) the browser's session cookie on this answer: script can't
+        read it, other sites' requests don't carry it, and on the public hostname (https at
+        the Cloudflare edge) it is sent over https only."""
+        age = app_users.SESSION_SECONDS if token else 0
+        parts = [f"{app_users.COOKIE}={token}", "Path=/", "HttpOnly", "SameSite=Strict"]
+        parts.append(f"Max-Age={age}")
+        if self.app.hostname:
+            parts.append("Secure")
+        self._set_cookie = "; ".join(parts)
+
+    def _store(self) -> app_users.UserStore:
+        if self.app.users is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, NO_SIGN_IN)
+        return self.app.users
+
+    def _is_owner(self) -> bool:
+        user = self._user() or {}
+        return self.app.users is not None and user.get("email") == self.app.users.owner
+
+    def _need_owner(self) -> app_users.UserStore:
+        store = self._store()
+        if not self._is_owner():
+            raise _Refused(HTTPStatus.FORBIDDEN, OWNER_ONLY)
+        return store
+
+    def _page(self, path: str) -> None:
+        """The sign-in or Account page: the first sends a signed-in visitor to the app, and a
+        server without its own sign-in has neither."""
+        if self.app.users is None or (path == SIGN_IN_PAGE and self._user()):
+            self._redirect("/" + self._ai_return())
+            return
+        text = (resources.files("job_pipeline") / "ui_files" / PAGES[path]).read_text(
+            encoding="utf-8"
+        )
+        self._send(
+            text.replace("{{TOKEN}}", self.app.token).encode("utf-8"), "text/html; charset=utf-8"
+        )
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _me(self) -> dict:
+        provider = "app" if self.app.users is not None else "cloudflare"
+        return {
+            "user": self._user(),
+            "authenticated": True,
+            "ai": self._ws().may_use_ai(),
+            "agent": self._ws().may_run_agent(),  # may build packets (runs Claude)
+            "provider": provider,
+            "owner": self._is_owner(),
+        }
+
+    def _start_session(self, email: str, password: str) -> dict:
+        store = self._store()
+        token = store.sign_in(email, password)
+        self._give_session(token)
+        return {"user": store.session(token)}
+
+    def _auth_post(self, path: str, body) -> bool:
+        """The sign-in page's and Account page's actions; False for any other path."""
+        text = _texts(body)
+        if path == "/api/auth/signin":
+            self._json(self._start_session(text("email"), text("password")))
+        elif path == "/api/auth/signup":
+            store = self._store()
+            made = store.sign_up(
+                text("email"), text("name"), text("password"), code=text("code"),
+                owner_without_code=self.app.local_owner,
+            )  # fmt: skip
+            self._json(self._start_session(made["email"], text("password")), HTTPStatus.CREATED)
+        elif path == "/api/auth/reset":
+            self._store().reset_password(text("email"), text("code"), text("password"))
+            self._json(self._start_session(text("email"), text("password")))
+        elif path == "/api/auth/signout":
+            self._store().sign_out(self._session)
+            self._give_session("")
+            self._json({"signed_out": True})
+        elif path == "/api/auth/password":
+            store = self._store()
+            email = (self._user() or {})["email"]
+            store.change_password(email, text("current"), text("password"), keep=self._session)
+            self._json({"changed": True})
+        elif path == "/api/users/invite":
+            store = self._need_owner()
+            code = store.invite(text("email"))
+            self._json(store.listing() | {"code": code})
+        elif path == "/api/users/cancel-invite":
+            store = self._need_owner()
+            store.cancel_invite(text("email"))
+            self._json(store.listing())
+        elif path == "/api/users/reset":
+            store = self._need_owner()
+            code = store.reset_code(text("email"))
+            self._json(store.listing() | {"code": code})
+        elif path == "/api/users/disable":
+            store = self._need_owner()
+            store.set_disabled(text("email"), (body or {}).get("disabled") is True)
+            self._json(store.listing())
+        elif path == "/api/users/remove":
+            store = self._need_owner()
+            store.remove(text("email"))
+            self._json(store.listing())
+        else:
+            return False
+        return True
+
     def _get(self, path: str) -> None:
+        if path in PAGES:
+            self._page(path)
+            return
+        if path == "/api/auth/options":
+            store = self.app.users
+            if store is None:
+                self._json({"provider": "cloudflare"})
+            else:
+                self._json(
+                    {"provider": "app", "sign_up": "open" if store.open_sign_up else "invite"}
+                )
+            return
+        if path == "/api/users":
+            self._json(self._need_owner().listing())
+            return
         if path in STATIC:
             name, kind = STATIC[path]
             text = (resources.files("job_pipeline") / "ui_files" / name).read_text(encoding="utf-8")
@@ -1287,23 +1952,30 @@ class Handler(BaseHTTPRequestHandler):
         if path in SET_UP_GETS or path.startswith((PACKET_PATH, REVIEW_PATH)):
             self._need_profile()
         if path == "/api/auth/me":
-            self._json({"user": self._user(), "authenticated": True, "ai": self._ws().may_use_ai()})
+            self._json(self._me())
         elif path == "/api/jobs":
             self._json(self._jobs())
+        elif path == "/api/jobs/removed":
+            self._json(self._removed_jobs())
         elif path == "/api/runs":
             self._json({"runs": self._ws().runs.snapshot()})
         elif path == "/api/companies":
             self._json(self._companies())
         elif path == "/api/onboarding":
-            self._json(self._onboarding().view())
+            # with what a finished survey's sync would keep, so a reload still shows it
+            self._json(self._ws().sync_profile(self._onboarding().view(), dry_run=True))
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/commute":
             self._json(self._commute(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
+        elif path == LETTER_DRAFT_PATH:
+            self._letter_draft()
         elif path == "/api/ai-key":
             self._json(self._ai_key())
+        elif path == "/api/ai-key/claude":
+            self._json(self._claude_login())
         elif path == "/api/scan":
             scan = self._ws().scan_run
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
@@ -1321,14 +1993,23 @@ class Handler(BaseHTTPRequestHandler):
         store = self._onboarding()
         return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
 
-    def _stored(self) -> tuple[list[dict], bool]:
-        """The account's stored jobs, and whether it has no database yet (viewing the page
-        never creates one)."""
+    def _stored(self, removed: bool = False) -> tuple[list[dict], bool]:
+        """The account's stored jobs (with removed, only the ones the person removed), and
+        whether it has no database yet (viewing the page never creates one)."""
         try:
             with self._ws().open_db() as db:
-                return db.list(), False
+                return db.list(removed=removed), False
         except NoDatabase:
             return [], True
+
+    def _removed_jobs(self) -> dict:
+        """The jobs the person removed, most recently removed first, for the page's Removed
+        jobs list: {"jobs": [{id, company, title, status, url, removed (its date)}]}. Those of
+        unchecked companies are left out, as the table leaves them out."""
+        rows, _ = self._stored(removed=True)
+        rows = sorted(self._shown(rows), key=lambda r: (r["removed"], r["id"]), reverse=True)
+        keys = ("id", "company", "title", "status", "url", "removed")
+        return {"jobs": [{k: r.get(k) or "" for k in keys} for r in rows]}
 
     def _unticked(self) -> set[str]:
         """The norm()ed names of the companies unchecked on the Companies tab, whose jobs the
@@ -1340,21 +2021,41 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(c, dict) and not c.get("selected")
         }
 
+    def _shown(self, rows: list[dict]) -> list[dict]:
+        """rows without the jobs of companies unchecked on the Companies tab."""
+        off = self._unticked()
+        return [r for r in rows if norm(r.get("company")) not in off]
+
+    def _job_and_table(self, row: dict, rows: list[dict]) -> tuple[dict, list[dict]]:
+        """The job as the table shows it and the shown table ranked again; a job of an
+        unticked company is still returned, though the table leaves it out."""
+        ws = self._ws()
+        prefs = self._prefs()
+        table = job_rows(self._shown(rows), prefs, ws.applications)
+        job = next((r for r in table if r["id"] == row["id"]), None)
+        if job is None:
+            job = job_rows([row], prefs, ws.applications)[0]
+        return job, table
+
     def _jobs(self) -> dict:
         """The Jobs tab: every stored job but those of companies unchecked on the Companies tab
         (hidden says how many those are), best first."""
         ws = self._ws()
         prefs = self._prefs()
         rows, missing = self._stored()
-        off = self._unticked()
-        shown = [r for r in rows if norm(r.get("company")) not in off]
+        shown = self._shown(rows)
         return {
             "columns": COLUMNS,
+            "layout": ws.columns.load(),
             "jobs": job_rows(shown, prefs, ws.applications),
             "hidden": len(rows) - len(shown),
+            "removed": len(self._shown(self._stored(removed=True)[0])),
             "no_database": missing,
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
+            "agent": ws.may_run_agent(),  # may build packets (the Apply and review buttons)
+            # Which apply switches a run gets unless the person picks (the Apply dialog's ticks).
+            "apply_options": {k: f in ws.apply_args for k, f in APPLY_SWITCHES.items()},
             "has_data": has_account_data(rows, ws.onboarding.folder, ws.applications),
         }
 
@@ -1369,6 +2070,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in SET_UP_POSTS:
             self._need_profile()
         body = self._body()
+        if path.startswith(("/api/auth/", "/api/users/")) and self._auth_post(path, body):
+            return
         if path == "/api/apply":
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/open":
@@ -1379,16 +2082,36 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/review/undo":
             self._json(self._undo(body))
+        elif path == "/api/review/add":
+            self._json({"run": self._add_piece(body)}, HTTPStatus.ACCEPTED)
+        elif path == "/api/review/form":
+            self._json(self._check_form(body))
+        elif path == "/api/review/form/browser":
+            self._json({"run": self._read_form_in_browser(body)}, HTTPStatus.ACCEPTED)
+        elif path == "/api/review/remove":
+            self._json(self._remove_piece(body))
         elif path == "/api/onboarding/answer":
             step_id = self._step(body)
             view = self._onboarding().answer(step_id, body.get("value"))
             if step_id == "personal":
                 self._draft_commute(self._onboarding())
+            elif step_id == "titles":
+                self._draft_variants(self._onboarding())
+            elif step_id == "companies":
+                self._classify_typed_in(
+                    [
+                        c["name"]
+                        for c in self._onboarding().answers().get("companies") or []
+                        if c.get("custom") and not c.get("type")
+                    ]
+                )
             self._json(self._ws().sync_profile(view))
         elif path == "/api/onboarding/skip":
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
         elif path == "/api/onboarding/use-answers":
             self._json(self._use_answers())
+        elif path == f"{LETTER_DRAFT_PATH}/remove":
+            self._json(self._onboarding().drop_letter_draft())
         elif path == "/api/onboarding/companies":
             self._json(self._suggest(body), HTTPStatus.ACCEPTED)
         elif path == "/api/onboarding/company-count":
@@ -1404,8 +2127,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._scan(body), HTTPStatus.ACCEPTED)
         elif path == "/api/update":
             self._json(self._edit(body))
+        elif path == "/api/jobs/remove":
+            self._json(self._remove_job(body))
+        elif path == "/api/jobs/restore":
+            self._json(self._restore_jobs(body))
+        elif path == "/api/jobs/unmark":
+            self._json(self._unmark(body))
         elif path == "/api/order":
             self._json(self._order(body))
+        elif path == "/api/columns":
+            self._json(self._save_columns(body))
         elif path == "/api/add":
             self._json(self._add_manual(body), HTTPStatus.CREATED)
         elif path == "/api/companies/add":
@@ -1421,7 +2152,24 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
         elif path == "/api/ai-key/remove":
-            self._json(self._remove_ai_key())
+            self._json(self._remove_ai_key(body))
+        elif path == "/api/ai-key/device":
+            self._json(self._start_device(body))
+        elif path == "/api/ai-key/device/poll":
+            self._json(self._poll_device())
+        elif path == "/api/ai-key/claude":
+            self._json(self._claude_login(start=True))
+        elif path == "/api/ai-key/claude/type":
+            self._json(self._type_into_claude(body))
+        elif path == "/api/ai-key/claude/cancel":
+            self._claude().cancel()
+            self._json(self._claude_login())
+        elif path == "/api/ai-key/oauth":
+            self._json(self._start_ai_sign_in(body))
+        elif path == "/api/ai-key/oauth/finish":
+            self._json(self._finish_ai_sign_in(body))
+        elif path == "/api/ai-key/cap":
+            self._json(self._set_ai_cap(body))
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
 
@@ -1462,14 +2210,18 @@ class Handler(BaseHTTPRequestHandler):
     def _no_ai(self, what: str) -> str:
         """Why this account can't do what (it would spend the server's AI account), or ""."""
         ws = self._ws()
-        if ws.may_use_ai():  # on the server's AI account, or its own key
+        if ws.may_use_ai():  # on the server's AI account, or its own keys
             return ""
         who = accounts.identity(self._user() or {})
         own = ws.credential is not None and ws.credential.available()
+        if own:
+            return (
+                f"{what} needs AI: connect your own (Anthropic, OpenRouter, OpenAI or Gemini) "
+                "in your Profile, or ask whoever runs this server to let you use theirs"
+            )
         return (
             f"{what} uses the server's AI account, which {who} isn't allowed to use: "
             f"ask whoever runs this server to add you to {accounts.AI_VAR}"
-            + (", or save your own Anthropic API key in your Profile" if own else "")
         )
 
     def _need_ai(self, what: str) -> None:
@@ -1477,19 +2229,45 @@ class Handler(BaseHTTPRequestHandler):
         if reason := self._no_ai(what):
             raise _Refused(HTTPStatus.FORBIDDEN, reason)
 
-    # --- the account's own AI key: saved and removed here, never sent back ---
+    def _need_agent(self, what: str) -> None:
+        """Refuse what runs the Claude Code agent (a packet build, revision or browser read) for
+        an account whose AI can't sign it in."""
+        self._need_ai(what)
+        if not self._ws().may_run_agent():
+            raise _Refused(
+                HTTPStatus.FORBIDDEN,
+                f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
+                "your Profile",
+            )
+
+    # --- the account's own AI: keys saved and removed here, never sent back ---
 
     def _ai_key(self) -> dict:
-        cred = self._ws().credential
+        ws = self._ws()
+        cred = ws.credential
         if cred is None or not cred.available():
             return {"available": False, "saved": False, "error": ""}
-        error = ""
-        if cred.saved():
-            try:
-                cred.key()
-            except accounts.CredentialError as e:
-                error = str(e)
-        return {"available": True, "saved": cred.saved(), "error": error}
+        error, connected = "", []
+        try:
+            connected = cred.providers()
+        except accounts.CredentialError as e:
+            error = str(e)
+        cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
+        return {
+            "available": True,
+            "saved": cred.saved(),
+            "error": error,
+            "providers": [
+                ai_provider(p, p.id in connected, cred) for p in accounts.PROVIDERS.values()
+            ],
+            "ai": ws.may_use_ai(),
+            "agent": ws.may_run_agent(),
+            "cap": {
+                "monthly_usd": None if cap is None or cap == math.inf else cap,
+                "own": cap is not None,
+                "default": ws.own_cap_default,
+            },
+        }
 
     def _credential(self) -> accounts.Credential:
         cred = self._ws().credential
@@ -1502,19 +2280,113 @@ class Handler(BaseHTTPRequestHandler):
         return cred
 
     def _save_ai_key(self, body) -> dict:
+        """{"key": a key, "provider": whose (default Anthropic)}: checked with that provider,
+        then saved."""
         cred = self._credential()
         key = body.get("key") if isinstance(body, dict) else None
         if not isinstance(key, str):
-            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"key": your Anthropic API key}')
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"key": your API key, "provider": whose}')
         try:
-            cred.save(key)
+            checked = cred.save(key, body.get("provider", accounts.ANTHROPIC))
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | {"checked": checked}
+
+    def _set_ai_cap(self, body) -> dict:
+        """The monthly cap on the account's own key: {"monthly_usd": amount, or null for none}."""
+        cred = self._credential()
+        if not isinstance(body, dict) or "monthly_usd" not in body:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST, 'send {"monthly_usd": an amount in USD, or null for no cap}'
+            )
+        try:
+            cred.set_cap(body["monthly_usd"])
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
         return self._ai_key()
 
-    def _remove_ai_key(self) -> dict:
-        self._credential().remove()
+    def _remove_ai_key(self, body=None) -> dict:
+        """{"provider": whose key to delete}; with none, every saved key."""
+        provider = body.get("provider") if isinstance(body, dict) else None
+        try:
+            self._credential().remove(provider)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
         return self._ai_key()
+
+    def _start_ai_sign_in(self, body) -> dict:
+        """{"provider": one that connects by signing in}: the link to send the person to. It
+        comes back to this page (through the same sign-in check as every request), whose
+        script then finishes it."""
+        cred = self._credential()
+        provider = body.get("provider") if isinstance(body, dict) else None
+        host = (self.headers.get("Host") or "").strip().lower()  # one of _origins: checked
+        scheme = "https" if self.app.hostname else "http"
+        if not self.app.hostname and host.startswith(f"{HOST}:"):
+            host = "localhost:" + host.rsplit(":", 1)[1]  # sign-ins come back to localhost
+        callback = f"{scheme}://{host}/?{AI_CONNECT_PARAM}={provider}"
+        try:
+            return {"url": cred.start_oauth(provider, callback)}
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _start_device(self, body) -> dict:
+        """{"provider": one that signs in with a device code}: the code to type, and where."""
+        provider = body.get("provider") if isinstance(body, dict) else None
+        try:
+            return self._credential().start_device(provider)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _poll_device(self) -> dict:
+        """Whether the person finished the device sign-in: {"state": "pending", "interval"},
+        or "connected" with the AI view."""
+        try:
+            done = self._credential().poll_device()
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | done if done["state"] == "connected" else done
+
+    def _claude(self):
+        """The account's Claude Code sign-in (claude_login.ClaudeLogin)."""
+        cred = self._credential()
+        if cred.claude is None or (reason := cred.claude.unavailable()):
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                (reason if cred.claude is not None else "")
+                or "this server can't sign in to Claude",
+            )
+        return cred.claude
+
+    def _claude_login(self, start: bool = False) -> dict:
+        """The Claude sign-in terminal: what Claude Code shows, and whether it has signed in."""
+        claude = self._claude()
+        try:
+            return claude.start() if start else claude.snapshot()
+        except (OSError, RuntimeError) as e:
+            logging.getLogger(__name__).warning("claude auth login: %s", e)
+            raise _Refused(HTTPStatus.CONFLICT, "couldn't start Claude Code's sign-in") from None
+
+    def _type_into_claude(self, body) -> dict:
+        """{"text": one line}: typed into Claude Code's sign-in, as into a terminal."""
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str) or "\n" in text or "\r" in text or len(text) > CLAUDE_TYPED:
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"text": one line to type}')
+        try:
+            return self._claude().send(text)
+        except RuntimeError as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _finish_ai_sign_in(self, body) -> dict:
+        """{"code", "state"}: what the provider's sign-in came back with, exchanged for its key."""
+        cred = self._credential()
+        code = body.get("code") if isinstance(body, dict) else None
+        state = body.get("state") if isinstance(body, dict) else None
+        try:
+            checked = cred.finish_oauth(code, state)
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+        return self._ai_key() | {"checked": checked}
 
     def _body(self):
         kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -1699,6 +2571,81 @@ class Handler(BaseHTTPRequestHandler):
 
         self.app.background(work)
 
+    def _draft_variants(self, store: survey.Onboarding) -> None:
+        """Draft the other ways each answered job title is written, in the background, once
+        per title (a title drafted with none is kept as [] and not asked again). Without AI,
+        or if the draft fails, the scan matches the titles alone; the next titles save tries
+        again."""
+        ws = self._ws()
+        draft = self.app.draft_variants if ws.may_use_ai() else None
+        drafted = {t.lower() for t in store.title_variants()}
+        missing = [t for t in survey.titles_answered(store.answers()) if t.lower() not in drafted]
+        if draft is None or not missing:
+            return
+        key = (str(store.folder), "title variants")
+        with self.app._drafting_lock:
+            if key in self.app._drafting:
+                return
+            self.app._drafting.add(key)
+
+        def work() -> None:
+            try:
+                found = draft(missing, ws.own_ai())
+                store.save_title_variants({t: list(found.get(t) or []) for t in missing})
+            except Exception:  # noqa: BLE001 - the titles still match by their own words
+                logging.getLogger(__name__).exception("couldn't draft job title variants")
+            finally:
+                with self.app._drafting_lock:
+                    self.app._drafting.discard(key)
+
+        self.app.background(work)
+
+    def _classify_typed_in(self, names: list[str]) -> None:
+        """Give the companies the person typed in (the ones in names that are still custom
+        with no kind) the kind the AI says, in the background, then fill the prefs file from
+        it. A company the AI can't classify keeps no kind and ranks in the middle; one already
+        being classified isn't asked about again."""
+        ws = self._ws()
+        classify = self.app.classify_company if ws.may_use_ai() else None
+        if classify is None or not names:
+            return
+        store = self._onboarding()
+        keys = {name: (str(store.folder), "company kind", norm(name)) for name in names}
+        with self.app._drafting_lock:
+            taken = []
+            for name in names:
+                if keys[name] not in self.app._drafting:
+                    self.app._drafting.add(keys[name])
+                    taken.append(name)
+        names = taken
+        if not names:
+            return
+
+        def give(name: str, kind: str):
+            def edit(companies: list[dict]) -> list[dict]:
+                return [
+                    c | {"type": kind}
+                    if norm(c.get("name")) == norm(name) and c.get("custom") and not c.get("type")
+                    else c
+                    for c in companies
+                ]
+
+            return edit
+
+        def work() -> None:
+            for name in names:
+                try:
+                    view = store.update_companies(give(name, classify(name, ws.own_ai())))
+                except Exception:  # noqa: BLE001 - the company is saved, it just has no kind
+                    logging.getLogger(__name__).exception("couldn't classify a typed-in company")
+                else:
+                    ws.sync_profile(view)
+                finally:
+                    with self.app._drafting_lock:
+                        self.app._drafting.discard(keys[name])
+
+        self.app.background(work)
+
     def _pull(self) -> dict:
         """Start pulling jobs from the companies kept ticked (the same list carries on)."""
         names = self._onboarding().selected_companies()
@@ -1794,6 +2741,7 @@ class Handler(BaseHTTPRequestHandler):
             return [*companies, entry]
 
         self._onboarding().update_companies(add)
+        self._classify_typed_in(added)
         listed = str(self._listed(name)["name"])
         scans = self._ws().company_scans
         queued = scans.submit([listed]) if scans is not None else []
@@ -1831,9 +2779,7 @@ class Handler(BaseHTTPRequestHandler):
         ws.book.forget(known)
         deleted = kept = 0
         try:
-            with ws.open_db() as db:
-                if ws.backups is not None:
-                    db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            with self._write_db() as db:
                 deleted, kept = db.remove_company(known)
         except NoDatabase:
             pass  # no jobs to delete
@@ -1857,22 +2803,38 @@ class Handler(BaseHTTPRequestHandler):
     # --- apply and open ---
 
     def _apply(self, body) -> dict:
-        """Queue `job-pipeline apply <ids>` for new jobs: one run, built in the order given."""
+        """Queue `job-pipeline apply <ids>`: one run, built in the order given. New jobs are
+        built; with "rebuild": true, ready ones are built again (--rebuild, the old packet
+        moving to old-N/). "optional_letters" and "essays" (true or false) turn those switches
+        on or off for this run, else it gets the server's own; no other option is taken."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')
+        unknown = set(body) - {"ids", "rebuild", *APPLY_SWITCHES}
+        if unknown or not all(isinstance(body[k], bool) for k in set(body) - {"ids"}):
+            known = ", ".join(f'"{k}"' for k in ("rebuild", *APPLY_SWITCHES))
+            raise _Refused(HTTPStatus.BAD_REQUEST, f"apply takes only {known}, each true or false")
+        rebuild = body.get("rebuild", False)
+        need = "ready" if rebuild else "new"
+        only = "only ready packets are rebuilt" if rebuild else "only new jobs are built"
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
-        self._need_ai("Building an application packet")
+        self._need_agent("Building an application packet")
         with ws.open_db() as db:
             for job_id in ids:
-                status = self._row(db, job_id)["status"]
-                if status != "new":
+                row = self._row(db, job_id)
+                status = row["status"]
+                if row["removed"]:
+                    raise _Refused(HTTPStatus.CONFLICT, removed_message(job_id))
+                if status != need:
                     raise _Refused(
-                        HTTPStatus.CONFLICT,
-                        f"#{job_id} is {status}, not new: only new jobs are built here",
+                        HTTPStatus.CONFLICT, f"#{job_id} is {status}, not {need}: {only} here"
                     )
-        args = ["apply", *map(str, ids), *ws.apply_args]
+        flags = list(ws.apply_args)
+        for key, flag in APPLY_SWITCHES.items():
+            if key in body:
+                flags = [f for f in flags if f != flag] + ([flag] if body[key] else [])
+        args = ["apply", *map(str, ids), *(["--rebuild"] if rebuild else []), *flags]
         try:
             return ws.runs.submit(ids, args)
         except Conflict as e:
@@ -1917,6 +2879,7 @@ class Handler(BaseHTTPRequestHandler):
         if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
         row, folder = self._packet(int(job_id))
+        renamed = self._rename_documents(row) if what == "" else ""
         previews = self._ws().previews
         can_pdf = previews is not None and previews.available()
         pieces = review_pieces(folder, pdf=can_pdf)
@@ -1951,20 +2914,39 @@ class Handler(BaseHTTPRequestHandler):
                     disposition=f'inline; filename="{quote(piece["pdf"])}"', csp=PDF_CSP,
                 )  # fmt: skip
             return
-        url = str(row.get("url") or "").strip()
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
         self._json(
             {
                 "id": row["id"],
                 "title": row.get("title") or "",
                 "company": row.get("company") or "",
                 "status": row.get("status") or "",
-                "url": url if apply.is_web_link(url) else "",
-                "checks": review_checks(folder),
+                "url": url,  # the apply page, a web link only
+                "skipped": skipped,  # a stored link left out for not being one, to say so
+                "checks": ([renamed] if renamed else []) + review_checks(folder),
                 "pdf": can_pdf,
                 "pieces": pieces,
+                "addable": addable_pieces(pieces, row.get("ai_rule")),
                 "files": packet_files(folder),
             }
         )
+
+    def _rename_documents(self, row: dict) -> str:
+        """Name the documents of a packet built before the applicant's name was known after
+        it (apply.rename_documents), as its review opens, so what they download carries it.
+        "" once they have it (or with no name to give them, or while a run works on the
+        packet, until the review opens again); else why not, for the review's checks, cut of
+        server paths."""
+        ws = self._ws()
+        person = ws.person()
+        if not apply.file_stem(person):
+            return ""
+        out = apply.rename_documents(row, applications=ws.applications, person=person)
+        if out.status != "failed":
+            return ""
+        logging.getLogger(__name__).warning("#%s: %s", row["id"], out.message)
+        why = redact.paths(out.message)
+        return f"Your documents are still named after the job, not you: {why}"
 
     def _pdf(self, folder: Path, piece: dict) -> Path:
         """The cached PDF of one of folder's review pieces, rendered first if this version of
@@ -2000,9 +2982,9 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.BAD_REQUEST, f"say what to change in at most {MAX_REQUEST} characters"
             )
-        self._need_ai("Revising your documents")
+        self._need_agent("Revising your documents")
         _, folder = self._packet(job_id)
-        if not (folder / apply.piece_file(folder.name, piece)).is_file():
+        if not (folder / apply.piece_file(folder, piece)).is_file():
             raise _Refused(
                 HTTPStatus.CONFLICT, f"the packet has no {apply.REVISABLE[piece]} to revise"
             )
@@ -2012,6 +2994,115 @@ class Handler(BaseHTTPRequestHandler):
         args = ["revise", str(job_id), piece, f"--request={request}", *flags]
         try:
             return ws.runs.submit([job_id], args, what="revise")
+        except Conflict as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _add_piece(self, body) -> dict:
+        """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
+        that writes a piece the job's packet lacks, because the person found the application
+        form asks for it too. details: what the form asks for it (optional), or for the essay
+        answers the questions themselves (needed), drafted after the answers already there when
+        the packet has them. Refused while a run is queued for or working on the packet."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        details = body.get("details", "") if isinstance(body, dict) else None
+        details = details.strip() if isinstance(details, str) else None
+        if (
+            not _is_id(job_id)
+            or piece not in apply.REVISABLE
+            or details is None
+            or (piece == "answers" and not apply.essay_fields(details))
+        ):
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers", "details": what '
+                "the form asks for it (for the essay answers, the questions)}",
+            )
+        if len(details) > MAX_REQUEST:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                f"say what the form asks in at most {MAX_REQUEST} characters",
+            )
+        self._need_agent("Adding to your documents")
+        row, folder = self._packet(job_id)
+        label = apply.REVISABLE[piece]
+        if piece != "answers" and (folder / apply.piece_file(folder, piece)).exists():
+            raise _Refused(
+                HTTPStatus.CONFLICT, f"the packet already has a {label}: ask the AI to change it"
+            )
+        if piece == "answers" and row.get("ai_rule"):
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                "the posting has a rule on applicants using AI, so job-pipeline doesn't draft "
+                "its essays",
+            )
+        ws = self._ws()
+        self._not_working(job_id)
+        flags = ws.apply_args if ws.revise_args is None else ws.revise_args
+        # --request=: details that start with "-" are still the details, not a flag
+        asks = [f"--request={details}"] if details else []
+        args = ["revise", str(job_id), piece, "--add", *asks, *flags]
+        try:
+            return ws.runs.submit([job_id], args, what="revise")
+        except Conflict as e:
+            raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+
+    def _check_form(self, body) -> dict:
+        """POST /api/review/form {"id"}: read the job's application form again (no run and no
+        agent) for what its packet lacks: form_check, plus the review's addable pieces as they
+        are now. A form the board can't serve is taken from the browser agent's last read of
+        it, when there is one (source "board" or "browser"), and browser says whether the
+        review may offer a (new) browser read. A rule on applicants using AI the form shows is
+        recorded on the job, as a build records it, so its essays are never drafted."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        row, folder = self._packet(job_id)
+        ws = self._ws()
+        pieces = review_pieces(folder)
+        fields, source = None, ""
+        if ws.read_form is not None:
+            try:
+                fields = ws.read_form(row)
+            except Exception as e:  # noqa: BLE001 - a board that changed: the form wasn't read
+                logging.getLogger(__name__).warning("#%s form: %s", job_id, e)
+            source = "board" if fields is not None else ""
+        if fields is None and ws.browser_forms is not None:
+            fields = ws.browser_forms.fields(job_id)
+            source = "browser" if fields is not None else ""
+        browser = source != "board" and ws.browser_forms is not None and ws.may_run_agent()
+        check = form_check(fields, pieces, row.get("ai_rule"))
+        if fields is None:
+            if browser:
+                check["message"] = FORM_UNREAD_BROWSER
+            elif ws.read_form is None:
+                check["message"] = NO_FORM_READER
+        if check["rule"] and not row.get("ai_rule"):
+            try:
+                with ws.open_db() as db:
+                    db.set_ai_rule(job_id, check["rule"])
+            except DBError as e:
+                logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
+        addable = addable_pieces(pieces, check["rule"] or row.get("ai_rule"))
+        return {**check, "source": source, "browser": browser, "addable": addable}
+
+    def _read_form_in_browser(self, body) -> dict:
+        """POST /api/review/form/browser {"id"}: queue a run in which the browser agent reads
+        the job's application form, for a form its board can't serve; once it is done,
+        /api/review/form marks what the form asks for from that read. Refused on a server
+        that can't run the browser agent."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        if not _is_id(job_id):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        ws = self._ws()
+        if ws.browser_forms is None:
+            raise _Refused(HTTPStatus.CONFLICT, "This server can't read forms in a browser")
+        self._need_agent("Reading the form in a browser")
+        self._packet(job_id)
+        out = ws.browser_forms.path(job_id)
+        args = ["read-form", str(job_id), "--out", str(out), "--headless", *ws.browser_forms.args]
+        try:
+            return ws.runs.submit([job_id], args, what="form")
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
 
@@ -2029,31 +3120,54 @@ class Handler(BaseHTTPRequestHandler):
             )
         row, _ = self._packet(job_id)
         ws = self._ws()
-        if job_id in ws.runs.active_ids():
-            raise _Refused(
-                HTTPStatus.CONFLICT,
-                f"a run is working on #{job_id}'s packet: try again once it's done",
-            )
+        self._not_working(job_id)
         out = apply.undo(row, piece, applications=ws.applications)
         if out.status != "undone":
             logging.getLogger(__name__).warning("undo of #%s %s: %s", job_id, piece, out.message)
             raise _Refused(HTTPStatus.CONFLICT, redact.paths(out.message))
         return {"undone": piece, "flags": [redact.paths(f) for f in out.flags]}
 
+    def _remove_piece(self, body) -> dict:
+        """POST /api/review/remove {"id", "piece": resume|letter|answers}: delete that piece of
+        the job's packet, one the review added (apply.was_added), on the spot (no run and no
+        AI): {"removed": piece, "flags"}. Refused while a run is queued for or working on the
+        packet, as undo is."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        piece = body.get("piece") if isinstance(body, dict) else None
+        if not _is_id(job_id) or piece not in apply.REVISABLE:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {"id": job id, "piece": "resume" | "letter" | "answers"}',
+            )
+        row, _ = self._packet(job_id)
+        ws = self._ws()
+        self._not_working(job_id)
+        out = apply.remove(row, piece, applications=ws.applications)
+        if out.status != "removed":
+            logging.getLogger(__name__).warning("removing #%s %s: %s", job_id, piece, out.message)
+            raise _Refused(HTTPStatus.CONFLICT, redact.paths(out.message))
+        return {"removed": piece, "flags": [redact.paths(f) for f in out.flags]}
+
+    def _not_working(self, job_id: int) -> None:
+        """Refuse (409) while a run is queued for or working on the job's packet, which would
+        build on the version a change on the spot replaces."""
+        if job_id in self._ws().runs.active_ids():
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                f"a run is working on #{job_id}'s packet: try again once it's done",
+            )
+
     def _open(self, body) -> dict:
-        """What the person's own browser opens for a job: its apply page (a web link only) and
-        its packet's files, which download from PACKET_PATH. Nothing opens on the server: the
+        """What the person's own browser opens for a job: its apply page (a web link only; a
+        stored link that isn't one comes back as "skipped", for the page to say so) and its
+        packet's files, which download from PACKET_PATH. Nothing opens on the server: the
         person may be on another computer."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
         row, folder = self._packet(job_id)
-        url = str(row.get("url") or "").strip()
-        return {
-            "ok": True,
-            "url": url if apply.is_web_link(url) else "",
-            "files": packet_files(folder),
-        }
+        url, skipped = apply.browser_link(str(row.get("url") or ""))
+        return {"ok": True, "url": url, "skipped": skipped, "files": packet_files(folder)}
 
     def _packet(self, job_id: int) -> tuple[dict, Path]:
         """The account's job and its packet folder; refused when it has none."""
@@ -2078,22 +3192,34 @@ class Handler(BaseHTTPRequestHandler):
         kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         self._send(data, kind, disposition=f"attachment; filename*=UTF-8''{quote(name)}")
 
+    def _letter_draft(self) -> None:
+        """GET LETTER_DRAFT_PATH: the cover letter style drafted for the signed-in account's
+        skipped letter, from its own survey folder, as an attachment."""
+        path = self._onboarding().letter_draft()
+        if path is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, "no cover letter style was drafted for you")
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as body:
+            self._send_file(body, kind, f"attachment; filename*=UTF-8''{quote(path.name)}")
+
     def _export(self) -> None:
         """GET EXPORT_PATH: the signed-in account's jobs, survey, uploads and packets as one
         zip attachment. Never creates the account's database."""
         ws = self._ws()
         try:
             with ws.open_db() as db:
-                rows = db.list()
+                rows, removed = db.list(), db.list(removed=True)
         except NoDatabase:
-            rows = []
-        if not has_account_data(rows, ws.onboarding.folder, ws.applications):
+            rows, removed = [], []
+        if not has_account_data(rows, ws.onboarding.folder, ws.applications, removed):
             raise _Refused(HTTPStatus.NOT_FOUND, NOTHING_TO_DOWNLOAD)
         name = f"job-pipeline-data-{date.today().isoformat()}.zip"
         # Built in a temporary file, not in memory; it goes when this block ends, even when
         # the browser hangs up partway through the download.
         with tempfile.TemporaryFile() as archive:
-            account_archive(rows, self._prefs(), ws.onboarding.folder, ws.applications, archive)
+            account_archive(
+                rows, self._prefs(), ws.onboarding.folder, ws.applications, archive, removed
+            )
             self._send_file(
                 archive, "application/zip", disposition=f'attachment; filename="{name}"'
             )
@@ -2111,14 +3237,22 @@ class Handler(BaseHTTPRequestHandler):
         if scan_run is None:
             raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "scan not available from the UI")
         companies = body.get("companies") if isinstance(body, dict) else None
+        kept = self._onboarding().selected_companies()
         if companies is None:
-            companies = self._onboarding().selected_companies()
+            companies = kept
         if not isinstance(companies, list):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"companies": [names]}')
         companies = list(dict.fromkeys(str(c).strip() for c in companies if str(c).strip()))
         if not companies:
             raise _Refused(HTTPStatus.CONFLICT, "pick the companies to scan in Setup first")
-        return scan_run.start(companies)
+        by_lower = {k.casefold(): k for k in kept}
+        unknown = [c for c in companies if c.casefold() not in by_lower]
+        if unknown:
+            raise _Refused(
+                HTTPStatus.CONFLICT,
+                f"not among the companies kept in Setup: {', '.join(unknown)}",
+            )
+        return scan_run.start(list(dict.fromkeys(by_lower[c.casefold()] for c in companies)))
 
     def _edit(self, body) -> dict:
         """Change a job's EDITABLE fields: {"id": job id, field: text (or a list for materials
@@ -2126,8 +3260,8 @@ class Handler(BaseHTTPRequestHandler):
         field they correct (edits.read). Marking it applied records today as submitted
         (JobDB.edit); every value is checked first, so a bad one saves nothing. The day's
         first edit backs up the database (Workspace.backups). Returns the job as the table
-        shows it, and the whole table ranked again (jobs): a correction can move any row and
-        changes what is worked out from it, such as effort."""
+        shows it, and the table ranked again without unticked companies' jobs (jobs): a correction
+        can move any row and changes what is worked out from it, such as effort."""
         job_id = body.get("id") if isinstance(body, dict) else None
         if not _is_id(job_id):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, field: value, ...}')
@@ -2144,20 +3278,86 @@ class Handler(BaseHTTPRequestHandler):
             isinstance(v, str) or (k in lists and isinstance(v, list)) for k, v in fields.items()
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
+        with self._edit_db() as db:
+            db.edit(job_id, date.today().isoformat(), **fields)
+            row = db.get(job_id)
+            rows = db.list()
+        job, table = self._job_and_table(row, rows)
+        return {"ok": True, "id": job_id, "job": job, "jobs": table}
+
+    @contextmanager
+    def _write_db(self, create: bool = False) -> Iterator[JobDB]:
+        """Open the account's job DB for a write that first backs it up, once a day, to
+        <Workspace.backups>/<today>/backup, as the CLI's writes do. With create, a missing
+        database is created instead, with no backup: an empty one has nothing to keep."""
         ws = self._ws()
-        with ws.open_db() as db:
+        try:
+            db = ws.open_db()
+        except NoDatabase:
+            if not create:
+                raise
+            db = ws.open_db(create=True)
+        else:
             if ws.backups is not None:
                 db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+        with db:
+            yield db
+
+    @contextmanager
+    def _edit_db(self) -> Iterator[JobDB]:
+        """Open the account's job DB for a write (_write_db), with 404/400 mapping."""
+        with self._write_db() as db:
             try:
-                db.edit(job_id, date.today().isoformat(), **fields)
+                yield db
             except JobNotFound as e:
                 raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
-            except DBError as e:  # a bad date or an empty status: nothing saved
+            except DBError as e:
                 raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+
+    def _unmark(self, body) -> dict:
+        """Let scans update corrected fields again: {"id": job id, "fields": [field, ...]}."""
+        job_id = body.get("id") if isinstance(body, dict) else None
+        fields = body.get("fields") if isinstance(body, dict) else None
+        if (
+            not _is_id(job_id)
+            or not isinstance(fields, list)
+            or not fields
+            or not all(isinstance(f, str) and f for f in fields)
+        ):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id, "fields": [field, ...]}')
+        with self._edit_db() as db:
+            db.unmark_edited(job_id, *dict.fromkeys(fields))
+            row = db.get(job_id)
             rows = db.list()
-        table = job_rows(rows, self._prefs(), ws.applications)
-        job = next(r for r in table if r["id"] == job_id)
+        job, table = self._job_and_table(row, rows)
         return {"ok": True, "id": job_id, "job": job, "jobs": table}
+
+    def _remove_job(self, body) -> dict:
+        """Remove jobs the person doesn't want: {"id": job id} or {"ids": [job id, ...]}. They
+        leave the table, and a scan that finds one again leaves it out (JobDB.remove_jobs); a
+        job they applied to may go too. One that isn't there (404) removes none. The day's
+        first change backs up the database, as an edit does."""
+        ids = _job_ids(body)
+        out = self._removed_or_restored(
+            ids, lambda db: db.remove_jobs(ids, date.today().isoformat())
+        )
+        return out | ({"id": ids[0]} if "id" in body else {})
+
+    def _restore_jobs(self, body) -> dict:
+        """Put removed jobs back as they were: {"ids": [job id, ...]} (or {"id": job id}), as
+        the toast's Undo and the Removed jobs list do (JobDB.restore_jobs). One that isn't
+        there (404) restores none."""
+        ids = _job_ids(body)
+        return self._removed_or_restored(ids, lambda db: db.restore_jobs(ids))
+
+    def _removed_or_restored(self, ids: list[int], change) -> dict:
+        """Make change (a removal or restore of ids) in one backed-up write, then return the
+        table ranked again (jobs) and how many removed jobs the Removed jobs list holds."""
+        with self._edit_db() as db:
+            change(db)
+            rows, gone = db.list(), db.list(removed=True)
+        jobs = job_rows(self._shown(rows), self._prefs(), self._ws().applications)
+        return {"ok": True, "ids": ids, "jobs": jobs, "removed": len(self._shown(gone))}
 
     def _order(self, body) -> dict:
         """Save the order the person dragged the table's rows into: {"ids": [job id, ...]},
@@ -2168,23 +3368,24 @@ class Handler(BaseHTTPRequestHandler):
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids, first to last]}')
-        ws = self._ws()
-        with ws.open_db() as db:
-            if ws.backups is not None:
-                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
-            off = self._unticked()
+        off = self._unticked()
+        with self._edit_db() as db:  # a job listed twice is a DBError: nothing saved
             hidden = [r["id"] for r in db.list() if norm(r.get("company")) in off] if off else []
-            try:
-                db.set_order(ids, keep=hidden)
-            except JobNotFound as e:
-                raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
-            except DBError as e:  # a job listed twice: nothing saved
-                raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            db.set_order(ids, keep=hidden)
         return {"ok": True}
+
+    def _save_columns(self, body) -> dict:
+        """Save the Jobs table's column order and hidden columns for the signed-in account:
+        {"order": [column key, ..., left to right], "hidden": [column key, ...]}; [] for
+        either resets it to the server's own order (ColumnPrefs.save)."""
+        order = body.get("order") if isinstance(body, dict) else None
+        hidden = body.get("hidden") if isinstance(body, dict) else None
+        return {"layout": self._ws().columns.save(order, hidden)}
 
     def _add_manual(self, body) -> dict:
         """Add a job manually from the UI: title + company required, url, how you learned of
-        it (learned_via) and notes optional."""
+        it (learned_via) and notes optional. The day's first change backs up the database,
+        as an edit does; a new account's first job creates it (_write_db)."""
         if not isinstance(body, dict):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
         title = str(body.get("title") or "").strip()
@@ -2197,15 +3398,48 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(company=company, title=title, url=url, source=MANUAL_SOURCE)
         ws = self._ws()
         try:
-            with ws.open_db(create=True) as db:
+            with self._write_db(create=True) as db:
                 job_id, added = db.add_manual(job, date.today().isoformat(), learned_via)
                 if notes:
                     db.update(job_id, notes=notes)
                 row = db.get(job_id)
         except DBError as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
-        rows = job_rows([row], self._prefs(), ws.applications)
+        prefs = self._prefs()
+        if added and not row["mission"]:
+            self._rate_mission(job_id, job, prefs.mission)
+        rows = job_rows([row], prefs, ws.applications)
         return {"job": rows[0] if rows else row, "added": added}
+
+    def _rate_mission(self, job_id: int, job: Job, causes: str) -> None:
+        """Score a job added from the page against the causes, in the background, when the
+        account may use AI. The score is saved as a scan's would be (not as a correction), and
+        only while the job still has none; a failed call leaves 0 (no signal)."""
+        ws, rate = self._ws(), self.app.rate_mission
+        if rate is None or not causes.strip() or not ws.may_use_ai():
+            return
+        own_ai = ws.own_ai
+
+        def work() -> None:
+            log = logging.getLogger(__name__)
+            try:
+                rate([job], causes, own_ai())
+            except LLMError:
+                log.exception("couldn't rate job %s against the causes", job_id)
+                return
+            if not job.mission:
+                return
+            try:
+                with ws.open_db() as db, db.write():
+                    row = db.get(job_id)
+                    if not row["mission"] and "mission" not in row["edited"]:
+                        db.set_fields(
+                            job_id, mission=job.mission, mission_causes=job.mission_causes
+                        )
+            except DBError:  # removed since, or the database is busy: no signal, as before
+                log.exception("couldn't save job %s's mission score", job_id)
+
+        self.app.background(work)
 
     def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
         self._send(json.dumps(data).encode("utf-8"), "application/json", status)
@@ -2248,5 +3482,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+def _texts(body) -> Callable[[str], str]:
+    """A reader of a JSON object's string fields: "" for a missing or non-string one."""
+    data = body if isinstance(body, dict) else {}
+
+    def text(name: str) -> str:
+        value = data.get(name)
+        return value if isinstance(value, str) else ""
+
+    return text
+
+
 def _is_id(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _job_ids(body) -> list[int]:
+    """The job ids a remove or restore names: {"id": job id} or {"ids": [job id, ...]} (each
+    once, in order). 400 for anything else."""
+    if isinstance(body, dict) and "ids" not in body and _is_id(body.get("id")):
+        return [body["id"]]
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
+        raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id} or {"ids": [job id, ...]}')
+    return list(dict.fromkeys(ids))

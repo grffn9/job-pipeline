@@ -315,3 +315,45 @@ def test_form_reads_the_boards_form_and_never_raises(monkeypatch):
     assert posting.form(b) == fields
     board.fields = RuntimeError("board changed")
     assert posting.form(b) is None
+
+
+def test_read_form_asks_the_board_for_its_form_alone(monkeypatch, page):
+    found = listed("fake:acme:42", LONG)
+    board = use(monkeypatch, Board(fields=FIELDS, one=(found, FIELDS)))
+    assert posting.read_form(stored(), ENTRY) == FIELDS
+    assert [c[0] for c in board.calls] == ["form"]  # no posting text, no board download
+    assert page.calls == []
+
+
+def test_read_form_through_the_one_posting_read_when_the_board_has_no_form_hook(monkeypatch, page):
+    found = listed("fake:acme:42", LONG)
+    board = use(monkeypatch, Board(one=(found, FIELDS)))
+    assert posting.read_form(stored(), ENTRY) == FIELDS
+    assert [(c[0], c[-1]) for c in board.calls] == [("read_one", True)]
+
+
+@pytest.mark.parametrize(
+    ("row", "entry", "board"),
+    [
+        (stored(), None, Board(fields=FIELDS)),  # no sources.yaml entry
+        (stored(source="llm", job_id="x"), {"source": "llm"}, Board(fields=FIELDS)),
+        (stored(), ENTRY, Board()),  # a board that serves no form
+        (stored(), ENTRY, Board(fields=RuntimeError("board changed"))),
+    ],
+)
+def test_read_form_is_none_when_the_form_cannot_be_read(monkeypatch, page, row, entry, board):
+    use(monkeypatch, board)
+    assert posting.read_form(row, entry) is None
+    assert page.calls == []
+
+
+def test_apply_url_is_the_boards_form_page_else_the_jobs_link(monkeypatch):
+    board = use(monkeypatch, Board())
+    assert posting.apply_url(stored(), ENTRY) == "https://boards.example/acme/jobs/42"
+    board.source = Source(
+        "fake", board.fetch, ("board",),
+        apply_page=lambda params, job_id: f"https://apply.example/{params['board']}/{job_id}",
+    )  # fmt: skip
+    assert posting.apply_url(stored(), ENTRY) == "https://apply.example/acme/fake:acme:42"
+    assert posting.apply_url(stored(), None) == "https://boards.example/acme/jobs/42"
+    assert posting.apply_url(stored(url=None), None) == ""

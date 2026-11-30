@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="job-pipeline-token" content="{{TOKEN}}">
+  <title>Account · job-pipeline</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/account.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/">job-pipeline</a>
+    <a href="/" class="account-back">Back to my jobs</a>
+  </header>
+  <main class="account-page">
+    <p class="auth-error" id="account-error" role="alert" hidden></p>
+
+    <section class="account-section" aria-labelledby="me-title">
+      <h1 id="me-title">Your account</h1>
+      <p><span id="me-name"></span> <span class="muted" id="me-email"></span></p>
+      <button type="button" id="sign-out">Sign out</button>
+    </section>
+
+    <section class="account-section" aria-labelledby="password-title">
+      <h2 id="password-title">Change your password</h2>
+      <p class="muted small">Your other browsers are signed out when you change it.</p>
+      <form class="auth-form" id="password-form" novalidate>
+        <label>Current password
+          <input type="password" name="current" autocomplete="current-password" required maxlength="200">
+        </label>
+        <label>New password
+          <input type="password" name="password" autocomplete="new-password" required
+                 minlength="10" maxlength="200">
+        </label>
+        <label>Confirm new password
+          <input type="password" name="confirm" autocomplete="new-password" required maxlength="200">
+        </label>
+        <button type="submit" class="primary">Change password</button>
+        <p class="muted" id="password-done" role="status" hidden>Your password is changed.</p>
+      </form>
+    </section>
+
+    <!-- The owner's view of everyone's sign-in (account.js loadPeople). -->
+    <section class="account-section" id="people" aria-labelledby="people-title" hidden>
+      <h2 id="people-title">People</h2>
+      <p class="muted small" id="people-lead"></p>
+      <form class="invite-form" id="invite-form" novalidate>
+        <label for="invite-email">Invite someone by email</label>
+        <input type="email" id="invite-email" name="email" autocomplete="off" required maxlength="254">
+        <button type="submit" class="primary">Make an invite code</button>
+      </form>
+      <div class="code-box" id="code-box" role="status" hidden>
+        <p id="code-what"></p>
+        <p><code id="code-value"></code></p>
+        <p class="muted small">Or send the link: <code id="code-link"></code></p>
+        <p class="muted small">It works once, for 7 days. Send it to them yourself: this server sends no email.</p>
+      </div>
+      <table class="people">
+        <thead>
+          <tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Last signed in</th>
+              <th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr>
+        </thead>
+        <tbody id="people-rows"></tbody>
+      </table>
+      <h3 id="invites-title" hidden>Invites not used yet</h3>
+      <ul class="invites" id="invites" aria-labelledby="invites-title"></ul>
+      <p class="muted small">Removing someone's sign-in keeps their jobs and files. To delete
+        those too, ask whoever runs the server.</p>
+    </section>
+  </main>
+</body>
+</html>

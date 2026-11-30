@@ -285,6 +285,45 @@ def test_a_company_count_outside_1_to_100_is_refused(tmp_path, bad):
     assert not store.path.exists()
 
 
+def test_an_answer_saved_while_another_reader_has_the_answers_open_is_kept(tmp_path):
+    # The server reading answers.json (or a CLI run) holds it open; on Windows that refuses
+    # replacing it until the reader closes it, which must not fail the save.
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    errors = []
+
+    def save():
+        try:
+            store.answer("fields", ["Healthcare"])
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    with store.path.open(encoding="utf-8"):
+        saving = threading.Thread(target=save)
+        saving.start()
+        saving.join(0.3)  # the save is under way while the file is held open
+    saving.join(10)
+    assert errors == []
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
+
+
+def test_a_read_windows_refuses_while_the_answers_are_replaced_is_tried_again(
+    tmp_path, monkeypatch
+):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    refused, real = [], Path.read_text
+
+    def busy_once(self, *args, **kwargs):
+        if self == store.path and not refused:
+            refused.append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", busy_once)
+    assert store.view()["answers"]["fields"] == ["Finance & Banking"] and refused
+
+
 def test_the_company_count_is_saved_with_the_answers_and_stales_an_older_list(tmp_path):
     store = Onboarding(tmp_path)
     store.answer("fields", ["Finance & Banking"])
@@ -528,6 +567,76 @@ def test_a_skipped_cover_letter_has_no_style_file_until_one_was_drafted_earlier(
     dest = tmp_path / "resume2"
     assert store.copy_sources(dest)["letter"] == "cover_letter_template.docx"
     assert (dest / "cover_letter_template.docx").read_bytes() == DOCX
+
+
+def test_skipping_the_cover_letter_again_keeps_the_drafted_style(tmp_path):
+    store = Onboarding(tmp_path)
+    store.skip("cover_letter")
+    (tmp_path / "cover_letter.docx").write_bytes(DOCX)  # an earlier build's draft
+    view = store.skip("cover_letter")
+    assert (tmp_path / "cover_letter.docx").read_bytes() == DOCX
+    assert view["letter_drafted"] is True
+    assert store.letter_draft() == tmp_path / "cover_letter.docx"
+
+
+def test_skipping_an_uploaded_cover_letter_still_drops_the_upload(tmp_path):
+    # An upload of a .docx is saved under the draft's own name: skipping it deletes it.
+    store = Onboarding(tmp_path)
+    store.save_file("cover_letter", "mine.docx", DOCX)
+    view = store.skip("cover_letter")
+    assert not (tmp_path / "cover_letter.docx").exists()
+    assert view["letter_drafted"] is False and store.letter_draft() is None
+
+
+def test_dropping_the_drafted_letter_means_the_standard_style_from_then_on(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    store.skip("cover_letter")
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)
+    view = store.drop_letter_draft()
+    assert not (tmp_path / "survey" / "cover_letter.docx").exists()
+    assert view["letter_drafted"] is False
+    assert view["answers"]["cover_letter"] is None  # still skipped
+    assert store.copy_sources(tmp_path / "dest")["letter"] is None
+    assert store.drop_letter_draft()["letter_drafted"] is False  # nothing left: no error
+
+
+def test_dropping_the_draft_never_deletes_an_uploaded_letter(tmp_path):
+    store = Onboarding(tmp_path)
+    store.save_file("cover_letter", "mine.docx", DOCX)
+    view = store.drop_letter_draft()
+    assert (tmp_path / "cover_letter.docx").read_bytes() == DOCX
+    assert view["answers"]["cover_letter"]["name"] == "mine.docx"
+
+
+def test_the_next_save_removes_the_old_resume_staging_folder_and_nothing_else(tmp_path):
+    # Builds before the packet copied its own sources staged them in the survey's resume/.
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    staging = tmp_path / "survey" / "resume"
+    staging.mkdir()
+    for name in ("resume.docx", "cover_letter.pdf", "setup-answers.json"):
+        (staging / name).write_bytes(b"old")
+    store.answer("fields", ["Space Tech"])
+    assert not staging.exists()
+    assert (tmp_path / "survey" / "resume.docx").read_bytes() == DOCX
+    left = sorted(p.name for p in (tmp_path / "survey").iterdir())
+    assert left == ["answers.json", "resume.docx"]
+
+
+@pytest.mark.parametrize("extra", ["notes.txt", "sub/"])
+def test_a_resume_folder_holding_anything_else_is_left_alone(tmp_path, extra):
+    store = Onboarding(tmp_path / "survey")
+    folder = tmp_path / "survey" / "resume"
+    folder.mkdir(parents=True)
+    (folder / "resume.docx").write_bytes(b"mine")
+    if extra.endswith("/"):
+        (folder / extra.rstrip("/")).mkdir()
+    else:
+        (folder / extra).write_bytes(b"mine")
+    store.answer("fields", ["Space Tech"])
+    assert (folder / "resume.docx").read_bytes() == b"mine"
+    assert (folder / extra.rstrip("/")).exists()
 
 
 def test_uploading_a_cover_letter_replaces_the_draft(tmp_path):
@@ -1026,6 +1135,34 @@ def test_the_scan_target_is_the_surveys_titles_and_level():
         ("Financial Analyst", "FP&A Analyst"), "mid"
     )
     assert onboarding.target_for_answers({"titles": ["Analyst"]}) == match.Target(("Analyst",))
+
+
+def test_the_scan_target_carries_the_drafted_variants_of_the_answered_titles():
+    answers = {"titles": ["FP&A Analyst", "Accountant"], "experience": "entry"}
+    drafted = {
+        "fp&a analyst": ["Financial Planning & Analysis Analyst"],  # any case
+        "Accountant": [],  # drafted, none found
+        "Auditor": ["Internal Auditor"],  # a title no longer answered
+    }
+    assert onboarding.target_for_answers(answers, drafted) == match.Target(
+        ("FP&A Analyst", "Accountant"),
+        "entry",
+        (("FP&A Analyst", ("Financial Planning & Analysis Analyst",)),),
+    )
+    assert onboarding.target_for_answers(answers, {}) == onboarding.target_for_answers(answers)
+
+
+def test_drafted_title_variants_are_kept_per_title_beside_the_answers(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.title_variants() == {} and store.view()["title_variants"] == {}
+    store.save_title_variants({"Accountant": ["Staff Accountant"]})
+    view = store.save_title_variants({"Auditor": []})
+    assert view["title_variants"] == {"Accountant": ["Staff Accountant"], "Auditor": []}
+    saved = json.loads((tmp_path / onboarding.ANSWERS_FILE).read_text(encoding="utf-8"))
+    assert saved["title_variants"] == view["title_variants"]
+    assert Onboarding(tmp_path).title_variants() == view["title_variants"]
+    store.answer("experience", "entry")  # other saves keep them
+    assert Onboarding(tmp_path).title_variants() == view["title_variants"]
 
 
 class FakeScan:

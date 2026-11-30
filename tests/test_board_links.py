@@ -10,13 +10,13 @@ from types import SimpleNamespace
 import pytest
 from test_apply_build import FakeRunner, write_docx
 
-from job_pipeline import agent, apply, cli, http, llm, manual, posting
+from job_pipeline import agent, apply, cli, http, llm, manual, posting, sources
 from job_pipeline.agent import AgentSpec
 from job_pipeline.db import ENTERED_MANUAL, ENTERED_SCAN, JobDB
 from job_pipeline.http import FetchError
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
-from job_pipeline.sources import Link, parse_link, workable
+from job_pipeline.sources import Link, Source, parse_link, workable
 
 UUID = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
 POSTING = " ".join(["Build and ship production machine learning systems."] * 8)
@@ -158,13 +158,24 @@ def _lever_form() -> str:
     )
 
 
-def _ashby_form() -> dict:
+def _ashby_posting() -> dict:
+    """ApiJobPosting's reply: the posting and its form, from one query."""
     fields = [
         {"isRequired": True, "field": {"title": "Resume", "type": "File", "path": "resume"}},
         {"isRequired": True, "field": {"title": ESSAY, "type": "LongText", "path": "q1"}},
     ]
     sections = [{"fieldEntries": fields}]
-    return {"data": {"jobPosting": {"id": UUID, "applicationForm": {"sections": sections}}}}
+    return {
+        "data": {
+            "jobPosting": {
+                "id": UUID,
+                "title": "ML Engineer",
+                "locationName": "Boston, MA",
+                "descriptionHtml": f"<p>{POSTING}</p>",
+                "applicationForm": {"sections": sections},
+            }
+        }
+    }
 
 
 def _workable_form() -> list:
@@ -183,7 +194,8 @@ LEVER = f"https://jobs.lever.co/acme/{UUID}"
 ASHBY = f"https://jobs.ashbyhq.com/Acme%20AI/{UUID}"
 WORKABLE = "https://apply.workable.com/acme/j/ABC123DEF/"
 BOARDS = {
-    # Greenhouse and Lever are read one posting at a time: their whole boards are never here.
+    # Greenhouse, Lever and Ashby are read one posting at a time: their whole boards are never
+    # here.
     GREENHOUSE: {
         "https://boards-api.greenhouse.io/v1/boards/acme/jobs/123"
         "?questions=true&pay_transparency=true": {
@@ -199,13 +211,7 @@ BOARDS = {
         },
         f"{LEVER}/apply": _lever_form(),
     },
-    ASHBY: {
-        "https://api.ashbyhq.com/posting-api/job-board/Acme%20AI?includeCompensation=true": {
-            "jobs": [{"id": UUID, "title": "ML Engineer", "jobUrl": ASHBY,
-                      "location": "Boston, MA", "descriptionPlain": POSTING}]
-        },
-        "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting": _ashby_form(),
-    },
+    ASHBY: {"https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting": _ashby_posting()},
     WORKABLE: {
         "https://apply.workable.com/api/v2/accounts/acme/jobs/ABC123DEF": {
             "title": "ML Engineer",
@@ -460,8 +466,32 @@ class Drafts:
 
 
 UUID_2 = "0b6f3f5e-58a1-4c39-a2c4-9d2c7a1e5f00"
-ASHBY_2 = f"https://jobs.ashbyhq.com/Acme%20AI/{UUID_2}"
-ASHBY_LIST = "https://api.ashbyhq.com/posting-api/job-board/Acme%20AI?includeCompensation=true"
+LISTED = f"https://jobs.listed.test/acme/{UUID}"
+LISTED_2 = f"https://jobs.listed.test/acme/{UUID_2}"
+LISTED_JOBS = "https://api.listed.test/acme/jobs"
+
+
+@pytest.fixture
+def listed_board(monkeypatch):
+    """A board read only through its whole listing (no describe() or read_one()), as Listings
+    is for: every real board with links now reads one posting at a time."""
+
+    def fetch(params, queries):
+        return [
+            Job("", j["title"], j["url"], location=j["location"], description=POSTING,
+                source="listed", job_id=f"listed:{params['org']}:{j['id']}")
+            for j in http.get_json(f"https://api.listed.test/{params['org']}/jobs")
+        ]  # fmt: skip
+
+    def link(host, path, query):
+        if host != "jobs.listed.test" or len(path) != 2:
+            return None
+        return {"org": path[0]}, f"listed:{path[0]}:{path[1]}"
+
+    board = Source("listed", fetch, ("org",), link=link)
+    real = sources.registry
+    monkeypatch.setattr(sources, "registry", lambda: {**real(), "listed": board})
+    monkeypatch.setattr(posting, "registry", sources.registry)
 
 
 def add_batch(ns, monkeypatch, links, *replies):
@@ -475,29 +505,29 @@ def add_batch(ns, monkeypatch, links, *replies):
     )
 
 
-def test_a_batch_downloads_each_board_once(adding, monkeypatch):
-    listing = json.loads(json.dumps(BOARDS[ASHBY][ASHBY_LIST]))
-    listing["jobs"].append(
-        {"id": UUID_2, "title": "AI Engineer", "jobUrl": ASHBY_2, "location": "Remote",
-         "descriptionPlain": POSTING}
-    )  # fmt: skip
-    adding.web.replies = {ASHBY_LIST: listing}
+def test_a_batch_downloads_each_board_once(adding, monkeypatch, listed_board):
+    adding.web.replies = {
+        LISTED_JOBS: [
+            {"id": UUID, "title": "ML Engineer", "url": LISTED, "location": "Boston, MA"},
+            {"id": UUID_2, "title": "AI Engineer", "url": LISTED_2, "location": "Remote"},
+        ]
+    }
 
-    assert add_batch(adding, monkeypatch, [ASHBY, ASHBY_2], {"company": "Acme"}) == 0
+    assert add_batch(adding, monkeypatch, [LISTED, LISTED_2], {"company": "Acme"}) == 0
 
-    assert adding.web.asked.count(ASHBY_LIST) == 1
+    assert adding.web.asked.count(LISTED_JOBS) == 1
     with JobDB(adding.db, create=False) as db:
         saved = {(r["title"], r["locations"][0]) for r in db.list()}
     assert saved == {("ML Engineer", "Boston, MA"), ("AI Engineer", "Remote")}
 
 
-def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch):
-    adding.web.replies = {ASHBY: f"<p>{POSTING}</p>", ASHBY_2: f"<p>{POSTING}</p>"}
+def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch, listed_board):
+    adding.web.replies = {LISTED: f"<p>{POSTING}</p>", LISTED_2: f"<p>{POSTING}</p>"}
     one, two = {"company": "Acme", "title": "One"}, {"company": "Acme", "title": "Two"}
 
-    assert add_batch(adding, monkeypatch, [ASHBY, ASHBY_2], one, two) == 0
+    assert add_batch(adding, monkeypatch, [LISTED, LISTED_2], one, two) == 0
 
-    assert adding.web.asked.count(ASHBY_LIST) == 1
+    assert adding.web.asked.count(LISTED_JOBS) == 1
     with JobDB(adding.db, create=False) as db:
         assert {r["title"] for r in db.list()} == {"One", "Two"}
 
@@ -511,13 +541,14 @@ def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch):
              "?questions=true&pay_transparency=true"],
         ),
         (LEVER, [f"https://api.lever.co/v0/postings/acme/{UUID}?mode=json", f"{LEVER}/apply"]),
+        (ASHBY, ["https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting"]),
     ],
 )  # fmt: skip
 def test_apply_reads_one_posting_and_its_form_without_the_whole_board(web, link, asked):
     web.replies = BOARDS[link]
     got = posting.read({"url": link, "entered": ENTERED_MANUAL}, None)
     assert (got.text, got.via, got.fields[-1].label) == (POSTING, "board", ESSAY)
-    assert sorted(web.asked) == sorted(asked)  # one request for Greenhouse's text and form
+    assert sorted(web.asked) == sorted(asked)  # one request for Greenhouse's or Ashby's
 
 
 @pytest.mark.parametrize("link", list(BOARDS))

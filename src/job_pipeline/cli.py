@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import os
 import sqlite3
@@ -12,9 +13,11 @@ import webbrowser
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
-from datetime import date
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime
 from pathlib import Path
+
+import yaml
 
 from . import (
     accounts,
@@ -35,14 +38,23 @@ from . import (
     progress,
     prompts,
     rank,
+    redact,
     router,
     ui,
 )
 from . import prefs as prefs_file
 from .auth import cloudflare_access
-from .companies import attach_sources, load_sources, parse_checklist, tick
+from .auth import users as app_users
+from .companies import (
+    attach_sources,
+    load_sources,
+    merge_checklist,
+    merge_sources,
+    parse_checklist,
+    tick,
+)
 from .company_book import CompanyBook
-from .db import DBError, JobDB, JobNotFound
+from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
 from .match import prefilter
 from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
@@ -79,12 +91,13 @@ def _dry_run_line(job, prefs: Prefs) -> str:
 
 
 def _survey_target(folder: str | None):
-    """The job titles and level a --survey folder's answers ask for; None without --survey or
-    before any title is answered (the scan then looks for the AI/ML roles)."""
+    """The job titles (with the variants an AI drafted for them) and level a --survey folder's
+    answers ask for; None without --survey or before any title is answered (the scan then
+    looks for the AI/ML roles)."""
     if not folder:
         return None
     store = onboarding.Onboarding(Path(folder))
-    target = onboarding.target_for_answers(store.answers())
+    target = onboarding.target_for_answers(store.answers(), store.title_variants())
     if target is None:
         _print(f"No job titles in the setup survey at {folder} yet: scanning for AI/ML roles.")
     return target
@@ -106,6 +119,10 @@ def cmd_scan(args) -> int:
     except onboarding.OnboardingError as e:
         _print(f"error: {e}")
         return 2
+    if target is not None:  # its matches rank by the survey's titles, in its order
+        prefs = replace(prefs, titles=target.titles)
+    # The role the summary calls out: the survey's first title, else forward-deployed (FDE).
+    lead = target.titles[0] if target is not None else "FDE"
     if args.survey_companies:
         if not args.survey:
             _print("error: --survey-companies needs --survey (the survey's folder)")
@@ -143,6 +160,10 @@ def cmd_scan(args) -> int:
         chosen = [c for c in chosen if args.category.lower() in c.category.lower()]
     skipped = [c.name for c in chosen if c.name in missing]
     off = [c.name for c in chosen if c.source == "none"]
+    outcomes = ScanOutcomes(args.summary, [c.name for c in chosen])
+    for c in chosen:
+        if c.name in missing or c.source == "none":
+            outcomes.skipped(c)
     chosen = [c for c in chosen if c.name not in missing and c.source != "none"]
     if skipped:
         _print(f"No sources.yaml entry (skipped): {', '.join(skipped)}")
@@ -153,6 +174,7 @@ def cmd_scan(args) -> int:
             _print("Nothing to scan: none of the survey's companies has a job board on file yet.")
         else:
             _print("Nothing to scan (all ticked? use --rescan or --only).")
+        outcomes.write()
         return 0
 
     backend = None if args.llm == "none" else router.backend_for(args.llm, args.model, _ai_ledger())
@@ -162,7 +184,7 @@ def cmd_scan(args) -> int:
 
     db = None if args.dry_run else _open_db(args, backup=True)
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
-    totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0}
+    totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0, "removed": 0}
     updated: list[int] = []
     filtered: Counter[str] = Counter()
     all_results: list[Result] = []
@@ -179,41 +201,50 @@ def cmd_scan(args) -> int:
                 _write_report(run_dir, res)
                 if res.error:
                     totals["errors"] += 1
+                    outcomes.failed(c, res.error)
                     _print(f"  ✗ {c.name}: {res.error}")
                     continue
                 totals["matches"] += len(res.matches)
                 filtered.update(reason for _, reason in res.filtered)
-                fde = sum(1 for j in res.matches if j.category == "FDE")
+                leads = sum(1 for j in res.matches if _is_lead(j, lead))
                 _print(
                     f"  ✓ {c.name}: {res.fetched} postings, {len(res.candidates)} candidates, "
                     f"{len(res.matches)} matches"
-                    + (f" ({fde} FDE)" if fde else "")
+                    + (f" ({leads} {lead})" if leads else "")
                     + (f", {len(res.filtered)} filtered" if res.filtered else "")
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
+                    outcomes.done(c, len(res.matches))
                     for j in res.matches:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
                 try:
                     added = db.add(res.matches, today)
                     totals["added"] += added.added
+                    totals["removed"] += added.removed
                     updated.extend(added.updated)
                 except DBError as e:  # e.g. locked: report it, keep scanning, don't tick
                     totals["errors"] += 1
+                    outcomes.failed(c, f"matches not saved: {e}")
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
                     continue
+                outcomes.done(c, len(res.matches))
                 if not args.no_tick:
                     tick(Path(args.companies), c.name)
     finally:
         if db is not None:
             db.close()
+        outcomes.write()
 
     changed = (
         f", {len(updated)} existing jobs updated ({', '.join(f'#{i}' for i in updated)})"
         if updated
         else ""
     )
+    if totals["removed"]:  # postings of jobs you removed: a scan never adds them again
+        n = totals["removed"]
+        changed += f", {n} removed job{'' if n == 1 else 's'} left out"
     _print(
         f"\nDone: {totals['companies']} companies, {totals['matches']} matches, "
         f"{totals['added']} new jobs{changed}, {totals['errors']} errors. Reports: {run_dir}"
@@ -223,12 +254,61 @@ def cmd_scan(args) -> int:
         _print(f"Filtered out {filtered.total()}: {reasons}")
     if backend is not None:
         _print(f"LLM usage: {backend.usage()}")
-    fdes = [j for r in all_results for j in r.matches if j.category == "FDE"]
-    if fdes:
-        _print("\nForward-deployed roles:")
-        for j in fdes:
+    leads = [j for r in all_results for j in r.matches if _is_lead(j, lead)]
+    if leads:
+        _print(f"\n{'Forward-deployed' if target is None else lead} roles:")
+        for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
+
+
+class ScanOutcomes:
+    """How each company of a scan went, for --summary: a JSON file of each one's outcome in
+    the order they were chosen (name, state: "done" | "skipped" | "failed", jobs, message, as
+    onboarding.outcome gives a pull's, without server paths) and how many companies were
+    scanned, skipped and failed. Nothing is written without a path."""
+
+    def __init__(self, path: str | None, names: list[str]):
+        self._path = Path(path) if path else None
+        self._order = list(names)
+        self._found: dict[str, dict] = {}
+
+    def _keep(self, company: Company, state: str, jobs: int | None, message: str) -> None:
+        self._found[company.name] = {
+            "name": company.name,
+            "state": state,
+            "jobs": jobs,
+            "source": (company.source or None) if state != "skipped" else None,
+            "message": redact.paths(message),
+        }
+
+    def done(self, company: Company, jobs: int) -> None:
+        self._keep(company, "done", jobs, f"{jobs} job" if jobs == 1 else f"{jobs} jobs")
+
+    def skipped(self, company: Company) -> None:
+        self._keep(company, "skipped", None, "no job board on file yet")
+
+    def failed(self, company: Company, error: str) -> None:
+        self._keep(company, "failed", None, str(error) or "the scan failed")
+
+    def write(self) -> None:
+        if self._path is None:
+            return
+        companies = [self._found[n] for n in self._order if n in self._found]
+        states = Counter(c["state"] for c in companies)
+        summary = {
+            "scanned": states["done"],
+            "skipped": states["skipped"],
+            "failed": states["failed"],
+            "companies": companies,
+        }
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(json.dumps(summary, indent=1), encoding="utf-8")
+
+
+def _is_lead(job, lead: str) -> bool:
+    """Whether a match is of the role the scan summary calls out (any case)."""
+    return " ".join(job.category.split()).lower() == " ".join(lead.split()).lower()
 
 
 def _write_report(run_dir: Path, res: Result) -> None:
@@ -330,6 +410,32 @@ def cmd_check(args) -> int:
     return 1 if bad else 0
 
 
+def cmd_check_prompts(args) -> int:
+    """Compare each bundled prompt with the same-named one in your prompts folder, so the
+    bundled fallbacks don't fall out of step with your prompt library (or the reverse)."""
+    folder = Path(args.prompts_dir).expanduser() if args.prompts_dir else prompts.prompts_dir(ROOT)
+    if folder is None:
+        _print("error: no prompts folder set (JOB_PIPELINE_PROMPTS_DIR or PROMPTS_DIR)")
+        return 2
+    try:
+        results = prompts.compare_bundled(folder)
+    except prompts.PromptError as e:
+        _print(f"error: {e}")
+        return 2
+    for r in results:
+        _print(f"  {r.state:<15} {r.name}" + (f": {r.detail}" if r.detail else ""))
+        if args.diff and r.state == "differs":
+            _print(prompts.bundled_diff(r).rstrip("\n"))
+    same = sum(r.state == "same" for r in results)
+    adapted = sum(r.state == "adapted" for r in results)
+    bad = sum(not r.ok for r in results)
+    counts = [f"{same} the same"] + ([f"{adapted} adapted"] if adapted else [])
+    _print(
+        f"{len(results)} bundled prompts against {folder}: {', '.join(counts)}, {bad} out of step"
+    )
+    return 1 if bad else 0
+
+
 def find_root(start: Path) -> Path:
     """The job-pipeline project folder at or above start (where .env, jobs.db and runs/ live);
     start itself when it isn't inside one."""
@@ -371,13 +477,39 @@ def _data_default(var: str) -> str:
     return str(path) if path else DATA_FILES[var]
 
 
+def _merge_data_file(var: str, target: Path, seed: Path) -> None:
+    """Add the companies the project's copy has and target lacks to target, keeping everything
+    target has (its comments, the boards Setup found, its ticks and its own mappings)."""
+    try:
+        text, repo = target.read_text(encoding="utf-8"), seed.read_text(encoding="utf-8")
+        if var == SOURCES_VAR:
+            merged, added, conflicts = merge_sources(text, repo)
+        else:
+            (merged, added), conflicts = merge_checklist(text, repo), []
+        if merged != text:
+            boards.write_file(target, merged)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
+        _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
+        return
+    if added:
+        _print(f"Added {', '.join(added)} to {target} from {seed} ({var})")
+    if conflicts:
+        _print(f"Kept {target}'s own mapping for {', '.join(conflicts)}, which {seed} maps "
+               f"differently ({var})")  # fmt: skip
+
+
 def _seed_data_files() -> None:
     """Copy the project's sources.yaml and companies.md to where JOB_PIPELINE_SOURCES and
     JOB_PIPELINE_COMPANIES point (the hosted app's data volume) when no copy is there yet. An
-    existing copy, with the boards Setup found since, is never overwritten."""
+    existing copy, with the boards Setup found since, is never overwritten: the companies the
+    project's copy has and it lacks are added to it instead (`_merge_data_file`)."""
     for var, name in DATA_FILES.items():
         target, seed = _env_file(var), ROOT / name
-        if target is None or target.exists() or not seed.is_file():
+        if target is None or not seed.is_file():
+            continue
+        if target.exists():
+            if target.resolve() != seed.resolve():
+                _merge_data_file(var, target, seed)
             continue
         try:
             data = seed.read_bytes()
@@ -438,13 +570,20 @@ def _fmt(r: dict, prefs: Prefs | None = None, similar: int | None = None) -> str
         line += f" · packet {r['packet']}"
     if r.get("ai_rule"):  # apply found a rule on applicants using AI; --top passes over it
         line += " · AI rule"
+    if r.get("removed"):  # you removed it (list --removed): scans leave it out
+        line += f" · removed {r['removed']}"
     return line
 
 
 def _ranked(args, prefs: Prefs) -> list[dict]:
     """The matching rows best first, at most --max-per-company per company."""
     with _open_db(args, create=False) as db:
-        rows = db.list(company=args.company, category=args.category, status=args.status)
+        rows = db.list(
+            company=args.company,
+            category=args.category,
+            status=args.status,
+            removed=getattr(args, "removed", False),
+        )
     return rank.rank_rows(rows, prefs, args.max_per_company)
 
 
@@ -464,20 +603,81 @@ def cmd_list(args) -> int:
     return 0
 
 
+def _unmark_names(values: list[str] | None) -> list[str]:
+    """The fields `update --unmark` names (repeatable, comma-separated, learned-via spelling
+    allowed), in order without repeats. ValueError names any that `edited` can't hold."""
+    names = [n.strip().lower().replace("-", "_") for v in values or () for n in v.split(",")]
+    bad = [n or "''" for n in names if n not in CORRECTABLE]
+    if bad:
+        raise ValueError(f"can't un-mark {', '.join(bad)}: only {', '.join(sorted(CORRECTABLE))}")
+    return list(dict.fromkeys(names))
+
+
 def cmd_update(args) -> int:
     fields = {k: getattr(args, k) for k in edits.FIELDS if getattr(args, k) is not None}
-    if not fields:
-        _print("Nothing to change: pass a field to set, e.g. --status; see `update --help`")
+    try:
+        unmark = _unmark_names(args.unmark)
+    except ValueError as e:
+        _print(f"error: {e}")
+        return 2
+    if not fields and not unmark:
+        _print(
+            "Nothing to change: pass a field to set, e.g. --status, or --unmark; "
+            "see `update --help`"
+        )
+        return 2
+    both = [k for k in unmark if k in fields]
+    if both:
+        _print(f"error: can't both set and un-mark {', '.join(both)} in one command")
         return 2
     with _open_db(args, backup=True, create=False) as db:
         try:
-            # Marking it applied records when, unless you gave the date (or '' to clear it).
-            db.edit(args.id, date.today().isoformat(), **fields)
+            if fields:
+                # Marking it applied records when, unless you gave the date (or '' to clear it).
+                db.edit(args.id, date.today().isoformat(), **fields)
+            if unmark:  # every name is checked above, so this can't fail after the edit saved
+                db.unmark_edited(args.id, *unmark)
         except JobNotFound as e:
             _print(f"error: {e}")
             return 1
         row = db.get(args.id)
     _print(_fmt(row))
+    if unmark:
+        _print(f"Scans can update {', '.join(unmark)} on #{args.id} again")
+    return 0
+
+
+def cmd_remove(args) -> int:
+    """Remove jobs: they leave list, export and the ui, and a scan never adds them again."""
+    return _remove_or_restore(args, restore=False)
+
+
+def cmd_restore(args) -> int:
+    """Put removed jobs back (see `list --removed`)."""
+    return _remove_or_restore(args, restore=True)
+
+
+def _remove_or_restore(args, restore: bool) -> int:
+    ids = list(dict.fromkeys(args.ids))
+    with _open_db(args, backup=True, create=False) as db:
+        try:
+            for job_id in ids:  # every id is checked first: a missing one changes nothing
+                db.get(job_id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        today = date.today().isoformat()
+        for job_id in ids:
+            if restore:
+                db.restore(job_id)
+            else:
+                db.remove(job_id, today)
+    which = ", ".join(f"#{i}" for i in ids)
+    if restore:
+        _print(f"Restored {which}")
+    else:
+        them = "it" if len(ids) == 1 else "them"
+        _print(f"Removed {which}: a scan won't add {them} again (`restore` puts {them} back)")
     return 0
 
 
@@ -531,18 +731,14 @@ def cmd_build_commute(args) -> int:
 
 def _survey_files(args) -> tuple[Path, Path, Path]:
     """The survey folder, prefs file and applicant profile `prefs from-survey` works on: an
-    account's own (--email), else --survey with the usual prefs file and applicant profile;
-    --prefs and --applicant pick others."""
-    if args.email:
-        email = args.email.strip().lower()
-        if "@" not in email:
-            raise ValueError(f"{args.email!r} isn't an email: give the account's sign-in email")
-        paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
-        folder, prefs, person = paths.onboarding, paths.prefs, paths.applicant
-    else:
-        folder = Path(args.survey).expanduser()
-        prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
-        person = applicant.profile_path(ROOT)
+    existing account's own (--account, which main has already checked), else --survey with
+    the usual prefs file and applicant profile, or the --prefs and --applicant given."""
+    if args.account:
+        paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
+        return paths.onboarding, paths.prefs, paths.applicant
+    folder = Path(args.survey).expanduser()
+    prefs, _ = prefs_file.resolve_prefs_path(None, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
+    person = applicant.profile_path(ROOT)
     if args.prefs:
         prefs = Path(args.prefs).expanduser()
     if args.applicant:
@@ -587,6 +783,23 @@ def cmd_from_survey(args) -> int:
     return 0
 
 
+def _private_roots(args) -> tuple[Path, ...]:
+    """What this command's agent shell must not read: apply.private_roots, plus the database
+    and prefs its --db and --prefs name."""
+    named: list[Path] = []
+    if getattr(args, "db", None):
+        named += apply.database_files(_db_path(args))
+    if getattr(args, "prefs", None):
+        named.append(Path(args.prefs).expanduser())
+    return tuple(dict.fromkeys((*apply.private_roots(ROOT), *named)))
+
+
+def _server_private() -> dict[str, str]:
+    """For a run pointed at one account's files: the server's own private_roots, which that
+    run's JOB_PIPELINE_DB and the rest no longer name, kept from its agent's shell."""
+    return {apply.PRIVATE_VAR: os.pathsep.join(str(p) for p in apply.private_roots(ROOT))}
+
+
 def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
     """apply.build's keyword arguments, the same for every job (and apply.revise's). With
     --progress (a run the ui started), the build reports to that folder and asks there."""
@@ -597,8 +810,9 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "applications": apply.applications_root(ROOT),
         "resume_dir": resume_dir,
         "survey": apply.survey_source(resume_dir),
+        "person": apply.applicant_name(ROOT),
         "prompts_dir": prompts.prompts_dir(ROOT),
-        "runner": apply.Runner(apply.private_roots(ROOT)),
+        "runner": apply.Runner(_private_roots(args)),
         "opts": apply.Options(
             spec,
             interactive=getattr(args, "interactive", False),
@@ -633,13 +847,20 @@ def _undo_revision(args) -> int:
 
 
 def cmd_revise(args) -> int:
-    """Change one piece of a built packet (resume, cover letter or essay answers) as asked:
-    what the page's review starts. With --undo, put back the version its last revision replaced."""
-    if bool(args.request) == args.undo:
-        _print('Pick what to change with --request "...", or put back the last version with --undo')
-        return 2
+    """Change one piece of a built packet (resume, cover letter or essay answers) as asked, or
+    with --add write one it lacks that the application form asks for: what the page's review
+    starts. With --undo, put back the version its last change replaced."""
     if args.undo:
+        if args.add or args.request:
+            _print("--undo goes on its own: leave out --request and --add")
+            return 2
         return _undo_revision(args)
+    if not args.add and not (args.request or "").strip():
+        _print(
+            "Say what to change with --request, write a missing piece with --add, or put back "
+            "the last version with --undo"
+        )
+        return 2
     spec = agent.parse(args.llm, args.model)
     setup = _apply_setup(args, _prefs(args), spec)
     if setup["survey"] is None and not setup["resume_dir"].is_dir():
@@ -653,20 +874,142 @@ def cmd_revise(args) -> int:
             return 1
         try:
             with agent.hangup_interrupts():
-                out = apply.revise(db, row, args.piece, args.request, **setup)
+                if args.add:
+                    out = apply.add(db, row, args.piece, args.request or "", **setup)
+                else:
+                    out = apply.revise(db, row, args.piece, args.request, **setup)
         except KeyboardInterrupt:
             _print("Stopped.")
             return 130
     reporter = setup["opts"].progress
     if reporter is not None:
         reporter.finished(row["id"], out.status, out.message)
-    if out.status != "revised":
+    if out.status not in ("revised", "added"):
         _print(f"  ✗ {_label(row)}: {out.message}")
         return 1
-    _print(f"Revised the {apply.REVISABLE[args.piece]} of {_label(row)}")
+    label = apply.REVISABLE[args.piece]
+    if args.add and args.piece == "answers":
+        _print(f"Added the essay questions to {apply.ANSWERS} of {_label(row)}")
+    elif args.add:
+        _print(f"Added the {label} to {_label(row)}")
+    else:
+        _print(f"Revised the {label} of {_label(row)}")
     for flag in out.flags:
         _print(f"  - {flag}")
     return 0
+
+
+def cmd_read_form(args) -> int:
+    """Read a job's application form with the browser agent (Claude Code + Playwright MCP),
+    for a form its board can't serve: show what it asks, or keep it at --out for the page's
+    review (its browser read). A rule on applicants using AI found there is recorded on the
+    job, as a build records it. Nothing is filled in or sent."""
+    try:
+        spec = agent.parse("claude", args.model)
+        agent._exe("claude")
+    except llm.LLMError as e:
+        _print(f"error: {e}")
+        return 2
+    reporter = progress.FileProgress(Path(args.progress)) if args.progress else None
+
+    def failed(label: str, why: str) -> int:
+        if reporter is not None:
+            reporter.finished(args.id, "failed", why)
+        _print(f"  ✗ {label}: {why}")
+        return 1
+
+    with _open_db(args, create=False) as db:
+        try:
+            row = db.get(args.id)
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        label = _label(row)
+        on_file = load_sources(Path(args.sources)) if Path(args.sources).exists() else {}
+        url = posting.apply_url(row, posting.lookup(on_file, row.get("company") or ""))
+        if not url:
+            return failed(label, "the job has no link to its application form")
+        if reporter is not None:
+            reporter.step(args.id, "Reading the application form in a browser")
+        _print(f"  ↗ {label}: reading {url} with the browser agent (Claude Code + Playwright MCP)")
+        stamp = f"{datetime.now():%H%M%S}"
+        log_dir = _runs_root() / date.today().isoformat() / f"read-form-{args.id}-{stamp}"
+        try:
+            with agent.hangup_interrupts():
+                fields, page_text, blocker = agent_fill.read_form(
+                    url,
+                    spec,
+                    log_dir=log_dir,
+                    browser_channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
+                    user_data_dir=fill.profile_dir(ROOT),
+                    timeout=args.timeout * 60,
+                    visible=not args.headless,
+                )
+        except KeyboardInterrupt:
+            _print("Stopped.")
+            return 130
+        except (llm.LLMError, OSError) as e:
+            return failed(label, f"the browser agent couldn't run: {e}")
+        if blocker:
+            return failed(label, f"the browser agent stopped at {blocker}")
+        if not fields:
+            return failed(label, "the browser agent found no form fields on the page")
+        rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields]) or ""
+        if rule and not row.get("ai_rule"):
+            db.set_ai_rule(args.id, rule)
+    if args.out:
+        agent_fill.save_form(Path(args.out), fields, url=url, rule=rule)
+    else:
+        for f in fields:
+            need = "required" if f.required else "optional"
+            about = f": {f.description}" if f.description else ""
+            _print(f"  - {f.label} ({f.kind}, {need}){about}")
+    count = f"{len(fields)} field{'s' if len(fields) != 1 else ''}"
+    if reporter is not None:
+        reporter.finished(args.id, "read", f"Read the application form: {count}")
+    _print(f"Read the application form of {label}: {count}")
+    if rule:
+        _print(f'  - the posting has a rule on applicants using AI: "{rule}"')
+    return 0
+
+
+def cmd_rename_documents(args) -> int:
+    """Name the resume and cover letter of packets built before the applicant's name was known
+    after the applicant, without running the agent (the review does it as it opens, too)."""
+    person = apply.applicant_name(ROOT)
+    if not apply.file_stem(person):
+        _print(
+            "error: there's no applicant name to name the documents after: set first_name and "
+            f"last_name in {applicant.profile_path(ROOT)}, or finish the setup survey"
+        )
+        return 2
+    applications = apply.applications_root(ROOT)
+    with _open_db(args, create=False) as db:
+        try:
+            rows = [db.get(i) for i in dict.fromkeys(args.ids)]
+        except JobNotFound as e:
+            _print(f"error: {e}")
+            return 1
+        if not args.ids:
+            rows = db.list() + db.list(removed=True)
+    rows = [r for r in rows if r.get("packet")]
+    counts = dict.fromkeys(("renamed", "unchanged", "left"), 0)
+    for row in rows:
+        out = apply.rename_documents(row, applications=applications, person=person)
+        if out.status == "renamed":
+            _print(f"  ✓ {_label(row)}: {', '.join(out.files)}")
+            counts["renamed"] += 1
+        elif out.status == "unchanged":
+            counts["unchanged"] += 1
+        else:
+            _print(f"  ✗ {_label(row)}: {out.message}")
+            counts["left"] += 1
+    plural = "" if counts["renamed"] == 1 else "s"
+    _print(
+        f"Renamed the documents of {counts['renamed']} packet{plural}; "
+        f"{counts['unchanged']} already named after you; {counts['left']} left as they were"
+    )
+    return 1 if counts["left"] else 0
 
 
 def cmd_apply(args) -> int:
@@ -720,10 +1063,14 @@ def cmd_apply(args) -> int:
         rows = []
         for job_id in dict.fromkeys(args.ids):
             try:
-                rows.append(db.get(job_id))
+                row = db.get(job_id)
             except JobNotFound as e:
                 _print(f"error: {e}")
                 return 1
+            if row["removed"]:
+                _print(f"error: {removed_message(job_id)}")
+                return 1
+            rows.append(row)
         if args.top is not None:
             rows = _top(db, args, prefs)
             if not rows:
@@ -733,11 +1080,12 @@ def cmd_apply(args) -> int:
 
 
 def _fill_problem(args) -> str:
-    """Why these apply arguments can't fill, or "": it fills one job's form in one browser."""
+    """Why these apply arguments can't fill, or "": --fill fills every picked job's form in
+    tabs of one browser, --agent-fill one job's form."""
     if getattr(args, "fill", False) and getattr(args, "agent_fill", False):
         return "use --fill or --agent-fill, not both"
     flag = "--agent-fill" if getattr(args, "agent_fill", False) else "--fill"
-    if args.top is not None or len(set(args.ids)) != 1:
+    if flag == "--agent-fill" and (args.top is not None or len(set(args.ids)) != 1):
         return f"{flag} fills one job's form: give one job id, e.g. `apply 12 {flag}`"
     if args.open:
         return f"{flag} opens the job's form itself: use {flag} or --open, not both"
@@ -812,6 +1160,11 @@ def _agent_line(opts: apply.Options) -> str:
     return f"{name} (headless, {(opts.timeout or 0) / 60:g} min timeout)"
 
 
+def _where(prompt: prompts.Prompt) -> str:
+    """Where a prompt came from, as apply's opening lines say it."""
+    return f"bundled ({prompt.path})" if prompt.bundled else str(prompt.path)
+
+
 def _preflight(setup: dict) -> tuple[list[str], str]:
     """Find and fill in both prompts and find the agent's CLI once, before any posting is read
     or agent run, so a mistake stops the run up front instead of failing every job after its
@@ -823,14 +1176,16 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
         letter = apply.letter_prompt(prefs, setup["survey"])
         for kind, name in (("Resume", resume), ("Letter", letter)):
             found = prompts.find(name, setup["prompts_dir"])
-            where = f"bundled ({found.path})" if found.bundled else str(found.path)
-            lines.append(f"{kind} prompt: {found.name} — {where}")
+            lines.append(f"{kind} prompt: {found.name} — {_where(found)}")
             try:
                 prompts.render(found, {"name": "x"})  # what apply.build gives it
             except prompts.PromptError as e:
                 raise prompts.PromptError(
                     f"{found.path}: {e} (apply fills in only {{{{name}}}})"
                 ) from e
+            # and the prompts it uses, found and filled in as the build does
+            _, used = prompts.compose(found, {"name": "x"}, setup["prompts_dir"])
+            lines += [f"  uses {p.name} — {_where(p)}" for p in used]
         if opts.interactive:
             agent.interactive_argv(opts.agent, apply.INTERACTIVE_LINE)
         else:
@@ -861,7 +1216,9 @@ def _build_packets(
     packets = "packet" if todo == 1 else "packets"
     where = f"with {_agent_line(setup['opts'])} in {applications}"
     if args.dry_run:
-        _print(f"Dry run: would build {todo} {packets} {where}")
+        would = sum(1 for r, a, _ in plan if a == "build" and not _dry_rule(r, setup["opts"]))
+        packets = "packet" if would == 1 else "packets"
+        _print(f"Dry run: would build {would} {packets} {where}")
         return _dry_run(plan, todo, setup)
     sources: dict[str, dict] = {}
     if todo:
@@ -902,10 +1259,23 @@ def _run_plan(
     reporter = setup["opts"].progress or progress.Progress()
     counts: Counter[str] = Counter()
     filled = 0  # the fill's exit code
+    is_fill = person is not None and getattr(args, "fill", False)
+    tabs: list[fill.Tab] = []  # --fill: every form, filled in one browser once all are built
+    unfilled = 0  # --fill: jobs skipped, failed or not fillable
+
+    def to_fill(row: dict, folder: Path, entry: dict | None) -> None:
+        nonlocal unfilled
+        assert person is not None  # is_fill
+        if tab := _fill_tab(row, folder, entry, person):
+            tabs.append(tab)
+        else:
+            unfilled += 1
+
     for row, action, why in plan:
         entry = posting.lookup(sources, row["company"])
         if action == "skip":
             counts["skipped"] += 1
+            unfilled += 1
             reporter.finished(row["id"], "skipped", why)
             _print(f"  - {_label(row)}: {why}")
             continue
@@ -914,27 +1284,35 @@ def _run_plan(
             _print(f"  ↗ {_label(row)}: opened {apply.packet_for(row)}")
             _open_packet(row, applications / apply.packet_for(row))
             continue
-        if action == "fill" and person is not None:
-            filled = _fill(row, applications / apply.packet_for(row), entry, person)
+        if action == "fill" and is_fill:
+            to_fill(row, applications / apply.packet_for(row), entry)
             continue
         if action == "agent_fill" and person is not None:
             filled = _agent_fill(
-                row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
+                db, row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
             )
             continue
         out = apply.build(db, row, entry, **setup)
         counts[out.status] += 1
         reporter.finished(row["id"], out.status, out.message)
         _print(_outcome_line(row, out))
+        if reporter.server_gone:
+            _print("  The ui server that started this run stopped: not building the rest.")
+            break
         if out.status == "built" and args.open:
             _open_packet(row, applications / out.packet)
-        if out.status == "built" and person is not None:
-            if getattr(args, "agent_fill", False):
-                filled = _agent_fill(
-                    row, applications / out.packet, entry, person, setup["opts"].agent
-                )
-            else:
-                filled = _fill(row, applications / out.packet, entry, person)
+        if out.status == "built" and is_fill:
+            to_fill(row, applications / out.packet, entry)
+        elif out.status == "built" and person is not None:  # --agent-fill
+            filled = _agent_fill(
+                db, row, applications / out.packet, entry, person, setup["opts"].agent
+            )
+        elif is_fill:
+            unfilled += 1
+    if tabs:
+        filled = _fill(tabs)
+    if is_fill and unfilled and not filled:
+        filled = 1
     opened = f", {counts['opened']} opened" if counts["opened"] else ""
     _print(
         f"Done: {counts['built']} built, {counts['failed']} failed, {counts['skipped']} skipped"
@@ -944,10 +1322,11 @@ def _run_plan(
     return 1 if counts["failed"] else filled
 
 
-def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applicant) -> int:
-    """Fill the job's hosted form from its packet in a browser and hand it over: 0 when every
-    planned step ran, 1 when the page stopped it or the job can't be filled, 2 when no browser
-    starts."""
+def _fill_tab(
+    row: dict, folder: Path, entry: dict | None, person: applicant.Applicant
+) -> fill.Tab | None:
+    """The job's hosted form and what to fill into it from its packet, or None (said why) when
+    it can't be filled: another board, or no resume in the packet."""
     label = _label(row)
     b = posting.board(row, entry)
     if b is None or b.source.apply_page is None:
@@ -956,26 +1335,31 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
             f"  - {label}: --fill works on Greenhouse, Lever, Ashby and Workable forms, and "
             f"this job is on {on}: use --open to open its apply page"
         )
-        return 1
-    resume = folder / f"{folder.name}_Resume.docx"
+        return None
+    resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
-        return 1
-    letter = folder / f"{folder.name}_Cover_Letter.docx"
+        return None
+    letter = folder / apply.piece_file(folder, "letter")
     fields = posting.form(b)
     plan = fill.plan(b.source.name, fields, person, resume, letter if letter.is_file() else None)
     url = b.source.apply_page(b.params, b.job.job_id)
-    _print(f"  ↗ {label}: filling {url} in a browser")
+    notes = []
     if fields is None:
-        _print(
+        notes.append(
             "    The form couldn't be read first, so only the board's standard fields are tried."
         )
     if (folder / apply.ANSWERS).is_file():
-        _print(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+        notes.append(f"    Essay drafts to paste in: {folder / apply.ANSWERS}")
+    return fill.Tab(url, plan, f"  ↗ {label}: filling {url} in a browser", tuple(notes))
+
+
+def _fill(tabs: list[fill.Tab]) -> int:
+    """Fill each tab's form in its own tab of one browser and hand it over: 0 when every
+    planned step ran on every form, 1 when a page stopped one, 2 when no browser starts."""
     try:
-        result = fill.run(
-            url,
-            plan,
+        results = fill.run(
+            tabs,
             profile_dir=fill.profile_dir(ROOT),
             channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
             say=_print,
@@ -983,32 +1367,30 @@ def _fill(row: dict, folder: Path, entry: dict | None, person: applicant.Applica
     except fill.FillError as e:
         _print(f"error: {e}")
         return 2
-    return 1 if result.stopped else 0
+    return 1 if any(r.stopped for r in results) else 0
 
 
 def _agent_fill(
+    db: JobDB,
     row: dict,
     folder: Path,
     entry: dict | None,
     person: applicant.Applicant,
     spec: agent.AgentSpec,
 ) -> int:
-    """Fill the job's application form using a locked-down browser agent."""
+    """Fill the job's application form using a locked-down browser agent. A form the build
+    couldn't read is read first, and a rule on applicants using AI found there stops the fill
+    and is recorded on the job, so `list`, the ui and `export` show why."""
     label = _label(row)
-    resume = folder / f"{folder.name}_Resume.docx"
+    resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
         return 1
-    letter = folder / f"{folder.name}_Cover_Letter.docx"
+    letter = folder / apply.piece_file(folder, "letter")
     answers_file = folder / apply.ANSWERS
     answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
 
-    b = posting.board(row, entry)
-    url = (
-        b.source.apply_page(b.params, b.job.job_id)
-        if b and b.source.apply_page
-        else row.get("url") or ""
-    )
+    url = posting.apply_url(row, entry)
     if not url:
         _print(f"  - {label}: no apply URL found for this job")
         return 1
@@ -1020,45 +1402,119 @@ def _agent_fill(
     browser_channel = os.environ.get("JOB_PIPELINE_BROWSER") or None
     user_data = fill.profile_dir(ROOT)
 
+    handed = 0  # blockers handed to the person so far
+    resumed: str | None = None  # the blocker the person just cleared, for the agent's prompt
+
+    def cleared(blocker: str) -> bool:
+        """The agent stopped on blocker: True once the person cleared it and wants it run
+        again."""
+        nonlocal handed, resumed
+        _print(f"  - {label}: stopped by {blocker}")
+        if blocker.startswith("timed out"):  # not something the person can clear
+            return False
+        if not _clear_blocker(row["id"], url, blocker, handed, user_data, browser_channel):
+            return False
+        handed += 1
+        resumed = blocker
+        _print(f"  ↗ {label}: resuming the browser agent")
+        return True
+
     notes_file = folder / apply.NOTES
     notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
     if "The application form wasn't read" in notes_text:
-        fields, page_text, blocker = agent_fill.read_form(
-            url,
-            spec,
-            log_dir=folder / ".work" / "agent_read",
-            browser_channel=browser_channel,
-            user_data_dir=user_data,
-        )
-        if blocker:
-            _print(f"  - {label}: stopped by {blocker}")
-            return 1
+        while True:
+            fields, page_text, blocker = agent_fill.read_form(
+                url,
+                spec,
+                log_dir=folder / ".work" / "agent_read",
+                browser_channel=browser_channel,
+                user_data_dir=user_data,
+                resumed=resumed,
+            )
+            if not blocker:
+                break
+            if not cleared(blocker):
+                return 1
         rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields])
         if rule:
-            _print(f'  - {label}: the posting has a rule on applicants using AI: "{rule}"')
+            try:
+                db.set_ai_rule(row["id"], rule)
+                saved = "recorded on the job, so `list` and the ui show it"
+            except DBError as e:
+                saved = f"couldn't record it: {e}"
+            _print(
+                f'  - {label}: the posting has a rule on applicants using AI: "{rule}" ({saved})'
+            )
             return 1
 
-    res = agent_fill.run_agent_fill(
-        url,
-        person,
-        resume,
-        letter=letter if letter.is_file() else None,
-        answers=answers,
-        spec=spec,
-        log_dir=folder / ".work",
-        browser_channel=browser_channel,
-        user_data_dir=user_data,
-    )
-
-    if res.stopped:
-        _print(f"  - {label}: stopped by {res.stopped}")
-        return 1
+    while True:
+        res = agent_fill.run_agent_fill(
+            url,
+            person,
+            resume,
+            letter=letter if letter.is_file() else None,
+            answers=answers,
+            spec=spec,
+            log_dir=folder / ".work",
+            browser_channel=browser_channel,
+            user_data_dir=user_data,
+            resumed=resumed,
+        )
+        if not res.stopped:
+            break
+        if not cleared(res.stopped):
+            return 1
     if not res.success:
         _print(f"  ✗ {label}: browser agent did not complete cleanly")
         return 1
 
     _print(f"  ✓ {label}: filled in visible browser, ready for review and submit")
     return 0
+
+
+def _terminal() -> bool:
+    """Whether someone is at a terminal to answer: a run the ui started, or a piped one, has
+    no one to wait for."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _clear_blocker(
+    job_id: int, url: str, blocker: str, handed: int, profile: Path, channel: str | None
+) -> bool:
+    """After --agent-fill stopped on blocker (handed times already this fill): in a terminal,
+    open the form in a browser on the agent's profile for the person to clear it themselves,
+    and True when they want the agent run again. The agent never clears one."""
+    if handed >= agent_fill.MAX_HANDOVERS:
+        _print(
+            f"    It stopped there {handed + 1} times: finish the form yourself in a browser, "
+            "then Submit it yourself."
+        )
+        return False
+    if not _terminal():
+        _print(
+            f"    Run `job-pipeline apply {job_id} --agent-fill` in a terminal to complete that "
+            "step yourself and resume the fill there."
+        )
+        return False
+    try:
+        fill.check()
+    except fill.FillError:
+        _print(
+            "    Completing that step yourself and resuming the fill needs Playwright: run "
+            f"`{fill._INSTALL}`."
+        )
+        return False
+    try:
+        return agent_fill.wait_for_person(
+            url,
+            blocker,
+            lambda u, until: fill.hold(u, profile_dir=profile, channel=channel, until=until),
+            ask=input,
+            say=_print,
+        )
+    except fill.FillError as e:
+        _print(f"error: {e}")
+        return False
 
 
 def _outcome_line(row: dict, out: apply.Outcome) -> str:
@@ -1098,6 +1554,34 @@ def _dry_letter(materials: str, optional_letters: bool) -> str:
     return "optional, not written (add --optional-letters)"
 
 
+def _dry_rule(row: dict, opts: apply.Options) -> str:
+    """Why the dry run expects a build to skip a job for the AI rule apply recorded on it last
+    time ("" when it builds). The build reads the posting again, so a rule taken down since
+    doesn't stop it."""
+    if not (rule := row.get("ai_rule")):
+        return ""
+    had = f'last checked, the posting had a rule on applicants using AI ("{rule}")'
+    if opts.essays_only:
+        return f"skipped: {had}, and essays are never drafted under one"
+    return "" if opts.force else f"skipped unless --force: {had}"
+
+
+def _dry_essays(row: dict, essays: bool) -> str:
+    """The dry run's essays part ("" for none), from the form the database stored: with
+    --essays how many answers would be drafted, without it a hint when the form has some."""
+    n = row.get("essays", 0) if row.get("form_read") else 0
+    if row.get("ai_rule"):  # built only with --force, and essays are never drafted then
+        return "; essays: not drafted under its AI rule" if essays else ""
+    if essays:
+        if not row.get("form_read"):
+            return "; essays: form not read"
+        return f"; essays: {n} to draft" if n else "; essays: none on the form"
+    if not n:
+        return ""
+    some, them = ("essays", "them") if n > 1 else ("essay", "it")
+    return f"; {n} {some} on the form: add --essays to draft {them}"
+
+
 def _dry_run(plan: list, todo: int, setup: dict) -> int:
     """Say what apply would do, from the database alone: no posting is read, no agent run,
     nothing written or opened. A problem the real run would stop on is still exit 2 (only
@@ -1112,21 +1596,27 @@ def _dry_run(plan: list, todo: int, setup: dict) -> int:
         _print(problem[0].upper() + problem[1:])
     elif todo:
         _print(apply.sources_line(setup["resume_dir"], setup["survey"]))
-    optional_letters = setup["opts"].optional_letters
+    optional_letters, essays = setup["opts"].optional_letters, setup["opts"].essays
     for row, action, why in plan:
-        if action == "build" and setup["opts"].essays_only:
+        if action == "build" and (ruled := _dry_rule(row, setup["opts"])):
+            _print(f"  - {_label(row)}: {ruled}")
+        elif action == "build" and setup["opts"].essays_only:
             packet = apply.packet_for(row)
             _print(f"  {_label(row)} -> {packet} (essays only, reusing its documents)")
         elif action == "build":
-            letter = _dry_letter(row["materials"], optional_letters)
-            _print(f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})")
+            letter = _dry_letter(row["materials"], optional_letters) + _dry_essays(row, essays)
+            line = f"  {_label(row)} -> {apply.packet_for(row)} (cover letter: {letter})"
+            if rule := row.get("ai_rule"):  # only with --force: _dry_rule skips it otherwise
+                line += f' · --force builds it despite its rule on applicants using AI ("{rule}")'
+            _print(line)
         elif action == "open":
             _print(f"  {_label(row)}: would open its packet {apply.packet_for(row)}")
         else:
             _print(f"  - {_label(row)}: {why}")
+    rule = ", and an AI rule there skips the essay drafts" if essays else ""
     _print(
         "The application form and AI-rule checks run only when building, so a packet may "
-        "still be skipped or get a cover letter."
+        f"still be skipped or get a cover letter{rule}."
     )
     return 2 if problem else 0
 
@@ -1159,9 +1649,10 @@ def _wants_packet(args) -> bool:
 
 
 def _add_link(
-    db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings
+    db: JobDB, link: str, args, setup: dict, backend, listings: posting.Listings, causes: str
 ) -> tuple[str, dict | None]:
-    """Add one link of a batch: ("added", its row), ("known", None) or ("failed", None)."""
+    """Add one link of a batch, rated against causes (prefs mission): ("added", its row),
+    ("known", None) or ("failed", None)."""
     shown = llm.one_line(link)
     try:
         link = manual.clean_link(link)
@@ -1174,6 +1665,7 @@ def _add_link(
         return "failed", None
     if args.category:
         entry.job.category = llm.one_line(args.category)
+    manual.rate_mission(entry.job, entry.text, causes, backend)
     job_id, added = db.add_manual(entry.job, date.today().isoformat())
     row = db.get(job_id)
     if not added:
@@ -1188,8 +1680,9 @@ def _add_link(
     return "added", row
 
 
-def _add_batch(args, setup: dict, backend) -> int:
-    """Add every link in --file. Nobody confirms these drafts, so each is printed."""
+def _add_batch(args, setup: dict, backend, causes: str) -> int:
+    """Add every link in --file, each rated against causes (prefs mission). Nobody confirms
+    these drafts, so each is printed."""
     one_job = (args.link, args.company, args.title, args.location, args.posting_file)
     if any(one_job):
         _print("error: --file adds many jobs: a link, --company, --title, --location and "
@@ -1205,7 +1698,7 @@ def _add_batch(args, setup: dict, backend) -> int:
     with _open_db(args, backup=True) as db:
         try:
             for link in links:
-                result, row = _add_link(db, link, args, setup, backend, listings)
+                result, row = _add_link(db, link, args, setup, backend, listings, causes)
                 counts[result] += 1
                 rows += [row] if row else []
         except KeyboardInterrupt:
@@ -1220,13 +1713,14 @@ def _add_batch(args, setup: dict, backend) -> int:
 
 
 def cmd_add(args) -> int:
-    """Enter one job by hand, or a file of links, save it and offer to build its packet."""
+    """Enter one job by hand, or a file of links, rate its fit with your causes (prefs mission)
+    when the AI is on, save it and offer to build its packet."""
     spec = agent.parse(args.agent)
     prefs = _prefs(args)
     setup = _apply_setup(args, prefs, spec)  # a bad setting stops here, before any typing
     backend = llm.posting_chain(args.llm, args.model, ledger=_ai_ledger())
     if args.file:
-        return _add_batch(args, setup, backend)
+        return _add_batch(args, setup, backend, prefs.mission)
     text = manual.read_posting_file(Path(args.posting_file)) if args.posting_file else ""
     given = manual.Given(
         args.link or "", args.company or "", args.title or "", args.location or "",
@@ -1239,6 +1733,7 @@ def cmd_add(args) -> int:
         return 130
     if entry.existing is not None:
         return _already_saved(entry.existing, prefs)
+    manual.rate_mission(entry.job, entry.text, prefs.mission, backend)  # after your corrections
     with _open_db(args, backup=True) as db:
         job_id, added = db.add_manual(entry.job, date.today().isoformat())
         row = db.get(job_id)
@@ -1278,6 +1773,22 @@ def _ui_revise_args(args, db_path: Path, prefs: Path) -> list[str]:
     return [a for a in _ui_apply_args(args, db_path, prefs) if a not in drop]
 
 
+def _ui_form_args(args, db_path: Path) -> list[str]:
+    """The flags each browser read of a form the page's review starts gets after its id,
+    --out and --headless: the account's database, sources.yaml, and the ui's model when its
+    agent is claude (the browser agent always is)."""
+    out = ["--db", str(db_path), "--sources", str(Path(args.sources).resolve())]
+    spec = agent.parse(args.llm, args.model)
+    return out + (["--model", spec.model] if spec.name == "claude" and spec.model else [])
+
+
+def _browser_forms_line(why: str | None) -> str:
+    """What the server says at start about reading forms in a browser from the review."""
+    if why is None:
+        return "Browser form reads: on (the review reads forms its board can't serve)"
+    return f"Browser form reads: off ({why}; see {agent_fill.BROWSER_AGENT_VAR} in .env.example)"
+
+
 MAX_RUNS_VAR = "JOB_PIPELINE_MAX_RUNS"
 DAILY_APPLY_VAR = "JOB_PIPELINE_DAILY_APPLY_LIMIT"
 
@@ -1299,22 +1810,31 @@ class _UILimits:
 
     slots: ui.Slots
     ledger: ai_usage.Ledger
-    daily_jobs: int | None = None
+    daily: ui.DailyCaps = dataclasses.field(default_factory=ui.DailyCaps)
+
+
+def _daily_caps() -> ui.DailyCaps:
+    """Each account's cap on packets per day from JOB_PIPELINE_DAILY_APPLY_LIMIT; ValueError
+    for a value that isn't one."""
+    return ui.DailyCaps.parse(os.environ.get(DAILY_APPLY_VAR) or "", DAILY_APPLY_VAR)
 
 
 def _ui_limits() -> _UILimits:
     return _UILimits(
         slots=ui.Slots(_env_count(MAX_RUNS_VAR) or 1),
         ledger=ai_usage.Ledger(_ai_ledger()),
-        daily_jobs=_env_count(DAILY_APPLY_VAR),
+        daily=_daily_caps(),
     )
 
 
 def _limits_line(limits: _UILimits) -> str:
     """What the server says at start about how many agent runs go at once."""
     line = f"Apply and scan runs: at most {limits.slots.limit} at once across accounts"
-    if limits.daily_jobs:
-        line += f"; at most {limits.daily_jobs} packets per account per day"
+    daily, own = limits.daily.default, len(limits.daily.accounts)
+    if daily:
+        line += f"; at most {daily} packets per account per day"
+    if own:
+        line += f"{',' if daily else ';'} {own} account{'s' if own != 1 else ''} with its own cap"
     return line + f" (set {MAX_RUNS_VAR}, {DAILY_APPLY_VAR})"
 
 
@@ -1328,15 +1848,17 @@ def _with_flag(argv: list[str], flag: str, value: str) -> list[str]:
     return out
 
 
-def _on_own_key(run_args: list[str]) -> list[str]:
-    """A ui run's arguments on the account's own key: its apply agent is claude, which signs in
-    with that key (copilot would sign in as the server)."""
+def _on_own_key(run_args: list[str], signed_in: str = "") -> list[str]:
+    """A ui run's arguments on the account's own AI: its apply agent is the one that AI signs
+    in (signed_in, accounts.Credential.agent_provider): copilot on a Copilot plan, else claude
+    (the server's copilot would sign in as the server)."""
     if not run_args or run_args[0] not in ("apply", "revise") or "--llm" not in run_args:
         return run_args
+    target = "copilot" if signed_in == "copilot" else "claude"
     spec = run_args[run_args.index("--llm") + 1]
-    if agent.parse(spec).name == "claude":
+    if agent.parse(spec).name == target:
         return run_args
-    argv = _with_flag(run_args, "--llm", "claude")
+    argv = _with_flag(run_args, "--llm", target)
     if "--model" in argv:  # the model was for the other agent
         at = argv.index("--model")
         del argv[at : at + 2]
@@ -1362,7 +1884,7 @@ def _ui_workspace(
     its runs wait for the server's slots in limits and are recorded under account in the
     server's ledger."""
     limits = limits or _ui_limits()
-    usage = ui.Usage(limits.ledger, account, limits.daily_jobs)
+    usage = ui.Usage(limits.ledger, account, limits.daily.for_account(account))
     paths.prepare()
     store = onboarding.Onboarding(paths.onboarding)
 
@@ -1373,7 +1895,8 @@ def _ui_workspace(
                 return str(c.get("careers") or "")
         return ""
 
-    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # one ledger for the server
+    # one ledger for the server, whose own files its runs' agents can't read
+    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
     own_ledger = paths.runs / "ai-usage.jsonl"
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
@@ -1381,7 +1904,7 @@ def _ui_workspace(
         environ = dict(env)
         if credential.saved():  # read at each launch: the key may be saved or removed since
             environ |= credential.environ() | {AI_LEDGER_VAR: str(own_ledger)}
-            run_args = _on_own_key(run_args)
+            run_args = _on_own_key(run_args, credential.agent_provider() or "")
         elif not ai and run_args and run_args[0] == "scan":
             run_args = _with_flag(run_args, "--llm", "none")
         return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
@@ -1391,7 +1914,12 @@ def _ui_workspace(
         for the server's."""
         if not credential.saved():
             return None
-        return router.Router.load(ledger=own_ledger, own={accounts.KEY_VAR: credential.key()})
+        return router.Router.load(
+            ledger=own_ledger,
+            own=credential.own_env(),
+            own_cap=credential.cap(),
+            own_logins=credential.logins(),
+        )
 
     scan_args = ["scan", "--db", str(paths.db), "--sources", str(Path(args.sources).resolve()),
                  "--llm", llm.DEFAULT_LLM, "--no-tick"]  # fmt: skip
@@ -1413,7 +1941,7 @@ def _ui_workspace(
         backend = own_ai()
         if backend is None and ai:
             backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger())
-        target = onboarding.target_for_answers(answers)
+        target = onboarding.target_for_answers(answers, store.title_variants())
         return scan_company(company, backend, prefs, target=target)
 
     def save(matches: list) -> None:
@@ -1429,6 +1957,12 @@ def _ui_workspace(
     def propose(company: str, link: str) -> dict:
         return find_board(company, link, own_ai())
 
+    def read_form(row: dict) -> list | None:
+        """The job's application form read again from its board (the review's Check the form
+        again), through sources.yaml as it is now. No agent: a form only a browser can read
+        stays unread."""
+        return posting.read_form(row, posting.lookup(on_file(), row.get("company") or ""))
+
     finder = boards.Finder(
         sources,
         Path(args.companies).resolve(),
@@ -1440,6 +1974,9 @@ def _ui_workspace(
     book = CompanyBook(paths.onboarding)  # the Companies tab's notes and how each scan went
     pull = onboarding.Pull(fetch, on_done=book.record_scan)
     rescans = ui.CompanyScans(fetch, slots=limits.slots, usage=usage, on_done=book.record_scan)
+    browser_forms = None
+    if agent_fill.unavailable() is None:  # outside every packet folder, as previews are
+        browser_forms = ui.BrowserForms(paths.runs / "forms", _ui_form_args(args, paths.db))
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),
@@ -1450,17 +1987,78 @@ def _ui_workspace(
         onboarding=store,
         pull=pull,
         database=str(paths.db),
-        scan_run=ui.ScanRun(launch_from_ui, log_dir, scan_args, slots=limits.slots, usage=usage),
+        scan_run=ui.ScanRun(
+            launch_from_ui,
+            log_dir,
+            scan_args,
+            slots=limits.slots,
+            usage=usage,
+            on_done=book.record_scan,  # the Companies tab's Status for each company
+        ),
         ai=ai,
         credential=credential,
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
         own_ai=own_ai,
+        own_cap_default=router.own_default_cap(),
         prefs_path=paths.prefs,
         applicant_path=paths.applicant,
         book=book,
         company_scans=rescans,
         previews=previews.Previews(paths.runs / "previews"),  # outside every packet folder
+        person=lambda: apply.applicant_name(ROOT, env),  # its applicant profile, else survey
+        read_form=read_form,
+        browser_forms=browser_forms,
     )
+
+
+@dataclass(frozen=True)
+class _SignIn:
+    """Who signs people in to `job-pipeline ui`: Cloudflare Access (access) or the server's own
+    accounts (users), and the local developer's email (the AI policy's stand-in)."""
+
+    access: cloudflare_access.Settings | None = None
+    users: app_users.UserStore | None = None
+    local_owner: bool = False  # the owner makes their account without a code
+    development_email: str | None = None
+
+
+def _sign_in(profiles: Path) -> _SignIn:
+    """AUTH_PROVIDER's sign-in, from the environment. RuntimeError for a setting that can't
+    work: a missing Cloudflare setting, or the server's own accounts with no owner."""
+    if app_users.provider() == app_users.CLOUDFLARE:
+        access = cloudflare_access.settings()
+        return _SignIn(access=access, development_email=access.development_email)
+    owner = accounts.owner()
+    if not owner:
+        raise RuntimeError(
+            f"{app_users.PROVIDER_VAR}=app needs {accounts.OWNER_VAR}: the email of the account "
+            "that manages the others"
+        )
+    local = os.environ.get("APP_ENV") == "development"
+    store = app_users.UserStore(
+        Path(profiles) / app_users.FILE, owner, open_sign_up=app_users.open_sign_up()
+    )
+    return _SignIn(users=store, local_owner=local, development_email=owner if local else None)
+
+
+def _sign_in_lines(sign_in: _SignIn, url: str) -> list[str]:
+    """What the server says at start about signing in, with the owner's one-time setup link
+    while the owner has no account on a server that isn't this computer."""
+    store = sign_in.users
+    if store is None:
+        return []
+    who = (
+        "anyone who can reach this server may create an account"
+        if store.open_sign_up
+        else "people need an invite code from the owner to create an account"
+    )
+    lines = [f"Sign-in: accounts of its own ({who}; owner {store.owner})"]
+    if not sign_in.local_owner and (code := store.owner_setup_code()):
+        lines.append(
+            f"Owner setup: create {store.owner}'s account at {url}signin#invite={code} "
+            "(works once, for 7 days; a restart makes a new one)"
+        )
+    return lines
 
 
 def _ai_line(policy: accounts.Policy) -> str:
@@ -1474,23 +2072,25 @@ def _ai_line(policy: accounts.Policy) -> str:
 def _own_keys_line(secret: bool) -> str:
     """What the server says at start about accounts' own AI keys."""
     if secret:
-        return "Own AI keys: every account may save their own Anthropic API key in its Profile"
-    return f"Own AI keys: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
+        names = ", ".join(p.label for p in accounts.PROVIDERS.values())
+        return f"Own AI: every account may connect their own AI in its Profile ({names})"
+    return f"Own AI: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
 
 
 def cmd_ui(args) -> int:
     """Serve the page with the job table and an Apply button per job, each signed-in account
     on its own files."""
+    profiles = onboarding.profiles_folder(ROOT)
     try:
-        access_settings = cloudflare_access.settings()
+        sign_in = _sign_in(profiles)
     except RuntimeError as e:
         _print(f"error: {e}")
         return 2
-    if access_settings.bypass:
+    access_settings = sign_in.access
+    if access_settings is not None and access_settings.bypass:
         _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
-    profiles = onboarding.profiles_folder(ROOT)
-    policy = accounts.policy(development_email=access_settings.development_email)
+    policy = accounts.policy(development_email=sign_in.development_email)
     try:
         secret = accounts.credential(profiles).available()  # a bad secret stops here
         limits = _ui_limits()
@@ -1498,7 +2098,8 @@ def cmd_ui(args) -> int:
         _print(f"error: {e}")
         return 2
     # The survey's answers are the person's own, not scraped text. Drafting companies and
-    # commute tiers and finding job boards may browse; job titles need no web. Each goes to
+    # commute tiers and finding job boards may browse; job titles and their variants need no
+    # web. Each goes to
     # the best model here, or to the account's own AI (own_ai) when it has its own key.
     chain = router.Router.load(ledger=_ai_ledger())
     settings = boards.board_settings()
@@ -1531,10 +2132,19 @@ def cmd_ui(args) -> int:
         workspace_for=ui.Workspaces(build),
         suggest=suggest,
         suggest_titles=lambda fields, own_ai=None: llm.suggest_titles(fields, own_ai or chain),
+        classify_company=lambda name, own_ai=None: llm.classify_company(
+            name, list(onboarding.COMPANY_TYPES), own_ai or chain
+        ),
         draft_commute=lambda home, own_ai=None: llm.draft_commute(home, own_ai or chain),
+        draft_variants=lambda titles, own_ai=None: llm.title_variants(titles, own_ai or chain),
+        rate_mission=lambda jobs, causes, own_ai=None: llm.rate_mission(
+            jobs, causes, own_ai or chain
+        ),
         hostname=os.environ.get("APP_HOSTNAME", "").strip() or None,
         bind_host=os.environ.get("APP_HOST", ui.HOST),
-        access=cloudflare_access.Verifier(access_settings),
+        access=cloudflare_access.Verifier(access_settings) if access_settings else None,
+        users=sign_in.users,
+        local_owner=sign_in.local_owner,
     )
     try:
         server = ui.serve(app, args.port)
@@ -1543,9 +2153,12 @@ def cmd_ui(args) -> int:
         return 2
     with server:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
+        for line in _sign_in_lines(sign_in, server.url):
+            _print(line)
         _print(_ai_line(policy))
         _print(_own_keys_line(secret))
         _print(_limits_line(limits))
+        _print(_browser_forms_line(agent_fill.unavailable()))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
             webbrowser.open(server.url)
         try:
@@ -1579,60 +2192,174 @@ def cmd_models(args) -> int:
     return 0
 
 
+USAGE_WINDOWS = (("last 7 days", 7), ("last 30 days", 30))
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _usage_counts(counts: ai_usage.RunCounts, cap: int | None = None) -> str:
+    packets = _plural(counts.packets, "packet") + (f" of {cap}" if cap is not None else "")
+    parts = [f"{_plural(counts.apply, 'apply run')} ({packets})"]
+    if counts.revise:
+        parts.append(_plural(counts.revise, "revision"))
+    parts.append(_plural(counts.scan, "scan"))
+    if counts.failed:
+        parts.append(f"{counts.failed} failed")
+    if counts.unfinished:
+        parts.append(f"{counts.unfinished} unfinished")
+    return ", ".join(parts)
+
+
+def _usage_run(run: ai_usage.Run) -> str:
+    when = datetime.fromtimestamp(run.started).strftime("%Y-%m-%d %H:%M")
+    what = f"jobs {', '.join(map(str, run.jobs))}" if run.jobs else ", ".join(run.companies)
+    line = f"  {when}  {run.account}  {run.what}  {what}"
+    if run.unfinished:
+        return line
+    return line + ("  no exit code" if run.code is None else f"  exit code {run.code}")
+
+
+def _usage_lines(ledger: ai_usage.Ledger, caps: ui.DailyCaps) -> list[str]:
+    """Each account's ui runs today (since local midnight) and over the last 7 and 30 days,
+    with its daily cap on packets, then the failed and unfinished runs of the last 30 days."""
+    now = ledger.clock()
+    days = max(n for _, n in USAGE_WINDOWS)
+    runs = ledger.runs(since=now - days * 86400)
+    if not runs:
+        return [f"No ui apply or scan runs in the last {days} days."]
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    windows = [("today", midnight.timestamp())]
+    windows += [(label, now - n * 86400) for label, n in USAGE_WINDOWS]
+    lines = []
+    for account in sorted({r.account for r in runs}):
+        mine = [r for r in runs if r.account == account]
+        lines.append(account)
+        for label, since in windows:
+            counts = ai_usage.RunCounts.of([r for r in mine if r.started >= since])
+            cap = caps.for_account(account) if label == "today" else None
+            lines.append(f"  {label}: {_usage_counts(counts, cap)}")
+    for title, picked in (
+        (f"Failed runs in the last {days} days:", [r for r in runs if r.failed]),
+        ("Unfinished runs (still running, or the server stopped before they ended):",
+         [r for r in runs if r.unfinished]),
+    ):  # fmt: skip
+        if picked:
+            lines += ["", title, *map(_usage_run, picked)]
+    return lines
+
+
+def cmd_usage(args) -> int:
+    """Print each ui account's apply and scan runs and packets from the server's ledger."""
+    caps = _daily_caps()  # a bad value stops here, as it would stop the ui
+    ledger_path = _ai_ledger()
+    for line in _usage_lines(ai_usage.Ledger(ledger_path), caps):
+        _print(line)
+    _print(f"Ledger: {ledger_path} (run entries are kept about 31 days)")
+    return 0
+
+
+TOKEN_ACCOUNT_HELP = (
+    "instead of EMAIL: the common name of the Cloudflare Access service token whose account "
+    "this is, exactly as Access gives it"
+)
+ACCOUNT_NAME_HELP = (
+    "give the account's sign-in email, or --token NAME for a service token's account"
+)
+
+
+def _named_account(args) -> dict[str, str] | None:
+    """The signed-in identity an account command names: EMAIL, else --token's service token
+    common name (kept as typed: Access compares it exactly). None, with the error printed, for
+    neither, both, or an EMAIL that isn't one."""
+    email = (args.email or "").strip().lower()
+    token = args.token.strip() if args.token is not None else None
+    if args.email is not None and token is not None:
+        _print(f"error: give EMAIL or --token, not both: {ACCOUNT_NAME_HELP}")
+        return None
+    if token is not None:
+        if not token:
+            _print(f"error: --token needs the service token's common name: {ACCOUNT_NAME_HELP}")
+            return None
+        return {"common_name": token}
+    if "@" not in email:
+        what = f"{args.email!r} isn't an email" if args.email is not None else "no account given"
+        _print(f"error: {what}: {ACCOUNT_NAME_HELP}")
+        return None
+    return {"email": email}
+
+
 def cmd_import_account(args) -> int:
     """Copy this setup's job database, packets and prefs into one ui account, once."""
-    email = args.email.strip().lower()
-    if "@" not in email:
-        _print(f"error: {args.email!r} isn't an email: give the account's sign-in email")
+    user = _named_account(args)
+    if user is None:
         return 2
-    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
+    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), user)
+    name = paths.identity
     prefs, _ = prefs_file.resolve_prefs_path(args.prefs, os.environ.get("JOB_PIPELINE_PREFS"), ROOT)
     try:
         copied = accounts.import_files(paths, _db_path(args), apply.applications_root(ROOT), prefs)
     except accounts.AccountError as e:
         _print(f"error: {e}")
         return 1
-    _print(f"Copied into {email}'s account ({paths.folder}): {', '.join(copied)}.")
+    _print(f"Copied into {name}'s account ({paths.folder}): {', '.join(copied)}.")
     _print("The originals are untouched; delete them once the account looks right.")
     return 0
 
 
 def cmd_remove_account(args) -> int:
     """Delete the folder of a ui account that may no longer sign in, once confirmed; never the
-    owner's own."""
-    email = args.email.strip().lower()
-    if "@" not in email:
-        _print(f"error: {args.email!r} isn't an email: give the account's sign-in email")
+    owner's own. A service token's account (--token) is never the owner's, so it needs no
+    OWNER_EMAIL; it is refused while ALLOWED_SERVICE_TOKENS still lists the token."""
+    user = _named_account(args)
+    if user is None:
         return 2
-    owner = accounts.owner()
-    if owner is None:
+    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), user)
+    name = paths.identity  # the email, or the token's name
+    if "email" in user:
+        owner = accounts.owner()
+        if owner is None:
+            _print(
+                f"error: set {accounts.OWNER_VAR} in .env to your own sign-in email first, so "
+                "your own account can't be removed by mistake"
+            )
+            return 2
+        if name == owner:
+            _print(f"error: {name} is your own account ({accounts.OWNER_VAR}); it is never removed")
+            return 1
+        still, listed_in = accounts.may_sign_in(name), accounts.SIGN_IN_VAR
+    else:
+        still, listed_in = accounts.token_may_sign_in(name), accounts.TOKEN_SIGN_IN_VAR
+    if still:
         _print(
-            f"error: set {accounts.OWNER_VAR} in .env to your own sign-in email first, so your "
-            "own account can't be removed by mistake"
-        )
-        return 2
-    if email == owner:
-        _print(f"error: {email} is your own account ({accounts.OWNER_VAR}); it is never removed")
-        return 1
-    if accounts.may_sign_in(email):
-        _print(
-            f"error: {email} is still in {accounts.SIGN_IN_VAR}: take it out there and from the "
-            "Access policy, restart the app, then remove the account"
+            f"error: {name} is still in {listed_in}: take it out there and from the Access "
+            "policy, restart the app, then remove the account"
         )
         return 1
-    paths = accounts.own_paths(onboarding.profiles_folder(ROOT), {"email": email})
+    profiles = onboarding.profiles_folder(ROOT)
+    store = None
+    if "email" in user and (Path(profiles) / app_users.FILE).is_file():
+        store = app_users.UserStore(Path(profiles) / app_users.FILE, accounts.owner() or "")
+        if store.signs_in(name):
+            _print(
+                f"error: {name} can still sign in to the page: Turn sign-in off (or Remove "
+                "sign-in) in People on the Account page first"
+            )
+            return 1
     if not paths.folder.is_dir():
-        _print(f"error: {email} has no account folder at {paths.folder}")
+        _print(f"error: {name} has no account folder at {paths.folder}")
         return 1
     held = accounts.contents(paths)
-    _print(f"{email}'s account folder: {paths.folder}")
+    _print(f"{name}'s account folder: {paths.folder}")
     _print(f"It holds: {', '.join(held) if held else 'no jobs, packets or survey answers'}.")
     if not args.yes:
         try:
-            typed = input(f"This can't be undone. Type {email} to delete it: ")
+            typed = input(f"This can't be undone. Type {name} to delete it: ")
         except EOFError:
             typed = ""
-        if typed.strip().lower() != email:
+        typed = typed.strip()
+        if (typed.lower() if "email" in user else typed) != name:
             _print("Nothing was deleted.")
             return 1
     try:
@@ -1640,7 +2367,47 @@ def cmd_remove_account(args) -> int:
     except accounts.AccountError as e:
         _print(f"error: {e}")
         return 1
-    _print(f"Deleted {email}'s account and all of its files.")
+    if store is not None and store.signs_in(name) is not None:
+        store.remove(name)  # turned off: so it can't be turned back on into an empty folder
+    _print(f"Deleted {name}'s account and all of its files.")
+    return 0
+
+
+def cmd_users(args) -> int:
+    """The ui's own sign-ins (AUTH_PROVIDER=app): list them, or make an invite or reset code
+    for one email, to hand over yourself."""
+    profiles = onboarding.profiles_folder(ROOT)
+    store = app_users.UserStore(Path(profiles) / app_users.FILE, accounts.owner() or "")
+    try:
+        if args.users_cmd == "invite":
+            code = store.invite(args.email)
+            _print(f"Invite code for {args.email}: {code}")
+            _print(f"Or send the link: <the page's address>/signin#invite={code}")
+            _print("It works once, for 7 days.")
+            return 0
+        if args.users_cmd == "reset":
+            code = store.reset_code(args.email)
+            _print(f"Reset code for {args.email}: {code}")
+            _print(f"Or send the link: <the page's address>/signin#reset={code}")
+            _print("It works once, for 7 days; their other sessions end when they use it.")
+            return 0
+    except app_users.SignInError as e:
+        _print(f"error: {e}")
+        return 2
+    listed = store.listing()
+    rows = listed["users"]
+    if not rows:
+        _print(f"No accounts in {store.path}")
+    width = max((len(u["email"]) for u in rows), default=0)
+    for u in rows:
+        state = "turned off" if u["disabled"] else "active"
+        role = "  (owner)" if u["owner"] else ""
+        last = u["last_sign_in"] or "never"
+        _print(f"{u['email']:<{width}}  {u['name']}  {state}  last signed in {last}{role}")
+    if rows:
+        _print(f"{len(rows)} account{'s' if len(rows) != 1 else ''} in {store.path}")
+    for invite in listed["invites"]:
+        _print(f"Invited, not yet signed up: {invite['email']} (until {invite['expires']})")
     return 0
 
 
@@ -1674,8 +2441,13 @@ def _account_environ(args) -> dict[str, str]:
         raise accounts.AccountError(
             "--account uses the account's own database and prefs: drop --db and --prefs"
         )
+    if getattr(args, "applicant", None):  # prefs from-survey
+        raise accounts.AccountError(
+            "--account uses the account's own applicant profile: drop --applicant"
+        )
     paths = accounts.existing(onboarding.profiles_folder(ROOT), args.account)
-    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())}  # before RUNS points elsewhere
+    # before RUNS and the rest point elsewhere
+    env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
     if args.cmd == "scan":  # as the ui scans for it
         args.no_tick = True  # companies.md is the server's, shared by every account
         args.survey = args.survey or str(paths.onboarding)  # its survey's job titles
@@ -1854,6 +2626,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="scan the companies the --survey kept ticked in Setup instead of the --companies "
         "checklist (which is left unticked)",
     )
+    s.add_argument(
+        "--summary",
+        metavar="PATH",
+        help="also write how each company went (scanned, skipped for having no job board, or "
+        "failed, with the reason) to this JSON file",
+    )
     s.set_defaults(func=cmd_scan)
 
     pr = sub.add_parser("probe", help="test one source, e.g. probe greenhouse board=anthropic")
@@ -1867,9 +2645,30 @@ def build_parser() -> argparse.ArgumentParser:
     ls = sub.add_parser("list", help="show jobs in the database, best first (see prefs.yaml)")
     _filters(ls)
     _order_flag(ls)
+    ls.add_argument(
+        "--removed", action="store_true", help="only the jobs you removed (`restore` puts one back)"
+    )
     ls.add_argument("--db", help=DB_HELP)
     _account_flag(ls)
     ls.set_defaults(func=cmd_list)
+
+    rm = sub.add_parser(
+        "remove", help="remove jobs you don't want, e.g. remove 12: scans never add them again"
+    )
+    rm.add_argument(
+        "ids", type=int, nargs="+", metavar="id", help="job id from `job-pipeline list`"
+    )
+    rm.add_argument("--db", help=DB_HELP)
+    _account_flag(rm)
+    rm.set_defaults(func=cmd_remove)
+
+    rs = sub.add_parser("restore", help="put removed jobs back, e.g. restore 12")
+    rs.add_argument(
+        "ids", type=int, nargs="+", metavar="id", help="job id from `job-pipeline list --removed`"
+    )
+    rs.add_argument("--db", help=DB_HELP)
+    _account_flag(rs)
+    rs.set_defaults(func=cmd_restore)
 
     u = sub.add_parser("update", help="record progress on one job, e.g. update 12 --status applied")
     u.add_argument("id", type=int, help="job id from `job-pipeline list`")
@@ -1886,6 +2685,13 @@ def build_parser() -> argparse.ArgumentParser:
     for key, field in edits.FIELDS.items():
         if key not in TRACKED_FLAGS:
             u.add_argument(f"--{key.replace('_', '-')}", help=_correction_help(key, field))
+    u.add_argument(
+        "--unmark",
+        action="append",
+        metavar="FIELD",
+        help="let scans update a field you corrected again (its value stays until one does); "
+        "repeat it or separate fields with commas, e.g. --unmark pay,title",
+    )
     u.add_argument("--db", help=DB_HELP)
     _account_flag(u)
     u.set_defaults(func=cmd_update)
@@ -1926,8 +2732,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument(
         "--fill",
         action="store_true",
-        help="then fill one job's Greenhouse, Lever, Ashby or Workable form in a browser from "
-        "applicant.yaml and the packet, stopping before Submit (needs the fill extra)",
+        help="then fill each job's Greenhouse, Lever, Ashby or Workable form, in its own tab of "
+        "one browser, from applicant.yaml and the packet, stopping before Submit (needs the "
+        "fill extra)",
     )
     a.add_argument(
         "--agent-fill",
@@ -1956,7 +2763,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument("id", type=int, metavar="ID", help="a job id with a built packet")
     rv.add_argument("piece", choices=sorted(apply.REVISABLE), help="what to change")
-    rv.add_argument("--request", help="what to change, in your words")
+    rv.add_argument(
+        "--request",
+        help="what to change, in your words; with --add, what the form asks for it (for the "
+        "essay answers, the questions, separated by blank lines)",
+    )
+    rv.add_argument(
+        "--add", action="store_true",
+        help="write a piece the packet doesn't have yet, because the application form asks for "
+        "it; for answers the packet has, draft more questions after them",
+    )  # fmt: skip
     rv.add_argument(
         "--undo", action="store_true",
         help="instead, put back the version the last change replaced (one change at a time)",
@@ -1973,6 +2789,42 @@ def build_parser() -> argparse.ArgumentParser:
     _progress_flag(rv)
     _account_flag(rv)
     rv.set_defaults(func=cmd_revise)
+
+    rf = sub.add_parser(
+        "read-form",
+        help="read a job's application form with a browser agent (for boards whose form "
+        "can't be read otherwise)",
+        description="Have a locked-down browser agent (Claude Code + Playwright MCP) read the "
+        "job's application form and list what it asks. Nothing is filled in or sent.",
+    )
+    rf.add_argument("id", type=int, metavar="ID", help="a job id from `job-pipeline list`")
+    rf.add_argument("--out", metavar="FILE", help="keep what it read in this JSON file")
+    rf.add_argument("--headless", action="store_true", help="run the browser without a window")
+    rf.add_argument("--model", help="model for the agent")
+    rf.add_argument(
+        "--timeout", type=_minutes, default=5.0, metavar="MIN",
+        help="minutes the read may take (default 5)",
+    )  # fmt: skip
+    rf.add_argument("--db", help=DB_HELP)
+    rf.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
+    _progress_flag(rf)
+    _account_flag(rf)
+    rf.set_defaults(func=cmd_read_form)
+
+    rn = sub.add_parser(
+        "rename-documents",
+        help="name built packets' resumes and cover letters after you, without a rebuild",
+        description="Rename the resume and cover letter of packets built before your name was "
+        "known (<packet>_Resume.docx) to First_Last_Resume.docx, as builds now name them, "
+        "with their kept versions, so review, undo and --essays-only keep working. A document "
+        "open in Word, or a name already taken, leaves that packet as it was.",
+    )
+    rn.add_argument(
+        "ids", type=int, nargs="*", metavar="id", help="job ids (default: every built packet)"
+    )
+    rn.add_argument("--db", help=DB_HELP)
+    _account_flag(rn)
+    rn.set_defaults(func=cmd_rename_documents)
 
     ad = sub.add_parser(
         "add",
@@ -2055,12 +2907,18 @@ def build_parser() -> argparse.ArgumentParser:
         "keys and comments stay; a file whose own values differ is left alone unless --force.",
     )
     where = fs.add_mutually_exclusive_group(required=True)
-    where.add_argument("--email", help="a ui account's sign-in email: use its own files")
+    where.add_argument(
+        "--account", "--email", dest="account", metavar="EMAIL",
+        help=ACCOUNT_HELP + " (--email is its older spelling)",
+    )  # fmt: skip
     where.add_argument("--survey", help="the survey's folder (the one holding answers.json)")
-    fs.add_argument("--prefs", help="prefs file to fill (default: the account's, else the usual)")
+    fs.add_argument(
+        "--prefs",
+        help="with --survey: prefs file to fill (default: JOB_PIPELINE_PREFS or prefs.yaml)",
+    )
     fs.add_argument(
         "--applicant",
-        help="applicant profile to fill (default: the account's, else JOB_PIPELINE_APPLICANT "
+        help="with --survey: applicant profile to fill (default: JOB_PIPELINE_APPLICANT "
         "or applicant.yaml)",
     )
     fs.add_argument("--force", action="store_true", help="replace values that differ")
@@ -2108,11 +2966,12 @@ def build_parser() -> argparse.ArgumentParser:
         "import-account",
         help="copy this setup's job database, packets and prefs into one ui account",
         description="Copy the job database (--db), the applications folder and the prefs file "
-        "into the `job-pipeline ui` account that signs in with EMAIL, so it starts with them. "
-        "Run it once, before that account has jobs or packets of its own; the originals are "
-        "left as they are.",
+        "into the `job-pipeline ui` account that signs in with EMAIL (or the service token "
+        "--token names), so it starts with them. Run it once, before that account has jobs or "
+        "packets of its own; the originals are left as they are.",
     )
-    ia.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
+    ia.add_argument("email", metavar="EMAIL", nargs="?", help="the account's sign-in email")
+    ia.add_argument("--token", metavar="NAME", help=TOKEN_ACCOUNT_HELP)
     ia.add_argument("--db", help=DB_HELP)
     ia.add_argument("--prefs", help=PREFS_HELP)
     ia.set_defaults(func=cmd_import_account)
@@ -2122,10 +2981,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="delete the files of a ui account that may no longer sign in",
         description="Delete the `job-pipeline ui` account that signed in with EMAIL: its whole "
         "folder, with its job database, prefs, survey answers and uploads, packets and run "
-        "logs. Run it after taking EMAIL out of ALLOWED_EMAILS. It asks you to type the email "
-        "again, and never removes OWNER_EMAIL's own account.",
+        "logs. Run it after taking EMAIL out of ALLOWED_EMAILS (or, with --token, the "
+        "service token out of ALLOWED_SERVICE_TOKENS). It asks you to type the email (or token "
+        "name) again, and never removes OWNER_EMAIL's own account.",
     )
-    ra.add_argument("email", metavar="EMAIL", help="the account's sign-in email")
+    ra.add_argument("email", metavar="EMAIL", nargs="?", help="the account's sign-in email")
+    ra.add_argument("--token", metavar="NAME", help=TOKEN_ACCOUNT_HELP)
     ra.add_argument("--yes", action="store_true", help="don't ask to confirm")
     ra.set_defaults(func=cmd_remove_account)
 
@@ -2134,6 +2995,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="list the ui's accounts: each one's email, job count and last activity",
     )
     ac.set_defaults(func=cmd_accounts)
+
+    us = sub.add_parser(
+        "users",
+        help="list the ui's own sign-ins, or make an invite or reset code for one email",
+        description="With AUTH_PROVIDER=app, `job-pipeline ui` has accounts of its own, kept "
+        "in users.db in the profiles folder. List them (the default), or make the code that "
+        "lets EMAIL create its account (invite) or set a new password (reset). Hand the code "
+        "over yourself: the server sends no email. The owner does the same from the Account "
+        "page.",
+    )
+    uss = us.add_subparsers(dest="users_cmd")
+    uss.add_parser("list", help="every account, its status and last sign-in, and open invites")
+    for name, text in (
+        ("invite", "make an invite code for EMAIL to create its account with"),
+        ("reset", "make a reset code for EMAIL's account to set a new password with"),
+    ):
+        one = uss.add_parser(name, help=text)
+        one.add_argument("email", metavar="EMAIL")
+    us.set_defaults(func=cmd_users, users_cmd="list")
 
     sk = sub.add_parser(
         "secret-key",
@@ -2149,10 +3029,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mo.set_defaults(func=cmd_models)
 
+    us = sub.add_parser(
+        "usage",
+        help="list each ui account's apply and scan runs and packets, and the failed ones",
+        description="Count each ui account's apply runs and the packets they built, its "
+        "revisions and its scans, today and over the last 7 and 30 days, from the usage ledger "
+        f"({AI_LEDGER_VAR}), then list the runs that failed and those with no end recorded. "
+        "The ledger keeps run entries about 31 days.",
+    )
+    us.set_defaults(func=cmd_usage)
+
     c = sub.add_parser("check", help="check every checklist company has a usable source")
     c.add_argument("--companies", default=_data_default(COMPANIES_VAR), help=COMPANIES_HELP)
     c.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     c.set_defaults(func=cmd_check)
+
+    cp = sub.add_parser(
+        "check-prompts",
+        help="check the bundled prompts match your prompt library's copies",
+        description="Compare each prompt shipped with job-pipeline with the same-named one in "
+        "your prompts folder: copies must match, and an adapted prompt's library file must be "
+        "unchanged since it was ported. Changes nothing.",
+    )
+    cp.add_argument(
+        "--prompts-dir",
+        help="your prompts folder (default: JOB_PIPELINE_PROMPTS_DIR, else PROMPTS_DIR)",
+    )
+    cp.add_argument("--diff", action="store_true", help="show how each differing copy differs")
+    cp.set_defaults(func=cmd_check_prompts)
     return p
 
 

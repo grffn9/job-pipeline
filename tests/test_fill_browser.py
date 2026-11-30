@@ -128,13 +128,12 @@ def run(url: str, plan: fill.Plan, tmp_path: Path, said: list[str]):
     person; skipped when no browser starts."""
     seen = {}
     try:
-        result = fill.run(
-            url,
-            plan,
+        [result] = fill.run(
+            [fill.Tab(url, plan)],
             profile_dir=tmp_path / "browser-profile",
             headless=True,
             say=said.append,
-            hand_over=lambda page, context: seen.update(page.evaluate(STATE)),
+            hand_over=lambda pages, context: seen.update(pages[0].evaluate(STATE)),
         )
     except fill.FillError as e:
         if "couldn't start a browser" in str(e):
@@ -235,13 +234,12 @@ def test_a_sign_in_or_code_page_is_handed_over_untouched(site, packet, tmp_path,
     url = site("gate.html", f"<!doctype html><title>Apply</title>{page}")
     plan = fill.Plan([fill.Step("first_name", "First name", "text", "Ada")])
     try:
-        result = fill.run(
-            url,
-            plan,
+        [result] = fill.run(
+            [fill.Tab(url, plan)],
             profile_dir=tmp_path / "p",
             headless=True,
             say=lambda _: None,
-            hand_over=lambda page, context: None,
+            hand_over=lambda pages, context: None,
         )
     except fill.FillError as e:
         pytest.skip(str(e))
@@ -264,17 +262,55 @@ def test_a_field_missing_from_the_page_is_reported_not_fatal(site, packet, tmp_p
     assert "Couldn't fill Middle name" in "\n".join(said)
 
 
+def test_several_forms_fill_in_their_own_tabs_of_one_browser(site, packet, tmp_path):
+    resume, letter = packet
+    blocked = site("blocked.html", FORM.replace("<form", CAPTCHA + "<form").replace("INJECT", ""))
+    clear = site("clear.html", FORM.replace("INJECT", ""))
+    plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)
+    said: list[str] = []
+    seen = []
+
+    def hand_over(pages, context):
+        seen.append([(p.url, p.evaluate(STATE)) for p in context.pages])
+
+    try:
+        results = fill.run(
+            [
+                fill.Tab(blocked, plan, heading="  ↗ #1 Acme: filling"),
+                fill.Tab(clear, plan, heading="  ↗ #2 Beta: filling", notes=("    Essays: x",)),
+            ],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=said.append,
+            hand_over=hand_over,
+        )
+    except fill.FillError as e:
+        pytest.skip(str(e))
+    first, second = results
+    assert "CAPTCHA" in first.stopped and first.filled == []  # stops only its own tab
+    assert second.stopped is None and len(second.filled) == 9
+    [tabs] = seen  # handed over once, after every tab was filled
+    assert [url for url, _ in tabs] == [blocked, clear]
+    assert tabs[0][1]["first_name"] == "" and tabs[1][1]["first_name"] == "Ada"
+    assert not any(state["submitted"] or state["submitClicked"] for _, state in tabs)
+    out = "\n".join(said)
+    assert out.index("#1 Acme: filling (tab 1 of 2)") < out.index("Stopped: the page shows")
+    assert out.index("Stopped: the page shows") < out.index("#2 Beta: filling (tab 2 of 2)")
+    assert out.index("    Essays: x") < out.index("Filled 9 of 9 fields")
+    assert out.count("Close the browser") == 1 and out.rstrip().endswith("done.")
+
+
 def test_a_form_that_does_not_load_is_handed_over(packet, tmp_path):
     resume, letter = packet
+    plan = fill.plan("greenhouse", FIELDS, ADA, resume, letter)
     said: list[str] = []
     try:
-        result = fill.run(
-            "http://127.0.0.1:9/nothing-here",
-            fill.plan("greenhouse", FIELDS, ADA, resume, letter),
+        [result] = fill.run(
+            [fill.Tab("http://127.0.0.1:9/nothing-here", plan)],
             profile_dir=tmp_path / "p",
             headless=True,
             say=said.append,
-            hand_over=lambda page, context: None,
+            hand_over=lambda pages, context: None,
         )
     except fill.FillError as e:
         pytest.skip(str(e))
@@ -282,3 +318,114 @@ def test_a_form_that_does_not_load_is_handed_over(packet, tmp_path):
     out = " ".join(said)
     assert "The form didn't load: " in out and "Nothing was filled" in out
     assert "Take it from here in the browser" in out
+
+
+# A location autocomplete as Lever and Ashby draw one: suggestions that contain the typed text
+# appear under the box, and a pick is what the form keeps. Beside it, a plain text question.
+PLACES = """<!doctype html>
+<html><head><title>Apply</title></head><body>
+<form onsubmit="window.submitted = true; return false;">
+  <label>Current location <input id="location" role="combobox" autocomplete="off"></label>
+  <input type="hidden" id="picked-location">
+  <div id="places" role="listbox" hidden></div>
+  <label>What is the address from which you plan on working?
+    <input id="question_5" type="text"></label>
+  <button type="submit">Submit</button>
+</form>
+<script>
+  const box = document.getElementById('location'), list = document.getElementById('places');
+  const known = ['South Burlington, VT, USA', 'Burlington, VT, USA', 'West Springfield, MA, USA'];
+  box.addEventListener('input', () => {
+    list.innerHTML = '';
+    const typed = box.value.toLowerCase();
+    for (const o of known.filter(o => typed && o.toLowerCase().includes(typed))) {
+      const d = document.createElement('div');
+      d.setAttribute('role', 'option');
+      d.textContent = o;
+      d.onclick = () => {
+        box.value = o;
+        document.getElementById('picked-location').value = o;
+        list.hidden = true;
+      };
+      list.appendChild(d);
+    }
+    list.hidden = !list.children.length;
+  });
+</script>
+</body></html>
+"""
+PLACE_FIELDS = [
+    Field("Current location", "short", True, "location"),
+    Field("What is the address from which you plan on working?", "short", True, "question_5"),
+]
+PLACE_STATE = """() => ({
+  location: document.getElementById('location').value,
+  picked: document.getElementById('picked-location').value,
+  address: document.getElementById('question_5').value,
+  submitted: !!window.submitted,
+})"""
+
+
+def run_places(site, packet, tmp_path, where: str):
+    resume, _ = packet
+    person = Applicant("Ada", "Lovelace", "ada@example.com", location=where)
+    plan = fill.plan("greenhouse", PLACE_FIELDS, person, resume, None)
+    said: list[str] = []
+    seen = {}
+    try:
+        [result] = fill.run(
+            [fill.Tab(site("places.html", PLACES), plan)],
+            profile_dir=tmp_path / "browser-profile",
+            headless=True,
+            say=said.append,
+            hand_over=lambda pages, context: seen.update(pages[0].evaluate(PLACE_STATE)),
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    return result, seen, "\n".join(said)
+
+
+def test_a_location_autocomplete_gets_the_first_suggestion_that_starts_with_it(
+    site, packet, tmp_path
+):
+    result, state, _ = run_places(site, packet, tmp_path, "Burlington, VT")
+    assert result.missing == []
+    assert state == {
+        "location": "Burlington, VT, USA",
+        "picked": "Burlington, VT, USA",  # not South Burlington, listed first
+        "address": "Burlington, VT",  # a plain text box keeps the typed text
+        "submitted": False,
+    }
+
+
+def test_a_location_autocomplete_with_no_suggestion_starting_with_it_is_left(
+    site, packet, tmp_path
+):
+    result, state, said = run_places(site, packet, tmp_path, "Springfield, MA")
+    assert [s.key for s in result.missing] == ["location"]
+    assert state["location"] == "" and state["picked"] == ""
+    assert state["address"] == "Springfield, MA"
+    assert "Couldn't fill Current location (location): fill it yourself" in said
+
+
+def test_hold_opens_the_page_on_the_profile_until_the_person_is_done(site, tmp_path):
+    """The browser the person clears a sign-in in (after --agent-fill stopped) shows the form
+    on the agent's profile, stays open until until returns, and is closed after it."""
+    url = site("signin.html", "<!doctype html><title>Sign in</title><p>Sign in to apply</p>")
+    profile = tmp_path / "browser-profile"
+    seen = []
+    try:
+        fill.hold(
+            url,
+            profile_dir=profile,
+            headless=True,
+            until=lambda page: seen.append((page.url, page.title())),
+        )
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert seen == [(url, "Sign in")]
+    assert profile.is_dir()

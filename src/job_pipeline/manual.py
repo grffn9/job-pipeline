@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import balance, benefits, comp, growth, llm, match, posting, stability
@@ -95,6 +95,17 @@ def draft(
         job.title = llm.one_line(listed.title) or job.title
         job.location = llm.one_line(listed.location) or job.location
     return _with_rules(job, text), note
+
+
+def rate_mission(job: Job, text: str, causes: str, backend: llm.Backend | llm.Chain | None) -> None:
+    """Score how well job fits the causes the person named (prefs mission) with
+    llm.rate_mission, judged from its posting text (or, without one, its company and title),
+    in place. No AI, no causes or a failed call leave mission 0 (no signal)."""
+    if backend is None or not causes.strip():
+        return
+    rated = replace(job, description=text or job.description)
+    llm.rate_mission([rated], causes, backend)
+    job.mission, job.mission_causes = rated.mission, rated.mission_causes
 
 
 def parse_links(text: str) -> list[str]:

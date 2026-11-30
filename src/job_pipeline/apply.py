@@ -37,12 +37,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from . import agent, agent_fill, forms, onboarding, pages, posting, prompts
+from . import agent, agent_fill, applicant, forms, onboarding, pages, posting, prompts
 from . import progress as progress_
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
 from .llm import SIGNED_OUT, LLMError
-from .prefs import Prefs
+from .prefs import Prefs, resolve_prefs_path
 
 # Where a title's qualifiers start: "Engineer, Applied AI", "Engineer (LLM)", "Engineer - NYC",
 # "Engineer / Scientist". A slash glued between words joins them instead ("AI/ML Engineer").
@@ -63,6 +63,37 @@ def packet_name(job_id: int, company: str, title: str, limit: int = 60) -> str:
     role = next((r for r in map(_camel, _QUALIFIER_RE.split(title)) if r), "Job")
     name = f"{job_id}_{_camel(company) or 'Company'}_{role}"
     return name[: max(limit, len(str(job_id)))].rstrip("_")
+
+
+_NAME_PART_RE = re.compile(r"[^A-Za-z0-9-]")
+
+
+def file_stem(person: str) -> str:
+    """The applicant's name as the start of a document's file name ("Jane Doe" -> "Jane_Doe"),
+    safe on every OS: accents folded to ASCII, each word kept to letters, digits and hyphens,
+    joined by "_". "" when the name has none."""
+    ascii_text = unicodedata.normalize("NFKD", person).encode("ascii", "ignore").decode()
+    return "_".join(w for w in (_NAME_PART_RE.sub("", w) for w in ascii_text.split()) if w)
+
+
+def applicant_name(root: Path, environ: Mapping[str, str] | None = None) -> str:
+    """The applicant's first and last name, to name their packet's documents after: from the
+    applicant profile (applicant.profile_path), else the setup survey's basics
+    (JOB_PIPELINE_ONBOARDING); "" when neither gives one."""
+    env = os.environ if environ is None else environ
+    try:
+        return applicant.load(applicant.profile_path(root, env)).full_name.strip()
+    except (applicant.ApplicantError, OSError, ValueError):
+        pass
+    folder = (env.get(SURVEY_VAR) or "").strip()
+    if not folder:
+        return ""
+    try:
+        basics = onboarding.Onboarding(Path(folder).expanduser()).answers().get("personal")
+    except (onboarding.OnboardingError, OSError, ValueError):
+        return ""
+    name = basics.get("name") if isinstance(basics, dict) else None
+    return " ".join(str(name or "").split())
 
 
 # Stored lists are ", "-joined; hand-entered workbook cells may use ";" or one item per line.
@@ -299,6 +330,18 @@ def placeholders(text: str) -> list[str]:
 
 
 _ANSWERS_SHAPE = {"answers": [{"number": 1, "answer": "..."}]}  # what parse_answers reads
+# How the locked-down shell takes commands (agent.SHELL_ALLOW). Live agents that chained
+# `cd x; ls; cat ...` were refused, read that as every command being blocked and saved nothing,
+# or tried to rm their own scripts to leave no files behind.
+_SHELL_RULES = (
+    "The shell runs one command per shell call, and only "
+    + ", ".join(f"`{c.split()[0]}`" for c in agent.SHELL_ALLOW[1:])
+    + " and that `uv run` form: no `cd`, `cat`, `echo` or `rm`, and no `;`, `&&`, `|`, "
+    "redirects or heredocs, which get the whole call refused. A refused command doesn't mean "
+    "the shell is blocked: run the plain command on its own. Read files with the Read tool and "
+    "write scripts with the Write tool. job-pipeline deletes .work/ once the build is done, so "
+    "leave your scripts there rather than deleting them."
+)
 
 
 def run_note(
@@ -315,6 +358,7 @@ def run_note(
     can_ask: bool = False,
     answered: Sequence[tuple[str, str]] | None = None,
     request: str | None = None,
+    found: str | None = None,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
@@ -329,7 +373,9 @@ def run_note(
     A headless run that can_ask saves the questions its prompt would ask in QUESTIONS_FILE
     instead of the document; the run after it gets the applicant's answers (answered: each
     question and its answer, or [] when they skipped them). `request` makes it a revision of
-    the saved document, as the applicant asks; only a revision edits answers.md ("answers")."""
+    the saved document, as the applicant asks; only a revision edits answers.md ("answers").
+    `found` (text, maybe "") makes it a document added to a built packet: the applicant found
+    the application form asks for it too, and `found` is what they noted it asks for."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
@@ -386,6 +432,17 @@ def run_note(
                     "it. Change only the drafts the request is about, and keep the headings, "
                     "help text and fences; job-pipeline counts each answer's length again."
                 )
+        elif found is not None:
+            points.append(
+                "This packet was built without this document: the applicant opened the "
+                f"application and found the application form asks for this {_KINDS[kind]} "
+                "too. Write it now"
+                + (
+                    ", following what they noted the form asks for (below)."
+                    if found.strip()
+                    else "."
+                )
+            )
         if kind == "resume" and standard_layout and pages is None and not request:
             points.append(
                 "No resume was uploaded to copy a style from: use a standard layout (the "
@@ -413,6 +470,7 @@ def run_note(
     points += [
         "Run Python as `uv run --no-project --with <package> python <script>`. Keep scripts and "
         "scratch files in .work/, and don't use git.",
+        _SHELL_RULES,
         "Don't export to PDF or count pages yourself"
         + (
             ": once you finish, job-pipeline renders the saved file to PDF and counts its pages, "
@@ -475,6 +533,12 @@ def run_note(
     note = "\n".join([heading, "", *(f"- {p}" for p in points)]) + "\n"
     if request:
         note += "\n### The applicant's request\n\n" + request.strip() + "\n"
+    if found and found.strip() and kind != "questions" and pages is None and not request:
+        note += (
+            "\n### What the application form asks for (from the applicant)\n\n"
+            + found.strip()
+            + "\n"
+        )
     if answered and not request and pages is None and not interactive:
         listed = []
         for i, (question, reply) in enumerate(answered, 1):
@@ -516,6 +580,49 @@ def parse_answers(text: str, count: int) -> list[str]:
         if isinstance(answer, str) and answer.strip() and number <= count:
             drafts.setdefault(number, answer.strip())
     return [drafts.get(n, "") for n in range(1, count + 1)]
+
+
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+_ANSWER_RE = re.compile(r"^## (\d+)\. ", re.M)
+
+
+def _last_answer(text: str) -> int:
+    """The number of answers.md's last question ("## 2. ..."); 0 when it has none."""
+    return max((int(n) for n in _ANSWER_RE.findall(text)), default=0)
+
+
+_QUESTION_RE = re.compile(r"^## \d+\. (.+)$", re.M)
+
+
+def answered_questions(text: str) -> list[str]:
+    """The questions answers.md answers, in order: each "## 1. ..." heading's question, on one
+    line. A heading inside a fenced draft is part of that draft, not a question."""
+    return [_line(q) for q in _QUESTION_RE.findall(_FENCE_RE.sub("", text))]
+
+
+_HELP_RE = re.compile(r"^help text:\s*", re.I)
+
+
+def essay_fields(text: str) -> list[forms.Field]:
+    """The essay questions an applicant pasted from an application form, as required long
+    answers: separated by blank lines, each block's first line is the question and the rest
+    its help text ("In 200 words or fewer."); with no blank line, each line is a question. A
+    line that starts "Help text:" (as answers.md and the review's form check write it) is
+    always help text for the question above it."""
+    text = _tidy(text).strip()
+    blocks = _BLANK_LINE_RE.split(text) if _BLANK_LINE_RE.search(text) else text.split("\n")
+    groups: list[list[str]] = []
+    for block in blocks:
+        lines = [line.strip() for line in block.split("\n") if line.strip()]
+        if lines and groups and _HELP_RE.match(lines[0]):
+            groups[-1] += lines
+        elif lines:
+            groups.append(lines)
+    fields = []
+    for label, *about in groups:
+        help_text = " ".join(_HELP_RE.sub("", line) for line in about)
+        fields.append(forms.Field(label, "long", True, f"added-{len(fields) + 1}", help_text))
+    return fields
 
 
 def parse_questions(text: str) -> list[str]:
@@ -710,6 +817,11 @@ def sources_line(resume_dir: Path, survey: onboarding.Onboarding | None) -> str:
 PROFILE_RESUME = "profile-resume"  # writes the resume from the survey's experiences
 
 
+def _prompt_label(prompt: prompts.Prompt) -> str:
+    """A prompt as notes.md lists it: its name and the file it came from."""
+    return f"{prompt.name} ({'bundled: ' if prompt.bundled else ''}{prompt.path})"
+
+
 def resume_prompt(prefs: Prefs, survey: onboarding.Onboarding | None) -> str:
     """The resume prompt a build runs: for a packet built from the setup survey, the one that
     writes from the profile's experiences and keeps the upload for style only, unless
@@ -758,14 +870,35 @@ class Options:
     progress: progress_.Progress | None = None
 
 
+# More paths a sandboxed agent's shell must not read, separated by os.pathsep (relative to the
+# project unless absolute): the ui sets it to the server's own private_roots for each run it
+# starts, whose JOB_PIPELINE_DB and the rest name the account's files instead.
+PRIVATE_VAR = "JOB_PIPELINE_PRIVATE"
+
+
+def database_files(db: Path) -> tuple[Path, ...]:
+    """A SQLite database and the journal SQLite writes beside it while it changes."""
+    return (db, db.with_name(db.name + "-journal"), db.with_name(db.name + "-wal"))
+
+
 def private_roots(root: Path, environ: Mapping[str, str] | None = None) -> tuple[Path, ...]:
     """What a sandboxed agent's shell must not read besides its own packet: the profiles
-    folder (every account's files), the applications folder and the project's .env."""
-    return (
+    folder (every account's files), the applications folder, the project's .env and the
+    server's own job database, runs folder, prefs and applicant files, resolved as the CLI
+    resolves them (JOB_PIPELINE_DB, _RUNS, _PREFS, _APPLICANT), plus any PRIVATE_VAR lists."""
+    env = os.environ if environ is None else environ
+    listed = (env.get(PRIVATE_VAR) or "").split(os.pathsep)
+    roots = (
         onboarding.profiles_folder(root, environ),
         applications_root(root, environ),
         root / ".env",
+        *database_files(_env_dir(root, "JOB_PIPELINE_DB", "jobs.db", environ)),
+        _env_dir(root, "JOB_PIPELINE_RUNS", "runs", environ),
+        resolve_prefs_path(None, env.get("JOB_PIPELINE_PREFS"), root)[0],
+        applicant.profile_path(root, environ),
+        *(root / Path(p.strip()).expanduser() for p in listed if p.strip()),
     )
+    return tuple(dict.fromkeys(roots))
 
 
 class Runner:
@@ -825,6 +958,23 @@ def _line(text: str) -> str:
 def _blank(placeholder: str) -> str:
     """A placeholder compared loosely: "[Start Date]" and "start date" are one blank."""
     return _line(placeholder.strip("[] ")).lower()
+
+
+def _merged(first: dict, then: dict) -> dict:
+    """Two runs' closing summaries for one document as one: each list keeps first's items,
+    then adds then's that aren't already in it (blanks compared as _blank, the rest as _line,
+    ignoring case)."""
+    merged = {}
+    for key in _SUMMARY_LISTS:
+        same = _blank if key == "placeholders" else lambda x: _line(x).lower()
+        items = list(first.get(key, []))
+        seen = {same(x) for x in items}
+        for x in then.get(key, []):
+            if same(x) not in seen:
+                seen.add(same(x))
+                items.append(x)
+        merged[key] = items
+    return merged
 
 
 def _last_line(text: str) -> str:
@@ -919,6 +1069,7 @@ def build(
     runner: Runner | None = None,
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
+    person: str = "",
 ) -> Outcome:
     """Build one job's packet in applications/<packet> and mark the job ready.
 
@@ -930,6 +1081,8 @@ def build(
 
     survey (see survey_source) gives the resume sources from the setup survey's uploads
     instead of resume_dir, and drafts the cover letter template once when it was skipped.
+    person (applicant_name) names the documents: "Jane_Doe_Resume.docx"; blank, they are
+    named after the packet folder as before.
     """
     job = _Job(
         db=db,
@@ -943,6 +1096,7 @@ def build(
         runner=runner or Runner(),
         today=today or date.today(),
         survey=survey,
+        person=person,
     )
     out = Outcome(job.id, "failed", job.name)
     try:
@@ -982,13 +1136,25 @@ def build(
 REVISABLE = {"resume": "resume", "letter": "cover letter", "answers": "essay answers"}
 
 
-def piece_file(packet: str, piece: str) -> str:
-    """The file in a packet folder named packet that holds piece (REVISABLE)."""
-    return {
-        "resume": f"{packet}_Resume.docx",
-        "letter": f"{packet}_Cover_Letter.docx",
-        "answers": ANSWERS,
-    }[piece]
+_PIECE_SUFFIX = {"resume": "_Resume.docx", "letter": "_Cover_Letter.docx"}
+
+
+def piece_file(folder: Path, piece: str, person: str = "") -> str:
+    """The file in a packet folder that holds piece (REVISABLE). A resume or letter the folder
+    already has keeps its name, so packets built before the applicant's name was known (named
+    "<packet>_Resume.docx") still read; a new one is "<First>_<Last>_Resume.docx" after person
+    (file_stem), else after the folder."""
+    if piece == "answers":
+        return ANSWERS
+    suffix = _PIECE_SUFFIX[piece]
+    found = sorted(
+        p.name
+        for p in folder.glob(f"*{suffix}")
+        if not p.name.startswith("~$") and p.is_file()  # never Word's lock file
+    )
+    if found:
+        return found[0]
+    return f"{file_stem(person) or folder.name}{suffix}"
 
 
 def _packet_folder(row: dict, applications: Path) -> Path | None:
@@ -1028,7 +1194,7 @@ def _versions(folder: Path) -> list[tuple[int, Path]]:
 def earlier_version(folder: Path, piece: str) -> Path | None:
     """The version of piece (REVISABLE) that its last revision in this packet folder replaced,
     which undo puts back; None when there is none."""
-    file = piece_file(folder.name, piece)
+    file = piece_file(folder, piece)
     found = [(n, p) for n, p in _versions(folder) if p.name == f"{n}-{file}"]
     return max(found)[1] if found else None
 
@@ -1073,12 +1239,13 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
         out.message = f"#{row['id']} has no packet to undo a change in"
         return out
     out.packet = folder.name
-    label, file = REVISABLE[piece], piece_file(folder.name, piece)
+    label = REVISABLE[piece]
     lock = folder / LOCK
     if why := _claim(lock):
         out.message = why
         return out
     try:
+        file = piece_file(folder, piece)  # once the lock is held: no rename moves it now
         earlier = earlier_version(folder, piece)
         if earlier is None:
             out.message = f"there's no earlier {label} to go back to"
@@ -1103,6 +1270,234 @@ def undo(row: dict, piece: str, *, applications: Path, today: date | None = None
     return out
 
 
+def _open_in_word(folder: Path, file: str) -> bool:
+    """Whether Word holds file open: it keeps a "~$" lock file beside it, named after the file
+    with up to its first two characters replaced."""
+    return any((folder / f"~${file[cut:]}").exists() for cut in range(3))
+
+
+def rename_documents(row: dict, *, applications: Path, person: str) -> Outcome:
+    """Name the resume and cover letter of a job's packet, built before the applicant's name
+    was known ("<packet>_Resume.docx"), after person ("Jane_Doe_Resume.docx", as a build now
+    names them) without running the agent: the versions revisions kept in REVISIONS, CHECKED's
+    entries and notes.md's mentions are renamed too, so undo and --essays-only keep working.
+    Outcome "renamed" (files: the new names), "unchanged" when they already have them, or
+    "failed" with why, the packet then as it was: a document open in Word or a name another
+    file already has; "skipped" with why while another run works on the packet."""
+    out = Outcome(row["id"], "failed")
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to rename documents in"
+        return out
+    out.packet = folder.name
+    stem = file_stem(person)
+    if not stem:
+        out.message = "there's no applicant name to name the documents after"
+        return out
+    names = [
+        (old, new)
+        for piece in ONE_PAGE_KINDS
+        if (old := piece_file(folder, piece)) != (new := f"{stem}{_PIECE_SUFFIX[piece]}")
+        and (folder / old).is_file()
+    ]
+    if not names:
+        out.status = "unchanged"
+        return out
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.status, out.message = "skipped", why
+        return out
+    try:
+        moves = _renames(folder, names)  # raises _Failed, with why, before anything moves
+        texts = _renamed_texts(folder, names)
+        done: list[tuple[Path, Path]] = []
+        try:
+            for source, target in moves:
+                try:
+                    os.replace(source, target)
+                except OSError as e:
+                    raise _Failed(f"couldn't rename {source.name} (is it open in Word?)") from e
+                done.append((source, target))
+            for path, (_, new) in texts.items():
+                path.write_bytes(new)
+        except (_Failed, OSError) as e:
+            for path, (old, _) in texts.items():
+                try:
+                    path.write_bytes(old)
+                except OSError:
+                    pass
+            for source, target in reversed(done):
+                try:
+                    os.replace(target, source)
+                except OSError:
+                    pass
+            if isinstance(e, _Failed):
+                raise
+            raise _Failed(f"couldn't update {e.filename or 'the packet'}: {e}") from e
+    except (_Failed, OSError) as e:  # OSError: the packet folder didn't read
+        out.message = str(e)
+        return out
+    finally:
+        lock.unlink(missing_ok=True)
+    out.status, out.files = "renamed", [new for _, new in names]
+    return out
+
+
+def _renames(folder: Path, names: list[tuple[str, str]]) -> list[tuple[Path, Path]]:
+    """Every (source, target) renaming names (old, new) in folder takes: the documents and the
+    versions REVISIONS keeps of them. Raises _Failed, with why, when a document is open in
+    Word or a target name is already taken."""
+    moves = []
+    for old, new in names:
+        if _open_in_word(folder, old):
+            raise _Failed(f"couldn't rename {old}: it's open in Word (close it and try again)")
+        moves.append((folder / old, folder / new))
+        moves += [
+            (p, p.with_name(f"{n}-{new}")) for n, p in _versions(folder) if p.name == f"{n}-{old}"
+        ]
+    for source, target in moves:
+        if target.exists() and not (source.exists() and os.path.samefile(source, target)):
+            where = target.relative_to(folder).as_posix()
+            raise _Failed(f"couldn't rename {source.name}: the packet already has a {where}")
+    return moves
+
+
+def _renamed_texts(folder: Path, names: list[tuple[str, str]]) -> dict[Path, tuple[bytes, bytes]]:
+    """CHECKED and notes.md as they are now and with the old names replaced by the new, for
+    those that mention one, as bytes so putting one back leaves it exactly as it was."""
+    texts = {}
+    for path in (folder / CHECKED, folder / NOTES):
+        try:
+            data = path.read_bytes()
+            text = data.decode("utf-8")
+        except (OSError, ValueError):  # none, or unreadable: nothing in it to rename
+            continue
+        if path.name == CHECKED:
+            new = _renamed_record(text, dict(names))
+        else:
+            new = text
+            for old, name in names:
+                new = new.replace(old, name)
+        if new != text:
+            texts[path] = (data, new.encode("utf-8"))
+    return texts
+
+
+def _renamed_record(text: str, names: dict[str, str]) -> str:
+    """CHECKED's text with each document entry's file renamed by names; as it was when it
+    doesn't read as a record."""
+    try:
+        record = json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    items = record.get("documents") if isinstance(record, dict) else None
+    changed = False
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("file"), str) and item["file"] in names:
+            item["file"], changed = names[item["file"]], True
+    return json.dumps(record, indent=2) + "\n" if changed else text
+
+
+# The Revisions lines add and remove write for a whole piece ("- 2026-11-21 added the cover
+# letter: ..."); "added 2 more questions to the essay answers" is not one.
+_ADDED_RE = re.compile(
+    r"^- \d{4}-\d{2}-\d{2} (added|removed) the (resume|cover letter|essay answers)(?::|$)", re.M
+)
+
+
+def was_added(folder: Path, piece: str) -> bool:
+    """Whether piece (REVISABLE) of this packet folder is one add wrote, from the review: the
+    last line notes.md's Revisions list has for it says it was added, not removed, and the
+    file is there. A rebuild starts a new notes.md, so what it writes never counts."""
+    if piece not in REVISABLE or not (folder / piece_file(folder, piece)).is_file():
+        return False
+    try:
+        notes = (folder / NOTES).read_text(encoding="utf-8")
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+        return False
+    _, found, revisions = notes.partition("\n## Revisions\n")
+    last = None
+    for m in _ADDED_RE.finditer(revisions if found else ""):
+        if m[2] == REVISABLE[piece]:
+            last = m[1]
+    return last == "added"
+
+
+def _drop_checked(folder: Path, piece: str) -> None:
+    """Take piece's entry out of the packet's CHECKED record, so --essays-only never reuses a
+    document that is gone."""
+    path = folder / CHECKED
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (ValueError, RecursionError):  # a damaged record: --essays-only ignores it anyway
+        return
+    items = found.get("documents") if isinstance(found, dict) else None
+    if not isinstance(items, list):
+        return
+    kept = [i for i in items if not (isinstance(i, dict) and i.get("kind") == piece)]
+    if len(kept) != len(items):
+        path.write_text(json.dumps({**found, "documents": kept}, indent=2) + "\n", "utf-8")
+
+
+def remove(row: dict, piece: str, *, applications: Path, today: date | None = None) -> Outcome:
+    """Delete one piece of a job's built packet that add wrote (was_added), from the page's
+    review, with the versions its revisions kept, and note the removal in notes.md; a piece
+    the build wrote is never removed. Outcome "removed", or "failed" with why (the packet is
+    then as it was)."""
+    out = Outcome(row["id"], "failed")
+    if piece not in REVISABLE:
+        out.message = "pick the resume, letter or answers to remove"
+        return out
+    label = REVISABLE[piece]
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to remove a {label} from"
+        return out
+    out.packet = folder.name
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.message = why
+        return out
+    try:
+        file = piece_file(folder, piece)  # once the lock is held: no rename moves it now
+        if not (folder / file).is_file():
+            out.message = f"the packet has no {label} to remove"
+            return out
+        if not was_added(folder, piece):
+            out.message = (
+                f"you can only remove a piece you added from the review: the {label} came "
+                "with the packet"
+            )
+            return out
+        try:
+            (folder / file).unlink()
+        except OSError:
+            out.message = f"couldn't remove the {label} (is {file} open in Word?)"
+            return out
+        for n, kept in _versions(folder):
+            if kept.name == f"{n}-{file}":
+                kept.unlink(missing_ok=True)
+        try:
+            (folder / REVISIONS).rmdir()  # once it holds no version, as a packet never revised
+        except OSError:
+            pass
+        try:
+            _drop_checked(folder, piece)
+        except OSError:
+            out.flags.append(f"couldn't take the {label} out of {CHECKED}")
+        day = (today or date.today()).isoformat()
+        try:
+            _add_revisions(folder, row, [f"- {day} removed the {label}"])
+        except OSError:
+            out.flags.append(f"couldn't note the removal in {NOTES}")
+    finally:
+        lock.unlink(missing_ok=True)
+    out.status, out.files = "removed", [file]
+    return out
+
+
 def revise(
     db: JobDB,
     row: dict,
@@ -1117,6 +1512,7 @@ def revise(
     runner: Runner | None = None,
     today: date | None = None,
     survey: onboarding.Onboarding | None = None,
+    person: str = "",
 ) -> Outcome:
     """Change one piece of a job's built packet (its resume, cover letter or essay answers) as
     the applicant asks in request, from the page's review. The packet keeps its status; its
@@ -1135,9 +1531,80 @@ def revise(
         out.message = f"#{row['id']} has no packet to revise: build it first"
         return out
     name = out.packet = folder.name
-    file = piece_file(name, piece)
-    if not (folder / file).is_file():
-        out.message = f"the packet has no {REVISABLE[piece]} to revise"
+    job = _Job(
+        db=db,
+        row=row,
+        name=name,
+        applications=applications,
+        prefs=prefs,
+        resume_dir=resume_dir,
+        prompts_dir=prompts_dir,
+        opts=opts,
+        runner=runner or Runner(),
+        today=today or date.today(),
+        survey=survey,
+        person=person,
+    )
+    lock = folder / LOCK
+    if why := _claim(lock):
+        out.message = why
+        return out
+    try:
+        file = piece_file(folder, piece, person)  # once the lock is held: no rename moves it now
+        if not (folder / file).is_file():
+            out.message = f"the packet has no {REVISABLE[piece]} to revise"
+            return out
+        out = job.revise(piece, file, request)
+    except (_Failed, OSError, prompts.PromptError, LLMError) as e:
+        out.message = str(e)
+    finally:
+        lock.unlink(missing_ok=True)
+    return out
+
+
+def add(
+    db: JobDB,
+    row: dict,
+    piece: str,
+    details: str,
+    *,
+    prefs: Prefs,
+    applications: Path,
+    resume_dir: Path,
+    prompts_dir: Path | None,
+    opts: Options,
+    runner: Runner | None = None,
+    today: date | None = None,
+    survey: onboarding.Onboarding | None = None,
+    person: str = "",
+) -> Outcome:
+    """Write a piece a job's built packet lacks (its resume, cover letter or essay answers)
+    because the applicant found the application form asks for it too, from the page's review.
+    details is what they noted the form asks for it (may be ""); for the essay answers, the
+    questions themselves (essay_fields), which a packet that has answers.md gets drafted after
+    the answers already there, left as they are. It is written and checked as a build writes
+    it, and the packet keeps its status. Outcome "added", or "failed" with why (the packet is
+    then as it was). person (applicant_name) names a new document, as a build names it."""
+    out = Outcome(row["id"], "failed")
+    details = (details or "").strip()
+    if piece not in REVISABLE:
+        out.message = "pick the resume, letter or answers to add"
+        return out
+    label = REVISABLE[piece]
+    folder = _packet_folder(row, applications)
+    if folder is None:
+        out.message = f"#{row['id']} has no packet to add a {label} to: build it first"
+        return out
+    name = out.packet = folder.name
+    essays = essay_fields(details) if piece == "answers" else []
+    if piece == "answers" and not essays:
+        out.message = "paste the essay questions the application form asks"
+        return out
+    if piece == "answers" and (rule := row.get("ai_rule")):
+        out.message = (
+            f'the posting has a rule on applicants using AI ("{rule}"), so job-pipeline '
+            "doesn't draft its essays"
+        )
         return out
     job = _Job(
         db=db,
@@ -1151,13 +1618,19 @@ def revise(
         runner=runner or Runner(),
         today=today or date.today(),
         survey=survey,
+        essays=essays,
+        person=person,
     )
     lock = folder / LOCK
     if why := _claim(lock):
         out.message = why
         return out
     try:
-        out = job.revise(piece, file, request)
+        file = piece_file(folder, piece, person)  # once the lock is held: no run writes it now
+        if (folder / file).exists() and piece != "answers":  # more questions: after the answers
+            out.message = f"the packet already has a {label}: ask the AI to change it instead"
+            return out
+        out = job.add(piece, file, details)
     except (_Failed, OSError, prompts.PromptError, LLMError) as e:
         out.message = str(e)
     finally:
@@ -1181,6 +1654,7 @@ class _Job:
     runner: Runner
     today: date
     survey: onboarding.Onboarding | None = None  # its uploads are the sources, not resume_dir
+    person: str = ""  # the applicant's name, which new documents are named after (piece_file)
     letter_template: str | None = None  # the applicant's letter template in the packet
     standard_layout: bool = False  # the survey's resume upload was skipped: none to copy
     flags: list[str] = field(default_factory=list)
@@ -1191,8 +1665,10 @@ class _Job:
     essays: list[forms.Field] = field(default_factory=list)  # the form's required essays
     rule: str | None = None  # the posting's rule on applicants using AI, built with --force
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
+    first: int = 1  # the number answers.md gives the first of essays (more questions: after)
     checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
+    found: str | None = None  # adding a document the form also asks for: what it asks (add)
 
     @property
     def id(self) -> int:
@@ -1282,8 +1758,8 @@ class _Job:
             self.moved.append((p, old / p.name))
 
     def run(self, entry: dict | None) -> Outcome:
-        resume = f"{self.name}_Resume.docx"
-        letter = f"{self.name}_Cover_Letter.docx"
+        resume = piece_file(self.folder, "resume", self.person)
+        letter = piece_file(self.folder, "letter", self.person)
         only = self.opts.essays_only
         record = self._read_checked() if only else {}
         if only:  # before the posting is read: without a checked resume there is nothing to do
@@ -1291,12 +1767,7 @@ class _Job:
         self._step("Reading the posting")
         p = posting.read(self.row, entry)
         if p.fields is None and self.opts.agent_fill:
-            b = posting.board(self.row, entry)
-            url = (
-                b.source.apply_page(b.params, b.job.job_id)
-                if b and b.source.apply_page
-                else self.row.get("url") or ""
-            )
+            url = posting.apply_url(self.row, entry)
             if url:
                 read_log = self.folder / ".work" / "agent_read"
                 fields, page_text, blocker = agent_fill.read_form(
@@ -1606,10 +2077,11 @@ class _Job:
         if entry.get("page_check"):
             self._checked_page(entry["page_check"], entry.get("page_flag"))
 
-    def _draft_answers(self, resume: str) -> None:
+    def _draft_answers(self, resume: str | None, kept: str | None = None) -> None:
         """Run the packet's letter prompt in questions mode on the form's essays (for a survey
         packet, the profile one, drawing on its experiences), then write answers.md from the
-        drafts it saved, with each one's length against its limit."""
+        drafts it saved, with each one's length against its limit; after kept, the answers.md
+        there was before, when more questions are added to it."""
         path = self.folder / ANSWERS_FILE
         path.unlink(missing_ok=True)  # a failed run's, which must not pass for this run's
         self._step(_STEPS["questions"])
@@ -1620,7 +2092,11 @@ class _Job:
             self.drafts = parse_answers(path.read_text(encoding="utf-8-sig"), len(self.essays))
         except (OSError, ValueError) as e:  # UnicodeDecodeError is a ValueError
             raise _Failed(f"the agent's answers in {ANSWERS_FILE} aren't readable: {e}") from None
-        (self.folder / ANSWERS).write_text(self._answers_text(), encoding="utf-8")
+        if kept is None:
+            text = self._answers_text()
+        else:
+            text = kept.rstrip() + "\n\n" + "\n".join(self._answer_lines()).rstrip() + "\n"
+        (self.folder / ANSWERS).write_text(text, encoding="utf-8")
 
     def _answers_text(self) -> str:
         """answers.md: each question with its help text, its draft ready to copy, and the
@@ -1633,7 +2109,13 @@ class _Job:
             "each [placeholder] and keep to the limit, then paste each answer into the form.",
             "",
         ]
-        for i, (f, draft) in enumerate(zip(self.essays, self.drafts or [], strict=True), 1):
+        return "\n".join(lines + self._answer_lines()).rstrip() + "\n"
+
+    def _answer_lines(self) -> list[str]:
+        """answers.md's lines for each essay, numbered from self.first."""
+        lines: list[str] = []
+        pairs = zip(self.essays, self.drafts or [], strict=True)
+        for i, (f, draft) in enumerate(pairs, self.first):
             lines += [f"## {i}. {_line(f.label)}", ""]
             if about := _line(f.description):
                 lines += [f"Help text: {about}", ""]
@@ -1645,7 +2127,7 @@ class _Job:
                 fence += "`"
             length, _ = answer_length(draft, forms.answer_limit(f))
             lines += [f"{fence}text", draft, fence, "", f"Length: {length}", ""]
-        return "\n".join(lines).rstrip() + "\n"
+        return lines
 
     def _run(
         self,
@@ -1665,7 +2147,10 @@ class _Job:
         The agent gets "\\n" line endings on every OS, in either mode, whatever the prompt
         file was saved with."""
         found = prompts.find(prompt_name, self.prompts_dir)
-        self.used.append(f"{found.name} ({'bundled: ' if found.bundled else ''}{found.path})")
+        # with the prompts it uses (resume-bullets, for both resume prompts) after it, since the
+        # agent is locked down and can't fetch them from the prompt library itself
+        composed, drawn_on = prompts.compose(found, {"name": self.name}, self.prompts_dir)
+        self.used.append(" + ".join(_prompt_label(p) for p in (found, *drawn_on)))
         note = run_note(
             kind,
             output=output,
@@ -1679,8 +2164,9 @@ class _Job:
             can_ask=can_ask,
             answered=answered,
             request=request,
+            found=self.found,
         )
-        text = _LINE_END_RE.sub("\n", prompts.render(found, {"name": self.name}) + "\n\n" + note)
+        text = _LINE_END_RE.sub("\n", composed + "\n\n" + note)
         work = self.folder / WORK
         start = time.time()
         if self.opts.interactive:
@@ -1740,7 +2226,12 @@ class _Job:
         if not questions:
             return start
         self.replies.pop()  # the round that asked: the answered run's reply replaces it
-        answers = progress.ask(self.id, kind, questions)
+        try:
+            answers = progress.ask(self.id, kind, questions)
+        except progress_.ServerGone:
+            raise _Failed(
+                "the ui server stopped while this run waited to go on, so the build ended"
+            ) from None
         if answers is None:
             verb = "were" if kind == "questions" else "was"
             self.flags.append(
@@ -1770,7 +2261,7 @@ class _Job:
             prompt = resume_prompt(self.prefs, self.survey)
         else:  # the letter, or the essay answers drafted with its prompt in questions mode
             prompt = letter_prompt(self.prefs, self.survey)
-        resume = f"{self.name}_Resume.docx"
+        resume = piece_file(self.folder, "resume", self.person)
         sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
         try:
             self._copy_resume()
@@ -1800,6 +2291,77 @@ class _Job:
             self._clean_up()
         return Outcome(self.id, "revised", self.name, flags=self.flags, files=[file])
 
+    def add(self, piece: str, file: str, details: str) -> Outcome:
+        """Write file, the piece the packet lacks, as a build writes it (the essay answers
+        from self.essays), check it the same way and note it in notes.md's Revisions list. An
+        add that fails leaves the packet as it was."""
+        resume = piece_file(self.folder, "resume", self.person)
+        sent = resume if piece != "resume" and (self.folder / resume).is_file() else None
+        record = self.folder / CHECKED
+        try:
+            kept = record.read_bytes()
+        except OSError:
+            kept = None
+        path = self.folder / file
+        more = piece == "answers" and path.is_file()  # more questions, after those there
+        before = self.folder / WORK / f"before-{file}"
+        saved = False  # whether before holds the answers.md there was, to put back on a failure
+        try:
+            if more:
+                before.parent.mkdir(exist_ok=True)
+                shutil.copyfile(path, before)
+                saved = True
+            self._copy_resume()
+            if piece == "answers":
+                answered = None
+                if more:
+                    try:
+                        answered = path.read_text(encoding="utf-8")
+                    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+                        raise _Failed(f"couldn't read the {file} already there") from None
+                    self.first = _last_answer(answered) + 1
+                self._draft_answers(sent, answered)
+                docs = [("questions", ANSWERS, "\n\n".join(self.drafts or []))]
+                what = f"{len(self.essays)} question{'s' if len(self.essays) > 1 else ''}"
+            else:
+                self.found = details
+                # the documents the last build checked stay in the record, with this one added
+                self.checked = [e for k, e in self._read_checked().items() if k != piece]
+                prompt = resume_prompt if piece == "resume" else letter_prompt
+                self._make(piece, prompt(self.prefs, self.survey), file, resume=sent)
+                docs = [(piece, file, self._final_text(file))]
+                what = _line(details)
+            self._review(docs)
+            if more:
+                lines = [f"- {self.today.isoformat()} added {what.replace(' ', ' more ', 1)} "
+                         "to the essay answers"]  # fmt: skip
+            else:
+                lines = [f"- {self.today.isoformat()} added the {REVISABLE[piece]}"]
+                lines[0] += f": {what}" if what else ""
+            _add_revisions(self.folder, self.row, lines + [f"  - {f}" for f in self.flags])
+            if more:  # Undo last change takes the new questions back off
+                _keep_version(self.folder, file, before)
+        except BaseException:
+            if saved:
+                try:
+                    os.replace(before, path)
+                except OSError:
+                    pass  # the failed add's file stays; the message says what failed
+            elif not more:
+                path.unlink(missing_ok=True)
+            try:
+                if kept is None:
+                    record.unlink(missing_ok=True)
+                else:
+                    record.write_bytes(kept)
+            except OSError:
+                pass  # the record of what the last build checked is only for --essays-only
+            raise
+        finally:
+            self._clean_up()
+        drafted = sum(1 for d in self.drafts or [] if d)
+        return Outcome(self.id, "added", self.name, flags=self.flags, files=[file], drafted=drafted)
+
     def _note_revision(self, piece: str, request: str) -> None:
         """Add the revision, and what it flagged, to notes.md's Revisions list."""
         lines = [f"- {self.today.isoformat()} {piece}: {_line(request)}"]
@@ -1820,7 +2382,10 @@ class _Job:
         """Flag what the person must check: blanks left in each document (found in it or
         reported by the agent), the questions the agent would have asked, posting requirements
         it says the documents don't cover, and the form's essays."""
-        said = {kind: parse_summary(reply) for kind, reply in self.replies if reply is not None}
+        said: dict[str, dict] = {}
+        for kind, reply in self.replies:  # a fitting run's summary adds to its build run's
+            if reply is not None:
+                said[kind] = _merged(said.get(kind, {}), parse_summary(reply))
         flag = self.flags.append
         for kind, file, text in docs:
             found = placeholders(text)
@@ -1847,7 +2412,7 @@ class _Job:
             f"the form has {n} required essay {questions}: drafts in {ANSWERS} to review before "
             "you paste them in (see below)"
         )
-        for i, (f, draft) in enumerate(zip(self.essays, self.drafts, strict=True), 1):
+        for i, (f, draft) in enumerate(zip(self.essays, self.drafts, strict=True), self.first):
             if not draft:
                 flag(f"{ANSWERS} has no draft for question {i}: write it yourself")
                 continue
@@ -2012,14 +2577,20 @@ def is_web_link(link: str) -> bool:
         return False
 
 
+def browser_link(url: str | None) -> tuple[str, str]:
+    """A job's stored link sorted for the browser: (the web link it may open, the link left out
+    for not being one). Either or both are "", both stripped of surrounding space."""
+    url = (url or "").strip()
+    return (url, "") if is_web_link(url) else ("", url)
+
+
 def open_packet(url: str, folder: Path) -> str:
     """Open the job's apply page in the browser and its packet folder in the file manager,
     without waiting for either. Only a web link reaches the browser: on Windows it opens with
     os.startfile, which would run a stored path or file: link to a program. Returns the link
     it skipped for not being one ("" when there was none to skip)."""
-    url = (url or "").strip()
-    skipped = "" if not url or is_web_link(url) else url
-    if url and not skipped:
+    url, skipped = browser_link(url)
+    if url:
         webbrowser.open(url)
     _reveal(folder)
     return skipped

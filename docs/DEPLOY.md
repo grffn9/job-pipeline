@@ -14,7 +14,9 @@ the untracked `.env` file.
    session duration. Copy the application's AUD tag into `CF_ACCESS_AUD`.
 6. If automation calls the UI, create a service token and a Service Auth policy. Put its
    common name in `ALLOWED_SERVICE_TOKENS`. The client supplies the Access client ID and secret;
-   Access returns the same JWT the app verifies.
+   Access returns the same JWT the app verifies. The token gets an account of its own, named by
+   that common name: `import-account --token NAME` copies existing files into it, and once the
+   name is out of `ALLOWED_SERVICE_TOKENS`, `remove-account --token NAME` deletes it (see below).
 
 `.env.example` is set up for running on your own computer, so the server's `.env` needs these
 instead (`docker-compose.yml` sets `APP_ENV=production` and `APP_HOST` itself, so a leftover
@@ -84,10 +86,21 @@ every account is the same, yours included.
 
 The company sources and checklist every account's scans share live on the volume too, at
 `/data/sources.yaml` and `/data/companies.md` (`JOB_PIPELINE_SOURCES`, `JOB_PIPELINE_COMPANIES`).
-On first start each is copied from the repo's own file in the image; after that the volume's
-copy is kept as it is, so the job boards the Setup survey finds (each marked `# Found in Setup`)
-survive rebuilds. A rebuild never merges new repo entries into it. To bring the found boards back
-into the repo, copy the files out and commit what you want to keep:
+On first start each is copied from the repo's own file in the image. After that the volume's
+copy is never replaced, so the job boards the Setup survey finds (each marked `# Found in Setup`)
+survive rebuilds; instead, every start merges in what the repo added since:
+
+- A company the repo's `sources.yaml` maps and the volume's copy lacks is appended to it, with
+  the comment above it in the repo. The copy's own comments and entries stay as they are.
+- A company both files map differently keeps the volume's mapping, and the start log names it
+  (`Kept /data/sources.yaml's own mapping for ...`). To take the repo's mapping, delete that
+  company's entry from the volume's copy and restart `app`.
+- A company the repo's `companies.md` lists and the volume's checklist lacks is added unticked
+  under the same heading (so the next scan picks it up). Existing items and their ticks are
+  left alone.
+
+Names are compared ignoring case. Entries the repo deletes are not removed from the volume. To
+bring the found boards back into the repo, copy the files out and commit what you want to keep:
 
 ```sh
 docker compose cp app:/data/sources.yaml sources.yaml
@@ -95,9 +108,8 @@ docker compose cp app:/data/companies.md companies.md
 git diff
 ```
 
-To take the repo's newer files instead, copy them in the other way (`docker compose cp
-sources.yaml app:/data/sources.yaml`), or delete the volume's copy and restart `app` to seed it
-again.
+To replace a volume copy with the repo's file outright (dropping the boards Setup found), delete
+the volume's copy and restart `app` to seed it again.
 
 To change membership, update both the Access policy and `ALLOWED_EMAILS`, then restart `app`.
 
@@ -113,24 +125,70 @@ docker compose exec app job-pipeline remove-account them@example.com
 
 It lists what the folder holds and asks you to type the email again (`--yes` skips that). It
 refuses an email that is still in `ALLOWED_EMAILS`, and never removes `OWNER_EMAIL`'s own account;
-without `OWNER_EMAIL` it removes nothing.
+without `OWNER_EMAIL` it removes nothing. A service token's account is named by its common name
+instead: `remove-account --token NAME` (and `import-account --token NAME`) take it exactly as
+Access gives it, case and all, and removing one is refused while `ALLOWED_SERVICE_TOKENS` still
+lists it.
 
-`AI_ALLOWED_EMAILS` says who may use the server's claude or copilot login for Apply, scan's
-classifier and the survey's drafts: comma-separated emails, or `*` for everyone signed in, which
-is the compose file's default. Everyone's AI use then counts against that one login's plan. To
-limit it, set a list in `.env`; anyone not on it scans with the regex prefilter only and can't
-start Apply. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
+Every account brings its own AI. Your server's claude or copilot login is used for Apply,
+scan's classifier and the survey's drafts only by `OWNER_EMAIL`, unless you set
+`AI_ALLOWED_EMAILS` in `.env` (comma-separated emails, or `*` for everyone signed in, which then
+spends your plan for all of them). Anyone else scans with the regex prefilter only and can't
+start Apply until they connect their own AI. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
 once across every account; the rest wait, queued (a build waiting for its questions' answers
 gives its slot back meanwhile). `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
-account's application packets per day (unset: no cap). Every run's start, end, account and exit
-code are appended to `/data/runs/ai-usage.jsonl`.
+account's application packets per day (unset: no cap; `10,friend@example.com=3` gives one account
+a cap of its own). Every run's start, end, account and exit code are appended to
+`/data/runs/ai-usage.jsonl`, kept about 31 days; `docker compose exec app job-pipeline usage`
+lists each account's runs and packets and the runs that failed.
 
-To let those people bring their own AI instead, put a secret in `.env` as
-`JOB_PIPELINE_SECRET_KEY` (print one with `docker compose run --rm app job-pipeline secret-key`)
-and restart `app`. Each account can then save its own Anthropic API key in its Profile tab; its
-Apply, scans and drafts use that key alone, billed to the person, never your login or keys. The
-keys are stored encrypted with the secret under `/data/profiles/`; keep the secret out of
-backups of the volume, and know that changing it makes every account save its key again.
+To let them connect it, put a secret in `.env` as `JOB_PIPELINE_SECRET_KEY` (print one with
+`docker compose run --rm app job-pipeline secret-key`) and restart `app`. Each account can then
+connect Anthropic, OpenAI or Gemini with an API key, or OpenRouter by signing in, in its Profile
+tab; its Apply, scans and drafts use only that AI, billed to the person, never your login or
+keys. OpenRouter's sign-in comes back to `https://$APP_HOSTNAME/?ai_connect=openrouter`, through
+Access like every other page load, so it needs no Access exemption. The keys are stored
+encrypted with the secret under `/data/profiles/`; keep the secret out of backups of the volume,
+and know that changing it makes every account connect its AI again.
+
+Two plans connect by their own sign-ins, as their providers allow:
+
+- **Claude Pro or Max** runs the image's unmodified Claude Code in each account's own folder under
+  `/data/profiles/`, signed in by the person through Claude Code's own `claude auth login`.
+  Hosting Claude Code for others this way requires accepting Anthropic's Commercial Terms; see
+  [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
+- **GitHub Copilot** needs a GitHub App of yours: create one at github.com/settings/apps/new with
+  the account permission Copilot Requests (read-only), Enable Device Flow ticked and no webhook,
+  then put its client ID in `.env` as `GITHUB_APP_CLIENT_ID` (and its client secret as
+  `GITHUB_APP_CLIENT_SECRET` if its user tokens expire, so they can be refreshed). The image
+  installs GitHub's `copilot` CLI, which those accounts' runs use. Without an app, people can
+  paste a fine-grained token with the Copilot Requests permission instead.
+
+A server from before this change that set `AI_ALLOWED_EMAILS=*` in `.env` still lends your AI to
+everyone: remove that line to make them bring their own.
+
+### Checking bring-your-own AI
+
+`tests/test_live_providers.py` makes the real provider requests: each key check refuses a
+made-up key, OpenRouter refuses a made-up sign-in code and lists every model id and web search
+price used here, and the endpoints Claude Code and the decision models call exist. Give it real
+keys as `LIVE_ANTHROPIC_API_KEY`, `LIVE_OPENAI_API_KEY`, `LIVE_GEMINI_API_KEY` and
+`LIVE_OPENROUTER_API_KEY` to check that each is accepted, and with the OpenRouter one that a
+classification and a web company suggestion run on OpenRouter alone (a few cents):
+
+```sh
+JOB_PIPELINE_LIVE_PROVIDERS=1 uv run python -m pytest tests/test_live_providers.py -v
+```
+
+The rest needs a person and a test account, on the hosted server and on one with its own
+sign-in:
+
+1. On an account with no AI, **Connect with OpenRouter**, sign in at OpenRouter and allow the
+   key: the Profile should come back showing OpenRouter connected.
+2. On that account (OpenRouter alone), **Apply** to one job: the packet should build. If Claude
+   Code says a model doesn't exist, fix `accounts.OPENROUTER_AGENT_MODELS`.
+3. Revoke the key at openrouter.ai/settings/keys, then paste it under OpenRouter: it should be
+   refused, naming OpenRouter.
 
 If the server already has jobs from before accounts (`/data/jobs.db`, `/data/applications`),
 copy them into your account once, before it has jobs of its own:
@@ -154,4 +212,38 @@ restart `cloudflared`.
 
 Check the lock-down with a private browser (it should show Access sign-in), an unlisted email
 (it should be refused), and `curl` to the host public IP on port 8737 (it should fail). A direct
-container request with no JWT or a forged JWT gets HTTP 403. There are no exempt routes.
+container request with no JWT or a forged JWT gets HTTP 403. There are no exempt routes
+(with `AUTH_PROVIDER=app` there are; see the last section).
+
+## Signing in with the app's own accounts instead
+
+Instead of Cloudflare Access's invited emails and one-time PINs, the page can have accounts of
+its own (`AUTH_PROVIDER=app`; see the README's Signing in section): it then opens on its own
+sign-in screen, people create an account with an email and a password (with an invite code you
+give them, unless `SIGN_UP=open`), and you manage them on the Account page's People section or
+with `job-pipeline users`. The tunnel stays as it is; only who checks the sign-in changes.
+
+1. In `.env`, set `AUTH_PROVIDER=app` and `OWNER_EMAIL` (your own email). `CF_ACCESS_*` and
+   `ALLOWED_EMAILS` are then not read. Leave `SIGN_UP` unset (invite codes only) unless anyone
+   who can reach the hostname may create an account; with `AI_ALLOWED_EMAILS=*` (the compose
+   default) those accounts would all use the server's AI, so set a list there first.
+2. In Cloudflare Zero Trust, change the Access application's policy to **Bypass** for everyone
+   (or delete the application), so Access no longer asks for a PIN in front of the page's own
+   sign-in screen. The page ignores Access assertions in this mode.
+3. Restart `app` and read its log: `docker compose logs app` prints a one-time link,
+   `Owner setup: create you@example.com's account at .../signin#invite=...`. Open it on the
+   public hostname, not the container's address, and create your account. Until you do, every
+   restart prints a new link and the old one stops working.
+4. Invite each person from **Account → People → Make an invite code** and send them the link
+   yourself; the server sends no email. **Reset password** makes a code for someone who forgot
+   theirs; if you forget your own, `docker compose exec app job-pipeline users reset
+   you@example.com` prints one.
+
+The accounts are kept in `/data/profiles/users.db` on the volume (salted scrypt password hashes;
+sessions and codes as hashes only), which the Apply agent's sandbox can't read. On the public
+hostname the session cookie is `Secure`, `HttpOnly` and `SameSite=Strict`. In this mode the
+sign-in page, `/signin.js`, `/app.css`, `/api/auth/options` and the sign-in, sign-up and
+reset actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`); every other
+route needs one, and a request with none gets 401 (a page is sent to `/signin`). To go back to
+Access, set `AUTH_PROVIDER=cloudflare`, restore the Access policy and restart: the accounts' files
+are untouched either way.

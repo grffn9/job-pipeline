@@ -90,9 +90,55 @@ body {
   background: var(--panel);
 }
 
-.auth-card h1 { margin: 0; }
-.auth-card label { display: grid; gap: 5px; font-weight: 600; }
-.auth-card input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+.auth-card h1 { margin: 0; font-size: 22px; }
+.auth-card .brand { margin: 0; color: var(--accent); }
+.auth-card > p { margin: 0; }
+
+/* The sign-in page's and Account page's forms (signin.html, account.html). */
+.auth-form { display: grid; gap: 10px; }
+.auth-form label { display: grid; gap: 5px; font-weight: 600; }
+.auth-form label .muted { font-weight: 400; }
+.auth-form p { margin: 0; }
+.auth-form input,
+.invite-form input {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px;
+}
+.auth-form button[type="submit"] { padding: 8px 12px; }
+.auth-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.auth-switch p { margin: 4px 0; }
+.auth-switch a, .account-back { color: var(--accent); }
+
+.account-page { width: min(100%, 760px); margin: 0 auto; padding: 24px 16px 48px; display: grid; gap: 20px; }
+.account-section { padding: 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.account-section h1, .account-section h2 { margin: 0 0 8px; }
+.account-section .auth-form { max-width: 360px; }
+.top a.brand { color: inherit; text-decoration: none; }
+.top .account-back { margin-left: auto; }
+.invite-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+.invite-form label { font-weight: 600; width: 100%; }
+.invite-form input { flex: 1 1 240px; }
+.code-box { margin: 8px 0 12px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-soft); }
+.code-box p { margin: 4px 0; }
+.code-box code { user-select: all; word-break: break-all; }
+table.people { width: 100%; border-collapse: collapse; margin-top: 8px; }
+table.people th, table.people td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+table.people th { color: var(--head-fg); font-weight: 600; }
+.people-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+button.danger { color: var(--danger); }
+button.danger:hover:not(:disabled) { border-color: var(--danger); }
+.invites { padding-left: 18px; }
+.invites li { margin: 4px 0; }
 
 body {
   display: flex;
@@ -377,6 +423,14 @@ a.button.primary {
   flex: none;
 }
 
+/* In an open dialog (app.js showError) it floats over the top without moving the dialog's content. */
+dialog > .banner {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  border-radius: 12px 12px 0 0;
+}
+
 .banner button {
   margin-left: auto;
   border: 0;
@@ -538,6 +592,14 @@ main {
   user-select: text;
 }
 
+.cell-reset {
+  flex: none;
+  margin: 0 8px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .grid-wrap {
   flex: 1;
   min-height: 0;
@@ -687,8 +749,9 @@ main {
 
 .sticky-2 {
   left: 76px;
-  width: 236px; /* a run's step ("Writing your cover letter…"), or Apply, Review and Mark applied */
-  min-width: 236px;
+  /* a run's step ("Writing your cover letter…"), or Apply, Review and Mark applied; then Remove */
+  width: 264px;
+  min-width: 264px;
   box-shadow: 2px 0 0 var(--line);
 }
 
@@ -714,6 +777,37 @@ main {
 /* Moving rows: drag a row by its number (app.js wireDrag). */
 .grid tbody td.rownum[draggable] {
   cursor: grab;
+}
+
+/* Touch-friendly row move buttons (app.js rowMoveButtons): HTML5 drag needs a mouse and
+   Alt+↑/↓ needs a keyboard, so a phone or tablet has neither; shown only on a coarse pointer,
+   never cluttering a mouse or trackpad. */
+.grid td.rownum .row-move {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .grid td.rownum {
+    padding: 2px;
+  }
+
+  .grid td.rownum .rownum-n {
+    display: none;
+  }
+
+  .grid td.rownum .row-move {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .grid td.rownum .row-move button {
+    width: 100%;
+    height: 18px;
+    padding: 0;
+    line-height: 1;
+    font-size: 10px;
+  }
 }
 
 .grid tbody tr.dragging td {
@@ -795,6 +889,22 @@ main {
   white-space: nowrap;
 }
 
+/* Remove: quiet and last, so it is never mistaken for the row's call to action. */
+.grid td.actions button.remove-job {
+  margin-left: auto;
+  padding: 1px 7px;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+.grid td.actions button.remove-job:hover,
+.grid td.actions button.remove-job:focus-visible {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
 /* A run that stopped for your answers: the row's one call to action. */
 .grid td.actions button.answer {
   background: var(--s-ready-bg);
@@ -819,6 +929,27 @@ main {
 /* Cells you track or correct: double-click or Enter edits them in place. */
 .grid td.editable {
   cursor: text;
+}
+
+/* Cells corrected by hand: a small top-right marker (scans leave them alone until reset). */
+.grid td.corrected {
+  position: relative;
+}
+
+.grid td.corrected::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 0;
+  height: 0;
+  border-top: 6px solid var(--accent);
+  border-left: 6px solid transparent;
+  pointer-events: none;
+}
+
+.grid td.corrected:has(.cell-edit, .cell-select, .multi-edit)::after {
+  display: none;
 }
 
 .grid td .cell-edit {
@@ -929,6 +1060,20 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
+.scan-summary {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.scan-summary p,
+.scan-summary ul {
+  margin: 0;
+}
+
+.scan-summary ul {
+  padding-left: 1.25em;
+}
+
 .companies-grid tr.heads th {
   top: 0; /* no letters row above it, as the Jobs table has */
 }
@@ -998,6 +1143,20 @@ main {
   z-index: 50;
 }
 
+/* A removal's Undo, on the toast's dark background. */
+.toast .toast-action {
+  margin-left: 12px;
+  padding: 2px 10px;
+  color: var(--bg);
+  background: transparent;
+  border: 1px solid var(--bg);
+  font-weight: 600;
+}
+
+.toast .toast-action[hidden] {
+  display: none;
+}
+
 dialog {
   width: min(520px, calc(100vw - 32px));
   color: var(--fg);
@@ -1035,6 +1194,39 @@ dialog::backdrop {
   font-weight: 400;
 }
 
+/* --- Apply and Rebuild: the jobs and this run's options --- */
+
+.apply-form {
+  display: grid;
+  gap: 12px;
+  padding: 22px;
+}
+
+.apply-form h2,
+.apply-form p {
+  margin: 0;
+}
+
+.apply-jobs {
+  margin: 0;
+  padding-left: 20px;
+  max-height: 30vh;
+  overflow: auto;
+}
+
+.apply-options {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.apply-options .toggle {
+  white-space: normal;
+}
+
 /* --- a run's questions --- */
 
 .questions {
@@ -1059,6 +1251,28 @@ dialog::backdrop {
   gap: 14px;
   max-height: 55vh;
   overflow: auto;
+}
+
+.removed-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+  max-height: 55vh;
+  overflow: auto;
+}
+
+.removed-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.removed-list .removed-name {
+  flex: 1;
+  min-width: 0;
+  display: grid;
 }
 
 .question-list label {
@@ -1103,6 +1317,13 @@ dialog::backdrop {
   font-size: 20px;
   line-height: 1;
   padding: 0 4px;
+}
+
+.review-skipped {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .review-checks {
@@ -1219,6 +1440,10 @@ dialog::backdrop {
   margin: 0;
 }
 
+.doc-clip {
+  overflow: hidden; /* a block split across sheets: only its lines on this sheet show */
+}
+
 .doc-text {
   white-space: pre-wrap;
 }
@@ -1305,6 +1530,36 @@ dialog::backdrop {
   justify-self: start;
 }
 
+.review-add {
+  display: grid;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.review-add h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.review-add select {
+  justify-self: start;
+}
+
+.review-add-check {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+
+.review-add-check .review-note {
+  margin: 0;
+}
+
+.review-add option[data-suggested] {
+  font-weight: 600;
+}
+
 .review-actions {
   align-items: center;
 }
@@ -1335,6 +1590,17 @@ dialog::backdrop {
   min-height: 0;
   overflow: auto;
   padding: 0 16px 64px;
+  /* a column, so the AI panel can come first while the account has no AI (.ai-key.first) */
+  display: flex;
+  flex-direction: column;
+}
+
+.survey > * {
+  flex-shrink: 0;
+}
+
+.survey-stage {
+  order: 2;
 }
 
 .survey-progress {
@@ -1420,15 +1686,139 @@ dialog::backdrop {
   padding: 7px 16px;
 }
 
-/* --- the account's own AI key, under the survey --- */
+/* --- the account's own AI, under the survey (or first, while it has none) --- */
 
 .ai-key {
+  order: 3;
+  width: 100%;
   max-width: 720px;
   margin: 24px auto 0;
   padding: 20px 32px;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: var(--panel);
+}
+
+.ai-key.first {
+  order: 1;
+  margin-bottom: 8px;
+  border-color: var(--accent);
+}
+
+.ai-providers {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.ai-provider {
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.ai-provider.connected {
+  border-color: var(--accent);
+}
+
+.ai-provider p {
+  margin: 4px 0 0;
+}
+
+.ai-provider-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-badge {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ai-disconnect {
+  margin-left: auto;
+}
+
+.ai-sign-in {
+  margin-top: 10px;
+}
+
+.ai-provider .ai-or {
+  margin-top: 8px;
+}
+
+.ai-provider .ai-key-form {
+  margin-top: 6px;
+}
+
+.ai-terminal-box {
+  margin-top: 10px;
+}
+
+.ai-terminal-box > p {
+  margin: 0 0 6px;
+}
+
+.ai-terminal {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font: 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ai-terminal-box input[type="text"] {
+  flex: 1;
+  min-width: 200px;
+  font: inherit;
+  font-family: var(--mono);
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+.ai-device {
+  margin-top: 10px;
+}
+
+.ai-device p {
+  margin: 0 0 8px;
+}
+
+.ai-device a {
+  overflow-wrap: anywhere;
+}
+
+.ai-device-code {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  user-select: all;
+}
+
+@media (max-width: 600px) {
+  .ai-key {
+    padding: 16px;
+  }
 }
 
 .ai-key h2 {
@@ -1449,7 +1839,8 @@ dialog::backdrop {
   font-weight: 600;
 }
 
-.ai-key-form input[type="password"] {
+.ai-key-form input[type="password"],
+.ai-key-form input[type="number"] {
   flex: 1;
   min-width: 220px;
   font: inherit;
@@ -1459,6 +1850,23 @@ dialog::backdrop {
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 6px 10px;
+}
+
+.ai-key-form input[type="number"] {
+  flex: 0 0 auto;
+  width: 120px;
+  min-width: 0;
+}
+
+.ai-cap-status {
+  width: 100%;
+  margin: 0;
+}
+
+.ai-cap-none {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .survey-error {
@@ -2172,6 +2580,7 @@ button.link:hover:not(:disabled) {
 
 .summary-file {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 8px;
 }

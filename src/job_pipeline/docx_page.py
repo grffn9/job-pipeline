@@ -8,8 +8,11 @@ is untrusted: what goes to the page is plain data (numbers, flags, text), font n
 letters, digits, spaces and hyphens, and a color is six hex digits or left out. The page sets
 every one of them as a style property or text, never as markup.
 
-It is a close preview, not Word's own layout: lines and pages break where the browser breaks
-them, with the fonts the viewer has. Images, text boxes, headers and footers are left out.
+It is a close preview, not Word's own layout: lines break where the browser breaks them, with
+the fonts the viewer has, and pages break between those lines as Word's rules say (keep with
+next, keep lines together, widow control: the flags each paragraph carries; a table's header
+rows and rows that can't split: the flags each row carries). Contextual and
+auto spacing are worked out here. Images, text boxes, headers and footers are left out.
 """
 
 from __future__ import annotations
@@ -53,6 +56,10 @@ _TAB_ALIGN = {"left": "left", "start": "left", "center": "center", "right": "rig
 _FLAGS = {"b": "bold", "i": "italic", "strike": "strike", "dstrike": "strike", "caps": "caps",
           "smallCaps": "small_caps", "vanish": "vanish"}  # fmt: skip
 _OFF = {"0", "false", "off", "none"}
+# The on/off paragraph properties pagination needs, by the key each is read into.
+_SWITCHES = {"pageBreakBefore": "break_before", "keepNext": "keep_next", "keepLines": "keep_lines",
+             "widowControl": "widow", "contextualSpacing": "contextual"}  # fmt: skip
+AUTO_SPACING = 14  # the space Word puts before or after a paragraph whose spacing is "auto"
 _HEX = re.compile(r"[0-9A-Fa-f]{6}")
 _FONT_JUNK = re.compile(r"[^\w \-]+")
 
@@ -81,7 +88,7 @@ def read(path: Path) -> dict:
         raise ValueError(f"Not a readable .docx: {Path(path).name} (no w:document)")
     body = root.find(f"{_W}body")
     doc = _Document(parts)
-    blocks = list(doc.blocks(body)) if body is not None else []
+    blocks = doc.blocks(body) if body is not None else []
     return {
         "page": _page(body.find(f"{_W}sectPr") if body is not None else None),
         "tab": doc.default_tab,
@@ -112,6 +119,15 @@ def _num(elem: ElementTree.Element | None, name: str) -> float | None:
     except ValueError:
         return None
     return value if value is not None and math.isfinite(value) else None
+
+
+def _switch(elem: ElementTree.Element | None, name: str) -> bool:
+    """Whether elem has the on/off property name switched on (present, val not off)."""
+    child = elem.find(f"{_W}{name}") if elem is not None else None
+    if child is None:
+        return False
+    val = _attr(child, "val")
+    return val is None or val.lower() not in _OFF
 
 
 def _pt(twips: float, places: int = 2) -> float:
@@ -180,7 +196,7 @@ def _rpr(elem: ElementTree.Element | None, theme: dict[str, str]) -> dict:
 def _ppr(elem: ElementTree.Element | None) -> dict:
     """What a w:pPr sets: align, left, right, first, before, after, line, rule, tabs ({pos:
     align, "clear" to take one away}), border ({side: {...} or None}), num ((numId, ilvl)),
-    break_before and style."""
+    style, and the switches: break_before, keep_next, keep_lines, widow and contextual."""
     out: dict = {}
     if elem is None:
         return out
@@ -203,7 +219,10 @@ def _ppr(elem: ElementTree.Element | None) -> dict:
                 out["first"] = _pt(first)
         elif tag == "spacing":
             for key in ("before", "after"):
-                if (value := _num(child, key)) is not None and value >= 0:
+                auto = _attr(child, f"{key}Autospacing")
+                if auto is not None and auto.lower() not in _OFF:
+                    out[key] = AUTO_SPACING
+                elif (value := _num(child, key)) is not None and value >= 0:
                     out[key] = _pt(value)
             line, rule = _num(child, "line"), _attr(child, "lineRule") or "auto"
             if line is not None and line > 0:
@@ -228,9 +247,9 @@ def _ppr(elem: ElementTree.Element | None) -> dict:
             num_id = _attr(child.find(f"{_W}numId"), "val")
             level = _num(child.find(f"{_W}ilvl"), "val")
             out["num"] = (num_id, int(level) if level is not None else 0)
-        elif tag == "pageBreakBefore":
+        elif tag in _SWITCHES:
             val = _attr(child, "val")
-            out["break_before"] = val is None or val.lower() not in _OFF
+            out[_SWITCHES[tag]] = val is None or val.lower() not in _OFF
     return out
 
 
@@ -334,14 +353,34 @@ class _Document:
 
     # blocks
 
-    def blocks(self, parent: ElementTree.Element) -> Iterator[dict]:
+    def blocks(self, parent: ElementTree.Element) -> list[dict]:
+        """The paragraphs, tables and page breaks in parent, with contextual spacing applied:
+        a paragraph that has it loses its space before (after) when the paragraph before
+        (after) it has the same style, as in Word. A table between them ends the run."""
+        out = list(self._blocks(parent))
+        last: dict | None = None
+        for block in out:
+            if block["kind"] == "table":
+                last = None
+            if block["kind"] != "p":
+                continue
+            style, contextual = block.pop("_style"), block.pop("_contextual")
+            if last is not None and last[0] == style:
+                if last[1]:
+                    last[2]["after"] = 0
+                if contextual:
+                    block["before"] = 0
+            last = (style, contextual, block)
+        return out
+
+    def _blocks(self, parent: ElementTree.Element) -> Iterator[dict]:
         for child in parent:
             if child.tag == f"{_W}p":
                 yield from self.paragraph(child)
             elif child.tag == f"{_W}tbl":
                 yield self.table(child)
             elif child.tag in (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml"):
-                yield from self.blocks(child)
+                yield from self._blocks(child)
 
     def paragraph(self, p: ElementTree.Element) -> Iterator[dict]:
         direct_elem = p.find(f"{_W}pPr")
@@ -358,14 +397,17 @@ class _Document:
         shape = _shape(ppr, mark)
         if lvl is not None:
             shape["marker"] = self.marker(num, lvl, mark)
+        # for blocks(): the style contextual spacing compares, taken off before the page
+        shape["_style"] = direct.get("style") or self.default_style
+        shape["_contextual"] = bool(ppr.get("contextual"))
         if ppr.get("break_before"):
             yield {"kind": "break"}
         runs: list[dict] = []
         for run in self.runs(p, self.base_rpr | style_rpr):
-            if run is _PAGE_BREAK:
-                yield shape | {"runs": _joined(runs)}
+            if run is _PAGE_BREAK:  # one paragraph: its space before and after stay at its ends
+                yield shape | {"runs": _joined(runs), "after": 0}
                 yield {"kind": "break"}
-                shape = {k: v for k, v in shape.items() if k != "marker"}
+                shape = {k: v for k, v in shape.items() if k != "marker"} | {"before": 0}
                 runs = []
             else:
                 runs.append(run)
@@ -433,6 +475,10 @@ class _Document:
         return {"text": text, "suffix": suffix} | _run_style(props)
 
     def table(self, tbl: ElementTree.Element) -> dict:
+        """{kind: "table", cols: widths, borders, rows: [{cells: [{span, blocks}], header,
+        cant_split}]}: header marks the rows Word repeats atop each page the table runs onto
+        (those marked from the first row on), cant_split a row Word keeps whole on one page;
+        each flag only when on."""
         props = tbl.find(f"{_W}tblPr")
         sid = _attr(props.find(f"{_W}tblStyle"), "val") if props is not None else None
         borders = None
@@ -443,14 +489,22 @@ class _Document:
                 break
         cols = [_pt(_num(col, "w") or 0) for col in tbl.findall(f"{_W}tblGrid/{_W}gridCol")]
         rows = []
+        heading = True  # header rows repeat only while they run on from the table's top
         for tr in tbl.findall(f"{_W}tr"):
             cells = []
             for tc in tr.findall(f"{_W}tc"):
                 span = _num(tc.find(f"{_W}tcPr/{_W}gridSpan"), "val")
                 cells.append(
-                    {"span": max(1, int(span or 1)), "blocks": list(self.blocks(tc))[:MAX_BLOCKS]}
+                    {"span": max(1, int(span or 1)), "blocks": self.blocks(tc)[:MAX_BLOCKS]}
                 )
-            rows.append(cells)
+            row: dict = {"cells": cells}
+            trpr = tr.find(f"{_W}trPr")
+            heading = heading and _switch(trpr, "tblHeader")
+            if heading:
+                row["header"] = True
+            if _switch(trpr, "cantSplit"):
+                row["cant_split"] = True
+            rows.append(row)
         return {"kind": "table", "cols": cols, "borders": bool(borders), "rows": rows}
 
 
@@ -477,6 +531,9 @@ def _shape(ppr: dict, mark: dict) -> dict:
     border = {side: edge for side, edge in ppr.get("border", {}).items() if edge}
     if border:
         shape["border"] = border
+    for key in ("keep_next", "keep_lines", "widow"):  # only when on, as the page reads them
+        if ppr.get(key):
+            shape[key] = True
     return shape
 
 

@@ -22,23 +22,46 @@ and builds per-job application packets (tailored resume and cover letter) for th
   enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
   to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
   adapters in `ai_adapters.py`, spend and limit pauses in the shared `ai_usage.py` ledger, which
-  never holds prompt text and also records each ui apply and scan run by account), `prefs.py` prefs.yaml load/validate/write, `location.py` place
+  never holds prompt text and also records each ui apply and scan run by account, which
+  `job-pipeline usage` reports; per-account daily packet caps are `ui.DailyCaps`), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
-  `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key),
+  `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key;
+  a posting's 0 takes `llm.company_culture`, the company's own pages, once per company per scan),
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
-  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key),
+  `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
+  `llm.rate_company_stability` judges the employer, once per company per scan, when a posting gives none),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
-  the `edited` column and a scan never changes them again), `redact.py` cuts server paths out of error
+  the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
+  `/api/jobs/unmark` / `update --unmark` removes fields from `edited` so future scans can update them again;
+  `JobDB.remove` / `remove_jobs` marks jobs
+  `removed` instead of deleting them, so `JobDB.add` leaves them out when a scan finds them again
+  (`JobDB.restore_jobs`, the ui's Undo and Removed jobs list via `/api/jobs/restore` and
+  `/api/jobs/removed`, puts them back), and
+  a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
   text the ui shows (the full error goes to the log), `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+- Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
+  `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
+  scrypt password hashes, hashed session tokens (the `jp_session` cookie), the owner's one-time
+  invite and reset codes and failed tries; `ui.App.users` turns it on, `Handler._signed_in` sets
+  `request.user` from the cookie, and only `ui.PUBLIC_GETS`/`PUBLIC_POSTS` answer without one
+  (`/signin`, signin.js; everything else 401s or redirects there). `/account` (account.js) changes
+  the password and signs out, and for `OWNER_EMAIL` manages the others (`/api/users/*`);
+  `job-pipeline users` lists them and makes codes. Otherwise `auth/cloudflare_access.py` verifies
+  each request's Access assertion.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
-  job's `position`; the jobs view itself stays in rank order) and
-  Apply buttons that queue `job-pipeline apply` processes (at most `JOB_PIPELINE_MAX_RUNS` apply
+  job's `position`; the jobs view itself stays in rank order) with its column order and hidden
+  columns saved per account (`column_prefs.py`'s `ColumnPrefs`, `/api/columns`, a columns.json
+  beside the survey's companies.json; a layout from before this was saved per account is moved
+  there once from the browser's localStorage and the localStorage keys are then removed,
+  `app.js`'s `loadJobs`) and
+  Apply and Rebuild buttons that queue `job-pipeline apply` processes (their dialog's only
+  switches are `ui.APPLY_SWITCHES`, never free-form flags; at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; a run waiting for answers lends
   its slot back, `ui._Lent` and `progress.lend`/`grant`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference; Profile, Data
@@ -53,21 +76,38 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`ui.review_pieces`), each .docx as its PDF pages where the server has an exporter
   (`previews.py` renders them with `pages.render`, outside the agent and cached per file
   version in the account's runs folder; until then, or without an exporter, `docx_page.py` reads
-  the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages, and
-  the text is the last fallback), queues `job-pipeline revise`
-  runs and downloads them as one zip, with or without the PDFs.
+  the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages
+  (breaking pages between lines by Word's keep and widow rules, splitting a table's rows
+  between their lines unless they can't split and repeating its header rows, `planPages`), and
+  the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
+  documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
+  runs and downloads them as one zip, with the PDFs only once every one is ready.
 - Companies tab: the list is the survey's companies answer, edited through
   `Onboarding.update_companies` (checked like an answer); `company_book.py` keeps each company's
   notes and last scan outcome in the survey folder's companies.json; `ui.company_rows` builds the
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
-  the server's slots, logged as a scan run). Companies that only appear in stored jobs follow
+  the server's slots, logged as a scan run); its Scan checked companies is `ui.ScanRun`, which
+  reads the scan's `--summary` file (`ui.scan_summary`: each company scanned, skipped or failed)
+  and records each outcome in the book too. Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login
-  (`AI_ALLOWED_EMAILS`) or keeps its own Anthropic API key, encrypted with
-  `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`; its runs then get `llm.OWN_KEY_VAR` and
-  route only to that key); `job-pipeline import-account` copies existing files into one account,
+  (`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set) and keeps the AI every other account brings:
+  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, Copilot, OpenAI, Gemini;
+  a Claude plan is `claude_login.ClaudeLogin`, the unmodified `claude auth login` in a
+  pseudo-terminal in the account's own `CLAUDE_CONFIG_DIR`, whose credential the app never
+  touches; Copilot signs in by GitHub's device flow, `Credential.start_device` / `poll_device`,
+  through the owner's `GITHUB_APP_CLIENT_ID`; plans run through their CLIs, `Credential.logins`,
+  `Router.load(own_logins=)`, and the packet agent is picked by `llm.OWN_AGENT_VAR`), encrypted
+  with `JOB_PIPELINE_SECRET_KEY` (`accounts.Credential`, each checked with its provider on save by
+  `accounts.check_key`; OpenRouter also connects by OAuth PKCE, `Credential.start_oauth` /
+  `finish_oauth`, coming back to the page's `?ai_connect=` link, the Profile's connect panel in
+  `app.js` `showAiKey`, which comes first while the account has no AI); its runs then get
+  `llm.OWN_KEY_VAR` and route only to those keys, under the account's own monthly cap when it
+  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`; its apply agent signs in
+  with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
+  `Workspace.may_run_agent` keeps Apply off without either); `job-pipeline import-account` copies existing files into one account,
   `remove-account` deletes one (never `OWNER_EMAIL`'s), `ui.account_archive` is the page's
   Download my data zip, `--account EMAIL` points a CLI command at an existing account's files
   (`accounts.existing`, `cli._account_environ`), and `job-pipeline accounts` lists them from each
@@ -83,7 +123,12 @@ and builds per-job application packets (tailored resume and cover letter) for th
   company with a board, after `boards.Finder` finds any board sources.yaml lacks with
   `llm.find_board`, probes it, and appends it to sources.yaml and companies.md);
   `llm.suggest_companies` drafts the
-  company list, `llm.suggest_titles` the titles; `ui_files/onboarding.js` draws each screen from
+  company list, `llm.suggest_titles` the titles, and `llm.title_variants` (drafted in the
+  background once per answered title, `Onboarding.title_variants`) the other ways each title is
+  written, which `match.Target.variants` also matches and searches (checked by
+  `match.is_variant`); `llm.classify_company` gives a company the person typed in its kind
+  (`ui.Handler._classify_typed_in`, in the background, only when the account may use AI, as
+  the `stability` task); `ui_files/onboarding.js` draws each screen from
   the step definitions. `companies.is_job_board` keeps LinkedIn/Indeed-style links out: jobs
   only ever come from a company's own careers site or ATS. `from_survey.py` fills prefs.yaml and
   applicant.yaml from the answers (`prefs from-survey`, and the ui once the survey is complete),
@@ -92,21 +137,39 @@ and builds per-job application packets (tailored resume and cover letter) for th
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
   (with the experiences in setup-answers.json and only the files they list copied beside it),
-  which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style); `apply.resume_prompt` runs the
-  bundled `profile-resume`, written from the experiences, for those survey packets, and
+  which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style; a `cover_letter.docx` an earlier build drafted is kept when the step is skipped again, and `/api/onboarding/letter-draft` downloads it or, + `/remove`, discards it); `apply.resume_prompt` runs the
+  bundled `profile-resume`, written from the experiences, for those survey packets (its
+  frontmatter `uses:` the `resume-bullets` prompt for the bullets: `prompts.compose` adds it), and
   `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the
   person its prompt's questions, `_Job._asking_run`, and `apply.revise` changes one piece of a
   built packet as asked, keeping the version it replaced in `old-revisions/` (at most `apply.MAX_VERSIONS` per piece) for `apply.undo`,
-  the review's Undo last change and `job-pipeline revise <id> <piece> --undo`), `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
-  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`), `agent.py`
+  the review's Undo last change and `job-pipeline revise <id> <piece> --undo`, and `apply.add` (`revise --add`) writes a piece the packet lacks
+  that the person found the form asks for, the review's Found another application requirement?,
+  or for a packet with answers.md drafts more essay questions after the ones there (kept for
+  undo); `apply.remove`, the review's Remove this piece, deletes only a piece `add` wrote, which
+  `apply.was_added` reads from notes.md's Revisions; its Check the form again re-reads the form
+  from its board, `posting.read_form`, and `ui.form_check` marks what it asks the packet lacks, for a packet with answers.md only the essays `apply.answered_questions` doesn't find, cut to `ui.MAX_REQUEST`;
+  one the board can't serve may be read by the browser agent as a `form` run, `job-pipeline
+  read-form --out` into `ui.BrowserForms` in the account's runs folder, where a server has
+  `agent_fill.unavailable()` None; and
+  `apply.rename_documents` names an older packet's documents after the applicant without the
+  agent, as its review opens (`Workspace.person`) or with `job-pipeline rename-documents`),
+  `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
+  prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
+  against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
-  and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files).
+  and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
+  and `manual.rate_mission`, its fit with prefs `mission`; the ui's Add job rates its jobs
+  through `App.rate_mission`).
 - Form fill (`apply --fill`): `applicant.py` loads the gitignored applicant profile, `fill.py`
   plans which profile value or packet file goes into which board field key, spots CAPTCHAs and
   sign-ins, and drives Playwright (an optional extra) up to, never through, Submit.
 - Browser agent fill (`apply --agent-fill`): `agent_fill.py` runs Claude Code locked down with
   a Playwright MCP server in a visible browser to read and fill unreadable forms (Workday, Oracle,
-  SmartRecruiters, Eightfold, llm), fill-only.
+  SmartRecruiters, Eightfold, llm), fill-only; `read-form` (`cmd_read_form`) runs only its form
+  read, for the review's Read it in a browser; on a sign-in or check it stops, and in a
+  terminal `wait_for_person` opens the form on the agent's profile (`fill.hold`) for the person to
+  clear it, then resumes the agent on Enter.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow
@@ -121,10 +184,16 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Never touch the user's real job database or workbook from tests; tests build their own in
   `tmp_path`.
 - Verify any new `sources.yaml` mapping with `uv run job-pipeline probe` before committing it.
+- Update the bundled prompts in `src/job_pipeline/prompt_files/` alongside the prompt library:
+  most are exact copies, and `cover-letter` and `tailor-resume` are adaptations whose library
+  file's digest is recorded in `prompts.ADAPTED`. When a library prompt changes, update or re-port
+  the bundled one in the same change, then run `uv run job-pipeline check-prompts` (or
+  `JOB_PIPELINE_PROMPTS_DIR=<library> uv run pytest tests/test_prompts.py`) to confirm they match.
 
 ## Auth and deployment
 
-- Every UI route goes through `auth.cloudflare_access`; identity comes only from `request.user`.
+- Every UI route goes through `auth.cloudflare_access`, or with `AUTH_PROVIDER=app` through an
+  `auth.users` session; identity comes only from `request.user`.
 - Adding an auth-exempt path needs the owner's approval. Leave that PR open and explain the reason.
 - The `app` compose service never publishes `ports:`, and do not add a compose override file.
 - UI feature tests use the development auth fixture in `tests/conftest.py` (or a signed Access token).

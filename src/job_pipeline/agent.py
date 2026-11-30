@@ -15,7 +15,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .llm import API_KEY_VARS, LLMError, check_model, launch_command, own_keys
+from .llm import (
+    API_KEY_VARS,
+    OPENROUTER_ANTHROPIC_URL,
+    OWN_AGENT_VAR,
+    LLMError,
+    check_model,
+    launch_command,
+    own_keys,
+)
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
@@ -192,17 +200,24 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
 
     It never gets the AI API keys: the agent runs on its CLI's sign-in (CLAUDE_CODE_OAUTH_TOKEN
     in the container), never billing a key, and a posting it reads can't talk it into handing
-    one out. A run on a ui account's own key (llm.OWN_KEY_VAR) is the exception: the agent signs
-    in with that key, the one thing it can hand out being the account's own, and gets none of
-    the server's sign-ins. The key reaches it only here, never as a file in its folder.
+    one out. A run on a ui account's own keys (llm.OWN_KEY_VAR) is the exception: the agent signs
+    in with the account's Anthropic key, or through OpenRouter with its OpenRouter key as
+    ANTHROPIC_AUTH_TOKEN (on_openrouter), the one thing it can hand out being the account's
+    own, and gets none of the server's sign-ins nor the account's other keys. The key reaches
+    it only here, never as a file in its folder.
 
     Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
     (agent_uv_cache), the one place outside the packet the sandbox lets it write."""
     env = os.environ if environ is None else environ
     own = own_keys(env)
-    drop = set(API_KEY_VARS) - set(own or ())
+    drop = set(API_KEY_VARS)
+    via_openrouter = own is not None and on_openrouter(env)
+    keep_blank = {"ANTHROPIC_API_KEY"} if via_openrouter else set()
     if own is not None:
-        drop |= set(SERVER_SIGN_INS)
+        drop -= {"ANTHROPIC_API_KEY"}  # the account's own: its other keys never reach the agent
+        drop |= set(SERVER_SIGN_INS) - ({"ANTHROPIC_AUTH_TOKEN"} if via_openrouter else set())
+        if own_agent(env) == "claude":  # its Claude plan, in CLAUDE_CONFIG_DIR: no key wins
+            drop |= {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}
     if backend == "copilot":  # the token copilot itself would pick, and no other
         token = next((t for t in COPILOT_TOKENS if any(k.upper() == t for k in env)), None)
         allowed = {token} if token else set()
@@ -213,7 +228,7 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         for k, v in env.items()
         if (_allowed(k.upper(), backend) or k.upper() in allowed)
         and k.upper() not in drop
-        and (own is None or v.strip())
+        and (own is None or v.strip() or k.upper() in keep_blank)
     }
     if backend == "claude" and sandbox_mode(env) != "off":
         out = {k: v for k, v in out.items() if k.upper() != "UV_CACHE_DIR"}
@@ -261,7 +276,8 @@ def sandbox_settings(packet: Path | None = None, private: Iterable[Path] = ()) -
     starts, and their children, in the OS sandbox: writes only to the working folder (the
     packet), its temp folder and its own uv cache, network only to SANDBOX_DOMAINS, no reads of
     common credential stores or of the `private` paths (apply.private_roots: every account's
-    files, the packets and the project's .env), and no retrying a command outside it. The run's
+    files, the packets, the project's .env and the server's own database, runs, prefs and
+    applicant files), and no retrying a command outside it. The run's
     own `packet` is read again with allowRead, the narrower rule winning inside a denied
     folder. failIfUnavailable makes Claude Code refuse to start where the sandbox can't run,
     rather than run without it.
@@ -328,10 +344,47 @@ def _sandbox(spec: AgentSpec, packet: Path | None, private: Iterable[Path]) -> l
     return ["--settings", json.dumps(settings, separators=(",", ":"))]
 
 
+def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether a run on an account's own keys signs Claude Code in through OpenRouter: its base
+    URL is OpenRouter's and its auth token is the account's own OpenRouter key, nobody else's
+    (accounts.Credential.environ)."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return False
+    token = (env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+    own = (env.get("OPENROUTER_API_KEY") or "").strip()
+    url = (env.get("ANTHROPIC_BASE_URL") or "").strip().rstrip("/")
+    return bool(token) and token == own and url == OPENROUTER_ANTHROPIC_URL
+
+
+def own_agent(environ: Mapping[str, str] | None = None) -> str:
+    """What a run on an account's own AI signs its agent in with (llm.OWN_AGENT_VAR): claude
+    (its plan), anthropic, openrouter or copilot; "" when it doesn't say."""
+    env = os.environ if environ is None else environ
+    return (env.get(OWN_AGENT_VAR) or "").strip()
+
+
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:
-    """On a ui account's own key only Claude Code runs: Copilot would sign in as the server."""
-    if own_keys(environ) is not None and spec.name != "claude":
+    """On a ui account's own AI the agent signs in only with what the account connected: its
+    Claude plan, Anthropic key or OpenRouter key (Claude Code), or its Copilot plan (copilot),
+    never with the server's sign-ins."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return
+    signed_in = own_agent(env)
+    if signed_in == "copilot":
+        if spec.name != "copilot" or not (env.get("COPILOT_GITHUB_TOKEN") or "").strip():
+            raise LLMError(f"your own AI builds packets with GitHub Copilot, not {spec.name}")
+        return
+    if spec.name != "claude":
         raise LLMError(f"apply on your own AI key runs claude, not {spec.name}")
+    if signed_in == "claude":
+        return
+    if not (env.get("ANTHROPIC_API_KEY") or "").strip() and not on_openrouter(env):
+        raise LLMError(
+            "building a packet on your own AI needs Claude, Anthropic, OpenRouter or GitHub "
+            "Copilot connected: connect one in your Profile"
+        )
 
 
 @dataclass
