@@ -249,7 +249,8 @@ The page has three tabs:
   place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
   status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
   left or right, show a hidden column again or reset the columns; or drag a header onto another to
-  swap the two. The columns are kept in this browser until Reset columns puts them back. Click a cell to read all of
+  swap the two. The columns you hide and their order are kept with your account (so on any
+  computer) until Reset columns puts them back. Click a cell to read all of
   it in the bar above
   the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
   similar to a better one start with ≈. Put the rows in your own order by dragging a row by its

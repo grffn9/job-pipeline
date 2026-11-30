@@ -31,6 +31,7 @@ from job_pipeline import (
     scan,
     ui,
 )
+from job_pipeline.column_prefs import ColumnPrefs
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
@@ -1696,6 +1697,7 @@ JOB_ROUTES = [
     ("POST", "/api/jobs/restore", {"ids": [1]}),
     ("GET", "/api/jobs/removed", None),
     ("POST", "/api/jobs/unmark", {"id": 1, "fields": ["pay"]}),
+    ("POST", "/api/columns", {"order": ["company"], "hidden": []}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
@@ -2231,6 +2233,57 @@ def test_the_days_first_order_backs_up_the_database(site):
     (backup,) = folder.glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.uk)["position"] == 0  # the database as it was before
+
+
+def jobs_layout(site) -> dict:
+    return call(site, "GET", "/api/jobs")[2]["layout"]
+
+
+def test_a_new_account_has_no_saved_column_layout(site):
+    assert jobs_layout(site) == {"order": [], "hidden": []}
+
+
+def test_saving_a_column_layout_is_returned_by_jobs(site):
+    body = {"order": ["company", "title"], "hidden": ["url"]}
+    status, _, data = post(site, "/api/columns", body)
+    assert status == 200 and data == {"layout": body}
+    assert jobs_layout(site) == body
+
+
+def test_an_empty_column_layout_resets_it(site):
+    post(site, "/api/columns", {"order": ["company"], "hidden": ["url"]})
+    assert post(site, "/api/columns", {"order": [], "hidden": []})[0] == 200
+    assert jobs_layout(site) == {"order": [], "hidden": []}
+
+
+@pytest.mark.parametrize("text", ["{not json", "[1, 2]"])
+def test_an_unreadable_saved_layout_still_shows_the_jobs(site, text):
+    (site.onboarding / "columns.json").write_text(text, encoding="utf-8")
+    assert jobs_layout(site) == {"order": [], "hidden": []}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {},
+        {"order": "company"},
+        {"order": [], "hidden": "url"},
+        {"order": [1], "hidden": []},
+        {"order": [], "hidden": [None]},
+    ],
+)
+def test_a_column_layout_must_be_lists_of_column_keys(site, body):
+    status, _, data = post(site, "/api/columns", body)
+    assert status == 400 and data["error"]
+    assert jobs_layout(site) == {"order": [], "hidden": []}
+
+
+def test_saving_a_column_layout_needs_the_pages_token_and_origin(site):
+    body = {"order": ["company"], "hidden": []}
+    assert call(site, "POST", "/api/columns", body)[0] == 403
+    assert post(site, "/api/columns", body, Origin="https://evil.example")[0] == 403
+    assert jobs_layout(site) == {"order": [], "hidden": []}
 
 
 def test_manual_job_can_be_added_from_the_page(site):
@@ -4886,6 +4939,8 @@ def test_ui_gives_each_account_its_company_notes_and_rescans(served):
     me, friend = app.workspace_for(ME), app.workspace_for(FRIEND)
     assert me.book.folder == folder_of(ME) / "onboarding"  # kept with its survey, so exported
     assert friend.book.folder == folder_of(FRIEND) / "onboarding"
+    assert me.columns.folder == folder_of(ME) / "onboarding"  # the column layout, per account
+    assert friend.columns.folder == folder_of(FRIEND) / "onboarding"
     assert me.company_scans is not None and me.company_scans is not friend.company_scans
     assert me.company_scans.slots is me.runs.slots  # rescans share the server's run slots
     assert me.company_scans.usage.account == me.runs.usage.account
@@ -6491,6 +6546,11 @@ def html5_drag(page, source: str, target: str) -> None:
     page.dispatch_event(source, "dragend", {"dataTransfer": data})
 
 
+def saved_layout(site) -> dict:
+    """The account's Jobs column layout as the server keeps it."""
+    return ColumnPrefs(site.onboarding).load()
+
+
 def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
     page = jobs_page(site, browser)
     shown = header_keys(page)
@@ -6504,11 +6564,13 @@ def test_dragging_one_header_onto_another_swaps_the_two_columns(site, browser):
         arg=swapped,
     )
     assert header_keys(page) == swapped
+    wait_for(lambda: saved_layout(site)["order"] == swapped)  # kept with the account
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert header_keys(page) == swapped
     column_item(page, a, "Reset columns")
     assert header_keys(page) == shown
+    wait_for(lambda: saved_layout(site) == {"order": [], "hidden": []})
     page.reload()
     page.wait_for_selector("#grid tbody tr[data-id]")
     assert header_keys(page) == shown
