@@ -101,7 +101,8 @@ templates:
     account: gemini-api
     adapter: gemini
     apiKeyEnv: GEMINI_API_KEY
-    web: true
+    # Google Search grounding isn't on the free tier, so no web tasks.
+    web: false
     sandboxed: true
     price: { input: 0, output: 0 }
   # OpenRouter's chat completions, searching the web through its web plugin, which uses the
@@ -131,7 +132,7 @@ backends:
     account: copilot
     adapter: cli
     cli: copilot
-    model: "${JOB_PIPELINE_COPILOT_MODEL:-gpt-6.1-sol}"
+    model: "${JOB_PIPELINE_COPILOT_MODEL:-gpt-6.2-sol}"
     web: true
     sandboxed: true
     bias: 0.5
@@ -146,7 +147,7 @@ backends:
     account: gemini-cli
     adapter: cli
     cli: gemini
-    model: "${JOB_PIPELINE_GEMINI_MODEL:-gemini-3.8-flash-medium}"
+    model: "${JOB_PIPELINE_GEMINI_MODEL:-gemini-4-hydrogen-medium}"
     web: false
     sandboxed: false
     bias: 0.3
@@ -197,16 +198,13 @@ backends:
         read_posting: 8, suggest_titles: 7, suggest_companies: 6,
         draft_commute: 6, scan_site: 6, company_culture: 6, find_board: 6 }
 
-  # Gemini API free tier, with Google Search grounding for web tasks. Google may use free-tier
-  # prompts to improve its products: survey answers and postings sent here are not private.
+  # Gemini API free tier, without web search. Google may use free-tier prompts to improve its
+  # products: survey answers and postings sent here are not private.
   - <<: *gemini-api
-    id: gemini-api-3.8-flash
-    label: Gemini API · 3.8 Flash
-    model: gemini-3.8-flash
-    skills:
-      { classify: 7, enrich: 7, mission: 7, stability: 7,
-        read_posting: 7, suggest_titles: 7, suggest_companies: 7,
-        draft_commute: 8, scan_site: 7, company_culture: 7, find_board: 7 }
+    id: gemini-api-4-hydrogen
+    label: Gemini API · 4 Hydrogen
+    model: gemini-4-hydrogen
+    skills: { classify: 7, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 7 }
 
   # OpenAI API over chat completions, which has no web search.
   - <<: *openai-api
@@ -222,7 +220,7 @@ backends:
     price: { input: 0.1, output: 0.5 }
     skills: { classify: 6, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 6 }
 
-  # Claude, Gemini and GPT through OpenRouter, at OpenRouter's prices (2026-11), skills as direct.
+  # Claude, Gemini and GPT through OpenRouter, at OpenRouter's prices (2026-12), skills as direct.
   - <<: *openrouter
     id: openrouter-claude-sonnet-5.5
     label: OpenRouter · Claude Sonnet 5.5
@@ -244,10 +242,10 @@ backends:
         read_posting: 8, suggest_titles: 7, suggest_companies: 6,
         draft_commute: 6, scan_site: 6, company_culture: 6, find_board: 6 }
   - <<: *openrouter
-    id: openrouter-gemini-3.8-flash
-    label: OpenRouter · Gemini 3.8 Flash
-    model: google/gemini-3.8-flash
-    price: { input: 0.825, output: 4.125, search: 0.014 }
+    id: openrouter-gemini-4-hydrogen
+    label: OpenRouter · Gemini 4 Hydrogen
+    model: google/gemini-4-hydrogen
+    price: { input: 1.5, output: 7.5, search: 0.014 }
     skills:
       { classify: 7, enrich: 7, mission: 7, stability: 7,
         read_posting: 7, suggest_titles: 7, suggest_companies: 7,

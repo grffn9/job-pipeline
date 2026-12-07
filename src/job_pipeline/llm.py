@@ -136,7 +136,7 @@ def cli_env(keep: tuple[str, ...] = (), environ=None) -> dict[str, str]:
 BACKENDS = ("copilot", "gemini", "claude")
 DEFAULT_CHAIN = "copilot,gemini,claude"  # Claude last: only used when the others fail
 DEFAULT_LLM = "auto"  # router.Router: each task to the best model that can run here
-DEFAULT_MODELS = {"copilot": "gpt-6.1-sol", "gemini": "gemini-3.8-flash-medium"}
+DEFAULT_MODELS = {"copilot": "gpt-6.2-sol", "gemini": "gemini-4-hydrogen-medium"}
 WINDOWS = os.name == "nt"
 MODEL_RE = re.compile(r"\w[\w.:/\[\]-]*")  # e.g. opus, gpt-5.1-codex, claude-opus-4-6[1m]
 
@@ -365,7 +365,7 @@ class Chain:
 
     @classmethod
     def parse(cls, spec: str, model: str | None = None) -> Chain:
-        """'copilot,gemini:gemini-3.8-flash-high,claude' -> Chain. --model applies to the first."""
+        """'copilot,gemini:gemini-4-hydrogen-high,claude' -> Chain. --model applies to the first."""
         backends = []
         for i, part in enumerate(p.strip() for p in spec.split(",") if p.strip()):
             name, _, m = part.partition(":")
