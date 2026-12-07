@@ -70,7 +70,7 @@ The same steps work on Windows, macOS and Linux.
 4. **AI:** give it at least one of these ([how it picks](#ai-models)):
    - An API key in `.env`: `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (free tier) or
      `OPENAI_API_KEY`. The tasks that search the web (company suggestions, commute tiers,
-     careers sites) need Anthropic, Gemini or a signed-in CLI.
+     careers sites) need Anthropic, OpenRouter or a signed-in CLI.
    - A signed-in command-line tool, which uses its own login and plan:
      [Claude Code](https://github.com/anthropics/claude-code) (`claude`),
      [GitHub Copilot CLI](https://github.com/github/copilot-cli) (`copilot`; VS Code's Copilot
@@ -105,7 +105,7 @@ CLI is installed or its key is set:
 | Key in `.env` | Models | Web search |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Claude Opus, Sonnet and Haiku | yes |
-| `GEMINI_API_KEY` | Gemini Flash (free tier) | yes, through Google Search |
+| `GEMINI_API_KEY` | Gemini 4 Hydrogen (free tier) | no |
 | `OPENAI_API_KEY` | GPT-6.1 Terra and GPT-6 Luna | no |
 | `OPENROUTER_API_KEY` | the decision models below (they pick, never answer) | - |
 

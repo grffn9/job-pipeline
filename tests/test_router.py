@@ -72,8 +72,8 @@ def test_with_no_key_and_no_cli_a_task_says_what_to_set(monkeypatch):
         Router.load().run("p", web=True, task="suggest_companies")
     message = str(e.value)
     assert "suggest_companies (it searches the web)" in message
-    assert "ANTHROPIC_API_KEY or GEMINI_API_KEY or OPENROUTER_API_KEY in .env" in message
-    assert "OPENAI_API_KEY" not in message  # it has no web search here
+    assert "ANTHROPIC_API_KEY or OPENROUTER_API_KEY in .env" in message
+    assert "OPENAI_API_KEY" not in message and "GEMINI_API_KEY" not in message  # no web search
     assert "claude or copilot CLI" in message
 
 
@@ -289,12 +289,12 @@ def test_a_reply_without_a_cost_is_priced_from_the_table(monkeypatch):
 
 
 # OpenRouter's listed per-search price for each model's native web search (its /api/v1/models
-# pricing.web_search, read 2026-11-28): its web plugin uses the provider's own search for
+# pricing.web_search, read 2026-12-07): its web plugin uses the provider's own search for
 # Anthropic and Google models, not Exa's per-result price.
 OPENROUTER_SEARCH_PRICES = {
     "anthropic/claude-sonnet-5.5": 0.01,
     "anthropic/claude-haiku-5.5": 0.01,
-    "google/gemini-3.8-flash": 0.014,
+    "google/gemini-4-hydrogen": 0.014,
 }
 
 
@@ -717,7 +717,7 @@ def test_models_lists_what_can_run_and_why_not(monkeypatch, capsys):
     monkeypatch.setenv("GEMINI_API_KEY", "g")
     assert cli.main(["models"]) == 0
     out = capsys.readouterr().out
-    assert "+ gemini-api-3.8-flash" in out and "ready" in out
+    assert "+ gemini-api-4-hydrogen" in out and "ready" in out
     assert "- claude-api-opus-5-5" in out and "ANTHROPIC_API_KEY isn't set" in out
     assert "$0.00 of $20 per month" in out
     assert "Decision models: none (set OPENROUTER_API_KEY)" in out
@@ -768,7 +768,8 @@ def test_each_connected_provider_opens_only_its_own_models(monkeypatch):
     own = {"OPENAI_API_KEY": "sk-own", "GEMINI_API_KEY": "AIza-own", "ANTHROPIC_API_KEY": ""}
     r = Router.load(own=own)
     assert {b.account for b in r.backends} == {"openai-api", "gemini-api"}
-    assert r.ranked("suggest_companies", web=True)  # Gemini searches the web
+    assert r.ranked("classify")
+    assert not r.ranked("suggest_companies", web=True)  # neither searches the web
 
 
 def test_a_server_with_direct_keys_prefers_them_to_the_same_model_on_openrouter(monkeypatch):

@@ -175,10 +175,10 @@ def test_chain_drops_missing_cli_for_the_rest_of_the_run():
 
 
 def test_chain_parse_reads_order_and_models():
-    chain = llm.Chain.parse("copilot,gemini:gemini-3.8-flash-high,claude", model="auto")
+    chain = llm.Chain.parse("copilot,gemini:gemini-4-hydrogen-high,claude", model="auto")
     assert [(b.name, b.model) for b in chain.backends] == [
         ("copilot", "auto"),
-        ("gemini", "gemini-3.8-flash-high"),
+        ("gemini", "gemini-4-hydrogen-high"),
         ("claude", None),
     ]
     with pytest.raises(llm.LLMError, match="unknown LLM"):
