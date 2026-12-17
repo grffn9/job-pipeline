@@ -247,3 +247,10 @@ reset actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`);
 route needs one, and a request with none gets 401 (a page is sent to `/signin`). To go back to
 Access, set `AUTH_PROVIDER=cloudflare`, restore the Access policy and restart: the accounts' files
 are untouched either way.
+
+## Published image
+
+Every merge to `main` builds the Dockerfile and publishes `ghcr.io/grffn9/job-pipeline:main`, plus
+`:sha-<commit>` for that commit (`.github/workflows/image.yml`; pull requests build it without
+publishing). The server runs that image from a private deployment repo. Its service there mirrors the `app` service in `docker-compose.yml`: when you
+change one, change the other. To roll back, pin the deployment repo to an earlier `:sha-` tag.
