@@ -199,6 +199,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - UI feature tests use the development auth fixture in `tests/conftest.py` (or a signed Access token).
 - Local UI development requires `APP_ENV=development` and `DEV_AUTH_EMAIL` in `.env`.
 - Remaining multi-user limits are documented in `docs/MULTI_USER_TODO.md`.
+- `.github/workflows/image.yml` builds the image on every PR and, from `main` only, publishes
+  `ghcr.io/grffn9/job-pipeline:main` and `:sha-<commit>`, which the server runs through
+  `a private deployment repo`. Its service there mirrors `app` in `docker-compose.yml`; see
+  `docs/DEPLOY.md`, "Published image".
 
 ## Learned conventions
 
