@@ -185,7 +185,7 @@ everyone: remove that line to make them bring their own.
 
 ### AI profiles from the portal
 
-Where a private deployment repo runs its `ai-profiles` service, a
+Behind a portal that runs an `ai-profiles` service (mine is in a private deployment repo), a
 person can set up their AI once on the portal's profile page and every app uses it. Three settings
 in `.env`, all unset by default:
 
@@ -259,7 +259,7 @@ container request with no JWT or a forged JWT gets HTTP 403. There are no exempt
 ## Signing in with the app's own accounts instead
 
 Instead of Cloudflare Access's invited emails and one-time PINs, the page can have accounts of
-its own (`AUTH_PROVIDER=app`; see the README's Signing in section): it then opens on its own
+its own (`AUTH_PROVIDER=app`; see [Signing in](WEB.md#signing-in)): it then opens on its own
 sign-in screen, people create an account with an email, a password and an invite code you
 give them, and you manage them on the Account page's People section or
 with `job-pipeline users`. The tunnel stays as it is; only who checks the sign-in changes.
@@ -294,5 +294,5 @@ are untouched either way.
 
 Every merge to `main` builds the Dockerfile and publishes `ghcr.io/grffn9/job-pipeline:main`, plus
 `:sha-<commit>` for that commit (`.github/workflows/image.yml`; pull requests build it without
-publishing). The server runs that image from a private deployment repo. Its service there mirrors the `app` service in `docker-compose.yml`: when you
-change one, change the other. To roll back, pin the deployment repo to an earlier `:sha-` tag.
+publishing). A server can run that image instead of building its own, with a service like `app` in
+`docker-compose.yml`. To roll back, pin it to an earlier `:sha-` tag.

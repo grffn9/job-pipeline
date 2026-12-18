@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
+  test:
+    name: Tests (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: web page server
+            paths: tests/test_ui.py
+          - group: web page scripts
+            paths: tests/test_app_js.py tests/test_onboarding.py tests/test_onboarding_js.py tests/test_account_js.py
+          - group: apply and commands
+            paths: tests/test_apply.py tests/test_apply_build.py tests/test_agent.py tests/test_cli.py
+          # Everything the groups above leave out, so a new test file always runs.
+          - group: everything else
+            paths: >-
+              tests
+              --ignore=tests/test_ui.py
+              --ignore=tests/test_app_js.py
+              --ignore=tests/test_onboarding.py
+              --ignore=tests/test_onboarding_js.py
+              --ignore=tests/test_account_js.py
+              --ignore=tests/test_apply.py
+              --ignore=tests/test_apply_build.py
+              --ignore=tests/test_agent.py
+              --ignore=tests/test_cli.py
+          - group: acceptance
+            paths: acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: uv sync --locked
+      - run: npm ci
+      - run: uv run pytest --durations=10 ${{ matrix.paths }}

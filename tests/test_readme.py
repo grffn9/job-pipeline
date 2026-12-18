@@ -1,21 +1,23 @@
-"""The README's own links: every in-page anchor names a heading, and every relative link names a
-file in the repo."""
+"""The README's and guides' own links: every anchor names a heading in the page it points to, and
+every relative link names a file in the repo."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
-README = ROOT / "README.md"
+PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
 FENCE_RE = re.compile(r"^```.*?^```", re.MULTILINE | re.DOTALL)
 
 
-def _text() -> str:
+def _text(page: Path) -> str:
     # Code blocks hold shell lines, not links or headings.
-    return FENCE_RE.sub("", README.read_text(encoding="utf-8"))
+    return FENCE_RE.sub("", page.read_text(encoding="utf-8"))
 
 
 def _slug(heading: str) -> str:
@@ -24,21 +26,16 @@ def _slug(heading: str) -> str:
     return re.sub(r"[^\w\- ]", "", heading).replace(" ", "-")
 
 
-def _links() -> list[str]:
-    return LINK_RE.findall(_text())
-
-
-def test_every_in_page_anchor_names_a_heading():
-    anchors = {_slug(h) for h in HEADING_RE.findall(_text())}
-    broken = [link for link in _links() if link.startswith("#") and link[1:] not in anchors]
+@pytest.mark.parametrize("page", PAGES, ids=lambda p: p.name)
+def test_every_local_link_names_a_file_and_heading(page):
+    broken = []
+    for link in LINK_RE.findall(_text(page)):
+        if link.startswith(("http://", "https://", "mailto:")):
+            continue
+        name, _, anchor = link.partition("#")
+        target = (page.parent / name).resolve() if name else page
+        if not target.exists():
+            broken.append(link)
+        elif anchor and anchor not in {_slug(h) for h in HEADING_RE.findall(_text(target))}:
+            broken.append(link)
     assert broken == []
-
-
-def test_every_relative_link_names_a_file():
-    relative = [
-        link.split("#", 1)[0]
-        for link in _links()
-        if not link.startswith(("#", "http://", "https://", "mailto:"))
-    ]
-    missing = [link for link in relative if not (ROOT / link).exists()]
-    assert missing == []

@@ -509,7 +509,7 @@ def test_there_is_no_sandbox_on_windows(on_path, windows):
 
 def test_interactive_and_copilot_runs_are_not_sandboxed(on_path, posix):
     """The person driving an interactive session approves what it runs; Copilot has no
-    sandbox setting (see the README)."""
+    sandbox setting (see docs/APPLY.md)."""
     assert "--settings" not in agent.interactive_argv(agent.AgentSpec("claude"), "Go.")
     assert "--settings" not in agent.headless_argv(agent.AgentSpec("copilot"))
 

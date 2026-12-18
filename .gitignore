@@ -13,8 +13,12 @@ wheels/
 .pytest_cache/
 .ruff_cache/
 
-# Local config (copy .env.example to .env)
+# Local config (copy .env.example to .env, and prefs.example.yaml to prefs.yaml)
 .env
+/prefs.yaml
+
+# Your resume sources for `job-pipeline apply`: template.docx and Markdown about your experience
+/resume/
 
 # Scan output: per-run JSON reports and log backups
 runs/

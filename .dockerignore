@@ -10,3 +10,8 @@ applications/
 runs/
 .git/
 node_modules/
+prefs.yaml
+resume/
+applicant.yaml
+accounts.json
+browser-profile/

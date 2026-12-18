@@ -40,7 +40,7 @@ RUN --mount=type=bind,source=.,target=/ctx \
     fi \
     && git config --global --unset-all url."https://github.com/".insteadOf \
     && npm cache clean --force
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev

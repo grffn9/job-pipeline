@@ -1,0 +1,86 @@
+# Scanning
+
+How `scan` decides, per company:
+
+1. **Fetch** every posting from the company's public job-board API (Greenhouse, Lever, Ashby,
+   Workday, SmartRecruiters, Workable, Eightfold, Oracle Recruiting Cloud, Amazon). Big boards are
+   searched with AI/ML keywords instead of listed in full. Companies with no public API
+   (Google, Apple, Meta, …) are browsed by an AI agent (`source: llm`). Workplace (remote,
+   hybrid, onsite), countries and pay come from the board's own fields when it has them.
+2. **Prefilter** titles with broad regexes (AI/ML/FDE terms; drops senior, staff, lead,
+   manager, intern and co-op titles). At AI-native companies every engineering title passes.
+3. **Filter by location** (only with a [prefs file](PREFERENCES.md#preferences-prefsyaml)): a posting is
+   dropped only on positive evidence that none of its places suit you, for example every place
+   is outside `filters.countries`. An unknown place always keeps it. A Workday "3 Locations" is
+   looked up first and judged again once the real places are known.
+4. **Merge duplicates.** Postings with the same title become one job with extra locations,
+   kept by the posting with the best location (so its link and pay match where it ranks); a
+   posting dropped after its lookup never takes the others with it.
+   Near-duplicates (the same role with a level, place or team suffix, such as
+   "ML Engineer II - NYC" and "ML Engineer - Boston") become one job too: the member with the
+   best location wins, then the lowest level, then the first listed, and the others are kept as
+   its variants. Only these jobs go on to the LLM, so merging never adds LLM calls.
+5. **Classify** them with an LLM (`--llm auto` by default: see [AI models](#ai-models)): is it
+   really a target role, what level (entry/mid kept), which category.
+6. **Check each match's link** by opening it, and leave the job out when the link doesn't open
+   its posting. A 200 isn't enough, since most sites send a dead link to their search page: the
+   page must name the job in its title or main heading. Left out, with the reason in the
+   report: `link leads nowhere`, `link opens another page`, `posting has closed` and
+   `link couldn't be checked`. A page that can't be read (it rate-limits the scan, or needs
+   JavaScript) counts against a job only when an AI found it; one its own job board just listed
+   stays, as long as its link still points at that posting. When several postings were merged,
+   the next one with a working link takes a dead one's place. Online discovery checks the jobs
+   it finds the same way. Links of jobs already in the database, and of those you add yourself,
+   aren't checked.
+7. **Enrich** matches: required documents and essays from the job board's application form
+   where it exposes one (Greenhouse, Ashby, Workable, Lever), otherwise documents guessed from
+   the description; pay from the board's own data (Greenhouse's detail call, Ashby, Lever),
+   otherwise from the description; the deadline only when the posting
+   states one; the security-clearance requirement (rules first, the LLM only where the rules
+   can't tell). With `filters.active_clearance: true`, jobs that need an active clearance at
+   start are dropped.
+8. **Rank and save** to the job database in your prefs' rank order. A posting already there
+   (same URL, a known variant, same title, or a near-duplicate title) is folded into its row
+   instead of added again. The company is ticked in `companies.md` so the next run skips it.
+
+## AI models
+
+`--llm auto`, the default, works like [model-switchboard](https://github.com/grffn9/model-switchboard):
+each AI task (classify, enrich, rate the mission fit, judge an employer's job security, read a pasted posting, suggest job titles
+or companies, draft commute tiers, browse a careers site) goes to the best model that can run here, and to the next
+best if that one fails. [`ai_models.yaml`](../src/job_pipeline/ai_models.yaml) lists the models with
+a 0-10 skill per task, their price and whether they can search the web. A model can run when its
+CLI is installed or its key is set:
+
+| Key in `.env` | Models | Web search |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | Claude Opus, Sonnet and Haiku | yes |
+| `GEMINI_API_KEY` | Gemini 4 Hydrogen (free tier) | no |
+| `OPENAI_API_KEY` | GPT-6.1 Terra and GPT-6 Luna | no |
+| `OPENROUTER_API_KEY` | the decision models below (they pick, never answer) | - |
+
+With `OPENROUTER_API_KEY` set, a decision model picks the model for each call from the eight
+best scores, as in model-switchboard: [TypeSafe Jev](https://openrouter.ai/docs/guides/community/jev)
+first, then Microsoft-Decision-1.1, on OpenRouter's Decisions API (about 150 ms and $0.00006 a
+decision). It reads the task, how long the prompt is and an excerpt of it (never a pasted
+posting), and each candidate's cost and skill, on OpenRouter providers that don't keep data. Its
+pick runs first and the rest stay fallbacks; if no decision model answers, the best score runs.
+Set `router.decisionBackends: []` in your own model list to route on scores alone.
+
+**Limits.** When a provider answers with a rate or usage limit (or an account out of credit),
+that account is paused until the reset time it gives, or for an hour, and the task moves to
+another account. A limit hit while searching the web pauses only that account's web searches,
+since search can have its own quota (the Gemini API's free tier, for one); its plain calls keep
+running. Budgets are caps you choose per account in `ai_models.yaml`: the bundled list
+caps the Claude API at $20 and OpenRouter at $5 per rolling 30 days, counted from the tokens and
+web searches job-pipeline's own calls use (not spend from other apps). An account at its cap is
+skipped until the window rolls on. Pauses and spend go in one ledger every run on the machine
+shares, the ui and the scans it starts included: `runs/ai-usage.jsonl`, or
+`JOB_PIPELINE_AI_LEDGER`. It holds numbers only, never a prompt. `job-pipeline models` lists each
+model, whether it can run here and why not, and each account's spend against its budgets.
+
+Tasks that search the web (company suggestions, commute tiers, careers sites) need a model with
+web search. A task no model here can do says which key to set or CLI to install. A rate limit
+moves the task on to the next model; other failures stop it after three fallbacks. Use your own
+list with `JOB_PIPELINE_AI_MODELS=path/to/models.yaml`, or pass an explicit chain such as
+`--llm copilot,claude` to use only those CLIs in that order.
