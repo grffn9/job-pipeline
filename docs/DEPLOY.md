@@ -183,6 +183,31 @@ Two plans connect by their own sign-ins, as their providers allow:
 A server from before this change that set `AI_ALLOWED_EMAILS=*` in `.env` still lends your AI to
 everyone: remove that line to make them bring their own.
 
+### AI profiles from the portal
+
+Where a private deployment repo runs its `ai-profiles` service, a
+person can set up their AI once on the portal's profile page and every app uses it. Three settings
+in `.env`, all unset by default:
+
+- `AI_PROFILE_URL` is the service's address on the Docker network, `http://ai-profiles:8091`.
+- `AI_PROFILE_TOKEN` is this app's own token for it. Both are needed to turn profiles on. The token
+  can ask for any allowed person's keys, so no scan, build or agent the app starts gets it.
+- `AI_PROFILE_PAGE` is the portal's profile page, `https://<portal>/profile`, for a link in the
+  Profile tab. Without it the tab names the profile in plain text.
+
+A key someone saves in this app wins over their profile's key for the same provider, as does a
+provider they make active here; the profile fills in the rest. Profile keys stay in memory, for
+about a minute, and are never written to `/data`. Reading them doesn't need
+`JOB_PIPELINE_SECRET_KEY`; saving a key or making a provider active here still does.
+
+If the service can't be reached, the app uses what it last read for up to 10 minutes. After that
+an account with AI connected here runs on that alone, and any other is told its profile can't be
+reached. It never falls back to the server's AI, even for an account you lend it to.
+
+Profiles work only with Cloudflare Access sign-in, which verifies each email. With
+`AUTH_PROVIDER=app` or the development bypass (`DEV_AUTH_EMAIL`) they stay off, and a service
+token's account has none.
+
 ### Checking bring-your-own AI
 
 `tests/test_live_providers.py` makes the real provider requests: each key check refuses a

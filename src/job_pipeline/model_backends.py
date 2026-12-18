@@ -13,6 +13,8 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
+from . import service_tokens
+
 BRIDGE = Path(__file__).with_name("model_backends_bridge.mjs")
 REPO_NODE_MODULES = Path(__file__).resolve().parents[2] / "node_modules"
 
@@ -117,7 +119,7 @@ def call(
     found = entry()
     if found is None:
         raise ModelBackendsError("unavailable", "model-backends is not installed")
-    run_env = dict(os.environ if env is None else env)
+    run_env = service_tokens.without(os.environ if env is None else env)
     run_env[ENTRY_VAR] = found
     body = json.dumps({"action": action, **payload})
     try:

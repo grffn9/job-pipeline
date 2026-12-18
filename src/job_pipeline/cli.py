@@ -27,6 +27,7 @@ from . import (
     applicant,
     apply,
     boards,
+    central_ai,
     discovery,
     edits,
     fill,
@@ -41,6 +42,7 @@ from . import (
     rank,
     redact,
     router,
+    service_tokens,
     ui,
 )
 from . import prefs as prefs_file
@@ -1903,6 +1905,7 @@ def _ui_workspace(
 
     # one ledger for the server, whose own files its runs' agents can't read
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
+    env |= service_tokens.BLANK
     own_ledger = paths.runs / "ai-usage.jsonl"
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
@@ -1910,7 +1913,12 @@ def _ui_workspace(
         environ = dict(env)
         if credential.saved():  # read at each launch: the key may be saved or removed since
             environ |= credential.environ() | {AI_LEDGER_VAR: str(own_ledger)}
-            run_args = _on_own_key(run_args, credential.agent_provider() or "")
+            signed_in = environ[llm.OWN_AGENT_VAR]
+            if not signed_in and run_args[0] in ("apply", "revise", "read-form"):
+                profile = credential.profile()
+                if profile and profile["error"]:  # what its agent needs may be connected there
+                    raise central_ai.ProfileUnreachable()
+            run_args = _on_own_key(run_args, signed_in)
         elif not ai:  # no AI of its own, and the owner lent it none: none of the server's
             environ |= dict.fromkeys((*accounts.SERVER_AI_VARS, *accounts.GITHUB_TOKEN_VARS), "")
             if run_args and run_args[0] == "scan":
@@ -1920,11 +1928,17 @@ def _ui_workspace(
     def own_ai() -> router.Router | None:
         """The AI the account connected itself, from its encrypted credentials in its own
         folder (llm.user_backend, the entry point discovery, interview prep and packets share),
-        which its survey drafts, pulls and rescans use too; None when it has none."""
+        which its survey drafts, pulls and rescans use too; None when it has none and was lent
+        the server's, llm.AISetupRequired when it wasn't: what it had may be gone since the
+        caller checked. llm.AIUnreachable when its profile can't be read to know."""
         try:
             return llm.user_backend(paths.folder, credential=credential, ledger=own_ledger)
+        except llm.AIUnreachable:
+            raise
         except llm.AISetupRequired:
-            return None
+            if ai:
+                return None
+            raise
 
     def discovery_ai() -> router.Router:
         """Discovery's AI: the account's own, never the server's (llm.AISetupRequired)."""
@@ -1947,9 +1961,12 @@ def _ui_workspace(
         prefs = onboarding.prefs_for_answers(
             prefs_file.load_prefs(paths.prefs), answers, store.commute()
         )
-        backend = own_ai()
-        if backend is None and ai:
-            backend = router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger())
+        try:
+            backend = own_ai() or router.backend_for(llm.DEFAULT_LLM, None, _ai_ledger())
+        except llm.AIUnreachable:
+            raise
+        except llm.AISetupRequired:
+            backend = None
         target = onboarding.target_for_answers(answers, store.title_variants())
         return scan_company(company, backend, prefs, target=target)
 
@@ -2140,6 +2157,13 @@ def _own_keys_line(secret: bool) -> str:
     return f"Own AI: off (set {accounts.SECRET_VAR}; make one with `job-pipeline secret-key`)"
 
 
+def _profiles_line(access: bool) -> str:
+    """What the server says at start about people's AI profiles in the portal."""
+    if access:
+        return "AI profiles: on (an account uses the AI its person set up in the portal)"
+    return "AI profiles: off (only Cloudflare Access sign-in verifies whose email it is)"
+
+
 def cmd_ui(args) -> int:
     """Serve the page with the job table and an Apply button per job, each signed-in account
     on its own files."""
@@ -2171,9 +2195,15 @@ def cmd_ui(args) -> int:
     def find_board(company: str, careers: str, own_ai=None) -> dict:
         return llm.find_board(company, settings, own_ai or chain, careers=careers)
 
+    ai_profiles = central_ai.profiles()
+    # Elsewhere an email is only claimed (the page's own accounts) or assumed (the development
+    # bypass): it must not open that person's AI.
+    access = access_settings is not None and not access_settings.bypass
+    verified = ai_profiles if access else None
+
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
-        cred = accounts.credential(paths.folder)
+        cred = central_ai.credential(paths.folder, user.get("email"), verified)
         # The server's own AI (its keys and CLI logins) only when the owner opted in.
         ai = host_ai and policy.may_use_ai(user)
         who = accounts.identity(user)
@@ -2222,6 +2252,8 @@ def cmd_ui(args) -> int:
             _print(line)
         _print(_ai_line(policy, host_ai))
         _print(_own_keys_line(secret))
+        if ai_profiles is not None:
+            _print(_profiles_line(access))
         _print(_limits_line(limits))
         _print(_browser_forms_line(agent_fill.unavailable()))
         if not args.no_browser and os.environ.get("APP_ENV") == "development":
