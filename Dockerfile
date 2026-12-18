@@ -1,5 +1,5 @@
 FROM ghcr.io/astral-sh/uv:0.7.13 AS uv
-FROM node:22-trixie-slim AS node
+FROM node:24-trixie-slim AS node
 FROM python:3.12.11-slim
 COPY --from=uv /uv /uvx /bin/
 # Apply's agent is Claude Code, which runs on Node. It writes the documents with Python through
@@ -11,7 +11,7 @@ COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && apt-get update \
     && apt-get install -y --no-install-recommends libreoffice-writer-nogui fonts-liberation \
-        fonts-dejavu-core bubblewrap socat \
+        fonts-dejavu-core bubblewrap socat git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 ARG CLAUDE_CODE_VERSION=2.1.268
 # GitHub's Copilot CLI: what an account's own Copilot plan runs through (its Profile's Sign in
@@ -21,6 +21,25 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
         "@github/copilot@${COPILOT_CLI_VERSION}" && npm cache clean --force
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PYTHONUNBUFFERED=1
+COPY package.json package-lock.json ./
+# model-backends comes from a local checkout in the build context's `dev/model-backends` when one
+# is there (built if it has no dist/), else from GitHub as package-lock.json locks it. The lock
+# names it by an ssh URL, so it is fetched over https: no account, key or token is needed.
+RUN --mount=type=bind,source=.,target=/ctx \
+    git config --global url."https://github.com/".insteadOf ssh://git@github.com/ \
+    && git config --global --add url."https://github.com/".insteadOf git@github.com: \
+    && npm ci --omit=dev \
+    && if [ -f /ctx/dev/model-backends/package.json ]; then \
+        rm -rf node_modules/model-backends \
+        && mkdir node_modules/model-backends \
+        && (cd /ctx/dev/model-backends && tar --exclude=./node_modules --exclude=./.git -cf - .) \
+            | tar -xf - -C node_modules/model-backends \
+        && if [ ! -f node_modules/model-backends/dist/index.js ]; then \
+            (cd node_modules/model-backends && npm install --no-save --no-package-lock \
+                && npm run build); fi; \
+    fi \
+    && git config --global --unset-all url."https://github.com/".insteadOf \
+    && npm cache clean --force
 COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
@@ -29,9 +48,13 @@ RUN uv sync --frozen --no-dev
 # copied to /data on first start, never over a copy that is already there.
 COPY sources.yaml companies.md ./
 RUN useradd --create-home --uid 10001 appuser && mkdir /data && chown appuser:appuser /data
+COPY deploy/selfcheck.sh /usr/local/bin/selfcheck
 USER appuser
-ENV PATH="/app/.venv/bin:$PATH" JOB_PIPELINE_DB=/data/jobs.db JOB_PIPELINE_APPLICATIONS=/data/applications \
+ENV PATH="/app/.venv/bin:$PATH" NODE_PATH="/app/node_modules" \
+    JOB_PIPELINE_DB=/data/jobs.db JOB_PIPELINE_APPLICATIONS=/data/applications \
     JOB_PIPELINE_PROFILES=/data/profiles JOB_PIPELINE_RUNS=/data/runs \
     JOB_PIPELINE_SOURCES=/data/sources.yaml JOB_PIPELINE_COMPANIES=/data/companies.md \
     DISABLE_AUTOUPDATER=1
+# Reports missing Node, model-backends or soffice, then starts the command.
+ENTRYPOINT ["selfcheck"]
 CMD ["job-pipeline", "ui", "--no-browser"]

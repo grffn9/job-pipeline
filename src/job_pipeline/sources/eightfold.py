@@ -5,9 +5,11 @@ params: base (https://apply.careers.microsoft.com), domain (microsoft.com).
 
 from __future__ import annotations
 
+import re
+
 from ..http import FetchError, get_json, html_to_text
 from ..models import Job
-from . import Source
+from . import SLUG_RE, Source
 
 MAX_PER_QUERY = 200
 
@@ -56,4 +58,35 @@ def describe(job: Job, params: dict) -> str:
     return html_to_text(data.get("job_description", ""))
 
 
-SOURCE = Source("eightfold", fetch, ("base", "domain"), describe=describe, searchable=True)
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """Eightfold board params when a URL carries Eightfold's domain parameter."""
+    domains = query.get("domain", [])
+    if len(domains) != 1 or not SLUG_RE.fullmatch(domains[0]) or not SLUG_RE.fullmatch(host):
+        return None
+    if path == ["careers"] or (len(path) >= 2 and path[:2] == ["api", "apply"]):
+        return {"base": f"https://{host}", "domain": domains[0]}
+    return None
+
+
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """Eightfold params and job id from a careers posting URL."""
+    if path != ["careers"] or not SLUG_RE.fullmatch(host):
+        return None
+    pids, domains = query.get("pid", []), query.get("domain", [])
+    if len(pids) != 1 or len(domains) != 1:
+        return None
+    pid, domain = pids[0], domains[0]
+    if not re.fullmatch(r"[0-9]+", pid) or not SLUG_RE.fullmatch(domain):
+        return None
+    return {"base": f"https://{host}", "domain": domain}, f"ef:{domain}:{pid}"
+
+
+SOURCE = Source(
+    "eightfold",
+    fetch,
+    ("base", "domain"),
+    describe=describe,
+    searchable=True,
+    link=link,
+    board_link=board_link,
+)

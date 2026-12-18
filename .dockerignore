@@ -9,3 +9,4 @@ onboarding/
 applications/
 runs/
 .git/
+node_modules/

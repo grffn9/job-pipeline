@@ -1,11 +1,23 @@
 // The Account page (/account) of a server with accounts of its own: who is signed in, Sign
-// out, and Change your password; for the server's owner, People: everyone's sign-in, with
-// invite codes to make an account, reset codes for a forgotten password, and turning a
-// sign-in off or removing it. Every value is set as text.
+// out, AI provider connections (connect, validate, switch, remove via model-backends), and
+// Change your password; for the server's owner, People: everyone's sign-in, with invite codes to
+// make an account, reset codes for a forgotten password, and turning a sign-in off or removing it.
+// Every value is set as text.
 "use strict";
 
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').content;
+const AI_CONNECT_PARAM = "ai_connect";
 const $ = (sel) => document.querySelector(sel);
+
+const aiState = {
+  view: null,
+  busy: false,
+  claudeLogin: null,
+  claudeTerm: null,
+  claudeTimer: null,
+  deviceLogin: null,
+  deviceTimer: null,
+};
 
 async function api(path, body) {
   const opts =
@@ -37,13 +49,29 @@ function showError(message) {
   box.hidden = !message;
 }
 
+function aiError(message) {
+  const box = $("#ai-key-error");
+  box.textContent = message || "";
+  box.hidden = !message;
+}
+
+function aiNotice(message) {
+  const box = $("#ai-key-notice");
+  box.textContent = message || "";
+  box.hidden = !message;
+}
+
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
-    if (k === "onclick") node.addEventListener("click", v);
-    else node[k] = v;
+    if (k === "onclick" || k === "onsubmit") node.addEventListener(k.slice(2), v);
+    else if (k === "class") node.className = v;
+    else if (k in node && k !== "list" && k !== "type") node[k] = v;
+    else node.setAttribute(k, String(v));
   }
-  node.append(...children);
+  for (const child of children) {
+    if (child !== null && child !== undefined && child !== false) node.append(child);
+  }
   return node;
 }
 
@@ -103,9 +131,7 @@ function personActions(user) {
 }
 
 function showPeople(data) {
-  $("#people-lead").textContent = data.open_sign_up
-    ? "Anyone who can reach this server can create an account. Invite codes are optional."
-    : "People need an invite code from you to create an account.";
+  $("#people-lead").textContent = "People need an invite code from you to create an account.";
   $("#people-rows").replaceChildren(
     ...data.users.map((u) =>
       el(
@@ -137,6 +163,476 @@ function showPeople(data) {
   );
 }
 
+// --- Your AI: connect, validate, switch, and remove providers ---
+
+function providerUses(p) {
+  if (p.packets) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.web) return "Runs every AI step except building application packets.";
+  return "Runs setup drafts and AI-checked scans, without web search or application packets.";
+}
+
+function dollars(usd) {
+  return `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+}
+
+function showAiCap(view) {
+  const cap = view.cap || {};
+  $("#ai-cap-form").hidden = !view.saved;
+  $("#ai-cap-error").hidden = true;
+  const none = Boolean(cap.own) && cap.monthly_usd === null;
+  let status;
+  if (none) {
+    status = "No cap: AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
+  } else if (cap.own) {
+    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
+  } else if (cap.default != null) {
+    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
+  } else {
+    status = "This server sets no cap on your AI. Set one to pause its scans and drafts at an amount each month.";
+  }
+  $("#ai-cap-status").textContent = status;
+  $("#ai-cap-none").checked = none;
+  $("#ai-cap-input").disabled = none;
+  const amount = cap.own ? cap.monthly_usd : cap.default;
+  $("#ai-cap-input").value = amount == null ? "" : String(amount);
+}
+
+function showAiKey(view) {
+  const section = $("#ai-key");
+  section.hidden = !view.available;
+  if (!view.available) return;
+  const providers = view.providers || [];
+  const active = providers.find((p) => p.active);
+  $("#ai-key-title").textContent = view.ai ? "Your AI" : "Connect your AI to get started";
+  let status = active ? `Active provider: ${active.label}.` : "No active provider.";
+  if (!providers.some((p) => p.connected)) {
+    status += " Connect a provider to use your own AI account.";
+  } else if (view.agent === false) {
+    status += " To build application packets too, connect Claude, Anthropic, OpenRouter or GitHub Copilot.";
+  }
+  $("#ai-key-status").textContent = status;
+  aiState.view = view;
+  renderProviders();
+  aiError(view.error || "");
+  showAiCap(view);
+}
+
+function terminalLine(line) {
+  const parts = line.split(/(https:\/\/\S+)/).filter((part) => part !== "");
+  return el(
+    "span",
+    {},
+    ...parts.map((part) =>
+      part.startsWith("https://")
+        ? el("a", { href: part, target: "_blank", rel: "noopener noreferrer", textContent: part })
+        : part,
+    ),
+  );
+}
+
+function drawTerminal(snap) {
+  if (!aiState.claudeTerm || !snap) return;
+  aiState.claudeTerm.lines.replaceChildren(
+    ...(snap.lines || []).flatMap((line) => [terminalLine(line), "\n"]),
+  );
+}
+
+function claudeTerminal() {
+  const lines = el("pre", {
+    className: "ai-terminal",
+    "aria-live": "polite",
+    "aria-label": "Claude Code's sign-in",
+  });
+  const input = el("input", {
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    maxLength: 2000,
+    placeholder: "Paste the code Claude shows you",
+    "aria-label": "Type into Claude Code's sign-in",
+  });
+  const form = el(
+    "form",
+    {
+      className: "ai-key-form",
+      onsubmit: (e) => {
+        e.preventDefault();
+        typeIntoClaude(input);
+      },
+    },
+    input,
+    el("button", { type: "submit", className: "primary", textContent: "Send" }),
+    el("button", { type: "button", textContent: "Cancel", onclick: cancelClaude }),
+  );
+  aiState.claudeTerm = { lines, input };
+  drawTerminal(aiState.claudeLogin);
+  return el(
+    "div",
+    { className: "ai-terminal-box" },
+    el("p", {
+      className: "muted small",
+      textContent: "Open the link Claude Code shows, sign in to Claude there, then paste the code it gives you below.",
+    }),
+    lines,
+    form,
+  );
+}
+
+function deviceBox(d) {
+  return el(
+    "div",
+    { className: "ai-device" },
+    el(
+      "p",
+      {},
+      "Go to ",
+      el("a", {
+        href: d.verification_uri,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        textContent: d.verification_uri,
+      }),
+      " and enter ",
+      el("code", { className: "ai-device-code", textContent: d.user_code }),
+      ". This connects once GitHub says you've signed in.",
+    ),
+    el("button", { type: "button", textContent: "Cancel", onclick: cancelDevice }),
+  );
+}
+
+function providerCard(p) {
+  const input = el("input", {
+    type: "password",
+    autocomplete: "off",
+    spellcheck: "false",
+    maxLength: 600,
+    placeholder: p.placeholder || "",
+    "aria-label": `${p.label} API key`,
+  });
+  const form = el(
+    "form",
+    {
+      className: "ai-key-form",
+      onsubmit: (e) => {
+        e.preventDefault();
+        saveAiKey(p, input);
+      },
+    },
+    input,
+    el("button", {
+      type: "submit",
+      className: p.connected ? "" : "primary",
+      textContent: p.connected ? "Replace key" : "Connect",
+    }),
+    el("a", {
+      href: p.key_url,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      textContent: "Get a key",
+    }),
+  );
+  const methods = p.methods || [];
+  const signIn = methods.find((m) => m !== "key");
+  let action = null;
+  if (!p.connected && signIn === "oauth") {
+    action = el("button", {
+      type: "button",
+      className: "primary ai-sign-in",
+      textContent: `Connect with ${p.label}`,
+      onclick: () => signInTo(p),
+    });
+  } else if (!p.connected && signIn === "device") {
+    action =
+      aiState.deviceLogin?.provider === p.id
+        ? deviceBox(aiState.deviceLogin)
+        : el("button", {
+            type: "button",
+            className: "primary ai-sign-in",
+            textContent: "Sign in with GitHub",
+            onclick: () => signInWithDevice(p),
+          });
+  } else if (!p.connected && signIn === "terminal") {
+    action = aiState.claudeLogin
+      ? claudeTerminal()
+      : el("button", {
+          type: "button",
+          className: "primary ai-sign-in",
+          textContent: "Sign in to Claude",
+          onclick: signInToClaude,
+        });
+  }
+  const keyForm = methods.includes("key") ? form : null;
+  const unavailable = !p.connected && !methods.length && p.unavailable;
+  return el(
+    "li",
+    {
+      className: p.connected ? (p.active ? "ai-provider connected active" : "ai-provider connected") : "ai-provider",
+      "data-provider": p.id,
+    },
+    el(
+      "div",
+      { className: "ai-provider-head" },
+      el("strong", { textContent: p.label }),
+      p.connected ? el("span", { className: "ai-badge", textContent: p.active ? "Active" : "Connected" }) : null,
+      p.connected && !p.active
+        ? el("button", {
+            type: "button",
+            className: "ai-switch",
+            textContent: "Make active",
+            onclick: () => switchAiProvider(p),
+          })
+        : null,
+      p.connected
+        ? el("button", {
+            type: "button",
+            className: "ai-validate",
+            textContent: "Validate",
+            onclick: () => validateAiKey(p),
+          })
+        : null,
+      p.connected
+        ? el("button", {
+            type: "button",
+            className: "ai-disconnect",
+            textContent: "Remove",
+            onclick: () => removeAiKey(p),
+          })
+        : null,
+    ),
+    el("p", { className: "muted small", textContent: `${p.note} ${providerUses(p)}`.trim() }),
+    unavailable ? el("p", { className: "muted small ai-unavailable", textContent: p.unavailable }) : null,
+    action,
+    action && keyForm && !p.connected ? el("p", { className: "muted small ai-or", textContent: "or paste a key" }) : null,
+    keyForm,
+  );
+}
+
+function renderProviders() {
+  $("#ai-providers").replaceChildren(...(aiState.view?.providers || []).map(providerCard));
+}
+
+async function aiKeyChanged(request, done, unchecked = done) {
+  if (aiState.busy) return false;
+  aiState.busy = true;
+  aiError("");
+  aiNotice("");
+  try {
+    const view = await request();
+    showAiKey(view);
+    aiNotice(view.checked === false ? unchecked : done);
+    return true;
+  } catch (e) {
+    aiError(e.message);
+    return false;
+  } finally {
+    aiState.busy = false;
+  }
+}
+
+async function saveAiKey(p, input) {
+  const key = input.value.trim();
+  if (!key) {
+    aiError(`Paste your ${p.label} API key first`);
+    return;
+  }
+  if (await aiKeyChanged(
+    () => api("/api/ai-key", { key, provider: p.id }),
+    `Connected ${p.label}`,
+    `Connected ${p.label}. Verification is temporarily unavailable.`,
+  )) {
+    input.value = "";
+  }
+}
+
+function validateAiKey(p) {
+  return aiKeyChanged(
+    () => api("/api/ai-key/validate", { provider: p.id }),
+    `Validated ${p.label}`,
+    `Couldn't reach ${p.label} to validate the credential. Try again.`,
+  );
+}
+
+function switchAiProvider(p) {
+  return aiKeyChanged(() => api("/api/ai-key/switch", { provider: p.id }), `${p.label} is now active`);
+}
+
+function removeAiKey(p) {
+  return aiKeyChanged(() => api("/api/ai-key/remove", { provider: p.id }), `Removed ${p.label}`);
+}
+
+async function signInTo(p) {
+  if (aiState.busy) return;
+  aiState.busy = true;
+  aiError("");
+  aiNotice("");
+  try {
+    const { url } = await api("/api/ai-key/oauth", { provider: p.id, return_to: "/account" });
+    window.location.assign(url);
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    aiState.busy = false;
+  }
+}
+
+async function finishSignIn() {
+  const params = new URLSearchParams(window.location.search || "");
+  if (!params.has(AI_CONNECT_PARAM)) return;
+  window.history?.replaceState(null, "", window.location.pathname || "/account");
+  const code = params.get("code");
+  if (!code) {
+    aiError("The sign-in was cancelled, so nothing was connected");
+    return;
+  }
+  const label = aiState.view?.providers.find((p) => p.id === params.get(AI_CONNECT_PARAM))?.label || "your AI";
+  await aiKeyChanged(
+    () => api("/api/ai-key/oauth/finish", { code, state: params.get("state") || "" }),
+    `Connected ${label}`,
+    `Connected ${label}. Verification is temporarily unavailable.`,
+  );
+}
+
+async function signInWithDevice(p) {
+  if (aiState.busy) return;
+  aiState.busy = true;
+  aiError("");
+  aiNotice("");
+  try {
+    const d = await api("/api/ai-key/device", { provider: p.id });
+    aiState.deviceLogin = { ...d, provider: p.id, label: p.label };
+    renderProviders();
+    pollDevice();
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    aiState.busy = false;
+  }
+}
+
+function pollDevice() {
+  clearTimeout(aiState.deviceTimer);
+  const d = aiState.deviceLogin;
+  if (!d) return;
+  aiState.deviceTimer = setTimeout(async () => {
+    if (aiState.deviceLogin !== d) return;
+    try {
+      const reply = await api("/api/ai-key/device/poll", {});
+      if (reply.state === "connected") {
+        aiState.deviceLogin = null;
+        showAiKey(reply);
+        aiNotice(`Connected ${d.label}`);
+        return;
+      }
+      d.interval = reply.interval || d.interval;
+      pollDevice();
+    } catch (e) {
+      aiState.deviceLogin = null;
+      renderProviders();
+      aiError(e.message);
+    }
+  }, (d.interval || 5) * 1000);
+}
+
+function cancelDevice() {
+  clearTimeout(aiState.deviceTimer);
+  aiState.deviceLogin = null;
+  renderProviders();
+}
+
+async function signInToClaude() {
+  if (aiState.busy) return;
+  aiState.busy = true;
+  aiError("");
+  aiNotice("");
+  try {
+    aiState.claudeLogin = await api("/api/ai-key/claude", {});
+    renderProviders();
+    pollClaude();
+  } catch (e) {
+    aiError(e.message);
+  } finally {
+    aiState.busy = false;
+  }
+}
+
+function pollClaude() {
+  clearTimeout(aiState.claudeTimer);
+  if (aiState.claudeLogin?.state !== "running") return;
+  aiState.claudeTimer = setTimeout(async () => {
+    try {
+      await claudeChanged(await api("/api/ai-key/claude"));
+    } catch (e) {
+      aiError(e.message);
+    }
+  }, 1000);
+}
+
+async function claudeChanged(snap) {
+  aiState.claudeLogin = snap;
+  if (snap.state === "running") {
+    drawTerminal(snap);
+    pollClaude();
+    return;
+  }
+  aiState.claudeLogin = null;
+  aiState.claudeTerm = null;
+  if (snap.state === "signed-in") {
+    showAiKey(await api("/api/ai-key"));
+    aiNotice("Connected your Claude plan");
+    return;
+  }
+  renderProviders();
+  if (snap.state === "failed") aiError(snap.error || "Claude Code didn't finish signing in: try again");
+}
+
+async function typeIntoClaude(input) {
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  try {
+    await claudeChanged(await api("/api/ai-key/claude/type", { text }));
+  } catch (e) {
+    aiError(e.message);
+  }
+}
+
+async function cancelClaude() {
+  clearTimeout(aiState.claudeTimer);
+  try {
+    await api("/api/ai-key/claude/cancel", {});
+  } catch {
+    // it ends on its own after a while
+  }
+  aiState.claudeLogin = null;
+  aiState.claudeTerm = null;
+  renderProviders();
+}
+
+async function saveAiCap(e) {
+  e.preventDefault();
+  const error = $("#ai-cap-error");
+  error.hidden = true;
+  let monthly = null;
+  if (!$("#ai-cap-none").checked) {
+    monthly = Number($("#ai-cap-input").value);
+    if (!$("#ai-cap-input").value.trim() || !(monthly > 0)) {
+      error.textContent = "Type a monthly amount in US dollars, or tick No cap";
+      error.hidden = false;
+      return;
+    }
+  }
+  $("#ai-cap-save").disabled = true;
+  try {
+    showAiKey(await api("/api/ai-key/cap", { monthly_usd: monthly }));
+    aiNotice(monthly === null ? "Removed the cap on your AI" : `Capped your AI at ${dollars(monthly)} a month per provider`);
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    $("#ai-cap-save").disabled = false;
+  }
+}
+
 function wire() {
   $("#sign-out").addEventListener("click", async () => {
     await act(() => api("/api/auth/signout", {}));
@@ -166,6 +662,10 @@ function wire() {
       $("#invite-email").value = "";
     }
   });
+  $("#ai-cap-none").addEventListener("change", () => {
+    $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
+  });
+  $("#ai-cap-form").addEventListener("submit", saveAiCap);
 }
 
 async function start() {
@@ -174,6 +674,12 @@ async function start() {
     const me = await api("/api/auth/me");
     $("#me-name").textContent = me.user.name || "";
     $("#me-email").textContent = me.user.email || "";
+    try {
+      showAiKey(await api("/api/ai-key"));
+      await finishSignIn();
+    } catch (e) {
+      showError(`Couldn't load your AI providers: ${e.message}`);
+    }
     if (me.owner) {
       $("#people").hidden = false;
       showPeople(await api("/api/users"));

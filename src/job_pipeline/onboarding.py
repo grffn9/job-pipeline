@@ -89,7 +89,22 @@ FIELDS = (
     "Operations & Supply Chain",
     "Education",
     "Research",
+    "Creative, Arts & Media",
+    "Skilled Trades & Construction",
+    "Manufacturing & Production",
+    "Transportation & Logistics",
+    "Hospitality & Culinary",
+    "Legal & Compliance",
+    "Nonprofit & Social Services",
 )
+
+# Inputs tagged "for" a group show only to people whose chosen fields match one of its words
+# (everyone sees them until fields are chosen); work history and skills are asked of all.
+OCCUPATION_GROUPS = {
+    "creative": ["art", "creative", "design", "media", "music", "film", "photo", "writ"],
+    "trades": ["trade", "construction", "electric", "hvac", "plumb", "carpent", "weld",
+               "manufactur", "apprentice"],
+}  # fmt: skip
 
 TITLE_SUGGESTIONS = {
     "Software Engineering": [
@@ -169,6 +184,59 @@ TITLE_SUGGESTIONS = {
     ],
     "Education": ["Teacher", "Instructional Designer", "Curriculum Developer"],
     "Research": ["Research Scientist", "Research Engineer", "Research Assistant"],
+    "Creative, Arts & Media": [
+        "Graphic Designer",
+        "Illustrator",
+        "Fine Artist",
+        "Art Director",
+        "Photographer",
+        "Muralist",
+        "Video Editor",
+        "Gallery Assistant",
+    ],
+    "Skilled Trades & Construction": [
+        "Electrician",
+        "Journeyman Electrician",
+        "HVAC Technician",
+        "Plumber",
+        "Carpenter",
+        "Welder",
+        "Construction Superintendent",
+        "Maintenance Technician",
+    ],
+    "Manufacturing & Production": [
+        "CNC Machinist",
+        "Quality Control Inspector",
+        "Production Supervisor",
+        "Assembly Technician",
+        "Plant Operator",
+    ],
+    "Transportation & Logistics": [
+        "Commercial Driver",
+        "Logistics Coordinator",
+        "Fleet Manager",
+        "Warehouse Supervisor",
+        "Dispatcher",
+    ],
+    "Hospitality & Culinary": [
+        "Chef",
+        "Sous Chef",
+        "Hotel Manager",
+        "Event Coordinator",
+        "Pastry Chef",
+    ],
+    "Legal & Compliance": [
+        "Paralegal",
+        "Legal Assistant",
+        "Compliance Officer",
+        "Contracts Manager",
+    ],
+    "Nonprofit & Social Services": [
+        "Program Coordinator",
+        "Case Manager",
+        "Grant Writer",
+        "Community Organizer",
+    ],
 }
 
 PRIORITIES = (
@@ -275,29 +343,55 @@ STEPS: list[dict] = [
         "id": "education",
         "kind": "fields",
         "label": "Education",
-        "question": "Tell us about your education",
-        "help": "Add your most relevant college education. You can edit this later in Profile.",
+        "question": "Tell us about your education or training",
+        "help": "Optional: add college, trade school, apprenticeship, or certification details. "
+        "You can edit this later in Profile.",
+        "needed": False,
+        "groups": OCCUPATION_GROUPS,
         "inputs": [
             {
                 "key": "college",
-                "label": "College or university",
+                "label": "School, trade program, or apprenticeship",
                 "type": "text",
-                "required": True,
-                "placeholder": "Example University",
+                "placeholder": "State University, Trade School, or IBEW Apprenticeship",
             },
             {
                 "key": "majors",
-                "label": "Major(s)",
+                "label": "Field of study, trade, or focus",
                 "type": "text",
-                "required": True,
-                "placeholder": "Computer Science, Mathematics",
+                "placeholder": "Electrical Trades, Fine Arts, or Computer Science",
             },
-            {"key": "degree", "label": "Degree", "type": "text", "placeholder": "B.S."},
+            {
+                "key": "degree",
+                "label": "Degree, license, or certificate",
+                "type": "text",
+                "placeholder": "B.S., Journeyman License, or Certificate",
+            },
             {
                 "key": "graduation",
-                "label": "Graduation date",
+                "label": "Completion or graduation date",
                 "type": "text",
-                "placeholder": "May 2027",
+                "placeholder": "May 2027 or 2020",
+            },
+            {
+                "key": "licenses",
+                "label": "Trade licenses or certifications",
+                "type": "text",
+                "for": "trades",
+                "placeholder": "e.g. Journeyman Electrician #4821, OSHA-30",
+            },
+            {
+                "key": "apprenticeships",
+                "label": "Apprenticeships",
+                "type": "text",
+                "for": "trades",
+                "placeholder": "e.g. 5-year IBEW inside wireman apprenticeship",
+            },
+            {
+                "key": "skills",
+                "label": "Skills, tools, or mediums (comma-separated)",
+                "type": "text",
+                "placeholder": "e.g. conduit bending, oil painting, Python",
             },
         ],
     },
@@ -356,16 +450,16 @@ STEPS: list[dict] = [
         "kind": "experiences",
         "label": "Experiences",
         "question": "Tell us about your experiences",
-        "help": "Jobs, internships, projects, research, clubs, volunteering: anything you'd put "
-        "on a resume. Give each a title, describe what you did and what came of it, and link "
-        "or attach anything that shows it, such as a repo, a paper or a poster. Your resumes "
-        "and cover letters are written from these. Start with one and add as many as you like.",
-        "title_placeholder": "e.g. Machine learning intern, Acme Robotics",
-        "description_placeholder": "What you did, the tools you used, and what came of it",
+        "help": "Work history, apprenticeships, exhibitions, freelance projects, trade licenses, "
+        "or volunteering: anything you'd put on a resume or portfolio. Give each a title, "
+        "describe what you did and what came of it, and link or attach anything that shows it, "
+        "such as a portfolio, license, repo, or paper. Start with one and add as many as you like.",
+        "title_placeholder": "e.g. Journeyman Electrician, Mural Artist, or Software Engineer",
+        "description_placeholder": "What you did, tools/licenses/mediums used, and what came of it",
         "accept": list(ATTACHMENTS),
         "max_bytes": UPLOAD_LIMIT,
         "max": TEXT_LIMIT,
-        "min": 1,
+        "min": 0,  # work history is optional: a first job search has none to list
         "limit": EXPERIENCE_LIMIT,
         "links_limit": LINKS_PER_EXPERIENCE,
         "files_limit": FILES_PER_EXPERIENCE,
@@ -402,9 +496,11 @@ STEPS: list[dict] = [
     {
         "id": "links",
         "kind": "fields",
+        "groups": OCCUPATION_GROUPS,
         "label": "Links",
         "question": "Where can employers see your work?",
-        "help": "All optional. Forms ask for these, and they help tailor your applications.",
+        "help": "All optional. Add a portfolio, exhibition site, GitHub, LinkedIn, "
+        "or personal site.",
         "inputs": [
             {
                 "key": "linkedin",
@@ -416,7 +512,15 @@ STEPS: list[dict] = [
                 "key": "portfolio",
                 "label": "Portfolio",
                 "type": "url",
+                "for": "creative",
                 "placeholder": "https://your-portfolio.com",
+            },
+            {
+                "key": "exhibitions",
+                "label": "Exhibitions or shows",
+                "type": "url",
+                "for": "creative",
+                "placeholder": "https://gallery.com/your-exhibition",
             },
             {
                 "key": "github",
@@ -465,11 +569,12 @@ STEPS: list[dict] = [
         "help": "So we look for jobs at your level.",
         "options": _options(
             (
-                ("internship", "Internship or co-op"),
+                ("internship", "Internship, co-op, or apprenticeship"),
                 ("entry", "Entry level (0-2 years)"),
                 ("mid", "Mid level (2-5 years)"),
                 ("senior", "Senior (5+ years)"),
                 ("lead", "Lead or manager"),
+                ("any", "Any experience level"),
             )
         ),
     },
@@ -499,9 +604,11 @@ STEPS: list[dict] = [
         "kind": "text",
         "label": "Anything else",
         "question": "Anything else we should know?",
-        "help": "Optional: certifications, a security clearance, languages, industries or "
-        "companies to avoid, when you can start. Anything that helps match you to jobs.",
-        "placeholder": "e.g. Active Secret clearance; fluent in Spanish; can start in June",
+        "help": "Optional: skills, trade licenses, certifications, a security clearance, "
+        "languages, portfolios/exhibitions, industries or companies to avoid, when you can start. "
+        "Anything that helps match you to jobs.",
+        "placeholder": "e.g. Journeyman Electrician license; OSHA-30; fluent in Spanish; "
+        "can start in June",
         "max": TEXT_LIMIT,
     },
     {
@@ -709,7 +816,9 @@ def _experiences(spec: dict, value) -> list[dict]:
         where = f"Experience {n}"
         if not isinstance(item, dict):
             raise SurveyError(f"{where}: give it a title and a description")
-        if unknown := [k for k in item if k not in ("title", "description", "links", "files")]:
+        if unknown := [
+            k for k in item if k not in ("title", "description", "links", "files", "skills")
+        ]:
             raise SurveyError(f"{where}: unknown field {', '.join(map(str, unknown))}")
         title = _line(item.get("title") or "", f"{where}'s title", FIELD_LIMIT)
         if not title:
@@ -737,8 +846,22 @@ def _experiences(spec: dict, value) -> list[dict]:
         if len(files) > FILES_PER_EXPERIENCE:
             raise SurveyError(f"{where}: at most {FILES_PER_EXPERIENCE} files")
         attached = {f["file"]: f for f in (_attached(f, where) for f in files)}
-        out.append({"title": title, "description": about, "links": list(kept.values()),
-                    "files": list(attached.values())})  # fmt: skip
+        entry = {"title": title, "description": about, "links": list(kept.values()),
+                 "files": list(attached.values())}  # fmt: skip
+        raw_skills = item.get("skills")
+        if raw_skills is not None:
+            if isinstance(raw_skills, str):
+                raw_skills = [s.strip() for s in raw_skills.split(",") if s.strip()]
+            elif not isinstance(raw_skills, list):
+                raise SurveyError(f"{where}: skills must be a list or comma-separated text")
+            if not all(isinstance(s, str) for s in raw_skills):
+                raise SurveyError(f"{where}: each skill must be text")
+            skills = list(
+                dict.fromkeys(text for s in raw_skills if (text := _line(s, f"{where}'s skill")))
+            )
+            if skills:
+                entry["skills"] = skills
+        out.append(entry)
     return out
 
 
@@ -769,6 +892,24 @@ def next_step(answers: Mapping[str, object]) -> str | None:
     if all(s["id"] in answers for s in STEPS if s.get("needed", True)):
         return None
     return next(s["id"] for s in STEPS if s["id"] not in answers)
+
+
+def _asks_for_something(spec: Mapping[str, object]) -> bool:
+    """Whether a step holds an account's jobs and companies closed until it is answered: every
+    step the survey needs except a fields step none of whose inputs is required, which a blank
+    answer would complete anyway (Links, Relocation, Work authorization)."""
+    if not spec.get("needed", True):
+        return False
+    if spec["kind"] == "fields":
+        return any(field.get("required") for field in spec["inputs"])
+    return True
+
+
+def set_up(answers: Mapping[str, object]) -> bool:
+    """Whether the survey has what the account's jobs, companies and runs need: every step that
+    asks for something is answered (a skipped upload counts). True whenever the survey is
+    complete, and also for one sent through the API that left only all-optional steps blank."""
+    return all(s["id"] in answers for s in STEPS if _asks_for_something(s))
 
 
 # --- what the answers mean for the rest of the pipeline ---
@@ -1094,6 +1235,7 @@ class Onboarding:
             "needs_last_name": needs_last_name(data["answers"]),
             "next": upcoming,
             "complete": upcoming is None,
+            "set_up": set_up(data["answers"]),
         }
 
     def _shown(self, data: dict) -> dict:
@@ -1472,11 +1614,23 @@ def prefs_for_answers(
     )
     causes = answers.get("causes")
     kinds = answers.get("company_types")
+    fields = answers.get("fields")
+    level = answers.get("experience")
+    certs = tuple(credentials(answers))
+    exp_skills = tuple(skills_answered(answers))
     return replace(
         _commute_around(base, place, commute),
         home=place or base.home,
         rank=rank,
         titles=titles_answered(answers) or base.titles,
+        fields=tuple(str(f) for f in fields if isinstance(f, str) and f.strip())
+        if isinstance(fields, list) and fields
+        else base.fields,
+        experience_level=(
+            level if isinstance(level, str) and level in LEVELS else base.experience_level
+        ),
+        skills=exp_skills if (exp_skills or "experiences" in answers) else base.skills,
+        certifications=certs if "education" in answers else base.certifications,
         company_types=tuple(k for k in kinds if k in COMPANY_KINDS)
         if isinstance(kinds, list) and kinds
         else base.company_types,
@@ -1486,6 +1640,29 @@ def prefs_for_answers(
         if isinstance(causes, str) and causes.strip()
         else base.mission,
     )
+
+
+def _split(text: object) -> list[str]:
+    return [c.strip() for c in text.split(",") if c.strip()] if isinstance(text, str) else []
+
+
+def credentials(answers: dict) -> list[str]:
+    """The trade licenses, certifications and apprenticeships the education step holds."""
+    edu = answers.get("education") if isinstance(answers.get("education"), dict) else {}
+    return list(dict.fromkeys([*_split(edu.get("licenses")), *_split(edu.get("apprenticeships"))]))
+
+
+def skills_answered(answers: dict) -> list[str]:
+    """The skills typed on the education step, then those listed on each experience."""
+    edu = answers.get("education") if isinstance(answers.get("education"), dict) else {}
+    exps = answers.get("experiences") if isinstance(answers.get("experiences"), list) else []
+    found = _split(edu.get("skills"))
+    for item in exps:
+        if isinstance(item, dict):
+            found += [
+                s.strip() for s in (item.get("skills") or []) if isinstance(s, str) and s.strip()
+            ]
+    return list(dict.fromkeys(found))
 
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---

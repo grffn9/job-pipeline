@@ -357,3 +357,137 @@ def test_apply_url_is_the_boards_form_page_else_the_jobs_link(monkeypatch):
     assert posting.apply_url(stored(), ENTRY) == "https://apply.example/acme/fake:acme:42"
     assert posting.apply_url(stored(), None) == "https://boards.example/acme/jobs/42"
     assert posting.apply_url(stored(url=None), None) == ""
+
+
+def test_page_text_skips_aggregator_urls(monkeypatch):
+    monkeypatch.setattr(posting, "get_text", lambda _u: pytest.fail("must not fetch aggregator"))
+    assert posting.page_text("https://www.linkedin.com/jobs/view/123") == ""
+
+
+def test_extract_canonical_links_prioritizes_ats_and_skips_gated_pages():
+    html_body = (
+        '<html><head><link rel="canonical" href="https://www.indeed.com/viewjob?jk=1"></head>'
+        '<body><a href="https://careers.acme.example/about">About</a>'
+        '<a href="https://boards.greenhouse.io/acme/jobs/123">Apply</a></body></html>'
+    )
+    assert posting.extract_canonical_links(html_body) == [
+        "https://boards.greenhouse.io/acme/jobs/123",
+        "https://careers.acme.example/about",
+    ]
+    assert posting.is_gated('<div class="g-recaptcha"></div>')
+    assert (
+        posting.extract_canonical_links(
+            '<div class="g-recaptcha"><a href="https://acme.example">x</a></div>'
+        )
+        == []
+    )
+
+
+def test_extract_canonical_links_ignores_policy_social_and_same_host_links():
+    html_body = (
+        "<html><body>"
+        '<a href="https://example.org/privacy">Privacy Policy</a>'
+        '<a href="https://acme.example/terms-of-service">Terms</a>'
+        '<a href="https://twitter.com/acme">Twitter</a>'
+        '<a href="https://customboard.example/jobs/other">Other</a>'
+        '<a href="https://acme.example/blog">Blog</a>'
+        '<a href="https://careers.acme.example/jobs/42">Apply on company site</a>'
+        "</body></html>"
+    )
+    assert posting.extract_canonical_links(
+        html_body, base_url="https://customboard.example/jobs/1"
+    ) == ["https://careers.acme.example/jobs/42"]
+
+
+def test_resolve_canonical_url_rejects_unverified_redirect_params():
+    privacy_redir = "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fexample.org%2Fprivacy"
+    assert posting.resolve_canonical_url(privacy_redir) is None
+    ats_redir = (
+        "https://www.indeed.com/rc/clk?jk=abc&url="
+        "https%3A%2F%2Fboards.greenhouse.io%2Facme%2Fjobs%2F42"
+    )
+    assert posting.resolve_canonical_url(ats_redir) == "https://boards.greenhouse.io/acme/jobs/42"
+
+
+def test_a_company_matches_its_own_domain_not_a_subdomain_of_someone_elses():
+    assert posting.company_matches_host("Acme", "careers.acme.example")
+    assert posting.company_matches_host("Acme Robotics, Inc.", "www.acme.com")
+    assert posting.company_matches_host("Acme", "jobs.us.acme.co.uk")
+    assert not posting.company_matches_host("Acme", "acme.hiringfeed.example")
+    assert not posting.company_matches_host("Acme", "careers.acme.hiringfeed.example")
+    assert not posting.company_matches_host("Acme", "careers.globex.example")
+    # The name with a corporate word counts; inside a longer, unrelated name it doesn't.
+    assert posting.company_matches_host("Acme", "acmecareers.example")
+    assert posting.company_matches_host("Acme", "getacme.example")
+    assert not posting.company_matches_host("Acme", "acmejobboard.example")
+    assert not posting.company_matches_host("Acme Robotics", "robo.example")
+
+
+def test_ats_links_belong_to_the_company_whose_board_they_name():
+    own, other = (
+        "https://boards.greenhouse.io/acme/jobs/1",
+        "https://boards.greenhouse.io/globex/jobs/7",
+    )
+    assert posting.ats_matches_company(own, "Acme")
+    assert posting.ats_matches_company("https://jobs.lever.co/acme-robotics", "Acme Robotics Inc")
+    assert not posting.ats_matches_company(other, "Acme")
+    assert not posting.ats_matches_company("https://example.org/privacy", "Acme")
+    # A board whose name isn't the company's counts when its sources.yaml entry names it.
+    mapped = {"source": "greenhouse", "board": "globex"}
+    assert posting.ats_matches_company(other, "Acme", mapped)
+    assert not posting.ats_matches_company(other, "Acme", mapped | {"board": "initech"})
+    # A company named for the ATS doesn't own every board on it.
+    assert not posting.ats_matches_company(other, "Greenhouse Software")
+
+
+def test_extract_canonical_links_for_a_company_drops_other_employers_boards():
+    html_body = (
+        "<html><body>"
+        '<a href="https://boards.greenhouse.io/globex/jobs/7">Related jobs</a>'
+        '<a href="https://careers.acme.example/jobs/42">Apply</a>'
+        '<a href="https://boards.greenhouse.io/acme/jobs/9">Another opening</a>'
+        "</body></html>"
+    )
+    assert posting.extract_canonical_links(html_body, company="Acme") == [
+        "https://boards.greenhouse.io/acme/jobs/9",
+        "https://careers.acme.example/jobs/42",
+    ]
+    assert posting.extract_canonical_links(html_body)[0].endswith("/globex/jobs/7")
+
+
+def test_resolve_canonical_url_needs_an_established_employer_or_board():
+    agg = "https://www.indeed.com/viewjob?jk=abc"
+
+    def page(*links):
+        return lambda _u: "<html><body>" + "".join(links) + "</body></html>"
+
+    newsletter = '<a href="https://example.org/newsletter">Get job alerts</a>'
+    jobs_link = '<a href="https://example.org/jobs">Jobs</a>'
+    ours = '<a href="https://boards.greenhouse.io/acme/jobs/9">Apply</a>'
+    related = '<a href="https://boards.greenhouse.io/globex/jobs/7">Related jobs</a>'
+    site = '<a href="https://careers.acme.example/jobs/42">Apply on company site</a>'
+
+    # Without a company only an ATS board is established, and only when the page names one.
+    assert posting.resolve_canonical_url(agg, fetch_html=page(newsletter)) is None
+    assert posting.resolve_canonical_url(agg, fetch_html=page(jobs_link)) is None
+    assert posting.resolve_canonical_url(agg, fetch_html=page(site)) is None
+    assert posting.resolve_canonical_url(agg, fetch_html=page(newsletter, ours)) == (
+        "https://boards.greenhouse.io/acme/jobs/9"
+    )
+    assert posting.resolve_canonical_url(agg, fetch_html=page(related, ours)) is None
+    # With one, the page must link to that company's own board or site.
+    assert posting.resolve_canonical_url(agg, fetch_html=page(related, ours), company="Acme") == (
+        "https://boards.greenhouse.io/acme/jobs/9"
+    )
+    assert posting.resolve_canonical_url(agg, fetch_html=page(related, site), company="Acme") == (
+        "https://careers.acme.example/jobs/42"
+    )
+    assert (
+        posting.resolve_canonical_url(agg, fetch_html=page(newsletter, related), company="Acme")
+        is None
+    )
+    redirect = (
+        "https://www.indeed.com/rc/clk?url=https%3A%2F%2Fboards.greenhouse.io%2Fglobex%2Fjobs%2F7"
+    )
+    assert posting.resolve_canonical_url(redirect, company="Acme") is None
+    assert posting.resolve_canonical_url(redirect) == "https://boards.greenhouse.io/globex/jobs/7"

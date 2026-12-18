@@ -9,6 +9,7 @@ in an error message.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import time
@@ -17,9 +18,20 @@ import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
+from pathlib import Path
 
-from . import http  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+from . import http, model_backends  # noqa: F401  (verifies TLS with the OS trust store)
 from .llm import Backend, LLMError
+
+# Set by router.Router.run around each call: where model-backends keeps its usage ledger
+# (token counts and cost, never prompts), and the account whose own AI the call runs on (its
+# `forUser` UserAi; None for the server's own AI).
+LEDGER_PATH: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "job_pipeline_mb_ledger", default=None
+)
+RUN_USER: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "job_pipeline_mb_user", default=None
+)
 
 TIMEOUT = 600  # seconds for one call; a web-search task can take minutes
 MAX_TOKENS = 32000  # streamed, so a long company list and its thinking fit
@@ -96,11 +108,105 @@ def api_key(env: str, given: str = "") -> str:
     return key
 
 
+def _mb_run(
+    spec,
+    prompt: str,
+    web: bool = False,
+    *,
+    key: str = "",
+    max_tokens: int = 0,
+    searches: int = 0,
+) -> Reply:
+    """Execute one backend call through `model-backends`, mapping errors to LLMError/LimitError.
+    On an account's own AI (RUN_USER) the backend is bound to that account by `forUser`, which
+    gives it only the account's own key or CLI sign-in and refuses it when they don't open it,
+    so nothing falls back to the server's keys or CLI logins."""
+    mb_backend = model_backends.backend_to_mb(spec, web=web)
+    if key:
+        mb_backend["apiKey"] = key
+    mb_account = {
+        "id": mb_backend["account"],
+        "label": mb_backend["account"],
+        "kind": "subscription" if spec.adapter == "cli" else "api",
+        "limits": [],
+        "limitScope": "account",
+    }
+    try:
+        res = model_backends.run(
+            [mb_backend],
+            [mb_account],
+            prompt,
+            effort=getattr(spec, "effort", "") or "",
+            max_output_tokens=max_tokens,
+            user=RUN_USER.get(),
+            ledger_path=LEDGER_PATH.get(),
+            timeout=TIMEOUT,
+        )
+    except model_backends.ModelBackendsError as e:
+        msg = str(e)
+        low = msg.lower()
+        if e.kind == "rate_limit":
+            raise LimitError(msg, e.retry_after) from None
+        if e.kind == "auth" and any(
+            t in low
+            for t in (
+                "is not set",
+                "not found",
+                "not installed",
+                "sign in",
+                "not logged in",
+                "login",
+            )
+        ):
+            raise MissingError(msg) from None
+        if e.kind == "unavailable" and any(
+            t in low for t in ("could not start", "not found", "isn't installed")
+        ):
+            raise MissingError(msg) from None
+        raise LLMError(msg) from None
+    text = str(res.get("text") or "")
+    if not text.strip():
+        raise LLMError(f"{spec.model or spec.id} returned nothing")
+    return Reply.of(text, res.get("inputTokens", 0), res.get("outputTokens", 0), searches)
+
+
+def _mb_web(provider: str, spec, prompt: str, key: str, **extra) -> Reply:
+    """One web-search call through the bridge (model_backends.web_run), which makes it with the
+    account's own key: the Messages API's search tool, or Gemini's Google Search grounding. The
+    bridge's errors become LLMError, LimitError (a limit or out of credit) or MissingError."""
+    try:
+        res = model_backends.web_run(
+            provider,
+            key=key,
+            model=spec.model,
+            prompt=prompt,
+            effort=spec.effort or "",
+            what=spec.label or spec.model,
+            timeout=TIMEOUT,
+            **extra,
+        )
+    except model_backends.ModelBackendsError as e:
+        if e.kind == "rate_limit":
+            raise LimitError(str(e), e.retry_after) from None
+        raise LLMError(str(e)) from None
+    text = str(res.get("text") or "")
+    if not text.strip():
+        raise LLMError(f"{spec.model} returned nothing")
+    return Reply.of(
+        text, res.get("inputTokens", 0), res.get("outputTokens", 0), res.get("searches", 0)
+    )
+
+
 # ---------------------------------------------------------------- CLI
 
 
 def run_cli(spec, prompt: str, web: bool) -> str:
-    """The CLI backends job-pipeline always had, in their no-tools (or web-only) modes."""
+    """The CLI backends job-pipeline always had, in their no-tools (or web-only) modes. Claude
+    Code and Copilot run through model-backends when it is here; a web task, which its CLI
+    adapters don't offer (they run tool-free), and the Gemini CLI run through the bridge's
+    CLI runner (llm.Backend.run)."""
+    if not web and spec.cli in ("claude", "copilot") and model_backends.available():
+        return _mb_run(spec, prompt, web=False)
     backend = Backend(spec.cli, spec.model or None, env=spec.login)
     try:
         return backend.run(prompt, web=web)
@@ -119,7 +225,24 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
     router moves the task to another model."""
     import anthropic
 
-    client = anthropic.Anthropic(api_key=api_key(spec.api_key_env, spec.key), timeout=TIMEOUT)
+    key = api_key(spec.api_key_env, spec.key)
+    if model_backends.available():
+        if not web:
+            return _mb_run(
+                spec, prompt, web=False, key=key, max_tokens=spec.max_tokens or MAX_TOKENS
+            )
+        # model-backends' adapters have no server-side web search tool: the bridge makes it.
+        return _mb_web(
+            "anthropic",
+            spec,
+            prompt,
+            key,
+            max_tokens=spec.max_tokens or MAX_TOKENS,
+            searches=WEB_SEARCHES,
+            web_tool=spec.web_tool or "web_search_20260209",
+            key_name=spec.api_key_env,
+        )
+    client = anthropic.Anthropic(api_key=key, timeout=TIMEOUT)
     messages: list[dict] = [{"role": "user", "content": prompt}]
     request: dict = {"model": spec.model, "max_tokens": spec.max_tokens or MAX_TOKENS}
     if web:
@@ -209,6 +332,9 @@ def run_openai(spec, prompt: str, web: bool) -> str:
     OpenRouter's web plugin."""
     if web and not spec.web:
         raise LLMError(f"{spec.model} has no web search here")
+    key = api_key(spec.api_key_env, spec.key)
+    if model_backends.available():  # web: OpenRouter's web plugin, in extraBody
+        return _mb_run(spec, prompt, web=web, key=key, searches=1 if web else 0)
     body: dict = {**spec.extra_body, "model": spec.model,
                   "messages": [{"role": "user", "content": prompt}]}  # fmt: skip
     if web:
@@ -218,7 +344,7 @@ def run_openai(spec, prompt: str, web: bool) -> str:
     reply = _post(
         f"{spec.base_url.rstrip('/')}/chat/completions",
         body,
-        {"Authorization": f"Bearer {api_key(spec.api_key_env, spec.key)}"},
+        {"Authorization": f"Bearer {key}"},
         spec.label or spec.model,
     )
     try:
@@ -242,6 +368,12 @@ def run_openai(spec, prompt: str, web: bool) -> str:
 
 def run_gemini(spec, prompt: str, web: bool) -> str:
     """generateContent on the Gemini API, grounded in Google Search when web is set."""
+    key = api_key(spec.api_key_env, spec.key)
+    if model_backends.available():
+        if not web:
+            return _mb_run(spec, prompt, web=False, key=key)
+        # model-backends' adapters have no Google Search grounding: the bridge makes the call.
+        return _mb_web("gemini", spec, prompt, key, url=GEMINI_URL)
     body: dict = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
     if web:
         body["tools"] = [{"google_search": {}}]
@@ -251,7 +383,7 @@ def run_gemini(spec, prompt: str, web: bool) -> str:
     reply = _post(
         f"{GEMINI_URL}/models/{model}:generateContent",
         body,
-        {"x-goog-api-key": api_key(spec.api_key_env, spec.key)},
+        {"x-goog-api-key": key},
         spec.label or spec.model,
     )
     if block := (reply.get("promptFeedback") or {}).get("blockReason"):

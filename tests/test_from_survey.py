@@ -378,3 +378,20 @@ def test_causes_the_person_wrote_into_prefs_are_a_conflict(files):
     result = sync(files)
     assert [c.key for c in result.conflicts] == ["mission"] and result.held == [prefs]
     assert load_prefs(prefs).mission == "oceans"
+
+
+def test_licenses_apprenticeships_and_skills_reach_both_profiles(files):
+    store, prefs_path, person = files
+    store.answer(
+        "education",
+        {"licenses": "Journeyman Electrician #4821", "apprenticeships": "IBEW", "skills": "wiring"},
+    )
+    store.answer("links", {**LINKS, "portfolio": "https://maya.art", "exhibitions": ""})
+    sync(files)
+    prefs = load_prefs(prefs_path)
+    assert prefs.certifications == ("Journeyman Electrician #4821", "IBEW")
+    assert prefs.skills == ("wiring",)
+    profile = applicant.load(person)
+    assert profile.certifications == ("Journeyman Electrician #4821", "IBEW")
+    assert profile.skills == ("wiring",)
+    assert profile.links["portfolio"] == "https://maya.art"

@@ -1,5 +1,5 @@
 // The sign-in page (/signin) of a server with accounts of its own: sign in, make an account
-// (with the owner's invite code unless sign-up is open), or set a new password with a reset
+// (with the owner's invite code), or set a new password with a reset
 // code. The page opens in the mode its address names: #signup, #reset, or #invite=CODE /
 // #reset=CODE from a link the owner sent, with the code filled in. Each success signs the
 // browser in (the server sets its session cookie) and opens the app.
@@ -131,16 +131,6 @@ async function start() {
   const { mode, code } = fromAddress();
   if (code) $(`#form-${mode} input[name=code]`).value = code;
   show(mode);
-  try {
-    const resp = await fetch("/api/auth/options");
-    const options = await resp.json();
-    // Open sign-up needs no invite code: leave its field out.
-    const open = options.sign_up === "open";
-    $("#signup-code").hidden = open;
-    $("#signup-code-hint").hidden = open;
-  } catch {
-    // the code field stays: the server says if it isn't needed
-  }
 }
 
 start();

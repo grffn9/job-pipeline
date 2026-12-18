@@ -6,7 +6,7 @@ from .. import comp
 from ..http import get_json, html_to_text
 from ..location import _ISO3
 from ..models import Job
-from . import Source
+from . import SLUG_RE, Source
 
 MAX_PER_QUERY = 300
 
@@ -89,4 +89,21 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
     return list(seen.values())
 
 
-SOURCE = Source("amazon", fetch, (), searchable=True)
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """Amazon Jobs board match."""
+    return {} if host == "www.amazon.jobs" else None
+
+
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """Amazon Jobs posting link."""
+    if (
+        host == "www.amazon.jobs"
+        and len(path) >= 3
+        and path[1] == "jobs"
+        and SLUG_RE.fullmatch(path[2])
+    ):
+        return {}, f"amazon:{path[2]}"
+    return None
+
+
+SOURCE = Source("amazon", fetch, (), searchable=True, link=link, board_link=board_link)

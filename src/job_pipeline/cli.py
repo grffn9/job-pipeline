@@ -27,6 +27,7 @@ from . import (
     applicant,
     apply,
     boards,
+    discovery,
     edits,
     fill,
     from_survey,
@@ -55,7 +56,7 @@ from .companies import (
 )
 from .company_book import CompanyBook
 from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
-from .match import prefilter
+from .match import prefilter, target_for_prefs
 from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
 from .scan import Result, scan_company
@@ -119,10 +120,15 @@ def cmd_scan(args) -> int:
     except onboarding.OnboardingError as e:
         _print(f"error: {e}")
         return 2
-    if target is not None:  # its matches rank by the survey's titles, in its order
+    if target is None and not args.survey:
+        # prefs.yaml's own titles and level (any occupation, as `prefs from-survey` writes
+        # them); neither: today's AI/ML search. A level alone keeps that search at the level.
+        target = target_for_prefs(prefs)
+    if target is not None and target.titles:  # matches rank by the titles, in their order
         prefs = replace(prefs, titles=target.titles)
     # The role the summary calls out: the survey's first title, else forward-deployed (FDE).
-    lead = target.titles[0] if target is not None else "FDE"
+    titles = target.titles if target is not None else ()
+    lead = titles[0] if titles else "FDE"
     if args.survey_companies:
         if not args.survey:
             _print("error: --survey-companies needs --survey (the survey's folder)")
@@ -256,7 +262,7 @@ def cmd_scan(args) -> int:
         _print(f"LLM usage: {backend.usage()}")
     leads = [j for r in all_results for j in r.matches if _is_lead(j, lead)]
     if leads:
-        _print(f"\n{'Forward-deployed' if target is None else lead} roles:")
+        _print(f"\n{lead if titles else 'Forward-deployed'} roles:")
         for j in leads:
             _print(f"  {j.company}: {j.title} — {j.location} — {j.url}")
     return 0 if totals["errors"] == 0 else 1
@@ -1905,21 +1911,24 @@ def _ui_workspace(
         if credential.saved():  # read at each launch: the key may be saved or removed since
             environ |= credential.environ() | {AI_LEDGER_VAR: str(own_ledger)}
             run_args = _on_own_key(run_args, credential.agent_provider() or "")
-        elif not ai and run_args and run_args[0] == "scan":
-            run_args = _with_flag(run_args, "--llm", "none")
+        elif not ai:  # no AI of its own, and the owner lent it none: none of the server's
+            environ |= dict.fromkeys((*accounts.SERVER_AI_VARS, *accounts.GITHUB_TOKEN_VARS), "")
+            if run_args and run_args[0] == "scan":
+                run_args = _with_flag(run_args, "--llm", "none")
         return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
 
     def own_ai() -> router.Router | None:
-        """The AI the account's survey drafts, pulls and rescans use on its own key, or None
-        for the server's."""
-        if not credential.saved():
+        """The AI the account connected itself, from its encrypted credentials in its own
+        folder (llm.user_backend, the entry point discovery, interview prep and packets share),
+        which its survey drafts, pulls and rescans use too; None when it has none."""
+        try:
+            return llm.user_backend(paths.folder, credential=credential, ledger=own_ledger)
+        except llm.AISetupRequired:
             return None
-        return router.Router.load(
-            ledger=own_ledger,
-            own=credential.own_env(),
-            own_cap=credential.cap(),
-            own_logins=credential.logins(),
-        )
+
+    def discovery_ai() -> router.Router:
+        """Discovery's AI: the account's own, never the server's (llm.AISetupRequired)."""
+        return llm.user_backend(paths.folder, credential=credential, ledger=own_ledger)
 
     scan_args = ["scan", "--db", str(paths.db), "--sources", str(Path(args.sources).resolve()),
                  "--llm", llm.DEFAULT_LLM, "--no-tick"]  # fmt: skip
@@ -1949,10 +1958,30 @@ def _ui_workspace(
             db.add(matches, date.today().isoformat())
 
     sources = Path(args.sources).resolve()
+    own_sources = paths.onboarding / "sources.yaml"
+    own_companies = paths.onboarding / "companies.md"
+    book = CompanyBook(paths.onboarding, survey=store)  # per-account notes, scans, and boards
+
+    def base_sources() -> dict:
+        """The server's read-only sources.yaml."""
+        return load_sources(sources) if sources.exists() else {}
+
+    def own_sources_map() -> dict:
+        """Boards learned during this account's own company scans (isolated under profiles/)."""
+        with boards._SAVING:
+            if not own_sources.exists():
+                return {}
+            return boards._retrying(lambda: load_sources(own_sources))
 
     def on_file() -> dict:
-        """sources.yaml as it is now: a board the finder just added is scanned too."""
-        return load_sources(sources) if sources.exists() else {}
+        """sources.yaml plus this account's own boards (never shared across accounts)."""
+        merged = dict(base_sources())
+        by_lower = {k.lower(): k for k in merged}
+        for extra in (own_sources_map(), book.sources_map()):
+            for name, entry in extra.items():
+                key = by_lower.setdefault(name.lower(), name)
+                merged[key] = entry
+        return merged
 
     def propose(company: str, link: str) -> dict:
         return find_board(company, link, own_ai())
@@ -1970,10 +1999,37 @@ def _ui_workspace(
         careers=careers,
         can_propose=lambda: ai or credential.saved(),
     )
+    rescan_finder = boards.Finder(
+        own_sources,
+        own_companies,
+        propose if find_board else None,
+        careers=careers,
+        can_propose=lambda: ai or credential.saved(),
+    )
+
+    def find_for_rescan(company: str) -> dict:
+        current = on_file()
+        if company.lower() in {k.lower() for k in current}:
+            return onboarding.board_finder(current)(company)
+        return rescan_finder(company)
+
     fetch = onboarding.board_scanner(on_file, scan_for_survey, save, find=finder)
-    book = CompanyBook(paths.onboarding)  # the Companies tab's notes and how each scan went
+    rescan_fetch = onboarding.board_scanner(on_file, scan_for_survey, save, find=find_for_rescan)
     pull = onboarding.Pull(fetch, on_done=book.record_scan)
-    rescans = ui.CompanyScans(fetch, slots=limits.slots, usage=usage, on_done=book.record_scan)
+    rescans = ui.CompanyScans(
+        rescan_fetch, slots=limits.slots, usage=usage, on_done=book.record_scan
+    )
+    discovery_run = ui.DiscoveryRun(
+        lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
+        lambda: prefs_file.load_prefs(paths.prefs),
+        store,
+        sources=on_file,
+        fetch_page=lambda: discovery._DEFAULT_PAGE_FETCH,
+        slots=limits.slots,
+        usage=usage,
+        backups=lambda: paths.runs,
+        ai=discovery_ai,
+    )
     browser_forms = None
     if agent_fill.unavailable() is None:  # outside every packet folder, as previews are
         browser_forms = ui.BrowserForms(paths.runs / "forms", _ui_form_args(args, paths.db))
@@ -1999,6 +2055,7 @@ def _ui_workspace(
         credential=credential,
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
         own_ai=own_ai,
+        folder=paths.folder,  # the Interview Prep section's stages, interviews and prep
         own_cap_default=router.own_default_cap(),
         prefs_path=paths.prefs,
         applicant_path=paths.applicant,
@@ -2008,6 +2065,9 @@ def _ui_workspace(
         person=lambda: apply.applicant_name(ROOT, env),  # its applicant profile, else survey
         read_form=read_form,
         browser_forms=browser_forms,
+        sources=on_file,
+        discovery_fetch_page=discovery._DEFAULT_PAGE_FETCH,
+        discovery=discovery_run,
     )
 
 
@@ -2047,12 +2107,10 @@ def _sign_in_lines(sign_in: _SignIn, url: str) -> list[str]:
     store = sign_in.users
     if store is None:
         return []
-    who = (
-        "anyone who can reach this server may create an account"
-        if store.open_sign_up
-        else "people need an invite code from the owner to create an account"
-    )
-    lines = [f"Sign-in: accounts of its own ({who}; owner {store.owner})"]
+    lines = [
+        f"Sign-in: accounts of its own "
+        f"(people need an invite code from the owner to create an account; owner {store.owner})"
+    ]
     if not sign_in.local_owner and (code := store.owner_setup_code()):
         lines.append(
             f"Owner setup: create {store.owner}'s account at {url}signin#invite={code} "
@@ -2061,8 +2119,13 @@ def _sign_in_lines(sign_in: _SignIn, url: str) -> list[str]:
     return lines
 
 
-def _ai_line(policy: accounts.Policy) -> str:
+def _ai_line(policy: accounts.Policy, host_ai: bool = True) -> str:
     """What the server says at start about who uses its AI login."""
+    if not host_ai:
+        return (
+            "AI: every account uses only the AI it connects (to lend this server's, set "
+            f"{llm.HOST_AI_VAR}=1 or {accounts.AI_VAR})"
+        )
     if policy.ai_users is None:
         return "AI: every signed-in account may use the server's AI login"
     who = ", ".join(sorted(policy.ai_users)) or "nobody"
@@ -2091,6 +2154,7 @@ def cmd_ui(args) -> int:
         _print("WARNING: Cloudflare Access development bypass is enabled")
     agent.parse(args.llm, args.model)  # a setting apply would refuse stops here
     policy = accounts.policy(development_email=sign_in.development_email)
+    host_ai = llm.host_ai_opted_in()  # off by default: every account brings its own AI
     try:
         secret = accounts.credential(profiles).available()  # a bad secret stops here
         limits = _ui_limits()
@@ -2110,7 +2174,8 @@ def cmd_ui(args) -> int:
     def build(user: dict) -> ui.Workspace:
         paths = accounts.own_paths(profiles, user)
         cred = accounts.credential(paths.folder)
-        ai = policy.may_use_ai(user)
+        # The server's own AI (its keys and CLI logins) only when the owner opted in.
+        ai = host_ai and policy.may_use_ai(user)
         who = accounts.identity(user)
         return _ui_workspace(args, paths, ai, cred, find_board, limits, who)
 
@@ -2155,7 +2220,7 @@ def cmd_ui(args) -> int:
         _print(f"job-pipeline ui at {server.url} — Ctrl+C stops it, and any packet it is building")
         for line in _sign_in_lines(sign_in, server.url):
             _print(line)
-        _print(_ai_line(policy))
+        _print(_ai_line(policy, host_ai))
         _print(_own_keys_line(secret))
         _print(_limits_line(limits))
         _print(_browser_forms_line(agent_fill.unavailable()))

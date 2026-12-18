@@ -60,11 +60,23 @@ def test_sign_up_needs_an_invite_code_for_that_email(store):
         store.sign_up("new@example.com", "New", PASSWORD, code=code)
 
 
-def test_open_sign_up_needs_no_code_but_refuses_an_email_already_used(tmp_path, clock):
-    store = UserStore(tmp_path / "users.db", owner=OWNER, open_sign_up=True, now=clock)
-    store.sign_up("a@example.com", "A", PASSWORD)
-    with pytest.raises(SignInError, match="already has an account"):
+def test_a_code_is_required_without_revealing_whether_an_account_exists(store):
+    with pytest.raises(SignInError, match="invite code"):
+        store.sign_up("a@example.com", "A", PASSWORD)
+    code = store.invite("a@example.com")
+    store.sign_up("a@example.com", "A", PASSWORD, code=code)
+    with pytest.raises(SignInError) as existing:
         store.sign_up("A@example.com", "A again", PASSWORD)
+    with pytest.raises(SignInError) as unknown:
+        store.sign_up("other@example.com", "Other", PASSWORD)
+    assert str(existing.value) == str(unknown.value) == users.BAD_INVITE
+
+
+def test_open_sign_up_configuration_is_refused(tmp_path, clock):
+    with pytest.raises(ValueError, match="invite code"):
+        UserStore(tmp_path / "users.db", owner=OWNER, open_sign_up=True, now=clock)
+    with pytest.raises(RuntimeError, match="SIGN_UP must be invite"):
+        users.open_sign_up({"SIGN_UP": "open"})
 
 
 @pytest.mark.parametrize(
@@ -78,7 +90,7 @@ def test_open_sign_up_needs_no_code_but_refuses_an_email_already_used(tmp_path, 
     ],
 )
 def test_sign_up_checks_each_field(tmp_path, clock, email, name, password, why):
-    store = UserStore(tmp_path / "users.db", owner=OWNER, open_sign_up=True, now=clock)
+    store = UserStore(tmp_path / "users.db", owner=OWNER, now=clock)
     with pytest.raises(SignInError, match=why):
         store.sign_up(email, name, password)
 
@@ -153,6 +165,24 @@ def test_codes_expire(store, clock):
     clock.now += users.CODE_SECONDS + 1
     with pytest.raises(SignInError, match="invite code"):
         store.sign_up("a@example.com", "A", PASSWORD, code=code)
+
+
+def test_a_revoked_invite_cannot_be_redeemed_and_reissuing_replaces_the_code(store):
+    old = store.invite("a@example.com")
+    assert store.listing()["invites"][0]["email"] == "a@example.com"
+    store.cancel_invite("a@example.com")
+    assert store.listing()["invites"] == []
+    with pytest.raises(SignInError, match="invite code"):
+        store.sign_up("a@example.com", "A", PASSWORD, code=old)
+    new = store.invite("a@example.com")
+    assert new != old
+    with pytest.raises(SignInError, match="invite code"):
+        store.sign_up("a@example.com", "A", PASSWORD, code=old)
+    store.sign_up("a@example.com", "A", PASSWORD, code=new)
+    assert store.listing()["invites"] == []
+    store.remove("a@example.com")
+    with pytest.raises(SignInError, match="invite code"):
+        store.sign_up("a@example.com", "A", PASSWORD, code=new)
 
 
 def test_the_owner_lists_disables_and_removes_sign_ins(store):

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import balance, benefits, comp, growth, llm, match, posting, stability
 from .apply import MIN_POSTING, is_web_link
+from .companies import is_job_board
 from .db import parse_date
 from .models import Job
 from .sources import parse_link
@@ -26,13 +27,51 @@ def interactive() -> bool:
     return sys.stdin.isatty()
 
 
-def clean_link(text: str | None) -> str:
-    """The link without surrounding space, "" for none. Only web addresses are accepted: apply
-    fetches this link and opens it in the browser, so a file: or script link must not get in."""
+def clean_link(
+    text: str | None,
+    *,
+    resolve: Callable[[str], str | None] | None = None,
+) -> str:
+    """The link without surrounding space, "" for none. Only web addresses on a company's
+    own career site or ATS board are accepted: direct aggregator URLs (LinkedIn, Indeed,
+    Glassdoor, ZipRecruiter, ...) are rejected with EntryError unless resolved."""
     link = (text or "").strip()
-    if link and not is_web_link(link):
+    if not link:
+        return ""
+    if not is_web_link(link):
         raise EntryError(f"Not a web link: {link!r} (it should start with http:// or https://)")
+    if is_job_board(link):
+        if resolve is not None:
+            resolved = (resolve(link) or "").strip()
+            if (
+                resolved
+                and is_web_link(resolved)
+                and not is_job_board(resolved)
+                and not posting.is_non_career_url(resolved)
+            ):
+                return resolved
+        raise EntryError(
+            f"Direct aggregator URL is not allowed ({link!r}): provide the company's own "
+            "career site or ATS board link instead"
+        )
     return link
+
+
+def resolve_link(
+    text: str | None,
+    *,
+    resolve: Callable[[str], str | None] | None = None,
+    fetch_html: Callable[[str], str] | None = None,
+    company: str = "",
+) -> str:
+    """Validate and resolve a link to a canonical company career-site or ATS-board URL,
+    raising EntryError for direct aggregator URLs that remain unresolved."""
+    resolver = resolve
+    if resolver is None:
+        resolver = lambda u: posting.resolve_canonical_url(  # noqa: E731
+            u, fetch_html=fetch_html, company=company
+        )
+    return clean_link(text, resolve=resolver)
 
 
 def read_link(link: str, listings: posting.Listings | None = None) -> posting.Posting:
@@ -75,11 +114,14 @@ def draft(
     text: str,
     backend: llm.Backend | llm.Chain | None,
     listed: Job | None = None,
+    *,
+    resolve: Callable[[str], str | None] | None = None,
 ) -> tuple[Job, str]:
     """A job drafted from its posting text, and why the AI step gave nothing ("" if it ran or
     was off). The rules still fill what they can without it, and listed, the board's record of
     a posting read from it, gives the title and location. llm.NotAPosting passes through, so
     the caller can ask for the posting instead."""
+    link = clean_link(link, resolve=resolve)
     job, note = Job("", "", link), ""
     if text and backend is not None:
         try:
@@ -153,11 +195,11 @@ def ask_yes(question: str) -> bool:
         return False
 
 
-def _ask_link() -> str:
+def _ask_link(resolve: Callable[[str], str | None] | None = None) -> str:
     while True:
         answer = _ask("Link (or Enter to paste the posting)")  # input ending stops the entry
         try:
-            return clean_link(answer)
+            return clean_link(answer, resolve=resolve)
         except EntryError as e:
             print(e, flush=True)
 
@@ -248,14 +290,16 @@ def enter(
     backend: llm.Backend | llm.Chain | None,
     say: Callable[[str], None],
     known: Callable[[str], dict | None],
+    *,
+    resolve: Callable[[str], str | None] | None = None,
 ) -> Entry:
     """Gather one job: the link, its posting, a draft of its fields, then your corrections.
     known(link) finds a job already saved with that link, which ends the entry early."""
     if interactive():
         _allow_long_lines()
-    link = clean_link(given.link)
+    link = clean_link(given.link, resolve=resolve)
     if not link and not given.posting and interactive():
-        link = _ask_link()
+        link = _ask_link(resolve=resolve)
     if link and (row := known(link)):
         return Entry(Job(row["company"], row["title"], link), existing=row)
     text, fetched, listed = given.posting, False, None  # a pasted posting is drafted on its own
@@ -288,10 +332,13 @@ def from_link(
     link: str,
     backend: llm.Backend | llm.Chain | None,
     listings: posting.Listings | None = None,
+    *,
+    resolve: Callable[[str], str | None] | None = None,
 ) -> Entry:
     """A job from its link alone, for a batch (listings keeps each board's download for the
     next link): nobody is there to paste or correct it, so a page that can't be read or a
     draft without a company and title is an EntryError."""
+    link = clean_link(link, resolve=resolve)
     found = read_link(link, listings)
     text = found.text
     if not text:

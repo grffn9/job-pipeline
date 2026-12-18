@@ -61,7 +61,16 @@ The same steps work on Windows, macOS and Linux.
    cd job-pipeline
    uv sync
    uv sync --extra fill   # optional: Playwright, for `apply --fill`
+   npm ci                 # model-backends (Node 24+), which AI calls and connections go through
    ```
+
+   [model-backends](https://github.com/grffn9/model-backends) is a Node.js package, so
+   `package.json` (not `pyproject.toml`) pins it, from GitHub. A built checkout of it in your
+   `dev` folder (`~/dev/model-backends`, or `C:\dev\model-backends` on Windows; or wherever
+   `MODEL_BACKENDS_DIR` points) is used instead when present. Without Node or it (or with
+   `JOB_PIPELINE_MODEL_BACKENDS=off`), AI calls go straight to each provider as before. Where it
+   has no web search (the Claude and Gemini APIs' own search tools, a CLI's browsing tools), the
+   same Node bridge makes the call, with the account's own key or sign-in.
 
 3. **Settings:** copy `.env.example` to `.env` (`cp .env.example .env`; in PowerShell,
    `Copy-Item .env.example .env`) and put your own email in `DEV_AUTH_EMAIL`. Its defaults are
@@ -432,9 +441,12 @@ instead of the checklist) and never ticks the shared `companies.md`, and an emai
 this was added), job count and last activity.
 
 Each account brings its own AI. Apply, scan's AI classifier and the survey's AI drafts run on
-the AI an account connects in its Profile (below). The server's own claude or copilot login is
-spent only for its owner (`OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally), or for the accounts in
-`AI_ALLOWED_EMAILS` when it is set (`*`: everyone signed in). Until an account connects its AI it
+the AI an account connects in its Profile (below), and online discovery, Interview Prep and
+packet generation never use anything else: without it they answer 409
+`{"error": ..., "code": "ai_setup_required"}`. The server's own keys and claude or copilot login
+are lent to nobody by default, not even the owner; to lend them, opt in with
+`JOB_PIPELINE_WEB_HOST_AI=1` (then its owner, `OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally) or by
+listing the accounts in `AI_ALLOWED_EMAILS` (`*`: everyone signed in). Until an account connects its AI it
 can still fill in its profile, add companies and jobs themselves, scan with the regex prefilter
 only, and track statuses; its Apply buttons stay off.
 
@@ -530,8 +542,7 @@ The page opens on its sign-in screen. Who signs people in is `AUTH_PROVIDER` in 
   picture's menu, and signing in again opens the same account and its jobs. The owner
   (`OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally) creates their own account first: locally with no
   code, hosted with the one-time link the server prints at start. Anyone else needs an invite
-  code from the owner to create an account, unless `SIGN_UP=open` lets anyone who can reach the
-  server create one.
+  code from the owner to create an account. `SIGN_UP=open` is no longer supported.
 - `cloudflare` (the default anywhere else): Cloudflare Access signs you in before the page
   opens (an invited email and a one-time PIN; see [the deployment guide](docs/DEPLOY.md)), and
   the page has no sign-in screen of its own. With `APP_ENV=development` and `DEV_AUTH_EMAIL`, its

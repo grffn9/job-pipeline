@@ -978,6 +978,47 @@ def test_a_saved_experience_is_shown_again_and_its_parts_can_be_removed():
     ]
 
 
+TRADE = {"title": "Site estimator", "description": "Priced framing jobs.", "links": [], "files": []}
+
+
+def test_a_saved_skill_with_a_comma_stays_one_skill_when_only_the_description_is_edited():
+    saved = [{**TRADE, "skills": ["Planning, scheduling and estimating", "Blueprint reading"]}]
+    shown = experiences(
+        ["set:exp-0-description=Priced and scheduled framing jobs.", "submit"], saved
+    )
+    assert sent_answer(shown)["value"] == [
+        {**TRADE, "description": "Priced and scheduled framing jobs.",
+         "skills": ["Planning, scheduling and estimating", "Blueprint reading"]}
+    ]  # fmt: skip
+    shown = experiences([], saved)  # reopened, it is listed as the one skill it is
+    assert "Remove skill Planning, scheduling and estimating" in labels(shown)
+    assert "Remove skill Planning" not in labels(shown)
+
+
+def test_skills_typed_in_are_split_at_commas_added_and_removed_one_by_one():
+    shown = experiences([
+        "set:exp-0-title=Site estimator",
+        "set:exp-0-description=Priced framing jobs.",
+        "set:exp-0-skills=Welding, Blueprint reading, welding",
+        "click:Add skill to experience 1",
+        "click:Remove skill Welding",
+        "submit",
+    ])  # fmt: skip
+    assert sent_answer(shown)["value"] == [{**TRADE, "skills": ["Blueprint reading"]}]
+
+
+def test_a_skill_typed_but_not_added_is_still_saved_with_the_experience():
+    saved = [{**TRADE, "skills": ["Estimating"]}]
+    shown = experiences(["set:exp-0-skills=Conduit bending", "submit"], saved)
+    assert sent_answer(shown)["value"][0]["skills"] == ["Estimating", "Conduit bending"]
+
+
+def test_removing_the_last_saved_skill_saves_the_experience_without_skills():
+    saved = [{**TRADE, "skills": ["Estimating"]}]
+    shown = experiences(["click:Remove skill Estimating", "submit"], saved)
+    assert sent_answer(shown)["value"] == [TRADE]
+
+
 def test_the_summary_shows_each_experience_with_its_links_and_files():
     shown = summary_of(ALL_ANSWERED)["summary"]["Experiences"]
     assert "ML intern, Acme Robotics" in shown and "Built a grasp model." in shown
@@ -988,3 +1029,103 @@ def test_the_style_guide_uploads_say_so():
     view = survey_view(BEFORE_EXPERIENCES | {"experiences": []}, at="resume")
     shown = run_survey({"*": view}, [])
     assert "style guide" in shown["text"].lower()
+
+
+def _education_shown(fields: list[str], answer=None) -> dict:
+    before = {i: ["x"] for i in IDS[: IDS.index("education")]}
+    answers = before | {"fields": fields} | ({"education": answer} if answer else {})
+    return run_survey({"*": survey_view(answers, at="education")}, [])
+
+
+def _links_shown(fields: list[str], answer=None) -> dict:
+    before = {i: ["x"] for i in IDS[: IDS.index("links")]}
+    answers = before | {"fields": fields} | ({"links": answer} if answer else {})
+    return run_survey({"*": survey_view(answers, at="links")}, [])
+
+
+def test_an_electrician_sees_license_and_apprenticeship_fields_but_no_portfolio():
+    edu = _education_shown(["Skilled Trades & Construction"])["text"]
+    assert "Trade licenses or certifications" in edu and "Apprenticeships" in edu
+    assert "Skills, tools, or mediums" in edu
+    links = _links_shown(["Skilled Trades & Construction"])["text"]
+    assert "Portfolio" not in links and "Exhibitions" not in links
+
+
+def test_an_artist_sees_portfolio_and_exhibitions_but_no_trade_licenses():
+    links = _links_shown(["Creative, Arts & Media"])["text"]
+    assert "Portfolio" in links and "Exhibitions or shows" in links
+    edu = _education_shown(["Creative, Arts & Media"])["text"]
+    assert "Trade licenses or certifications" not in edu and "Skills, tools" in edu
+
+
+def test_a_computer_scientist_sees_neither_and_a_saved_value_stays_editable():
+    assert "Portfolio" not in _links_shown(["Software Engineering"])["text"]
+    assert "Apprenticeships" not in _education_shown(["Software Engineering"])["text"]
+    saved = _education_shown(["Software Engineering"], {"licenses": "AWS SA"})["text"]
+    assert "Trade licenses or certifications" in saved
+
+
+def test_the_survey_can_be_finished_with_no_work_history():
+    shown = experiences(["submit"])
+    assert sent_answer(shown) == {"step": "experiences", "value": []}
+
+
+def _screen(step_id: str, fields: list[str], saved=None, actions=()) -> dict:
+    before = {i: ["x"] for i in IDS[: IDS.index(step_id)]}
+    answers = before | {"fields": fields} | ({step_id: saved} if saved else {})
+    return run_survey({"*": survey_view(answers, at=step_id)}, list(actions))
+
+
+# Each persona: field, step, input ids with what is typed, and the one edited afterwards.
+WALKS = {
+    "artist": (
+        "Creative, Arts & Media",
+        "links",
+        {"portfolio": "https://maya.art", "exhibitions": "https://gallery.example/maya"},
+        ("portfolio", "https://maya.art/new"),
+    ),
+    "electrician": (
+        "Skilled Trades & Construction",
+        "education",
+        {
+            "licenses": "Journeyman Electrician #4821",
+            "apprenticeships": "IBEW apprenticeship",
+            "skills": "conduit bending",
+        },
+        ("licenses", "Journeyman Electrician #4821, OSHA-30"),
+    ),
+    "scientist": (
+        "Software Engineering",
+        "education",
+        {"skills": "Python, Rust"},
+        ("skills", "Python, Rust, Go"),
+    ),
+}
+
+
+@pytest.mark.parametrize("who", WALKS)
+def test_each_occupation_fills_saves_reopens_and_edits_through_the_survey(who):
+    field, step_id, typed, (edit_key, edit_value) = WALKS[who]
+    ids = {k: f"survey-{step_id}-{k}" for k in typed}
+    # Fill in the occupation's fields and submit.
+    shown = _screen(
+        step_id, [field], actions=[f"set:{ids[k]}={v}" for k, v in typed.items()] + ["submit"]
+    )
+    assert shown["error"] == ""
+    saved = sent_answer(shown)
+    assert saved["step"] == step_id
+    for key, text in typed.items():
+        assert saved["value"][key] == text
+    # Reopen with what was saved: the values are in the inputs, ready to edit.
+    reopened = _screen(step_id, [field], saved["value"])
+    for key, text in typed.items():
+        assert reopened["inputs"][ids[key]] == text
+    # Change one and submit again: the rest are kept.
+    edited = _screen(
+        step_id, [field], saved["value"], [f"set:{ids[edit_key]}={edit_value}", "submit"]
+    )
+    again = sent_answer(edited)["value"]
+    assert again[edit_key] == edit_value
+    for key, text in typed.items():
+        if key != edit_key:
+            assert again[key] == text

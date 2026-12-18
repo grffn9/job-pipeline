@@ -129,6 +129,16 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"site": site, **region}, f"lever:{site}:{posting_id}"
 
 
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """The Lever site params from a hosted board or posting URL."""
+    region = {"jobs.lever.co": {}, "jobs.eu.lever.co": {"region": "eu"}}.get(host)
+    if region is None or not path or not SLUG_RE.fullmatch(path[0]):
+        return None
+    if len(path) == 1 or (len(path) >= 2 and UUID_RE.fullmatch(path[1].lower())):
+        return {"site": path[0], **region}
+    return None
+
+
 SOURCE = Source(
     "lever",
     fetch,
@@ -136,6 +146,7 @@ SOURCE = Source(
     details=details,
     form=form,
     link=link,
+    board_link=board_link,
     apply_page=apply_page,
     read_one=read_one,
 )

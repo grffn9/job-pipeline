@@ -21,6 +21,9 @@
       <button type="button" role="tab" id="tab-btn-companies" data-tab="companies" aria-selected="false" hidden>
         Companies <span class="count" id="companies-count"></span>
       </button>
+      <button type="button" role="tab" id="tab-btn-interviews" data-tab="interviews" aria-selected="false" hidden>
+        Interview Prep
+      </button>
     </nav>
     <!-- The account menu: a default profile picture that opens Profile, Data and Sign out. -->
     <div class="account" id="account">
@@ -55,6 +58,7 @@
       <button type="button" id="banner-close" aria-label="Dismiss">×</button>
     </div>
   </div>
+  <div class="ai-setup" id="ai-setup-page" role="alert" hidden></div>
 
   <main>
     <section class="tab" id="tab-setup" role="tabpanel" aria-labelledby="menu-profile">
@@ -101,6 +105,8 @@
         <button type="button" id="order-reset" hidden
                 title="Forget the order you moved the rows into and show them best first">Back to rank order</button>
         <button type="button" id="add-job">Add job</button>
+        <button type="button" id="discover-jobs"
+                title="Search online job aggregators and resolve postings to company career sites">Online discovery</button>
         <button type="button" id="refresh">Refresh</button>
         <!-- Shown once the account has removed jobs, to put any back (app.js openRemoved). -->
         <button type="button" id="removed-jobs" hidden
@@ -111,6 +117,7 @@
       </div>
       <!-- The setup survey's company pull, while it is still adding jobs (app.js showPullProgress). -->
       <p class="pull-progress" id="pull-progress" role="status" hidden></p>
+      <section class="discover-status small" id="discover-status" role="status" hidden></section>
       <div class="formula-bar" aria-live="polite">
         <span class="cell-ref" id="cell-ref">—</span>
         <span class="fx">fx</span>
@@ -136,14 +143,15 @@
       <div class="toolbar">
         <input type="search" id="company-search" placeholder="Filter companies…" aria-label="Filter companies">
         <form class="company-add" id="company-add-form">
-          <input id="company-add-name" name="name" required maxlength="100" placeholder="Company name"
+          <input id="company-add-name" name="name" maxlength="100" placeholder="Company name (or career URL)"
                  aria-label="Company to add" autocomplete="organization">
           <input id="company-add-careers" name="careers" type="url" maxlength="200"
-                 placeholder="Careers page (optional)" aria-label="Its careers page">
+                 placeholder="Career URL (optional if name given)" aria-label="Its careers page">
           <button type="submit" class="primary" id="company-add">Add company</button>
         </form>
         <span class="spacer"></span>
         <button type="button" id="scan-selected">Scan checked companies</button>
+        <button type="button" id="refresh-checked-companies" title="Refresh all checked companies">Refresh checked</button>
         <button type="button" id="companies-refresh">Refresh</button>
       </div>
       <div class="scan-summary small" id="scan-summary" role="status" hidden></div>
@@ -173,6 +181,47 @@
       </footer>
     </section>
 
+    <!-- Interview Prep (app.js loadInterviews): each tracked job's stage, its upcoming
+         interviews, the interviews it has had, and practice questions and prep advice from the
+         account's AI. Every job, interview and AI text is set as text, never as markup. -->
+    <section class="tab" id="tab-interviews" role="tabpanel" aria-labelledby="tab-btn-interviews" hidden>
+      <div class="toolbar">
+        <form class="interview-track" id="interview-track-form">
+          <select id="interview-track-job" aria-label="Job to track" required></select>
+          <select id="interview-track-stage" aria-label="Its stage">
+            <option value="applied">Applied</option>
+            <option value="screening">Screening</option>
+            <option value="interviewing">Interviewing</option>
+            <option value="offer">Offer</option>
+            <option value="rejected">Rejected</option>
+            <option value="withdrawn">Withdrawn</option>
+          </select>
+          <button type="submit" class="primary" id="interview-track">Track this job</button>
+        </form>
+        <span class="spacer"></span>
+        <button type="button" id="interviews-refresh">Refresh</button>
+      </div>
+      <div class="interview-page">
+        <p class="muted small interview-help">
+          Keep each job's stage (applied, screening, interviewing, offer, rejected or withdrawn),
+          its upcoming interviews and who the interviewer is, and a log of the interviews you've
+          had with their outcomes. Generate practice questions and prep advice for a job from its
+          posting, your profile and those interviews.
+        </p>
+        <!-- Shown when generating prep finds no AI connected (app.js showInterviewAiSetup). -->
+        <div class="interview-ai-setup" id="interview-ai-setup" role="alert" hidden>
+          <p><strong>Set up your AI</strong> to get practice questions and prep advice.
+            <span id="interview-ai-setup-text"></span></p>
+          <span id="interview-ai-setup-link"></span>
+          <button type="button" class="primary" id="interview-ai-setup-open">Set up your AI</button>
+        </div>
+        <p class="muted" id="interviews-empty" hidden>
+          No jobs tracked yet: pick one above and its stage to start.
+        </p>
+        <div class="interview-list" id="interview-list"></div>
+      </div>
+    </section>
+
     <section class="tab" id="tab-data" role="tabpanel" aria-labelledby="menu-data" hidden>
       <div class="data-page">
         <h2>Your data</h2>
@@ -197,8 +246,8 @@
     <form id="add-job-form" method="dialog">
       <h2 id="add-job-title">Add a job</h2>
       <p class="muted">Add a posting you found yourself. A web link lets Apply re-read the posting.</p>
-      <label>Company <input id="add-company" name="company" required maxlength="200" autocomplete="organization"></label>
-      <label>Position <input id="add-title" name="title" required maxlength="300" autocomplete="organization-title"></label>
+      <label>Company <input id="add-company" name="company" maxlength="200" autocomplete="organization"></label>
+      <label>Position <input id="add-title" name="title" maxlength="300" autocomplete="organization-title"></label>
       <label>Posting link <input id="add-url" name="url" type="url" maxlength="2000" placeholder="https://…"></label>
       <label>How you learned of it <input id="add-learned-via" name="learned_via" maxlength="200" placeholder="e.g. a referral, LinkedIn, a career fair"></label>
       <label>Notes <textarea id="add-notes" name="notes" maxlength="4000"></textarea></label>
@@ -206,6 +255,23 @@
       <div class="dialog-actions">
         <button type="button" id="add-job-cancel">Cancel</button>
         <button type="submit" class="primary" id="add-job-save">Add job</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="discover-dialog" aria-labelledby="discover-title">
+    <form id="discover-form" method="dialog">
+      <h2 id="discover-title">Online discovery</h2>
+      <p class="muted">Search online aggregators for roles and resolve them to each company's own career site or ATS board.</p>
+      <label>Search queries (optional, one per line or comma-separated)
+        <textarea id="discover-queries" name="queries" rows="3" maxlength="2000"
+                  placeholder="e.g. AI Engineer&#10;Forward Deployed Engineer"></textarea>
+      </label>
+      <label class="toggle"><input type="checkbox" id="discover-filter-prefs"> Only keep jobs matching my preferences</label>
+      <p class="survey-error" id="discover-error" role="alert" hidden></p>
+      <div class="ai-setup" id="discover-ai-setup" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" id="discover-cancel">Cancel</button>
+        <button type="submit" class="primary" id="discover-start">Run discovery</button>
       </div>
     </form>
   </dialog>
@@ -302,6 +368,45 @@
           </section>
         </aside>
       </div>
+      <!-- Outside the collapsed build controls, so a failure of any packet AI action shows. -->
+      <p class="survey-error" id="packet-build-error" role="alert" hidden></p>
+      <!-- Shown when an AI action finds no AI connected (app.js showAiSetup). -->
+      <div class="ai-setup" id="packet-ai-setup" role="alert" hidden></div>
+      <details class="packet-build" id="packet-build">
+        <summary>Build the packet with your AI: upload a resume, or add your own questions</summary>
+        <label for="packet-upload">Upload your resume or CV to tailor (.docx, .pdf or .txt)</label>
+        <input type="file" id="packet-upload" accept=".docx,.pdf,.txt">
+        <p class="review-note muted" id="packet-upload-status" role="status"></p>
+        <label for="packet-source">Build it from</label>
+        <select id="packet-source">
+          <option value="profile">Generate from my profile</option>
+          <option value="upload">Tailor my uploaded resume</option>
+        </select>
+        <button type="button" id="packet-generate">Generate from my profile</button>
+        <h4>Your own application questions</h4>
+        <ul class="packet-questions" id="packet-questions"></ul>
+        <label for="packet-question-new">Add a question the application asks</label>
+        <input type="text" id="packet-question-new" maxlength="600">
+        <button type="button" id="packet-question-add">Add question</button>
+        <button type="button" id="packet-answer" disabled>Answer my questions</button>
+      </details>
+      <section class="review-packet" id="review-packet" aria-labelledby="review-packet-title" hidden>
+        <h3 id="review-packet-title">Packet preview and approval</h3>
+        <p class="review-note" id="review-approval" role="status"></p>
+        <pre class="review-packet-text" id="review-packet-text" tabindex="0"></pre>
+        <form id="packet-revise-form" class="review-form">
+          <label for="packet-revise-notes">Ask the AI to revise the packet (clears approval)</label>
+          <select id="packet-revise-piece" aria-label="Piece to revise">
+            <option value="resume">Resume</option>
+            <option value="letter">Cover letter</option>
+            <option value="answers">Answers</option>
+          </select>
+          <textarea id="packet-revise-notes" rows="3" maxlength="2000"></textarea>
+          <p class="survey-error" id="packet-revise-error" role="alert" hidden></p>
+          <button type="submit" id="packet-revise-submit">Revise packet</button>
+        </form>
+        <button type="button" id="review-approve" class="primary">Approve packet</button>
+      </section>
       <p class="review-note muted" id="review-pdfs-note" role="status" hidden></p>
       <footer class="dialog-actions review-actions">
         <button type="button" id="review-done">Close</button>

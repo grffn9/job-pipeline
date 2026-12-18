@@ -31,7 +31,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import culture, match
+from . import culture, match, model_backends
 from .comp import Pay, _plausible
 from .companies import is_job_board
 from .models import CATEGORIES, Job
@@ -68,6 +68,7 @@ OWN_KEY_VARS = API_KEY_VARS  # every provider an account may connect (accounts.P
 # (claude: CLAUDE_CONFIG_DIR is its Claude Code folder; copilot: COPILOT_GITHUB_TOKEN its token).
 OWN_AGENT_VAR = "JOB_PIPELINE_OWN_AGENT"
 OWN_LOGINS_VAR = "JOB_PIPELINE_OWN_LOGINS"
+OWN_PROVIDER_VAR = "JOB_PIPELINE_OWN_PROVIDER"
 # Where Claude Code reaches Claude through OpenRouter: an account connected to OpenRouter alone
 # signs its apply agent in there, with that key as ANTHROPIC_AUTH_TOKEN.
 OPENROUTER_ANTHROPIC_URL = "https://openrouter.ai/api"
@@ -91,6 +92,15 @@ def own_logins(environ=None) -> dict[str, dict[str, str]] | None:
     return {n.strip(): {} for n in names if n.strip() in ("claude", "copilot")}
 
 
+def own_provider(environ=None) -> str | None:
+    """The provider this run on an account's own AI switched to, or None for automatic order."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return None
+    value = (env.get(OWN_PROVIDER_VAR) or "").strip()
+    return value or None
+
+
 # In a run on the account's own key, the monthly USD cap it set on that key ("none": no cap);
 # blank, or a value that isn't one, keeps the model list's limits (accounts.Credential.cap).
 OWN_CAP_VAR = "JOB_PIPELINE_OWN_AI_CAP"
@@ -111,6 +121,82 @@ def own_cap(environ=None) -> float | None:
     except ValueError:
         return None
     return usd if math.isfinite(usd) and usd > 0 else None
+
+
+# --- a web user's own AI: the one entry point discovery, interview prep and packets call ---
+
+# The error every web AI action answers with while the signed-in account has no AI of its own
+# connected, so the page can show its "connect your AI" prompt. Over HTTP it is always
+#     409 Conflict  {"error": "<what to do, no server paths>", "code": "ai_setup_required"}
+# (AISetupRequired.status and .body()); interview_api and packet_api answer it, ui.py turns
+# the exception into it, and nothing is sent to any provider first.
+AI_SETUP_REQUIRED = "ai_setup_required"
+AI_SETUP_STATUS = 409
+NO_AI = "Connect your AI first: add an AI key or sign-in in your account settings."
+# The owner's explicit opt-in (off by default) to lend this server's own AI, its API keys in
+# the environment and its CLI logins, to the web accounts accounts.Policy allows
+# (OWNER_EMAIL, or AI_ALLOWED_EMAILS; setting AI_ALLOWED_EMAILS also opts in). Off, every web
+# account uses only the AI it connected itself. The single-user CLI never reads it.
+HOST_AI_VAR = "JOB_PIPELINE_WEB_HOST_AI"
+ON = ("1", "true", "yes", "on")
+
+
+class AISetupRequired(LLMError):
+    """The account has no AI of its own connected, so nothing was asked of any provider.
+    status and body() are the HTTP answer documented at AI_SETUP_REQUIRED."""
+
+    code = AI_SETUP_REQUIRED
+    status = AI_SETUP_STATUS
+
+    def __init__(self, message: str = NO_AI):
+        super().__init__(message)
+
+    def body(self) -> dict[str, str]:
+        return {"error": str(self), "code": self.code}
+
+
+def host_ai_opted_in(environ=None) -> bool:
+    """Whether the owner opted in to lending the server's own AI to web accounts: HOST_AI_VAR
+    is on, or AI_ALLOWED_EMAILS names who may use it. Off unless one of them is set."""
+    env = os.environ if environ is None else environ
+    if (env.get(HOST_AI_VAR) or "").strip().lower() in ON:
+        return True
+    return bool((env.get("AI_ALLOWED_EMAILS") or "").strip())
+
+
+def user_backend(folder, *, credential=None, ledger=None, environ=None):
+    """The AI a web account's requests run on: a router.Router built only from the encrypted
+    credentials in its own folder (profiles/<key>/, accounts.Credential): its API keys, the
+    plans it signed in to, its monthly cap and the provider it picked. Host API keys in the
+    environment and the server's CLI logins are never among its backends, and its spend and
+    pauses go in its own ledger (<folder>/runs/ai-usage.jsonl unless ledger is given).
+
+    AISetupRequired, before any provider is asked, when it has none connected (or its saved
+    keys can't be read, or open no model). credential: the account's Credential when the
+    caller already holds it; by default read from folder with JOB_PIPELINE_SECRET_KEY."""
+    from . import accounts, router  # they import this module
+
+    folder = Path(folder)
+    cred = credential if credential is not None else accounts.credential(folder, environ)
+    try:
+        if not cred.saved():
+            raise AISetupRequired()
+        own, logins = cred.own_env(), cred.logins()
+        if not own and not logins:
+            raise AISetupRequired()
+        backend = router.Router.load(
+            ledger=Path(ledger) if ledger is not None else folder / "runs" / "ai-usage.jsonl",
+            own=own,
+            own_cap=cred.cap(),
+            own_logins=logins,
+        )
+        if hasattr(backend, "preferred_provider"):
+            backend.preferred_provider = cred.preferred_provider()
+    except accounts.CredentialError:
+        raise AISetupRequired() from None
+    if not getattr(backend, "backends", True):
+        raise AISetupRequired()
+    return backend
 
 
 SIGNED_OUT = re.compile(r"/login|not logged in|log ?in (?:again|first|to)|invalid api key", re.I)
@@ -324,27 +410,41 @@ class Backend:
             env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
         try:
             with _no_tools_workspace(files) if files else nullcontext() as cwd:
-                proc = subprocess.run(
-                    launch_command(cmd),
-                    input=prompt,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self.timeout,
-                    cwd=cwd,
-                    env=env,
-                )
-        except subprocess.TimeoutExpired as e:
+                code, out, err = self._exec(cmd, prompt, env, cwd)
+        except (subprocess.TimeoutExpired, TimeoutError) as e:
             raise LLMError(f"{self.name} timed out after {self.timeout}s") from e
-        if proc.returncode != 0:
-            err = (proc.stderr.strip() or proc.stdout.strip())[:500]
+        if code != 0:
+            err = (err.strip() or out.strip())[:500]
             if SIGNED_OUT.search(err):
                 raise LLMError(f"the {self.name} CLI isn't signed in: {err[:200]}")
-            raise LLMError(f"{self.name} exited {proc.returncode}: {err}")
-        if not proc.stdout.strip():
+            raise LLMError(f"{self.name} exited {code}: {err}")
+        if not out.strip():
             raise LLMError(f"{self.name} returned nothing")
-        return proc.stdout
+        return out
+
+    def _exec(self, cmd: list[str], prompt: str, env: dict[str, str], cwd) -> tuple[int, str, str]:
+        """Run the CLI with the prompt on stdin: (exit code, stdout, stderr). Through the
+        model-backends bridge when it is here (the prompt and the account's own sign-in go to it
+        over stdin, never argv), else directly."""
+        if model_backends.available():
+            try:
+                return model_backends.cli_exec(
+                    launch_command(cmd), prompt, env=env, cwd=cwd, timeout=self.timeout
+                )
+            except model_backends.ModelBackendsError as e:
+                raise LLMError(f"{self.name} couldn't run through model-backends: {e}") from None
+        proc = subprocess.run(
+            launch_command(cmd),
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=self.timeout,
+            cwd=cwd,
+            env=env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
 
 
 class Chain:
@@ -458,15 +558,25 @@ _AI_SCREEN = (
 
 
 def _roles(target: match.Target) -> str:
-    return "; ".join(one_line(t) for t in target.titles)
+    """The roles a target asks for: its titles, or today's AI/ML roles when it names none."""
+    return "; ".join(one_line(t) for t in target.titles) or TARGET_ROLES
 
 
 def _level_wanted(target: match.Target) -> str:
-    return match.LEVEL_TEXT.get(target.level, "an entry or mid-level role (0-3 years)")
+    return match.LEVEL_TEXT.get(target.level or "any", match.LEVEL_TEXT["any"])
 
 
 def _target_screen(target: match.Target) -> str:
     """The classify instructions for the roles and level a setup survey asks for."""
+    if not target.titles:  # no titles: today's AI/ML roles, at the level asked for
+        category = f"- category: one of {list(CATEGORIES)}.\n\n"
+        first = "FDE"
+    else:
+        category = (
+            "- category: the target role it fits best, written exactly as listed above, or "
+            "'Similar'.\n\n"
+        )
+        first = one_line(target.titles[0])
     return (
         f"You screen job postings for a candidate looking for {_level_wanted(target)}.\n"
         f"Target roles: {_roles(target)}\n\n"
@@ -476,10 +586,9 @@ def _target_screen(target: match.Target) -> str:
         "- level: 'intern' (internship / co-op), 'entry' (new grad / 0-2 yrs / I / "
         "Associate), 'mid' (II / 2-5 yrs, or unlabelled), 'senior' (5+ yrs, senior/staff/"
         "principal), 'lead' (lead, people manager, director or above).\n"
-        "- category: the target role it fits best, written exactly as listed above, or "
-        "'Similar'.\n\n"
-        'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
-        f'"category": "{one_line(target.titles[0])}"}}]\n\n'
+        + category
+        + 'Reply with ONLY a JSON array: [{"id": 0, "match": true, "level": "entry", '
+        f'"category": "{first}"}}]\n\n'
     )
 
 
@@ -495,6 +604,7 @@ def classify(
     screen = _AI_SCREEN if target is None else _target_screen(target)
     wanted = match.ACCEPTED_LEVELS[""] if target is None else target.accepted_levels
     titles = {} if target is None else {one_line(t).lower(): t for t in target.titles}
+    ai_categories = target is None or not target.titles
     kept: list[Job] = []
     for i in range(0, len(jobs), batch):
         chunk = jobs[i : i + batch]
@@ -516,7 +626,7 @@ def classify(
                 continue
             job.level = str(v.get("level", "")).lower()
             category = v.get("category")
-            if target is None:
+            if ai_categories:
                 job.category = category if category in CATEGORIES else "Similar"
             else:
                 job.category = titles.get(one_line(str(category or "")).lower(), "Similar")
@@ -749,10 +859,11 @@ def scan_site(
     or with a target the setup survey's job titles at its level."""
     search, levels = _AI_SEARCH, _AI_LEVELS
     if target is not None:
-        search = (
-            f"Look for roles matching: {_roles(target)}, and roles very close to them.\n"
-            "Search the site for those job titles. "
-        )
+        if target.titles:
+            search = (
+                f"Look for roles matching: {_roles(target)}, and roles very close to them.\n"
+                "Search the site for those job titles. "
+            )
         levels = f"Only include postings that suit {_level_wanted(target)}."
     prompt = (
         f"Find open job postings at {company} on its official careers site: {careers_url}\n"
@@ -1156,6 +1267,8 @@ def find_board(
     )
     try:
         answer = extract_json(backend.run(prompt, web=True, task="find_board"))
+    except AISetupRequired:  # no AI of the account's own: nothing was asked
+        raise
     except LLMError as e:
         raise LLMError(f"find_board got no answer: {e}") from e
     if not isinstance(answer, dict):

@@ -53,6 +53,7 @@ class Source:
     details: Callable[[Job, dict], None] | None = None
     form: Callable[[Job, dict], list[forms.Field] | None] | None = None
     link: Callable[[str, list[str], dict[str, list[str]]], tuple[dict, str] | None] | None = None
+    board_link: Callable[[str, list[str], dict[str, list[str]]], dict | None] | None = None
     site_link: Callable[[dict[str, list[str]], dict], tuple[dict, str] | None] | None = None
     apply_page: Callable[[dict, str], str] | None = None  # (params, job_id) -> the form's URL
     read_one: Callable[[Job, dict, bool], tuple[Job | None, list[forms.Field] | None]] | None = None
@@ -67,19 +68,35 @@ class Link:
     job_id: str
 
 
-def parse_link(url: str, entry: dict | None = None) -> Link | None:
-    """The board and job a posting's link names, None for any other link. Only a board's own
-    hosts count, so a look-alike address is never treated as that board. A link on a company's
-    own site doesn't name its board: entry, its sources.yaml entry, supplies it."""
+@dataclass(frozen=True)
+class BoardRef:
+    """The ATS board a board-level or posting URL points to."""
+
+    source: str
+    params: dict
+
+
+def _split_url(url: str) -> tuple[str, list[str], dict[str, list[str]]] | None:
     try:
         parts = urlsplit(str(url or "").strip())
         host = (parts.hostname or "").lower()
     except ValueError:  # e.g. a malformed [IPv6] host
         return None
-    if parts.scheme.lower() not in ("http", "https"):
+    if parts.scheme.lower() not in ("http", "https") or not host:
         return None
     path = [unquote(p) for p in parts.path.split("/") if p]
     query = parse_qs(parts.query)
+    return host, path, query
+
+
+def parse_link(url: str, entry: dict | None = None) -> Link | None:
+    """The board and job a posting's link names, None for any other link. Only a board's own
+    hosts count, so a look-alike address is never treated as that board. A link on a company's
+    own site doesn't name its board: entry, its sources.yaml entry, supplies it."""
+    parsed = _split_url(url)
+    if parsed is None:
+        return None
+    host, path, query = parsed
     sources = registry()
     for src in sources.values():
         if src.link and (found := src.link(host, path, query)):
@@ -88,6 +105,18 @@ def parse_link(url: str, entry: dict | None = None) -> Link | None:
     src = sources.get(str(entry.get("source") or ""))
     if src and src.site_link and (found := src.site_link(query, entry)):
         return Link(src.name, *found)
+    return None
+
+
+def parse_board(url: str) -> BoardRef | None:
+    """The ATS board and params an ATS board-level or posting URL points to, else None."""
+    parsed = _split_url(url)
+    if parsed is None:
+        return None
+    host, path, query = parsed
+    for src in registry().values():
+        if src.board_link and (params := src.board_link(host, path, query)) is not None:
+            return BoardRef(src.name, params)
     return None
 
 

@@ -106,6 +106,7 @@ def test_links_must_be_web_links_and_may_be_left_out():
     assert value == {
         "linkedin": "https://www.linkedin.com/in/ada",
         "portfolio": "",
+        "exhibitions": "",
         "github": "",
         "website": "",
     }
@@ -794,6 +795,27 @@ def test_a_survey_finished_before_the_causes_question_stays_complete(tmp_path):
     assert "Mission and impact" not in view["unused_priorities"]
 
 
+def test_a_survey_set_up_needs_every_step_that_asks_for_something(tmp_path):
+    store = Onboarding(tmp_path)
+    assert store.view()["set_up"] is False and onboarding.set_up({}) is False
+    blank_optional = {"links", "location", "authorization"}  # fields steps with nothing required
+    for step_id, value in ANSWERS.items():
+        if step_id not in blank_optional:
+            store.answer(step_id, value)
+    store.skip("resume")
+    assert store.view()["set_up"] is False  # the cover letter's upload isn't answered yet
+    store.skip("cover_letter")
+    view = store.view()
+    assert view["complete"] is False and view["next"] == "links"  # the page still asks them
+    assert view["set_up"] is True
+    answers = store.answers()
+    for needed in ("personal", "experience", "companies", "resume"):
+        assert onboarding.set_up({k: v for k, v in answers.items() if k != needed}) is False
+    for step_id in blank_optional:
+        store.answer(step_id, ANSWERS[step_id])
+    assert store.view()["complete"] is True and store.view()["set_up"] is True
+
+
 def test_survey_balance_priority_ranks_by_the_balance_key():
     prefs = onboarding.prefs_for_answers(
         Prefs(rank=("fde",)),
@@ -1302,7 +1324,7 @@ INTERN = {"title": "ML intern, Acme Robotics", "description": "Built a grasp cla
 
 def test_experiences_are_asked_before_the_resume_and_never_hold_a_finished_survey_open():
     spec = onboarding.step("experiences")
-    assert spec["kind"] == "experiences" and spec["min"] == 1
+    assert spec["kind"] == "experiences" and spec["min"] == 0  # optional: no work history needed
     assert spec.get("needed") is False  # added later: a finished survey stays finished
     assert ".pdf" in spec["accept"] and ".png" in spec["accept"]
     assert onboarding.next_step(ANSWERS | {"resume": {}, "cover_letter": None}) is None
@@ -1321,7 +1343,6 @@ def test_an_experience_is_kept_with_its_title_description_and_links():
 @pytest.mark.parametrize(
     ("value", "problem"),
     [
-        ([], "at least 1"),
         ("intern", "list"),
         (["intern"], "title and a description"),
         ([INTERN | {"title": " "}], "title"),
@@ -1485,3 +1506,435 @@ def test_the_resume_and_cover_letter_uploads_are_style_guides():
         assert "style" in spec["question"].lower() and "style guide" in spec["help"].lower()
         assert "experiences" in spec["help"]
     assert "write one for me" not in letter["skip_label"]
+
+
+# --- universal occupation intake, minimal survey completion, and editing ---
+
+
+def test_survey_offers_creative_and_trades_fields_and_any_experience_level():
+    fields = onboarding.step("fields")["options"]
+    assert "Creative, Arts & Media" in fields
+    assert "Skilled Trades & Construction" in fields
+    exp_values = [o["value"] for o in onboarding.step("experience")["options"]]
+    assert {"internship", "entry", "mid", "senior", "lead", "any"} <= set(exp_values)
+    edu_inputs = {i["key"]: i for i in onboarding.step("education")["inputs"]}
+    assert not edu_inputs["college"].get("required")
+    assert not edu_inputs["majors"].get("required")
+    assert "licenses" in edu_inputs
+
+
+@pytest.mark.parametrize(
+    "field,title,level",
+    [
+        ("Creative, Arts & Media", "Muralist", "any"),
+        ("Skilled Trades & Construction", "Journeyman Electrician", "senior"),
+        ("Distributed Systems", "Principal Systems Engineer", "lead"),
+    ],
+)
+def test_minimal_valid_survey_completes_without_college_or_resume_upload(
+    tmp_path, field, title, level
+):
+    store = Onboarding(tmp_path / "survey")
+    store.answer("personal", BASICS)
+    store.answer("fields", [field])
+    store.answer("titles", [title])
+    store.answer("company_types", ["small", "midsize"])
+    store.answer("companies", [{"name": "Local Studio", "selected": True}])
+    store.skip("resume")
+    store.skip("cover_letter")
+    store.answer("links", {})
+    store.answer("location", {})
+    store.answer("workplace", ["On-site"])
+    store.answer("experience", level)
+    store.answer("authorization", {})
+    store.answer("extra", "")
+    view = store.answer("priorities", PRIORITY_ORDER)
+    assert view["complete"] is True
+    assert view["next"] is None
+
+
+def test_completed_profile_can_be_edited_with_licenses_and_skills(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    for step_id, value in ANSWERS.items():
+        store.answer(step_id, value)
+    store.skip("resume")
+    store.skip("cover_letter")
+    assert store.view()["complete"] is True
+
+    store.answer("education", {"licenses": "Journeyman Electrician #4821, OSHA-30"})
+    view = store.answer(
+        "experiences",
+        [
+            {
+                "title": "Journeyman Electrician, Spark Co",
+                "description": "Commercial wiring and panel upgrades.",
+                "skills": ["Blueprint reading", "Conduit bending"],
+                "links": ["https://spark.example.com/portfolio"],
+            }
+        ],
+    )
+    assert view["complete"] is True
+    assert view["answers"]["education"]["licenses"] == "Journeyman Electrician #4821, OSHA-30"
+    assert view["answers"]["experiences"][0]["skills"] == [
+        "Blueprint reading",
+        "Conduit bending",
+    ]
+
+
+def test_universal_survey_syncs_to_prefs_and_applicant(tmp_path):
+    from job_pipeline import applicant, from_survey
+    from job_pipeline.prefs import load_prefs
+
+    store = Onboarding(tmp_path / "onboarding")
+    store.answer("personal", BASICS)
+    store.answer("education", {"licenses": "Journeyman Electrician #4821, OSHA-30"})
+    store.answer("fields", ["Skilled Trades & Construction"])
+    store.answer("titles", ["Journeyman Electrician"])
+    store.answer(
+        "experiences",
+        [
+            {
+                "title": "Apprentice Electrician",
+                "description": "5-year IBEW apprenticeship.",
+                "skills": ["Conduit bending", "NEC code"],
+            }
+        ],
+    )
+    store.answer("links", {"portfolio": "https://spark.example.com/work"})
+    store.answer("experience", "any")
+    store.answer("priorities", PRIORITY_ORDER)
+
+    prefs_path = tmp_path / "prefs.yaml"
+    person_path = tmp_path / "applicant.yaml"
+    result = from_survey.sync(store, prefs_path, person_path)
+    assert prefs_path in result.written and person_path in result.written
+
+    p = load_prefs(prefs_path)
+    assert p.fields == ("Skilled Trades & Construction",)
+    assert p.experience_level == "any"
+    assert p.skills == ("Conduit bending", "NEC code")
+    assert p.certifications == ("Journeyman Electrician #4821", "OSHA-30")
+
+    a = applicant.load(person_path)
+    assert a.experience_level == "any"
+    assert a.skills == ("Conduit bending", "NEC code")
+    assert a.certifications == ("Journeyman Electrician #4821", "OSHA-30")
+    assert a.work_history == (
+        {"title": "Apprentice Electrician", "description": "5-year IBEW apprenticeship."},
+    )
+    assert a.links == {"portfolio": "https://spark.example.com/work"}
+
+    # Clearing the last certification and skill in the survey removes them on re-sync.
+    store.answer("education", {"college": "IBEW Training Center"})
+    store.answer(
+        "experiences",
+        [{"title": "Apprentice Electrician", "description": "5-year IBEW apprenticeship."}],
+    )
+    cleared = from_survey.sync(store, prefs_path, person_path)
+    assert cleared.conflicts == []
+    assert sorted(cleared.written) == sorted([prefs_path, person_path])
+    p2 = load_prefs(prefs_path)
+    assert p2.certifications == ()
+    assert p2.skills == ()
+    a2 = applicant.load(person_path)
+    assert a2.certifications == ()
+    assert a2.skills == ()
+    assert from_survey.sync(store, prefs_path, person_path).written == []
+
+
+def test_sync_without_licenses_or_skills_omits_empty_lists_from_new_applicant(tmp_path):
+    from job_pipeline import applicant, from_survey
+
+    store = Onboarding(tmp_path / "onboarding")
+    store.answer("personal", BASICS)
+    store.answer("education", {"college": "Art Academy"})
+    store.answer("experiences", [{"title": "Muralist", "description": "Public murals."}])
+    prefs_path = tmp_path / "prefs.yaml"
+    person_path = tmp_path / "applicant.yaml"
+    from_survey.sync(store, prefs_path, person_path)
+    text = person_path.read_text(encoding="utf-8")
+    assert "certifications" not in text
+    assert "skills" not in text
+    assert applicant.load(person_path).certifications == ()
+    assert applicant.load(person_path).skills == ()
+
+
+def test_match_and_rank_support_universal_industries_and_any_level():
+    from job_pipeline import rank
+
+    trades = match.Target(("Electrician", "HVAC Technician"), "any")
+    assert match.prefilter(Job("Spark", "Apprentice Electrician", "https://x/1"), target=trades)
+    assert match.prefilter(Job("Spark", "Senior Electrician", "https://x/2"), target=trades)
+    assert trades.rule_match("Apprentice Electrician") == ("Electrician", "intern")
+    assert trades.rule_match("Senior Electrician") == ("Electrician", "unknown")
+
+    senior_art = match.Target(("Muralist",), "senior")
+    assert match.prefilter(Job("Studio", "Senior Muralist", "https://x/3"), target=senior_art)
+    assert not match.prefilter(Job("Studio", "Muralist Intern", "https://x/4"), target=senior_art)
+
+    p = Prefs(
+        home="Austin, TX",
+        commute=(("A", ("Austin, TX",)),),
+        titles=("Electrician", "HVAC Technician"),
+        rank=("location", "title"),
+    )
+    rows = [
+        {"id": 1, "company": "B", "title": "HVAC Technician", "locations": ["Austin, TX"]},
+        {"id": 2, "company": "A", "title": "Senior Electrician", "locations": ["Austin, TX"]},
+    ]
+    assert [r["id"] for r in rank.rank_rows(rows, p)] == [2, 1]
+
+
+def test_targets_outside_tech_keep_no_ai_screen_and_any_level_keeps_every_level():
+    for titles in (("Insurance Agent",), ("Travel Agent", "Real Estate Agent"), ("Welder",),
+                   ("Muralist", "Gallery Assistant")):  # fmt: skip
+        target = match.Target(titles, "any")
+        assert not target.ai
+        # No AI/ML role slips into a non-tech search through the AI screen.
+        assert not match.prefilter(
+            Job("Co", "Machine Learning Engineer", "https://x/1"), target=target
+        )
+        assert target.queries(["machine learning"]) == list(titles)
+    assert match.Target(("AI Agent Engineer",)).ai  # AI work still keeps its broad screen
+    assert match.Target(("Agent Developer",)).ai
+    welder = match.Target(("Welder",), "any")
+    for title in ("Welder Apprentice", "Welder", "Senior Welder", "Lead Welder", "Welder Foreman"):
+        assert match.prefilter(Job("Shop", title, "https://x/w"), target=welder), title
+    assert match.excluded_level("Senior Welder", "any") is None
+    assert match.excluded_level("Welder Intern", "any") is None
+
+
+def test_the_target_from_prefs_carries_its_titles_and_level_for_any_occupation():
+    p = Prefs(titles=("Pastry Chef", "Line Cook"), experience_level="lead")
+    assert match.target_for_prefs(p) == match.Target(("Pastry Chef", "Line Cook"), "lead")
+    carpenter = match.target_for_prefs(Prefs(titles=("Carpenter",)))
+    assert carpenter == match.Target(("Carpenter",), "any")
+    assert carpenter.accepted_levels == match.ACCEPTED_LEVELS["any"]
+    for title in ("Senior Carpenter", "Apprentice Carpenter", "Carpenter Intern", "Carpenter"):
+        assert match.prefilter(Job("Shop", title, "https://x/c"), target=carpenter), title
+        assert carpenter.rule_match(title) is not None, title
+        assert match.prefilter(
+            Job("Shop", title, "https://x/c"), target=match.Target(("Carpenter",))
+        )
+    assert match.target_for_prefs(Prefs()) is None  # no titles: today's AI/ML search
+    assert match.prefilter(
+        Job("Hotel", "Executive Pastry Chef", "https://x/c"),
+        target=match.target_for_prefs(Prefs(titles=("Pastry Chef",), experience_level="lead")),
+    )
+
+
+def test_a_level_in_prefs_without_titles_keeps_the_ai_search_at_that_level():
+    senior = match.target_for_prefs(Prefs(experience_level="senior"))
+    assert senior == match.Target((), "senior")
+    assert senior.ai and senior.accepted_levels == ("senior",)
+    assert match.target_for_prefs(Prefs(experience_level="bogus")) is None
+    assert match.target_for_prefs(Prefs(experience_level="")) is None
+    # Today's search (no target) drops a senior AI posting; a senior search wants it.
+    posting = Job("Anthropic", "Senior Machine Learning Engineer", "https://x/ml")
+    assert not match.prefilter(posting)
+    assert not match.prefilter(posting, ai_native=True)
+    assert match.prefilter(posting, target=senior)
+    assert match.prefilter(Job("Co", "Staff AI Engineer", "https://x/2"), target=senior)
+    assert senior.rule_match("Senior Machine Learning Engineer") == ("ML Engineer", "unknown")
+    assert not match.prefilter(Job("Co", "ML Engineer Intern", "https://x/3"), target=senior)
+    assert not match.prefilter(Job("Shop", "Senior Carpenter", "https://x/4"), target=senior)
+    assert senior.queries(["machine learning"]) == ["machine learning"]  # the broad AI searches
+    anything = match.target_for_prefs(Prefs(experience_level="any"))
+    assert anything == match.Target((), "any")
+    assert match.prefilter(Job("Co", "Principal ML Engineer", "https://x/5"), target=anything)
+    entry = match.target_for_prefs(Prefs(experience_level="entry"))
+    assert match.prefilter(Job("Co", "ML Engineer", "https://x/6"), target=entry)
+    assert not match.prefilter(Job("Co", "Senior ML Engineer", "https://x/7"), target=entry)
+
+
+def test_a_level_only_target_asks_the_model_for_ai_roles_at_that_level():
+    import json
+
+    from job_pipeline import llm
+
+    class StubBackend:
+        def __init__(self):
+            self.prompts = []
+
+        def run(self, prompt, web=False, task=None):
+            self.prompts.append(prompt)
+            return json.dumps(
+                [
+                    {"id": 0, "match": True, "level": "senior", "category": "ML Engineer"},
+                    {"id": 1, "match": True, "level": "entry", "category": "ML Engineer"},
+                    {"id": 2, "match": True, "level": "senior", "category": "Welder"},
+                ]
+            )
+
+    backend = StubBackend()
+    senior = match.target_for_prefs(Prefs(experience_level="senior"))
+    jobs = [
+        Job("Co", "Senior ML Engineer", "https://x/1"),
+        Job("Co", "ML Engineer", "https://x/2"),
+        Job("Co", "AI Engineer", "https://x/3"),
+    ]
+    kept = llm.classify(jobs, backend, target=senior)
+    assert [j.title for j in kept] == ["Senior ML Engineer", "AI Engineer"]  # the entry one is out
+    assert [j.category for j in kept] == ["ML Engineer", "Similar"]  # AI categories, not titles
+    assert "a senior role" in backend.prompts[0] and llm.TARGET_ROLES in backend.prompts[0]
+    site = StubBackend()
+    site.run = lambda prompt, web=False, task=None: (site.prompts.append(prompt), "[]")[1]
+    llm.scan_site("Acme", "https://acme.example/careers", site, target=senior)
+    assert "forward deployed" in site.prompts[0] and "a senior role" in site.prompts[0]
+
+
+def test_titles_only_target_does_not_exclude_senior_or_intern_in_llm_classify():
+    import json
+
+    from job_pipeline import llm
+
+    class StubBackend:
+        def __init__(self):
+            self.prompts = []
+
+        def run(self, prompt, web=False, task=None):
+            self.prompts.append(prompt)
+            return json.dumps(
+                [
+                    {"id": 0, "match": True, "level": "senior", "category": "Carpenter"},
+                    {"id": 1, "match": True, "level": "intern", "category": "Carpenter"},
+                ]
+            )
+
+    backend = StubBackend()
+    carpenter = match.target_for_prefs(Prefs(titles=("Carpenter",)))
+    jobs = [
+        Job("Shop", "Senior Carpenter", "https://x/1"),
+        Job("Shop", "Apprentice Carpenter", "https://x/2"),
+    ]
+    kept = llm.classify(jobs, backend, target=carpenter)
+    assert [j.title for j in kept] == ["Senior Carpenter", "Apprentice Carpenter"]
+    assert "any experience level" in backend.prompts[0]
+
+
+def test_ranking_prefers_the_asked_level_within_a_title_and_any_level_ties():
+    from job_pipeline import rank
+
+    rows = [
+        {"id": 1, "company": "A", "title": "Electrician", "level": "entry"},
+        {"id": 2, "company": "B", "title": "Electrician", "level": "senior"},
+        {"id": 3, "company": "C", "title": "Electrician", "level": "unknown"},
+        {"id": 4, "company": "D", "title": "Muralist", "level": "senior"},
+    ]
+    titles = ("Electrician", "Muralist")
+    senior = Prefs(titles=titles, experience_level="senior", rank=("title",))
+    assert [r["id"] for r in rank.rank_rows(rows, senior)] == [2, 3, 1, 4]
+    assert rank.level_fit(rows[1], senior) == 0 and rank.level_fit(rows[0], senior) == 2
+    for level in ("", "any"):  # no level, or any: company order within each title, as before
+        p = Prefs(titles=titles, experience_level=level, rank=("title",))
+        assert [r["id"] for r in rank.rank_rows(rows, p)] == [1, 2, 3, 4]
+        assert {rank.level_fit(r, p) for r in rows} == {0}
+
+
+def test_the_links_step_collects_exhibitions_for_the_profile():
+    from job_pipeline import applicant
+
+    keys = [i["key"] for i in onboarding.step("links")["inputs"]]
+    assert "exhibitions" in keys and set(keys) <= set(applicant.LINKS)
+    value = onboarding.validate("links", {"exhibitions": "https://gallery.example/maya"})
+    assert value["exhibitions"] == "https://gallery.example/maya"
+
+
+@pytest.mark.parametrize("bad", [[3], ["Welding", None], [["nested"]], [True]])
+def test_experience_skills_must_be_text(bad):
+    item = {"title": "Welder", "description": "Structural welding.", "skills": bad}
+    with pytest.raises(SurveyError, match="skill"):
+        onboarding.validate("experiences", [item])
+
+
+def test_a_trades_field_with_a_senior_level_and_no_titles_accepts_senior_carpenter():
+    prefs = Prefs(fields=("Skilled Trades & Construction",), experience_level="senior")
+    target = match.target_for_prefs(prefs)
+    assert "carpenter" in target.titles and not target.ai
+    assert match.prefilter(Job("Shop", "Senior Carpenter", "https://x/4"), target=target)
+    assert not match.prefilter(
+        Job("Co", "Senior Machine Learning Engineer", "https://x/5"), target=target
+    )
+    ai = match.target_for_prefs(Prefs(fields=("AI / Machine Learning",), experience_level="senior"))
+    assert ai.ai and match.prefilter(
+        Job("Co", "Senior Machine Learning Engineer", "https://x/5"), target=ai
+    )
+
+
+def test_a_free_text_field_is_its_own_keyword_and_applies_no_ai_screen():
+    target = match.target_for_prefs(Prefs(fields=("Distributed Systems",), experience_level="lead"))
+    assert target.titles == ("Distributed Systems",) and not target.ai
+    assert match.prefilter(
+        Job("Co", "Principal Distributed Systems Engineer", "https://x/1"), target=target
+    )
+    assert not match.prefilter(
+        Job("Co", "Principal Machine Learning Engineer", "https://x/2"), target=target
+    )
+
+
+# --- occupation-appropriate questions: artist, electrician, computer scientist ---
+
+PERSONAS = {
+    "artist": {
+        "fields": ["Creative, Arts & Media"],
+        "links": {"portfolio": "https://maya.art", "exhibitions": "https://gallery.example/maya"},
+        "education": {"skills": "oil painting, murals"},
+        "certs": [],
+    },
+    "electrician": {
+        "fields": ["Skilled Trades & Construction"],
+        "links": {},
+        "education": {
+            "licenses": "Journeyman Electrician #4821, OSHA-30",
+            "apprenticeships": "IBEW inside wireman apprenticeship",
+            "skills": "conduit bending",
+        },
+        "certs": [
+            "Journeyman Electrician #4821",
+            "OSHA-30",
+            "IBEW inside wireman apprenticeship",
+        ],
+    },
+    "scientist": {
+        "fields": ["Software Engineering"],
+        "links": {"github": "https://github.com/ada"},
+        "education": {"skills": "Python, Rust"},
+        "certs": [],
+    },
+}
+
+
+@pytest.mark.parametrize("who", PERSONAS)
+def test_each_occupation_saves_reloads_and_edits_its_answers(tmp_path, who):
+    p = PERSONAS[who]
+    store = Onboarding(tmp_path)
+    store.answer("fields", p["fields"])
+    store.answer("education", p["education"])
+    store.answer("links", p["links"])
+    store.answer("experiences", [])  # no work history is fine
+
+    reopened = Onboarding(tmp_path).view()["answers"]
+    assert reopened["fields"] == p["fields"]
+    for key, text in p["education"].items():
+        assert reopened["education"][key] == text
+    for key, url in p["links"].items():
+        assert reopened["links"][key] == url
+    assert reopened["experiences"] == []
+
+    prefs = onboarding.prefs_for_answers(Prefs(), reopened)
+    assert list(prefs.certifications) == p["certs"]
+    assert set(prefs.skills) == {s.strip() for s in p["education"]["skills"].split(",")}
+
+    edited = Onboarding(tmp_path)
+    edited.answer("education", {**p["education"], "skills": "welding"})
+    assert Onboarding(tmp_path).view()["answers"]["education"]["skills"] == "welding"
+
+
+def test_creative_and_trade_inputs_are_tagged_for_their_group():
+    links = {i["key"]: i for i in onboarding.step("links")["inputs"]}
+    assert links["portfolio"]["for"] == links["exhibitions"]["for"] == "creative"
+    assert "for" not in links["github"]
+    edu = {i["key"]: i for i in onboarding.step("education")["inputs"]}
+    assert edu["licenses"]["for"] == edu["apprenticeships"]["for"] == "trades"
+    assert "for" not in edu["skills"]
+    assert not any(i.get("required") for i in onboarding.step("education")["inputs"])

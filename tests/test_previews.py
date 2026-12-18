@@ -1,12 +1,17 @@
 """previews: the review's PDF of each packet .docx, rendered outside the agent and cached per
 file version. No test runs LibreOffice or Word: the exporters are fakes."""
 
+import json
 import os
+import shutil
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
+from test_docx_page import docx as make_docx
+from test_docx_page import para
 from test_pages import failing, unavailable, write_pdf
 
 from job_pipeline import pages, previews
@@ -105,3 +110,286 @@ def test_two_reviews_opened_at_once_render_the_file_once(tmp_path):
     for t in threads:
         t.join(5)
     assert len(calls) == 1 and len(got) == 2 and got[0] == got[1]
+
+
+# --- per-packet approval, archive gating, revision invalidation, and structured previews ---
+
+
+def _build_packet(tmp_path: Path) -> Path:
+    packet = tmp_path / "profiles" / "acct-123" / "applications" / "4_Acme_AI"
+    packet.mkdir(parents=True, exist_ok=True)
+    make_docx(packet, para("Jane Doe Resume"), name="4_Acme_AI_Resume.docx")
+    make_docx(packet, para("Dear Hiring Team"), name="4_Acme_AI_Cover_Letter.docx")
+    (packet / "answers.md").write_text(
+        "## 1. Why Acme?\n"
+        "Help text: 200 words max\n\n"
+        "```text\nI love building reliable AI systems.\n```\n\n"
+        "Length: 6 words\n",
+        encoding="utf-8",
+    )
+    return packet
+
+
+def test_approval_persists_under_profile_and_gates_archive_export(tmp_path):
+    profile_previews = tmp_path / "profiles" / "acct-123" / "runs" / "previews"
+    packet = _build_packet(tmp_path)
+    cache = previews.Previews(profile_previews, {"Fake": counting([])})
+
+    assert cache.is_approved(packet) is False
+    with pytest.raises(previews.ApprovalRequired):
+        cache.build_archive(packet)
+
+    state = cache.approve(packet, approved_by="jane@example.com", note="Looks good")
+    assert state["approved"] is True
+    assert state["approved_by"] == "jane@example.com"
+    # Persisted under profiles/<key>/ and never inside the packet folder
+    assert list(cache.approvals_dir.glob("*.json"))
+    assert "profiles" in cache.approvals_dir.parts
+    assert not any(p.suffix == ".json" for p in packet.iterdir())
+
+    # Reloaded instance sees persisted approval and allows archive export
+    reloaded = previews.Previews(profile_previews, {"Fake": counting([])})
+    assert reloaded.is_approved(packet) is True
+    archive = reloaded.export_archive(packet)
+    assert archive.is_file()
+    with zipfile.ZipFile(archive) as zf:
+        names = set(zf.namelist())
+    assert names == {
+        "4_Acme_AI_Resume.docx",
+        "4_Acme_AI_Resume.pdf",
+        "4_Acme_AI_Cover_Letter.docx",
+        "4_Acme_AI_Cover_Letter.pdf",
+        "answers.md",
+    }
+
+
+def test_approval_clears_when_documents_or_answers_are_revised(tmp_path):
+    profile_previews = tmp_path / "profiles" / "acct-123" / "runs" / "previews"
+    packet = _build_packet(tmp_path)
+    cache = previews.Previews(profile_previews, {"Fake": counting([])})
+
+    cache.approve(packet)
+    assert cache.is_approved(packet) is True
+
+    # Revising a document on disk automatically clears approval
+    make_docx(packet, para("Jane Doe Resume v2"), name="4_Acme_AI_Resume.docx")
+    assert cache.is_approved(packet) is False
+    assert cache.approval(packet)["cleared_reason"] == "revised"
+    with pytest.raises(previews.ApprovalRequired):
+        cache.build_archive(packet)
+
+    # Re-approve, then revise answers.md on disk -> clears approval
+    cache.approve(packet)
+    assert cache.is_approved(packet) is True
+    (packet / "answers.md").write_text("## 1. Why Acme?\n```\nUpdated.\n```\n", encoding="utf-8")
+    assert cache.is_approved(packet) is False
+
+    # Re-approve, then explicit clear_approval -> clears approval
+    cache.approve(packet)
+    cleared = cache.clear_approval(packet, reason="user_edit")
+    assert cleared["approved"] is False
+    assert cleared["cleared_reason"] == "user_edit"
+    assert cache.is_approved(packet) is False
+
+
+def test_export_rejects_a_packet_revised_while_pdfs_render(tmp_path):
+    packet = _build_packet(tmp_path)
+    answers = packet / "answers.md"
+    original = answers.read_bytes()
+
+    def change_answers(src: Path, out: Path) -> Path:
+        answers.write_text("An unapproved new answer", encoding="utf-8")
+        return write_pdf(out / "rendered.pdf", 1)
+
+    cache = previews.Previews(tmp_path / "previews", {"Fake": change_answers})
+    cache.approve(packet)
+    dest = tmp_path / "packet.zip"
+    with pytest.raises(previews.ApprovalRequired, match="changed during export"):
+        cache.build_archive(packet, dest)
+    assert not dest.exists()
+    assert cache.is_approved(packet) is False
+    assert original != answers.read_bytes()
+
+
+def test_deleting_an_approved_packet_clears_approval_and_blocks_export(tmp_path):
+    packet = _build_packet(tmp_path)
+    cache = previews.Previews(tmp_path / "previews", {})
+    cache.approve(packet)
+    shutil.rmtree(packet)
+
+    assert cache.approval(packet)["approved"] is False
+    assert cache.approval(packet)["cleared_reason"] == "revised"
+    with pytest.raises(previews.ApprovalRequired):
+        cache.build_archive(packet, include_pdfs=False)
+    assert not list((tmp_path / "previews" / "archives").glob("*.zip"))
+
+
+def test_structured_preview_returns_docs_answers_and_safe_job_metadata(tmp_path):
+    profile_previews = tmp_path / "profiles" / "acct-123" / "runs" / "previews"
+    packet = _build_packet(tmp_path)
+    cache = previews.Previews(profile_previews, {"Fake": counting([])})
+
+    job = {
+        "id": 4,
+        "title": "AI Engineer\x00\x1b[31m",
+        "company": r"Acme AI (C:\Users\secret\repo\file.txt)",
+        "url": "javascript:alert(1)",
+        "notes": "From /srv/app/profiles/acct-123/notes.md",
+    }
+    data = cache.preview(packet, job=job, include_pdf=True)
+
+    assert data["packet"] == "4_Acme_AI"
+    assert data["approved"] is False
+    assert data["job"]["id"] == 4
+    assert data["job"]["title"] == "AI Engineer[31m"
+    assert "C:\\Users\\secret" not in data["job"]["company"]
+    assert "file.txt" in data["job"]["company"]
+    assert data["job"]["url"] == ""
+    assert "/srv/app" not in data["job"]["notes"]
+
+    docs = {d["kind"]: d for d in data["documents"]}
+    assert set(docs) == {"resume", "letter"}
+    assert "Jane Doe Resume" in docs["resume"]["text"]
+    assert docs["resume"]["layout"]["page"]["width"] == 612
+    assert docs["resume"]["pdf"] is not None
+
+    ans = data["answers"]
+    assert ans["present"] is True
+    assert len(ans["items"]) == 1
+    assert ans["items"][0]["number"] == 1
+    assert ans["items"][0]["question"] == "Why Acme?"
+    assert ans["items"][0]["help_text"] == "200 words max"
+    assert ans["items"][0]["answer"] == "I love building reliable AI systems."
+    assert ans["items"][0]["length"] == "6 words"
+
+
+def test_malformed_url_does_not_hide_document_and_answer_previews(tmp_path):
+    packet = _build_packet(tmp_path)
+    cache = previews.Previews(tmp_path / "previews", {})
+
+    data = cache.preview(packet, job={"url": "https://[broken", "title": "AI Engineer"})
+
+    assert data["job"] == {"url": "", "title": "AI Engineer"}
+    assert len(data["documents"]) == 2
+    assert data["answers"]["items"][0]["question"] == "Why Acme?"
+
+
+def test_digest_has_unambiguous_file_boundaries():
+    one = {"a.docx": b"X\0answers.md\0Y"}
+    two = {"a.docx": b"X", "answers.md": b"Y"}
+    assert previews._content_digest(one) != previews._content_digest(two)
+
+
+def test_relative_string_packet_has_the_same_approval_key_as_a_path(tmp_path, monkeypatch):
+    packet = _build_packet(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    relative = str(packet.relative_to(tmp_path))
+    cache = previews.Previews(tmp_path / "previews", {})
+
+    cache.approve(relative)
+    assert cache.is_approved(Path(relative)) is True
+    archive = cache.build_archive(relative, include_pdfs=False)
+    with zipfile.ZipFile(archive) as zf:
+        assert "answers.md" in zf.namelist()
+
+
+def test_preview_clears_approval_when_answers_change_during_render(tmp_path):
+    packet = _build_packet(tmp_path)
+    answers = packet / "answers.md"
+
+    def revise(src: Path, out: Path) -> Path:
+        answers.write_text("## 1. New question\n```\nNew answer\n```", encoding="utf-8")
+        return write_pdf(out / "rendered.pdf", 1)
+
+    cache = previews.Previews(tmp_path / "previews", {"Fake": revise})
+    cache.approve(packet)
+    data = cache.preview(packet, include_pdf=True)
+
+    assert data["answers"]["items"][0]["answer"] == "New answer"
+    assert data["approved"] is False
+    assert data["approval"]["approved"] is False
+
+
+def test_preview_text_preserves_tabs_and_line_breaks_without_layout(tmp_path):
+    packet = tmp_path / "packet"
+    packet.mkdir()
+    body = (
+        "<w:p><w:r><w:t>Engineer</w:t><w:tab/><w:t>2025</w:t><w:br/><w:t>New line</w:t></w:r></w:p>"
+    )
+    make_docx(packet, body, name="Resume.docx")
+    data = previews.Previews(tmp_path / "previews", {}).preview(packet, include_layout=False)
+    assert data["documents"][0]["layout"] is None
+    assert data["documents"][0]["text"] == "Engineer\t2025\nNew line"
+
+
+def test_concurrent_archive_builds_use_distinct_staging_files(tmp_path, monkeypatch):
+    packet = _build_packet(tmp_path)
+    cache = previews.Previews(tmp_path / "previews", {})
+    cache.approve(packet)
+    dest = tmp_path / "packet.zip"
+    barrier = threading.Barrier(2)
+    staged = []
+    errors = []
+    real_zip = zipfile.ZipFile
+
+    def watched_zip(file, *args, **kwargs):
+        if str(file).endswith(".part") and args and args[0] == "w":
+            staged.append(Path(file))
+            barrier.wait(5)
+        return real_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", watched_zip)
+
+    def build():
+        try:
+            cache.build_archive(packet, dest, include_pdfs=False)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=build) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    assert not errors
+    assert len(staged) == 2 and staged[0] != staged[1]
+    with real_zip(dest) as zf:
+        assert "answers.md" in zf.namelist()
+
+
+def test_concurrent_approval_updates_use_distinct_staging_files(tmp_path, monkeypatch):
+    packet = _build_packet(tmp_path)
+    cache = previews.Previews(tmp_path / "previews", {})
+    barrier = threading.Barrier(2)
+    staged = []
+    errors = []
+    real_write = Path.write_text
+
+    def watched_write(path, *args, **kwargs):
+        result = real_write(path, *args, **kwargs)
+        if path.name.endswith(".part"):
+            staged.append(path)
+            barrier.wait(5)
+        return result
+
+    monkeypatch.setattr(Path, "write_text", watched_write)
+
+    def approve(name):
+        try:
+            cache.approve(packet, approved_by=name)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=approve, args=(name,)) for name in ("A", "B")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    assert not errors
+    assert len(staged) == 2 and staged[0] != staged[1]
+    assert json.loads(cache._approval_path(packet).read_text(encoding="utf-8"))["approved_by"] in (
+        "A",
+        "B",
+    )

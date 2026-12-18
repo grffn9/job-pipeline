@@ -1,5 +1,6 @@
 """Rank jobs by the prefs rank keys (location, fde, comp, effort, benefits, culture, growth,
-mission, balance, stability, title, size), shared by scan and list."""
+mission, balance, stability, title, size), shared by scan and list. Titles and experience
+levels come from the person's prefs for any occupation, not just AI/ML or early-career roles."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ import re
 from . import balance, benefits, culture, dedup, growth, llm, location, stability
 from .comp import Pay
 from .db import norm, parse_date
-from .match import Target
+from .match import ACCEPTED_LEVELS, Target
 from .models import Job, category_priority
 from .prefs import COMPANY_TYPE_LABELS, Prefs
 
@@ -197,6 +198,19 @@ def title_fit(rec: dict, titles: tuple[str, ...]) -> int:
     return min(fits)
 
 
+def level_fit(rec: dict, prefs: Prefs) -> int:
+    """How well the row's classified level (intern, entry, mid, senior, lead) fits
+    prefs.experience_level, lower is better: 0 a level it accepts, 1 a level not known, 2 any
+    other. No experience_level, or "any": every row ties, whatever the occupation or level."""
+    wanted = prefs.experience_level
+    if not wanted or wanted == "any":
+        return 0
+    level = str(rec.get("level") or "").strip().lower()
+    if level in ACCEPTED_LEVELS.get(wanted, ()):
+        return 0
+    return 1 if level in ("", "unknown") else 2
+
+
 def size_fit(rec: dict, prefs: Prefs) -> float:
     """Where the row's employer's kind of company sits in prefs.company_types, as its index
     (lower is wanted more): a kind left out after every kind wanted, and an employer of
@@ -235,10 +249,12 @@ def sort_key(rec: dict, prefs: Prefs) -> tuple:
             parts.append(-_balance(rec))
         elif key == "stability":  # stable first, temporary last, no signal between
             parts.append(-stability.read(rec.get("stability")))
-        elif key == "title":  # no titles: every row ties
+        elif key == "title":  # no titles: every row ties; then the level asked for, if any
             parts.append(title_fit(rec, prefs.titles))
         elif key == "size":
             parts.append(size_fit(rec, prefs))
+    if prefs.experience_level not in ("", "any"):
+        parts.append(level_fit(rec, prefs))  # only breaks ties across every rank key
     title_key = rec.get("title_key") or norm(rec.get("title"))
     return (*parts, _company(rec), title_key, rec.get("id") or 0)
 

@@ -21,7 +21,7 @@ import math
 import re
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -32,9 +32,12 @@ _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 # Word's own defaults for what a document doesn't say: a Letter page with one-inch margins,
 # half-inch tab stops and 10 pt Times New Roman.
 LETTER = {"width": 612, "height": 792, "top": 72, "right": 72, "bottom": 72, "left": 72}
+A4 = {"width": 595.3, "height": 841.9, "top": 72, "right": 72, "bottom": 72, "left": 72}
+LEGAL = {"width": 612, "height": 1008, "top": 72, "right": 72, "bottom": 72, "left": 72}
 DEFAULT_TAB = 36
 DEFAULT_FONT = "Times New Roman"
 DEFAULT_SIZE = 10
+DEFAULT_MAX_PAGES = 1
 MAX_BLOCKS = 5000  # a document longer than this is cut: the review is a preview, not a reader
 
 # Everything a damaged or unusual zip can raise while reading (as apply.docx_text).
@@ -88,11 +91,15 @@ def read(path: Path) -> dict:
         raise ValueError(f"Not a readable .docx: {Path(path).name} (no w:document)")
     body = root.find(f"{_W}body")
     doc = _Document(parts)
-    blocks = doc.blocks(body) if body is not None else []
+    marked_blocks = doc.blocks(body, section_markers=True) if body is not None else []
+    sections = _sections(body, marked_blocks)
+    blocks = [block for block in marked_blocks if block["kind"] != "section"]
+    page = {k: sections[0][k] for k in LETTER} if sections else dict(LETTER)
     return {
-        "page": _page(body.find(f"{_W}sectPr") if body is not None else None),
+        "page": page,
         "tab": doc.default_tab,
         "blocks": blocks[:MAX_BLOCKS],
+        "sections": sections,
     }
 
 
@@ -146,8 +153,9 @@ def _color(value: str | None) -> str | None:
     return value if value and _HEX.fullmatch(value) else None
 
 
-def _page(sect: ElementTree.Element | None) -> dict:
-    page = dict(LETTER)
+def _section(sect: ElementTree.Element | None) -> dict:
+    """One section's page size, margins, orientation, and column layout in points."""
+    sec: dict = dict(LETTER)
     size = sect.find(f"{_W}pgSz") if sect is not None else None
     margins = sect.find(f"{_W}pgMar") if sect is not None else None
     for key, elem, name in (
@@ -156,8 +164,46 @@ def _page(sect: ElementTree.Element | None) -> dict:
     ):  # fmt: skip
         value = _num(elem, name)
         if value is not None and 0 <= value <= 31680:  # at most 22 inches, as Word allows
-            page[key] = _pt(abs(value))
-    return page
+            sec[key] = _pt(abs(value))
+    orient = (_attr(size, "orient") or "").lower()
+    if orient == "landscape" and sec["width"] < sec["height"]:
+        sec["width"], sec["height"] = sec["height"], sec["width"]
+    sec["orientation"] = "landscape" if sec["width"] > sec["height"] else "portrait"
+    cols = sect.find(f"{_W}cols") if sect is not None else None
+    col_num = _num(cols, "num")
+    col_space = _num(cols, "space")
+    sec["columns"] = max(1, int(col_num)) if col_num is not None and col_num >= 1 else 1
+    sec["column_space"] = _pt(col_space) if col_space is not None and col_space >= 0 else 36.0
+    return sec
+
+
+def _page(sect: ElementTree.Element | None) -> dict:
+    sec = _section(sect)
+    return {k: sec[k] for k in LETTER}
+
+
+def _sections(body: ElementTree.Element | None, blocks: list[dict]) -> list[dict]:
+    """Section layouts, their block spans, and how each section starts."""
+    found: list[dict] = []
+    start = 0
+    offset = 0
+    for block in blocks:
+        if block["kind"] == "section":
+            found.append(
+                _section(block["properties"])
+                | {"block_start": start, "block_end": offset, "break_type": block["break_type"]}
+            )
+            start = offset
+        else:
+            offset += 1
+    body_sect = body.find(f"{_W}sectPr") if body is not None else None
+    if body_sect is not None or not found or start < offset:
+        break_type = _attr(body_sect.find(f"{_W}type"), "val") if body_sect is not None else None
+        found.append(
+            _section(body_sect)
+            | {"block_start": start, "block_end": offset, "break_type": break_type}
+        )
+    return found
 
 
 # --- properties: each w:rPr / w:pPr read into a flat dict, merged key by key ---
@@ -353,11 +399,11 @@ class _Document:
 
     # blocks
 
-    def blocks(self, parent: ElementTree.Element) -> list[dict]:
+    def blocks(self, parent: ElementTree.Element, *, section_markers: bool = False) -> list[dict]:
         """The paragraphs, tables and page breaks in parent, with contextual spacing applied:
         a paragraph that has it loses its space before (after) when the paragraph before
         (after) it has the same style, as in Word. A table between them ends the run."""
-        out = list(self._blocks(parent))
+        out = list(self._blocks(parent, section_markers=section_markers))
         last: dict | None = None
         for block in out:
             if block["kind"] == "table":
@@ -373,14 +419,20 @@ class _Document:
             last = (style, contextual, block)
         return out
 
-    def _blocks(self, parent: ElementTree.Element) -> Iterator[dict]:
+    def _blocks(
+        self, parent: ElementTree.Element, *, section_markers: bool = False
+    ) -> Iterator[dict]:
         for child in parent:
             if child.tag == f"{_W}p":
                 yield from self.paragraph(child)
+                sect = child.find(f"{_W}pPr/{_W}sectPr")
+                if section_markers and sect is not None:
+                    kind = _attr(sect.find(f"{_W}type"), "val") or "nextPage"
+                    yield {"kind": "section", "properties": sect, "break_type": kind}
             elif child.tag == f"{_W}tbl":
                 yield self.table(child)
             elif child.tag in (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml"):
-                yield from self._blocks(child)
+                yield from self._blocks(child, section_markers=section_markers)
 
     def paragraph(self, p: ElementTree.Element) -> Iterator[dict]:
         direct_elem = p.find(f"{_W}pPr")
@@ -595,3 +647,264 @@ def _format(n: int, kind: str) -> str:
     if kind == "decimalZero":
         return f"{n:02d}"
     return str(n)
+
+
+# --- field conventions & multi-page / non-standard layout support ---
+
+_PAGE_SIZES = {"letter": LETTER, "a4": A4, "legal": LEGAL}
+
+_FIELD_CONVENTIONS: dict[str, dict] = {
+    "academic": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "academia": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "academic_cv": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "cv": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "research": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "faculty": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "medical": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "federal": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "government": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "usajobs": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "eu": {
+        "allow_multipage": True,
+        "max_pages": 2,
+        "allow_nonstandard": True,
+        "page_size": "a4",
+    },
+    "european": {
+        "allow_multipage": True,
+        "max_pages": 2,
+        "allow_nonstandard": True,
+        "page_size": "a4",
+    },
+    "uk": {
+        "allow_multipage": True,
+        "max_pages": 2,
+        "allow_nonstandard": True,
+        "page_size": "a4",
+    },
+    "international": {
+        "allow_multipage": True,
+        "max_pages": 2,
+        "allow_nonstandard": True,
+        "page_size": "a4",
+    },
+    "europass": {
+        "allow_multipage": True,
+        "max_pages": None,
+        "allow_nonstandard": True,
+        "page_size": "a4",
+    },
+    "design": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "creative": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "portfolio": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "architecture": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "non_standard": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "nonstandard": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "multi_column": {"allow_multipage": True, "max_pages": None, "allow_nonstandard": True},
+    "landscape": {
+        "allow_multipage": True,
+        "max_pages": None,
+        "allow_nonstandard": True,
+        "orientation": "landscape",
+    },
+}
+
+
+def resolve_layout(
+    convention: str | Mapping | None = None,
+    *,
+    kind: str = "resume",
+    max_pages: int | None = None,
+) -> dict:
+    """Resolve page-count and layout policy for a document, preserving single-page defaults
+    unless a field convention or explicit option requests a multi-page CV or non-standard layout."""
+    policy: dict = {
+        "convention": convention if isinstance(convention, str) else "custom" if convention else "",
+        "kind": kind,
+        "max_pages": DEFAULT_MAX_PAGES,
+        "allow_multipage": False,
+        "allow_nonstandard": False,
+        "page": dict(LETTER),
+        "columns": 1,
+        "orientation": "portrait",
+    }
+    if isinstance(convention, str):
+        key = convention.strip().lower().replace("-", "_").replace(" ", "_")
+        preset = _FIELD_CONVENTIONS.get(key)
+        if preset:
+            policy["allow_multipage"] = bool(preset.get("allow_multipage", False))
+            policy["max_pages"] = preset.get("max_pages", DEFAULT_MAX_PAGES)
+            policy["allow_nonstandard"] = bool(preset.get("allow_nonstandard", False))
+            if size_name := preset.get("page_size"):
+                policy["page"] = dict(_PAGE_SIZES.get(size_name, LETTER))
+            if orient := preset.get("orientation"):
+                policy["orientation"] = orient
+                if orient == "landscape" and policy["page"]["width"] < policy["page"]["height"]:
+                    policy["page"]["width"], policy["page"]["height"] = (
+                        policy["page"]["height"],
+                        policy["page"]["width"],
+                    )
+    elif isinstance(convention, Mapping):
+        if "multipage" in convention or "allow_multipage" in convention:
+            allow = bool(convention.get("allow_multipage", convention.get("multipage")))
+            policy["allow_multipage"] = allow
+            if allow and "max_pages" not in convention:
+                policy["max_pages"] = None
+        if "max_pages" in convention:
+            limit = convention["max_pages"]
+            policy["max_pages"] = None if limit is None else max(1, int(limit))
+            if policy["max_pages"] is None or policy["max_pages"] > 1:
+                policy["allow_multipage"] = True
+        if "non_standard" in convention or "allow_nonstandard" in convention:
+            policy["allow_nonstandard"] = bool(
+                convention.get("allow_nonstandard", convention.get("non_standard"))
+            )
+        if size_name := str(convention.get("page_size") or "").lower():
+            if size_name in _PAGE_SIZES:
+                policy["page"] = dict(_PAGE_SIZES[size_name])
+                if size_name != "letter":
+                    policy["allow_nonstandard"] = True
+        if "columns" in convention:
+            policy["columns"] = max(1, int(convention["columns"]))
+            if policy["columns"] > 1:
+                policy["allow_nonstandard"] = True
+        if orient := str(convention.get("orientation") or "").lower():
+            if orient in ("portrait", "landscape"):
+                policy["orientation"] = orient
+                if orient == "landscape":
+                    policy["allow_nonstandard"] = True
+                    if policy["page"]["width"] < policy["page"]["height"]:
+                        policy["page"]["width"], policy["page"]["height"] = (
+                            policy["page"]["height"],
+                            policy["page"]["width"],
+                        )
+
+    if max_pages is not None:
+        policy["max_pages"] = max(1, int(max_pages))
+        if policy["max_pages"] > 1:
+            policy["allow_multipage"] = True
+    elif convention is None and kind.strip().lower() == "cv":
+        policy["allow_multipage"] = True
+        policy["max_pages"] = None
+        policy["allow_nonstandard"] = True
+
+    return policy
+
+
+def _block_height(block: Mapping, page_width: float) -> float:
+    """Rough vertical height of a single block in points for page-count estimation."""
+    if block.get("kind") == "table":
+        total = 0.0
+        for row in block.get("rows", []):
+            cell_heights = [
+                sum(_block_height(b, page_width) for b in cell.get("blocks", []))
+                for cell in row.get("cells", [])
+            ]
+            total += max(cell_heights, default=14.0) + 4.0
+        return total
+    size = float(block.get("size") or DEFAULT_SIZE)
+    rule = block.get("rule", "auto")
+    line = float(block.get("line") or 1.0)
+    line_pt = line if rule in ("exact", "atLeast") else size * max(line, 1.0) * 1.15
+    text = "".join(r.get("text", "") for r in block.get("runs", []) if "text" in r)
+    breaks = sum(1 for r in block.get("runs", []) if r.get("br"))
+    usable = max(72.0, page_width - float(block.get("left", 0)) - float(block.get("right", 0)))
+    chars_per_line = max(10.0, usable / max(size * 0.5, 1.0))
+    lines = max(1, math.ceil(len(text) / chars_per_line)) + breaks
+    return float(block.get("before", 0)) + lines * line_pt + float(block.get("after", 0))
+
+
+def estimate_pages(layout: Mapping) -> int:
+    """Estimate pages using each section's size, block span, and section break."""
+    blocks = layout.get("blocks", [])
+    sections = layout.get("sections") or [
+        (layout.get("page") or LETTER) | {"block_start": 0, "block_end": len(blocks)}
+    ]
+    pages_used = 1
+    y = 0.0
+    for index, sec in enumerate(sections):
+        if index:
+            break_type = str(sec.get("break_type") or "nextPage").lower()
+            if break_type != "continuous":
+                pages_used += 1
+                if break_type == "oddpage" and pages_used % 2 == 0:
+                    pages_used += 1
+                elif break_type == "evenpage" and pages_used % 2:
+                    pages_used += 1
+                y = 0.0
+        column = 0
+        room = max(72.0, float(sec["height"]) - float(sec["top"]) - float(sec["bottom"]))
+        available_width = float(sec["width"]) - float(sec["left"]) - float(sec["right"])
+        columns = max(1, int(sec.get("columns", 1)))
+        width = max(
+            72.0,
+            (available_width - (columns - 1) * float(sec.get("column_space", 36))) / columns,
+        )
+        start = max(0, int(sec.get("block_start", 0)))
+        end = max(start, int(sec.get("block_end", len(blocks))))
+        for block in blocks[start:end]:
+            if block.get("kind") == "break":
+                pages_used += 1
+                column = 0
+                y = 0.0
+                continue
+            h = _block_height(block, width)
+            if y > 0 and y + h > room:
+                column += 1
+                if column == columns:
+                    pages_used += 1
+                    column = 0
+                y = 0.0
+            while h > room:
+                h -= room
+                column += 1
+                if column == columns:
+                    pages_used += 1
+                    column = 0
+            y += h
+    return pages_used
+
+
+def _is_nonstandard_section(sec: Mapping) -> bool:
+    standard_size = (
+        abs(sec["width"] - LETTER["width"]) < 1 and abs(sec["height"] - LETTER["height"]) < 1
+    )
+    return (
+        not standard_size or sec.get("orientation") == "landscape" or int(sec.get("columns", 1)) > 1
+    )
+
+
+def check_layout(
+    path_or_layout: Path | Mapping,
+    *,
+    convention: str | Mapping | None = None,
+    kind: str = "resume",
+    max_pages: int | None = None,
+    page_count: int | None = None,
+) -> dict:
+    """Check whether a .docx (or read() layout) satisfies the resolved field-convention policy."""
+    layout = (
+        read(path_or_layout) if isinstance(path_or_layout, (str, Path)) else dict(path_or_layout)
+    )
+    policy = resolve_layout(convention, kind=kind, max_pages=max_pages)
+    pages_used = page_count if page_count is not None else estimate_pages(layout)
+    sections = layout.get("sections") or [layout.get("page") or LETTER]
+
+    violations: list[str] = []
+    limit = policy["max_pages"]
+    if limit is not None and pages_used > limit:
+        violations.append(f"page count {pages_used} exceeds limit of {limit}")
+    if not policy["allow_nonstandard"] and (
+        len(sections) > 1 or any(_is_nonstandard_section(sec) for sec in sections)
+    ):
+        violations.append("non-standard layout is not allowed under single-page default")
+
+    return {
+        "ok": not violations,
+        "pages": pages_used,
+        "max_pages": limit,
+        "allow_multipage": policy["allow_multipage"],
+        "allow_nonstandard": policy["allow_nonstandard"],
+        "violations": violations,
+        "layout": layout,
+    }

@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from . import culture, edits, stability
@@ -19,7 +19,8 @@ from .comp import Pay
 from .dedup import group_key
 from .models import Job, category_priority
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
+STAGES = ("applied", "screening", "interviewing", "offer", "rejected", "withdrawn")
 # learned_via (how you learned of the job; you can change it) of a job a scan found. A job added
 # by hand starts blank, for you to fill in.
 SOURCE_LABEL = "AI job search"
@@ -115,6 +116,9 @@ V15_COLUMNS = {"removed": "TEXT NOT NULL DEFAULT ''"}
 # Column added in version 16: the causes the mission score was rated against (llm.causes_key;
 # "" = unknown, or never rated). A scan rated against other causes replaces the score (_merge).
 V16_COLUMNS = {"mission_causes": "TEXT NOT NULL DEFAULT ''"}
+# Column added in version 17: per-job application stage (applied, screening, interviewing,
+# offer, rejected, withdrawn; "" = not set). Also adds upcoming_interviews and interview_logs.
+V17_COLUMNS = {"stage": "TEXT NOT NULL DEFAULT ''"}
 ADDED_COLUMNS = {  # in the order added
     **V2_COLUMNS,
     **V3_COLUMNS,
@@ -131,7 +135,38 @@ ADDED_COLUMNS = {  # in the order added
     **V14_COLUMNS,
     **V15_COLUMNS,
     **V16_COLUMNS,
+    **V17_COLUMNS,
 }
+INTERVIEW_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS upcoming_interviews (
+        id           INTEGER PRIMARY KEY,
+        job_id       INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        scheduled_at TEXT NOT NULL DEFAULT '',
+        round        TEXT NOT NULL DEFAULT '',
+        format       TEXT NOT NULL DEFAULT '',
+        interviewer  TEXT NOT NULL DEFAULT '',
+        notes        TEXT NOT NULL DEFAULT '',
+        created_at   TEXT NOT NULL DEFAULT '',
+        updated_at   TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS upcoming_interviews_job ON upcoming_interviews (job_id)",
+    """
+    CREATE TABLE IF NOT EXISTS interview_logs (
+        id          INTEGER PRIMARY KEY,
+        job_id      INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        occurred_at TEXT NOT NULL DEFAULT '',
+        round       TEXT NOT NULL DEFAULT '',
+        format      TEXT NOT NULL DEFAULT '',
+        interviewer TEXT NOT NULL DEFAULT '',
+        outcome     TEXT NOT NULL DEFAULT '',
+        notes       TEXT NOT NULL DEFAULT '',
+        created_at  TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS interview_logs_job ON interview_logs (job_id)",
+)
 JSON_COLUMNS = {"locations", "countries", "variants", "pay", "edited"}  # stored as JSON text
 
 
@@ -151,6 +186,10 @@ class DBError(RuntimeError):
 
 
 class JobNotFound(DBError):
+    pass
+
+
+class InterviewNotFound(DBError):
     pass
 
 
@@ -240,6 +279,7 @@ def _decode(row: sqlite3.Row) -> dict:
     rec["entered"] = rec.get("entered") or ""
     rec["removed"] = rec.get("removed") or ""
     rec["ai_rule"] = rec.get("ai_rule") or ""
+    rec["stage"] = rec.get("stage") or ""
     return rec
 
 
@@ -419,6 +459,7 @@ class JobDB:
                     try:
                         if self._is_new():
                             self._add_columns()
+                            self._add_tables()
                             self.conn.execute(
                                 "INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,)
                             )
@@ -538,6 +579,11 @@ class JobDB:
             if name not in have:
                 self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {decl}")
 
+    def _add_tables(self) -> None:
+        """Create auxiliary tables added after v1 (if they don't exist yet)."""
+        for stmt in INTERVIEW_TABLES:
+            self.conn.execute(stmt)
+
     def _migrate(self) -> None:
         """Bring the file up to SCHEMA_VERSION. Runs inside write(), under the write lock.
 
@@ -561,6 +607,7 @@ class JobDB:
                 f"Couldn't save a copy of {self.path.name} in {folder} before upgrading it: {e}"
             ) from e
         self._add_columns()
+        self._add_tables()
         if version < 14:
             self._mark_entered()
         cur = self.conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
@@ -930,3 +977,167 @@ class JobDB:
             )
         )
         return rows
+
+    def _has_table(self, name: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _utc_now() -> str:
+        return datetime.now(UTC).isoformat(timespec="seconds")
+
+    def set_stage(self, job_id: int, stage: str) -> str:
+        """Set one job's application stage (STAGES). JobNotFound if missing, DBError if invalid."""
+        normalized = str(stage or "").strip().lower()
+        if normalized not in STAGES:
+            raise DBError(f"Invalid stage {stage!r}; expected one of: {', '.join(STAGES)}")
+        with self.write():
+            self.set_fields(job_id, stage=normalized)
+        return normalized
+
+    def get_stage(self, job_id: int) -> str:
+        """Return one job's application stage ('' if unset). JobNotFound if missing."""
+        return self.get(job_id)["stage"]
+
+    def add_upcoming_interview(
+        self,
+        job_id: int,
+        scheduled_at: str,
+        *,
+        round: str = "",
+        format: str = "",
+        interviewer: str = "",
+        notes: str = "",
+        now: str = "",
+    ) -> dict:
+        """Create an upcoming interview for job_id and return the stored row."""
+        stamp = now or self._utc_now()
+        with self.write():
+            self.get(job_id)
+            cur = self.conn.execute(
+                "INSERT INTO upcoming_interviews "
+                "(job_id, scheduled_at, round, format, interviewer, notes, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, scheduled_at, round, format, interviewer, notes, stamp, stamp),
+            )
+            row = self.conn.execute(
+                "SELECT * FROM upcoming_interviews WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+        return dict(row)
+
+    def update_upcoming_interview(
+        self,
+        interview_id: int,
+        *,
+        now: str = "",
+        **fields,
+    ) -> dict:
+        """Edit fields on an existing upcoming interview and return the updated row."""
+        allowed = {"scheduled_at", "round", "format", "interviewer", "notes"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise DBError(f"Unknown upcoming interview field(s): {', '.join(sorted(unknown))}")
+        with self.write():
+            existing = self.conn.execute(
+                "SELECT * FROM upcoming_interviews WHERE id = ?", (interview_id,)
+            ).fetchone()
+            if existing is None:
+                raise InterviewNotFound(f"No upcoming interview with id {interview_id}")
+            if fields:
+                updates = dict(fields)
+                updates["updated_at"] = now or self._utc_now()
+                sets = ", ".join(f"{k} = ?" for k in updates)
+                self.conn.execute(
+                    f"UPDATE upcoming_interviews SET {sets} WHERE id = ?",
+                    [*updates.values(), interview_id],
+                )
+            row = self.conn.execute(
+                "SELECT * FROM upcoming_interviews WHERE id = ?", (interview_id,)
+            ).fetchone()
+        return dict(row)
+
+    def get_upcoming_interview(self, interview_id: int) -> dict:
+        """Return one upcoming interview by id. InterviewNotFound if missing."""
+        if not self._has_table("upcoming_interviews"):
+            raise InterviewNotFound(f"No upcoming interview with id {interview_id}")
+        row = self.conn.execute(
+            "SELECT * FROM upcoming_interviews WHERE id = ?", (interview_id,)
+        ).fetchone()
+        if row is None:
+            raise InterviewNotFound(f"No upcoming interview with id {interview_id}")
+        return dict(row)
+
+    def list_upcoming_interviews(self, job_id: int | None = None) -> list[dict]:
+        """List upcoming interviews chronologically by scheduled_at, optionally for job_id."""
+        if job_id is not None:
+            self.get(job_id)
+        if not self._has_table("upcoming_interviews"):
+            return []
+        if job_id is None:
+            rows = self.conn.execute(
+                "SELECT * FROM upcoming_interviews ORDER BY scheduled_at ASC, id ASC"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM upcoming_interviews WHERE job_id = ? "
+                "ORDER BY scheduled_at ASC, id ASC",
+                (job_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_upcoming_interview(self, interview_id: int) -> None:
+        """Delete one upcoming interview by id. InterviewNotFound if missing."""
+        with self.write():
+            cur = self.conn.execute("DELETE FROM upcoming_interviews WHERE id = ?", (interview_id,))
+            if cur.rowcount == 0:
+                raise InterviewNotFound(f"No upcoming interview with id {interview_id}")
+
+    def log_interview(
+        self,
+        job_id: int,
+        occurred_at: str,
+        *,
+        outcome: str = "",
+        notes: str = "",
+        round: str = "",
+        format: str = "",
+        interviewer: str = "",
+        now: str = "",
+    ) -> dict:
+        """Record a completed/prior interview in the chronological log and return the row."""
+        stamp = now or self._utc_now()
+        with self.write():
+            self.get(job_id)
+            cur = self.conn.execute(
+                "INSERT INTO interview_logs "
+                "(job_id, occurred_at, round, format, interviewer, outcome, notes, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, occurred_at, round, format, interviewer, outcome, notes, stamp),
+            )
+            row = self.conn.execute(
+                "SELECT * FROM interview_logs WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+        return dict(row)
+
+    def list_interview_logs(
+        self, job_id: int | None = None, *, newest_first: bool = False
+    ) -> list[dict]:
+        """List prior interview logs in chronological order (oldest first by default)."""
+        if job_id is not None:
+            self.get(job_id)
+        if not self._has_table("interview_logs"):
+            return []
+        order = "DESC" if newest_first else "ASC"
+        if job_id is None:
+            rows = self.conn.execute(
+                f"SELECT * FROM interview_logs ORDER BY occurred_at {order}, id {order}"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                f"SELECT * FROM interview_logs WHERE job_id = ? "
+                f"ORDER BY occurred_at {order}, id {order}",
+                (job_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]

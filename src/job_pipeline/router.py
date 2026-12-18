@@ -24,13 +24,14 @@ from pathlib import Path
 
 import yaml
 
-from . import ai_adapters
+from . import ai_adapters, model_backends
 from .ai_adapters import LimitError, MissingError
 from .ai_usage import WINDOWS, Ledger, Limit, when
 from .llm import OWN_KEY_VARS, Chain, LLMError, _find_gemini, extract_json
 from .llm import own_cap as llm_own_cap
 from .llm import own_keys as llm_own_keys
 from .llm import own_logins as llm_own_logins
+from .llm import own_provider as llm_own_provider
 
 AUTO = "auto"
 CONFIG = Path(__file__).with_name("ai_models.yaml")
@@ -289,6 +290,8 @@ class Router:
         limits: dict[str, tuple[Limit, ...]] | None = None,
         model_scoped: frozenset[str] = frozenset(),
         ledger: Ledger | None = None,
+        preferred_provider: str | None = None,
+        user: dict | None = None,
     ):
         self.tasks, self.backends, self.max_fallbacks = tasks, backends, max_fallbacks
         self.adapters = adapters or ai_adapters.ADAPTERS
@@ -298,6 +301,10 @@ class Router:
         self.account_kinds = account_kinds or {}
         self.limits, self.model_scoped = limits or {}, model_scoped
         self.ledger = ledger or Ledger()
+        self.preferred_provider = preferred_provider or None
+        # On an account's own AI: its model-backends `forUser` UserAi, which each call is bound
+        # to (model_backends.user_for). None: the server's own keys and CLI logins.
+        self.user = user
         self.spent = 0.0  # USD this router spent
         self.calls: dict[str, int] = {}
         self.failures: dict[str, int] = {}
@@ -313,6 +320,7 @@ class Router:
         own: Mapping[str, str] | None = None,
         own_cap: float | None = None,
         own_logins: Mapping[str, Mapping[str, str]] | None = None,
+        own_provider: str | None = None,
     ) -> Router:
         """The router for ai_models.yaml (or path), sharing pauses and spend through the
         ledger file; without one they last as long as this router.
@@ -330,6 +338,8 @@ class Router:
         backends, deciders, limits = c.backends, c.deciders, c.limits
         if own is None:
             own, own_cap, own_logins = llm_own_keys(), llm_own_cap(), llm_own_logins()
+            if own_provider is None:
+                own_provider = llm_own_provider()
         if own is not None:
             logins = dict(own_logins or {})
             backends = [
@@ -356,6 +366,8 @@ class Router:
             limits=limits,
             model_scoped=c.model_scoped,
             ledger=Ledger(ledger),
+            preferred_provider=own_provider if own is not None else None,
+            user=model_backends.user_for(own, own_logins) if own is not None else None,
         )
 
     # --- pauses and budgets
@@ -403,6 +415,24 @@ class Router:
             return Task(found.name, True, found.untrusted, found.cost_weight, found.about)
         return found
 
+    def _matches_provider(self, b: BackendSpec) -> bool:
+        pref = self.preferred_provider
+        if not pref:
+            return False
+        if pref == "claude":
+            return b.adapter == "cli" and b.cli == "claude"
+        if pref == "copilot":
+            return b.adapter == "cli" and b.cli == "copilot"
+        if pref == "anthropic":
+            return b.adapter == "anthropic"
+        if pref == "openrouter":
+            return b.account == "openrouter" or b.api_key_env == "OPENROUTER_API_KEY"
+        if pref == "openai":
+            return b.account == "openai-api" or b.api_key_env == "OPENAI_API_KEY"
+        if pref == "gemini":
+            return b.account == "gemini-api" or b.api_key_env == "GEMINI_API_KEY"
+        return False
+
     def ranked(self, task: str, web: bool = False) -> list[BackendSpec]:
         """The backends that can take this task here, best score first."""
         t = self._task(task, web)
@@ -417,7 +447,10 @@ class Router:
             and not self.blocked(b, t.web)
         ]
         order = {b.id: i for i, b in enumerate(self.backends)}
-        return sorted(able, key=lambda b: (-b.score(t), order[b.id]))
+        return sorted(
+            able,
+            key=lambda b: (-(1 if self._matches_provider(b) else 0), -b.score(t), order[b.id]),
+        )
 
     def _none_available(self, t: Task) -> LLMError:
         """What would let some backend take this task: the keys to set, the CLIs to install."""
@@ -532,6 +565,13 @@ class Router:
                 continue
             with self._lock:
                 self.calls[b.id] = self.calls.get(b.id, 0) + 1
+            mb_ledger = (
+                self.ledger.path.with_name("model-backends-usage.db")
+                if self.ledger.path is not None
+                else None
+            )
+            token = ai_adapters.LEDGER_PATH.set(mb_ledger)
+            user_token = ai_adapters.RUN_USER.set(self.user)
             try:
                 out = self.adapters[b.adapter](b, prompt, t.web)
                 self._record(b, out)
@@ -549,6 +589,9 @@ class Router:
                     failed += 1
                     if failed > self.max_fallbacks:
                         break
+            finally:
+                ai_adapters.RUN_USER.reset(user_token)
+                ai_adapters.LEDGER_PATH.reset(token)
         raise LLMError(f"every AI model failed at {t.name}: " + " | ".join(errors))
 
     def usage(self) -> str:

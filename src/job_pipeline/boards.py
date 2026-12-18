@@ -16,16 +16,18 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
 
-from . import onboarding
+from . import location, match, onboarding, posting
 from .companies import add_item, is_job_board, load_sources, parse_checklist
 from .llm import LLMError, one_line
-from .sources import SEARCH_QUERIES, Source, registry
+from .models import Job
+from .sources import SEARCH_QUERIES, Source, parse_board, parse_link, registry
 
 SURVEY_HEADING = "Added in Setup"  # the companies.md heading survey companies go under
 OPTIONAL = {"lever": ("region",)}  # settings a board takes beyond its required ones
@@ -46,6 +48,309 @@ _SAVING = threading.Lock()
 
 class BoardError(ValueError):
     """The agent's answer can't be used as a sources.yaml entry."""
+
+
+def is_public_url(url: str, path_ok: bool = True) -> bool:
+    """True when url is a public http(s) URL without credentials, non-standard ports, or
+    private/local addresses."""
+    return _public_url(url, path_ok=path_ok)
+
+
+def from_url(
+    url: str,
+    boards: Mapping[str, Source] | None = None,
+    *,
+    allow_llm: bool = True,
+) -> dict | None:
+    """Map a public ATS board/posting URL or company career site URL to a validated
+    sources.yaml entry dict. Returns None for aggregator URLs or unusable URLs (and for
+    non-ATS URLs when allow_llm is False)."""
+    text = str(url or "").strip()
+    if not text or not _public_url(text, path_ok=True) or is_job_board(text):
+        return None
+    reg = registry() if boards is None else boards
+    if link := parse_link(text):
+        if link.source in reg:
+            entry, _ = check({"source": link.source, "params": link.params}, reg)
+            return entry
+    if board := parse_board(text):
+        if board.source in reg:
+            entry, _ = check({"source": board.source, "params": board.params}, reg)
+            return entry
+    if not allow_llm or len(text) > VALUE_LIMIT:
+        return None
+    entry, _ = check({"source": "llm", "careers_url": text}, reg)
+    return entry
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """Canonical company career-site or ATS-board resolution for a candidate URL or hit."""
+
+    url: str
+    source: str
+    kind: str  # "ats_posting" | "ats_board" | "career_site" | "board_lookup" | "page_link"
+    entry: dict
+    job_id: str = ""
+    matched: Job | None = None
+
+
+def _norm_title(text: str) -> str:
+    return " ".join(str(text or "").split()).lower()
+
+
+def _board_jobs(
+    src: Source,
+    params: dict,
+    queries: list[str],
+    listings: object | None = None,
+) -> list[Job]:
+    if isinstance(listings, dict):
+        key = (src.name, tuple(sorted((k, str(v)) for k, v in params.items())), tuple(queries))
+        if key not in listings:
+            try:
+                listings[key] = list(src.fetch(params, queries))
+            except Exception:  # noqa: BLE001 - failed board lookup stays unresolved
+                listings[key] = []
+        return listings[key]
+    try:
+        return list(src.fetch(params, queries))
+    except Exception:  # noqa: BLE001 - failed board lookup stays unresolved
+        return []
+
+
+_CITY_ALIASES = {"nyc": "new york", "new york city": "new york", "sf": "san francisco"}
+
+
+def _city_key(city: str) -> str:
+    key = location._key(city)
+    return _CITY_ALIASES.get(key, key)
+
+
+def _same_place(a: location.Place, b: location.Place) -> bool | None:
+    """Whether two places are the same: True, False, or None when either says too little."""
+    if a.city and b.city:
+        if _city_key(a.city) != _city_key(b.city):
+            return False
+        if a.region and b.region and location._key(a.region) != location._key(b.region):
+            return False
+        return not (a.country and b.country and a.country != b.country)
+    if a.city or b.city:
+        if a.remote or b.remote:
+            return None  # a city and a remote place: the text doesn't say they differ
+        ra, rb = location._key(a.region), location._key(b.region)
+        if ra and rb:
+            return ra == rb
+        if a.country and b.country:
+            return None if a.country == b.country else False
+        return None
+    if a.remote and b.remote:
+        return not (a.country and b.country and a.country != b.country)
+    return None
+
+
+def _location_fit(want: str, job: Job) -> bool | None:
+    """Whether job is at the place want names: True when one of its places is, False when its
+    places are known and none is (another city), None when either location is unknown."""
+    wanted = [p for p in location.parse(want) if p.city or p.region or p.remote]
+    texts = [job.location, *job.extra_locations]
+    places = [p for t in texts if t for p in location.parse(t) if p.city or p.region or p.remote]
+    if not wanted or not places:
+        return None
+    verdicts = [_same_place(a, b) for a in wanted for b in places]
+    if any(v is True for v in verdicts):
+        return True
+    if any(v is False for v in verdicts):
+        return False
+    return None
+
+
+def _pick_by_location(jobs: list[Job], want: str) -> Job | None:
+    """The one of jobs (all with the hit's title) at the hit's location want. A posting in
+    another city is never the hit; one with no location counts only when it is the sole
+    candidate left, since several such are as likely to be another city's."""
+    if not jobs:
+        return None
+    if not str(want or "").strip():
+        return jobs[0]
+    fits = [(_location_fit(want, j), j) for j in jobs]
+    if matching := [j for fit, j in fits if fit is True]:
+        return matching[0]
+    unknown = [j for fit, j in fits if fit is None]
+    return unknown[0] if len(unknown) == 1 else None
+
+
+def _match_on_board(
+    src: Source,
+    params: dict,
+    title: str,
+    listings: object | None = None,
+    location_text: str = "",
+) -> Job | None:
+    """The posting on a board that is the hit titled title at location_text. Several postings
+    may share a title in different cities: the one at the hit's location is chosen, and none
+    in another city ever is, so such a hit stays unresolved."""
+    return _pick_by_location(_titled(src, params, title, listings), location_text)
+
+
+def _titled(src: Source, params: dict, title: str, listings: object | None = None) -> list[Job]:
+    """The board's postings titled title: exact titles when any, else close ones."""
+    if not title or any(k not in params for k in src.required):
+        return []
+    queries = [title] if src.searchable else []
+    jobs = [j for j in _board_jobs(src, params, queries, listings) if j.url]
+    jobs = [j for j in jobs if not is_job_board(j.url)]
+    want = _norm_title(title)
+    if exact := [j for j in jobs if _norm_title(j.title) == want]:
+        return exact
+    target = match.Target((title,))
+    return [j for j in jobs if target.matched(j.title)]
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _host_in(host: str, blocked: Collection[str]) -> bool:
+    if not host or not blocked:
+        return False
+    for entry in blocked:
+        b = str(entry or "").lower().strip().rstrip(".")
+        if b and (host == b or host.endswith("." + b)):
+            return True
+    return False
+
+
+def _matches_mapped_career_site(candidate: str, company_entry: Mapping | None) -> bool:
+    if not company_entry or str(company_entry.get("source") or "").lower() != "llm":
+        return False
+    careers_url = str(company_entry.get("careers_url") or "").strip()
+    if not careers_url:
+        return False
+    cand_host = _host_of(candidate)
+    mapped_host = _host_of(careers_url)
+    if not cand_host or not mapped_host:
+        return False
+    if cand_host == mapped_host or cand_host.endswith("." + mapped_host):
+        return True
+    return posting._brand_labels(cand_host) == posting._brand_labels(mapped_host)
+
+
+def resolve_url(
+    url: str,
+    *,
+    company: str = "",
+    title: str = "",
+    location_text: str = "",
+    sources: Mapping[str, Mapping] | None = None,
+    boards: Mapping[str, Source] | None = None,
+    listings: object | None = None,
+    fetch_boards: bool = False,
+    fetch_page: Callable[[str], str] | None = None,
+    blocked_hosts: Collection[str] = (),
+) -> Resolution | None:
+    """Resolve a candidate URL or aggregator hit to a canonical company career-site or
+    ATS-board URL using sources/ and boards metadata. Returns None when unresolved.
+    location_text is the hit's location: a board lookup by title only takes the posting
+    there, never a same-titled one in another city."""
+    reg = registry() if boards is None else boards
+    company_entry = posting.lookup(dict(sources), company) if sources and company else None
+    raw = str(url or "").strip()
+    text = posting.unwrap_redirect(raw)
+
+    def resolve_direct(candidate: str, kind_override: str | None = None) -> Resolution | None:
+        if not candidate or not _public_url(candidate, path_ok=True) or is_job_board(candidate):
+            return None
+        if _host_in(_host_of(candidate), blocked_hosts):
+            return None
+        is_ats = bool(parse_link(candidate, company_entry) or parse_board(candidate))
+        if (
+            is_ats
+            and company
+            and not posting.ats_matches_company(candidate, company, company_entry)
+        ):
+            return None  # another employer's board: a page's "related jobs", not this job
+        if link := parse_link(candidate, company_entry):
+            if link.source in reg:
+                return Resolution(
+                    url=candidate,
+                    source=link.source,
+                    kind=kind_override or "ats_posting",
+                    entry={"source": link.source, **link.params},
+                    job_id=link.job_id,
+                )
+        if board := parse_board(candidate):
+            if board.source in reg:
+                entry = {"source": board.source, **board.params}
+                if title and (fetch_boards or listings is not None):
+                    titled = _titled(reg[board.source], board.params, title, listings)
+                    if matched := _pick_by_location(titled, location_text):
+                        return Resolution(
+                            url=matched.url,
+                            source=board.source,
+                            kind=kind_override or "ats_posting",
+                            entry=entry,
+                            job_id=matched.job_id,
+                            matched=matched,
+                        )
+                    if titled:
+                        return None  # listed only elsewhere: another city's posting, not this
+                return Resolution(
+                    url=candidate,
+                    source=board.source,
+                    kind=kind_override or "ats_board",
+                    entry=entry,
+                )
+        if posting.is_non_career_url(candidate):
+            return None
+        host = _host_of(candidate)
+        is_mapped = _matches_mapped_career_site(candidate, company_entry)
+        is_company_career = (
+            bool(company)
+            and posting.company_matches_host(company, host)
+            and posting.has_career_signal(candidate)
+        )
+        if not (is_mapped or is_company_career):
+            return None
+        return Resolution(
+            url=candidate,
+            source="llm",
+            kind=kind_override or "career_site",
+            entry={"source": "llm", "careers_url": candidate},
+        )
+
+    if direct := resolve_direct(text):
+        return direct
+
+    if company_entry and (src_name := str(company_entry.get("source") or "")) in reg:
+        if fetch_boards or listings is not None:
+            params = {
+                k: v for k, v in company_entry.items() if k not in ("source", "ai_native", "notes")
+            }
+            if matched := _match_on_board(reg[src_name], params, title, listings, location_text):
+                return Resolution(
+                    url=matched.url,
+                    source=src_name,
+                    kind="board_lookup",
+                    entry={"source": src_name, **params},
+                    job_id=matched.job_id,
+                    matched=matched,
+                )
+
+    page_url = raw if _public_url(raw, path_ok=True) else text
+    if fetch_page is not None and _public_url(page_url, path_ok=True):
+        try:
+            html = fetch_page(page_url)
+        except Exception:  # noqa: BLE001 - network failure leaves hit unresolved
+            html = ""
+        if html and not posting.is_gated(html):
+            for candidate in posting.extract_canonical_links(html, base_url=page_url):
+                if resolved := resolve_direct(candidate, kind_override="page_link"):
+                    return resolved
+    return None
 
 
 def board_settings(boards: Mapping[str, Source] | None = None) -> dict[str, tuple[str, ...]]:

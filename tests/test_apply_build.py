@@ -3164,3 +3164,64 @@ def test_essays_only_moves_aside_only_the_answers_versions(env):
     assert sorted(p.name for p in (folder / "old-1").iterdir()) == [
         "1-answers.md", "answers.md", "notes.md"
     ]  # fmt: skip
+
+
+# ---------------------------------------------------------------- field conventions
+
+
+def test_a_computer_scientists_cv_runs_multi_page_without_a_fitting_run(env, rendered):
+    counts, _ = rendered
+    counts.append(4)
+    out, runner = env.build(prefs=Prefs(fields=("Research",)))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1  # four pages, and nothing asks for them to be fitted
+    assert not any("page" in f for f in out.flags)
+    assert (
+        "a CV, not a resume" in runner.prompts[0] and "### Field conventions" in runner.prompts[0]
+    )
+    assert "- One-page check: resume 4 pages (Fake)" in notes_of(env)
+
+
+def test_an_artists_resume_is_fitted_to_two_pages_not_one(env, rendered):
+    counts, _ = rendered
+    counts += [3, 2]
+    out, runner = env.build(prefs=Prefs(fields=("Creative, Arts & Media",)))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 2
+    assert "runs to 3 pages. Edit it to fit on 2 pages" in runner.prompts[1]
+    assert "Portfolio >" in runner.prompts[0]
+    assert not any("page" in f for f in out.flags)  # two pages is within the limit
+
+
+def test_an_artists_resume_still_over_two_pages_is_flagged(env, rendered):
+    counts, _ = rendered
+    counts += [4, 3]
+    out, _ = env.build(prefs=Prefs(fields=("Creative, Arts & Media",)))
+    assert f"{RESUME} runs to 3 pages even after a run to fit it: trim it to 2 pages" in " ".join(
+        out.flags
+    )
+
+
+def test_an_electricians_resume_stays_one_page_with_licenses_first(env, rendered):
+    counts, _ = rendered
+    counts += [2, 1]
+    out, runner = env.build(prefs=Prefs(fields=("Skilled Trades & Construction",)))
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 2
+    assert "Licenses >" in runner.prompts[0]
+    assert "runs to 2 pages. Edit it to fit on one page" in runner.prompts[1]
+
+
+def test_a_survey_build_follows_the_surveys_field_and_extras(env, rendered):
+    counts, _ = rendered
+    counts.append(3)
+    store = survey(env)
+    store.answer("fields", ["Research"])
+    out, runner = env.build(survey=store)
+    assert out.status == "built", out.message
+    assert len(runner.calls) == 1 and "a CV, not a resume" in runner.prompts[0]
+
+
+def test_a_build_with_no_field_keeps_its_run_note_as_it_was(env):
+    out, runner = env.build()
+    assert "### Field conventions" not in runner.prompts[0]

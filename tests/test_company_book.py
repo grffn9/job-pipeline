@@ -66,3 +66,257 @@ def test_an_unreadable_book_is_an_error_not_a_fresh_start(tmp_path):
     (tmp_path / BOOK_FILE).write_text("{not json", encoding="utf-8")
     with pytest.raises(OnboardingError, match=BOOK_FILE):
         CompanyBook(tmp_path).entry("Acme")
+
+
+def test_add_map_toggle_and_remove_companies_in_book(tmp_path):
+    book = CompanyBook(tmp_path)
+
+    # Add by name + career URL (browsable site)
+    c1 = book.add("Beacon Builders", url="https://beaconbuilders.example.com/careers")
+    assert c1["name"] == "Beacon Builders"
+    assert c1["selected"] is True
+    assert c1["source"] == {
+        "source": "llm",
+        "careers_url": "https://beaconbuilders.example.com/careers",
+    }
+
+    # Add by ATS URL alone -> derives name and maps ATS board
+    c2 = book.add(url="https://jobs.lever.co/civic-arts")
+    assert c2["name"] == "Civic Arts"
+    assert c2["source"] == {"source": "lever", "site": "civic-arts"}
+
+    # Add by name alone and map later
+    c3 = book.add("Summit HVAC", selected=False)
+    assert c3["selected"] is False and c3["source"] is None
+    mapped = book.map_source("Summit HVAC", url="https://boards.greenhouse.io/summithvac")
+    assert mapped["source"] == {"source": "greenhouse", "board": "summithvac"}
+
+    # Toggle selection
+    toggled = book.toggle("Summit HVAC")
+    assert toggled["selected"] is True
+    assert len(book.companies(selected_only=True)) == 3
+    book.toggle("Civic Arts", False)
+    assert [c["name"] for c in book.companies(selected_only=True)] == [
+        "Beacon Builders",
+        "Summit HVAC",
+    ]
+
+    # Rejects direct aggregator URLs
+    with pytest.raises(SurveyError, match="aggregator"):
+        book.add("Bad", url="https://www.linkedin.com/company/bad")
+
+    # Remove drops company
+    assert book.remove("Civic Arts") is True
+    assert book.company("Civic Arts") is None
+    assert book.remove("Civic Arts") is False
+
+
+def test_the_book_changes_the_survey_list_the_scan_reads_and_maps_boards_in_sources(tmp_path):
+    import yaml
+
+    from job_pipeline.onboarding import Onboarding
+
+    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
+    sources.write_text(
+        "# Kept as written.\n"
+        "Fidelity:\n"
+        "  source: workday\n"
+        "  host: fmr.wd1.myworkdayjobs.com\n"
+        "  tenant: fmr\n"
+        "  site: FidelityCareers\n",
+        encoding="utf-8",
+    )
+    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+
+    acme = book.add(url="https://acme.wd5.myworkdayjobs.com/en-US/Careers")
+    jpmc = book.add(
+        url="https://jpmc.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001"
+    )
+    beacon = book.add("Beacon Builders", url="https://beaconbuilders.example.com/careers")
+    assert (acme["name"], jpmc["name"], beacon["name"]) == ("Acme", "Jpmc", "Beacon Builders")
+    assert acme["source"]["tenant"] == "acme"
+    assert jpmc["source"] == {"source": "oracle_hcm", "host": "jpmc.fa.oraclecloud.com",
+                              "site": "CX_1001"}  # fmt: skip
+
+    # The list is the survey's companies answer, which a --survey-companies scan reads.
+    assert survey.selected_companies() == ["Acme", "Jpmc", "Beacon Builders"]
+    listed = survey.answers()["companies"]
+    assert listed[0] == {
+        "name": "Acme", "why": "", "selected": True, "custom": True, "type": "",
+        "careers": "https://acme.wd5.myworkdayjobs.com/en-US/Careers",
+    }  # fmt: skip
+    # Each board is saved where the scan finds it, the file's own comments kept.
+    text = sources.read_text(encoding="utf-8")
+    assert text.startswith("# Kept as written.\nFidelity:\n")
+    saved = yaml.safe_load(text)
+    assert saved["Acme"]["source"] == "workday" and saved["Jpmc"]["source"] == "oracle_hcm"
+    assert saved["Beacon Builders"] == {
+        "source": "llm",
+        "careers_url": "https://beaconbuilders.example.com/careers",
+    }
+
+    assert book.toggle("Jpmc")["selected"] is False
+    assert survey.selected_companies() == ["Acme", "Beacon Builders"]
+    assert book.toggle("jpmc", True)["selected"] is True
+    book.save_notes("Acme", "call back")
+    assert book.remove("Acme") is True
+    assert survey.selected_companies() == ["Jpmc", "Beacon Builders"]
+    assert book.company("Acme") is None and book.entry("Acme")["notes"] == ""
+    assert [c["name"] for c in CompanyBook(tmp_path).companies()] == ["Jpmc", "Beacon Builders"]
+    with pytest.raises(SurveyError, match="isn't in the company list"):
+        book.toggle("Acme")
+
+
+def test_a_name_read_from_a_link_never_takes_over_another_listed_company(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.add(url="https://acme.wd5.myworkdayjobs.com/en-US/Careers")
+    with pytest.raises(SurveyError, match="already listed"):
+        book.add(url="https://boards.greenhouse.io/acme")
+    assert book.company("Acme")["source"]["source"] == "workday"
+    # The same link again is fine, and a name given on purpose remaps it.
+    assert book.add(url="https://acme.wd5.myworkdayjobs.com/en-US/Careers")["name"] == "Acme"
+    assert book.add("Acme", url="https://boards.greenhouse.io/acme")["source"] == {
+        "source": "greenhouse",
+        "board": "acme",
+    }
+    assert len(book.companies()) == 1
+
+
+def test_book_accepts_flat_and_nested_source_entries_and_reads_sources_fallback(tmp_path):
+    from job_pipeline.onboarding import Onboarding
+
+    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
+    sources.write_text(
+        "Fidelity:\n  source: workday\n  host: fmr.wd1.myworkdayjobs.com\n"
+        "  tenant: fmr\n  site: FidelityCareers\n",
+        encoding="utf-8",
+    )
+    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+
+    # Flat sources.yaml dict works in both add(source=...) and map_source(entry=...)
+    added = book.add("GridCo", source={"source": "greenhouse", "board": "gridco"})
+    assert added["source"] == {"source": "greenhouse", "board": "gridco"}
+
+    # Nested {source, params} shape also works
+    remapped = book.map_source("GridCo", entry={"source": "lever", "params": {"site": "gridco"}})
+    assert remapped["source"] == {"source": "lever", "site": "gridco"}
+
+    # Adding a company already in sources.yaml by name surfaces its board from sources.yaml
+    fid = book.add("Fidelity")
+    assert fid["source"] == {
+        "source": "workday",
+        "host": "fmr.wd1.myworkdayjobs.com",
+        "tenant": "fmr",
+        "site": "FidelityCareers",
+    }
+
+    # Derived name from URL never overwrites an existing board mapped without a careers URL
+    with pytest.raises(SurveyError, match="already mapped"):
+        book.add(url="https://boards.greenhouse.io/gridco")
+    assert book.company("GridCo")["source"] == {"source": "lever", "site": "gridco"}
+
+
+def test_a_failed_add_or_map_leaves_the_list_sources_and_book_as_they_were(tmp_path):
+    from job_pipeline.onboarding import Onboarding
+
+    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
+    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+    book.add("Existing Co", source={"source": "greenhouse", "board": "existingco"})
+    book.add("Other Co")
+
+    def state():
+        return (
+            survey.answers().get("companies"),
+            sources.read_text(encoding="utf-8"),
+            (tmp_path / BOOK_FILE).read_text(encoding="utf-8"),
+        )
+
+    good = state()
+    sources.write_text("- not\n- a mapping\n", encoding="utf-8")  # sources.yaml can't be edited
+    broken = state()
+
+    # A new company, named, with a valid ATS link: not left ticked for scans.
+    with pytest.raises(SurveyError):
+        book.add("New Co", url="https://boards.greenhouse.io/newco")
+    assert book.company("New Co") is None
+    assert state() == broken
+
+    # A name read from the link takes the same path.
+    with pytest.raises(SurveyError):
+        book.add(url="https://jobs.lever.co/civic-arts")
+    assert book.company("Civic Arts") is None
+    assert state() == broken
+
+    # A listed company keeps its tick and careers link when its new mapping can't be saved.
+    book.toggle("Existing Co", False)  # sources.yaml isn't touched by a toggle
+    unticked = state()
+    with pytest.raises(SurveyError):
+        book.map_source("Existing Co", url="https://jobs.lever.co/existingco")
+    with pytest.raises(SurveyError):
+        book.add("Existing Co", selected=True, url="https://jobs.lever.co/existingco")
+    assert state() == unticked
+    assert book.company("Existing Co")["selected"] is False
+    assert book.company("Existing Co")["careers"] == ""
+
+    # Once sources.yaml can be written again the same add works.
+    sources.write_text(good[1], encoding="utf-8")
+    added = book.add("New Co", url="https://boards.greenhouse.io/newco")
+    assert added["source"] == {"source": "greenhouse", "board": "newco"}
+    assert "New Co" in sources.read_text(encoding="utf-8")
+
+
+def test_a_book_mapping_that_cant_be_kept_here_restores_sources_yaml(tmp_path, monkeypatch):
+    from job_pipeline.onboarding import Onboarding
+
+    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
+    sources.write_text("# mine\nExisting Co:\n  source: greenhouse\n  board: existingco\n")
+    before = sources.read_text(encoding="utf-8")
+    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+
+    def refuse(self, name, change):
+        raise OnboardingError("companies.json can't be written")
+
+    monkeypatch.setattr(CompanyBook, "_change", refuse)
+    with pytest.raises(OnboardingError):
+        book.add("New Co", url="https://boards.greenhouse.io/newco")
+    assert sources.read_text(encoding="utf-8") == before
+    assert book.company("New Co") is None
+
+
+def test_a_company_the_list_refuses_is_not_left_mapped(tmp_path, monkeypatch):
+    from job_pipeline.onboarding import Onboarding
+
+    survey, sources = Onboarding(tmp_path), tmp_path / "sources.yaml"
+    sources.write_text("# mine\nExisting Co:\n  source: greenhouse\n  board: existingco\n")
+    before = sources.read_text(encoding="utf-8")
+    book = CompanyBook(tmp_path, survey=survey, sources=sources)
+
+    def refuse(self, name, *, selected, careers):
+        raise SurveyError("Companies: at most 100")
+
+    monkeypatch.setattr(CompanyBook, "_put", refuse)
+    for add in (
+        lambda: book.add("New Co", url="https://boards.greenhouse.io/newco"),
+        lambda: book.map_source("New Co", url="https://boards.greenhouse.io/newco"),
+    ):
+        with pytest.raises(SurveyError, match="at most"):
+            add()
+        assert sources.read_text(encoding="utf-8") == before
+        assert book._read() == {}  # no mapping kept for the company the list refused
+    monkeypatch.undo()
+    assert book.company("New Co") is None
+
+
+def test_sources_map_returns_mapped_boards_by_listed_name(tmp_path):
+    from job_pipeline.onboarding import Onboarding
+
+    book = CompanyBook(tmp_path, survey=Onboarding(tmp_path))
+    book.add("Beacon Builders", url="https://boards.greenhouse.io/beacon")
+    book.add(url="https://jobs.lever.co/civic-arts")
+    book.add("No Board Yet")
+    assert book.sources_map() == {
+        "Beacon Builders": {"source": "greenhouse", "board": "beacon"},
+        "Civic Arts": {"source": "lever", "site": "civic-arts"},
+    }
+    book.forget("Beacon Builders")
+    assert book.sources_map() == {"Civic Arts": {"source": "lever", "site": "civic-arts"}}

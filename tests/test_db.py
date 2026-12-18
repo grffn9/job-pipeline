@@ -2022,3 +2022,36 @@ def test_list_ranks_survey_titles_in_their_order_when_given(tmp_path):
             "FDE",
             "Similar role",
         ]
+
+
+def test_v16_database_migrates_to_v17_with_stage_and_interview_tables(tmp_path):
+    path = v1_db(tmp_path / "jobs.db")
+    with JobDB(path) as db:
+        db.add([make("ML Engineer", company="Beta")], "2026-11-14")
+    # Simulate a v16 database by removing the v17 column/tables and setting schema_version=16.
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "DROP TABLE upcoming_interviews;"
+        "DROP TABLE interview_logs;"
+        "ALTER TABLE jobs DROP COLUMN stage;"
+        "UPDATE schema_version SET version = 16;"
+    )
+    conn.commit()
+    conn.close()
+
+    before = path.read_bytes()
+    with JobDB(path, create=False) as db:
+        row = db.get(1)
+        assert row["stage"] == ""
+        assert db.list_upcoming_interviews() == []
+        assert db.list_interview_logs() == []
+    assert path.read_bytes() == before  # read-only access does not migrate
+
+    with JobDB(path) as db:
+        assert db.set_stage(1, "screening") == "screening"
+        assert db.get_stage(1) == "screening"
+        assert db.get(1)["stage"] == "screening"
+    assert version(path) == [(SCHEMA_VERSION,)]
+    assert "stage" in columns(path)
+    tables = {r[0] for r in raw(path, "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"upcoming_interviews", "interview_logs"} <= tables

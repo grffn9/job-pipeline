@@ -21,7 +21,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - `match.py` regex prefilter and clearance rules, `llm.py` the AI prompts (classification/
   enrichment/site browsing/commute drafts) and the CLI backends, `router.py` sends each AI task
   to the best model available (`--llm auto`, models and skills in `ai_models.yaml`, CLI and API
-  adapters in `ai_adapters.py`, spend and limit pauses in the shared `ai_usage.py` ledger, which
+  adapters in `ai_adapters.py`, which go through the Node `model-backends` package (`package.json`, `npm ci`) by way of `model_backends.py` and its `model_backends_bridge.mjs` when Node and it are there (its `run` for tool-free calls; its `web_run` and `cli_exec` for the web-search calls and CLI runs its adapters don't offer; tests of that path fake the bridge, `fake_bridge` in `tests/conftest.py`), spend and limit pauses in the shared `ai_usage.py` ledger, which
   never holds prompt text and also records each ui apply and scan run by account, which
   `job-pipeline usage` reports; per-account daily packet caps are `ui.DailyCaps`), `prefs.py` prefs.yaml load/validate/write, `location.py` place
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
@@ -68,7 +68,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (Download my data) and Sign out live in the profile picture's menu at the top right
   (`wireMenu` in `app.js`); and Jobs, Companies and Data stay hidden until the profile
   survey is complete (`lockTabs` in `app.js`, which loads them only once unlocked), and the
-  server answers their routes 409 until then (`ui.SET_UP_GETS`/`SET_UP_POSTS`); a complete
+  server answers their routes 409 until then (`ui.SET_UP_GETS`/`SET_UP_POSTS`; the server's check is `onboarding.set_up`, which also opens them for a survey sent through the API that left only its all-optional fields steps unanswered); a complete
   profile is edited in place on the Profile page, never walked again. There is no Runs tab:
   each run reports its step, each job's result and its agent's questions to a `--progress`
   folder of its own (`progress.py`), the job's row shows them, its Answer questions dialog
@@ -91,9 +91,18 @@ and builds per-job application packets (tailored resume and cover letter) for th
   and records each outcome in the book too. Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
+- Web AI: `llm.user_backend(folder)` is the one entry point online discovery
+  (`discovery.discover(ai=)`, which asks it for the board of a company no hit links,
+  `llm.find_board`), Interview Prep and packet generation use: a `router.Router` built only from
+  the account's encrypted credentials in `profiles/<key>/`, never the host's keys or CLI logins.
+  Without them each answers `llm.AISetupRequired`, 409 `{"error", "code": "ai_setup_required"}`
+  (`ui.Workspace.own_ai_backend`; the Handler turns the exception into that answer). The server's
+  own AI reaches web accounts only when the owner opts in (`llm.host_ai_opted_in`:
+  `JOB_PIPELINE_WEB_HOST_AI=1`, or an explicit `AI_ALLOWED_EMAILS`; `Workspace.ai`). Tests:
+  `tests/test_byo_ai_routing.py`.
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
-  account uses the server's --db or packets) and decides who may use the server's AI login
-  (`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set) and keeps the AI every other account brings:
+  account uses the server's --db or packets) and decides who may use the server's AI login once
+  the owner opts in (`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set) and keeps the AI every other account brings:
   one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, Copilot, OpenAI, Gemini;
   a Claude plan is `claude_login.ClaudeLogin`, the unmodified `claude auth login` in a
   pseudo-terminal in the account's own `CLAUDE_CONFIG_DIR`, whose credential the app never
@@ -170,6 +179,16 @@ and builds per-job application packets (tailored resume and cover letter) for th
   read, for the review's Read it in a browser; on a sign-in or check it stops, and in a
   terminal `wait_for_person` opens the form on the agent's profile (`fill.hold`) for the person to
   clear it, then resumes the agent on Enter.
+- Interview Prep: `interviews.py` keeps each job's stage (`db.STAGES`), upcoming interviews and
+  the prior-interview log in the account's jobs.db; `interview_prep.py` makes and saves practice
+  questions and advice (`interview_prep.json`); `interview_api.py` is the section's request
+  handlers over one account's folder, each `(folder, payload) -> (status, body)` with paths and
+  payloads in its docstring and `ENDPOINTS`, which `ui.py` routes (`Handler._interviews`, over
+  `Workspace.account_folder()`, closed until the profile is set up like the job routes); its prep
+  handlers take the AI caller and an `ai_configured` check from the caller (`ui.py` passes
+  `Workspace.own_ai_caller()` and `own_key`: the account's own AI only, never the server's) and
+  answer 409 `ai_setup_required` without AI. The page's Interview Prep tab is `loadInterviews` in `app.js`.
+- Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged.
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow
@@ -203,6 +222,22 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `ghcr.io/grffn9/job-pipeline:main` and `:sha-<commit>`, which the server runs through
   `a private deployment repo`. Its service there mirrors `app` in `docker-compose.yml`; see
   `docs/DEPLOY.md`, "Published image".
+
+## Charter non-goals and constraints
+
+### Non-goals (do not implement)
+
+- Never submit applications automatically without the user's explicit review and action.
+- Never scrape behind logins, CAPTCHAs, or anti-bot gates, and never store or apply via aggregator URLs (e.g., LinkedIn, Indeed) instead of resolving postings to companies' own career sites or ATS boards.
+- Never share a host AI key/CLI across invited users by default, and do not add public sign-up, billing/subscriptions, cloud hosting, or external email/calendar integrations.
+- Never build live audio/video mock interviews, and never require CLI commands for end-user workflows.
+
+### Constraints (must follow)
+
+- **Stack and runtime**: Python 3.12+ (`uv`), `model-backends` (from the local `dev` folder if present or GitHub otherwise) for AI routing/adapters, SQLite, PyYAML, `openpyxl`, stdlib `http.server`, vanilla HTML/CSS/JS in `ui_files/` (no build step or CDN), LibreOffice (`soffice`) for PDFs, and local `Dockerfile` / `docker-compose.yml`.
+- **Data and privacy**: Keep each user's profile, companies, jobs, packets, interviews, and encrypted AI credentials (`JOB_PIPELINE_SECRET_KEY`) isolated under `profiles/<key>/`. Never store prompts in usage logs, strip server paths from UI errors, run LLMs with tools disabled on untrusted posting/aggregator text, store job URLs only for company sites or ATS boards, and render job data in the UI as plain text.
+- **No paid setup required**: Local Docker verification and tests must pass with local fixtures or mockable `model-backends`/board/aggregator adapters without spending money, creating accounts/API keys, or deploying online.
+- **Must keep working**: Existing CLI commands (`scan`, `check`, `probe`, `list`, `update`, `remove`, `restore`, `export`, `add`, `apply`, `read-form`, `revise`, `ui`, `models`, `usage`, `users`, `accounts`, `import-account`, `remove-account`, `prefs from-survey`), ATS sources, AI ledger/budget rules, location/dedup/ranking/edit-protection rules, auth modes (`auth/users.py`, `auth/cloudflare_access.py`), packet previews, browser `--fill`/`--agent-fill` (`--extra fill`), and `pytest`/`ruff` checks.
 
 ## Learned conventions
 

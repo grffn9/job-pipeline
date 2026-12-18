@@ -11,7 +11,7 @@
 // which runs every timer pending then (one poll round); without, timers are real. The output's
 // `text` is every bit of text the survey shows, `posted` each POST's path and body, `buttons`
 // each labelled button, `links` each link's text, href and download name, `sliders` each
-// slider, `numbers` each number input, `summary`,
+// slider, `numbers` each number input, `inputs` each text/url input's value by id, `summary`,
 // `sections` and `overview` what the summary shows, and `progress` each pull progress the
 // survey handed the Jobs tab (window.showPullProgress).
 "use strict";
@@ -256,6 +256,13 @@ async function main() {
       min: Number(n.attrs.min),
       max: Number(n.attrs.max),
     }));
+  // Every text or url input on the shown question, by id, with what it holds.
+  const inputs = {};
+  for (const n of root.walk()) {
+    if (n.tag === "input" && n.attrs.id && ["text", "url", "email"].includes(n.attrs.type || "text")) {
+      inputs[n.attrs.id] = n.value !== "" ? n.value : n.attrs.value == null ? "" : String(n.attrs.value);
+    }
+  }
   const texts = [];
   const gather = (n) => {
     if (n.hidden) return;
@@ -287,6 +294,7 @@ async function main() {
       links,
       sliders,
       numbers,
+      inputs,
       reloads,
       progress,
       progress_hidden: Boolean(find("#survey-progress").hidden),

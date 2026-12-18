@@ -142,6 +142,22 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"account": account}, f"workable:{account}:{code}"
 
 
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """The Workable account params from a hosted board or posting URL."""
+    if host == "apply.workable.com" and path and SLUG_RE.fullmatch(path[0]):
+        if len(path) == 1 or (len(path) >= 3 and path[1] == "j"):
+            return {"account": path[0]}
+        return None
+    if (
+        (m := re.fullmatch(r"([^.]+)\.workable\.com", host))
+        and m[1] not in ("www", "apply", "jobs")
+        and SLUG_RE.fullmatch(m[1])
+        and (not path or (len(path) >= 2 and path[0] == "j"))
+    ):
+        return {"account": m[1]}
+    return None
+
+
 def apply_page(params: dict, job_id: str) -> str:
     return f"https://apply.workable.com/{params['account']}/j/{job_id.rsplit(':', 1)[-1]}/apply/"
 
@@ -154,5 +170,6 @@ SOURCE = Source(
     details=details,
     form=form,
     link=link,
+    board_link=board_link,
     apply_page=apply_page,
 )

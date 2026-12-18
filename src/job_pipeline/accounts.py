@@ -33,13 +33,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from . import http  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+from . import http, model_backends  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
 from .db import DBError, JobDB
 from .llm import (
     API_KEY_VARS,
@@ -49,15 +50,18 @@ from .llm import (
     OWN_CAP_VAR,
     OWN_KEY_VAR,
     OWN_LOGINS_VAR,
+    OWN_PROVIDER_VAR,
 )
 
 AI_VAR = "AI_ALLOWED_EMAILS"
 EVERYONE = "*"
 ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its email or token name}
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
-CREDENTIAL_FILE = "ai-keys.enc"  # {provider id: key}, encrypted
+CREDENTIAL_FILE = "ai-keys.enc"  # provider keys and connection settings, encrypted
 LEGACY_CREDENTIAL_FILE = "ai-key.enc"  # one Anthropic key, as accounts kept it before
 CAP_FILE = "ai-cap.json"  # the monthly cap the account set on its own key, beside the key file
+LEGACY_PREFERRED_FILE = "ai-preferred.json"
+PREFERRED = "_preferred"  # null leaves no selection, an absent field keeps automatic selection
 MAX_CAP = 100_000  # USD a month: past this, a typo rather than a budget
 # A saved key is checked with one request that bills no tokens: listing Anthropic's models.
 KEY_CHECK_URL = "https://api.anthropic.com/v1/models?limit=1"
@@ -409,6 +413,36 @@ def _wrong_provider(key: str, wanted: Provider) -> str:
     return ""
 
 
+def _validate_key(key: str, wanted: Provider) -> str:
+    """Validate and trim a pasted API key, routing through `model-backends` when available."""
+    raw = (key or "").strip() if isinstance(key, str) else ""
+    if model_backends.available():
+        try:
+            return model_backends.validate_key(wanted.id, raw)
+        except model_backends.ModelBackendsError as e:
+            # Another kind of error means the bridge itself failed (Node crashed, timed out,
+            # replied badly), which says nothing about the key: check its shape here, as a
+            # server without Node does.
+            if e.kind == "wrong_key":
+                raise CredentialError(
+                    _wrong_provider(raw, wanted)
+                    or f"that isn't {_a(wanted.label)} API key: paste one from {wanted.key_url}"
+                    + (
+                        " (a Claude subscription sign-in token won't work)"
+                        if wanted.id == ANTHROPIC
+                        else ""
+                    )
+                ) from None  # fmt: skip
+    if not wanted.pattern.fullmatch(raw):
+        raise CredentialError(
+            _wrong_provider(raw, wanted)
+            or f"that isn't {_a(wanted.label)} API key: paste one from {wanted.key_url}"
+            + (" (a Claude subscription sign-in token won't work)"
+               if wanted.id == ANTHROPIC else "")
+        )  # fmt: skip
+    return raw
+
+
 class Credential:
     """One account's own AI keys, one per provider it connected, encrypted at rest in its
     folder with the server's secret. Never sent to the page: providers(), not the keys, is what
@@ -425,6 +459,8 @@ class Credential:
         self.github, self.claude = github, claude
         self.path = Path(folder) / CREDENTIAL_FILE
         self._legacy = Path(folder) / LEGACY_CREDENTIAL_FILE  # one Anthropic key, from before
+        self._legacy_preferred = Path(folder) / LEGACY_PREFERRED_FILE
+        self._lock = Lock()
         self._fernet = None
         if secret and secret.strip():
             try:
@@ -442,7 +478,12 @@ class Credential:
     def saved(self) -> bool:
         """Whether it has its own AI: a key saved (even one that can no longer be read), or a
         Claude plan signed in."""
-        return self.path.is_file() or self._legacy.is_file() or self._claude_on()
+        if self._claude_on():
+            return True
+        try:
+            return bool(self.keys())
+        except CredentialError:
+            return True  # a saved key that can no longer be decrypted
 
     def _claude_on(self) -> bool:
         return self.claude is not None and self.claude.connected()
@@ -493,23 +534,24 @@ class Credential:
 
     def providers(self) -> list[str]:
         """The providers connected, a key saved or a plan signed in, in PROVIDERS' order."""
-        keys = self.keys()
-        return [p for p in PROVIDERS if p in keys or (p == CLAUDE and self._claude_on())]
+        return self._connected(self._read())
 
-    def _write(self, keys: dict) -> None:
-        keys = {k: v for k, v in keys.items() if k != META or v}
-        if not any(k in PROVIDERS for k in keys):
+    def _connected(self, data: dict) -> list[str]:
+        return [
+            p
+            for p in PROVIDERS
+            if isinstance(data.get(p), str) or (p == CLAUDE and self._claude_on())
+        ]
+
+    def _write(self, data: dict) -> None:
+        data = {k: v for k, v in data.items() if k != META or v}
+        if not data or not self._connected(data):
             self.path.unlink(missing_ok=True)
-            self._legacy.unlink(missing_ok=True)
-            return
-        fernet = self._need_fernet("keep your own AI key")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        part = self.path.with_name(self.path.name + ".part")
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as out:
-            out.write(fernet.encrypt(json.dumps(keys).encode("ascii")))
-        os.replace(part, self.path)
+        else:
+            fernet = self._need_fernet("keep your own AI key")
+            self._write_private(self.path, fernet.encrypt(json.dumps(data).encode("ascii")))
         self._legacy.unlink(missing_ok=True)
+        self._legacy_preferred.unlink(missing_ok=True)
 
     def save(self, key: str, provider_id: str = ANTHROPIC) -> bool:
         """Check key with its provider, then encrypt and save it, replacing any saved before
@@ -522,41 +564,58 @@ class Credential:
             raise CredentialError(
                 f"{wanted.label} connects only through its own sign-in: use Sign in to Claude"
             )
-        key = (key or "").strip() if isinstance(key, str) else ""
-        if not wanted.pattern.fullmatch(key):
-            raise CredentialError(
-                _wrong_provider(key, wanted)
-                or f"that isn't {_a(wanted.label)} API key: paste one from {wanted.key_url}"
-                + (" (a Claude subscription sign-in token won't work)"
-                   if wanted.id == ANTHROPIC else "")
-            )  # fmt: skip
+        key = _validate_key(key, wanted)
         checked = check_key(key, wanted.id)
         self._store(wanted.id, key)
         return checked
 
-    def _store(self, provider_id: str, key: str, meta: dict | None = None) -> None:
-        """Save one provider's key (and, for an expiring GitHub token, how to refresh it)."""
-        data = self._read_or_empty()
-        metas = {k: v for k, v in (data.get(META) or {}).items() if k != provider_id}
-        if meta:
-            metas[provider_id] = meta
-        self._write(data | {provider_id: key, META: metas})
+    def validate(self, provider_id: str) -> bool:
+        """Re-validate an already connected provider's saved credential without returning it.
+        True when accepted, False when unreachable; CredentialError when missing or refused."""
+        wanted = provider(provider_id)
+        if wanted.id == CLAUDE:
+            if not self._claude_on():
+                raise CredentialError(f"no {wanted.label} sign-in is connected")
+            if self.claude is not None and hasattr(self.claude, "_status"):
+                if not self.claude._status():
+                    raise CredentialError(
+                        f"{wanted.label} sign-in is no longer active: sign in again"
+                    )
+            return True
+        return check_key(self.key(wanted.id), wanted.id)
+
+    def _store(
+        self, provider_id: str, key: str, meta: dict | None = None, *, replacing: str | None = None
+    ) -> None:
+        """Save a provider's credential. A refresh only replaces the token it started with."""
+        with self._lock:
+            data = self._read_or_empty()
+            if replacing is not None and data.get(provider_id) != replacing:
+                return
+            self._migrate_preferred(data)
+            metas = {k: v for k, v in (data.get(META) or {}).items() if k != provider_id}
+            if meta:
+                metas[provider_id] = meta
+            self._write(data | {provider_id: key, META: metas})
 
     def remove(self, provider_id: str | None = None) -> None:
         """Delete one provider's key, or sign its plan out, or with None all of them."""
-        if provider_id is None or provider_id == CLAUDE:
-            if self.claude is not None:
-                self.claude.sign_out()
-            if provider_id == CLAUDE:
+        with self._lock:
+            if provider_id is None:
+                if self.claude is not None:
+                    self.claude.sign_out()
+                self._write({})
                 return
-        if provider_id is None:
-            self._write({})
-            return
-        provider(provider_id)
-        data = self._read_or_empty()
-        data.pop(provider_id, None)
-        data[META] = {k: v for k, v in (data.get(META) or {}).items() if k != provider_id}
-        self._write(data)
+            wanted = provider(provider_id)
+            data = self._read_or_empty()
+            self._migrate_preferred(data)
+            if self._active_provider(data) == wanted.id:
+                data[PREFERRED] = None
+            if wanted.id == CLAUDE and self.claude is not None:
+                self.claude.sign_out()
+            data.pop(wanted.id, None)
+            data[META] = {k: v for k, v in (data.get(META) or {}).items() if k != wanted.id}
+            self._write(data)
 
     def key(self, provider_id: str = ANTHROPIC) -> str:
         """The saved key for a provider. CredentialError when none is saved or it can't be
@@ -589,14 +648,65 @@ class Credential:
             }
         return found
 
-    def agent_provider(self) -> str | None:
-        """What the agent that builds packets signs in with (AGENT_ORDER): the Claude plan,
-        the Anthropic key, OpenRouter's, or the Copilot plan. None for none of those (or keys
-        that can't be read)."""
+    def _migrate_preferred(self, data: dict) -> None:
+        """Read pre-encryption selections into the same mapping as the credentials."""
+        if PREFERRED in data:
+            return
         try:
-            connected = self.providers()
+            name = json.loads(self._legacy_preferred.read_text(encoding="utf-8")).get("provider")
+        except (OSError, ValueError, TypeError, AttributeError):
+            return
+        if isinstance(name, str) and name in PROVIDERS:
+            data[PREFERRED] = name
+
+    def preferred_provider(self) -> str | None:
+        """The connected provider the account explicitly switched to, or None."""
+        data = self._read_or_empty()
+        self._migrate_preferred(data)
+        pref = data.get(PREFERRED)
+        return pref if pref in self._connected(data) else None
+
+    def set_preferred(self, provider_id: str | None) -> str | None:
+        """Switch the preferred connected provider (or None to clear back to automatic)."""
+        with self._lock:
+            data = self._read()
+            if provider_id is None or provider_id == "":
+                data.pop(PREFERRED, None)
+                selected = None
+            else:
+                wanted = provider(provider_id)
+                if wanted.id not in self._connected(data):
+                    raise CredentialError(f"{wanted.label} isn't connected yet")
+                data[PREFERRED] = selected = wanted.id
+            self._write(data)
+            return selected
+
+    def active_provider(self) -> str | None:
+        """The account's selected provider, or the default before it makes a selection."""
+        data = self._read_or_empty()
+        self._migrate_preferred(data)
+        return self._active_provider(data)
+
+    def _active_provider(self, data: dict) -> str | None:
+        connected = self._connected(data)
+        if PREFERRED in data:
+            selected = data[PREFERRED]
+            return selected if selected in connected else None
+        return next((p for p in AGENT_ORDER if p in connected), next(iter(connected), None))
+
+    def agent_provider(self) -> str | None:
+        """What the agent that builds packets signs in with (AGENT_ORDER): the preferred agent
+        provider if switched to one, else the Claude plan, the Anthropic key, OpenRouter's, or
+        the Copilot plan. None for none of those (or keys that can't be read)."""
+        try:
+            data = self._read()
         except CredentialError:
             return None
+        self._migrate_preferred(data)
+        connected = self._connected(data)
+        pref = data.get(PREFERRED)
+        if pref in connected and PROVIDERS[pref].agent:
+            return pref
         return next((p for p in AGENT_ORDER if p in connected), None)
 
     def can_run_agent(self) -> bool:
@@ -628,7 +738,27 @@ class Credential:
         fernet = self._need_fernet("keep your own AI key")
         if wanted.signin != "device":
             raise CredentialError(f"{wanted.label} doesn't sign in with a device code")
-        got = _github_post(GITHUB_DEVICE_URL, {"client_id": self._github().client_id})
+        app = self._github()
+        if model_backends.available():
+            try:
+                got = model_backends.start_device(app.client_id, app.client_secret)
+            except model_backends.ModelBackendsError as e:
+                raise CredentialError(str(e)) from None
+            pending = {
+                "provider": wanted.id,
+                "device_code": got["deviceCode"],
+                "at": time.time(),
+                "expires_in": max(1, int((float(got["expiresAt"]) - time.time() * 1000) / 1000)),
+                "expires_at_ms": got["expiresAt"],
+                "interval": int(got["interval"]),
+            }
+            self._write_private(self.device_path, fernet.encrypt(json.dumps(pending).encode()))
+            return {
+                "user_code": got["userCode"],
+                "verification_uri": str(got["verificationUri"]),
+                "interval": int(got["interval"]),
+            }
+        got = _github_post(GITHUB_DEVICE_URL, {"client_id": app.client_id})
         if not all(isinstance(got.get(k), str) for k in ("device_code", "user_code")):
             raise CredentialError("GitHub didn't start the sign-in: try again")
         interval = int(got.get("interval") or 5)
@@ -661,7 +791,43 @@ class Credential:
         if time.time() - float(pending.get("at", 0)) > float(pending.get("expires_in", 900)):
             self.device_path.unlink(missing_ok=True)
             raise CredentialError(again)
-        got = _github_post(GITHUB_TOKEN_URL, {"client_id": self._github().client_id,
+        app = self._github()
+        if model_backends.available():
+            expires_ms = pending.get("expires_at_ms") or (
+                (float(pending.get("at", 0)) + float(pending.get("expires_in", 900))) * 1000
+            )
+            try:
+                res = model_backends.poll_device(
+                    app.client_id,
+                    {
+                        "deviceCode": pending["device_code"],
+                        "interval": int(pending.get("interval") or 5),
+                        "expiresAt": expires_ms,
+                    },
+                    app.client_secret,
+                )
+            except model_backends.ModelBackendsError as e:
+                if e.kind != "unreachable":
+                    self.device_path.unlink(missing_ok=True)
+                raise CredentialError(str(e)) from None
+            if res.get("state") == "pending":
+                new_interval = int(res.get("interval") or pending.get("interval") or 5)
+                if new_interval != pending.get("interval"):
+                    pending["interval"] = new_interval
+                    self._write_private(
+                        self.device_path, fernet.encrypt(json.dumps(pending).encode())
+                    )
+                return {"state": "pending", "interval": new_interval}
+            self.device_path.unlink(missing_ok=True)
+            tok = res["token"]
+            meta = (
+                {"refresh_token": tok["refreshToken"], "expires_at": float(tok["expiresAt"]) / 1000}
+                if tok.get("refreshToken") and tok.get("expiresAt")
+                else {}
+            )
+            self._store(pending["provider"], tok["accessToken"], meta)
+            return {"state": "connected", "checked": res.get("status") == "accepted"}
+        got = _github_post(GITHUB_TOKEN_URL, {"client_id": app.client_id,
                                               "device_code": pending["device_code"],
                                               "grant_type": DEVICE_GRANT})  # fmt: skip
         error = got.get("error")
@@ -693,6 +859,32 @@ class Credential:
             return token
         if self.github is None or not self.github.client_secret or not meta.get("refresh_token"):
             return token  # runs out: its runs say to sign in again
+        if model_backends.available():
+            try:
+                refreshed = model_backends.refresh_github(
+                    {
+                        "accessToken": token,
+                        "refreshToken": meta["refresh_token"],
+                        "expiresAt": expires * 1000,
+                    },
+                    self.github.client_id,
+                    self.github.client_secret,
+                )
+            except model_backends.ModelBackendsError:
+                return token
+            new_access = str(refreshed.get("accessToken") or "")
+            if not new_access or new_access == token:
+                return token
+            new_meta = (
+                {
+                    "refresh_token": refreshed["refreshToken"],
+                    "expires_at": float(refreshed["expiresAt"]) / 1000,
+                }
+                if refreshed.get("refreshToken") and refreshed.get("expiresAt")
+                else {}
+            )
+            self._store(COPILOT, new_access, new_meta, replacing=token)
+            return new_access
         form = {"client_id": self.github.client_id, "client_secret": self.github.client_secret,
                 "grant_type": "refresh_token", "refresh_token": meta["refresh_token"]}  # fmt: skip
         try:
@@ -701,7 +893,7 @@ class Credential:
             return token
         if not isinstance(got.get("access_token"), str):
             return token
-        self._store(COPILOT, got["access_token"], _expiry(got))
+        self._store(COPILOT, got["access_token"], _expiry(got), replacing=token)
         return got["access_token"]
 
     def _write_private(self, path: Path, data: bytes) -> None:
@@ -722,9 +914,24 @@ class Credential:
             raise CredentialError(
                 f"{wanted.label} doesn't connect by this sign-in: paste an API key"
             )
-        verifier = secrets.token_urlsafe(64)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-        state = secrets.token_urlsafe(24)
+        if model_backends.available():
+            try:
+                url, mb_pending = model_backends.start_oauth(callback)
+                verifier = str(mb_pending["verifier"])
+                state = str(mb_pending["state"])
+            except model_backends.ModelBackendsError as e:
+                raise CredentialError(str(e)) from None
+        else:
+            verifier = secrets.token_urlsafe(64)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            state = secrets.token_urlsafe(24)
+            query = {
+                "callback_url": callback,
+                "code_challenge": challenge.decode("ascii").rstrip("="),
+                "code_challenge_method": "S256",
+                "state": state,
+            }
+            url = f"{OPENROUTER_AUTH_URL}?{urlencode(query)}"
         pending = {"provider": wanted.id, "verifier": verifier, "state": state,
                    "at": time.time()}  # fmt: skip
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -733,13 +940,7 @@ class Credential:
         with os.fdopen(fd, "wb") as out:
             out.write(fernet.encrypt(json.dumps(pending).encode("ascii")))
         os.replace(part, self.oauth_path)
-        query = {
-            "callback_url": callback,
-            "code_challenge": challenge.decode("ascii").rstrip("="),
-            "code_challenge_method": "S256",
-            "state": state,
-        }
-        return f"{OPENROUTER_AUTH_URL}?{urlencode(query)}"
+        return url
 
     def finish_oauth(self, code: str, state: str) -> bool:
         """Exchange the code a sign-in came back with for the provider's key and save it, as
@@ -807,6 +1008,15 @@ class Credential:
         part.write_text(json.dumps({"monthly_usd": usd}), encoding="utf-8")
         os.replace(part, self.cap_path)
 
+    def user_ai(self) -> dict:
+        """The UserAi structure for `model-backends` `forUser`."""
+        user: dict = {"keys": self.own_env()}
+        if self._claude_on():
+            user["claudeConfigDir"] = str(self.claude.folder)
+        if COPILOT in self.keys():
+            user["copilotToken"] = self._fresh_github_token()
+        return user
+
     def environ(self) -> dict[str, str]:
         """The settings a run on its own AI gets: each key, each plan's login (logins), the
         flag that keeps it to them, its monthly cap (blank: the model list's), what its packet
@@ -817,6 +1027,7 @@ class Credential:
             raise CredentialError("no AI key is saved")
         cap = self.cap()
         agent = self.agent_provider() or ""
+        pref = self.preferred_provider() or ""
         env = dict.fromkeys((*SERVER_AI_VARS, *GITHUB_TOKEN_VARS, SECRET_VAR), "") | keys
         for login in logins.values():
             env |= login
@@ -825,13 +1036,27 @@ class Credential:
             OWN_CAP_VAR: "" if cap is None else NO_CAP if cap == math.inf else f"{cap:g}",
             OWN_AGENT_VAR: agent,
             OWN_LOGINS_VAR: ",".join(logins),
+            OWN_PROVIDER_VAR: pref,
         }
         if agent == OPENROUTER:
-            env |= OPENROUTER_AGENT_MODELS | {
-                "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC_URL,
-                "ANTHROPIC_AUTH_TOKEN": keys[PROVIDERS[OPENROUTER].env],
-            }
+            or_env = _openrouter_agent_env(keys[PROVIDERS[OPENROUTER].env])
+            env |= OPENROUTER_AGENT_MODELS | or_env
         return env
+
+
+def _openrouter_agent_env(key: str) -> dict[str, str]:
+    """What Claude Code needs to sign in to Claude through OpenRouter with key: from
+    model-backends when it is here, and as written out here when it isn't or its bridge fails."""
+    if model_backends.available():
+        try:
+            return model_backends.user_env(openrouter_key=key)["openrouterClaude"]
+        except (model_backends.ModelBackendsError, KeyError):
+            pass
+    return {
+        "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC_URL,
+        "ANTHROPIC_AUTH_TOKEN": key,
+        "ANTHROPIC_API_KEY": "",
+    }
 
 
 def check_key(key: str, provider_id: str = ANTHROPIC, timeout: float = KEY_CHECK_TIMEOUT) -> bool:
@@ -840,6 +1065,22 @@ def check_key(key: str, provider_id: str = ANTHROPIC, timeout: float = KEY_CHECK
     couldn't be asked (offline, a timeout, a busy or failing API). CredentialError when it
     refuses the key."""
     wanted = provider(provider_id)
+    if model_backends.available():
+        try:
+            return model_backends.check_key(wanted.id, key, timeout=timeout)
+        except model_backends.ModelBackendsError as e:
+            if e.kind in ("refused", "wrong_key"):
+                if wanted.id == ANTHROPIC:
+                    raise CredentialError(
+                        "Anthropic refused that key: check it was copied whole, hasn't been "
+                        "revoked, and belongs to an organization with API access "
+                        "(console.anthropic.com)"
+                    ) from None
+                raise CredentialError(
+                    f"{wanted.label} refused that key: check it was copied whole and hasn't "
+                    f"been revoked ({wanted.key_url})"
+                ) from None
+            return False
     if wanted.auth == "bearer":
         headers = {"Authorization": f"Bearer {key}"}
     else:

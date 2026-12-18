@@ -66,11 +66,23 @@
 // form asking for them, the picked piece, the details box's text, what the form check found and
 // the check button's text and whether it is disabled), {uncheck: element id} unticks that checkbox. `opened` lists the dialogs
 // open at the end, `links` every shown link's href, `frames` every shown frame's src,
+// `reviewApprove` the Approve button (shown, disabled) and the approval line, `reviewZip` the
+// archive link's href and whether it is disabled, `packetPreview` the plain-text preview,
+// {approve}/{packetRevise: notes} press Approve / send a packet revision,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
 // `sheets` the review's drawn Word pages, each as its texts joined with "|".
 // setup `call: [name, ...args]` calls that function of the page's once it has settled, and
 // the output's `called` is what it returned (for the page's pure helpers, such as planPages).
+// Interview Prep: {openTab: name} presses that tab's button ("interviews"), {interviewStage: job
+// id, value} picks that job's stage, {track: job id, stage} tracks a job from the toolbar,
+// {interviewForm: "new-upcoming" | "edit-upcoming" | "log-prior", id: job id, values: {field:
+// text}} fills that job's form and sends it, and {interviewClick: class, id: job id} presses
+// that job's button of that class ("edit-upcoming", "prep-generate", "prep-refresh"). setup
+// `statuses` maps a path to {status, body}: that answer, ok only for a 2xx status. The output's
+// `interviews` is {aiSetup: {shown, text}, empty, cards: {job id: [its texts, in order]},
+// buttons: {job id: {class: disabled}}}, and `markup` every string the page set as innerHTML
+// (which it must never do).
 "use strict";
 
 const vm = require("node:vm");
@@ -95,6 +107,13 @@ class Node {
   }
   get title() {
     return this.attrs.title || "";
+  }
+  // The page must never parse text as markup: each use is recorded for the output's `markup`.
+  set innerHTML(v) {
+    markup.push(String(v));
+  }
+  get innerHTML() {
+    return "";
   }
   set title(v) {
     this.attrs.title = String(v);
@@ -156,6 +175,7 @@ class Node {
     return [...this.walk()].slice(1).find((n) => matches(n, sel)) || null;
   }
   select() {}
+  reset() {}
   getBoundingClientRect() {
     return { top: 100, bottom: 120, height: 20, left: 0, right: 100, width: 100 }; // every row
   }
@@ -185,6 +205,7 @@ class Node {
 }
 
 const topLayer = [];
+const markup = [];
 function dropFromTop(n) {
   const at = topLayer.indexOf(n);
   if (at >= 0) topLayer.splice(at, 1);
@@ -227,9 +248,9 @@ const accountMenu = node("account-menu");
 account.append(accountButton, accountMenu);
 const VIEW_BUTTONS = {
   setup: "menu-profile", jobs: "tab-btn-jobs", companies: "tab-btn-companies",
-  data: "menu-data",
+  data: "menu-data", interviews: "tab-btn-interviews",
 };
-const TAB_VIEWS = new Set(["jobs", "companies"]);
+const TAB_VIEWS = new Set(["jobs", "companies", "interviews"]);
 const tabs = Object.entries(VIEW_BUTTONS).map(([name, id]) => {
   const b = node(id);
   b.tag = "button";
@@ -317,8 +338,9 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const {
     script, views, failing = {}, pending = [], actions = [], locked = false, storage = {}, confirm = false,
-    call = null, search = "",
+    call = null, search = "", statuses = {}, held = [],
   } = JSON.parse(input);
+  const holding = []; // answers kept back by `held`: [{path, n, resolve}], sent by {release}
   const assigned = []; // where the page sent the browser (window.location.assign)
   const replaced = []; // what it tidied the link to (history.replaceState)
   const calls = [];
@@ -326,8 +348,29 @@ async function main() {
   const noEditor = [];
   const picked = [];
   const fetch = async (path, opts = {}) => {
-    calls.push({ path, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    // a JSON body as sent, or a raw upload: its file's name, with the headers that came with it
+    const raw = opts.body && typeof opts.body !== "string";
+    calls.push({
+      path,
+      method: opts.method || "GET",
+      body: raw ? { file: opts.body.name } : opts.body ? JSON.parse(opts.body) : null,
+      ...(raw ? { headers: opts.headers } : {}),
+    });
     if (pending.includes(path)) return new Promise(() => {});
+    if (held.includes(path)) {
+      const n = calls.filter((c) => c.path === path).length; // this request's number, from 1
+      const answer = Array.isArray(views[path]) ? views[path][n - 1] : views[path];
+      const { status = 200, body = answer } = statuses[path] || {};
+      const ok = status < 300;
+      return new Promise((resolve) =>
+        holding.push({ path, n, resolve: () => resolve({ ok, status, statusText: ok ? "OK" : "Error", json: async () => body || {} }) }),
+      );
+    }
+    if (path in statuses) {
+      const { status, body } = statuses[path];
+      const ok = status >= 200 && status < 300;
+      return { ok, status, statusText: ok ? "OK" : "Error", json: async () => body || {} };
+    }
     if (path in failing) {
       return { ok: false, status: 500, statusText: "Error", json: async () => ({ error: failing[path] }) };
     }
@@ -342,6 +385,17 @@ async function main() {
   node("no-data").hidden = true;
   accountMenu.hidden = true;
   node("order-reset").hidden = true;
+  node("discover-status").hidden = true;
+  node("discover-error").hidden = true;
+  node("add-job-error").hidden = true;
+  node("interview-ai-setup").hidden = true; // as in index.html
+  for (const id of ["ai-setup-page", "discover-ai-setup", "packet-ai-setup", "packet-build-error"]) node(id).hidden = true;
+  for (const value of ["profile", "upload"]) {
+    const option = new Node("option");
+    option.attrs.value = value;
+    node("packet-source").append(option);
+  }
+  node("interviews-empty").hidden = true;
   for (const b of tabs) b.hidden = b.dataset.tab !== "setup";
   for (const s of sections) s.hidden = s.id !== "tab-setup";
   const store = new Map(Object.entries(storage));
@@ -377,6 +431,7 @@ async function main() {
     for (let i = 0; i < 10; i++) await tick();
   }
   const body = querySelector("#grid tbody");
+  const card = (id) => node("interview-list").querySelector(`article[data-id="${id}"]`);
   const row = (id) => body.querySelector(`tr[data-id="${id}"]`);
   const head = (key) => querySelector("#grid thead").querySelector(`th[data-key="${key}"]`);
   const columnMenu = node("column-menu");
@@ -427,6 +482,22 @@ async function main() {
     } else if (action === "scan-poll") {
       await window.jobPipeline.refreshScan();
       for (let i = 0; i < 10; i++) await tick();
+    } else if (action === "discover-poll") {
+      await window.jobPipeline.refreshDiscover();
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.discover !== undefined) {
+      node("discover-queries").value = action.discover.queries || "";
+      node("discover-filter-prefs").checked = Boolean(action.discover.filter_prefs);
+      node("discover-form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.addJob !== undefined) {
+      node("add-company").value = action.addJob.company || "";
+      node("add-title").value = action.addJob.title || "";
+      node("add-url").value = action.addJob.url || "";
+      node("add-learned-via").value = action.addJob.learned_via || "";
+      node("add-notes").value = action.addJob.notes || "";
+      node("add-job-form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action === "skip-questions") {
       node("questions-skip").fire("click");
     } else if (action.answers) {
@@ -439,6 +510,40 @@ async function main() {
     } else if (action.revise !== undefined) {
       node("review-request").value = action.revise;
       node("review-form").fire("submit");
+    } else if (action === "approve") {
+      node("review-approve").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.packetRevise !== undefined) {
+      node("packet-revise-notes").value = action.packetRevise;
+      node("packet-revise-form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.upload !== undefined) {
+      const input = node("packet-upload");
+      input.files = [action.upload];
+      input.fire("change");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.release !== undefined) {
+      holding.find((x) => x.path === action.release && x.n === action.n).resolve();
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.source !== undefined) {
+      node("packet-source").value = action.source;
+      node("packet-source").fire("change");
+    } else if (action === "generate-packet") {
+      node("packet-generate").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.question !== undefined) {
+      node("packet-question-new").value = action.question;
+      node("packet-question-add").fire("click");
+    } else if (action.editQuestion !== undefined) {
+      const box = [...node("packet-questions").walk()].filter((n) => n.tag === "input")[action.editQuestion];
+      box.value = action.text;
+      box.fire("input");
+    } else if (action.removeQuestion !== undefined) {
+      const buttons = [...node("packet-questions").walk()].filter((n) => n.tag === "button");
+      buttons[action.removeQuestion].fire("click");
+    } else if (action === "answer-questions") {
+      node("packet-answer").fire("click");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action === "undo") {
       node("review-undo").fire("click");
     } else if (action === "check-form") {
@@ -666,6 +771,30 @@ async function main() {
       box.fire("change");
     } else if (action.restoreRemoved) {
       node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
+    } else if (action.openTab) {
+      tabs.find((b) => b.dataset.tab === action.openTab).fire("click");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.track !== undefined) {
+      node("interview-track-job").value = String(action.track);
+      node("interview-track-stage").value = action.stage;
+      node("interview-track-form").fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.interviewStage !== undefined) {
+      const select = card(action.interviewStage).querySelector("select.stage-picker");
+      select.value = action.value;
+      select.fire("change");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.interviewForm) {
+      const form = card(action.id).querySelector(`form.${action.interviewForm}`);
+      for (const box of form.walk()) {
+        const key = box.attrs["data-field"];
+        if (key !== undefined && key in (action.values || {})) box.value = action.values[key];
+      }
+      form.fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
+    } else if (action.interviewClick) {
+      card(action.id).querySelector(`button.${action.interviewClick}`).fire("click");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.click) {
       row(action.id).querySelector(`button.${action.click}`).fire("click");
     } else if (action.status !== undefined) {
@@ -743,6 +872,36 @@ async function main() {
         checked: Boolean(node("review-with-pdfs").checked),
         disabled: Boolean(node("review-with-pdfs").disabled),
       },
+      reviewApprove: {
+        shown: !node("review-approve").hidden,
+        disabled: Boolean(node("review-approve").disabled),
+        status: node("review-approval").textContent,
+      },
+      reviewZip: {
+        href: node("review-zip").attrs.href || "",
+        disabled: node("review-zip").attrs["aria-disabled"] === "true",
+      },
+      packetPreview: node("review-packet-text").textContent,
+      packetBuild: {
+        upload: node("packet-upload-status").textContent,
+        generate: node("packet-generate").textContent,
+        generateDisabled: Boolean(node("packet-generate").disabled),
+        tailorDisabled: Boolean(node("packet-source").children.find((n) => n.attrs.value === "upload").disabled),
+        questions: [...node("packet-questions").walk()].filter((n) => n.tag === "input").map((n) => n.value),
+        answerDisabled: Boolean(node("packet-answer").disabled),
+        error: node("packet-build-error").hidden ? "" : node("packet-build-error").textContent,
+      },
+      aiSetups: Object.fromEntries(
+        ["ai-setup-page", "discover-ai-setup", "packet-ai-setup"].map((id) => [
+          id,
+          {
+            shown: !node(id).hidden,
+            text: [...node(id).walk()].filter((n) => n.tag === "p").map((n) => n.textContent).join(""),
+            links: [...node(id).walk()].filter((n) => n.attrs.href).map((n) => n.attrs.href),
+          },
+        ]),
+      ),
+      interviewSetupLinks: [...node("interview-ai-setup-link").walk()].filter((n) => n.attrs.href).map((n) => n.attrs.href),
       reviewUndo: { shown: !node("review-undo").hidden, disabled: Boolean(node("review-undo").disabled) },
       reviewRemove: {
         shown: !node("review-remove").hidden,
@@ -793,6 +952,26 @@ async function main() {
           })),
       },
       called: call ? context[call[0]](...call.slice(1)) : null,
+      markup,
+      interviews: {
+        aiSetup: { shown: !node("interview-ai-setup").hidden, text: node("interview-ai-setup-text").textContent },
+        empty: !node("interviews-empty").hidden,
+        cards: Object.fromEntries(
+          node("interview-list").children.map((c) => [
+            c.attrs["data-id"],
+            [...c.walk()].filter((n) => n.tag !== "#text" || n.textContent).map((n) => n.textContent).filter(Boolean),
+          ]),
+        ),
+        buttons: Object.fromEntries(
+          node("interview-list").children.map((c) => [
+            c.attrs["data-id"],
+            Object.fromEntries(
+              [...c.walk()].filter((n) => n.tag === "button").map((n) => [n.className, Boolean(n.disabled)]),
+            ),
+          ]),
+        ),
+        trackOptions: node("interview-track-job").children.map((n) => n.textContent),
+      },
       moveButtons: Object.fromEntries(
         body.children
           .filter((n) => n.dataset.id !== undefined)

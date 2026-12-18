@@ -132,6 +132,19 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"board": board}, f"gh:{board}:{job}"
 
 
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """The Greenhouse board params from a hosted board or posting URL."""
+    if host not in ("boards.greenhouse.io", "job-boards.greenhouse.io"):
+        return None
+    if path == ["embed", "job_board"] or path == ["embed", "job_app"]:
+        board = query.get("for", [""])[0]
+    elif len(path) >= 1 and path[0] != "embed" and (len(path) == 1 or path[1] == "jobs"):
+        board = path[0]
+    else:
+        return None
+    return {"board": board} if SLUG_RE.fullmatch(board) else None
+
+
 def site_link(query: dict[str, list[str]], entry: dict) -> tuple[dict, str] | None:
     """The job from a company site's link to its Greenhouse posting (?gh_jid=123), on the board
     in the company's sources.yaml entry."""
@@ -157,6 +170,7 @@ SOURCE = Source(
     details=details,
     form=form,
     link=link,
+    board_link=board_link,
     site_link=site_link,
     apply_page=apply_page,
     read_one=read_one,

@@ -1,4 +1,4 @@
-// job-pipeline ui: the Jobs and Companies tabs, each Apply's progress and questions,
+// job-pipeline ui: the Jobs, Companies and Interview Prep tabs, each Apply's progress and questions,
 // and the review of a built packet. Job data comes from scraped postings (and the
 // questions and documents from an agent that read them), so it is only ever set as
 // text (textContent, attributes), never parsed as markup.
@@ -59,8 +59,10 @@ const state = {
   runs: [], // the account's apply runs, as /api/runs last gave them
   questions: null, // the questions open now: {run, ask, id, boxes}
   answered: new Set(), // "run:ask" rounds sent, which read as running until the run moves on
+  questionDrafts: {}, // each job's custom application questions typed in the review, by job id
   review: null, // the packet open for review: {id, data, piece}
   scan: null,
+  discover: null, // the account's online discovery run, as /api/discover last gave it
   pull: null, // the setup survey's running company pull: {done, total, jobs}, from onboarding.js
   cell: null, // {id, key}: the selected cell
   visible: [], // jobs shown, in order
@@ -76,6 +78,10 @@ const state = {
   canRescan: true, // whether this server can rescan one company
   companyQuery: "",
   companiesStale: false, // a redraw waits while you type a note
+  // Interview Prep, as /api/interviews last gave it: {stages, jobs (tracked, with their
+  // interviews and prep), others (to start tracking)}, the upcoming interview being edited
+  // (its id) and the jobs whose prep is being made.
+  interviews: { stages: [], jobs: [], others: [], editing: null, busy: new Set() },
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -118,8 +124,36 @@ async function api(path, body) {
     location.assign("/signin");
     throw new Error(data.error || "You're signed out.");
   }
-  if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
+  if (!resp.ok) {
+    const error = new Error(data.error || `${resp.status} ${resp.statusText}`);
+    error.status = resp.status;
+    error.code = data.code || ""; // e.g. "ai_setup_required": no AI connected yet
+    throw error;
+  }
   return data;
+}
+
+// The "connect an AI first" prompt every web AI action shows on ai_setup_required: the server's
+// reason as text, and a link to the account page, where a provider is connected. slot is the id
+// of the element it goes in; "" for message clears it.
+function showAiSetup(slot, message) {
+  const holder = $(`#${slot}`);
+  holder.hidden = !message;
+  holder.replaceChildren(
+    ...(message
+      ? [
+          el("p", { class: "ai-setup-text", text: message }),
+          el("a", { class: "button primary", href: "/account", text: "Set up your AI on the account page" }),
+        ]
+      : []),
+  );
+}
+
+// Show the setup prompt in slot when e is the server's "no AI connected" answer; false otherwise.
+function aiSetupFailure(slot, e) {
+  if (!e || e.code !== AI_SETUP_REQUIRED) return false;
+  showAiSetup(slot, e.message || "Connect your AI first.");
+  return true;
 }
 
 // A layout found under the pre-#196 localStorage keys, or null if neither key is set (an
@@ -206,7 +240,7 @@ function statusOptions() {
 
 // A modal dialog keeps the rest of the page inert, so an error raised while one is open is drawn
 // inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
-const DIALOGS = ["#add-job-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog"];
+const DIALOGS = ["#add-job-dialog", "#discover-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog"];
 
 function showError(message) {
   $("#banner-text").textContent = message;
@@ -805,6 +839,16 @@ function actionsFor(job) {
   out.push(
     el("button", {
       type: "button",
+      class: "toggle-job",
+      title: "Toggle this job off (you can restore it later)",
+      "aria-label": `Toggle #${job.id}`,
+      text: "Hide",
+      onclick: () => toggleJob(job, false),
+    }),
+  );
+  out.push(
+    el("button", {
+      type: "button",
       class: "remove-job",
       title: "Remove this job: it leaves your jobs, and a scan won't add it again",
       "aria-label": `Remove #${job.id}`,
@@ -903,6 +947,23 @@ async function restoreJobs(ids) {
     toast(`Put back ${which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
   } catch (e) {
     showError(`Couldn't put back ${which}: ${e.message}`);
+  }
+  renderGrid();
+}
+
+async function toggleJob(job, active) {
+  try {
+    const data = await api("/api/jobs/toggle", { id: job.id, active });
+    if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+    else if (!data.active) state.jobs = state.jobs.filter((j) => j.id !== job.id);
+    if (typeof data.removed === "number") state.removedCount = data.removed;
+    if (!data.active) state.selected.delete(job.id);
+    toast(
+      data.active ? `Restored #${job.id}` : `Hid #${job.id}: you can restore it anytime`,
+      data.active ? undefined : { label: "Undo", run: () => toggleJob(job, true) },
+    );
+  } catch (e) {
+    showError(`Couldn't toggle #${job.id}: ${e.message}`);
   }
   renderGrid();
 }
@@ -1607,6 +1668,7 @@ async function startApply(event) {
     essays: $("#apply-essays").checked,
   };
   if (rebuild) body.rebuild = true;
+  showAiSetup("ai-setup-page", "");
   try {
     const { run } = await api("/api/apply", body);
     ids.forEach((id) => state.selected.delete(id));
@@ -1616,7 +1678,7 @@ async function startApply(event) {
     await refreshRuns();
     schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
-    showError(`Couldn't start ${rebuild ? "the rebuild" : "apply"}: ${e.message}`);
+    if (!aiSetupFailure("ai-setup-page", e)) showError(`Couldn't start ${rebuild ? "the rebuild" : "apply"}: ${e.message}`);
   }
 }
 
@@ -1687,7 +1749,17 @@ async function openReview(job) {
     // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed});
     // withPdfs: whether Download for submission includes them
     const piece = data.pieces.length ? data.pieces[0].piece : null;
-    state.review = { id: job.id, data, piece, pdfs: {}, withPdfs: true };
+    state.review = {
+      id: job.id, data, piece, pdfs: {}, withPdfs: true, packet: null,
+      upload: null, // the resume/CV uploaded here: {upload_id, name}
+      uploadSeq: 0, // the latest file chosen: only its answer may set upload
+      uploading: false, // that file is still on its way
+      building: false, // a generate/tailor request is out
+      answering: false, // a questions request is out
+      questions: (state.questionDrafts[job.id] ||= []), // this job's own questions, until answered
+    };
+    resetPacketBuild(state.review);
+    await loadPacket(state.review);
     $("#review-request").value = "";
     $("#review-error").hidden = true;
     openDialog($("#review-dialog")); // open first: a Word page is laid out by measuring it
@@ -1704,6 +1776,8 @@ async function reloadReview() {
     const data = await api(`/api/review/${r.id}`);
     if (state.review !== r) return; // closed or another opened meanwhile
     r.data = data;
+    await loadPacket(r);
+    if (state.review !== r) return;
     r.pdfs = {}; // a revision may have changed a document: its PDF is made again
     if (!data.pieces.some((p) => p.piece === r.piece)) r.piece = data.pieces.length ? data.pieces[0].piece : null;
     renderReview();
@@ -1794,7 +1868,7 @@ function renderReview() {
       : "";
   pdfsNote.hidden = !pdfsNote.textContent;
   const zip = offerPdfs && r.withPdfs ? "packet-with-pdfs.zip" : "packet.zip";
-  $("#review-zip").setAttribute("href", `/api/review/${data.id}/${zip}`);
+  renderPacket(r, zip);
   $("#review-undo").hidden = !(piece && piece.undo);
   const remove = $("#review-remove");
   remove.hidden = !(piece && piece.remove);
@@ -1804,6 +1878,265 @@ function renderReview() {
   $("#review-applied").hidden = data.status !== "ready";
   renderReviewAdd();
   renderReviewBusy();
+  renderPacketBuild(r);
+}
+
+// --- building a packet from the profile or an uploaded resume/CV, and the person's own questions ---
+
+const UPLOAD_TYPES = [".docx", ".pdf", ".txt"];
+
+function resetPacketBuild(r) {
+  showAiSetup("packet-ai-setup", "");
+  $("#packet-upload-status").textContent = "";
+  $("#packet-build-error").hidden = true;
+  $("#packet-question-new").value = "";
+  $("#packet-source").value = "profile";
+  r.editing = -1;
+  renderPacketBuild(r);
+}
+
+function packetBuildError(message) {
+  const error = $("#packet-build-error");
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+function renderPacketBuild(r) {
+  const upload = r.upload;
+  $("#packet-upload-status").textContent = r.uploading
+    ? "Uploading…"
+    : upload
+      ? `Uploaded: ${upload.name}`
+      : "No resume uploaded yet.";
+  const choice = $("#packet-source");
+  const tailor = choice.querySelector('option[value="upload"]');
+  if (tailor) tailor.disabled = !upload || r.uploading;
+  if ((!upload || r.uploading) && choice.value === "upload") choice.value = "profile";
+  $("#packet-generate").textContent = choice.value === "upload" ? "Tailor my uploaded resume" : "Generate from my profile";
+  $("#packet-generate").disabled = r.building;
+  $("#packet-answer").disabled = !r.questions.length || r.answering;
+  $("#packet-questions").replaceChildren(
+    ...r.questions.map((text, i) => {
+      // every question is text (value, textContent): never markup
+      const input = el("input", { type: "text", class: "packet-question", "aria-label": `Question ${i + 1}`, maxlength: "600" });
+      input.value = text;
+      input.addEventListener("input", () => {
+        r.questions[i] = input.value;
+      });
+      return el(
+        "li",
+        { "data-index": String(i) },
+        input,
+        el("button", {
+          type: "button",
+          class: "packet-question-remove",
+          text: "Remove",
+          onclick: () => {
+            r.questions.splice(i, 1);
+            renderPacketBuild(r);
+          },
+        }),
+      );
+    }),
+  );
+}
+
+async function uploadResume(file) {
+  const r = state.review;
+  if (!r || !file) return;
+  packetBuildError("");
+  const name = String(file.name || "");
+  const seq = ++r.uploadSeq; // any new choice, even a refused one, makes the earlier file's answer stale
+  r.upload = null;
+  r.uploading = false;
+  if (!UPLOAD_TYPES.some((t) => name.toLowerCase().endsWith(t))) {
+    renderPacketBuild(r);
+    packetBuildError(`'${name}' isn't a type we take: choose one of ${UPLOAD_TYPES.join(", ")}`);
+    return;
+  }
+  r.uploading = true;
+  renderPacketBuild(r);
+  const current = () => state.review === r && r.uploadSeq === seq;
+  try {
+    const resp = await fetch("/api/review/upload", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": encodeURIComponent(name),
+        "X-Job-Pipeline-Token": TOKEN,
+      },
+      body: file,
+    });
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch {
+      // not JSON
+    }
+    if (resp.status === 401) {
+      location.assign("/signin");
+      return;
+    }
+    if (!resp.ok) throw new Error(data.error || `${resp.status} ${resp.statusText}`);
+    if (!current()) return;
+    r.upload = { upload_id: data.upload_id, name: data.name || name };
+  } catch (e) {
+    if (current()) packetBuildError(`Couldn't upload ${name}: ${e.message}`);
+  } finally {
+    if (current()) {
+      r.uploading = false;
+      renderPacketBuild(r);
+    }
+  }
+}
+
+function addPacketQuestion() {
+  const r = state.review;
+  const input = $("#packet-question-new");
+  const text = input.value.trim();
+  if (!r || !text) return;
+  if (!r.questions.some((q) => q.trim().toLowerCase() === text.toLowerCase())) r.questions.push(text);
+  input.value = "";
+  renderPacketBuild(r);
+}
+
+// Build the packet: tailor the upload, or generate from the profile.
+async function buildPacket() {
+  const r = state.review;
+  if (!r) return;
+  if (r.building) return;
+  const tailor = $("#packet-source").value === "upload";
+  if (tailor && (!r.upload || r.uploading)) {
+    packetBuildError("Upload a resume first");
+    return;
+  }
+  packetBuildError("");
+  showAiSetup("packet-ai-setup", "");
+  r.building = true;
+  renderPacketBuild(r);
+  try {
+    const body = { job_id: r.id };
+    if (tailor) body.upload_id = r.upload.upload_id;
+    const data = await api(tailor ? "/api/review/tailor" : "/api/review/generate", body);
+    if (state.review !== r) return;
+    r.packet = data;
+    await reloadReview();
+  } catch (e) {
+    if (state.review !== r) return; // another job's review is open now: its page isn't touched
+    if (!aiSetupFailure("packet-ai-setup", e)) packetBuildError(`Couldn't build the packet: ${e.message}`);
+  } finally {
+    r.building = false;
+    if (state.review === r) renderPacketBuild(r);
+  }
+}
+
+// Send the person's own questions to be answered; the answers show in the packet preview.
+async function answerQuestions() {
+  const r = state.review;
+  if (!r || r.answering) return;
+  const questions = r.questions.map((q) => q.trim()).filter(Boolean);
+  if (!questions.length) {
+    packetBuildError("Add a question first");
+    return;
+  }
+  packetBuildError("");
+  showAiSetup("packet-ai-setup", "");
+  r.answering = true;
+  renderPacketBuild(r);
+  try {
+    const body = { job_id: r.id, questions };
+    if ($("#packet-source").value === "upload" && r.upload && !r.uploading) body.upload_id = r.upload.upload_id;
+    const data = await api("/api/review/questions", body);
+    if (state.review !== r) return;
+    r.packet = data;
+    await reloadReview();
+    if (state.review !== r) return; // another job's review opened during the reload
+    if (data.unanswered && data.unanswered.length) {
+      packetBuildError(`No answer was written for: ${data.unanswered.join("; ")}`);
+    }
+  } catch (e) {
+    if (state.review !== r) return;
+    if (!aiSetupFailure("packet-ai-setup", e)) packetBuildError(`Couldn't answer the questions: ${e.message}`);
+  } finally {
+    r.answering = false;
+    if (state.review === r) renderPacketBuild(r);
+  }
+}
+
+// The packet's plain-text preview and its approval: the archive downloads only once approved.
+async function loadPacket(r) {
+  try {
+    r.packet = await api(`/api/review/preview?job_id=${r.id}`);
+  } catch {
+    r.packet = null; // no preview to approve: the archive stays off
+  }
+}
+
+function packetText(packet) {
+  const parts = (packet.documents || []).map((d) => `${d.name}\n${d.text || ""}`);
+  if (packet.answers && packet.answers.present) parts.push(`${packet.answers.file}\n${packet.answers.text || ""}`);
+  return parts.join("\n\n");
+}
+
+function renderPacket(r, zip) {
+  const packet = r.packet;
+  const approved = Boolean(packet && packet.approved);
+  $("#review-packet").hidden = !packet;
+  $("#review-packet-text").textContent = packet ? packetText(packet) : ""; // text, never markup
+  $("#review-approval").textContent = approved
+    ? "Approved: the archive can be downloaded. Any revision clears the approval."
+    : "Not approved yet: read the preview, then approve the packet to enable the download.";
+  const approve = $("#review-approve");
+  approve.hidden = !packet;
+  approve.disabled = approved;
+  approve.textContent = approved ? "Approved" : "Approve packet";
+  const link = $("#review-zip");
+  if (approved) {
+    link.setAttribute("href", `/api/review/${r.id}/${zip}`);
+    link.removeAttribute("aria-disabled");
+    link.removeAttribute("title");
+  } else {
+    link.removeAttribute("href");
+    link.setAttribute("aria-disabled", "true");
+    link.setAttribute("title", "Approve the packet first");
+  }
+}
+
+async function approvePacket() {
+  const r = state.review;
+  if (!r) return;
+  try {
+    await api("/api/review/approve", { job_id: r.id });
+    await loadPacket(r);
+    renderReview();
+  } catch (e) {
+    showError(`Couldn't approve #${r.id}'s packet: ${e.message}`);
+  }
+}
+
+async function revisePacket(event) {
+  event.preventDefault();
+  const r = state.review;
+  if (!r) return;
+  const error = $("#packet-revise-error");
+  const notes = $("#packet-revise-notes").value.trim();
+  if (!notes) {
+    error.textContent = "Say what to change first";
+    error.hidden = false;
+    return;
+  }
+  error.hidden = true;
+  showAiSetup("packet-ai-setup", "");
+  try {
+    await api("/api/review/revise", { job_id: r.id, piece: $("#packet-revise-piece").value || "resume", notes });
+    $("#packet-revise-notes").value = "";
+    await reloadReview(); // the revision cleared the approval: approve again to download
+  } catch (e) {
+    if (state.review !== r) return;
+    if (aiSetupFailure("packet-ai-setup", e)) return;
+    error.textContent = `Couldn't revise: ${e.message}`;
+    error.hidden = false;
+  }
 }
 
 // Found another application requirement?: the pieces the packet lacks, for the person to have
@@ -1979,6 +2312,7 @@ async function addPiece(event) {
   $("#review-error").hidden = true;
   r.done = null;
   try {
+    const known = new Set(state.runs.map((x) => x.id));
     await api("/api/review/add", { id: r.id, piece: piece.piece, details });
     r.adding = piece; // tellEnded says how it went and shows it once it's written
     $("#review-add-details").value = "";
@@ -1990,6 +2324,7 @@ async function addPiece(event) {
     );
     await refreshRuns();
     schedulePoll();
+    await tellIfEnded(r, "revise", known);
   } catch (e) {
     error.textContent = `Couldn't ask for that: ${e.message}`;
     error.hidden = false;
@@ -2472,11 +2807,13 @@ async function revisePiece(event) {
   error.hidden = true;
   r.done = null;
   try {
+    const known = new Set(state.runs.map((x) => x.id));
     await api("/api/review/revise", { id: r.id, piece: r.piece, request });
     $("#review-request").value = "";
     toast("The AI is making your change: the review shows it once it's done");
     await refreshRuns();
     schedulePoll();
+    await tellIfEnded(r, "revise", known);
   } catch (e) {
     error.textContent = `Couldn't ask for that change: ${e.message}`;
     error.hidden = false;
@@ -2616,6 +2953,153 @@ async function refreshScan() {
   if (wasBusy && (next.state === "done" || next.state === "failed") && !state.locked) {
     await Promise.all([loadJobs(), loadCompanies()]);
     toast(scanMessage(next));
+  }
+}
+
+function discoverBusy() {
+  const s = state.discover && state.discover.state;
+  return s === "queued" || s === "running";
+}
+
+function discoverMessage(disc) {
+  if (disc.state === "failed") {
+    return `Online discovery failed: ${disc.error || "couldn't run discovery"}`;
+  }
+  return `Online discovery complete: ${plural(disc.discovered || 0, "job")} discovered, ${plural(disc.added || 0, "job")} added`;
+}
+
+function renderDiscover() {
+  const button = $("#discover-jobs");
+  const disc = state.discover;
+  const st = disc && disc.state;
+  if (button) {
+    button.disabled = st === "running" || st === "queued" || st === "unavailable";
+    button.textContent =
+      st === "running"
+        ? "Discovering…"
+        : st === "queued"
+          ? "Discovery queued…"
+          : "Online discovery";
+    button.title =
+      st === "unavailable"
+        ? "Online discovery is not configured for this server"
+        : "Search online job aggregators and resolve postings to company career sites";
+  }
+  const box = $("#discover-status");
+  if (!box) return;
+  if (!disc || !st || st === "idle" || st === "unavailable") {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  const kids = [];
+  if (st === "queued" || st === "running") {
+    const qText = (disc.queries || []).length ? ` (${disc.queries.join(", ")})` : "";
+    kids.push(
+      el("p", {
+        text: `${st === "queued" ? "Online discovery queued" : "Running online discovery"}…${qText}`,
+      }),
+    );
+  } else {
+    const parts = [
+      `${plural(disc.fetched || 0, "hit")} fetched`,
+      `${plural(disc.discovered || 0, "job")} resolved`,
+      `${plural(disc.added || 0, "job")} added`,
+    ];
+    if (disc.updated) parts.push(`${disc.updated} updated`);
+    if (disc.discarded) parts.push(`${disc.discarded} discarded`);
+    kids.push(el("p", { text: `Online discovery (${st}): ${parts.join(", ")}.` }));
+    if (disc.error) {
+      kids.push(el("p", { class: "failed", text: disc.error }));
+    }
+    if (Array.isArray(disc.errors) && disc.errors.length) {
+      kids.push(
+        el(
+          "ul",
+          { class: "discover-errors" },
+          disc.errors.map((err) =>
+            el("li", { class: "failed", text: `${err.aggregator || "Aggregator"}: ${err.error || ""}` }),
+          ),
+        ),
+      );
+    }
+    if (Array.isArray(disc.jobs) && disc.jobs.length) {
+      kids.push(
+        el(
+          "ul",
+          { class: "discover-jobs" },
+          disc.jobs.map((j) => {
+            const label = `${j.company || ""} — ${j.title || ""}`;
+            const meta = [j.aggregator, j.resolution].filter(Boolean).join(", ");
+            const suffix = meta ? ` (${meta})` : "";
+            return el(
+              "li",
+              {},
+              WEB_LINK.test(j.url || "")
+                ? el("a", { href: j.url, target: "_blank", rel: "noopener noreferrer", text: label })
+                : label,
+              suffix,
+            );
+          }),
+        ),
+      );
+    }
+  }
+  box.replaceChildren(...kids);
+}
+
+async function refreshDiscover() {
+  const next = await api("/api/discover");
+  const before = state.discover && state.discover.state;
+  state.discover = next;
+  renderDiscover();
+  const wasBusy = before === "running" || before === "queued";
+  if (wasBusy && (next.state === "done" || next.state === "failed") && !state.locked) {
+    await Promise.all([loadJobs(), loadCompanies()]);
+    toast(discoverMessage(next));
+  }
+}
+
+function openDiscoverDialog() {
+  const dialog = $("#discover-dialog");
+  $("#discover-error").hidden = true;
+  $("#discover-form").reset();
+  openDialog(dialog);
+  $("#discover-queries").focus();
+}
+
+function closeDiscoverDialog() {
+  closeDialog($("#discover-dialog"));
+}
+
+async function startDiscover(event) {
+  event.preventDefault();
+  const error = $("#discover-error");
+  error.hidden = true;
+  const startBtn = $("#discover-start");
+  startBtn.disabled = true;
+  const raw = $("#discover-queries").value || "";
+  const queries = raw
+    .split(/[\n,]+/)
+    .map((q) => q.trim())
+    .filter(Boolean);
+  const filter_prefs = Boolean($("#discover-filter-prefs").checked);
+  showAiSetup("discover-ai-setup", "");
+  try {
+    state.discover = await api("/api/discover", { queries, filter_prefs });
+    closeDiscoverDialog();
+    renderDiscover();
+    schedulePoll();
+    toast("Running online discovery in the background");
+    return state.discover;
+  } catch (e) {
+    if (!aiSetupFailure("discover-ai-setup", e)) {
+      error.textContent = `Couldn't start online discovery: ${e.message}`;
+      error.hidden = false;
+    }
+  } finally {
+    startBtn.disabled = false;
   }
 }
 
@@ -3162,6 +3646,15 @@ function activeJobs(runs) {
   return active;
 }
 
+// A run the open review just started for its job (one not among the known run ids): when it
+// ended before the page ever saw it run, refreshRuns never sees it end, so say how it went
+// here all the same, as tellEnded does for one it saw end.
+async function tellIfEnded(r, what, known) {
+  if (state.review !== r || state.active.has(r.id)) return;
+  const ended = state.runs.find((x) => x.what === what && x.ids.includes(r.id) && !known.has(x.id));
+  if (ended) await tellEnded(r.id, ended.id);
+}
+
 // A job's run has finished with it: say how it went.
 async function tellEnded(id, runId) {
   const run = state.runs.find((r) => r.id === runId);
@@ -3233,12 +3726,12 @@ function schedulePoll() {
   clearTimeout(pollTimer);
   pollTimer = setTimeout(async () => {
     try {
-      await Promise.all([refreshRuns(), refreshScan(), loadCompanies()]);
+      await Promise.all([refreshRuns(), refreshScan(), refreshDiscover(), loadCompanies()]);
     } catch {
       // the server may be restarting; try again next time
     }
     schedulePoll();
-  }, state.active.size || companiesBusy() ? POLL_ACTIVE : POLL_IDLE);
+  }, state.active.size || companiesBusy() || discoverBusy() ? POLL_ACTIVE : POLL_IDLE);
 }
 
 // --- the Companies tab: the companies your profile picked, edited in place ---
@@ -3348,6 +3841,16 @@ function companyRow(c) {
         onclick: () => rescanCompany(c),
       }),
     );
+    buttons.push(
+      el("button", {
+        type: "button",
+        class: "refresh-company",
+        disabled: COMPANY_BUSY.has(c.status),
+        title: "Refresh this company's jobs",
+        text: "Refresh",
+        onclick: () => refreshCompany(c),
+      }),
+    );
   }
   buttons.push(
     el("button", {
@@ -3405,7 +3908,8 @@ async function companyChange(path, body, done, jobs = true) {
     schedulePoll(); // poll at the busy pace while a company it queued is scanned
     return data;
   } catch (e) {
-    showError(`Couldn't change ${body.name || body.names.join(", ")}: ${e.message}`);
+    const target = body.name || body.url || body.careers || (body.names && body.names.join(", ")) || "companies";
+    showError(`Couldn't change ${target}: ${e.message}`);
     renderCompanies(); // the box or note back as the server has it
     return null;
   }
@@ -3413,6 +3917,19 @@ async function companyChange(path, body, done, jobs = true) {
 
 function rescanCompany(c) {
   companyChange("/api/companies/rescan", { names: [c.name] }, `Rescanning ${c.name} for jobs`, false);
+}
+
+function refreshCompany(c) {
+  companyChange("/api/companies/refresh", { name: c.name }, `Refreshing ${c.name} for jobs`, false);
+}
+
+function refreshCheckedCompanies() {
+  return companyChange(
+    "/api/companies/refresh",
+    { all: true },
+    "Refreshing checked companies in the background",
+    false,
+  );
 }
 
 function removeCompany(c) {
@@ -3432,13 +3949,14 @@ function removeCompany(c) {
 async function addCompany(event) {
   event.preventDefault();
   const name = $("#company-add-name").value.trim();
-  if (!name) return;
   const careers = $("#company-add-careers").value.trim();
-  const data = await companyChange("/api/companies/add", { name, careers }, (d) =>
-    d.added
-      ? `Added ${name}` + (d.queued && d.queued.length ? ": scanning it for jobs now" : "")
-      : `${name} was already listed: it is checked now`,
-  );
+  if (!name && !careers) return;
+  const data = await companyChange("/api/companies/add", { name, careers }, (d) => {
+    const label = (d.company && d.company.name) || name || careers;
+    return d.added
+      ? `Added ${label}` + (d.queued && d.queued.length ? ": scanning it for jobs now" : "")
+      : `${label} was already listed: it is checked now`;
+  });
   if (data) {
     $("#company-add-name").value = "";
     $("#company-add-careers").value = "";
@@ -3462,6 +3980,364 @@ async function loadCompanies() {
   if (finished) await loadJobs();
 }
 
+// --- Interview Prep: each tracked job's stage, upcoming interviews, the interviews it has had
+// and practice questions and advice (interview_api.py's endpoints). Every job, interview and AI
+// text goes in as text (el's text, textContent), never as markup.
+
+const STAGES = ["applied", "screening", "interviewing", "offer", "rejected", "withdrawn"];
+const AI_SETUP_REQUIRED = "ai_setup_required"; // interview_api.SETUP_REQUIRED
+const UPCOMING_FIELDS = [
+  ["scheduled_at", "Date and time"],
+  ["round", "Round"],
+  ["format", "Format"],
+  ["interviewer", "Interviewer"],
+  ["notes", "Notes"],
+];
+const PRIOR_FIELDS = [
+  ["occurred_at", "Date"],
+  ["outcome", "Outcome"],
+  ["round", "Round"],
+  ["interviewer", "Interviewer"],
+  ["notes", "Notes"],
+];
+const FIELD_HINTS = {
+  round: "e.g. Phone screen, Onsite",
+  format: "e.g. Video call, In person",
+  interviewer: "Who you'll meet",
+  outcome: "e.g. Moved on, Offer, No",
+};
+
+function stageLabel(stage) {
+  return stage ? stage[0].toUpperCase() + stage.slice(1) : "Not set";
+}
+
+// An interview's stored date or date and time ("2026-12-20T14:30:00") as it reads on the page.
+function interviewWhen(value) {
+  const m = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(String(value || ""));
+  if (!m) return String(value || "");
+  return m[2] && m[2] !== "00:00" ? `${m[1]} ${m[2]}` : m[1];
+}
+
+// The same value for a date-and-time box ("YYYY-MM-DDTHH:MM").
+function localInput(value) {
+  const m = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(String(value || ""));
+  return m ? `${m[1]}T${m[2] || "00:00"}` : "";
+}
+
+function chronological(rows, key) {
+  return [...rows].sort((a, b) => String(a[key]).localeCompare(String(b[key])) || a.id - b.id);
+}
+
+function jobName(job) {
+  return `#${job.id} ${job.company} — ${job.title}`;
+}
+
+async function loadInterviews() {
+  if (state.locked) return;
+  try {
+    const data = await api("/api/interviews");
+    state.interviews.stages = data.stages && data.stages.length ? data.stages : STAGES;
+    state.interviews.jobs = data.jobs || [];
+    state.interviews.others = data.others || [];
+  } catch (e) {
+    showError(`Couldn't load your interviews: ${e.message}`);
+    return;
+  }
+  renderInterviews();
+}
+
+function renderInterviews() {
+  const iv = state.interviews;
+  const pick = $("#interview-track-job");
+  pick.replaceChildren(
+    el("option", { value: "", text: iv.others.length ? "Pick a job to track…" : "Every job is tracked" }),
+    ...iv.others.map((job) => el("option", { value: job.id, text: jobName(job) })),
+  );
+  pick.value = "";
+  $("#interview-track").disabled = !iv.others.length;
+  $("#interview-track-stage").replaceChildren(
+    ...iv.stages.map((s) => el("option", { value: s, text: stageLabel(s) })),
+  );
+  $("#interviews-empty").hidden = iv.jobs.length > 0;
+  $("#interview-list").replaceChildren(...iv.jobs.map(interviewCard));
+}
+
+function interviewCard(job) {
+  return el(
+    "article",
+    { class: "interview-job", "data-id": job.id },
+    el(
+      "header",
+      { class: "interview-job-head" },
+      el("h3", { text: `${job.company} — ${job.title}` }),
+      el("label", { class: "interview-stage" }, el("span", { text: "Stage" }), stagePicker(job)),
+    ),
+    el(
+      "div",
+      { class: "interview-columns" },
+      upcomingSection(job),
+      priorSection(job),
+    ),
+    prepSection(job),
+  );
+}
+
+function stagePicker(job) {
+  const select = el(
+    "select",
+    { class: "stage-picker", "aria-label": `Stage of ${jobName(job)}` },
+    job.stage ? null : el("option", { value: "", text: "Not set" }),
+    ...state.interviews.stages.map((s) => el("option", { value: s, text: stageLabel(s) })),
+  );
+  select.value = job.stage || "";
+  select.addEventListener("change", () => saveStage(job, select.value));
+  return select;
+}
+
+async function saveStage(job, stage) {
+  try {
+    const data = await api("/api/interviews/stage", { job_id: job.id, stage });
+    job.stage = data.stage;
+    toast(`${jobName(job)} is at ${stageLabel(data.stage)}`);
+  } catch (e) {
+    showError(`Couldn't set the stage: ${e.message}`);
+  }
+  await loadInterviews();
+}
+
+async function trackJob(event) {
+  event.preventDefault();
+  const id = Number($("#interview-track-job").value);
+  if (!id) return;
+  const job = state.interviews.others.find((j) => j.id === id) || { id, company: "", title: "" };
+  await saveStage(job, $("#interview-track-stage").value);
+}
+
+// A form of labeled boxes, one per field ([key, label]), filled from values; send gets what
+// was typed ({key: text}).
+function interviewForm(kind, fields, values, submitText, send, cancel) {
+  const boxes = {};
+  const rows = fields.map(([key, label]) => {
+    let box;
+    if (key === "notes") box = el("textarea", { rows: 2, maxlength: 2000 });
+    else if (key === "scheduled_at") box = el("input", { type: "datetime-local", required: true });
+    else if (key === "occurred_at") box = el("input", { type: "date", required: true });
+    else box = el("input", { type: "text", maxlength: 200, placeholder: FIELD_HINTS[key] });
+    box.setAttribute("data-field", key);
+    box.value = key === "scheduled_at" ? localInput(values[key]) : String(values[key] || "");
+    boxes[key] = box;
+    return el("label", { class: `field f-${key}` }, el("span", { text: label }), box);
+  });
+  const form = el(
+    "form",
+    { class: `interview-form ${kind}` },
+    ...rows,
+    el(
+      "div",
+      { class: "interview-form-actions" },
+      el("button", { type: "submit", class: "primary", text: submitText }),
+      cancel ? el("button", { type: "button", class: "cancel", text: "Cancel", onclick: cancel }) : null,
+    ),
+  );
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    send(Object.fromEntries(Object.entries(boxes).map(([k, box]) => [k, box.value])));
+  });
+  return form;
+}
+
+function upcomingSection(job) {
+  const rows = chronological(job.upcoming || [], "scheduled_at");
+  const editing = state.interviews.editing;
+  return el(
+    "section",
+    { class: "interview-upcoming" },
+    el("h4", { text: "Upcoming interviews" }),
+    rows.length
+      ? el(
+          "ul",
+          { class: "interview-entries" },
+          ...rows.map((iv) =>
+            el(
+              "li",
+              { class: "interview-entry", "data-interview": iv.id },
+              editing === iv.id
+                ? interviewForm("edit-upcoming", UPCOMING_FIELDS, iv, "Save", (v) => saveUpcoming(job, iv, v), () => {
+                    state.interviews.editing = null;
+                    renderInterviews();
+                  })
+                : [
+                    ...interviewLines(iv, iv.scheduled_at),
+                    el("button", {
+                      type: "button",
+                      class: "edit-upcoming",
+                      text: "Edit",
+                      "aria-label": `Edit the interview on ${interviewWhen(iv.scheduled_at)}`,
+                      onclick: () => {
+                        state.interviews.editing = iv.id;
+                        renderInterviews();
+                      },
+                    }),
+                  ],
+            ),
+          ),
+        )
+      : el("p", { class: "muted small", text: "No upcoming interviews." }),
+    el(
+      "details",
+      { class: "interview-add" },
+      el("summary", { text: "Add an upcoming interview" }),
+      interviewForm("new-upcoming", UPCOMING_FIELDS, {}, "Add interview", (v) => saveUpcoming(job, null, v)),
+    ),
+  );
+}
+
+// An interview's when, round and format, interviewer, outcome and notes, as lines of text.
+function interviewLines(iv, when) {
+  const kind = [iv.round, iv.format].filter(Boolean).join(" · ");
+  return [
+    el("span", { class: "interview-when", text: interviewWhen(when) }),
+    kind ? el("span", { class: "interview-kind", text: kind }) : null,
+    iv.interviewer ? el("span", { class: "interview-who", text: `Interviewer: ${iv.interviewer}` }) : null,
+    iv.outcome ? el("span", { class: "interview-outcome", text: `Outcome: ${iv.outcome}` }) : null,
+    iv.notes ? el("p", { class: "interview-notes", text: iv.notes }) : null,
+  ];
+}
+
+async function saveUpcoming(job, iv, values) {
+  const path = iv ? "/api/interviews/upcoming/edit" : "/api/interviews/upcoming";
+  const body = iv ? { id: iv.id, ...values } : { job_id: job.id, ...values };
+  try {
+    await api(path, body);
+    state.interviews.editing = null;
+    toast(iv ? "Interview updated" : "Interview added");
+  } catch (e) {
+    showError(`Couldn't save the interview: ${e.message}`);
+    return;
+  }
+  await loadInterviews();
+}
+
+function priorSection(job) {
+  const rows = chronological(job.prior || [], "occurred_at");
+  return el(
+    "section",
+    { class: "interview-prior" },
+    el("h4", { text: "Interview history" }),
+    rows.length
+      ? el(
+          "ol",
+          { class: "interview-entries interview-history" },
+          ...rows.map((iv) => el("li", { class: "interview-entry", "data-interview": iv.id }, ...interviewLines(iv, iv.occurred_at))),
+        )
+      : el("p", { class: "muted small", text: "No interviews logged yet." }),
+    el(
+      "details",
+      { class: "interview-add" },
+      el("summary", { text: "Log an interview you've had" }),
+      interviewForm("log-prior", PRIOR_FIELDS, {}, "Log interview", (v) => logPrior(job, v)),
+    ),
+  );
+}
+
+async function logPrior(job, values) {
+  try {
+    await api("/api/interviews/prior", { job_id: job.id, ...values });
+    toast("Interview logged");
+  } catch (e) {
+    showError(`Couldn't log the interview: ${e.message}`);
+    return;
+  }
+  await loadInterviews();
+}
+
+function prepSection(job) {
+  const busy = state.interviews.busy.has(job.id);
+  const prep = job.prep;
+  return el(
+    "section",
+    { class: "interview-prep" },
+    el("h4", { text: "Practice questions and prep advice" }),
+    el(
+      "div",
+      { class: "prep-actions" },
+      el("button", {
+        type: "button",
+        class: "primary prep-generate",
+        text: busy ? "Working…" : "Generate",
+        title: "Generate practice questions and prep advice for this job",
+        disabled: busy || Boolean(prep),
+        onclick: () => makePrep(job, false),
+      }),
+      el("button", {
+        type: "button",
+        class: "prep-refresh",
+        text: "Refresh",
+        title: "Ask your AI for new practice questions and advice",
+        disabled: busy || !prep,
+        onclick: () => makePrep(job, true),
+      }),
+      prep && prep.generated_at ? el("span", { class: "muted small", text: `Generated ${interviewWhen(prep.generated_at)}` }) : null,
+    ),
+    prep ? prepBody(prep) : el("p", { class: "muted small", text: "No practice questions yet." }),
+  );
+}
+
+function prepBody(prep) {
+  const questions = prep.questions || [];
+  const advice = prep.advice || [];
+  return el(
+    "div",
+    { class: "prep-body" },
+    el(
+      "ol",
+      { class: "prep-questions" },
+      ...questions.map((q) =>
+        el(
+          "li",
+          {},
+          el("p", { class: "prep-question", text: q.question }),
+          q.category ? el("span", { class: "prep-category", text: q.category }) : null,
+          q.why ? el("p", { class: "muted small", text: `Why they may ask: ${q.why}` }) : null,
+          q.tips ? el("p", { class: "small", text: `Tips: ${q.tips}` }) : null,
+        ),
+      ),
+    ),
+    advice.length
+      ? el("div", { class: "prep-advice" }, el("h5", { text: "Advice" }), el("ul", {}, ...advice.map((a) => el("li", { text: a }))))
+      : null,
+  );
+}
+
+async function makePrep(job, refresh) {
+  const busy = state.interviews.busy;
+  if (busy.has(job.id)) return;
+  busy.add(job.id);
+  renderInterviews();
+  try {
+    const data = await api(refresh ? "/api/interviews/prep/refresh" : "/api/interviews/prep", { job_id: job.id });
+    const shown = state.interviews.jobs.find((j) => j.id === job.id);
+    if (shown) shown.prep = data.prep;
+    showInterviewAiSetup("");
+  } catch (e) {
+    if (e.code === AI_SETUP_REQUIRED) showInterviewAiSetup(e.message);
+    else showError(`Couldn't get practice questions: ${e.message}`);
+  } finally {
+    busy.delete(job.id);
+    renderInterviews();
+  }
+}
+
+// The "set up your AI" prompt, with the server's reason (message), or hidden with "".
+function showInterviewAiSetup(message) {
+  $("#interview-ai-setup").hidden = !message;
+  $("#interview-ai-setup-text").textContent = message || "";
+  const link = $("#interview-ai-setup-link");
+  link.replaceChildren(
+    ...(message ? [el("a", { href: "/account", text: "Open the account page" })] : []),
+  );
+}
+
 // --- wiring ---
 
 // The page's views: Jobs and Companies are tabs, Profile ("setup") and Data are items in the account
@@ -3478,6 +4354,7 @@ function showTab(name) {
     section.hidden = section.id !== `tab-${name}`;
   }
   if (name === "companies" && state.opened) loadCompanies();
+  if (name === "interviews" && state.opened) loadInterviews();
 }
 
 // Hide every view but Profile (back to it), or show them all. onboarding.js calls this with
@@ -3500,7 +4377,7 @@ function openJobs() {
   state.opened = true;
   loadJobs();
   loadCompanies();
-  Promise.all([refreshRuns(), refreshScan()]).catch(() => {}).finally(schedulePoll);
+  Promise.all([refreshRuns(), refreshScan(), refreshDiscover()]).catch(() => {}).finally(schedulePoll);
 }
 
 // The Data page's Download my data shows once the profile is set up and the account has
@@ -3630,10 +4507,18 @@ function wire() {
     loadJobs();
     refreshRuns().catch(() => {});
     refreshScan().catch(() => {});
+    refreshDiscover().catch(() => {});
   });
+  $("#discover-jobs").addEventListener("click", openDiscoverDialog);
+  $("#discover-cancel").addEventListener("click", closeDiscoverDialog);
+  $("#discover-form").addEventListener("submit", startDiscover);
   $("#scan-selected").addEventListener("click", () => scanSelected().catch(() => {}));
+  $("#refresh-checked-companies").addEventListener("click", () => refreshCheckedCompanies());
   $("#company-add-form").addEventListener("submit", addCompany);
   $("#companies-refresh").addEventListener("click", () => loadCompanies());
+  $("#interview-track-form").addEventListener("submit", trackJob);
+  $("#interviews-refresh").addEventListener("click", () => loadInterviews());
+  $("#interview-ai-setup-open").addEventListener("click", () => showTab("setup"));
   let companyTimer;
   $("#company-search").addEventListener("input", (e) => {
     clearTimeout(companyTimer);
@@ -3652,6 +4537,24 @@ function wire() {
   $("#questions-later").addEventListener("click", closeQuestions);
   $("#questions-dialog").addEventListener("close", () => (state.questions = null));
   $("#review-form").addEventListener("submit", revisePiece);
+  $("#review-approve").addEventListener("click", approvePacket);
+  $("#packet-revise-form").addEventListener("submit", revisePacket);
+  $("#packet-upload").addEventListener("change", (event) => {
+    const input = event.target;
+    const file = input.files && input.files[0];
+    if (file) uploadResume(file);
+    input.value = ""; // the same file can be chosen again
+  });
+  $("#packet-source").addEventListener("change", () => state.review && renderPacketBuild(state.review));
+  $("#packet-generate").addEventListener("click", buildPacket);
+  $("#packet-question-add").addEventListener("click", addPacketQuestion);
+  $("#packet-question-new").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      addPacketQuestion();
+    }
+  });
+  $("#packet-answer").addEventListener("click", answerQuestions);
   $("#review-undo").addEventListener("click", undoPiece);
   $("#review-remove").addEventListener("click", removePiece);
   $("#review-add-form").addEventListener("submit", addPiece);
@@ -3741,7 +4644,7 @@ async function start() {
     $("#signed-in-email").textContent = auth.user.email || auth.user.common_name || "";
     wireSignIn(auth);
     wire();
-    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, refreshRuns, refreshScan };
+    window.jobPipeline = { scanSelected, loadJobs, loadCompanies, loadInterviews, refreshRuns, refreshScan, refreshDiscover, startDiscover };
     state.ai = auth.ai !== false;
     state.agent = canBuild(auth);
     showCell();

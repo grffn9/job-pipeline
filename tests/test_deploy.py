@@ -83,3 +83,41 @@ def test_the_profile_keeps_dockers_architectures_and_errno(profile):
     arches = {a["architecture"] for a in profile["archMap"]}
     assert {"SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"} <= arches
     assert profile["defaultErrnoRet"] == 1  # EPERM, as Docker's default returns
+
+
+DOCKERFILE = (REPO / "Dockerfile").read_text(encoding="utf-8")
+
+
+def test_dockerfile_installs_node_and_locked_npm_ci():
+    assert "node" in DOCKERFILE and "COPY package.json package-lock.json" in DOCKERFILE
+    assert "npm ci" in DOCKERFILE
+    lock = json.loads((REPO / "package-lock.json").read_text(encoding="utf-8"))
+    assert "node_modules/model-backends" in lock["packages"]
+
+
+def test_model_backends_comes_from_dev_folder_or_github_without_credentials():
+    assert "dev/model-backends" in DOCKERFILE
+    assert "https://github.com/" in DOCKERFILE and "ssh://git@github.com/" in DOCKERFILE
+    assert "GITHUB_TOKEN" not in DOCKERFILE and "NPM_TOKEN" not in DOCKERFILE
+    assert "dev" not in (REPO / ".dockerignore").read_text().split()
+
+
+def test_image_keeps_soffice_and_runs_a_startup_self_check():
+    assert "libreoffice" in DOCKERFILE
+    assert 'ENTRYPOINT ["selfcheck"]' in DOCKERFILE
+    script = (REPO / "deploy" / "selfcheck.sh").read_text(encoding="utf-8")
+    for needed in ("Node is missing", "model-backends package is missing", "soffice"):
+        assert needed in script
+    assert 'exec "$@"' in script
+
+
+def test_compose_persists_users_db_and_profiles(app):
+    assert "app-data:/data" in app["volumes"]
+    assert app["environment"]["JOB_PIPELINE_PROFILES"] == "/data/profiles"
+    assert "app-data" in yaml.safe_load((REPO / "docker-compose.yml").read_text())["volumes"]
+
+
+def test_deploy_doc_describes_the_build():
+    doc = (REPO / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
+    for needed in ("npm ci", "dev/model-backends", "self-check", "soffice"):
+        assert needed in doc

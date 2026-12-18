@@ -5,11 +5,12 @@ params: host (eeho.fa.us2.oraclecloud.com), site (CX_45001).
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 
 from ..http import FetchError, get_json, html_to_text
 from ..models import Job
-from . import Source
+from . import SLUG_RE, Source
 
 MAX_PER_QUERY = 200
 
@@ -107,6 +108,47 @@ def details(job: Job, params: dict) -> None:
         job.description = full
 
 
+def _parse_url(host: str, path: list[str]) -> tuple[dict, list[str]] | None:
+    if (
+        len(path) < 5
+        or path[0].lower() != "hcmui"
+        or path[1].lower() != "candidateexperience"
+        or path[3].lower() != "sites"
+    ):
+        return None
+    site = path[4]
+    if not SLUG_RE.fullmatch(host) or not SLUG_RE.fullmatch(site):
+        return None
+    return {"host": host, "site": site}, path[5:]
+
+
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """Oracle HCM board params from a CandidateExperience site or posting URL."""
+    parsed = _parse_url(host, path)
+    return parsed[0] if parsed else None
+
+
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """Oracle HCM params and job id from a hosted posting URL."""
+    parsed = _parse_url(host, path)
+    if not parsed:
+        return None
+    params, tail = parsed
+    if len(tail) < 2 or tail[0] not in ("job", "requisitions"):
+        return None
+    rid = tail[-1]
+    if not re.fullmatch(r"[0-9]+", rid):
+        return None
+    return params, f"ohcm:{params['site']}:{rid}"
+
+
 SOURCE = Source(
-    "oracle_hcm", fetch, ("host", "site"), describe=describe, searchable=True, details=details
+    "oracle_hcm",
+    fetch,
+    ("host", "site"),
+    describe=describe,
+    searchable=True,
+    details=details,
+    link=link,
+    board_link=board_link,
 )

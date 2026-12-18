@@ -280,6 +280,46 @@ def test_an_invited_person_makes_an_account_of_their_own(site):
     assert call(site, "POST", "/api/users/invite", body, cookie=pat)[0] == 403
 
 
+def test_invite_routes_redeem_once_and_revoke_before_redemption(site):
+    owner = sign_up_owner(site)
+    body = {"email": "pat@example.com", "name": "Pat", "password": PASSWORD}
+    assert call(site, "POST", "/api/auth/signup", body)[0] == 400
+    status, _, issued = call(
+        site, "POST", "/api/users/invite", {"email": body["email"]}, cookie=owner
+    )
+    assert status == 200 and issued["code"]
+    assert [i["email"] for i in issued["invites"]] == [body["email"]]
+    assert [i["email"] for i in call(site, "GET", "/api/users", cookie=owner)[2]["invites"]] == [
+        body["email"]
+    ]
+    body["code"] = issued["code"]
+    assert call(site, "POST", "/api/auth/signup", body)[0] == 201
+    assert call(site, "GET", "/api/users", cookie=owner)[2]["invites"] == []
+    status, _, reused = call(site, "POST", "/api/auth/signup", body)
+    assert status == 400 and reused["error"] == users.BAD_INVITE
+    status, _, unknown = call(
+        site,
+        "POST",
+        "/api/auth/signup",
+        {"email": "unknown@example.com", "name": "Unknown", "password": PASSWORD},
+    )
+    assert status == 400 and unknown["error"] == reused["error"]
+
+    second = {"email": "sam@example.com", "name": "Sam", "password": PASSWORD}
+    issued = call(site, "POST", "/api/users/invite", {"email": second["email"]}, cookie=owner)[2]
+    second["code"] = issued["code"]
+    status, _, revoked = call(
+        site, "POST", "/api/users/cancel-invite", {"email": second["email"]}, cookie=owner
+    )
+    assert status == 200 and revoked["invites"] == []
+    assert call(site, "POST", "/api/auth/signup", second)[0] == 400
+    pat = call(site, "POST", "/api/auth/signin", {"email": body["email"], "password": PASSWORD})[1]
+    member = session_of(pat)
+    for path in ("/api/users/invite", "/api/users/cancel-invite"):
+        assert call(site, "POST", path, {"email": "x@example.com"}, cookie=member)[0] == 403
+    assert call(site, "GET", "/api/users", cookie=member)[0] == 403
+
+
 def test_the_owner_lists_turns_off_resets_and_removes_accounts(site):
     owner = sign_up_owner(site)
     pat = invited(site, owner, "pat@example.com")
@@ -390,12 +430,11 @@ def test_a_hosted_server_prints_the_owners_one_time_setup_link(served, monkeypat
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("AUTH_PROVIDER", "app")
     monkeypatch.setenv("OWNER_EMAIL", OWNER)
-    monkeypatch.setenv("SIGN_UP", "open")
     assert cli.main(["ui", "--no-browser"]) == 0
     app = served[0].app
-    assert app.local_owner is False and app.users.open_sign_up is True
+    assert app.local_owner is False and app.users.open_sign_up is False
     out = capsys.readouterr().out
-    assert "anyone who can reach this server" in out
+    assert "invite code" in out
     code = re.search(r"signin#invite=(\S+)", out).group(1)
     assert app.users.sign_up(OWNER, "Owner", PASSWORD, code=code)["owner"] is True
 
@@ -406,6 +445,7 @@ def test_a_hosted_server_prints_the_owners_one_time_setup_link(served, monkeypat
         ({"APP_ENV": "production", "AUTH_PROVIDER": "app"}, "OWNER_EMAIL"),
         ({"AUTH_PROVIDER": "magic"}, "AUTH_PROVIDER"),
         ({"SIGN_UP": "maybe"}, "SIGN_UP"),
+        ({"SIGN_UP": "open"}, "SIGN_UP"),
     ],
 )
 def test_ui_refuses_a_sign_in_setting_it_cant_use(served, monkeypatch, capsys, env, why):

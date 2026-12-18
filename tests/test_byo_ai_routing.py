@@ -1,0 +1,340 @@
+"""Every web AI action runs on the signed-in account's own AI (llm.user_backend), or answers the
+one set-up error (llm.AISetupRequired: 409 {"error", "code": "ai_setup_required"}).
+
+The server here is the real `job-pipeline ui` wiring (cli._ui_workspace) with the Node
+model-backends bridge faked (conftest's FakeBridge), so each provider call is recorded with the
+key and user it was bound to. The host has its own keys and a CLI sign-in in the environment;
+user A connected an Anthropic key of their own; user B connected nothing.
+"""
+
+import json
+import threading
+from types import SimpleNamespace
+
+import pytest
+from test_ui import FakeAccess, FakeServer, call, insert, set_up_profile
+
+from job_pipeline import (
+    accounts,
+    ai_adapters,
+    cli,
+    discovery,
+    interview_api,
+    interview_prep,
+    llm,
+    packet_api,
+    router,
+    ui,
+)
+from job_pipeline.db import JobDB
+
+SECRET = "u0ROuRSRJKBDyfD0kfXzb6k3yVxkFyTA3B8D7RKyQ4M="  # a Fernet key, made for these tests
+KEY_A = "sk-ant-api03-" + "a" * 40  # user A's own Anthropic key
+HOST_ANTHROPIC = "sk-ant-api03-" + "h" * 40  # the server's own keys and sign-in
+HOST_OPENROUTER = "sk-or-v1-" + "h" * 64
+HOST_SIGN_IN = "the server's claude sign-in"
+A = {"email": "a@example.com"}
+B = {"email": "b@example.com"}
+HOST_KEYS = (HOST_ANTHROPIC, HOST_OPENROUTER, HOST_SIGN_IN)
+
+# What the faked provider answers: interview prep reads questions and advice, a packet its
+# resume and letter, and a board lookup (web search) the careers site it found.
+REPLY = {
+    "questions": [{"question": "Walk me through a pipeline you built.", "category": "technical"}],
+    "advice": ["Bring numbers."],
+    "resume": "Ada Lovelace\nData engineer.",
+    "cover_letter": "Dear Zeta Labs,",
+}
+BOARD = {
+    "source": "llm",
+    "careers_url": "https://careers.northwind-hq.com/openings",
+    "hint": "Each opening links to /openings/<id>.",
+    "notes": "Zeta Labs lists its jobs on its own careers site.",
+}
+
+
+def folder_of(user) -> object:
+    return cli.ROOT / "profiles" / accounts.key(user)
+
+
+@pytest.fixture
+def provider(fake_bridge, monkeypatch):
+    """The model-backends adapter, faked: each call's key and bound user are recorded."""
+    for name in ("anthropic", "openai", "gemini", "cli"):  # conftest's no_real_ai refuses them
+        monkeypatch.setitem(ai_adapters.ADAPTERS, name, getattr(ai_adapters, f"run_{name}"))
+    used = SimpleNamespace(runs=[], web=[])
+
+    def run(connections, user=None, prompt="", **kw):
+        backend = connections["backends"][0]
+        used.runs.append({"key": backend.get("apiKey"), "adapter": backend["adapter"],
+                          "user": user, "prompt": prompt})  # fmt: skip
+        return {"text": json.dumps(REPLY), "inputTokens": 10, "outputTokens": 10}
+
+    def web_run(key="", prompt="", **kw):
+        used.web.append({"key": key, "prompt": prompt})
+        return {"text": json.dumps(BOARD), "inputTokens": 10, "outputTokens": 10, "searches": 1}
+
+    fake_bridge.handlers |= {"run": run, "web_run": web_run}
+    used.bridge = fake_bridge
+    return used
+
+
+@pytest.fixture
+def host_ai_env(monkeypatch):
+    """The host's own AI in the environment, which no web account may fall back to."""
+    monkeypatch.setenv(accounts.SECRET_VAR, SECRET)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", HOST_ANTHROPIC)
+    monkeypatch.setenv("OPENROUTER_API_KEY", HOST_OPENROUTER)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", HOST_SIGN_IN)
+    monkeypatch.setenv("OWNER_EMAIL", B["email"])  # the policy would allow B the host's AI
+
+
+def connect_a() -> None:
+    folder = folder_of(A)
+    folder.mkdir(parents=True, exist_ok=True)
+    accounts.Credential(folder, SECRET).save(KEY_A)
+
+
+def keys_used(provider) -> set:
+    return {r["key"] for r in provider.runs} | {w["key"] for w in provider.web}
+
+
+@pytest.fixture
+def web(provider, host_ai_env, monkeypatch):
+    """`job-pipeline ui` serving A and B, each with one job and a finished setup survey."""
+    seen = []
+    monkeypatch.setenv("AUTH_PROVIDER", "cloudflare")
+    monkeypatch.setattr(ui, "serve", lambda app, port, host="127.0.0.1": seen.append(
+        FakeServer(app, port, host)) or seen[-1])  # fmt: skip
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: None)
+    launched = []
+    monkeypatch.setattr(
+        ui, "launch", lambda args, log, cwd=None, environ=None: launched.append((args, environ))
+    )
+    # Discovery's aggregator and page fetches stay offline: one hit whose company only the AI
+    # can place, on its own careers site.
+    hit = {"title": "Data Engineer", "company": "Zeta Labs",
+           "url": "https://www.indeed.com/viewjob?jk=z1",
+           "careers_url": "https://careers.northwind-hq.com/openings/42"}  # fmt: skip
+    monkeypatch.setattr(
+        discovery, "default_adapters", lambda: [discovery.FixtureAdapter("indeed", [hit])]
+    )
+    monkeypatch.setattr(discovery.http, "get_text", lambda url, *a, **kw: "")
+    connect_a()
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = seen[0].app
+    app.access = FakeAccess()
+    jobs = {}
+    for user in (A, B):
+        folder = folder_of(user)
+        with JobDB(folder / "jobs.db", create=True) as db:
+            jobs[user["email"]] = insert(db, title="Data Engineer", company="Acme Analytics")
+        set_up_profile(SimpleNamespace(onboarding=folder / "onboarding"))
+    srv = ui.UIServer(("127.0.0.1", 0), app)
+    threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+    yield SimpleNamespace(app=app, port=srv.server_address[1], jobs=jobs, launched=launched)
+    srv.shutdown()
+    srv.server_close()
+
+
+def ask(site, user, method, path, body=None):
+    headers = {ui.cloudflare_access.HEADER: user["email"]}
+    if method == "POST":
+        headers["X-Job-Pipeline-Token"] = site.app.token
+    return call(site, method, path, body, headers)
+
+
+def assert_setup_required(status, body) -> None:
+    """The one answer every web AI action gives an account without AI of its own."""
+    assert status == llm.AI_SETUP_STATUS == 409
+    assert set(body) == {"error", "code"} and body["code"] == llm.AI_SETUP_REQUIRED
+    assert body["code"] == "ai_setup_required" and body["error"]
+
+
+# --- the shared entry point ---
+
+
+def test_the_entry_point_builds_user_as_ai_from_their_own_credentials(provider, host_ai_env):
+    connect_a()
+    backend = llm.user_backend(folder_of(A))
+    assert isinstance(backend, router.Router) and backend.backends
+    assert {b.key for b in backend.backends} == {KEY_A}  # never the host's keys
+    assert all(b.adapter != "cli" for b in backend.backends)  # nor the host's CLI logins
+    assert backend.user == {"keys": {"ANTHROPIC_API_KEY": KEY_A}}
+    assert backend.ledger.path == folder_of(A) / "runs" / "ai-usage.jsonl"  # A's own ledger
+
+    reply = backend.run("Reply with JSON.", task="read_posting")
+    assert json.loads(reply)["resume"]
+    assert keys_used(provider) == {KEY_A}
+    assert provider.runs[0]["user"] == {"keys": {"ANTHROPIC_API_KEY": KEY_A}}
+
+
+def test_the_entry_point_refuses_a_user_with_none_and_asks_no_provider(provider, host_ai_env):
+    folder_of(B).mkdir(parents=True)
+    with pytest.raises(llm.AISetupRequired) as raised:
+        llm.user_backend(folder_of(B))
+    assert raised.value.status == 409
+    assert raised.value.body() == {"error": llm.NO_AI, "code": "ai_setup_required"}
+    assert provider.bridge.sent("run") == [] and provider.bridge.sent("web_run") == []
+
+
+def test_host_ai_for_web_users_is_an_explicit_opt_in(monkeypatch):
+    assert llm.host_ai_opted_in({}) is False
+    assert llm.host_ai_opted_in({"OWNER_EMAIL": "owner@example.com"}) is False
+    assert llm.host_ai_opted_in({llm.HOST_AI_VAR: "0"}) is False
+    assert llm.host_ai_opted_in({llm.HOST_AI_VAR: "1"}) is True
+    assert llm.host_ai_opted_in({"AI_ALLOWED_EMAILS": "friend@example.com"}) is True
+
+
+# --- interview prep ---
+
+
+def test_interview_prep_runs_on_user_as_own_key(web, provider):
+    status, _, body = ask(web, A, "POST", "/api/interviews/prep", {"job_id": web.jobs[A["email"]]})
+    assert status == 200 and body["prep"]["questions"]
+    assert provider.runs and keys_used(provider) == {KEY_A}
+    assert not keys_used(provider) & set(HOST_KEYS)
+
+
+def test_interview_prep_for_a_user_with_no_ai_is_the_setup_error(web, provider):
+    status, _, body = ask(web, B, "POST", "/api/interviews/prep", {"job_id": web.jobs[B["email"]]})
+    assert_setup_required(status, body)
+    assert provider.bridge.sent("run") == [] and provider.bridge.sent("web_run") == []
+    assert not (folder_of(B) / interview_prep.STORE_FILE).exists()
+
+
+def test_interview_prep_module_uses_the_shared_entry_point(provider, host_ai_env):
+    folder_of(B).mkdir(parents=True)
+    with pytest.raises(llm.AISetupRequired):
+        interview_prep.InterviewPrep.on_own_ai(folder_of(B))
+    assert interview_api.SETUP_REQUIRED == llm.AI_SETUP_REQUIRED
+    assert issubclass(interview_prep.NoAIConfigured, llm.AISetupRequired)
+
+
+# --- packet generation ---
+
+
+def test_packet_generation_runs_on_user_as_own_key(web, provider):
+    status, _, body = ask(web, A, "POST", "/api/review/generate", {"job_id": web.jobs[A["email"]]})
+    assert status == 200, body
+    assert provider.runs and keys_used(provider) == {KEY_A}
+    assert "Data Engineer" in provider.runs[0]["prompt"]
+
+
+def test_packet_generation_for_a_user_with_no_ai_is_the_setup_error(web, provider):
+    status, _, body = ask(web, B, "POST", "/api/review/generate", {"job_id": web.jobs[B["email"]]})
+    assert_setup_required(status, body)
+    assert packet_api.SETUP_REQUIRED == llm.AI_SETUP_REQUIRED
+    assert provider.bridge.sent("run") == []
+
+
+def test_apply_builds_on_user_as_own_key_and_never_the_hosts(web):
+    status, _, _ = ask(web, A, "POST", "/api/apply", {"ids": [web.jobs[A["email"]]]})
+    assert status == 202
+    ws = web.app.workspace_for(A)
+    assert ws.runs.wait_idle(10)
+    args, environ = web.launched[-1]
+    assert args[0] == "apply"
+    assert environ["ANTHROPIC_API_KEY"] == KEY_A and environ[llm.OWN_KEY_VAR] == "1"
+    assert environ["OPENROUTER_API_KEY"] == "" and environ["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+
+def test_apply_for_a_user_with_no_ai_is_the_setup_error_even_for_the_owner(web):
+    assert web.app.workspace_for(B).ai is False  # the owner, but nobody opted in
+    status, _, body = ask(web, B, "POST", "/api/apply", {"ids": [web.jobs[B["email"]]]})
+    assert_setup_required(status, body)
+    assert web.launched == []
+
+
+# --- discovery ---
+
+
+def test_discovery_asks_user_as_own_ai_for_the_board_it_cannot_resolve(web, provider):
+    status, _, started = ask(web, A, "POST", "/api/discover", {})
+    assert status == 202, started
+    ws = web.app.workspace_for(A)
+    assert ws.discovery.wait_idle(10)
+    done = ask(web, A, "GET", "/api/discover")[2]
+    assert done["state"] == "done", done
+    assert (done["discovered"], done["added"]) == (1, 1)
+    assert done["jobs"][0]["url"] == "https://careers.northwind-hq.com/openings/42"
+    assert provider.web and keys_used(provider) == {KEY_A}  # its board lookup, on A's key
+    assert "Zeta Labs" in provider.web[0]["prompt"]
+
+
+def test_discovery_for_a_user_with_no_ai_is_the_setup_error(web, provider):
+    status, _, body = ask(web, B, "POST", "/api/discover", {})
+    assert_setup_required(status, body)
+    assert ask(web, B, "GET", "/api/discover")[2] == {"state": "idle"}  # nothing started
+    assert provider.bridge.sent("run") == [] and provider.bridge.sent("web_run") == []
+
+
+def test_discover_stops_on_the_setup_error_before_any_provider():
+    class NoAI:
+        def run(self, prompt, web=False, task=None):
+            raise llm.AISetupRequired()
+
+    hit = {"title": "Data Engineer", "company": "Zeta Labs",
+           "url": "https://www.indeed.com/viewjob?jk=z1"}  # fmt: skip
+    with pytest.raises(llm.AISetupRequired):
+        discovery.discover(
+            adapters=[discovery.FixtureAdapter("indeed", [hit])],
+            fetch_boards=False,
+            fetch_page=lambda url: "",
+            ai=NoAI(),
+        )
+
+
+# --- the host's AI, only when the owner opts in ---
+
+
+def test_the_owner_opting_in_lends_the_hosts_ai_to_apply_runs(provider, host_ai_env, monkeypatch):
+    monkeypatch.setenv(llm.HOST_AI_VAR, "1")
+    monkeypatch.setenv("AUTH_PROVIDER", "cloudflare")
+    seen = []
+    monkeypatch.setattr(ui, "serve", lambda app, port, host="127.0.0.1": seen.append(
+        FakeServer(app, port, host)) or seen[-1])  # fmt: skip
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: None)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    assert seen[0].app.workspace_for(B).ai is True  # the owner, opted in
+    assert seen[0].app.workspace_for(A).ai is False  # not who the policy allows
+
+
+def test_discovery_resolves_a_hit_only_with_the_ai_step():
+    class BoardAI:
+        def __init__(self):
+            self.tasks = []
+
+        def run(self, prompt, web=False, task=None):
+            self.tasks.append((task, web))
+            return json.dumps(BOARD)
+
+    hit = {"title": "Data Engineer", "company": "Zeta Labs",
+           "url": "https://www.indeed.com/viewjob?jk=z1",
+           "careers_url": "https://careers.northwind-hq.com/openings/42"}  # fmt: skip
+
+    def run(ai):
+        return discovery.discover(
+            adapters=[discovery.FixtureAdapter("indeed", [hit])],
+            fetch_boards=False,
+            fetch_page=lambda url: "",
+            ai=ai,
+        )
+
+    assert run(None).discovered == []  # no AI: the hit stays unresolved, and nothing is asked
+    ai = BoardAI()
+    found = run(ai)
+    assert [d.canonical_url for d in found.discovered] == [hit["careers_url"]]
+    assert ai.tasks == [("find_board", True)]
+    assert found.ai_lookups == [("Zeta Labs", "found its llm board")]
+
+
+# --- the single-user CLI keeps the server's own AI ---
+
+
+def test_the_cli_router_still_runs_on_the_hosts_keys(host_ai_env, monkeypatch):
+    monkeypatch.delenv(llm.OWN_KEY_VAR, raising=False)
+    cli_router = router.backend_for(llm.DEFAULT_LLM)
+    anthropic = [b for b in cli_router.backends if b.adapter == "anthropic"]
+    assert anthropic and all(not b.missing() for b in anthropic)  # ANTHROPIC_API_KEY here
+    assert cli_router.user is None  # bound to no account: the CLI's own ledger and budgets

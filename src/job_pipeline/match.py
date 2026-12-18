@@ -42,8 +42,11 @@ INTERN_RE = re.compile(_INTERN, re.I)
 
 def excluded_level(title: str, level: str = "", within: str = "") -> str | None:
     """Return why a title is out of scope for a search at this level (a LEVELS value; "" is
-    today's early-career search), or None if it's in. Words of within, the survey title the
-    posting matched, never count as a level ("Product Manager" is no manager's job)."""
+    today's early-career search, "any" accepts every level), or None if it's in. Words of
+    within, the survey title the posting matched, never count as a level ("Product Manager" is
+    no manager's job)."""
+    if level == "any":
+        return None
     t = title
     for word in re.findall(r"[A-Za-z0-9]+", within):
         t = re.sub(rf"\b{re.escape(word)}s?\b", " ", t, flags=re.I)
@@ -63,9 +66,20 @@ def _ai_title(t: str, ai_native: bool) -> bool:
     return ai_native and bool(ENG_RE.search(t))
 
 
+_AGENT_RE = re.compile(r"\bagents?\b", re.I)
+
+
+def _ai_role(title: str) -> bool:
+    """Whether a wanted job title asks for AI/ML/FDE work (see _ai_title), where "agent" counts
+    only next to engineering words ("AI Agent Engineer", not "Insurance Agent")."""
+    if _ai_title(_AGENT_RE.sub(" ", title), False):
+        return True
+    return bool(_AGENT_RE.search(title) and ENG_RE.search(title))
+
+
 # --- what the setup survey asks for: its job titles and experience level ---
 
-LEVELS = ("internship", "entry", "mid", "senior", "lead")  # the survey's experience answers
+LEVELS = ("internship", "entry", "mid", "senior", "lead", "any")  # the survey's experience answers
 # The classifier's levels each survey level accepts ("": no survey, today's search).
 ACCEPTED_LEVELS = {
     "": ("entry", "mid"),
@@ -74,13 +88,15 @@ ACCEPTED_LEVELS = {
     "mid": ("mid",),
     "senior": ("senior",),
     "lead": ("lead", "senior"),
+    "any": ("intern", "entry", "mid", "senior", "lead", "unknown"),
 }
 LEVEL_TEXT = {
-    "internship": "an internship or co-op",
-    "entry": "an entry-level role (new grad, 0-2 years)",
+    "internship": "an internship, co-op, or apprenticeship",
+    "entry": "an entry-level role (0-2 years)",
     "mid": "a mid-level role (2-5 years)",
     "senior": "a senior role (5+ years)",
     "lead": "a lead, manager or director role",
+    "any": "a role at any experience level",
 }
 QUERY_LIMIT = 25  # keyword searches a large board gets per company
 _STOP_WORDS = {"a", "an", "and", "of", "the", "for", "in", "to", "with", "at", "on", "or"}
@@ -109,24 +125,70 @@ def is_variant(variant: str, title: str) -> bool:
     return not excluded_level(re.sub(r"\bstaff\b", " ", variant, flags=re.I), within=title)
 
 
+AI_FIELD = "AI / Machine Learning"
+FIELD_TITLES: dict[str, tuple[str, ...]] = {
+    "Software Engineering": ("software engineer", "backend engineer", "frontend engineer"),
+    AI_FIELD: ("machine learning engineer", "ai engineer", "applied scientist"),
+    "Data Science & Analytics": ("data scientist", "data analyst", "data engineer"),
+    "Product Management": ("product manager", "product owner"),
+    "Design (UX / UI)": ("product designer", "ux designer", "ui designer"),
+    "DevOps & Cloud": ("devops engineer", "site reliability engineer", "cloud engineer"),
+    "Cybersecurity": ("security engineer", "security analyst", "penetration tester"),
+    "Hardware & Electrical Engineering": ("hardware engineer", "electrical engineer"),
+    "Mechanical & Aerospace Engineering": ("mechanical engineer", "aerospace engineer"),
+    "Finance & Banking": ("financial analyst", "accountant", "banker"),
+    "Consulting": ("consultant", "associate consultant"),
+    "Marketing": ("marketing manager", "marketing coordinator", "content marketer"),
+    "Sales & Business Development": ("sales representative", "account executive"),
+    "Healthcare": ("nurse", "medical assistant", "physical therapist"),
+    "Biotech & Life Sciences": ("research scientist", "lab technician"),
+    "Defense & Government": ("program analyst", "intelligence analyst"),
+    "Operations & Supply Chain": ("operations manager", "supply chain analyst"),
+    "Education": ("teacher", "instructor", "teaching assistant"),
+    "Research": ("research assistant", "researcher"),
+    "Creative, Arts & Media": ("graphic designer", "illustrator", "photographer", "video editor"),
+    "Skilled Trades & Construction": (
+        "carpenter",
+        "electrician",
+        "plumber",
+        "hvac technician",
+        "welder",
+        "construction superintendent",
+        "maintenance technician",
+    ),
+    "Manufacturing & Production": ("machinist", "quality inspector", "production supervisor"),
+    "Transportation & Logistics": ("driver", "logistics coordinator", "dispatcher"),
+    "Hospitality & Culinary": ("chef", "cook", "server"),
+    "Legal & Compliance": ("paralegal", "compliance analyst", "attorney"),
+    "Nonprofit & Social Services": ("case manager", "program coordinator", "social worker"),
+}
+
+
 @dataclass(frozen=True)
 class Target:
     """The roles a person's setup survey asks for: job titles in their order, a LEVELS value
-    ("" when unanswered: today's entry and mid level), and the other ways each title is
-    written (variants: (title, (variant, ...)) pairs an AI drafted, none until then)."""
+    ("" when unanswered: any experience level), and the other ways each title is
+    written (variants: (title, (variant, ...)) pairs an AI drafted, none until then). With no
+    titles at all it is today's AI/ML search at that level."""
 
     titles: tuple[str, ...]
     level: str = ""
     variants: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    ai_fields: bool | None = None  # set when titles came from survey fields: AI field chosen
 
     @property
     def ai(self) -> bool:
-        """Whether any title is an AI/ML/FDE role, which keeps today's broader AI screen."""
-        return any(_ai_title(t, False) for t in self.titles)
+        """Whether the search keeps today's broader AI screen: no titles (today's AI/ML search,
+        here at this target's level), or any title an AI/ML/FDE role. An "agent" outside
+        engineering (an insurance, travel or real-estate agent) is no AI role. Titles that
+        came from survey fields keep it only when an AI/ML field was chosen."""
+        if self.ai_fields is not None:
+            return self.ai_fields
+        return not self.titles or any(_ai_role(t) for t in self.titles)
 
     @property
     def accepted_levels(self) -> tuple[str, ...]:
-        return ACCEPTED_LEVELS.get(self.level, ACCEPTED_LEVELS[""])
+        return ACCEPTED_LEVELS.get(self.level or "any", ACCEPTED_LEVELS["any"])
 
     def _variants(self, title: str) -> tuple[str, ...]:
         return next((vs for t, vs in self.variants if t.lower() == title.lower()), ())
@@ -157,17 +219,19 @@ class Target:
 
     def screen(self, title: str, ai_native: bool = False) -> bool:
         """The title prefilter for this target (see prefilter)."""
+        level = self.level or "any"
         hit = self.matched(title)
         if hit:
-            return not excluded_level(title, self.level, hit[1])
-        return self.ai and _ai_title(title, ai_native) and not excluded_level(title, self.level)
+            return not excluded_level(title, level, hit[1])
+        return self.ai and _ai_title(title, ai_native) and not excluded_level(title, level)
 
     def rule_match(self, title: str) -> tuple[str, str] | None:
         """(category, level) from the title alone, when no LLM classifies: the survey title it
         matches (or today's AI category for an AI target), None when it isn't one or isn't at
         an internship level the survey asks for."""
+        level = self.level or "any"
         intern = bool(INTERN_RE.search(title))
-        if (self.level == "internship") != intern:
+        if level != "any" and (level == "internship") != intern:
             return None
         category = self.title_match(title) or (rule_category(title) if self.ai else None)
         return (category, "intern" if intern else "unknown") if category else None
@@ -183,6 +247,27 @@ class Target:
         for q in [*self.titles, *(broad if self.ai else []), *rounds]:
             out.setdefault(q.strip().lower(), q.strip())
         return [q for k, q in out.items() if k][:QUERY_LIMIT]
+
+
+def target_for_prefs(prefs: object) -> Target | None:
+    """The roles prefs.yaml asks for (its titles, most wanted first, and experience_level, as
+    `prefs from-survey` writes them for any occupation), or None when it names neither (the
+    scan then keeps today's AI/ML search at entry and mid level). Takes any object with those
+    attributes, such as a prefs.Prefs. Titles with no experience_level impose no level
+    restriction ("any"); an experience_level with no titles is today's AI/ML search at that
+    level (a Target with no titles)."""
+    titles = tuple(t for t in getattr(prefs, "titles", ()) or () if isinstance(t, str) and t)
+    wanted = getattr(prefs, "experience_level", "") or ""
+    if not titles:
+        fields = [f.strip() for f in getattr(prefs, "fields", ()) or () if isinstance(f, str)]
+        fields = [f for f in fields if f]
+        if fields:
+            # a field outside the built-in list (free text) is its own title keyword
+            keywords = tuple(dict.fromkeys(k for f in fields for k in FIELD_TITLES.get(f, (f,))))
+            ai = any(f == AI_FIELD or (f not in FIELD_TITLES and _ai_role(f)) for f in fields)
+            return Target(keywords, wanted if wanted in LEVELS else "any", ai_fields=ai)
+        return Target((), wanted) if wanted in LEVELS else None
+    return Target(titles, wanted if wanted in LEVELS else "any")
 
 
 def prefilter(job: Job, ai_native: bool = False, target: Target | None = None) -> bool:

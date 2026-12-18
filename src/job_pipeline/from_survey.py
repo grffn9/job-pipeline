@@ -24,10 +24,17 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import applicant
-from .onboarding import Onboarding, prefs_for_answers, unused_priorities
+from .onboarding import (
+    Onboarding,
+    credentials,
+    prefs_for_answers,
+    skills_answered,
+    unused_priorities,
+)
 from .prefs import WORKPLACES, Prefs, parse_prefs, read_mapping, write_keys
 
-PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "titles", "company_types",
+PREFS_KEYS = ("home", "commute", "hybrid_only", "rank", "titles", "fields",
+              "experience_level", "skills", "certifications", "company_types",
               "employer_types", "filters.workplace", "mission")  # fmt: skip
 _YES_NO_KEYS = ("work_authorization.", "relocate")  # yes/no answers, by dotted key or prefix
 
@@ -101,6 +108,10 @@ def _prefs_form(p: Prefs) -> dict:
         "hybrid_only": sorted(p.hybrid_only),
         "rank": list(p.rank),
         "titles": list(p.titles),
+        "fields": list(p.fields),
+        "experience_level": p.experience_level,
+        "skills": list(p.skills),
+        "certifications": list(p.certifications),
         "company_types": list(p.company_types),
         "employer_types": dict(p.employer_types),
         "filters.workplace": [w for w in WORKPLACES if w in p.workplace],
@@ -172,6 +183,22 @@ def applicant_values(answers: dict) -> dict[str, object]:
     moving = answers.get("location") if isinstance(answers.get("location"), dict) else {}
     if isinstance(moving.get("relocate"), bool):
         out["relocate"] = moving["relocate"]
+    if isinstance(answers.get("experience"), str) and answers["experience"].strip():
+        out["experience_level"] = answers["experience"].strip()
+    if "education" in answers:
+        out["certifications"] = credentials(answers)
+    exps = answers.get("experiences") if isinstance(answers.get("experiences"), list) else []
+    if "experiences" in answers:
+        out["work_history"] = [
+            {
+                "title": str(e.get("title") or "").strip(),
+                "description": str(e.get("description") or "").strip(),
+            }
+            for e in exps
+            if isinstance(e, dict) and (e.get("title") or e.get("description"))
+        ]
+    if skills_answered(answers) or "experiences" in answers:
+        out["skills"] = skills_answered(answers)
     return out
 
 
@@ -243,7 +270,7 @@ def sync(
         person: list[Change] = []
         for key, new in applicant_values(answers).items():
             old = _get(raw, key)
-            if old == new:
+            if old == new or (not _stated(old) and not _stated(new)):
                 continue
             stated = _stated(old)
             person.append(Change(applicant_path, key, old if stated else None, new,

@@ -12,7 +12,7 @@ one SQLite file, `users.db` in the profiles folder, holding only what signing in
 - failures: failed sign-ins per email, so a guesser waits after MAX_FAILURES.
 
 Nothing secret is stored in the clear: a stolen file gives no session, code or password.
-Making an account needs an invite code for that email unless sign-up is open; the owner
+Making an account needs an invite code for that email; the owner
 (OWNER_EMAIL) makes their own account with the setup code the server prints at start, or,
 running locally, without one. The owner alone sees the others and invites, resets, turns off
 and removes them; removing a sign-in leaves the account's files, which `remove-account` deletes.
@@ -57,7 +57,7 @@ BAD_RESET = (
 
 
 PROVIDER_VAR = "AUTH_PROVIDER"  # app: accounts of the server's own; cloudflare: Cloudflare Access
-SIGN_UP_VAR = "SIGN_UP"  # invite (default): an invite code from the owner; open: anyone
+SIGN_UP_VAR = "SIGN_UP"  # invite is the only supported setting
 APP, CLOUDFLARE = "app", "cloudflare"
 
 
@@ -76,13 +76,12 @@ def provider(environ: Mapping[str, str] | None = None) -> str:
 
 
 def open_sign_up(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether anyone may make an account (SIGN_UP=open) rather than only those the owner
-    invites (invite, the default). RuntimeError for another value."""
+    """Reject obsolete settings that would allow registration without an invite."""
     env = os.environ if environ is None else environ
     value = (env.get(SIGN_UP_VAR) or "invite").strip().lower()
-    if value not in ("invite", "open"):
-        raise RuntimeError(f"{SIGN_UP_VAR} must be invite or open, not {value!r}")
-    return value == "open"
+    if value != "invite":
+        raise RuntimeError(f"{SIGN_UP_VAR} must be invite, not {value!r}")
+    return False
 
 
 class SignInError(ValueError):
@@ -185,7 +184,9 @@ class UserStore:
     ):
         self.path = Path(path)
         self.owner = owner.strip().lower()
-        self.open_sign_up = open_sign_up
+        if open_sign_up:
+            raise ValueError("Registration requires an invite code")
+        self.open_sign_up = False
         self.now = now
         self._lock = threading.Lock()
         self._dummy = hash_password(secrets.token_urlsafe(16))  # an unknown email's check
@@ -307,10 +308,10 @@ class UserStore:
         return True
 
     def sign_up(self, email, name, password, code=None, owner_without_code: bool = False) -> dict:
-        """Make an account: {email, name, owner}. It needs email's invite code unless sign-up
-        is open, or it is the owner's own and owner_without_code (running locally)."""
+        """Make an account: {email, name, owner}. It needs email's invite code unless this
+        is the owner's account and owner_without_code is set (running locally)."""
         email, name, password = normal_email(email), _name(name), _password(password)
-        free = self.open_sign_up or (owner_without_code and email == self.owner)
+        free = owner_without_code and email == self.owner
         hashed = hash_password(password)
 
         def make(db):
@@ -412,8 +413,8 @@ class UserStore:
     # --- the owner's view of everyone ---
 
     def listing(self) -> dict:
-        """Every account (the owner first, then oldest first), the invites not yet used, and
-        whether sign-up is open, for the owner's Users page."""
+        """Every account (the owner first, then oldest first) and unused invites for the
+        owner's People page."""
 
         def read(db):
             rows = db.execute("SELECT * FROM users ORDER BY created, email").fetchall()

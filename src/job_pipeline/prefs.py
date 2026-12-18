@@ -14,6 +14,8 @@ from pathlib import Path
 
 import yaml
 
+from .match import LEVELS
+
 
 @dataclass(frozen=True)
 class Prefs:
@@ -41,6 +43,13 @@ class Prefs:
     mission: str = ""
     # Job titles wanted, most wanted first: the title rank key ranks jobs by the first they fit.
     titles: tuple[str, ...] = ()
+    # Fields or industries wanted, in order.
+    fields: tuple[str, ...] = ()
+    # Experience level wanted (a LEVELS value, or "" for default).
+    experience_level: str = ""
+    # Skills and trade licenses / certifications listed in the profile.
+    skills: tuple[str, ...] = ()
+    certifications: tuple[str, ...] = ()
     # Kinds of company wanted (COMPANY_TYPES), most wanted first: the size rank key ranks jobs
     # by where their employer's kind sits here. A kind left out is not wanted.
     company_types: tuple[str, ...] = ()
@@ -119,6 +128,10 @@ _TOP_KEYS = (
     "filters",
     "rank",
     "titles",
+    "fields",
+    "experience_level",
+    "skills",
+    "certifications",
     "company_types",
     "employer_types",
     "comp_band",
@@ -252,19 +265,41 @@ def _commute(value: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
     return tuple(tiers)
 
 
+def _text_list(value: object, what: str) -> tuple[str, ...]:
+    """A list of non-empty strings, trimmed, each kept once (any case)."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise PrefsError(f"{what} must be a list of text items")
+    out: dict[str, str] = {}
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PrefsError(f"{what}: each must be non-empty text, not {item!r}")
+        text = " ".join(item.split())
+        out.setdefault(text.lower(), text)
+    return tuple(out.values())
+
+
 def _titles(value: object) -> tuple[str, ...]:
     """Job titles, most wanted first: each trimmed, a repeat (any case) kept once."""
     if value is None:
         return ()
     if not isinstance(value, list):
         raise PrefsError("titles must be a list of job titles, the one you want most first")
-    out: dict[str, str] = {}
-    for item in value:
-        if not isinstance(item, str) or not item.strip():
-            raise PrefsError(f"titles: each must be a job title, not {item!r}")
-        title = " ".join(item.split())
-        out.setdefault(title.lower(), title)
-    return tuple(out.values())
+    return _text_list(value, "titles")
+
+
+def _experience_level(value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise PrefsError(f"experience_level must be text, not {value!r}")
+    level = value.strip().lower()
+    if level and level not in LEVELS:
+        raise PrefsError(
+            f"experience_level: unknown level '{value}'; use one of {', '.join(LEVELS)}"
+        )
+    return level
 
 
 def _company_types(value: object) -> tuple[str, ...]:
@@ -402,6 +437,10 @@ def parse_prefs(data: dict | None) -> Prefs:
         workplace=_workplaces(filters.get("workplace"), "filters.workplace"),
         rank=d.rank if data.get("rank") is None else _rank(data["rank"]),
         titles=_titles(data.get("titles")),
+        fields=_text_list(data.get("fields"), "fields"),
+        experience_level=_experience_level(data.get("experience_level")),
+        skills=_text_list(data.get("skills"), "skills"),
+        certifications=_text_list(data.get("certifications"), "certifications"),
         company_types=_company_types(data.get("company_types")),
         employer_types=_employer_types(data.get("employer_types")),
         comp_band=comp_band,

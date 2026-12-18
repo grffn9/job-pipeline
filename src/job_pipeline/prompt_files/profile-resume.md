@@ -18,6 +18,8 @@ Application name: {{name}} (if blank, use the company and a short role name join
 
 Infer the field the role is in from the posting, bring that field's hiring conventions and vocabulary to the work, and say which field you assumed in your reply. Don't assume anything about the applicant's background or career stage beyond what the sources say. Follow US resume conventions: US Letter paper, and no photo or personal details such as age or marital status.
 
+**Field conventions.** A "Field conventions" section in the run note, when there is one, gives the applicant's field and survey answers (portfolio, exhibitions, licenses, certifications, apprenticeships) and decides three things that override this prompt's defaults: whether to write a CV or a resume (academic, research and international CVs run multi-page, so skip the one-page fitting), the page limit, and the section order. Creative fields lead with the portfolio and exhibitions; trades fields lead with licenses, certifications and apprenticeships. Use the headings it lists, in its order, and leave out a section the sources give nothing for. This changes section order and headings only, not the template's styling. With no such section, follow the field's usual hiring conventions as above.
+
 ## Inputs
 
 - `job_description.md` in the current folder: the posting.
@@ -78,6 +80,8 @@ Use Python with `python-docx`, run as `uv run --no-project --with python-docx py
 - **Margins** range from 0.5" to 1". Keep left equal to right and top equal to bottom. Whenever you change the side margins, move the tab stops with them, keeping each one's distance from the margin as the template has it: a tab stop beyond the margin pushes dates and headers onto a second line.
 
 ## Fitting to one page
+
+This applies when the page limit is one page; a CV or other field convention in the run note's "Field conventions" section sets its own limit, which you fit to instead.
 
 The rendered page decides, not an estimate. job-pipeline renders the saved .docx to PDF and counts its pages after you finish, and if it runs over it runs you again with the page count. To fit it, fix it in this order, stopping once it fits: tighten the wording of wrapped lines, narrow the margins (not below 0.5"), cut the weakest bullet (keeping at least 2 for recent, relevant entries), drop the least relevant experience. Fill the page without padding: a page with a lot of empty space at the bottom has room for the strongest bullet or experience you left out.
 

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
+
 from ..http import FetchError, get_json, html_to_text
 from ..models import Job
-from . import Source
+from . import SLUG_RE, Source
 
 API = "https://api.smartrecruiters.com/v1/companies/{company}/postings"
 MAX_PER_QUERY = 300
@@ -47,4 +49,30 @@ def describe(job: Job, params: dict) -> str:
     return "\n".join(html_to_text((s or {}).get("text", "")) for s in sections.values())
 
 
-SOURCE = Source("smartrecruiters", fetch, ("company",), describe=describe, searchable=True)
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """SmartRecruiters company params from a board or posting URL."""
+    if host == "jobs.smartrecruiters.com" and path and SLUG_RE.fullmatch(path[0]):
+        return {"company": path[0]}
+    return None
+
+
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """SmartRecruiters params and job id from a hosted posting URL."""
+    if host != "jobs.smartrecruiters.com" or len(path) != 2:
+        return None
+    company, pid = path[0], path[1]
+    if not SLUG_RE.fullmatch(company) or not re.fullmatch(r"[0-9]+(?:-[A-Za-z0-9._-]+)?", pid):
+        return None
+    raw_id = pid.split("-", 1)[0] if "-" in pid and pid.split("-", 1)[0].isdigit() else pid
+    return {"company": company}, f"sr:{company}:{raw_id}"
+
+
+SOURCE = Source(
+    "smartrecruiters",
+    fetch,
+    ("company",),
+    describe=describe,
+    searchable=True,
+    link=link,
+    board_link=board_link,
+)

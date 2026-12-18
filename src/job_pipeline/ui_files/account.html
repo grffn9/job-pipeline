@@ -22,6 +22,26 @@
       <button type="button" id="sign-out">Sign out</button>
     </section>
 
+    <section class="account-section ai-key" id="ai-key" aria-labelledby="ai-key-title" hidden>
+      <h2 id="ai-key-title">Your AI</h2>
+      <p class="muted" id="ai-key-status"></p>
+      <p class="auth-error" id="ai-key-error" role="alert" hidden></p>
+      <p class="muted" id="ai-key-notice" role="status" hidden></p>
+      <ul class="ai-providers" id="ai-providers" aria-label="AI providers"
+          aria-describedby="ai-key-status"></ul>
+      <form class="ai-key-form" id="ai-cap-form" hidden>
+        <label for="ai-cap-input" class="ai-key-label">Monthly spending cap, per provider</label>
+        <p class="muted small ai-cap-status" id="ai-cap-status"></p>
+        <span class="ai-cap-amount">$
+          <input type="number" id="ai-cap-input" min="0.01" max="100000" step="0.01"
+                 inputmode="decimal" aria-label="Monthly cap in US dollars">
+        </span>
+        <label class="ai-cap-none"><input type="checkbox" id="ai-cap-none"> No cap</label>
+        <button type="submit" id="ai-cap-save">Save cap</button>
+      </form>
+      <p class="auth-error" id="ai-cap-error" role="alert" hidden></p>
+    </section>
+
     <section class="account-section" aria-labelledby="password-title">
       <h2 id="password-title">Change your password</h2>
       <p class="muted small">Your other browsers are signed out when you change it.</p>

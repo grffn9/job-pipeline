@@ -9,12 +9,13 @@ from job_pipeline.prompts import Argument, PromptError, find, load, render
 
 BUNDLED = (
     "cover-letter",
+    "interview-prep",
     "profile-cover-letter",
     "profile-resume",
     "resume-bullets",
     "tailor-resume",
 )
-USED_ONLY = ("resume-bullets",)  # only ever run inside another prompt
+USED_ONLY = ("resume-bullets", "interview-prep")  # not run by apply
 # Your prompt library, read before the autouse fixtures clear the variables: set it to check the
 # bundled prompts against it (`JOB_PIPELINE_PROMPTS_DIR=... uv run pytest tests/test_prompts.py`).
 LIBRARY = prompts.prompts_dir(Path(__file__).resolve().parents[1], os.environ)

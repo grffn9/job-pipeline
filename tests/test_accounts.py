@@ -519,6 +519,37 @@ def test_removing_one_provider_keeps_the_others_and_removing_all_deletes_the_fil
     assert not (tmp_path / "acct" / accounts.CREDENTIAL_FILE).exists()
 
 
+def test_removing_the_default_provider_leaves_other_credentials_with_no_active_one(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(API_KEY, "anthropic")
+    cred.save(OPENAI_KEY, "openai")
+    assert cred.active_provider() == "anthropic"
+
+    cred.remove("anthropic")
+    reopened = credential(tmp_path)
+    assert reopened.providers() == ["openai"]
+    assert reopened.active_provider() is None
+    assert reopened.key("openai") == OPENAI_KEY
+    assert reopened.set_preferred("openai") == "openai"
+    assert credential(tmp_path).active_provider() == "openai"
+
+
+def test_switching_migrates_the_old_selection_into_the_encrypted_credentials(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(API_KEY, "anthropic")
+    cred.save(OPENAI_KEY, "openai")
+    old = cred.path.with_name(accounts.LEGACY_PREFERRED_FILE)
+    old.write_text('{"provider": "openai"}', encoding="utf-8")
+    assert cred.active_provider() == "openai"
+
+    cred.set_preferred("anthropic")
+    assert not old.exists()
+    assert b"anthropic" not in cred.path.read_bytes()
+    assert credential(tmp_path).preferred_provider() == "anthropic"
+    cred.remove("openai")
+    assert cred.active_provider() == "anthropic"
+
+
 @pytest.mark.parametrize(
     "provider, key, named",
     [("openai", API_KEY, "Anthropic"), ("anthropic", OPENROUTER_KEY, "OpenRouter"),
@@ -776,6 +807,27 @@ def test_an_expiring_github_token_is_refreshed_before_a_run(tmp_path, monkeypatc
     url, body = github.sent[-1]
     assert body["grant_type"] == "refresh_token" and body["client_secret"] == "the-secret"
     assert body["refresh_token"] == first["refresh_token"]
+
+
+def test_a_refresh_in_progress_does_not_restore_a_removed_copilot_credential(tmp_path, monkeypatch):
+    first = {"access_token": GITHUB_TOKEN, "refresh_token": "ghr_" + "r" * 60, "expires_in": 3600}
+    fresh = {"access_token": "gho_" + "s" * 36, "expires_in": 3600}
+    github = GitHub(first, fresh)
+    cred = copilot_credential(tmp_path, accounts.GitHubApp("Iv1.clientid", "the-secret"))
+
+    def exchange(request, timeout=None):
+        if request.data and b"grant_type=refresh_token" in request.data:
+            cred.remove("copilot")
+        return github(request, timeout)
+
+    monkeypatch.setattr(accounts, "urlopen", exchange)
+    cred.start_device("copilot")
+    cred.poll_device()
+    later = accounts.time.time() + 3600
+    monkeypatch.setattr(accounts.time, "time", lambda: later)
+    cred.logins()
+    assert cred.providers() == []
+    assert not cred.saved()
 
 
 class SignedIn:

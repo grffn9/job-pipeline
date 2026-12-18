@@ -1010,6 +1010,86 @@ def test_from_survey_without_answers_says_so(tmp_path, capsys):
     assert not (tmp_path / "prefs.yaml").exists()
 
 
+UNIVERSAL_PERSONAS = {
+    "trades": {
+        "personal": {"name": "Sam Spark", "email": "sam@example.com", "city": "Austin",
+                     "state": "TX"},
+        "education": {"licenses": "Journeyman Electrician #4821, OSHA-30"},
+        "fields": ["Skilled Trades & Construction"],
+        "titles": ["Journeyman Electrician", "HVAC Technician"],
+        "experiences": [{"title": "Apprentice Electrician",
+                         "description": "5-year IBEW apprenticeship.",
+                         "skills": ["Conduit bending", "NEC code"]}],
+        "experience": "senior",
+    },
+    "artist": {
+        "personal": {"name": "Maya Painter", "email": "maya@example.com", "city": "Austin",
+                     "state": "TX"},
+        "fields": ["Fine Arts & Illustration"],
+        "titles": ["Muralist"],
+        "links": {"portfolio": "https://maya.art", "exhibitions": "https://gallery.example/maya"},
+        "experience": "any",
+    },
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("persona", sorted(UNIVERSAL_PERSONAS))
+def test_from_survey_syncs_a_minimal_survey_for_any_occupation(tmp_path, capsys, persona):
+    store = onboarding.Onboarding(tmp_path / "onboarding")
+    for step, value in UNIVERSAL_PERSONAS[persona].items():
+        store.answer(step, value)
+    assert from_survey(tmp_path) == 0
+    answers = UNIVERSAL_PERSONAS[persona]
+    p = load_prefs(tmp_path / "prefs.yaml")
+    assert p.titles == tuple(answers["titles"])
+    assert p.fields == tuple(answers["fields"])
+    assert p.experience_level == answers["experience"]
+    person = (tmp_path / "applicant.yaml").read_text("utf-8")
+    assert f"experience_level: {answers['experience']}" in person
+    if persona == "trades":
+        assert p.certifications == ("Journeyman Electrician #4821", "OSHA-30")
+        assert p.skills == ("Conduit bending", "NEC code")
+    else:
+        assert "exhibitions: https://gallery.example/maya" in person
+    assert "error" not in capsys.readouterr().out
+
+
+def test_scan_without_a_survey_looks_for_the_titles_and_level_in_prefs(project, scanner):
+    path = project / "trades-prefs.yaml"
+    path.write_text(
+        "titles: [Journeyman Electrician, HVAC Technician]\nexperience_level: senior\n",
+        encoding="utf-8",
+    )
+    assert run(project, "scan", "--dry-run", "--prefs", str(path)) == 0
+    want = Target(("Journeyman Electrician", "HVAC Technician"), "senior")
+    assert scanner.targets == [want] * 2
+    assert not want.ai  # no AI/ML screen for a trades search
+    scanner.targets.clear()
+    survey = project / "profile" / "onboarding"
+    store = onboarding.Onboarding(survey)
+    store.answer("titles", ["Financial Analyst"])
+    store.answer("experience", "mid")
+    assert run(project, "scan", "--dry-run", "--prefs", str(path), "--survey", str(survey)) == 0
+    assert scanner.targets == [Target(("Financial Analyst",), "mid")] * 2  # the survey wins
+
+
+def test_scan_with_only_a_level_in_prefs_keeps_the_ai_search_at_that_level(
+    project, scanner, capsys
+):
+    path = project / "level-prefs.yaml"
+    path.write_text("experience_level: senior\n", encoding="utf-8")
+    assert run(project, "scan", "--dry-run", "--prefs", str(path)) == 0
+    want = Target((), "senior")
+    assert scanner.targets == [want] * 2
+    assert want.ai and want.accepted_levels == ("senior",)
+    assert {p.titles for p in scanner.prefs} == {()}  # nothing to rank by
+    assert "Forward-deployed roles:" in capsys.readouterr().out
+    scanner.targets.clear()
+    path.write_text("titles: []\n", encoding="utf-8")  # neither: today's search
+    assert run(project, "scan", "--dry-run", "--prefs", str(path)) == 0
+    assert scanner.targets == [None] * 2
+
+
 def test_report_lists_a_clearance_filtered_match_once(tmp_path):
     fde = Job("Acme", "Forward Deployed Engineer", "https://acme/1", category="FDE")
     other = Job("Acme", "ML Engineer, Tools", "https://acme/2", reason="not entry level")
@@ -3078,7 +3158,7 @@ def test_check_prompts_passes_when_every_copy_matches(library, monkeypatch, caps
     assert cli.main(["check-prompts"]) == 0
     out = capsys.readouterr().out
     assert "  same            profile-resume" in out
-    assert f"5 bundled prompts against {library}: 5 the same, 0 out of step" in out
+    assert f"6 bundled prompts against {library}: 6 the same, 0 out of step" in out
 
 
 def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
@@ -3088,7 +3168,7 @@ def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "  differs         resume-bullets: " in out and str(edited) in out
     assert "+One more rule." not in out  # the diff only on request
-    assert "4 the same, 1 out of step" in out
+    assert "5 the same, 1 out of step" in out
     assert cli.main(["check-prompts", "--prompts-dir", str(library), "--diff"]) == 1
     assert "+One more rule." in capsys.readouterr().out
     assert cli.main(["check-prompts", "--prompts-dir", str(tmp_path / "nope")]) == 2

@@ -219,6 +219,15 @@ def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict,
     return {"org": org}, f"ashby:{org}:{posting_id}"
 
 
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """The Ashby org params from a hosted board or posting URL."""
+    if host != "jobs.ashbyhq.com" or not path or not _ORG_RE.fullmatch(path[0]):
+        return None
+    if len(path) == 1 or (len(path) >= 2 and UUID_RE.fullmatch(path[1].lower())):
+        return {"org": quote(path[0], safe="")}
+    return None
+
+
 def apply_page(params: dict, job_id: str) -> str:
     return f"https://jobs.ashbyhq.com/{params['org']}/{job_id.rsplit(':', 1)[-1]}/application"
 
@@ -230,6 +239,7 @@ SOURCE = Source(
     details=details,
     form=form,
     link=link,
+    board_link=board_link,
     apply_page=apply_page,
     read_one=read_one,
 )

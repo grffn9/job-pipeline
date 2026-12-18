@@ -16,13 +16,14 @@ from pathlib import Path
 import yaml
 
 # The links a form may ask for, by the profile's key.
-LINKS = ("linkedin", "github", "website", "portfolio", "twitter")
+LINKS = ("linkedin", "github", "website", "portfolio", "twitter", "exhibitions")
 # Work-authorization answers, by the profile's key: "authorized" to work in the job's country,
 # and whether the person will need visa "sponsorship" now or later.
 ANSWERS = ("authorized", "sponsorship")
 _REQUIRED = ("first_name", "last_name", "email")
-_TEXT = (*_REQUIRED, "preferred_name", "phone", "location", "current_company")
-_KEYS = (*_TEXT, "links", "work_authorization", "relocate")
+_TEXT = (*_REQUIRED, "preferred_name", "phone", "location", "current_company", "experience_level")
+_LISTS = ("skills", "certifications", "licenses")
+_KEYS = (*_TEXT, *_LISTS, "work_history", "links", "work_authorization", "relocate")
 _YES_NO = {"yes": True, "no": False}
 
 
@@ -39,6 +40,11 @@ class Applicant:
     preferred_name: str = ""
     location: str = ""  # where they live now, as they'd type it: "Burlington, VT"
     current_company: str = ""
+    experience_level: str = ""
+    skills: tuple[str, ...] = ()
+    certifications: tuple[str, ...] = ()
+    licenses: tuple[str, ...] = ()
+    work_history: tuple[dict[str, str], ...] = ()
     links: dict[str, str] = field(default_factory=dict)  # by LINKS key
     authorized: bool | None = None  # None: not stated, so never filled
     sponsorship: bool | None = None
@@ -77,6 +83,45 @@ def _mapping(value: object, key: str, where: str, allowed: tuple[str, ...]) -> d
                 f"{where}: unknown key '{k}' under {key} (one of {', '.join(allowed)})"
             )
     return value
+
+
+def _string_list(value: object, key: str, where: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",")]
+        return tuple(dict.fromkeys(p for p in items if p))
+    if not isinstance(value, list):
+        raise ApplicantError(f"{where}: {key} must be a list of text items")
+    out: dict[str, str] = {}
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, str | int):
+            raise ApplicantError(f"{where}: {key} entries must be text")
+        text = " ".join(str(item).split())
+        if text:
+            out.setdefault(text.lower(), text)
+    return tuple(out.values())
+
+
+def _work_history(value: object, where: str) -> tuple[dict[str, str], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ApplicantError(f"{where}: work_history must be a list of entries")
+    out: list[dict[str, str]] = []
+    for item in value:
+        if isinstance(item, str):
+            title = " ".join(item.split())
+            if title:
+                out.append({"title": title, "description": ""})
+        elif isinstance(item, dict):
+            title = _text(item, "title", f"{where}: work_history")
+            desc = _text(item, "description", f"{where}: work_history")
+            if title or desc:
+                out.append({"title": title, "description": desc})
+        else:
+            raise ApplicantError(f"{where}: work_history entries must be text or mappings")
+    return tuple(out)
 
 
 def _answer(value: object, key: str, where: str) -> bool | None:
@@ -124,8 +169,11 @@ def parse(data: object, where: str) -> Applicant:
         if url:
             links[k] = url
     auth = _mapping(data.get("work_authorization"), "work_authorization", where, ANSWERS)
+    lists = {k: _string_list(data.get(k), k, where) for k in _LISTS}
     return Applicant(
         **text,
+        **lists,
+        work_history=_work_history(data.get("work_history"), where),
         links=links,
         authorized=_answer(auth.get("authorized"), "work_authorization.authorized", where),
         sponsorship=_answer(auth.get("sponsorship"), "work_authorization.sponsorship", where),

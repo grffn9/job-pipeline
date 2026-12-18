@@ -1,34 +1,29 @@
 # Multi-user status
 
-`job-pipeline ui` is multi-user: every Cloudflare Access identity works in its own account
-(`src/job_pipeline/accounts.py`, `ui.Workspace`), with its own job database, prefs, setup survey,
-application packets, resume copy, applicant and browser profile, apply queue, scan, pull and run
-logs. Every account is the same; `job-pipeline import-account` copies a single-user setup's files
-into one, `job-pipeline remove-account` deletes one, `--account EMAIL` points a command (`list`,
-`update`, `scan`, `apply`, ...) at one account's files, `job-pipeline accounts` lists them, and
-Download my data gives an account a zip of its own data. The server's AI login is used only by
-`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set (`*`: everyone); with `JOB_PIPELINE_SECRET_KEY`
-set, every account connects its own AI (its Claude or Copilot plan by their own sign-ins,
-Anthropic, OpenAI or Gemini keys, or OpenRouter by signing in), which its runs and drafts then
-use alone. Packets download in the
-browser; the server opens nothing.
+The page keeps each account's jobs, profile, packets and credentials in its own folder. The
+owner can issue, list and revoke one-use invite codes in **Account → People**. Registration
+requires an unused code for the same email; only the owner running locally can create their
+first account without one. These paths are covered by `tests/test_users.py` and
+`tests/test_ui_sign_in.py`. The deployment procedure is in `docs/DEPLOY.md`.
 
-Remaining limits:
+The server's AI login is used by nobody unless the owner opts in:
+`JOB_PIPELINE_WEB_HOST_AI=1` lends it to `OWNER_EMAIL`, and `AI_ALLOWED_EMAILS` lends it to the
+accounts it lists (`*`: everyone signed in). Each account can instead connect its own supported
+AI with `JOB_PIPELINE_SECRET_KEY` configured. Discovery, interview prep and packet APIs use
+only that account's credentials; `tests/test_byo_ai_routing.py` covers this isolation.
 
-- Every account on the server's AI shares its one claude or copilot login and its plan limits;
-  an account's own AI is an API key, OpenRouter's sign-in, or its Claude or Copilot plan (no
-  ChatGPT, Google or xAI plan sign-in: their providers don't allow it); building packets on it
-  needs a Claude plan, Anthropic, OpenRouter or a Copilot plan, and Claude sign-in needs a POSIX
-  server.
-  `JOB_PIPELINE_MAX_RUNS` (default 1) caps the apply and scan processes running at once across
-  accounts, `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps each account's packets per day (one
-  cap for all, with overrides per account), and every run's start and end is recorded under its
-  account in the usage ledger (`JOB_PIPELINE_AI_LEDGER`), which `job-pipeline usage` reports;
-  the page shows an account only its own limits, never others' usage.
-- `apply --fill` and `--agent-fill` drive a browser on the server and are not offered from the page.
-  The review's Read it in a browser (`read-form`, opt-in with `JOB_PIPELINE_BROWSER_AGENT`) reads a
-  form only, headless, in each account's own browser profile.
-- With the page's own sign-in (`AUTH_PROVIDER=app`), emails are never verified and the server
-  sends no email: invite and reset codes are handed over by the owner, and with `SIGN_UP=open`
-  anyone may create an account under any email that has none yet. Failed sign-ins are limited
-  per email only, not per address, and there is no second factor.
+Remaining limits and why they remain:
+
+- Accounts allowed to use the server's AI share its Claude or Copilot login and plan limits.
+  The owner can instead limit access with `AI_ALLOWED_EMAILS`; invited accounts can connect
+  their own supported AI. A separate login per person cannot be made from a host plan, and
+  the app does not provide unsupported ChatGPT, Google or xAI plan sign-ins. Claude sign-in
+  still needs a POSIX server. `JOB_PIPELINE_MAX_RUNS`, `JOB_PIPELINE_DAILY_APPLY_LIMIT` and
+  the usage ledger cap and record work, but do not divide a host plan into independent plans.
+- `apply --fill` and `--agent-fill` use a browser on the server and remain terminal workflows.
+  The page offers only `read-form`, which reads without submitting in each account's browser
+  profile. Offering interactive server browser control on the page needs a separate design.
+- The app does not verify email ownership or send invite and reset codes by email. The owner
+  hands codes to people directly, as intended for private deployment. Failed sign-ins are
+  limited per email, but there is no per-address limit or second factor. Those controls need
+  separate design and are outside invite-code management.

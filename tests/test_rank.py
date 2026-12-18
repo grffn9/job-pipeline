@@ -850,3 +850,12 @@ def test_fde_key_keeps_the_ai_categories_order_without_survey_titles():
         row("Fde", category="FDE"),
     ]
     assert order(rows, prefs("fde")) == ["Fde", "Ml", "Sim", "Fin"]
+
+
+def test_level_fit_never_overrides_the_users_rank_order():
+    p = prefs("title", "location", titles=("Electrician",), experience_level="senior")
+    local = row("Acme", title="Electrician", locations=["Portsmouth, NH"], id=1)
+    far = row("Acme", title="Electrician", locations=["Austin, TX"], level="senior", id=2)
+    assert [r["id"] for r in rank_rows([far, local], p)] == [1, 2]
+    tied = row("Acme", title="Electrician", locations=["Portsmouth, NH"], level="senior", id=3)
+    assert [r["id"] for r in rank_rows([local, tied], p)] == [3, 1]

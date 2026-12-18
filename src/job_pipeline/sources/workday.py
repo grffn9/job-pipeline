@@ -10,7 +10,7 @@ import re
 from ..http import FetchError, get_json, html_to_text, post_json
 from ..location import _COUNTRY_NAMES, _key
 from ..models import Job
-from . import Source
+from . import SLUG_RE, Source
 
 PAGE = 20
 MAX_PER_QUERY = 200
@@ -97,4 +97,43 @@ def describe(job: Job, params: dict) -> str:
     return html_to_text(info.get("jobDescription", ""))
 
 
-SOURCE = Source("workday", fetch, ("host", "tenant", "site"), describe=describe, searchable=True)
+def _parse_url(host: str, path: list[str]) -> tuple[dict, list[str]] | None:
+    m = re.fullmatch(r"([a-z0-9-]+)\.wd\d+\.myworkdayjobs\.com", host)
+    if not m or not path:
+        return None
+    tenant = m.group(1)
+    rest = path[1:] if re.fullmatch(r"[a-z]{2}(?:-[a-z]{2})?", path[0], re.I) else path
+    if not rest or not SLUG_RE.fullmatch(rest[0]):
+        return None
+    return {"host": host, "tenant": tenant, "site": rest[0]}, rest[1:]
+
+
+def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict | None:
+    """Workday board params from a career site or posting URL."""
+    parsed = _parse_url(host, path)
+    return parsed[0] if parsed else None
+
+
+def link(host: str, path: list[str], query: dict[str, list[str]]) -> tuple[dict, str] | None:
+    """Workday params and job id from a hosted posting URL."""
+    parsed = _parse_url(host, path)
+    if not parsed:
+        return None
+    params, tail = parsed
+    if len(tail) < 2 or tail[0] not in ("job", "details"):
+        return None
+    if any(not SLUG_RE.fullmatch(seg) or ".." in seg for seg in tail[1:]):
+        return None
+    ext_path = "/" + "/".join(tail)
+    return params, f"wd:{params['tenant']}:{ext_path}"
+
+
+SOURCE = Source(
+    "workday",
+    fetch,
+    ("host", "tenant", "site"),
+    describe=describe,
+    searchable=True,
+    link=link,
+    board_link=board_link,
+)

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import accounts, ai_adapters, cli, llm, pages
+from job_pipeline import accounts, ai_adapters, cli, llm, model_backends, pages
 
 
 @pytest.fixture(autouse=True)
@@ -84,6 +84,76 @@ def no_real_ai(monkeypatch):
         "JOB_PIPELINE_AI_LEDGER",
     ):
         monkeypatch.delenv(var, raising=False)
+    # model-backends would reach the real providers from Node, past the fakes above: these tests
+    # run the direct path a server without Node or model-backends takes. Tests of the
+    # model-backends path turn it back on (the model_backends_on fixture).
+    monkeypatch.setenv(model_backends.SWITCH_VAR, "off")
+
+
+@pytest.fixture
+def model_backends_on(monkeypatch):
+    """Route through model-backends, as a server with Node and the package installed does.
+    Skipped where Node or the package isn't installed (`npm ci`)."""
+    monkeypatch.delenv(model_backends.SWITCH_VAR, raising=False)
+    if not model_backends.available():
+        pytest.skip("model-backends isn't installed here: run `npm ci` (Node 24+)")
+
+
+class FakeBridge:
+    """Stands in for the Node bridge (model_backends.call), so a test of the model-backends path
+    needs neither Node nor the package, and no real key. `handlers` maps an action to a function
+    of the request's fields that returns the reply's fields (or raises ModelBackendsError);
+    `calls` is every (action, fields) the app sent. The defaults answer as model-backends does
+    for a key's shape and for a key it accepts."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.handlers: dict = {
+            "validate_key": self._validate_key,
+            "check_key": lambda **kw: {"status": "accepted"},
+            "user_env": self._user_env,
+        }
+
+    @staticmethod
+    def _validate_key(provider, key, **kw):
+        wanted = accounts.provider(provider)
+        if not wanted.pattern.fullmatch(key.strip()):
+            raise model_backends.ModelBackendsError(
+                "wrong_key", f"That isn't {wanted.label} key: make one at {wanted.key_url}"
+            )
+        return {"key": key.strip()}
+
+    @staticmethod
+    def _user_env(openrouterKey="", **kw):
+        out = {}
+        if openrouterKey:
+            out["openrouterClaude"] = {
+                "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+                "ANTHROPIC_AUTH_TOKEN": openrouterKey,
+                "ANTHROPIC_API_KEY": "",
+            }
+        return out
+
+    def __call__(self, action, *, timeout=60.0, env=None, **payload):
+        self.calls.append((action, payload))
+        handler = self.handlers.get(action)
+        if handler is None:
+            raise model_backends.ModelBackendsError("unavailable", f"no fake for {action}")
+        return {"ok": True, **handler(**payload)}
+
+    def sent(self, action):
+        return [payload for name, payload in self.calls if name == action]
+
+
+@pytest.fixture
+def fake_bridge(monkeypatch):
+    """The model-backends path with the Node bridge faked (see FakeBridge): runs anywhere, with
+    no Node and no network. The tests that run the real bridge use model_backends_on."""
+    monkeypatch.delenv(model_backends.SWITCH_VAR, raising=False)
+    bridge = FakeBridge()
+    monkeypatch.setattr(model_backends, "available", lambda: True)
+    monkeypatch.setattr(model_backends, "call", bridge)
+    return bridge
 
 
 @pytest.fixture(autouse=True)

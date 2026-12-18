@@ -1060,18 +1060,26 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
-.scan-summary {
+.scan-summary,
+.discover-status {
   padding: 6px 16px;
   border-bottom: 1px solid var(--line);
 }
 
 .scan-summary p,
-.scan-summary ul {
+.scan-summary ul,
+.discover-status p,
+.discover-status ul {
   margin: 0;
 }
 
-.scan-summary ul {
+.scan-summary ul,
+.discover-status ul {
   padding-left: 1.25em;
+}
+
+.discover-status .failed {
+  color: var(--bad, #b42318);
 }
 
 .companies-grid tr.heads th {
@@ -1171,26 +1179,39 @@ dialog::backdrop {
   background: rgb(0 0 0 / 0.35);
 }
 
-#add-job-form {
+#add-job-form,
+#discover-form {
   display: grid;
   gap: 12px;
   padding: 22px;
 }
 
 #add-job-form h2,
-#add-job-form p {
+#add-job-form p,
+#discover-form h2,
+#discover-form p {
   margin: 0;
 }
 
-#add-job-form label {
+#add-job-form label,
+#discover-form label {
   display: grid;
   gap: 4px;
   font-weight: 600;
 }
 
 #add-job-form input,
-#add-job-form textarea {
+#add-job-form textarea,
+#discover-form input[type="text"],
+#discover-form textarea {
   width: 100%;
+  font-weight: 400;
+}
+
+#discover-form label.toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-weight: 400;
 }
 
@@ -1297,6 +1318,7 @@ dialog::backdrop {
   flex-direction: column;
   gap: 12px;
   height: 100%;
+  overflow: auto;
   padding: 18px 22px;
 }
 
@@ -1367,15 +1389,17 @@ dialog::backdrop {
 }
 
 .review-main {
-  flex: 1;
+  flex: 1 0 18rem;
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
 }
 
 /* The document as a page: its text, one paragraph a line. */
 .review-preview {
+  position: relative;
   overflow: auto;
   padding: 28px 36px;
   border: 1px solid var(--line);
@@ -1494,6 +1518,8 @@ dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-height: 0;
+  overflow: auto; /* a tall side column scrolls, never over the footer's buttons */
 }
 
 .review-file {
@@ -1745,6 +1771,15 @@ dialog::backdrop {
 
 .ai-disconnect {
   margin-left: auto;
+}
+
+.ai-switch,
+.ai-validate {
+  font-size: 12px;
+}
+
+.ai-provider.active {
+  border-color: var(--accent);
 }
 
 .ai-sign-in {
@@ -2642,4 +2677,286 @@ button.link:hover:not(:disabled) {
   .summary-pairs {
     grid-template-columns: 1fr;
   }
+}
+
+/* --- Interview Prep: tracked jobs' stages, interviews and practice questions --- */
+
+.interview-track {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.interview-track select,
+.interview-stage select,
+.interview-form input,
+.interview-form textarea {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 7px;
+}
+
+.interview-track select {
+  max-width: 360px;
+}
+
+.interview-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 16px 24px;
+}
+
+.interview-help {
+  max-width: 760px;
+  margin: 0 0 12px;
+}
+
+.interview-ai-setup,
+.ai-setup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  max-width: 760px;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+
+.interview-ai-setup p,
+.ai-setup p {
+  flex: 1;
+  margin: 0;
+}
+
+.interview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.interview-job {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 12px 16px;
+}
+
+.interview-job-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.interview-job h3 {
+  margin: 0;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.interview-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.interview-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 8px 24px;
+  margin-top: 8px;
+}
+
+.interview-job h4 {
+  margin: 8px 0 6px;
+  font-size: 13px;
+}
+
+.interview-entries {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.interview-upcoming .interview-entries {
+  list-style: none;
+  padding-left: 0;
+}
+
+.interview-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.interview-history .interview-entry {
+  display: list-item;
+}
+
+.interview-history .interview-entry > span {
+  margin-right: 10px;
+}
+
+.interview-when {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.interview-kind,
+.interview-who {
+  color: var(--muted);
+}
+
+.interview-outcome {
+  color: var(--s-interviewing);
+}
+
+.interview-notes {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.interview-entry .edit-upcoming {
+  margin-left: auto;
+}
+
+.interview-add {
+  margin-top: 8px;
+}
+
+.interview-add summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+
+.interview-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px 10px;
+  margin-top: 6px;
+  flex-basis: 100%;
+}
+
+.interview-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.interview-form .f-notes {
+  grid-column: 1 / -1;
+}
+
+.interview-form-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 6px;
+}
+
+.interview-prep {
+  margin-top: 12px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.prep-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.prep-questions {
+  margin: 10px 0 0;
+  padding-left: 20px;
+}
+
+.prep-questions li {
+  margin-bottom: 8px;
+}
+
+.prep-questions p {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+.prep-question {
+  font-weight: 600;
+}
+
+.prep-category {
+  display: inline-block;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--s-new);
+  background: var(--s-new-bg);
+}
+
+.prep-advice h5 {
+  margin: 8px 0 4px;
+  font-size: 13px;
+}
+
+.prep-advice ul {
+  margin: 0;
+  padding-left: 20px;
+}
+
+/* the review's packet preview and approval: plain text, then Approve; the archive stays off until approved */
+.review-packet { flex: none; max-height: 30vh; overflow: auto; display: grid; gap: 8px; }
+.review-packet-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 6rem;
+  overflow: auto;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--border, #ccc);
+  border-radius: 6px;
+  font: inherit;
+}
+.review-actions a.button[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; pointer-events: none; }
+
+.packet-build { flex: none; max-height: 30vh; overflow: auto; }
+.packet-build[open] {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.packet-questions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.packet-questions li {
+  display: flex;
+  gap: 8px;
+}
+
+.packet-questions input {
+  flex: 1;
 }

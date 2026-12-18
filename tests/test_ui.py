@@ -23,6 +23,7 @@ from job_pipeline import (
     apply,
     boards,
     cli,
+    discovery,
     edits,
     llm,
     onboarding,
@@ -1695,9 +1696,12 @@ JOB_ROUTES = [
     ("POST", "/api/order", {"ids": [1]}),
     ("POST", "/api/jobs/remove", {"id": 1}),
     ("POST", "/api/jobs/restore", {"ids": [1]}),
+    ("POST", "/api/jobs/toggle", {"id": 1}),
     ("GET", "/api/jobs/removed", None),
     ("POST", "/api/jobs/unmark", {"id": 1, "fields": ["pay"]}),
     ("POST", "/api/columns", {"order": ["company"], "hidden": []}),
+    ("GET", "/api/discover", None),
+    ("POST", "/api/discover", {}),
     ("POST", "/api/add", {"company": "Manual Co", "title": "Applied AI Engineer"}),
     ("GET", "/api/packet/4/x.docx", None),
     ("POST", "/api/runs/answer", {"run": 1, "ask": 1, "answers": []}),
@@ -1711,9 +1715,11 @@ JOB_ROUTES = [
     ("GET", "/api/companies", None),
     ("POST", "/api/companies/add", {"name": "Globex"}),
     ("POST", "/api/companies/select", {"name": "Fidelity", "selected": False}),
+    ("POST", "/api/companies/toggle", {"name": "Fidelity"}),
     ("POST", "/api/companies/notes", {"name": "Fidelity", "notes": "x"}),
     ("POST", "/api/companies/remove", {"name": "Fidelity"}),
     ("POST", "/api/companies/rescan", {"names": ["Fidelity"]}),
+    ("POST", "/api/companies/refresh", {}),
 ]
 
 
@@ -1743,6 +1749,93 @@ def test_a_job_route_refused_during_setup_changes_nothing(unfinished):
         rows = db.list()
     assert "Applied AI Engineer" not in [r["title"] for r in rows]
     assert next(r for r in rows if r["id"] == unfinished.ids.ml)["status"] == "new"
+
+
+def answer_minimal_survey(site, *, leave_out: str = "") -> None:
+    """Walk the survey through the server as an API client would: every step answered with the
+    least it takes, uploads skipped, and the all-optional fields steps (Links, Relocation, Work
+    authorization) sent with nothing the step knows, so they stay unanswered. leave_out: a step
+    not sent at all."""
+    status, _, view = call(site, "GET", "/api/onboarding")
+    assert status == 200
+    for spec in view["steps"]:
+        sid, kind = spec["id"], spec["kind"]
+        if sid == leave_out:
+            continue
+        options = [o["value"] if isinstance(o, dict) else o for o in spec.get("options") or []]
+        if kind == "file":
+            post(site, "/api/onboarding/skip", {"step": sid})
+            continue
+        value = {
+            "personal": {"name": "Sam Worker", "email": "sam@example.com", "city": "Denver",
+                         "state": "CO"},
+            "experiences": [{"title": "Lead Technician", "description": "HVAC & controls"}],
+        }.get(sid)  # fmt: skip
+        if value is None:
+            value = {
+                "companies": [{"name": "Acme", "selected": True}],
+                "multi": options[:1] or ["General"],
+                "single": (options or ["Any"])[0],
+                "rank": options or ["Pay"],
+                "fields": {"summary": "Ready"},  # not one of the step's fields: refused
+                "text": "No extra notes",
+            }[kind]
+        post(site, "/api/onboarding/answer", {"step": sid, "value": value})
+
+
+def test_a_survey_sent_without_its_optional_steps_opens_company_and_job_management(unfinished):
+    site = unfinished
+    answer_minimal_survey(site)
+    view = call(site, "GET", "/api/onboarding")[2]
+    assert view["complete"] is False and view["set_up"] is True  # links etc. never answered
+
+    status, _, added = post(
+        site,
+        "/api/companies/add",
+        {"name": "Beacon Builders", "url": "https://beaconbuilders.example.com/careers"},
+    )
+    assert status == 201 and added["added"] is True, added
+    assert site.ws.company_scans.wait_idle(10)
+
+    status, _, off = post(site, "/api/companies/toggle", {"name": "Beacon Builders"})
+    assert status == 200 and off["company"]["selected"] is False
+    status, _, on = post(site, "/api/companies/toggle", {"name": "Beacon Builders"})
+    assert status == 200 and on["company"]["selected"] is True
+
+    site.rescan.calls.clear()
+    status, _, queued = post(site, "/api/companies/refresh", {"name": "Beacon Builders"})
+    assert status == 202 and queued["queued"] == ["Beacon Builders"]
+    assert site.ws.company_scans.wait_idle(10)
+
+    status, _, removed = post(site, "/api/companies/remove", {"name": "Beacon Builders"})
+    assert status == 200, removed
+    assert "Beacon Builders" not in companies_of(site)
+
+    status, _, job = post(site, "/api/add", {"company": "Acme", "title": "Maintenance Tech"})
+    assert status == 201 and job["added"] is True
+    assert call(site, "GET", "/api/jobs")[0] == 200
+
+    for agg_url in (
+        "https://www.linkedin.com/jobs/view/1234567890",
+        "https://www.indeed.com/viewjob?jk=abcdef123456",
+    ):
+        body = {"company": "Acme", "title": "Maintenance Technician", "url": agg_url}
+        assert post(site, "/api/add", body)[0] in (400, 422)
+
+
+@pytest.mark.parametrize("leave_out", ["personal", "experience", "companies", "resume"])
+def test_a_survey_missing_a_step_that_asks_for_something_still_waits(unfinished, leave_out):
+    answer_minimal_survey(unfinished, leave_out=leave_out)
+    assert call(unfinished, "GET", "/api/onboarding")[2]["set_up"] is False
+    for path, body in (
+        ("/api/companies/add", {"name": "Beacon Builders"}),
+        ("/api/companies/toggle", {"name": "Acme"}),
+        ("/api/companies/remove", {"name": "Acme"}),
+        ("/api/companies/refresh", {}),
+        ("/api/add", {"company": "Acme", "title": "Maintenance Tech"}),
+    ):
+        status, _, data = post(unfinished, path, body)
+        assert status == 409 and data == {"error": ui.SET_UP_FIRST}, path
 
 
 def test_job_routes_still_need_the_pages_token_during_setup(unfinished):
@@ -2791,6 +2884,7 @@ def test_the_reviewed_pieces_download_together_as_one_zip(site):
     import zipfile
 
     packet(site)
+    approve(site)
     conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
     conn.request("GET", f"/api/review/{site.ids.ready}/packet.zip",
                  headers={"Host": f"127.0.0.1:{site.port}"})  # fmt: skip
@@ -3020,6 +3114,7 @@ def test_the_pieces_download_for_submission_with_their_pdfs(site):
 
     packet(site)
     with_pdfs(site)
+    approve(site)
     status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/packet-with-pdfs.zip")
     assert status == 200 and headers["content-type"] == "application/zip"
     assert headers["content-disposition"] == 'attachment; filename="4_Acme_AI.zip"'
@@ -3588,6 +3683,7 @@ def test_the_review_zip_and_downloads_leave_earlier_versions_out(site):
     from urllib.parse import quote
 
     revised(site)
+    approve(site)
     conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
     conn.request("GET", f"/api/review/{site.ids.ready}/packet.zip",
                  headers={"Host": f"127.0.0.1:{site.port}"})  # fmt: skip
@@ -3971,10 +4067,13 @@ def test_an_account_without_ai_cannot_start_an_apply_run(accounts_site):
     b_job = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["jobs"][0]["id"]
     status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/apply",
                               {"ids": [b_job]})  # fmt: skip
-    assert status == 403 and "connect your own" in data["error"]
+    # Building a packet answers with the set-up prompt every web AI action shares.
+    assert status == 409 and data["code"] == "ai_setup_required"
+    assert "connect your own" in data["error"]
     status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/review/revise",
                               {"id": b_job, "piece": "resume", "request": "x"})  # fmt: skip
-    assert status == 403 and "connect your own" in data["error"]
+    assert status == 409 and data["code"] == "ai_setup_required"
+    assert "connect your own" in data["error"]
     assert accounts_site.launch.calls == []
 
 
@@ -4901,7 +5000,9 @@ def folder_of(user) -> Path:
     return cli.ROOT / "profiles" / accounts.key(user)
 
 
-def test_ui_serves_each_account_and_opens_the_page(served, capsys):
+def test_ui_serves_each_account_and_opens_the_page(served, capsys, monkeypatch):
+    # The local developer uses the server's AI only because the owner opted in.
+    monkeypatch.setenv(llm.HOST_AI_VAR, "1")
     assert cli.main(["ui", "--port", "9000"]) == 0
     (server,) = served.servers
     assert server.port == 9000
@@ -5488,6 +5589,8 @@ def test_ui_scan_before_any_companies_are_picked_says_so(served, monkeypatch):
 
 
 def test_ui_pull_classifies_with_the_surveys_level(finance_board, served, monkeypatch):
+    # The local developer uses the server's AI only because the owner opted in.
+    monkeypatch.setenv(llm.HOST_AI_VAR, "1")
     prompts = []
 
     class Classifier:
@@ -5586,6 +5689,8 @@ def test_ui_pull_without_survey_titles_keeps_the_ai_ml_scan(finance_board, serve
 def test_ui_pull_has_an_ai_find_a_board_missing_from_the_sources_file_then_scans_it(
     finance_board, tmp_path, served, monkeypatch
 ):
+    # The local developer uses the server's AI only because the owner opted in.
+    monkeypatch.setenv(llm.HOST_AI_VAR, "1")
     sources, companies = finance_board, tmp_path / "companies.md"
     before = sources.read_text(encoding="utf-8")
     monkeypatch.setattr(boards, "registry", scan.registry)  # the fake board, for the probe
@@ -6929,6 +7034,10 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     page.wait_for_selector("#review-dialog", state="visible")
     assert "Built agents at Acme." in page.inner_text("#review-preview")
     assert "check the dates" in page.inner_text("#review-checks")
+    assert page.get_attribute("#review-zip", "href") is None  # not approved: no download
+    assert page.get_attribute("#review-zip", "aria-disabled") == "true"
+    page.click("#review-approve")
+    page.wait_for_function("() => document.querySelector('#review-zip').hasAttribute('href')")
     href = page.get_attribute("#review-zip", "href")
     assert href == f"/api/review/{site.ids.ready}/packet.zip"
     page.click("#review-tabs button[data-piece='letter']")
@@ -7697,3 +7806,949 @@ def test_the_days_first_restore_backs_up_the_database(site):
     (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
     with JobDB(backup) as db:
         assert db.get(site.ids.ml)["removed"] == "2026-11-20"
+
+
+# --- aggregator URL rejection, company/job toggles, refresh, and discovery ---
+
+
+@pytest.mark.parametrize(
+    "agg_url",
+    [
+        "https://www.linkedin.com/jobs/view/1234567890",
+        "https://www.indeed.com/viewjob?jk=abcdef123456",
+        "https://www.glassdoor.com/job-listing/ml-engineer-acme-JV_IC1154532.htm",
+        "https://www.ziprecruiter.com/c/Acme/Job/Tech/-in-Denver,CO",
+        "https://example.com/privacy",
+        "https://facebook.com/acme/jobs",
+        "javascript:alert(1)",
+    ],
+)
+def test_api_add_rejects_aggregator_and_non_career_urls_even_before_survey_is_complete(
+    unfinished, agg_url
+):
+    before_db = unfinished.db_path.read_bytes()
+    status, _, data = post(
+        unfinished,
+        "/api/add",
+        {"company": "Acme Corp", "title": "Maintenance Technician", "url": agg_url},
+    )
+    assert status == 400
+    assert data.get("error")
+    assert unfinished.db_path.read_bytes() == before_db
+
+
+def test_api_add_accepts_resolved_aggregator_redirect_and_ats_url(site):
+    redir = (
+        "https://www.indeed.com/rc/clk?jk=abc&url="
+        "https%3A%2F%2Fboards.greenhouse.io%2Facme%2Fjobs%2F42"
+    )
+    status, _, data = post(
+        site,
+        "/api/add",
+        {"company": "Acme", "title": "Field Engineer", "url": redir},
+    )
+    assert status == 201 and data["added"] is True
+    assert data["job"]["url"] == "https://boards.greenhouse.io/acme/jobs/42"
+
+    # Direct ATS posting and company career-site URLs are accepted.
+    status, _, ats = post(
+        site,
+        "/api/add",
+        {
+            "company": "Acme",
+            "title": "Systems Engineer",
+            "url": "https://jobs.lever.co/acme/111",
+        },
+    )
+    assert status == 201 and ats["job"]["url"] == "https://jobs.lever.co/acme/111"
+
+    # Direct aggregator postings and unverified redirects are rejected with HTTP 400.
+    for bad_url in (
+        "https://www.linkedin.com/jobs/view/999",
+        "https://www.indeed.com/viewjob?jk=bad",
+        "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fexample.org%2Fprivacy",
+        "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fwww.linkedin.com%2Fjobs%2Fview%2F1",
+    ):
+        status, _, bad = post(
+            site,
+            "/api/add",
+            {"company": "Acme", "title": "Control Tech", "url": bad_url},
+        )
+        assert status == 400 and "aggregator" in bad["error"].lower()
+
+
+def test_api_add_without_url_still_works_after_setup(site):
+    status, _, data = post(site, "/api/add", {"company": "Local Co", "title": "Plant Operator"})
+    assert status == 201 and data["added"] is True and data["job"]["url"] == ""
+
+
+def test_companies_add_supports_url_only_and_maps_ats_boards_via_boards_py(site):
+    list_companies(site)
+    status, _, added = post(
+        site,
+        "/api/companies/add",
+        {"url": "https://boards.greenhouse.io/beacon-builders"},
+    )
+    assert status == 201 and added["added"] is True
+    assert added["company"]["name"] == "Beacon Builders"
+    assert added["company"]["source"] == {"source": "greenhouse", "board": "beacon-builders"}
+    assert site.ws.effective_sources()["Beacon Builders"] == {
+        "source": "greenhouse",
+        "board": "beacon-builders",
+    }
+    assert site.ws.company_scans.wait_idle(10)
+    assert "Beacon Builders" in site.rescan.calls
+
+    # Named company with career URL maps as llm career site and rejects aggregators.
+    status, _, named = post(
+        site,
+        "/api/companies/add",
+        {"name": "Harbor Tech", "url": "https://harbortech.example/careers"},
+    )
+    assert status == 201 and named["company"]["source"] == {
+        "source": "llm",
+        "careers_url": "https://harbortech.example/careers",
+    }
+    for bad_url in ("https://www.linkedin.com/company/bad", "http://127.0.0.1/careers"):
+        status, _, err = post(site, "/api/companies/add", {"name": "Bad", "url": bad_url})
+        assert status == 400 and err.get("error")
+
+
+def test_companies_toggle_flips_and_sets_selection_and_hides_jobs(site):
+    list_companies(site)
+    status, _, off = post(site, "/api/companies/toggle", {"name": "zeta"})
+    assert status == 200 and off["company"]["selected"] is False
+    assert "Zeta" not in shown_companies(site)
+
+    status, _, on = post(site, "/api/companies/toggle", {"name": "Zeta"})
+    assert status == 200 and on["company"]["selected"] is True
+    assert "Zeta" in shown_companies(site)
+
+    # Explicit false on Zeta, then cannot untick the last checked company (Acme).
+    assert post(site, "/api/companies/toggle", {"name": "Zeta", "selected": False})[0] == 200
+    status, _, err = post(site, "/api/companies/toggle", {"name": "Acme"})
+    assert status == 400 and "select at least 1" in err["error"]
+    assert post(site, "/api/companies/toggle", {"name": "Missing"})[0] == 404
+    assert post(site, "/api/companies/toggle", {"name": "Acme", "selected": "no"})[0] == 400
+
+
+def test_jobs_toggle_switches_job_off_and_back_on_with_backup(site):
+    site.ws.backups = site.tmp_path / "runs"
+    status, _, off = post(site, "/api/jobs/toggle", {"id": site.ids.uk})
+    assert status == 200 and off["ok"] is True and off["active"] is False
+    assert off["removed"] == 1
+    assert site.ids.uk not in [j["id"] for j in off["jobs"]]
+    (backup,) = (site.ws.backups / date.today().isoformat() / "backup").glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert db.get(site.ids.uk)["removed"] == ""
+
+    status, _, on = post(site, "/api/jobs/toggle", {"id": site.ids.uk})
+    assert status == 200 and on["active"] is True and on["removed"] == 0
+    assert site.ids.uk in [j["id"] for j in on["jobs"]]
+    with JobDB(site.db_path) as db:
+        assert db.get(site.ids.uk)["status"] == "applied"  # status preserved
+
+    assert (
+        post(site, "/api/jobs/toggle", {"id": site.ids.fde, "active": False})[2]["active"] is False
+    )
+    assert post(site, "/api/jobs/toggle", {"id": site.ids.fde, "active": True})[2]["active"] is True
+    assert post(site, "/api/jobs/toggle", {"id": 9999})[0] == 404
+    assert post(site, "/api/jobs/toggle", {"id": "bad"})[0] == 400
+    assert post(site, "/api/jobs/toggle", {"id": site.ids.fde, "active": "yes"})[0] == 400
+
+
+def test_companies_refresh_queues_one_or_all_checked_companies(site):
+    list_companies(site, company("Acme"), company("Zeta"), company("OffCo", selected=False))
+    status, _, one = post(site, "/api/companies/refresh", {"name": "acme"})
+    assert status == 202 and one["queued"] == ["Acme"]
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Acme"]
+
+    site.rescan.calls.clear()
+    status, _, all_checked = post(site, "/api/companies/refresh", {})
+    assert status == 202 and all_checked["queued"] == ["Acme", "Zeta"]
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Acme", "Zeta"]
+
+    site.rescan.calls.clear()
+    status, _, explicit_all = post(site, "/api/companies/refresh", {"all": True})
+    assert status == 202 and explicit_all["queued"] == ["Acme", "Zeta"]
+    assert site.ws.company_scans.wait_idle(10)
+    assert site.rescan.calls == ["Acme", "Zeta"]
+
+    site.rescan.calls.clear()
+    for bad_body in (
+        {"name": None},
+        {"name": ""},
+        {"names": None},
+        {"names": []},
+        {"names": "Acme"},
+        {"foo": "bar"},
+        {"all": False},
+        {"name": "Acme", "all": True},
+        {"name": "Acme", "names": ["Zeta"]},
+    ):
+        assert post(site, "/api/companies/refresh", bad_body)[0] == 400
+    assert site.rescan.calls == []
+
+    assert post(site, "/api/companies/refresh", {"name": "OffCo"})[0] == 409
+    assert post(site, "/api/companies/refresh", {"name": "Missing"})[0] == 404
+
+    site.ws.company_scans = None
+    assert post(site, "/api/companies/refresh", {})[0] == 503
+
+
+class NoBoardAI:
+    """An account's own AI that finds no job board for any company it is asked about."""
+
+    def __init__(self):
+        self.asked: list[str] = []
+
+    def run(self, prompt: str, web: bool = False, task: str | None = None) -> str:
+        self.asked.append(task or "")
+        return json.dumps({"source": "none", "notes": "no careers site found"})
+
+
+def own_ai_for(ws, backend) -> None:
+    """Give a test Workspace its own AI connected (discovery runs only on that)."""
+    ws.credential = SimpleNamespace(saved=lambda: True, available=lambda: True)
+    ws.own_ai = lambda: backend
+
+
+def test_discover_runs_aggregator_discovery_and_saves_only_canonical_jobs(site):
+    assert call(site, "GET", "/api/discover")[2] == {"state": "idle"}
+    own_ai_for(site.ws, NoBoardAI())
+
+    pages = {
+        "https://www.indeed.com/viewjob?jk=resolved1": (
+            '<html><body><div id="applyButtonLinkContainer">'
+            '<a href="https://boards.greenhouse.io/beacon/jobs/101">Apply</a>'
+            "</div></body></html>"
+        ),
+        "https://www.indeed.com/viewjob?jk=unresolved2": (
+            "<html><body><p>Sign in to apply on Indeed</p></body></html>"
+        ),
+    }
+    adapter = discovery.FixtureAdapter(
+        "indeed",
+        [
+            {
+                "title": "HVAC Controls Engineer",
+                "company": "Beacon",
+                "url": "https://www.indeed.com/viewjob?jk=resolved1",
+                "location": "Denver, CO",
+            },
+            {
+                "title": "Blocked Role",
+                "company": "Shadow Co",
+                "url": "https://www.indeed.com/viewjob?jk=unresolved2",
+            },
+            {
+                "title": "Direct LinkedIn Only",
+                "company": "NoSite Co",
+                "url": "https://www.linkedin.com/jobs/view/777",
+            },
+        ],
+    )
+    failing_adapter = discovery.FunctionAdapter(
+        "broken",
+        lambda _q: (_ for _ in ()).throw(
+            RuntimeError(f"failed reading {site.tmp_path / 'secret.txt'}")
+        ),
+    )
+    site.ws.discovery_adapters = lambda: [adapter, failing_adapter]
+    site.ws.discovery_fetch_page = lambda u: pages.get(u, "")
+
+    status, _, started = post(site, "/api/discover", {"queries": ["HVAC Controls"]})
+    assert status == 202 and started["state"] in ("queued", "running", "done")
+    assert site.ws.discovery.wait_idle(10)
+
+    status, _, done = call(site, "GET", "/api/discover")
+    assert status == 200 and done["state"] == "done"
+    assert (done["fetched"], done["discovered"], done["added"], done["discarded"]) == (3, 1, 1, 2)
+    assert done["jobs"] == [
+        {
+            "company": "Beacon",
+            "title": "HVAC Controls Engineer",
+            "url": "https://boards.greenhouse.io/beacon/jobs/101",
+            "aggregator": "indeed",
+            "resolution": "page_link",
+        }
+    ]
+    assert server_paths(done, site.tmp_path) == []
+    assert done["errors"] and "secret.txt" in done["errors"][0]["error"]
+    assert "HVAC Controls" in adapter.queries[0].keywords
+
+    with JobDB(site.db_path) as db:
+        urls = {r["url"] for r in db.list()}
+    assert "https://boards.greenhouse.io/beacon/jobs/101" in urls
+    assert "https://www.linkedin.com/jobs/view/777" not in urls
+
+    # Re-running discovery deduplicates the already-saved canonical job.
+    assert post(site, "/api/discover", {})[0] == 202
+    assert site.ws.discovery.wait_idle(10)
+    assert call(site, "GET", "/api/discover")[2]["added"] == 0
+
+
+def test_new_routes_are_isolated_per_account_and_reject_unauthenticated_requests(
+    accounts_site, tmp_path
+):
+    # Unauthenticated (missing Access assertion / wrong token) requests are rejected.
+    for method, path, body in (
+        ("POST", "/api/companies/add", {"url": "https://boards.greenhouse.io/beacon"}),
+        ("POST", "/api/companies/toggle", {"name": "Acme"}),
+        ("POST", "/api/companies/refresh", {}),
+        ("POST", "/api/jobs/toggle", {"id": 1}),
+        ("GET", "/api/discover", None),
+        ("POST", "/api/discover", {}),
+    ):
+        status, _, _ = call(accounts_site, method, path, body)
+        assert status == 403, f"expected 403 without auth/token on {method} {path}, got {status}"
+
+    # User A adds a company by ATS URL, toggles a company, refreshes companies, toggles a job,
+    # and runs discovery; none of these affect User B.
+    space_a = accounts_site.app.workspace_for({"email": "a@example.com"})
+    space_b = accounts_site.app.workspace_for({"email": "b@example.com"})
+    fetch_a, fetch_b = HeldFetch(hold=False), HeldFetch(hold=False)
+    space_a.company_scans = ui.CompanyScans(fetch_a, on_done=space_a.book.record_scan)
+    space_b.company_scans = ui.CompanyScans(fetch_b, on_done=space_b.book.record_scan)
+    for email in ("a@example.com", "b@example.com"):
+        as_user(
+            accounts_site,
+            email,
+            "POST",
+            "/api/onboarding/answer",
+            {"step": "companies", "value": [company("Acme"), company("Zeta")]},
+        )
+    fetch_a.calls.clear()
+    fetch_b.calls.clear()
+
+    assert (
+        as_user(
+            accounts_site,
+            "a@example.com",
+            "POST",
+            "/api/companies/add",
+            {"url": "https://boards.greenhouse.io/alpha-robotics"},
+        )[0]
+        == 201
+    )
+    assert space_a.company_scans.wait_idle(10)
+    assert fetch_a.calls == ["Alpha Robotics"] and fetch_b.calls == []
+    b_companies = by_name(
+        as_user(accounts_site, "b@example.com", "GET", "/api/companies")[2]["companies"]
+    )
+    assert "Alpha Robotics" not in b_companies
+    assert b_companies["Zeta"]["selected"] is True
+
+    # Toggling a company for User A only changes User A's selection.
+    status, _, toggled_a = as_user(
+        accounts_site, "a@example.com", "POST", "/api/companies/toggle", {"name": "Zeta"}
+    )
+    assert status == 200 and toggled_a["company"]["selected"] is False
+    b_companies_after = by_name(
+        as_user(accounts_site, "b@example.com", "GET", "/api/companies")[2]["companies"]
+    )
+    assert b_companies_after["Zeta"]["selected"] is True
+
+    # Refreshing one company and all checked companies for User A never queues User B's scans.
+    fetch_a.calls.clear()
+    assert (
+        as_user(accounts_site, "a@example.com", "POST", "/api/companies/refresh", {"name": "Acme"})[
+            0
+        ]
+        == 202
+    )
+    assert space_a.company_scans.wait_idle(10)
+    assert fetch_a.calls == ["Acme"] and fetch_b.calls == []
+
+    fetch_a.calls.clear()
+    assert as_user(accounts_site, "a@example.com", "POST", "/api/companies/refresh", {})[0] == 202
+    assert space_a.company_scans.wait_idle(10)
+    assert set(fetch_a.calls) == {"Acme", "Alpha Robotics"} and fetch_b.calls == []
+    assert (
+        by_name(as_user(accounts_site, "b@example.com", "GET", "/api/companies")[2]["companies"])[
+            "Acme"
+        ]["scanned_at"]
+        is None
+    )
+
+    a_jobs = as_user(accounts_site, "a@example.com", "GET", "/api/jobs")[2]["jobs"]
+    b_jobs_before = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["jobs"]
+    assert (
+        as_user(
+            accounts_site, "a@example.com", "POST", "/api/jobs/toggle", {"id": a_jobs[0]["id"]}
+        )[0]
+        == 200
+    )
+    b_jobs_after = as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["jobs"]
+    assert len(b_jobs_after) == len(b_jobs_before)
+
+    # User A's discovery saves only to User A's workspace and never appears in User B's.
+    space_a.discovery_adapters = lambda: [
+        discovery.FixtureAdapter(
+            "indeed",
+            [
+                {
+                    "title": "Controls Engineer",
+                    "company": "Alpha Robotics",
+                    "url": "https://www.indeed.com/viewjob?jk=a1",
+                    "apply_url": "https://boards.greenhouse.io/alpharobotics/jobs/55",
+                }
+            ],
+        )
+    ]
+    space_b.discovery_adapters = lambda: []
+    own_ai_for(space_a, NoBoardAI())  # discovery runs on the account's own AI
+    assert as_user(accounts_site, "a@example.com", "POST", "/api/discover", {})[0] == 202
+    assert space_a.discovery.wait_idle(10)
+    assert as_user(accounts_site, "a@example.com", "GET", "/api/discover")[2]["added"] == 1
+    assert as_user(accounts_site, "b@example.com", "GET", "/api/discover")[2] == {"state": "idle"}
+    b_urls = {
+        j["url"] for j in as_user(accounts_site, "b@example.com", "GET", "/api/jobs")[2]["jobs"]
+    }
+    assert "https://boards.greenhouse.io/alpharobotics/jobs/55" not in b_urls
+
+
+def test_name_only_company_scan_finds_board_inside_accounts_profile_only(
+    finance_board, tmp_path, served, monkeypatch
+):
+    # The local developer uses the server's AI only because the owner opted in.
+    monkeypatch.setenv(llm.HOST_AI_VAR, "1")
+    sources, companies = finance_board, tmp_path / "companies.md"
+    companies.write_text("# Companies\n", encoding="utf-8")
+    before_sources = sources.read_text(encoding="utf-8")
+    before_companies = companies.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(boards, "registry", scan.registry)
+    monkeypatch.setattr(
+        cli.llm,
+        "find_board",
+        lambda company, settings, backend, careers="": {
+            "source": "fake",
+            "params": {"board": "globex"},
+            "notes": "found",
+        },
+    )
+
+    class Classifier:
+        def run(self, prompt, web=False, task=None):
+            return json.dumps(
+                [
+                    {
+                        "id": 0,
+                        "match": True,
+                        "level": "entry",
+                        "category": "Financial Analyst",
+                        "reason": "ok",
+                    }
+                ]
+            )
+
+    monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier())
+    assert (
+        cli.main(["ui", "--no-browser", "--sources", str(sources), "--companies", str(companies)])
+        == 0
+    )
+    app = served.servers[0].app
+    app.access = FakeAccess()
+    srv = ui.UIServer(("127.0.0.1", 0), app)
+    threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        site_handle = SimpleNamespace(app=app, port=srv.server_address[1])
+        for user in (ME, FRIEND):
+            set_up_profile(SimpleNamespace(onboarding=folder_of(user) / "onboarding"))
+            store = onboarding.Onboarding(folder_of(user) / "onboarding")
+            store.answer("companies", [{"name": "Fidelity", "selected": True}])
+            store.answer("titles", ["Financial Analyst"])
+            store.answer("experience", "entry")
+
+        status, _, added = as_user(
+            site_handle, ME["email"], "POST", "/api/companies/add", {"name": "Globex"}
+        )
+        assert status == 201 and added["added"] is True
+        me_ws = app.workspace_for(ME)
+        friend_ws = app.workspace_for(FRIEND)
+        assert me_ws.company_scans.wait_idle(10)
+
+        # Shared server files must remain untouched, and ME's learned board stays in ME's profile.
+        assert sources.read_text(encoding="utf-8") == before_sources
+        assert companies.read_text(encoding="utf-8") == before_companies
+        assert (folder_of(ME) / "onboarding" / "sources.yaml").is_file()
+        assert "Globex" in me_ws.effective_sources()
+        assert "Globex" not in friend_ws.effective_sources()
+
+        # ME got the scanned job; FRIEND sees neither the company nor its board.
+        with JobDB(folder_of(ME) / "jobs.db") as db:
+            assert ("Globex", "Financial Analyst") in {
+                (r["company"], r["title"]) for r in db.list()
+            }
+        assert not (folder_of(FRIEND) / "jobs.db").exists()
+        friend_companies = by_name(
+            as_user(site_handle, FRIEND["email"], "GET", "/api/companies")[2]["companies"]
+        )
+        assert "Globex" not in friend_companies
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_app_users_signed_out_requests_get_401_and_profiles_stay_scoped(tmp_path):
+    from job_pipeline.auth import users as app_users
+
+    profiles = tmp_path / "profiles"
+    store = app_users.UserStore(profiles / app_users.FILE, "owner@example.com")
+
+    def make_ws(user: dict) -> ui.Workspace:
+        paths = accounts.own_paths(profiles, user)
+        paths.prepare()
+        return ui.Workspace(
+            open_db=lambda create=False, p=paths.db: JobDB(p, create=create),
+            prefs=Prefs,
+            applications=paths.applications,
+            apply_args=[],
+            runs=ui.Runs(FakeLaunch(), paths.runs),
+            onboarding=onboarding.Onboarding(paths.onboarding),
+            pull=onboarding.Pull(FakeFetch()),
+            company_scans=ui.CompanyScans(FakeFetch()),
+        )
+
+    spaces = ui.Workspaces(make_ws)
+    app = ui.App(workspace_for=spaces, suggest=FakeSuggest(), users=store, local_owner=True)
+    srv = ui.serve(app, port=0)
+    threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        for method, path, body in (
+            ("GET", "/api/discover", None),
+            ("POST", "/api/discover", {}),
+            ("POST", "/api/companies/toggle", {"name": "Acme"}),
+            ("POST", "/api/companies/refresh", {}),
+            ("POST", "/api/jobs/toggle", {"id": 1}),
+            (
+                "POST",
+                "/api/add",
+                {"company": "Acme", "title": "Tech", "url": "https://www.linkedin.com/jobs/view/1"},
+            ),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {"Host": f"127.0.0.1:{port}", "X-Job-Pipeline-Token": app.token}
+            payload = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                payload = json.dumps(body).encode("utf-8")
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            assert resp.status == 401, (
+                f"expected 401 for signed-out {method} {path}, got {resp.status}"
+            )
+
+        # Signed-in owner stores company mapping and discovered jobs inside profiles/<key>/.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/auth/signup",
+            body=json.dumps(
+                {"email": "owner@example.com", "name": "Owner", "password": "correct-password"}
+            ).encode("utf-8"),
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Job-Pipeline-Token": app.token,
+            },
+        )
+        signup = conn.getresponse()
+        cookie = signup.getheader("Set-Cookie", "").split(";", 1)[0]
+        signup.read()
+        conn.close()
+        assert signup.status == 201 and cookie
+
+        owner = {"email": "owner@example.com"}
+        owner_paths = accounts.own_paths(profiles, owner)
+        set_up_profile(SimpleNamespace(onboarding=owner_paths.onboarding))
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/companies/add",
+            body=json.dumps({"url": "https://boards.greenhouse.io/scoped-co"}).encode("utf-8"),
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "Cookie": cookie,
+                "X-Job-Pipeline-Token": app.token,
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 201
+        assert (owner_paths.onboarding / "companies.json").is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# --- the Interview Prep section's routes (interview_api) ---
+
+
+class FakeOwnAI:
+    """An account's own AI: records each prompt and answers with practice questions."""
+
+    REPLY = json.dumps(
+        {
+            "questions": [
+                {"question": "Tell me about a model you shipped.", "category": "experience",
+                 "why": "They build models", "tips": "Name the metric you moved"},
+            ],
+            "advice": ["Read their latest paper"],
+        }
+    )  # fmt: skip
+
+    def __init__(self):
+        self.prompts: list[str] = []
+
+    def run(self, prompt: str, web: bool = False, task: str | None = None) -> str:
+        self.prompts.append(prompt)
+        return self.REPLY
+
+
+@pytest.fixture
+def interview_site(tmp_path):
+    """The server's own sign-in over profiles/, with two signed-in accounts (each with one job
+    in its own profiles/<key>/jobs.db), every account allowed the server's AI account, which
+    must never be asked for interview prep."""
+    from job_pipeline.auth import users as app_users
+
+    profiles = tmp_path / "profiles"
+    store = app_users.UserStore(profiles / app_users.FILE, "owner@example.com")
+    own_ais: dict[str, FakeOwnAI | None] = {}
+    host_ai = FakeOwnAI()
+
+    def make_ws(user: dict) -> ui.Workspace:
+        paths = accounts.own_paths(profiles, user)
+        paths.prepare()
+        email = user["email"]
+        return ui.Workspace(
+            open_db=lambda create=False, p=paths.db: JobDB(p, create=create),
+            prefs=Prefs,
+            applications=paths.applications,
+            apply_args=[],
+            runs=ui.Runs(FakeLaunch(), paths.runs),
+            onboarding=onboarding.Onboarding(paths.onboarding),
+            pull=onboarding.Pull(FakeFetch()),
+            database=str(paths.db),
+            ai=True,  # allowed the server's AI: interview prep still never uses it
+            credential=SimpleNamespace(saved=lambda: own_ais.get(email) is not None),
+            # without its own key, the AI it would otherwise get is the server's
+            own_ai=lambda: own_ais.get(email) or host_ai,
+            folder=paths.folder,
+        )
+
+    app = ui.App(workspace_for=ui.Workspaces(make_ws), suggest=FakeSuggest(), users=store)
+    srv = ui.serve(app, port=0)
+    threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+    port = srv.server_address[1]
+    cookies, jobs = {}, {}
+    for email in ("a@example.com", "b@example.com"):
+        paths = accounts.own_paths(profiles, {"email": email})
+        with JobDB(paths.db) as db:
+            jobs[email] = insert(db, title=f"Job for {email}")
+        set_up_profile(SimpleNamespace(onboarding=paths.onboarding))
+        store.sign_up(email, email.split("@")[0], "correct-password", code=store.invite(email))
+        cookies[email] = store.sign_in(email, "correct-password")
+    site = SimpleNamespace(
+        app=app, port=port, profiles=profiles, cookies=cookies, jobs=jobs, own_ais=own_ais,
+        host_ai=host_ai,
+    )  # fmt: skip
+    yield site
+    srv.shutdown()
+    srv.server_close()
+
+
+def as_member(site, email: str | None, method: str, path: str, body=None):
+    """One request signed in as email (None: signed out), with the page's token."""
+    headers = {"X-Job-Pipeline-Token": site.app.token} if method == "POST" else {}
+    if email is not None:
+        headers["Cookie"] = f"{app_users_cookie()}={site.cookies[email]}"
+    return call(site, method, path, body, headers)
+
+
+def app_users_cookie() -> str:
+    from job_pipeline.auth import users as app_users
+
+    return app_users.COOKIE
+
+
+INTERVIEW_ROUTES = [
+    ("GET", "/api/interviews", None),
+    ("POST", "/api/interviews/stage", {"job_id": 1, "stage": "screening"}),
+    ("POST", "/api/interviews/upcoming", {"job_id": 1, "scheduled_at": "2026-12-20T14:30"}),
+    ("POST", "/api/interviews/upcoming/edit", {"id": 1, "notes": "x"}),
+    ("POST", "/api/interviews/prior", {"job_id": 1, "occurred_at": "2026-12-10"}),
+    ("GET", "/api/interviews/prior", None),
+    ("POST", "/api/interviews/prep", {"job_id": 1}),
+    ("POST", "/api/interviews/prep/refresh", {"job_id": 1}),
+]
+
+
+def test_ui_routes_every_interview_endpoint_interview_api_has():
+    routed = {("GET", p) for p in ui.INTERVIEW_GETS} | {("POST", p) for p in ui.INTERVIEW_POSTS}
+    assert routed == set(ui.interview_api.ENDPOINTS)
+    assert {(m, p) for m, p, _ in INTERVIEW_ROUTES} == routed
+
+
+@pytest.mark.parametrize(("method", "path", "body"), INTERVIEW_ROUTES)
+def test_interview_routes_refuse_a_signed_out_request(interview_site, method, path, body):
+    status, _, answer = as_member(interview_site, None, method, path, body)
+    assert status == 401 and "error" in answer
+    for email in ("a@example.com", "b@example.com"):  # nothing was written for anybody
+        folder = accounts.own_paths(interview_site.profiles, {"email": email}).folder
+        assert not (folder / "interview_prep.json").exists()
+
+
+@pytest.mark.parametrize(("method", "path", "body"), INTERVIEW_ROUTES)
+def test_interview_routes_wait_for_the_profile_to_be_set_up(interview_site, method, path, body):
+    folder = accounts.own_paths(interview_site.profiles, {"email": "a@example.com"}).onboarding
+    shutil.rmtree(folder)
+    status, _, answer = as_member(interview_site, "a@example.com", method, path, body)
+    assert status == 409 and answer.get("code") != "ai_setup_required"
+
+
+def test_interview_routes_need_the_pages_token(interview_site):
+    headers = {"Cookie": f"{app_users_cookie()}={interview_site.cookies['a@example.com']}"}
+    body = {"job_id": interview_site.jobs["a@example.com"], "stage": "offer"}
+    assert call(interview_site, "POST", "/api/interviews/stage", body, headers)[0] == 403
+
+
+def test_each_accounts_interviews_stay_in_its_own_profile_folder(interview_site):
+    site = interview_site
+    a, b = "a@example.com", "b@example.com"
+    a_job = site.jobs[a]
+
+    status, _, stage = as_member(
+        site, a, "POST", "/api/interviews/stage", {"job_id": a_job, "stage": "screening"}
+    )
+    assert (status, stage) == (200, {"job_id": a_job, "stage": "screening"})
+    upcoming = {"job_id": a_job, "scheduled_at": "2026-12-20T14:30", "round": "Panel",
+                "format": "video", "interviewer": "Ada", "notes": "bring the demo"}  # fmt: skip
+    status, _, made = as_member(site, a, "POST", "/api/interviews/upcoming", upcoming)
+    assert status == 201 and made["interview"]["interviewer"] == "Ada"
+    status, _, edited = as_member(
+        site, a, "POST", "/api/interviews/upcoming/edit",
+        {"id": made["interview"]["id"], "interviewer": "Grace"},
+    )  # fmt: skip
+    assert status == 200 and edited["interview"]["interviewer"] == "Grace"
+    prior = {"job_id": a_job, "occurred_at": "2026-12-10", "outcome": "advanced"}
+    assert as_member(site, a, "POST", "/api/interviews/prior", prior)[0] == 201
+
+    status, _, view = as_member(site, a, "GET", "/api/interviews")
+    assert status == 200 and view["stages"] == list(ui.interview_api.STAGES)
+    [tracked] = view["jobs"]
+    assert (tracked["id"], tracked["title"], tracked["stage"]) == (
+        a_job,
+        f"Job for {a}",
+        "screening",
+    )
+    assert [i["interviewer"] for i in tracked["upcoming"]] == ["Grace"]
+    assert [i["outcome"] for i in tracked["prior"]] == ["advanced"]
+    status, _, log = as_member(site, a, "GET", f"/api/interviews/prior?job_id={a_job}")
+    assert status == 200 and [i["occurred_at"] for i in log["interviews"]] == ["2026-12-10"]
+
+    # B sees none of it: only its own untracked job, and no prior interviews.
+    status, _, b_view = as_member(site, b, "GET", "/api/interviews")
+    assert status == 200 and b_view["jobs"] == []
+    assert [j["title"] for j in b_view["others"]] == [f"Job for {b}"]
+    assert as_member(site, b, "GET", "/api/interviews/prior")[2] == {"interviews": []}
+    # Its stage for its own job (the same id in its own database) leaves A's alone.
+    b_job = site.jobs[b]
+    status, _, _ = as_member(
+        site, b, "POST", "/api/interviews/stage", {"job_id": b_job, "stage": "offer"}
+    )
+    assert status == 200
+    status, _, _ = as_member(
+        site, b, "POST", "/api/interviews/stage", {"job_id": b_job + 100, "stage": "offer"}
+    )
+    assert status == 404
+    assert as_member(site, a, "GET", "/api/interviews")[2]["jobs"][0]["stage"] == "screening"
+    # A's interview isn't in B's folder to edit.
+    status, _, _ = as_member(
+        site, b, "POST", "/api/interviews/upcoming/edit",
+        {"id": made["interview"]["id"], "notes": "B was here"},
+    )  # fmt: skip
+    assert status == 404
+    status, _, view = as_member(site, a, "GET", "/api/interviews")
+    assert view["jobs"][0]["upcoming"][0]["notes"] == "bring the demo"
+
+
+def test_interview_prep_without_the_accounts_own_ai_asks_it_to_set_one_up(interview_site):
+    site = interview_site
+    a = "a@example.com"
+    for path in ("/api/interviews/prep", "/api/interviews/prep/refresh"):
+        status, _, answer = as_member(site, a, "POST", path, {"job_id": site.jobs[a]})
+        assert status == 409
+        assert answer["code"] == ui.interview_api.SETUP_REQUIRED == "ai_setup_required"
+        assert answer["error"] == ui.INTERVIEW_NO_AI
+    # The server's AI account (this account may use it) was never asked, and nothing was saved.
+    assert site.host_ai.prompts == []
+    folder = accounts.own_paths(site.profiles, {"email": a}).folder
+    assert not (folder / "interview_prep.json").exists()
+
+
+def test_interview_prep_asks_only_the_signed_in_accounts_own_ai(interview_site):
+    site = interview_site
+    a, b = "a@example.com", "b@example.com"
+    site.own_ais[a] = mine = FakeOwnAI()
+    site.own_ais[b] = theirs = FakeOwnAI()
+    stage = {"job_id": site.jobs[a], "stage": "interviewing"}
+    assert as_member(site, a, "POST", "/api/interviews/stage", stage)[0] == 200
+
+    status, _, made = as_member(site, a, "POST", "/api/interviews/prep", {"job_id": site.jobs[a]})
+    assert status == 200
+    assert made["prep"]["questions"][0]["question"] == "Tell me about a model you shipped."
+    assert len(mine.prompts) == 1 and f"Job for {a}" in mine.prompts[0]
+    assert theirs.prompts == [] and site.host_ai.prompts == []
+
+    # The saved prep comes back without asking again; refresh asks again.
+    assert as_member(site, a, "POST", "/api/interviews/prep", {"job_id": site.jobs[a]})[0] == 200
+    assert len(mine.prompts) == 1
+    status, _, _ = as_member(
+        site, a, "POST", "/api/interviews/prep/refresh", {"job_id": site.jobs[a]}
+    )
+    assert status == 200 and len(mine.prompts) == 2
+
+    a_folder = accounts.own_paths(site.profiles, {"email": a}).folder
+    b_folder = accounts.own_paths(site.profiles, {"email": b}).folder
+    assert (a_folder / "interview_prep.json").is_file()
+    assert not (b_folder / "interview_prep.json").exists()
+    [tracked] = as_member(site, a, "GET", "/api/interviews")[2]["jobs"]
+    assert tracked["prep"]["advice"] == ["Read their latest paper"]
+    assert as_member(site, b, "GET", "/api/interviews")[2]["jobs"] == []
+
+    # Its own AI disconnected again: back to the set-up prompt, still no server AI.
+    site.own_ais[a] = None
+    status, _, answer = as_member(
+        site, a, "POST", "/api/interviews/prep/refresh", {"job_id": site.jobs[a]}
+    )
+    assert status == 409 and answer["code"] == "ai_setup_required"
+    assert site.host_ai.prompts == []
+
+
+# --- packet approval gates the archive download ---
+
+
+def approve(site, job_id=None):
+    return post(site, "/api/review/approve", {"job_id": job_id or site.ids.ready})
+
+
+def test_an_unapproved_packet_archive_is_refused_then_downloads_once_approved(site):
+    import io
+    import zipfile
+
+    packet(site)
+    for path in (
+        f"/api/review/{site.ids.ready}/packet.zip",
+        f"/api/review/packet.zip?job_id={site.ids.ready}",
+    ):
+        assert raw_get(site, path)[0] == 403
+    status, _, data = approve(site)
+    assert status == 200 and data["approved"] is True
+    for path in (
+        f"/api/review/{site.ids.ready}/packet.zip",
+        f"/api/review/packet.zip?job_id={site.ids.ready}",
+    ):
+        status, headers, body = raw_get(site, path)
+        assert status == 200 and headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(body)) as z:
+            assert "4_Acme_AI_Resume.docx" in z.namelist()
+
+
+def test_the_preview_is_plain_text_and_says_whether_the_packet_is_approved(site):
+    packet(site)
+    path = f"/api/review/preview?job_id={site.ids.ready}"
+    status, _, data = call(site, "GET", path)
+    assert status == 200 and data["approved"] is False
+    assert any("Built agents at Acme." in d["text"] for d in data["documents"])
+    approve(site)
+    assert call(site, "GET", path)[2]["approved"] is True
+
+
+def test_a_change_to_an_approved_packet_blocks_its_download_again(site):
+    packet(site)
+    approve(site)
+    (site.applications / "4_Acme_AI" / "answers.md").write_text("changed", encoding="utf-8")
+    assert raw_get(site, f"/api/review/{site.ids.ready}/packet.zip")[0] == 403
+
+
+def test_approving_records_the_signed_in_account_not_what_the_page_sent(site):
+    packet(site)
+    status, _, data = post(
+        site, "/api/review/approve", {"job_id": site.ids.ready, "approved_by": "someone else"}
+    )
+    assert status == 200 and data["approval"]["approved_by"] != "someone else"
+
+
+def test_packet_generation_without_the_accounts_own_ai_asks_to_connect_one(site):
+    packet(site)
+    status, _, data = post(site, "/api/review/generate", {"job_id": site.ids.ready})
+    assert status == 409 and data["code"] == "ai_setup_required"
+
+
+def upload_headers(site, name="cv.txt", kind="application/octet-stream"):
+    return {"X-Job-Pipeline-Token": site.app.token, "Content-Type": kind, "X-File-Name": name}
+
+
+def test_a_resume_uploads_as_raw_bytes_into_the_accounts_own_uploads_folder(site):
+    status, _, data = call(
+        site,
+        "POST",
+        "/api/review/upload",
+        headers=upload_headers(site, "My%20CV.txt"),
+        raw=b"Jane Doe\nBuilt agents at Acme.",
+    )
+    assert status == 201 and data["name"] == "My CV.txt" and data["type"] == "txt"
+    assert "/" not in json.dumps(data) and "\\" not in json.dumps(data)
+
+
+def test_a_resume_upload_refuses_other_types_and_big_files_without_paths(site):
+    status, _, data = call(
+        site,
+        "POST",
+        "/api/review/upload",
+        headers=upload_headers(site, "evil.exe"),
+        raw=b"MZ",
+    )
+    assert status == 415 and "error" in data
+    status, _, data = call(
+        site,
+        "POST",
+        "/api/review/upload",
+        headers=upload_headers(site, "cv.txt")
+        | {"Content-Length": str(onboarding.UPLOAD_LIMIT + 1)},
+        raw=b"",
+    )
+    assert status == 413
+    plain = upload_headers(site, kind="text/plain")
+    assert call(site, "POST", "/api/review/upload", headers=plain, raw=b"x")[0] == 415
+
+
+def test_a_resume_upload_needs_the_page_token(site):
+    status, _, _ = call(
+        site,
+        "POST",
+        "/api/review/upload",
+        headers={"Content-Type": "application/octet-stream", "X-File-Name": "cv.txt"},
+        raw=b"Jane",
+    )
+    assert status == 403
+
+
+def test_tailoring_and_custom_questions_without_the_accounts_own_ai_ask_to_connect_one(site):
+    packet(site)
+    for path, body in (
+        ("/api/review/tailor", {"job_id": site.ids.ready, "upload_id": "0" * 32}),
+        ("/api/review/questions", {"job_id": site.ids.ready, "questions": ["Why?"]}),
+    ):
+        status, _, data = post(site, path, body)
+        assert status == 409 and data["code"] == "ai_setup_required"

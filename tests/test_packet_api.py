@@ -1,0 +1,538 @@
+"""Tests for per-user packet generation, preview, revision, approval, and archive download."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from http import HTTPStatus
+from pathlib import Path
+
+from test_pages import failing, unavailable, write_pdf
+
+from job_pipeline import packet_api
+from job_pipeline.db import JobDB
+from job_pipeline.models import Job
+
+GENERATED_REPLY = json.dumps(
+    {
+        "resume": "Jane Doe\nML Engineer\nBuilt reliable inference pipelines.",
+        "cover_letter": "Dear Acme Team,\nI am excited to apply for the ML Engineer role.",
+        "answers": [
+            {
+                "number": 1,
+                "question": "Why Acme?",
+                "help_text": "200 words max",
+                "answer": "Acme builds dependable systems that match my background.",
+            }
+        ],
+    }
+)
+
+REVISED_RESUME_REPLY = json.dumps(
+    {
+        "resume": "Jane Doe\nSenior ML Engineer\nBuilt reliable inference pipelines at scale.",
+    }
+)
+
+REVISED_ANSWERS_REPLY = json.dumps(
+    {
+        "answers": [
+            {
+                "number": 1,
+                "question": "Why Acme?",
+                "answer": "Updated concise answer focused on production ML.",
+            }
+        ]
+    }
+)
+
+
+class FakeAI:
+    def __init__(self, reply: str = GENERATED_REPLY, error: Exception | None = None):
+        self.reply = reply
+        self.error = error
+        self.calls: list[dict] = []
+
+    def __call__(self, prompt: str, web: bool = False, task: str | None = None) -> str:
+        self.calls.append({"prompt": prompt, "web": web, "task": task})
+        if self.error is not None:
+            raise self.error
+        return self.reply
+
+
+def _fake_libreoffice(calls: list[bytes] | None = None):
+    def export(src: Path, out: Path) -> Path:
+        if calls is not None:
+            calls.append(src.read_bytes())
+        return write_pdf(out / "rendered.pdf", 1)
+
+    return {"LibreOffice": export}
+
+
+def _setup_user(
+    tmp_path: Path,
+    key: str,
+    *,
+    company: str = "Acme",
+    title: str = "ML Engineer",
+    materials: tuple[str, ...] | list[str] = ("Resume", "Cover Letter"),
+    ai_rule: str = "",
+) -> tuple[Path, int]:
+    folder = tmp_path / "profiles" / key
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "applicant.yaml").write_text(
+        "first_name: Jane\nlast_name: Doe\nemail: jane@example.com\n",
+        encoding="utf-8",
+    )
+    (folder / "resume").mkdir(exist_ok=True)
+    (folder / "resume" / "base.txt").write_text("Experience: 3 years Python/ML.", encoding="utf-8")
+    with JobDB(folder / "jobs.db", create=True) as db:
+        db.add(
+            [
+                Job(
+                    company,
+                    title,
+                    f"https://{company.lower()}.example/1",
+                    materials=list(materials),
+                )
+            ],
+            "2026-12-01",
+        )
+        job_id = db.list(company=company)[0]["id"]
+        if ai_rule:
+            db.set_ai_rule(job_id, ai_rule)
+    return folder, job_id
+
+
+def _assert_no_paths(body: dict, *folders: Path) -> None:
+    text = json.dumps(body)
+    for folder in folders:
+        assert str(folder) not in text
+        assert json.dumps(str(folder))[1:-1] not in text
+
+
+def test_generate_preview_approve_and_download_packet(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    ai = FakeAI(GENERATED_REPLY)
+    lo_calls: list[bytes] = []
+    exporters = _fake_libreoffice(lo_calls)
+
+    # 1. Generate packet
+    status, gen = packet_api.generate_packet(
+        folder,
+        {
+            "job_id": job_id,
+            "questions": ["Why Acme?"],
+            "posting_text": "We need an ML Engineer.",
+        },
+        ai=ai,
+        ai_configured=lambda: True,
+        exporters=exporters,
+    )
+    assert status == HTTPStatus.OK
+    assert len(ai.calls) == 1
+    assert ai.calls[0]["web"] is False
+    assert "Experience: 3 years Python/ML." in ai.calls[0]["prompt"]
+    assert gen["approved"] is False
+    docs = {d["kind"]: d for d in gen["documents"]}
+    assert set(docs) == {"resume", "letter"}
+    assert "Built reliable inference pipelines." in docs["resume"]["text"]
+    assert "<p>" not in docs["resume"]["text"] and "<html>" not in docs["resume"]["text"].lower()
+    assert gen["answers"]["present"] is True
+    assert (
+        gen["answers"]["items"][0]["answer"]
+        == "Acme builds dependable systems that match my background."
+    )
+    _assert_no_paths(gen, folder, tmp_path)
+
+    # 2. Preview packet with mocked LibreOffice PDF rendering
+    status, prev = packet_api.preview_packet(
+        folder,
+        {"job_id": job_id, "include_pdf": True},
+        exporters=exporters,
+    )
+    assert status == HTTPStatus.OK
+    assert prev["approved"] is False
+    prev_docs = {d["kind"]: d for d in prev["documents"]}
+    assert prev_docs["resume"]["pdf"].endswith(".pdf")
+    assert "/" not in prev_docs["resume"]["pdf"] and "\\" not in prev_docs["resume"]["pdf"]
+    assert len(lo_calls) == 2  # resume + cover letter
+    _assert_no_paths(prev, folder, tmp_path)
+
+    # 3. Download before approval is blocked with 4xx
+    status, blocked = packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)
+    assert status == HTTPStatus.FORBIDDEN
+    assert blocked["code"] == packet_api.APPROVAL_REQUIRED
+    _assert_no_paths(blocked, folder, tmp_path)
+
+    # 4. Approve packet
+    status, approved = packet_api.approve_packet(
+        folder,
+        {"job_id": job_id, "approved_by": "alice@example.com", "note": "Ready to send"},
+    )
+    assert status == HTTPStatus.OK
+    assert approved["approved"] is True
+    assert approved["approval"]["approved_by"] == "alice@example.com"
+
+    # 5. Download archive succeeds after approval with DOCX, PDF, and answers.md
+    status, archive = packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)
+    assert status == HTTPStatus.OK
+    assert archive["archive"].endswith(".zip")
+    assert set(archive["files"]) == {
+        "Jane_Doe_Resume.docx",
+        "Jane_Doe_Resume.pdf",
+        "Jane_Doe_Cover_Letter.docx",
+        "Jane_Doe_Cover_Letter.pdf",
+        "answers.md",
+    }
+    zip_path = folder / "runs" / "previews" / "archives" / archive["archive"]
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path) as zf:
+        assert "answers.md" in zf.namelist()
+    _assert_no_paths(archive, folder, tmp_path)
+
+
+def test_revision_clears_approval_and_blocks_download_until_reapproved(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    exporters = _fake_libreoffice()
+
+    packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "questions": ["Why Acme?"]},
+        ai=FakeAI(GENERATED_REPLY),
+        ai_configured=lambda: True,
+    )
+    status, _ = packet_api.approve_packet(
+        folder, {"job_id": job_id, "approved_by": "alice@example.com"}
+    )
+    assert status == HTTPStatus.OK
+
+    # Revise resume with user notes
+    rev_ai = FakeAI(REVISED_RESUME_REPLY)
+    status, revised = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": "resume", "notes": "Emphasize Senior ML title"},
+        ai=rev_ai,
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert revised["approved"] is False
+    assert revised["approval"]["cleared_reason"] == "revised"
+    resume_doc = next(d for d in revised["documents"] if d["kind"] == "resume")
+    assert "Senior ML Engineer" in resume_doc["text"]
+
+    # Download is blocked again until re-approved
+    status, blocked = packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)
+    assert status == HTTPStatus.FORBIDDEN
+    assert blocked["code"] == packet_api.APPROVAL_REQUIRED
+
+    # Re-approve and revise answers -> also clears approval
+    packet_api.approve_packet(folder, {"job_id": job_id})
+    status, rev_ans = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": "answers", "notes": "Make it shorter"},
+        ai=FakeAI(REVISED_ANSWERS_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert rev_ans["approved"] is False
+    assert (
+        rev_ans["answers"]["items"][0]["answer"]
+        == "Updated concise answer focused on production ML."
+    )
+
+    # Re-approve and download succeeds
+    packet_api.approve_packet(folder, {"job_id": job_id})
+    status, archive = packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)
+    assert status == HTTPStatus.OK
+
+
+def test_unconfigured_ai_returns_setup_prompt_without_calling_ai(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    ai = FakeAI(GENERATED_REPLY)
+
+    # ai_configured=False blocks generate_packet without calling AI
+    status, body = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id},
+        ai=ai,
+        ai_configured=lambda: False,
+    )
+    assert status == HTTPStatus.CONFLICT
+    assert body["code"] == packet_api.SETUP_REQUIRED
+    assert ai.calls == []
+
+    # ai=None blocks generate_packet
+    status, body = packet_api.generate_packet(folder, {"job_id": job_id}, ai=None)
+    assert status == HTTPStatus.CONFLICT
+    assert body["code"] == packet_api.SETUP_REQUIRED
+
+    # Seed a packet, then test revise_packet with unconfigured AI
+    packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=FakeAI(GENERATED_REPLY), ai_configured=lambda: True
+    )
+    rev_ai = FakeAI(REVISED_RESUME_REPLY)
+    status, body = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": "resume", "notes": "Tweak summary"},
+        ai=rev_ai,
+        ai_configured=lambda: False,
+    )
+    assert status == HTTPStatus.CONFLICT
+    assert body["code"] == packet_api.SETUP_REQUIRED
+    assert rev_ai.calls == []
+
+
+def test_isolation_between_two_users(tmp_path):
+    alice, a_job = _setup_user(tmp_path, "alice", company="Acme")
+    bob, b_job = _setup_user(tmp_path, "bob", company="Globex")
+    exporters = _fake_libreoffice()
+
+    # Alice generates and approves her packet
+    status, _ = packet_api.generate_packet(
+        alice,
+        {"job_id": a_job, "questions": ["Why Acme?"]},
+        ai=FakeAI(GENERATED_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert packet_api.approve_packet(alice, {"job_id": a_job})[0] == HTTPStatus.OK
+
+    # Bob has no packet yet for his job, and cannot see Alice's job/packet
+    assert packet_api.preview_packet(bob, {"job_id": b_job})[0] == HTTPStatus.CONFLICT
+    assert packet_api.approve_packet(bob, {"job_id": b_job})[0] == HTTPStatus.CONFLICT
+    assert (
+        packet_api.download_archive(bob, {"job_id": b_job}, exporters=exporters)[0]
+        == HTTPStatus.CONFLICT
+    )
+
+    # Bob generating his own packet does not affect Alice's approval or files
+    bob_reply = json.dumps({"resume": "Bob Builder\nBackend Engineer"})
+    status, bob_gen = packet_api.generate_packet(
+        bob,
+        {"job_id": b_job},
+        ai=FakeAI(bob_reply),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert "Bob Builder" in bob_gen["documents"][0]["text"]
+    assert packet_api.preview_packet(alice, {"job_id": a_job})[1]["approved"] is True
+    assert (
+        packet_api.download_archive(alice, {"job_id": a_job}, exporters=exporters)[0]
+        == HTTPStatus.OK
+    )
+    assert (
+        packet_api.download_archive(bob, {"job_id": b_job}, exporters=exporters)[0]
+        == HTTPStatus.FORBIDDEN
+    )
+
+
+def test_errors_strip_server_paths_and_validate_inputs(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+
+    # Missing database -> 404 without path leak
+    empty_user = tmp_path / "profiles" / "nobody"
+    empty_user.mkdir(parents=True)
+    status, body = packet_api.preview_packet(empty_user, {"job_id": 1})
+    assert status == HTTPStatus.NOT_FOUND
+    _assert_no_paths(body, tmp_path, empty_user)
+
+    # AI error containing server path -> 502 with path stripped
+    bad_ai = FakeAI(error=RuntimeError(f"failed reading {folder / 'secret.key'}"))
+    status, body = packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=bad_ai, ai_configured=lambda: True
+    )
+    assert status == HTTPStatus.BAD_GATEWAY
+    _assert_no_paths(body, tmp_path, folder)
+    assert "secret.key" in body["error"]
+
+    # Invalid revision payload -> 400
+    assert (
+        packet_api.revise_packet(
+            folder,
+            {"job_id": job_id, "piece": "invalid", "notes": "change"},
+            ai=FakeAI(),
+            ai_configured=lambda: True,
+        )[0]
+        == HTTPStatus.BAD_REQUEST
+    )
+    assert (
+        packet_api.revise_packet(
+            folder,
+            {"job_id": job_id, "piece": "resume", "notes": "   "},
+            ai=FakeAI(),
+            ai_configured=lambda: True,
+        )[0]
+        == HTTPStatus.BAD_REQUEST
+    )
+
+    # Failing/unavailable LibreOffice on archive build -> 409 without path leak
+    packet_api.generate_packet(
+        folder, {"job_id": job_id}, ai=FakeAI(GENERATED_REPLY), ai_configured=lambda: True
+    )
+    packet_api.approve_packet(folder, {"job_id": job_id})
+    status, body = packet_api.download_archive(
+        folder, {"job_id": job_id}, exporters={"Missing": unavailable}
+    )
+    assert status == HTTPStatus.CONFLICT
+    _assert_no_paths(body, tmp_path, folder)
+
+    status, body = packet_api.download_archive(
+        folder, {"job_id": job_id}, exporters={"Broken": failing(f"crashed at {folder}")}
+    )
+    assert status == HTTPStatus.CONFLICT
+    _assert_no_paths(body, tmp_path, folder)
+
+
+def test_ai_rule_skips_essay_answers_on_generate(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice", ai_rule="do not use AI for essays")
+    ai = FakeAI(GENERATED_REPLY)
+    status, body = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "questions": ["Why Acme?"]},
+        ai=ai,
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert body["answers"]["present"] is False
+
+
+def test_revise_never_approved_packet_then_approve_and_export(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    exporters = _fake_libreoffice()
+
+    status, _ = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "questions": ["Why Acme?"]},
+        ai=FakeAI(GENERATED_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert packet_api.preview_packet(folder, {"job_id": job_id})[1]["approved"] is False
+
+    # Revise directly without any prior approval
+    status, revised = packet_api.revise_packet(
+        folder,
+        {"job_id": job_id, "piece": "resume", "notes": "Promote senior experience"},
+        ai=FakeAI(REVISED_RESUME_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert revised["approved"] is False
+    resume_doc = next(d for d in revised["documents"] if d["kind"] == "resume")
+    assert "Senior ML Engineer" in resume_doc["text"]
+
+    # Now approve and export via export_archive
+    assert packet_api.approve_packet(folder, {"job_id": job_id})[0] == HTTPStatus.OK
+    status, body, archive_path = packet_api.export_archive(
+        folder, {"job_id": job_id}, exporters=exporters
+    )
+    assert status == HTTPStatus.OK
+    assert archive_path is not None and archive_path.is_file()
+    assert body["archive"] == archive_path.name
+
+
+def test_get_boolean_query_flags_and_regeneration_cleanup(tmp_path):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    lo_calls: list[bytes] = []
+    exporters = _fake_libreoffice(lo_calls)
+
+    # Generate with resume, cover letter, and answers (with control chars in resume)
+    dirty_reply = json.dumps(
+        {
+            "resume": "Jane\x00 Doe\x07\nML Engineer",
+            "cover_letter": "Dear Team,\nHello.",
+            "answers": [{"number": 1, "question": "Why?", "answer": "Because."}],
+        }
+    )
+    status, gen = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "questions": ["Why?"]},
+        ai=FakeAI(dirty_reply),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    resume_doc = next(d for d in gen["documents"] if d["kind"] == "resume")
+    assert resume_doc["text"].startswith("Jane Doe")
+
+    # Query-string booleans on preview_packet: "false" / "0" must turn them off
+    status, prev = packet_api.preview_packet(
+        folder,
+        {"job_id": str(job_id), "include_pdf": "false", "include_layout": "0"},
+        exporters=exporters,
+    )
+    assert status == HTTPStatus.OK
+    assert lo_calls == []
+    assert all(d["pdf"] is None and d["layout"] is None for d in prev["documents"])
+
+    # Invalid boolean string -> 400
+    assert (
+        packet_api.preview_packet(folder, {"job_id": job_id, "include_pdf": "maybe"})[0]
+        == HTTPStatus.BAD_REQUEST
+    )
+
+    # Approve, then verify include_pdfs="false" omits PDFs from zip
+    packet_api.approve_packet(folder, {"job_id": job_id})
+    status, arch = packet_api.download_archive(
+        folder, {"job_id": str(job_id), "include_pdfs": "false"}, exporters=exporters
+    )
+    assert status == HTTPStatus.OK
+    assert lo_calls == []
+    assert not any(name.endswith(".pdf") for name in arch["files"])
+
+    # Regenerate without cover letter or questions -> removes stale letter and answers.md
+    regen_reply = json.dumps({"resume": "Jane Doe\nStaff ML Engineer"})
+    status, regen = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "include_letter": "false", "questions": []},
+        ai=FakeAI(regen_reply),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.OK
+    assert regen["approved"] is False
+    assert [d["kind"] for d in regen["documents"]] == ["resume"]
+    assert regen["answers"]["present"] is False
+    # Approval was cleared; download is blocked
+    assert (
+        packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)[0]
+        == HTTPStatus.FORBIDDEN
+    )
+
+
+def test_approval_is_cleared_before_any_partial_write_failure(tmp_path, monkeypatch):
+    folder, job_id = _setup_user(tmp_path, "alice")
+    exporters = _fake_libreoffice()
+
+    packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "questions": ["Why Acme?"]},
+        ai=FakeAI(GENERATED_REPLY),
+        ai_configured=lambda: True,
+    )
+    packet_api.approve_packet(folder, {"job_id": job_id})
+
+    # Simulate failure after the first file write during regeneration
+    real_write = packet_api._write_docx
+    writes = 0
+
+    def fail_second_write(path, text):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise OSError("disk full")
+        return real_write(path, text)
+
+    monkeypatch.setattr(packet_api, "_write_docx", fail_second_write)
+    status, _ = packet_api.generate_packet(
+        folder,
+        {"job_id": job_id, "include_letter": True},
+        ai=FakeAI(GENERATED_REPLY),
+        ai_configured=lambda: True,
+    )
+    assert status == HTTPStatus.INTERNAL_SERVER_ERROR
+    # Even though regeneration failed mid-way, approval was already cleared before writing
+    assert packet_api.preview_packet(folder, {"job_id": job_id})[1]["approved"] is False
+    assert (
+        packet_api.download_archive(folder, {"job_id": job_id}, exporters=exporters)[0]
+        == HTTPStatus.FORBIDDEN
+    )

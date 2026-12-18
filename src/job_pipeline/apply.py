@@ -37,7 +37,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from . import agent, agent_fill, applicant, forms, onboarding, pages, posting, prompts
+from . import (
+    agent,
+    agent_fill,
+    applicant,
+    field_conventions,
+    forms,
+    onboarding,
+    pages,
+    posting,
+    prompts,
+)
 from . import progress as progress_
 from .agent import AgentSpec, RunResult
 from .db import DBError, JobDB, JobNotFound
@@ -344,6 +354,10 @@ _SHELL_RULES = (
 )
 
 
+def _pages_phrase(limit: int | None) -> str:
+    return "one page" if limit == 1 else f"{limit} pages"
+
+
 def run_note(
     kind: str,
     *,
@@ -359,6 +373,8 @@ def run_note(
     answered: Sequence[tuple[str, str]] | None = None,
     request: str | None = None,
     found: str | None = None,
+    conventions: str | None = None,
+    page_limit: int | None = 1,
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
@@ -375,7 +391,10 @@ def run_note(
     question and its answer, or [] when they skipped them). `request` makes it a revision of
     the saved document, as the applicant asks; only a revision edits answers.md ("answers").
     `found` (text, maybe "") makes it a document added to a built packet: the applicant found
-    the application form asks for it too, and `found` is what they noted it asks for."""
+    the application form asks for it too, and `found` is what they noted it asks for.
+    `conventions` (field_conventions.guidance) is added to a resume run's note: the field to write
+    for, CV or resume, section order and page limit; `page_limit` is that limit for a fitting
+    run (1 unless the field's convention allows more)."""
     if kind not in _KINDS:
         raise ValueError(f"Unknown run kind {kind!r}: expected one of {', '.join(_KINDS)}")
     if kind == "questions" and not questions:
@@ -414,9 +433,9 @@ def run_note(
         if pages is not None:
             points.append(
                 f"`{output}` is already saved, and job-pipeline rendered it to PDF: it runs to "
-                f"{pages} pages. Edit it to fit on one page, following the prompt's rules for "
-                "fitting to one page, and save it under the same name. Leave the rest of it as "
-                "it is."
+                f"{pages} pages. Edit it to fit on {_pages_phrase(page_limit)}, following the "
+                "prompt's rules for fitting to one page, and save it under the same name. Leave "
+                "the rest of it as it is."
             )
         elif request:
             points.append(
@@ -474,8 +493,8 @@ def run_note(
         "Don't export to PDF or count pages yourself"
         + (
             ": once you finish, job-pipeline renders the saved file to PDF and counts its pages, "
-            "and runs you again to fit it if it runs over one page."
-            if kind in ONE_PAGE_KINDS
+            f"and runs you again to fit it if it runs over {_pages_phrase(page_limit)}."
+            if kind in ONE_PAGE_KINDS and page_limit is not None
             else "."
         ),
         "If a step can't be done, skip it and say so rather than stopping.",
@@ -533,6 +552,8 @@ def run_note(
     note = "\n".join([heading, "", *(f"- {p}" for p in points)]) + "\n"
     if request:
         note += "\n### The applicant's request\n\n" + request.strip() + "\n"
+    if conventions and kind == "resume":
+        note += "\n" + conventions
     if found and found.strip() and kind != "questions" and pages is None and not request:
         note += (
             "\n### What the application form asks for (from the applicant)\n\n"
@@ -2005,8 +2026,10 @@ class _Job:
         the check and says so."""
         found = self._pages(output)
         fitted = False
-        if isinstance(found, pages.Rendered) and found.pages > 1 and not self.opts.interactive:
-            self._step(f"Fitting your {_KINDS[kind]} to one page")
+        limit = self._page_limit(kind)
+        over = isinstance(found, pages.Rendered) and limit is not None and found.pages > limit
+        if over and not self.opts.interactive:
+            self._step(f"Fitting your {_KINDS[kind]} to {_pages_phrase(limit)}")
             self._run(kind, prompt_name, output, resume, fit_pages=found.pages)
             self._saved(output, None)  # one the run left as it was is checked as it is
             found, fitted = self._pages(output), True
@@ -2015,10 +2038,13 @@ class _Job:
             return f"{_KINDS[kind]} skipped{again} ({found})", None
         count = f"{found.pages} page{'s' if found.pages > 1 else ''}"
         check = f"{_KINDS[kind]} {count}{again} ({found.by})"
-        if found.pages == 1:
+        if limit is None or found.pages <= limit:
             return check, None
         even = " even after a run to fit it" if fitted else ""
-        return check, f"{output} runs to {count}{even}: trim it to one page before you send it"
+        return (
+            check,
+            f"{output} runs to {count}{even}: trim it to {_pages_phrase(limit)} before you send it",
+        )
 
     def _read_checked(self) -> dict[str, dict]:
         """CHECKED's entries by kind ({} when there is none, or it doesn't read). Only a plain
@@ -2165,6 +2191,8 @@ class _Job:
             answered=answered,
             request=request,
             found=self.found,
+            conventions=self._conventions_note() if kind == "resume" else None,
+            page_limit=self._page_limit(kind),
         )
         text = _LINE_END_RE.sub("\n", composed + "\n\n" + note)
         work = self.folder / WORK
@@ -2197,6 +2225,33 @@ class _Job:
                 raise _Failed(f"the agent exited with code {code} {logs}")
             self.replies.append((kind, res.out))
         return start
+
+    def _convention_answers(self) -> dict:
+        """What the field's conventions are read from: the survey's answers, or for your own
+        resume folder (no survey) the fields and certifications in prefs."""
+        if self.survey is not None:
+            try:
+                return self.survey.answers()
+            except onboarding.OnboardingError:
+                return {}
+        return field_conventions.answers_from_prefs(self.prefs.fields, self.prefs.certifications)
+
+    def _convention(self) -> field_conventions.Convention:
+        return field_conventions.for_answers(self._convention_answers())
+
+    def _conventions_note(self) -> str | None:
+        """The field-conventions section of a resume run's note, or None when nothing is known
+        about the applicant's field."""
+        answers = self._convention_answers()
+        convention = field_conventions.for_answers(answers)
+        if not field_conventions.has_signal(convention, answers):
+            return None
+        return field_conventions.guidance(convention, answers)
+
+    def _page_limit(self, kind: str) -> int | None:
+        """The pages a document may run to: 1, or for a resume the field's convention allows
+        more, None when it has no limit (a multi-page CV is never fitted)."""
+        return self._convention().max_pages if kind == "resume" else 1
 
     def _step(self, text: str) -> None:
         if self.opts.progress is not None:

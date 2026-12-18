@@ -26,7 +26,7 @@ import threading
 import time
 import zipfile
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -44,12 +44,17 @@ from . import (
     ai_usage,
     apply,
     culture,
+    discovery,
     docx_page,
     edits,
     forms,
     from_survey,
+    interview_api,
     location,
+    manual,
+    packet_api,
     pages,
+    posting,
     progress,
     rank,
     redact,
@@ -72,7 +77,9 @@ from .db import (
     norm,
     removed_message,
 )
-from .llm import LLMError
+from .interview_prep import NO_AI as INTERVIEW_NO_AI
+from .interview_prep import NoAIConfigured
+from .llm import AISetupRequired, LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
 from .previews import Previews
@@ -151,7 +158,7 @@ COLUMNS = [
 # mission score was rated against.
 _INTERNAL = (
     "title_key", "company_key", "entered", "removed", "reason", "variants",
-    "locations", "countries", "workplace", "mission_causes",
+    "locations", "countries", "workplace", "mission_causes", "stage",
 )  # fmt: skip
 
 
@@ -591,7 +598,13 @@ AI_CONNECT_PARAM = "ai_connect"  # on the page's link a provider's sign-in comes
 CLAUDE_TYPED = 2000  # characters of one line typed into the Claude sign-in terminal
 
 
-def ai_provider(provider: accounts.Provider, connected: bool, cred: accounts.Credential) -> dict:
+def ai_provider(
+    provider: accounts.Provider,
+    connected: bool,
+    cred: accounts.Credential,
+    *,
+    active: bool = False,
+) -> dict:
     """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
     code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
     get a key, what it opens here, and whether it is connected. Never its key."""
@@ -605,6 +618,7 @@ def ai_provider(provider: accounts.Provider, connected: bool, cred: accounts.Cre
         "id": provider.id,
         "label": provider.label,
         "connected": connected,
+        "active": active,
         "methods": methods + (["key"] if provider.pasted else []),
         "unavailable": unavailable,
         "key_url": provider.key_url,
@@ -1284,6 +1298,189 @@ class CompanyScans:
             self._lock.notify_all()
 
 
+class DiscoveryRun:
+    """One account's aggregator-assisted discovery run via discovery.py.
+
+    Only one discovery run runs at a time per account; starting while queued or running returns
+    the active run's view. Resolved canonical jobs are saved into the account's JobDB, while
+    unresolved aggregator-only hits are discarded. Errors always have server paths redacted.
+    """
+
+    def __init__(
+        self,
+        open_db: Callable[..., JobDB],
+        prefs: Callable[[], Prefs],
+        onboarding: survey.Onboarding,
+        *,
+        sources: Callable[[], Mapping[str, Mapping]] | None = None,
+        adapters: Callable[[], Sequence[discovery.AggregatorAdapter] | None] | None = None,
+        fetch_page: Callable[[], Callable[[str], str] | None] | None = None,
+        slots: Slots | None = None,
+        usage: Usage | None = None,
+        backups: Callable[[], Path | None] | None = None,
+        clock: Callable[[], float] = time.time,
+        ai: Callable[[], object] | None = None,
+    ):
+        # The account's own AI (llm.user_backend, through Workspace.own_ai_backend), which
+        # raises llm.AISetupRequired when it has none; None: discovery has no AI step.
+        self._ai = ai
+        self._open_db = open_db
+        self._prefs = prefs
+        self._onboarding = onboarding
+        self._sources = sources
+        self._adapters = adapters
+        self._fetch_page = fetch_page
+        self.slots = slots
+        self.usage = usage
+        self._backups = backups
+        self._clock = clock
+        self._lock = threading.Condition()
+        self._run: dict | None = None
+
+    def _busy(self) -> bool:
+        return self._run is not None and self._run["state"] in ("queued", "running")
+
+    def start(self, extra_queries: list[str] | None = None, *, filter_prefs: bool = False) -> dict:
+        """Queue an online discovery run; returns the current run if one is already active.
+        llm.AISetupRequired, with nothing started and no provider asked, when the account has
+        no AI of its own: discovery asks it for the boards of companies the hits don't link."""
+        queries = list(dict.fromkeys(q for q in (extra_queries or []) if q))
+        with self._lock:
+            if self._busy():
+                return self._view()
+            backend = self._ai() if self._ai is not None else None
+            self._run = {
+                "state": "queued",
+                "queries": queries,
+                "filter_prefs": filter_prefs,
+                "started": None,
+                "ended": None,
+                "fetched": 0,
+                "discovered": 0,
+                "added": 0,
+                "updated": 0,
+                "removed": 0,
+                "discarded": 0,
+                "errors": [],
+                "error": "",
+                "jobs": [],
+            }
+            worker = threading.Thread(
+                target=self._work,
+                args=(self._run, backend),
+                name="ui-discover",
+                daemon=True,
+            )
+            worker.start()
+            return self._view()
+
+    def _work(self, run: dict, backend: object = None) -> None:
+        with self.slots.hold() if self.slots else _no_limit():
+            self._discover(run, backend)
+
+    def _save_jobs(self, jobs: list[Job]) -> tuple[int, int, int]:
+        if not jobs:
+            return 0, 0, 0
+        backups = self._backups() if self._backups is not None else None
+        try:
+            db = self._open_db()
+        except NoDatabase:
+            db = self._open_db(create=True)
+        else:
+            if backups is not None:
+                db.backup_dir = backups / date.today().isoformat() / "backup"
+        with db:
+            res = db.add(jobs, date.today().isoformat())
+        return res.added, res.updated, res.removed
+
+    def _discover(self, run: dict, backend: object = None) -> None:
+        with self._lock:
+            run |= {"state": "running", "started": self._clock()}
+        logged = self.usage.started("discover", queries=len(run["queries"])) if self.usage else None
+        state, error = "done", ""
+        fetched = discovered = added = updated = removed = discarded = 0
+        errors: list[dict[str, str]] = []
+        jobs: list[dict[str, str]] = []
+        try:
+            answers = self._onboarding.answers()
+            prefs = survey.prefs_for_answers(self._prefs(), answers, self._onboarding.commute())
+            target = survey.target_for_answers(answers, self._onboarding.title_variants())
+            src_map = dict(self._sources()) if self._sources is not None else {}
+            active_adapters = self._adapters() if self._adapters is not None else None
+            page_fn = self._fetch_page() if self._fetch_page is not None else None
+            result = discovery.discover(
+                prefs=prefs,
+                answers=answers,
+                adapters=active_adapters,
+                sources=src_map,
+                fetch_boards=True,
+                fetch_page=page_fn,
+                target=target,
+                filter_prefs=run["filter_prefs"],
+                extra_queries=run["queries"],
+                ai=backend,
+            )
+            fetched = result.fetched
+            discovered = len(result.discovered)
+            discarded = len(result.discarded)
+            errors = [
+                {"aggregator": name, "error": redact.paths(msg)} for name, msg in result.errors
+            ]
+            jobs = [
+                {
+                    "company": d.job.company,
+                    "title": d.job.title,
+                    "url": d.canonical_url,
+                    "aggregator": d.aggregator,
+                    "resolution": d.resolution,
+                }
+                for d in result.discovered
+            ]
+            added, updated, removed = self._save_jobs(result.jobs)
+            if errors and fetched == 0 and discovered == 0:
+                state = "failed"
+                error = errors[0]["error"]
+        except Exception as e:  # noqa: BLE001 - shown in discovery status without paths
+            logging.getLogger(__name__).exception("aggregator discovery failed")
+            state = "failed"
+            error = redact.paths(str(e)) or type(e).__name__
+        if self.usage:
+            self.usage.ended("discover", logged, 1 if state == "failed" else 0)
+        with self._lock:
+            run |= {
+                "state": state,
+                "ended": self._clock(),
+                "fetched": fetched,
+                "discovered": discovered,
+                "added": added,
+                "updated": updated,
+                "removed": removed,
+                "discarded": discarded,
+                "errors": errors,
+                "error": error,
+                "jobs": jobs,
+            }
+            self._lock.notify_all()
+
+    def _view(self) -> dict:
+        if self._run is None:
+            return {"state": "idle"}
+        return {
+            k: list(v) if isinstance(v, list) else v
+            for k, v in self._run.items()
+            if k != "filter_prefs"
+        }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return self._view()
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait for the active discovery run to finish; useful in tests."""
+        with self._lock:
+            return self._lock.wait_for(lambda: not self._busy(), timeout)
+
+
 # How a company stands, by the word company_rows gives: busy first, then how its last scan went.
 COMPANY_STATES = (
     "unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned", "unlisted",
@@ -1405,13 +1602,37 @@ SET_UP_FIRST = "Finish your profile first: your jobs and runs open once it is se
 # What reads or changes an account's jobs or runs (and its packets, under PACKET_PATH): closed
 # until its setup survey is complete, as the page hides them until then. The survey, sign-in,
 # AI key and scan routes it needs stay open.
-SET_UP_GETS = frozenset(
-    {"/api/jobs", "/api/jobs/removed", "/api/runs", "/api/companies"}
+# The Interview Prep section's routes (interview_api.ENDPOINTS), each answered from the signed-in
+# account's own folder; the prep ones also ask that account's own AI, never the server's.
+INTERVIEW_GETS = frozenset(p for m, p in interview_api.ENDPOINTS if m == "GET")
+INTERVIEW_POSTS = frozenset(p for m, p in interview_api.ENDPOINTS if m == "POST")
+INTERVIEW_PREP_POSTS = frozenset({"/api/interviews/prep", "/api/interviews/prep/refresh"})
+# The packet routes (packet_api.ENDPOINTS): generate, preview, revise, approve and the approved
+# archive, answered from the signed-in account's own folder. Generating and revising ask that
+# account's own AI, never the server's. "/api/review/revise" is also the older queued revision
+# (its body says "id"): the packet_api one is told apart by its "job_id".
+PACKET_GETS = frozenset(p for m, p in packet_api.ENDPOINTS if m == "GET")
+PACKET_POSTS = frozenset(p for m, p in packet_api.ENDPOINTS if m == "POST")
+PACKET_AI_POSTS = frozenset(
+    {"/api/review/generate", "/api/review/revise", "/api/review/tailor", "/api/review/questions"}
+)
+PACKET_UPLOAD = "/api/review/upload"  # a resume/CV, as raw bytes (X-File-Name) or JSON base64
+SET_UP_GETS = (
+    frozenset({"/api/jobs", "/api/jobs/removed", "/api/runs", "/api/companies", "/api/discover"})
+    | INTERVIEW_GETS
+    | PACKET_GETS
 )  # + PACKET_, REVIEW_PATH
 COMPANY_POSTS = frozenset(
-    {"/api/companies/add", "/api/companies/select", "/api/companies/notes",
-     "/api/companies/remove", "/api/companies/rescan"}
-)  # fmt: skip
+    {
+        "/api/companies/add",
+        "/api/companies/select",
+        "/api/companies/toggle",
+        "/api/companies/notes",
+        "/api/companies/remove",
+        "/api/companies/rescan",
+        "/api/companies/refresh",
+    }
+)
 # a run's answers, and the review's revisions, undos, added (and removed) pieces and form checks
 RUN_POSTS = frozenset(
     {"/api/runs/answer", "/api/review/revise", "/api/review/undo", "/api/review/add",
@@ -1427,12 +1648,16 @@ SET_UP_POSTS = (
             "/api/add",
             "/api/jobs/remove",
             "/api/jobs/restore",
+            "/api/jobs/toggle",
             "/api/jobs/unmark",
             "/api/columns",
+            "/api/discover",
         }
     )
     | COMPANY_POSTS
     | RUN_POSTS
+    | INTERVIEW_POSTS
+    | PACKET_POSTS
 )
 NO_RESCAN = "this server can't rescan one company: use Scan checked companies"
 STATIC = {  # path -> (file in ui_files, content type)
@@ -1512,13 +1737,81 @@ class Workspace:
     browser_forms: BrowserForms | None = None
     # The Jobs table's saved column order and hidden columns; None: kept with its survey.
     columns: ColumnPrefs | None = None
+    # Server sources.yaml (read-only base) and optional test/discovery seams.
+    sources: Callable[[], Mapping[str, Mapping]] = lambda: {}
+    discovery_adapters: Callable[[], Sequence[discovery.AggregatorAdapter] | None] | None = None
+    discovery_fetch_page: Callable[[str], str] | None = None
+    discovery: DiscoveryRun | None = None
+    # Its own folder (profiles/<key>/, accounts.own_paths), where the Interview Prep section
+    # keeps its stages, interviews and prep; None: the folder its job database is in.
+    folder: Path | None = None
+
+    def account_folder(self) -> Path:
+        """The account's own folder, whose jobs.db is the database its jobs are in."""
+        if self.folder is not None:
+            return Path(self.folder)
+        if self.database:
+            return Path(self.database).parent
+        return Path(self.onboarding.folder).parent
+
+    def own_ai_backend(self):
+        """The AI the account connected itself (own_ai: llm.user_backend over its encrypted
+        credentials), which discovery, interview prep and packets run on. Never the server's
+        keys or CLI logins: llm.AISetupRequired when it has none, before any provider is asked."""
+        if not self.own_key():
+            raise AISetupRequired()
+        backend = self.own_ai()
+        if backend is None:  # its key was removed since: ask it to connect one again
+            raise AISetupRequired()
+        return backend
+
+    def own_ai_caller(self) -> Callable[..., str] | None:
+        """The account's own AI as a caller (``ai(prompt, web=, task=) -> str``), or None when
+        it has none connected: never the server's AI account."""
+        if not self.own_key():
+            return None
+
+        def ask(prompt: str, web: bool = False, task: str | None = None) -> str:
+            try:
+                backend = self.own_ai_backend()
+            except AISetupRequired:
+                raise NoAIConfigured(INTERVIEW_NO_AI) from None
+            return backend.run(prompt, web=web, task=task)
+
+        return ask
 
     def __post_init__(self) -> None:
         if self.book is None:
-            self.book = CompanyBook(self.onboarding.folder)
+            self.book = CompanyBook(self.onboarding.folder, survey=self.onboarding)
         if self.columns is None:
             self.columns = ColumnPrefs(self.onboarding.folder)
+        if self.discovery is None:
+            self.discovery = DiscoveryRun(
+                self.open_db,
+                self.prefs,
+                self.onboarding,
+                sources=self.effective_sources,
+                adapters=lambda: (
+                    self.discovery_adapters() if self.discovery_adapters is not None else None
+                ),
+                fetch_page=lambda: self.discovery_fetch_page,
+                backups=lambda: self.backups,
+                ai=self.own_ai_backend,
+            )
         self.runs.after_build = self.prerender
+
+    def effective_sources(self) -> dict[str, dict]:
+        """Server sources.yaml plus this account's own mapped boards (isolated per account)."""
+        base = {
+            str(k): dict(v) for k, v in (self.sources() or {}).items() if isinstance(v, Mapping)
+        }
+        own = self.book.sources_map() if self.book is not None else {}
+        if not own:
+            return base
+        by_lower = {k.lower(): k for k in base}
+        for name, entry in own.items():
+            base[by_lower.get(name.lower(), name)] = dict(entry)
+        return base
 
     def prerender(self, ids: list[int]) -> None:
         """Render the PDF of each .docx in these jobs' packets now, so the review's first open
@@ -1760,17 +2053,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise _Refused(HTTPStatus.FORBIDDEN, "forbidden") from None
             route(path)
         except _Refused as e:
-            self._json({"error": str(e)}, e.status)
+            self._json({"error": redact.paths(str(e))}, e.status)
+        except AISetupRequired as e:  # every web AI action: 409 {"error", "code"}, nothing asked
+            self._json({**e.body(), "error": redact.paths(str(e))}, HTTPStatus(e.status))
         except app_users.SignInError as e:
-            self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+            self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.AccountError as e:
-            self._json({"error": str(e)}, HTTPStatus.FORBIDDEN)
+            self._json({"error": redact.paths(str(e))}, HTTPStatus.FORBIDDEN)
         except NoDatabase:  # a new account: it has no jobs to read yet
             self._json({"error": NO_JOBS_YET}, HTTPStatus.NOT_FOUND)
         except survey.SurveyError as e:
-            self._json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+            self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.CredentialError as e:
-            self._json({"error": str(e)}, HTTPStatus.CONFLICT)
+            self._json({"error": redact.paths(str(e))}, HTTPStatus.CONFLICT)
         except OSError:  # its text names the file, and so the server's folders
             logging.getLogger(__name__).exception("%s %s failed", self.command, self.path)
             self._json({"error": FILE_TROUBLE}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -1796,7 +2091,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and path in ("/", ACCOUNT_PAGE):
             # An AI provider's sign-in coming back (?ai_connect=) arrives without the
             # SameSite=Strict cookie: the sign-in page carries its code on to the app.
-            self._redirect(SIGN_IN_PAGE + (self._ai_return() if path == "/" else ""))
+            self._redirect(SIGN_IN_PAGE + self._ai_return())
             return False
         raise _Refused(HTTPStatus.UNAUTHORIZED, SIGN_IN_FIRST)
 
@@ -1935,9 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
             if store is None:
                 self._json({"provider": "cloudflare"})
             else:
-                self._json(
-                    {"provider": "app", "sign_up": "open" if store.open_sign_up else "invite"}
-                )
+                self._json({"provider": "app", "sign_up": "invite"})
             return
         if path == "/api/users":
             self._json(self._need_owner().listing())
@@ -1946,6 +2239,11 @@ class Handler(BaseHTTPRequestHandler):
             name, kind = STATIC[path]
             text = (resources.files("job_pipeline") / "ui_files" / name).read_text(encoding="utf-8")
             if name == "index.html":
+                if self._user() is not None:
+                    try:
+                        self._ws()  # opening the page makes the account's own folder
+                    except accounts.AccountError:
+                        pass  # the page itself says why, when it asks for its data
                 text = text.replace("{{TOKEN}}", self.app.token)
             self._send(text.encode("utf-8"), kind)
             return
@@ -1979,6 +2277,16 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/scan":
             scan = self._ws().scan_run
             self._json(scan.snapshot() if scan else {"state": "unavailable"})
+        elif path == "/api/discover":
+            disc = self._ws().discovery
+            self._json(disc.snapshot() if disc else {"state": "unavailable"})
+        elif path in INTERVIEW_GETS:
+            query = parse_qs(self.path.partition("?")[2])
+            self._interviews(path, {k: v[-1] for k, v in query.items()})
+        elif path in PACKET_GETS:
+            self._packets(
+                path, {k: v[-1] for k, v in parse_qs(self.path.partition("?")[2]).items()}
+            )
         elif path.startswith(PACKET_PATH):
             self._download(path.removeprefix(PACKET_PATH))
         elif path.startswith(REVIEW_PATH):
@@ -2067,10 +2375,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == ATTACH_PATH:
             self._json(self._onboarding().save_attachment(*self._file_body()))
             return
-        if path in SET_UP_POSTS:
+        if path in SET_UP_POSTS and path != "/api/add":
             self._need_profile()
+        if path == PACKET_UPLOAD:
+            self._packet_upload()
+            return
         body = self._body()
         if path.startswith(("/api/auth/", "/api/users/")) and self._auth_post(path, body):
+            return
+        if path == "/api/add":
+            clean_url = self._validate_manual_url(body)
+            self._need_profile()
+            self._json(self._add_manual(body, clean_url=clean_url), HTTPStatus.CREATED)
             return
         if path == "/api/apply":
             self._json({"run": self._apply(body)}, HTTPStatus.ACCEPTED)
@@ -2078,6 +2394,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._open(body))
         elif path == "/api/runs/answer":
             self._json({"run": self._answer(body)})
+        elif path in PACKET_POSTS and (path != "/api/review/revise" or "job_id" in body):
+            self._packets(path, body)
         elif path == "/api/review/revise":
             self._json({"run": self._revise(body)}, HTTPStatus.ACCEPTED)
         elif path == "/api/review/undo":
@@ -2131,26 +2449,36 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._remove_job(body))
         elif path == "/api/jobs/restore":
             self._json(self._restore_jobs(body))
+        elif path == "/api/jobs/toggle":
+            self._json(self._toggle_job(body))
         elif path == "/api/jobs/unmark":
             self._json(self._unmark(body))
         elif path == "/api/order":
             self._json(self._order(body))
         elif path == "/api/columns":
             self._json(self._save_columns(body))
-        elif path == "/api/add":
-            self._json(self._add_manual(body), HTTPStatus.CREATED)
+        elif path == "/api/discover":
+            self._json(self._discover(body), HTTPStatus.ACCEPTED)
         elif path == "/api/companies/add":
             self._json(self._add_company(body), HTTPStatus.CREATED)
         elif path == "/api/companies/select":
             self._json(self._select_company(body))
+        elif path == "/api/companies/toggle":
+            self._json(self._toggle_company(body))
         elif path == "/api/companies/notes":
             self._json(self._company_notes(body))
         elif path == "/api/companies/remove":
             self._json(self._remove_company(body))
         elif path == "/api/companies/rescan":
             self._json(self._rescan(body), HTTPStatus.ACCEPTED)
+        elif path == "/api/companies/refresh":
+            self._json(self._refresh_companies(body), HTTPStatus.ACCEPTED)
         elif path == "/api/ai-key":
             self._json(self._save_ai_key(body))
+        elif path == "/api/ai-key/validate":
+            self._json(self._validate_ai_key(body))
+        elif path == "/api/ai-key/switch":
+            self._json(self._switch_ai_provider(body))
         elif path == "/api/ai-key/remove":
             self._json(self._remove_ai_key(body))
         elif path == "/api/ai-key/device":
@@ -2170,6 +2498,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._finish_ai_sign_in(body))
         elif path == "/api/ai-key/cap":
             self._json(self._set_ai_cap(body))
+        elif path in INTERVIEW_POSTS:
+            self._interviews(path, body)
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
 
@@ -2182,9 +2512,82 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.CONFLICT, "finish the survey first")
         return ws.sync_profile(view, force=True)
 
+    def _interviews(self, path: str, payload) -> None:
+        """An Interview Prep request, answered by its interview_api handler over the signed-in
+        account's own folder. The prep routes get the account's own AI and whether it has any
+        (Workspace.own_key), so one without its own AI gets the set-up prompt
+        (interview_api.SETUP_REQUIRED) and the server's AI account is never asked."""
+        handler = interview_api.ENDPOINTS.get((self.command, path))
+        if handler is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
+        ws = self._ws()
+        folder = ws.account_folder()
+        if path in INTERVIEW_PREP_POSTS:
+            status, body = handler(folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key)
+        else:
+            status, body = handler(folder, payload)
+        self._json(body, status)
+
+    def _packets(self, path: str, payload) -> None:
+        """A packet request, answered by its packet_api handler over the signed-in account's
+        own folder. Generating and revising get the account's own AI and whether it has any,
+        so one without gets the set-up prompt and the server's AI account is never asked; an
+        approval is recorded under the signed-in account's name, whatever the page sent. The
+        archive is refused (403) until the packet is approved."""
+        handler = packet_api.ENDPOINTS.get((self.command, path))
+        if handler is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, f"no such action: {path}")
+        ws = self._ws()
+        folder = ws.account_folder()
+        exporters = getattr(ws.previews, "exporters", None)
+        if not isinstance(payload, dict):
+            payload = {}
+        if path in PACKET_AI_POSTS:
+            status, body = handler(
+                folder, payload, ai=ws.own_ai_caller(), ai_configured=ws.own_key,
+                exporters=exporters,
+            )  # fmt: skip
+        elif path == "/api/review/approve":
+            who = accounts.identity(self._user() or {}) if self._user() else ""
+            status, body = handler(
+                folder, {**payload, "approved_by": who}, exporters=exporters
+            )  # fmt: skip
+        elif path == "/api/review/packet.zip":
+            self._send_archive(folder, payload, exporters)
+            return
+        else:
+            status, body = handler(folder, payload, exporters=exporters)
+        self._json(body, status)
+
+    def _packet_upload(self) -> None:
+        """A resume/CV upload into the signed-in account's own uploads folder: the raw file
+        (octet-stream, its name percent-encoded in X-File-Name) or {"name", "data": base64}."""
+        kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if kind == "application/json":
+            payload = self._body()
+        else:
+            name, data = self._file_body()
+            payload = {"name": name, "data": data}
+        status, body = packet_api.upload_resume(self._ws().account_folder(), payload)
+        self._json(body, status)
+
+    def _send_archive(self, folder: Path, payload: dict, exporters) -> None:
+        """The approved packet archive as a download; anything else the handler says (an
+        unapproved packet is 403), as its JSON error."""
+        status, body, archive = packet_api.export_archive(folder, payload, exporters=exporters)
+        if archive is None:
+            self._json(body, status)
+            return
+        with archive.open("rb") as handle:
+            self._send_file(
+                handle, "application/zip",
+                disposition=f'attachment; filename="{quote(body["packet"])}.zip"',
+            )  # fmt: skip
+
     def _need_profile(self) -> None:
-        """Refuse a jobs or runs request while the account's setup survey is incomplete."""
-        if not self._onboarding().view().get("complete"):
+        """Refuse a jobs, companies or runs request until the account's setup survey has what
+        they need (survey.set_up): every step that asks for something answered."""
+        if not survey.set_up(self._onboarding().answers()):
             raise _Refused(HTTPStatus.CONFLICT, SET_UP_FIRST)
 
     def _check_caller(self) -> None:
@@ -2229,11 +2632,21 @@ class Handler(BaseHTTPRequestHandler):
         if reason := self._no_ai(what):
             raise _Refused(HTTPStatus.FORBIDDEN, reason)
 
-    def _need_agent(self, what: str) -> None:
+    def _need_agent(self, what: str, setup_required: bool = False) -> None:
         """Refuse what runs the Claude Code agent (a packet build, revision or browser read) for
-        an account whose AI can't sign it in."""
+        an account whose AI can't sign it in (403). setup_required (building or revising a
+        packet): an account with no AI at all gets llm.AISetupRequired instead, 409
+        ``{"error", "code": "ai_setup_required"}`` as every web AI action answers, with
+        nothing launched. The server's AI counts only when the owner opted in (ws.ai,
+        llm.host_ai_opted_in)."""
+        ws = self._ws()
+        if setup_required and not ws.may_use_ai():
+            raise AISetupRequired(
+                f"{what} needs AI: connect your own (Claude, Anthropic, OpenRouter or GitHub "
+                "Copilot) in your Profile"
+            )
         self._need_ai(what)
-        if not self._ws().may_run_agent():
+        if not ws.may_run_agent():
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
                 f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
@@ -2247,18 +2660,23 @@ class Handler(BaseHTTPRequestHandler):
         cred = ws.credential
         if cred is None or not cred.available():
             return {"available": False, "saved": False, "error": ""}
-        error, connected = "", []
+        error, connected, active, preferred = "", [], None, None
         try:
             connected = cred.providers()
+            active = cred.active_provider()
+            preferred = cred.preferred_provider()
         except accounts.CredentialError as e:
-            error = str(e)
+            error = redact.paths(str(e))
         cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
         return {
             "available": True,
             "saved": cred.saved(),
             "error": error,
+            "active_provider": active,
+            "preferred_provider": preferred,
             "providers": [
-                ai_provider(p, p.id in connected, cred) for p in accounts.PROVIDERS.values()
+                ai_provider(p, p.id in connected, cred, active=(p.id == active))
+                for p in accounts.PROVIDERS.values()
             ],
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),
@@ -2289,8 +2707,38 @@ class Handler(BaseHTTPRequestHandler):
         try:
             checked = cred.save(key, body.get("provider", accounts.ANTHROPIC))
         except accounts.CredentialError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key() | {"checked": checked}
+
+    def _validate_ai_key(self, body) -> dict:
+        """{"provider": whose}: re-validate a connected provider's saved credential."""
+        cred = self._credential()
+        provider_id = body.get("provider") if isinstance(body, dict) else None
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST, 'send {"provider": whose credential to validate}'
+            )
+        try:
+            checked = cred.validate(provider_id.strip())
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
+        return self._ai_key() | {"validated": provider_id.strip(), "checked": checked}
+
+    def _switch_ai_provider(self, body) -> dict:
+        """{"provider": whose, or null}: switch the active connected AI provider."""
+        cred = self._credential()
+        if not isinstance(body, dict) or "provider" not in body:
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"provider": whose, or null}')
+        provider_id = body.get("provider")
+        if provider_id is not None and not isinstance(provider_id, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"provider": whose, or null}')
+        try:
+            switched = cred.set_preferred(
+                provider_id.strip() if isinstance(provider_id, str) else None
+            )
+        except accounts.CredentialError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
+        return self._ai_key() | {"switched": switched}
 
     def _set_ai_cap(self, body) -> dict:
         """The monthly cap on the account's own key: {"monthly_usd": amount, or null for none}."""
@@ -2302,7 +2750,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             cred.set_cap(body["monthly_usd"])
         except accounts.CredentialError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key()
 
     def _remove_ai_key(self, body=None) -> dict:
@@ -2311,7 +2759,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._credential().remove(provider)
         except accounts.CredentialError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key()
 
     def _start_ai_sign_in(self, body) -> dict:
@@ -2320,15 +2768,17 @@ class Handler(BaseHTTPRequestHandler):
         script then finishes it."""
         cred = self._credential()
         provider = body.get("provider") if isinstance(body, dict) else None
+        return_to = body.get("return_to") if isinstance(body, dict) else "/"
+        page_path = ACCOUNT_PAGE if return_to == ACCOUNT_PAGE else "/"
         host = (self.headers.get("Host") or "").strip().lower()  # one of _origins: checked
         scheme = "https" if self.app.hostname else "http"
         if not self.app.hostname and host.startswith(f"{HOST}:"):
             host = "localhost:" + host.rsplit(":", 1)[1]  # sign-ins come back to localhost
-        callback = f"{scheme}://{host}/?{AI_CONNECT_PARAM}={provider}"
+        callback = f"{scheme}://{host}{page_path}?{AI_CONNECT_PARAM}={provider}"
         try:
             return {"url": cred.start_oauth(provider, callback)}
         except accounts.CredentialError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
 
     def _start_device(self, body) -> dict:
         """{"provider": one that signs in with a device code}: the code to type, and where."""
@@ -2336,7 +2786,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return self._credential().start_device(provider)
         except accounts.CredentialError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
 
     def _poll_device(self) -> dict:
         """Whether the person finished the device sign-in: {"state": "pending", "interval"},
@@ -2344,7 +2794,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             done = self._credential().poll_device()
         except accounts.CredentialError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key() | done if done["state"] == "connected" else done
 
     def _claude(self):
@@ -2385,7 +2835,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             checked = cred.finish_oauth(code, state)
         except accounts.CredentialError as e:
-            raise _Refused(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key() | {"checked": checked}
 
     def _body(self):
@@ -2720,32 +3170,43 @@ class Handler(BaseHTTPRequestHandler):
         self._onboarding().update_companies(edit)
 
     def _add_company(self, body) -> dict:
-        """Add a company to the list, ticked, with its careers link if given, and queue its
-        first scan (which finds its job board); one already listed is ticked again."""
-        name = self._name(body)
-        careers = body.get("careers") or ""
-        if not isinstance(careers, str):
+        """Add a company by name or career URL (mapping ATS boards via boards.py), ticked by
+        default, and queue its first scan when selected."""
+        if not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ...} or {"url": ...}')
+        raw_name = body.get("name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": the company\'s name}')
+        raw_url = body.get("url")
+        if raw_url is not None and not isinstance(raw_url, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "send the career url as text")
+        raw_careers = body.get("careers")
+        if raw_careers is not None and not isinstance(raw_careers, str):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send the careers link as text")
-        added = []
-
-        def add(companies: list[dict]) -> list[dict]:
-            for c in companies:
-                if norm(c.get("name")) == norm(name):
-                    c["selected"] = True
-                    if careers.strip() and not c.get("careers"):
-                        c["careers"] = careers.strip()
-                    return companies
-            added.append(name)
-            entry = {"name": name, "why": "", "selected": True, "custom": True,
-                     "careers": careers.strip()}  # fmt: skip
-            return [*companies, entry]
-
-        self._onboarding().update_companies(add)
-        self._classify_typed_in(added)
-        listed = str(self._listed(name)["name"])
-        scans = self._ws().company_scans
-        queued = scans.submit([listed]) if scans is not None else []
-        return self._companies() | {"added": bool(added), "queued": queued}
+        selected = body.get("selected", True)
+        if not isinstance(selected, bool):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "selected must be true or false")
+        name = " ".join((raw_name or "").split())
+        link = ((raw_url if raw_url is not None else raw_careers) or "").strip()
+        if raw_url is not None and not link and raw_careers:
+            link = raw_careers.strip()
+        ws = self._ws()
+        before = {
+            norm(c.get("name"))
+            for c in (self._onboarding().answers().get("companies") or [])
+            if isinstance(c, dict)
+        }
+        added_view = ws.book.add(name, url=link, selected=selected)
+        added = norm(added_view["name"]) not in before
+        if added:
+            self._classify_typed_in([added_view["name"]])
+        scans = ws.company_scans
+        queued = (
+            scans.submit([added_view["name"]])
+            if (scans is not None and added_view["selected"])
+            else []
+        )
+        return self._companies() | {"added": added, "queued": queued, "company": added_view}
 
     def _select_company(self, body) -> dict:
         """Tick a company (its jobs show on the Jobs tab and it is scanned) or untick it (its
@@ -2756,6 +3217,16 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "selected": true or false}')
         self._change_companies(name, lambda c: c | {"selected": selected})
         return self._companies()
+
+    def _toggle_company(self, body) -> dict:
+        """Toggle a listed company on or off, or set selected explicitly."""
+        name = self._name(body)
+        selected = body.get("selected") if isinstance(body, dict) else None
+        if selected is not None and not isinstance(selected, bool):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"name": ..., "selected": true or false}')
+        listed = self._listed(name)
+        toggled = self._ws().book.toggle(str(listed["name"]), selected)
+        return self._companies() | {"company": toggled}
 
     def _company_notes(self, body) -> dict:
         name = self._name(body)
@@ -2800,6 +3271,81 @@ class Handler(BaseHTTPRequestHandler):
         queued = scans.submit(list(dict.fromkeys(str(c["name"]) for c in listed)))
         return self._companies() | {"queued": queued}
 
+    def _refresh_companies(self, body) -> dict:
+        """Queue a refresh scan of one checked company ({"name"}) or all checked companies
+        ({} or {"all": true}, or {"names": [...]})."""
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                'send {}, {"all": true}, {"name": company}, or {"names": [companies]}',
+            )
+        keys = set(body)
+        usage_msg = 'send {}, {"all": true}, {"name": company}, or {"names": [companies]}'
+        if not keys or keys == {"all"}:
+            if "all" in body and body["all"] is not True:
+                raise _Refused(HTTPStatus.BAD_REQUEST, usage_msg)
+            targets = self._onboarding().selected_companies()
+            if not targets:
+                raise _Refused(
+                    HTTPStatus.CONFLICT, "Check at least one company first to refresh it"
+                )
+        elif keys == {"name"}:
+            name = self._name(body)
+            c = self._listed(name)
+            if not c.get("selected"):
+                raise _Refused(HTTPStatus.CONFLICT, f"Check {c['name']} first to scan it")
+            targets = [str(c["name"])]
+        elif keys == {"names"}:
+            names = body["names"]
+            if (
+                not isinstance(names, list)
+                or not names
+                or not all(isinstance(n, str) and " ".join(n.split()) for n in names)
+            ):
+                raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"names": [companies]}')
+            listed = [self._listed(n) for n in names]
+            for c in listed:
+                if not c.get("selected"):
+                    raise _Refused(HTTPStatus.CONFLICT, f"Check {c['name']} first to scan it")
+            targets = list(dict.fromkeys(str(c["name"]) for c in listed))
+        else:
+            raise _Refused(HTTPStatus.BAD_REQUEST, usage_msg)
+        scans = self._ws().company_scans
+        if scans is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_RESCAN)
+        queued = scans.submit(targets)
+        return self._companies() | {"queued": queued}
+
+    def _discover(self, body) -> dict:
+        """Start aggregator-assisted online discovery via discovery.py for this account."""
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {} or {"queries": [search terms]}')
+        disc = self._ws().discovery
+        if disc is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "online discovery is unavailable")
+        queries_val = body.get("queries")
+        query_val = body.get("query")
+        queries: list[str] = []
+        if queries_val is not None:
+            if not isinstance(queries_val, list) or not all(
+                isinstance(q, str) for q in queries_val
+            ):
+                raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"queries": [search terms]}')
+            queries.extend(" ".join(q.split()) for q in queries_val if q.strip())
+        if query_val is not None:
+            if not isinstance(query_val, str):
+                raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"query": search terms}')
+            if q := " ".join(query_val.split()):
+                queries.append(q)
+        filter_prefs = body.get("filter_prefs", False)
+        if not isinstance(filter_prefs, bool):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "filter_prefs must be true or false")
+        return disc.start(queries, filter_prefs=filter_prefs)
+
     # --- apply and open ---
 
     def _apply(self, body) -> dict:
@@ -2819,7 +3365,7 @@ class Handler(BaseHTTPRequestHandler):
         only = "only ready packets are rebuilt" if rebuild else "only new jobs are built"
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
-        self._need_agent("Building an application packet")
+        self._need_agent("Building an application packet", setup_required=True)
         with ws.open_db() as db:
             for job_id in ids:
                 row = self._row(db, job_id)
@@ -2886,6 +3432,7 @@ class Handler(BaseHTTPRequestHandler):
         if what in (REVIEW_ZIP, REVIEW_PDF_ZIP):
             if what == REVIEW_PDF_ZIP and not can_pdf:
                 raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, NO_PDF)
+            self._need_approved(folder)
             pdfs = [p for p in pieces if p["pdf"]] if what == REVIEW_PDF_ZIP else []
             with tempfile.TemporaryFile() as archive:
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -2930,6 +3477,20 @@ class Handler(BaseHTTPRequestHandler):
                 "files": packet_files(folder),
             }
         )
+
+    def _need_approved(self, folder: Path) -> None:
+        """Refuse (403) a packet's archive until the person has approved the packet as it is
+        now: an approval is cleared by any change to its files."""
+        ws = self._ws()
+        cache = Previews(
+            ws.account_folder() / "runs" / "previews",
+            exporters=getattr(ws.previews, "exporters", None),
+        )  # the store packet_api approves into
+        if not cache.is_approved(folder):
+            raise _Refused(
+                HTTPStatus.FORBIDDEN,
+                f"Approve {folder.name} first: its archive downloads once you have",
+            )
 
     def _rename_documents(self, row: dict) -> str:
         """Name the documents of a packet built before the applicant's name was known after
@@ -2982,7 +3543,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.BAD_REQUEST, f"say what to change in at most {MAX_REQUEST} characters"
             )
-        self._need_agent("Revising your documents")
+        self._need_agent("Revising your documents", setup_required=True)
         _, folder = self._packet(job_id)
         if not (folder / apply.piece_file(folder, piece)).is_file():
             raise _Refused(
@@ -3023,7 +3584,7 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST,
                 f"say what the form asks in at most {MAX_REQUEST} characters",
             )
-        self._need_agent("Adding to your documents")
+        self._need_agent("Adding to your documents", setup_required=True)
         row, folder = self._packet(job_id)
         label = apply.REVISABLE[piece]
         if piece != "answers" and (folder / apply.piece_file(folder, piece)).exists():
@@ -3350,6 +3911,43 @@ class Handler(BaseHTTPRequestHandler):
         ids = _job_ids(body)
         return self._removed_or_restored(ids, lambda db: db.restore_jobs(ids))
 
+    def _toggle_job(self, body) -> dict:
+        """Toggle a job on (active) or off (removed), or set active/selected explicitly."""
+        if not isinstance(body, dict) or not _is_id(body.get("id")):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"id": job id}')
+        job_id = body["id"]
+        state_keys = [
+            k for k in ("active", "selected", "enabled") if k in body and body[k] is not None
+        ]
+        if len(state_keys) > 1:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST, 'send at most one of "active", "selected", or "enabled"'
+            )
+        desired: bool | None = None
+        if state_keys:
+            val = body[state_keys[0]]
+            if not isinstance(val, bool):
+                raise _Refused(HTTPStatus.BAD_REQUEST, f"{state_keys[0]} must be true or false")
+            desired = val
+        with self._edit_db() as db:
+            row = db.get(job_id)
+            turn_on = bool(row["removed"]) if desired is None else desired
+            if turn_on:
+                db.restore_jobs([job_id])
+            else:
+                db.remove_jobs([job_id], date.today().isoformat())
+            updated = db.get(job_id)
+            rows, gone = db.list(), db.list(removed=True)
+        job, table = self._job_and_table(updated, rows)
+        return {
+            "ok": True,
+            "id": job_id,
+            "active": not bool(updated["removed"]),
+            "job": job,
+            "jobs": table,
+            "removed": len(self._shown(gone)),
+        }
+
     def _removed_or_restored(self, ids: list[int], change) -> dict:
         """Make change (a removal or restore of ids) in one backed-up write, then return the
         table ranked again (jobs) and how many removed jobs the Removed jobs list holds."""
@@ -3382,7 +3980,39 @@ class Handler(BaseHTTPRequestHandler):
         hidden = body.get("hidden") if isinstance(body, dict) else None
         return {"layout": self._ws().columns.save(order, hidden)}
 
-    def _add_manual(self, body) -> dict:
+    def _validate_manual_url(self, body) -> str:
+        """Validate and resolve a manual job's URL before profile-completion gating.
+
+        Empty/omitted URLs are allowed. Direct aggregator URLs are rejected unless the URL
+        is an aggregator redirect carrying a verified canonical company/ATS destination;
+        non-career URLs are also rejected.
+        """
+        if not isinstance(body, dict):
+            return ""
+        raw = body.get("url")
+        if raw is None:
+            return ""
+        if not isinstance(raw, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "url must be text")
+        text = raw.strip()
+        if not text:
+            return ""
+        company = (
+            str(body.get("company") or "").strip() if isinstance(body.get("company"), str) else ""
+        )
+        try:
+            cleaned = manual.resolve_link(text, company=company)
+        except manual.EntryError as e:
+            raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
+        if posting.is_non_career_url(cleaned):
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                f"Not a career site or ATS board URL ({cleaned!r}): provide the company's own "
+                "career site or ATS board link instead",
+            )
+        return cleaned
+
+    def _add_manual(self, body, *, clean_url: str | None = None) -> dict:
         """Add a job manually from the UI: title + company required, url, how you learned of
         it (learned_via) and notes optional. The day's first change backs up the database,
         as an edit does; a new account's first job creates it (_write_db)."""
@@ -3390,7 +4020,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": "...", "company": "..."}')
         title = str(body.get("title") or "").strip()
         company = str(body.get("company") or "").strip()
-        url = str(body.get("url") or "").strip()
+        url = clean_url if clean_url is not None else self._validate_manual_url(body)
         notes = str(body.get("notes") or "").strip()
         learned_via = str(body.get("learned_via") or "").strip()
         if not title or not company:

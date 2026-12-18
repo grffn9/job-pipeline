@@ -384,3 +384,88 @@ def test_the_settings_the_agent_is_told_about_are_the_readable_boards():
     assert settings["greenhouse"] == ("board",)
     assert settings["workday"] == ("host", "tenant", "site")
     assert "llm" not in settings and "none" not in settings
+
+
+def test_from_url_maps_ats_boards_and_career_sites_and_rejects_aggregators():
+    assert boards.from_url("https://boards.greenhouse.io/acme") == {
+        "source": "greenhouse",
+        "board": "acme",
+    }
+    assert boards.from_url("https://acme.wd5.myworkdayjobs.com/en-US/Careers") == {
+        "source": "workday",
+        "host": "acme.wd5.myworkdayjobs.com",
+        "tenant": "acme",
+        "site": "Careers",
+    }
+    assert boards.from_url("https://jobs.smartrecruiters.com/Acme") == {
+        "source": "smartrecruiters",
+        "company": "Acme",
+    }
+    assert boards.from_url("https://careers.acme.example/jobs") == {
+        "source": "llm",
+        "careers_url": "https://careers.acme.example/jobs",
+    }
+    assert boards.from_url("https://careers.acme.example/jobs", allow_llm=False) is None
+    assert boards.from_url("https://www.linkedin.com/jobs/view/123") is None
+    assert boards.from_url("http://127.0.0.1/careers") is None
+
+
+def test_resolve_url_requires_ats_or_verified_employer_career_site():
+    assert (
+        boards.resolve_url(
+            "https://customboard.example/jobs/123",
+            company="Acme",
+        )
+        is None
+    )
+    assert (
+        boards.resolve_url(
+            "https://careers.acme.example/privacy",
+            company="Acme",
+        )
+        is None
+    )
+    assert (
+        boards.resolve_url(
+            "https://careers.acme.example/jobs/42",
+            company="Acme",
+            blocked_hosts=("acme.example",),
+        )
+        is None
+    )
+    res = boards.resolve_url(
+        "https://careers.acme.example/jobs/42",
+        company="Acme",
+    )
+    assert res is not None and res.kind == "career_site"
+    mapped = boards.resolve_url(
+        "https://jobs.otherbrand.example/openings/9",
+        company="Acme",
+        sources={"Acme": {"source": "llm", "careers_url": "https://jobs.otherbrand.example"}},
+    )
+    assert mapped is not None and mapped.kind == "career_site"
+
+
+def test_resolve_url_rejects_another_employers_ats_board_and_reads_the_right_page_link():
+    other = "https://boards.greenhouse.io/globex/jobs/7"
+    assert boards.resolve_url(other, company="Acme") is None
+    res = boards.resolve_url("https://boards.greenhouse.io/acme/jobs/7", company="Acme")
+    assert res is not None and res.kind == "ats_posting"
+    # An ATS link that isn't the company's own is fine when sources.yaml maps that board to it.
+    mapped = boards.resolve_url(
+        other, company="Acme", sources={"Acme": {"source": "greenhouse", "board": "globex"}}
+    )
+    assert mapped is not None and mapped.source == "greenhouse"
+
+    page = (
+        '<html><body><a href="https://boards.greenhouse.io/globex/jobs/7">Related jobs</a>'
+        '<a href="https://careers.acme.example/jobs/42">Apply</a></body></html>'
+    )
+    res = boards.resolve_url(
+        "https://www.indeed.com/viewjob?jk=abc", company="Acme", fetch_page=lambda _u: page
+    )
+    assert res is not None and res.url == "https://careers.acme.example/jobs/42"
+    res = boards.resolve_url(
+        "https://www.indeed.com/viewjob?jk=abc", company="Initech", fetch_page=lambda _u: page
+    )
+    assert res is None

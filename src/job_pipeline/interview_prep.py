@@ -1,0 +1,343 @@
+"""Tailored interview practice questions and preparation advice for one job.
+
+The prompt (prompt_files/interview-prep.md) is built from the job posting, the user's profile and
+application packet text when present, and the job's stage and logged interviews
+(`interviews.InterviewStore`). The call goes through the AI backend's `run`, the llm.py entry
+point (`llm.Backend`/`Chain` or `router.Router`), so its ledger, budget and pause rules apply;
+nothing here logs prompt text. Posting text is untrusted, so the call is made with tools off
+(`web=False`) under a task the router only gives to sandboxed models.
+
+Results are saved in `profiles/<key>/interview_prep.json`, keyed by job and interview entry, so
+one user's prep is never read from another's folder.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import accounts, apply, prompts
+from .interviews import InterviewError, InterviewStore
+from .llm import NO_AI, AISetupRequired, LLMError, extract_json, user_backend
+
+__all__ = [
+    "InterviewPrep",
+    "InterviewPrepError",
+    "NoAIConfigured",
+    "build_prompt",
+    "entry_key",
+]
+
+PROMPT = "interview-prep"
+# The router's untrusted, no-tools task: pasted posting text is only ever read, never acted on.
+TASK = "read_posting"
+STORE_FILE = "interview_prep.json"
+POSTING_CHARS = 12_000
+BACKGROUND_CHARS = 8_000
+QUESTION_CHARS = 600
+MAX_QUESTIONS = 20
+MAX_ADVICE = 12
+TEXT_SUFFIXES = (".md", ".txt", ".docx")
+KINDS = ("upcoming", "prior")
+
+
+class InterviewPrepError(RuntimeError):
+    """Prep that can't be built or read."""
+
+
+class NoAIConfigured(InterviewPrepError, AISetupRequired):
+    """The user has no AI connected, so no request was made: llm.AISetupRequired, answered
+    409 ``{"error": NO_AI, "code": "ai_setup_required"}`` like every web AI action."""
+
+
+def entry_key(job_id: int, kind: str | None = None, interview_id: int | None = None) -> str:
+    """The storage key for a job, or one of its interview entries."""
+    if kind is None:
+        return f"job-{int(job_id)}"
+    if kind not in KINDS or interview_id is None:
+        raise InterviewPrepError(f"interview must be one of {KINDS} with an id")
+    return f"job-{int(job_id)}/{kind}-{int(interview_id)}"
+
+
+def _read_text(path: Path) -> str:
+    try:
+        if path.suffix.lower() == ".docx":
+            return apply.docx_text(path)
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    except (OSError, ValueError):
+        return ""
+
+
+def _folder_text(folder: Path, limit: int) -> str:
+    if not folder.is_dir():
+        return ""
+    parts: list[str] = []
+    for path in sorted(folder.rglob("*")):
+        if path.is_file() and path.suffix.lower() in TEXT_SUFFIXES and (t := _read_text(path)):
+            parts.append(f"[{path.name}]\n{t.strip()}")
+    return "\n\n".join(parts)[:limit]
+
+
+def _line(label: str, value: object) -> str:
+    text = str(value or "").strip()
+    return f"{label}: {text}" if text else ""
+
+
+def _job_block(job: dict, stage: str, posting_text: str) -> str:
+    locations = job.get("locations")
+    lines = [
+        _line("Title", job.get("title")),
+        _line("Company", job.get("company")),
+        _line("Category", job.get("category")),
+        _line("Level", job.get("level")),
+        _line("Workplace", job.get("workplace")),
+        _line("Locations", ", ".join(locations) if isinstance(locations, list) else locations),
+        _line("Materials asked for", job.get("materials")),
+        _line("Application stage", stage or "not set"),
+        _line("User's notes on the job", job.get("notes")),
+    ]
+    body = "\n".join(x for x in lines if x)
+    posting = (posting_text or "").strip()[:POSTING_CHARS]
+    return f"{body}\n\nPosting text:\n{posting}" if posting else body
+
+
+def _entry_lines(kind: str, e: dict, target: bool) -> str:
+    when = e.get("scheduled_at") if kind == "upcoming" else e.get("occurred_at")
+    head = f"- {'TARGET ' if target else ''}{kind} interview"
+    fields = [
+        _line("when", when),
+        _line("round", e.get("round")),
+        _line("format", e.get("format")),
+        _line("interviewer", e.get("interviewer")),
+        _line("outcome", e.get("outcome")),
+        _line("notes", e.get("notes")),
+    ]
+    return head + ": " + "; ".join(f for f in fields if f)
+
+
+def build_prompt(
+    job: dict,
+    *,
+    stage: str = "",
+    posting_text: str = "",
+    background: str = "",
+    upcoming: list[dict] | None = None,
+    prior: list[dict] | None = None,
+    target: tuple[str, int] | None = None,
+    folder: Path | None = None,
+) -> str:
+    """The filled-in prompt. Every untrusted piece goes into the prompt's data tags."""
+    entries = [
+        _entry_lines(kind, e, target == (kind, e.get("id")))
+        for kind, rows in (("prior", prior or []), ("upcoming", upcoming or []))
+        for e in rows
+    ]
+    values = {
+        "job": _job_block(job, stage, posting_text),
+        "background": background.strip()[:BACKGROUND_CHARS],
+        "interviews": "\n".join(entries) or "No interviews are logged for this job yet.",
+    }
+    return prompts.render(prompts.find(PROMPT, folder), values)
+
+
+def _clean(text: object, limit: int = QUESTION_CHARS) -> str:
+    return " ".join(str(text or "").split())[:limit]
+
+
+def parse_reply(reply: str) -> dict:
+    """The questions and advice in the model's reply, or InterviewPrepError."""
+    try:
+        data = extract_json(reply)
+    except (LLMError, ValueError) as e:
+        raise InterviewPrepError(f"the AI's reply wasn't usable: {e}") from e
+    if not isinstance(data, dict):
+        raise InterviewPrepError("the AI's reply wasn't a JSON object")
+    questions = []
+    for q in data.get("questions") or []:
+        if isinstance(q, str):
+            q = {"question": q}
+        if not isinstance(q, dict) or not _clean(q.get("question")):
+            continue
+        questions.append(
+            {
+                "question": _clean(q.get("question")),
+                "category": _clean(q.get("category"), 40),
+                "why": _clean(q.get("why")),
+                "tips": _clean(q.get("tips")),
+            }
+        )
+    advice = [a for a in (_clean(x) for x in data.get("advice") or [] if x) if a]
+    if not questions:
+        raise InterviewPrepError("the AI's reply had no practice questions")
+    return {"questions": questions[:MAX_QUESTIONS], "advice": advice[:MAX_ADVICE]}
+
+
+class InterviewPrep:
+    """One user's interview prep, stored under profiles/<key>/."""
+
+    def __init__(
+        self,
+        profiles_dir: Path | str,
+        user: Mapping,
+        backend=None,
+        *,
+        prompts_dir: Path | None = None,
+    ):
+        self.profiles_dir = Path(profiles_dir)
+        self.user = user
+        self.paths = accounts.own_paths(self.profiles_dir, user)
+        self.backend = backend
+        self.prompts_dir = prompts_dir
+
+    @classmethod
+    def in_folder(
+        cls,
+        folder: Path | str,
+        backend=None,
+        *,
+        prompts_dir: Path | None = None,
+    ) -> InterviewPrep:
+        """The prep kept in one account's own folder (profiles/<key>/), for a caller that holds
+        the folder rather than the signed-in identity (`interview_api`)."""
+        folder = Path(folder)
+        prep = cls.__new__(cls)
+        prep.profiles_dir = folder.parent
+        prep.user = {}
+        prep.paths = accounts.Paths(
+            folder=folder,
+            db=folder / "jobs.db",
+            prefs=folder / "prefs.yaml",
+            applications=folder / "applications",
+            onboarding=folder / "onboarding",
+            resume=folder / "resume",
+            applicant=folder / "applicant.yaml",
+            browser_profile=folder / "browser-profile",
+            runs=folder / "runs",
+        )
+        prep.backend = backend
+        prep.prompts_dir = prompts_dir
+        return prep
+
+    @classmethod
+    def on_own_ai(
+        cls,
+        folder: Path | str,
+        *,
+        credential=None,
+        prompts_dir: Path | None = None,
+    ) -> InterviewPrep:
+        """The prep in one account's own folder, asking the AI that account connected itself
+        (llm.user_backend: its encrypted credentials there, never the server's keys or CLI
+        logins). llm.AISetupRequired when it has none, before any provider is asked."""
+        backend = user_backend(folder, credential=credential)
+        return cls.in_folder(folder, backend, prompts_dir=prompts_dir)
+
+    @property
+    def path(self) -> Path:
+        return self.paths.folder / STORE_FILE
+
+    # --- storage
+
+    def _read(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write(self, data: dict) -> None:
+        self.paths.folder.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.paths.folder, prefix=".interview_prep-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+    def get(self, job_id: int, interview: tuple[str, int] | None = None) -> dict | None:
+        """The saved prep for a job (or one of its interviews), or None."""
+        found = self._read().get(entry_key(job_id, *(interview or (None, None))))
+        return found if isinstance(found, dict) else None
+
+    # --- generating
+
+    def _require_ai(self) -> None:
+        if self.backend is None or not getattr(self.backend, "backends", True):
+            raise NoAIConfigured(NO_AI)
+
+    def generate(
+        self,
+        job_id: int,
+        interview: tuple[str, int] | None = None,
+        *,
+        posting_text: str = "",
+    ) -> dict:
+        """The saved prep, or new prep when there is none yet."""
+        return self.get(job_id, interview) or self.refresh(
+            job_id, interview, posting_text=posting_text
+        )
+
+    def refresh(
+        self,
+        job_id: int,
+        interview: tuple[str, int] | None = None,
+        *,
+        posting_text: str = "",
+    ) -> dict:
+        """Ask the AI again and replace the saved prep."""
+        self._require_ai()
+        with InterviewStore(self.paths.db) as store:
+            job = store.db.get(job_id)
+            stage = store.get_stage(job_id)
+            upcoming = store.list_upcoming(job_id)
+            prior = store.list_prior(job_id)
+        if interview is not None:
+            kind, iid = interview
+            if kind not in KINDS or not any(
+                e.get("id") == iid for e in (upcoming if kind == "upcoming" else prior)
+            ):
+                raise InterviewError(f"No {kind} interview {iid} for job {job_id}")
+        prompt = build_prompt(
+            job,
+            stage=stage,
+            posting_text=posting_text,
+            background=self._background_text(job),
+            upcoming=upcoming,
+            prior=prior,
+            target=interview,
+            folder=self.prompts_dir,
+        )
+        try:
+            reply = self.backend.run(prompt, web=False, task=TASK)
+        except AISetupRequired:  # its AI was disconnected since: the set-up prompt again
+            raise
+        except LLMError as e:
+            raise InterviewPrepError(f"couldn't generate interview prep: {e}") from e
+        result = parse_reply(reply)
+        result.update(
+            job_id=int(job_id),
+            interview=list(interview) if interview else None,
+            generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        data = self._read()
+        data[entry_key(job_id, *(interview or (None, None)))] = result
+        self._write(data)
+        return result
+
+    def _background_text(self, job: dict) -> str:
+        """The user's own profile (resume sources) and this job's packet text, when present."""
+        profile = _folder_text(self.paths.resume, BACKGROUND_CHARS)
+        name = apply.packet_name(job["id"], job.get("company", ""), job.get("title", ""))
+        packet = _folder_text(self.paths.applications / name, BACKGROUND_CHARS)
+        parts = []
+        if profile:
+            parts.append(f"Profile:\n{profile}")
+        if packet:
+            parts.append(f"Application packet:\n{packet}")
+        return "\n\n".join(parts)

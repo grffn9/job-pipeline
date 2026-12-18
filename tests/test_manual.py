@@ -741,3 +741,210 @@ def test_a_real_terminal_keeps_a_pasted_line_over_the_tty_limit(tmp_path):
         (row,) = db.list()
     saved = tmp_path / "apps" / apply.packet_for(row) / apply.DESCRIPTION
     assert long_line in saved.read_text(encoding="utf-8")
+
+
+# --- aggregator URL rejection and canonical resolution ---
+
+
+@pytest.mark.parametrize(
+    "agg_url",
+    [
+        "https://www.linkedin.com/jobs/view/1234567890",
+        "https://linkedin.com/jobs/view/123",
+        "https://www.indeed.com/viewjob?jk=abcdef123456",
+        "https://uk.indeed.com/viewjob?jk=999",
+        "https://www.indeed.co.uk/viewjob?jk=888",
+        "https://www.glassdoor.com/job-listing/ml-engineer-acme-JV_IC1154532.htm",
+        "https://www.ziprecruiter.com/c/Acme/Job/Electrician/-in-Denver,CO",
+    ],
+)
+def test_direct_aggregator_urls_are_rejected_by_clean_link(agg_url):
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.clean_link(agg_url)
+
+
+def test_aggregator_url_is_accepted_when_resolved_to_company_or_ats_board():
+    agg = "https://www.linkedin.com/jobs/view/1234567890"
+    canonical = "https://boards.greenhouse.io/acme/jobs/42"
+    assert manual.clean_link(agg, resolve=lambda _u: canonical) == canonical
+
+    # A resolver returning another aggregator URL or empty string must still be rejected.
+    with pytest.raises(manual.EntryError):
+        manual.clean_link(agg, resolve=lambda _u: "https://www.indeed.com/viewjob?jk=1")
+    with pytest.raises(manual.EntryError):
+        manual.clean_link(agg, resolve=lambda _u: "")
+
+
+def test_aggregator_redirect_url_is_rejected_without_verification_or_privacy_target():
+    for redir in (
+        "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fexample.org%2Fprivacy",
+        "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fcareers.acme.example%2Fjobs%2F42",
+        "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fwww.linkedin.com%2Fjobs%2Fview%2F1",
+    ):
+        with pytest.raises(manual.EntryError, match="aggregator"):
+            manual.clean_link(redir)
+
+    # A resolver returning a privacy policy URL is also rejected.
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.clean_link(
+            "https://www.indeed.com/viewjob?jk=abc",
+            resolve=lambda _u: "https://example.org/privacy",
+        )
+
+
+def test_resolve_link_extracts_canonical_url_from_public_page_and_blocks_gates():
+    agg = "https://www.indeed.com/viewjob?jk=123"
+    html = (
+        '<html><body><a href="https://jobs.lever.co/acme/'
+        'c8e7cb17-1934-499d-8f0b-7a5976a8ffd2">Apply</a></body></html>'
+    )
+    assert (
+        manual.resolve_link(agg, fetch_html=lambda _u: html)
+        == "https://jobs.lever.co/acme/c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
+    )
+
+    ats_redir = (
+        "https://www.indeed.com/rc/clk?jk=abc&url="
+        "https%3A%2F%2Fboards.greenhouse.io%2Facme%2Fjobs%2F42"
+    )
+    assert manual.resolve_link(ats_redir) == "https://boards.greenhouse.io/acme/jobs/42"
+
+    privacy_redir = "https://www.indeed.com/rc/clk?jk=abc&url=https%3A%2F%2Fexample.org%2Fprivacy"
+    with pytest.raises(manual.EntryError):
+        manual.resolve_link(privacy_redir)
+
+    privacy_page = '<html><body><a href="https://example.org/privacy">Privacy</a></body></html>'
+    with pytest.raises(manual.EntryError):
+        manual.resolve_link(agg, fetch_html=lambda _u: privacy_page)
+
+    gated = "<html><title>Just a moment</title><p>Verify you are human</p></html>"
+    with pytest.raises(manual.EntryError):
+        manual.resolve_link(agg, fetch_html=lambda _u: gated)
+
+
+def test_from_link_draft_and_enter_reject_direct_aggregator_urls(adding, monkeypatch):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    agg = "https://www.linkedin.com/jobs/view/123456"
+    monkeypatch.setattr(posting, "get_text", lambda _u: pytest.fail("must not fetch aggregator"))
+
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.from_link(agg, None)
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.draft(agg, LONG_POSTING, None)
+    assert run_add(adding, agg, "--company", "Acme", "--title", "Electrician") == 2
+    assert not adding.db.exists()
+
+
+def test_batch_add_rejects_aggregator_url_cleanly_while_saving_valid_links(batch, capsys):
+    agg = "https://www.glassdoor.com/job-listing/x"
+    batch.file.write_text(f"{GOOD_1}\n{agg}\n{GOOD_2}\n", encoding="utf-8")
+    assert run_add(batch, "--file", str(batch.file)) == 1
+    out = capsys.readouterr().out
+    assert "aggregator" in out.lower()
+    assert "Done: 2 added, 0 already saved, 1 failed." in out
+    with JobDB(batch.db, create=False) as db:
+        assert sorted(r["url"] for r in db.list()) == [GOOD_1, GOOD_2]
+
+
+def test_enter_accepts_resolved_aggregator_url(adding, monkeypatch):
+    monkeypatch.setattr(manual, "interactive", lambda: False)
+    agg = "https://www.ziprecruiter.com/c/Acme/Job/Technician/-in-Denver,CO"
+    canonical = "https://careers.acme.example/jobs/99"
+    adding.pages[canonical] = LONG_POSTING
+    entry = manual.enter(
+        manual.Given(link=agg, company="Acme", title="HVAC Technician"),
+        None,
+        lambda _msg: None,
+        lambda _link: None,
+        resolve=lambda _u: canonical,
+    )
+    assert entry.job.url == canonical
+    assert entry.fetched is True
+
+
+def test_resolve_link_accepts_a_page_link_only_when_it_establishes_the_destination():
+    agg = "https://www.indeed.com/viewjob?jk=abc"
+
+    def page(*links):
+        return lambda _u: "<html><body>" + "".join(links) + "</body></html>"
+
+    newsletter = '<a href="https://example.org/newsletter">Get job alerts</a>'
+    related = '<a href="https://boards.greenhouse.io/globex/jobs/7">Related jobs</a>'
+    ours = '<a href="https://boards.greenhouse.io/acme/jobs/9">Apply</a>'
+
+    # A link that is neither an ATS board nor a verifiable company site is never the answer.
+    for company in ("", "Acme"):
+        with pytest.raises(manual.EntryError, match="aggregator"):
+            manual.resolve_link(agg, fetch_html=page(newsletter), company=company)
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.resolve_link(agg, fetch_html=page(newsletter, related), company="Acme")
+    # Several boards and no company to choose between them is ambiguous, not a guess.
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.resolve_link(agg, fetch_html=page(related, ours))
+
+    assert manual.resolve_link(agg, fetch_html=page(newsletter, ours)) == (
+        "https://boards.greenhouse.io/acme/jobs/9"
+    )
+    assert manual.resolve_link(agg, fetch_html=page(related, ours), company="Acme") == (
+        "https://boards.greenhouse.io/acme/jobs/9"
+    )
+
+
+# An Indeed posting page as served: its own Apply button, then a list of other employers' jobs.
+INDEED_APPLY_PAGE = """<html><body>
+<h1 class="jobsearch-JobInfoHeader-title">Machine Learning Engineer</h1>
+<div data-testid="inlineHeader-companyName">Acme</div>
+<div id="applyButtonLinkContainer">
+  <a href="https://careers.acme.example/jobs/42" class="css-1oxck4n">Apply on company site</a>
+</div>
+<div id="jobDescriptionText"><p>Build models.</p></div>
+<section>
+  <h2>Related jobs</h2>
+  <ul><li><a href="https://boards.greenhouse.io/globex/jobs/7">ML Engineer</a> Globex</li></ul>
+</section>
+</body></html>"""
+
+# The same links with no Apply control: nothing on the page says which one is this job's.
+AMBIGUOUS_PAGE = """<html><body>
+<h1>Machine Learning Engineer</h1>
+<p><a href="https://careers.acme.example/jobs/42">Acme careers</a></p>
+<p><a href="https://boards.greenhouse.io/globex/jobs/7">ML Engineer at Globex</a></p>
+</body></html>"""
+
+
+def test_resolve_link_follows_the_pages_apply_link_over_related_jobs():
+    agg = "https://www.indeed.com/viewjob?jk=abc"
+    # The default (empty) company: the Apply button, not the only ATS link, decides.
+    assert manual.resolve_link(agg, fetch_html=lambda _u: INDEED_APPLY_PAGE) == (
+        "https://careers.acme.example/jobs/42"
+    )
+    assert manual.resolve_link(agg, fetch_html=lambda _u: INDEED_APPLY_PAGE, company="Acme") == (
+        "https://careers.acme.example/jobs/42"
+    )
+    # An Apply button for another employer than the one entered is not this job.
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.resolve_link(agg, fetch_html=lambda _u: INDEED_APPLY_PAGE, company="Globex")
+
+
+def test_resolve_link_fails_when_no_single_apply_destination_is_identified():
+    agg = "https://www.indeed.com/viewjob?jk=abc"
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.resolve_link(agg, fetch_html=lambda _u: AMBIGUOUS_PAGE)
+    # Two Apply buttons that lead to different places are no clearer.
+    two = (
+        '<html><body><div class="apply-button">'
+        '<a href="https://careers.acme.example/jobs/42">Apply</a></div>'
+        '<a class="applyButton" href="https://boards.greenhouse.io/globex/jobs/7">Apply now</a>'
+        "</body></html>"
+    )
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.resolve_link(agg, fetch_html=lambda _u: two)
+    # An Apply button that leads to a policy page names no destination, and no other link
+    # on the page stands in for it.
+    privacy = (
+        '<html><body><div id="applyButtonLinkContainer">'
+        '<a href="https://example.org/privacy">Apply</a></div>'
+        '<a href="https://boards.greenhouse.io/acme/jobs/9">Acme</a></body></html>'
+    )
+    with pytest.raises(manual.EntryError, match="aggregator"):
+        manual.resolve_link(agg, fetch_html=lambda _u: privacy)

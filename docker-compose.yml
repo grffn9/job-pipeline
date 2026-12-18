@@ -15,7 +15,10 @@ services:
       ALLOWED_EMAILS: ${ALLOWED_EMAILS}
       OWNER_EMAIL: ${OWNER_EMAIL:-}
       ALLOWED_SERVICE_TOKENS: ${ALLOWED_SERVICE_TOKENS:-}
-      # Who else may use this server's AI; unset, the owner alone, and the rest bring their own.
+      # Whether web accounts may use this server's own AI at all (off: each brings its own, the
+      # owner's too): JOB_PIPELINE_WEB_HOST_AI=1 lends it to the owner, AI_ALLOWED_EMAILS to those
+      # it lists.
+      JOB_PIPELINE_WEB_HOST_AI: ${JOB_PIPELINE_WEB_HOST_AI:-}
       AI_ALLOWED_EMAILS: ${AI_ALLOWED_EMAILS:-}
       # Apply and scan processes at once across accounts, and each account's packets per day.
       JOB_PIPELINE_MAX_RUNS: ${JOB_PIPELINE_MAX_RUNS:-1}

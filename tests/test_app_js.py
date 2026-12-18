@@ -35,11 +35,14 @@ def run_page(
     storage: dict | None = None,
     call: list | None = None,
     search: str = "",
+    statuses: dict | None = None,
+    held: list[str] | None = None,
 ) -> dict:
     """What the page shows and asks for; locked: the profile isn't set up (the page stays locked
     until an "unlock" action), else it is unlocked once started, as onboarding.js does; storage:
     what localStorage holds when the page loads; confirm: answer every window.confirm OK; call:
-    [function name, *args], a page function to call, its result in "called"."""
+    [function name, *args], a page function to call, its result in "called"; statuses: {path:
+    {status, body}}, answers with that status."""
     setup = {
         "script": SCRIPT.read_text(encoding="utf-8"),
         "views": views,
@@ -51,6 +54,8 @@ def run_page(
         "storage": storage or {},
         "call": call,
         "search": search,
+        "statuses": statuses or {},
+        "held": held or [],
     }
     done = subprocess.run(
         [NODE, str(HARNESS)],
@@ -446,9 +451,27 @@ REVIEW = {
 }  # fmt: skip
 
 
-def review_views(jobs=None, runs=None):
+def packet_preview(approved):
+    return {
+        "packet": "12_Acme",
+        "approved": approved,
+        "documents": [
+            {"name": "12_Acme_Resume.docx", "kind": "resume", "text": "Jane <b>Doe</b>"},
+        ],
+        "answers": {
+            "present": True,
+            "file": "answers.md",
+            "text": "## 1. Why?\nAgents.",
+            "items": [],
+        },
+    }
+
+
+def review_views(jobs=None, runs=None, approved=True):
     out = views(jobs or [job(12, status="ready", can_apply=False, can_open=True)], runs)
     out["/api/review/12"] = REVIEW
+    out["/api/review/preview?job_id=12"] = packet_preview(approved)
+    out["/api/review/approve"] = {"job_id": 12, "approved": True}
     out["/api/review/revise"] = {"run": run(2, [12], "queued", what="revise")}
     return out
 
@@ -461,6 +484,44 @@ def test_a_built_packet_opens_for_review_over_the_page():
     assert "/api/review/12/packet.zip" in shown["links"]
     assert "/api/packet/12/12_Acme_Resume.docx" in shown["links"]
     assert "https://acme.example/jobs/12" in shown["links"]
+
+
+def test_the_review_shows_the_packet_as_plain_text_with_an_approve_button():
+    shown = run_page(review_views(approved=False), actions=[{"click": "review", "id": 12}])
+    assert "Jane <b>Doe</b>" in shown["packetPreview"]  # text, so the tag is not markup
+    assert "Agents." in shown["packetPreview"]
+    assert shown["reviewApprove"]["shown"] and not shown["reviewApprove"]["disabled"]
+
+
+def test_the_archive_download_stays_off_until_the_packet_is_approved():
+    shown = run_page(review_views(approved=False), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewZip"] == {"href": "", "disabled": True}
+    assert "/api/review/12/packet.zip" not in shown["links"]
+    assert "Not approved" in shown["reviewApprove"]["status"]
+
+
+def test_approving_enables_the_archive_download():
+    out = review_views(approved=False)
+    out["/api/review/preview?job_id=12"] = [packet_preview(False), packet_preview(True)]
+    shown = run_page(out, actions=[{"click": "review", "id": 12}, "approve"])
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/approve"]
+    assert sent == [{"job_id": 12}]
+    assert shown["reviewApprove"]["disabled"]  # approved: nothing more to press
+    assert shown["reviewZip"]["href"] == "/api/review/12/packet.zip"
+
+
+def test_a_packet_revision_goes_to_the_packet_route_with_the_job_id():
+    shown = run_page(
+        review_views(),
+        actions=[{"click": "review", "id": 12}, {"packetRevise": "Shorter"}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/revise"]
+    assert sent == [{"job_id": 12, "piece": "resume", "notes": "Shorter"}]
+
+
+def test_an_approved_packet_offers_its_archive():
+    shown = run_page(review_views(approved=True), actions=[{"click": "review", "id": 12}])
+    assert shown["reviewZip"] == {"href": "/api/review/12/packet.zip", "disabled": False}
 
 
 def test_the_review_says_when_it_left_out_a_stored_link_that_is_not_a_web_page():
@@ -491,6 +552,31 @@ def test_the_review_asks_the_ai_to_change_the_piece_shown():
     )
     sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/revise"]
     assert sent == [{"id": 12, "piece": "letter", "request": "Warmer opening"}]
+    assert shown["banner"] == ""
+
+
+def ended_revise_views(result: dict, state: str) -> dict:
+    """#12's review, whose change request runs and ends before the page's first look at its
+    runs: the page never sees it run."""
+    out = review_views()
+    done = run(2, [12], state, what="revise", results={"12": result})
+    out["/api/runs"] = [{"runs": []}, {"runs": [done]}]
+    return out
+
+
+def test_a_change_that_ends_before_the_page_sees_it_run_still_shows_in_the_review():
+    page = ended_revise_views({"state": "revised", "message": "letter revised"}, "done")
+    actions = [{"click": "review", "id": 12}, {"tab": "letter"}, {"revise": "Warmer opening"}]
+    shown = run_page(page, actions=actions)
+    assert "Made your change: the preview shows it" in shown["text"]
+    assert len([c for c in shown["calls"] if c["path"] == "/api/review/12"]) == 2  # reloaded
+
+
+def test_a_change_that_fails_before_the_page_sees_it_run_says_why_in_the_review():
+    page = ended_revise_views({"state": "failed", "message": "claude isn't signed in"}, "failed")
+    actions = [{"click": "review", "id": 12}, {"revise": "Warmer opening"}]
+    shown = run_page(page, actions=actions)
+    assert "Couldn't make your change: claude isn't signed in" in shown["text"]
     assert shown["banner"] == ""
 
 
@@ -1723,14 +1809,26 @@ def test_cell_menu_closes_on_escape_and_shows_error_when_reset_fails():
 
 def test_only_the_profile_shows_until_the_profile_is_set_up():
     shown = run_page(views([job(1)]), actions=["lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "data": False}
+    assert shown["tabs"] == {
+        "setup": True,
+        "jobs": False,
+        "companies": False,
+        "data": False,
+        "interviews": False,
+    }
     assert shown["download"] is False
 
 
 def test_jobs_runs_and_data_show_once_the_profile_is_set_up():
     shown = run_page(views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)},
                      actions=["unlock"])  # fmt: skip
-    assert shown["tabs"] == {"setup": True, "jobs": True, "companies": True, "data": True}
+    assert shown["tabs"] == {
+        "setup": True,
+        "jobs": True,
+        "companies": True,
+        "data": True,
+        "interviews": True,
+    }
     assert shown["download"] is True and shown["noData"] is False
 
 
@@ -1842,7 +1940,13 @@ def test_unlocking_again_does_not_load_everything_again():
 def test_locking_again_hides_jobs_runs_and_the_download():
     view = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], has_data=True)}
     shown = run_page(view, actions=["unlock", "lock"])
-    assert shown["tabs"] == {"setup": True, "jobs": False, "companies": False, "data": False}
+    assert shown["tabs"] == {
+        "setup": True,
+        "jobs": False,
+        "companies": False,
+        "data": False,
+        "interviews": False,
+    }
     assert shown["download"] is False
 
 
@@ -2946,3 +3050,736 @@ def test_sign_in_with_github_shows_the_code_to_type_at_github():
     (sent,) = [c for c in shown["calls"] if c["path"] == "/api/ai-key/device"]
     assert sent["body"] == {"provider": "copilot"}
     assert "WXYZ-0000" in shown["text"] and "https://github.com/login/device" in shown["links"]
+
+
+# --- Interview Prep ---
+
+HOSTILE = '<img src=x onerror="alert(1)">'
+
+
+def interview_job(id_: int = 7, **extra) -> dict:
+    """A tracked job as GET /api/interviews gives it (interview_api.list_interviews)."""
+    return {
+        "id": id_,
+        "company": "Acme",
+        "title": "ML Engineer",
+        "status": "applied",
+        "stage": "interviewing",
+        "upcoming": [
+            {
+                "id": 3,
+                "job_id": id_,
+                "scheduled_at": "2026-12-20T14:30:00",
+                "round": "Onsite",
+                "format": "Video",
+                "interviewer": "Ada Lovelace",
+                "notes": "Bring the demo",
+            }
+        ],
+        "prior": [],
+        "prep": None,
+    } | extra
+
+
+def prior(id_: int, when: str, outcome: str, notes: str = "") -> dict:
+    return {
+        "id": id_,
+        "job_id": 7,
+        "occurred_at": when,
+        "outcome": outcome,
+        "notes": notes,
+        "round": "",
+        "format": "",
+        "interviewer": "",
+    }
+
+
+STAGE_NAMES = ["applied", "screening", "interviewing", "offer", "rejected", "withdrawn"]
+
+
+def interview_views(jobs: list[dict], others: list[dict] | None = None) -> dict:
+    return views([job(1)]) | {
+        "/api/interviews": {"stages": STAGE_NAMES, "jobs": jobs, "others": others or []}
+    }
+
+
+def open_interviews(page: dict, actions: list | None = None, **kw) -> dict:
+    return run_page(page, actions=[{"openTab": "interviews"}, *(actions or [])], **kw)
+
+
+def test_index_html_has_the_interview_prep_tab_and_section():
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="tab-btn-interviews"' in page and "Interview Prep" in page
+    assert 'id="tab-interviews"' in page
+    for stage in STAGE_NAMES:
+        assert f'value="{stage}"' in page
+
+
+def test_the_interview_prep_tab_loads_its_jobs_when_opened():
+    shown = open_interviews(interview_views([interview_job()]))
+    assert "tab-interviews" in shown["views"]
+    assert [c["path"] for c in shown["calls"]].count("/api/interviews") == 1
+    texts = shown["interviews"]["cards"]["7"]
+    assert "Acme — ML Engineer" in texts
+    assert "2026-12-20 14:30" in texts and "Onsite · Video" in texts
+    assert "Interviewer: Ada Lovelace" in texts and "Bring the demo" in texts
+    # The stage selector offers every stage, with this job's picked.
+    assert [stage.lower() for stage in texts if stage.lower() in STAGE_NAMES] == STAGE_NAMES
+    assert shown["interviews"]["empty"] is False
+    assert shown["banner"] == ""
+
+
+def test_no_tracked_jobs_says_how_to_start_and_lists_jobs_to_track():
+    other = {"id": 9, "company": "Globex", "title": "Data Scientist"}
+    shown = open_interviews(interview_views([], [other]))
+    assert shown["interviews"]["empty"] is True
+    assert "#9 Globex — Data Scientist" in shown["interviews"]["trackOptions"]
+
+
+def test_job_interview_and_ai_text_is_shown_as_plain_text_never_markup():
+    prep = {
+        "questions": [
+            {
+                "question": f"<script>steal()</script> {HOSTILE}",
+                "category": "<b>technical</b>",
+                "why": "<i>why</i>",
+                "tips": "<a href=javascript:x>tips</a>",
+            }
+        ],
+        "advice": [f"<u>advice</u> {HOSTILE}"],
+        "generated_at": "2026-12-15T10:00:00+00:00",
+    }
+    hostile = interview_job(
+        company=HOSTILE,
+        title="<b>Engineer</b>",
+        upcoming=[
+            {
+                "id": 3,
+                "job_id": 7,
+                "scheduled_at": "2026-12-20",
+                "round": "<em>Onsite</em>",
+                "format": "",
+                "interviewer": HOSTILE,
+                "notes": "<script>x()</script>",
+            }
+        ],
+        prior=[prior(1, "2026-12-01", "<b>advanced</b>", "<img src=y>")],
+        prep=prep,
+    )
+    other = {"id": 9, "company": HOSTILE, "title": "<b>Other</b>"}
+    shown = open_interviews(interview_views([hostile], [other]))
+    texts = shown["interviews"]["cards"]["7"]
+    assert f"{HOSTILE} — <b>Engineer</b>" in texts
+    assert f"Interviewer: {HOSTILE}" in texts and "<script>x()</script>" in texts
+    assert "Outcome: <b>advanced</b>" in texts and "<img src=y>" in texts
+    assert f"<script>steal()</script> {HOSTILE}" in texts
+    assert "<b>technical</b>" in texts and "Why they may ask: <i>why</i>" in texts
+    assert f"<u>advice</u> {HOSTILE}" in texts
+    assert f"#9 {HOSTILE} — <b>Other</b>" in shown["interviews"]["trackOptions"]
+    assert shown["markup"] == []  # nothing was ever set as innerHTML
+
+
+def test_the_interview_history_shows_oldest_first_with_outcomes_and_notes():
+    rows = [
+        prior(2, "2026-12-12", "Offer", "Final round"),
+        prior(1, "2026-11-02", "Moved on", "Phone screen"),
+        prior(3, "2026-11-20", "", "Take-home"),
+    ]
+    shown = open_interviews(interview_views([interview_job(prior=rows)]))
+    texts = shown["interviews"]["cards"]["7"]
+    at = [texts.index(d) for d in ("2026-11-02", "2026-11-20", "2026-12-12")]
+    assert at == sorted(at)
+    assert "Outcome: Moved on" in texts and "Outcome: Offer" in texts
+    assert texts.index("Phone screen") < texts.index("Take-home") < texts.index("Final round")
+
+
+def test_picking_a_stage_and_tracking_a_job_send_the_stage_endpoint():
+    page = interview_views([interview_job()], [{"id": 9, "company": "Globex", "title": "DS"}])
+    page["/api/interviews/stage"] = {"job_id": 7, "stage": "offer"}
+    shown = open_interviews(
+        page, [{"interviewStage": 7, "value": "offer"}, {"track": 9, "stage": "screening"}]
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/interviews/stage"]
+    assert sent == [{"job_id": 7, "stage": "offer"}, {"job_id": 9, "stage": "screening"}]
+    assert shown["banner"] == ""
+
+
+def test_adding_and_editing_an_upcoming_interview_and_logging_one():
+    page = interview_views([interview_job()])
+    page["/api/interviews/upcoming"] = {"interview": {"id": 4}}
+    page["/api/interviews/upcoming/edit"] = {"interview": {"id": 3}}
+    page["/api/interviews/prior"] = {"interview": {"id": 5}}
+    new = {
+        "scheduled_at": "2026-12-22T09:00",
+        "round": "Phone screen",
+        "format": "Phone",
+        "interviewer": "Grace",
+        "notes": "Recruiter call",
+    }
+    logged = {"occurred_at": "2026-12-10", "outcome": "Moved on", "notes": "Went well"}
+    shown = open_interviews(
+        page,
+        [
+            {"interviewForm": "new-upcoming", "id": 7, "values": new},
+            {"interviewClick": "edit-upcoming", "id": 7},
+            {"interviewForm": "edit-upcoming", "id": 7, "values": {"notes": "Bring the slides"}},
+            {"interviewForm": "log-prior", "id": 7, "values": logged},
+        ],
+    )
+    body = {c["path"]: c["body"] for c in shown["calls"] if c["method"] == "POST"}
+    assert body["/api/interviews/upcoming"] == {"job_id": 7, **new}
+    edit = body["/api/interviews/upcoming/edit"]
+    assert edit["id"] == 3 and edit["notes"] == "Bring the slides"
+    assert edit["scheduled_at"] == "2026-12-20T14:30" and edit["interviewer"] == "Ada Lovelace"
+    assert body["/api/interviews/prior"] == {
+        "job_id": 7,
+        "round": "",
+        "interviewer": "",
+        **logged,
+    }
+    assert shown["banner"] == ""
+
+
+def test_generate_and_refresh_show_practice_questions_and_advice():
+    made = {
+        "questions": [{"question": "Why Acme?", "category": "behavioral", "why": "", "tips": ""}],
+        "advice": ["Research the team."],
+        "generated_at": "2026-12-16T09:00:00+00:00",
+    }
+    page = interview_views([interview_job()])
+    page["/api/interviews/prep"] = {"prep": made}
+    page["/api/interviews/prep/refresh"] = {"prep": made | {"advice": ["Sleep well."]}}
+    first = open_interviews(page)
+    assert first["interviews"]["buttons"]["7"]["primary prep-generate"] is False
+    assert first["interviews"]["buttons"]["7"]["prep-refresh"] is True  # nothing to refresh yet
+    shown = open_interviews(
+        page,
+        [{"interviewClick": "prep-generate", "id": 7}, {"interviewClick": "prep-refresh", "id": 7}],
+    )
+    sent = [c for c in shown["calls"] if c["path"].startswith("/api/interviews/prep")]
+    assert [(c["path"], c["body"]) for c in sent] == [
+        ("/api/interviews/prep", {"job_id": 7}),
+        ("/api/interviews/prep/refresh", {"job_id": 7}),
+    ]
+    texts = shown["interviews"]["cards"]["7"]
+    assert "Why Acme?" in texts and "Sleep well." in texts and "Research the team." not in texts
+    assert "Generate" in texts and "Refresh" in texts
+    assert shown["interviews"]["aiSetup"]["shown"] is False
+
+
+def test_no_ai_shows_the_set_up_your_ai_prompt_not_an_error():
+    setup_required = {
+        "status": 409,
+        "body": {"error": "Connect your AI first.", "code": "ai_setup_required"},
+    }
+    shown = open_interviews(
+        interview_views([interview_job()]),
+        [{"interviewClick": "prep-generate", "id": 7}],
+        statuses={"/api/interviews/prep": setup_required},
+    )
+    assert shown["interviews"]["aiSetup"] == {"shown": True, "text": "Connect your AI first."}
+    # The prompt (in index.html, which the fake page doesn't load) says to set up the AI.
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="interview-ai-setup-open">Set up your AI</button>' in page
+    assert "<strong>Set up your AI</strong>" in page
+    assert shown["banner"] == ""
+    # Its button goes to the Profile, where the AI is connected.
+    shown = open_interviews(
+        interview_views([interview_job()]),
+        [{"interviewClick": "prep-generate", "id": 7}, {"press": "interview-ai-setup-open"}],
+        statuses={"/api/interviews/prep": setup_required},
+    )
+    assert shown["views"] == ["tab-setup"]
+
+
+def test_a_prep_failure_that_is_not_setup_shows_the_error_banner():
+    shown = open_interviews(
+        interview_views([interview_job()]),
+        [{"interviewClick": "prep-generate", "id": 7}],
+        failing={"/api/interviews/prep": "the AI's reply wasn't usable"},
+    )
+    assert shown["banner"] == "Couldn't get practice questions: the AI's reply wasn't usable"
+    assert shown["interviews"]["aiSetup"]["shown"] is False
+
+
+# --- online discovery and company/job management ---
+
+
+def test_index_html_exposes_discovery_and_management_controls():
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="discover-jobs"' in page
+    assert 'id="discover-dialog"' in page
+    assert 'id="discover-status"' in page
+    assert 'id="refresh-checked-companies"' in page
+    assert 'id="company-add-name" name="name" maxlength="100"' in page
+    assert 'id="add-company" name="company" maxlength="200"' in page
+    assert 'id="add-title" name="title" maxlength="300"' in page
+    assert "innerHTML" not in SCRIPT.read_text(encoding="utf-8")
+
+
+def test_online_discovery_runs_polls_and_renders_results_as_plain_text():
+    running = {"state": "running", "queries": ["AI Engineer", "ML Ops"]}
+    done = {
+        "state": "done",
+        "queries": ["AI Engineer", "ML Ops"],
+        "fetched": 5,
+        "discovered": 1,
+        "added": 1,
+        "updated": 0,
+        "discarded": 2,
+        "errors": [{"aggregator": "Indeed", "error": "<script>alert(1)</script>"}],
+        "error": "",
+        "jobs": [
+            {
+                "company": "Acme <img src=x>",
+                "title": "AI Engineer",
+                "url": "https://acme.example/jobs/99",
+                "aggregator": "LinkedIn",
+                "resolution": "redirect",
+            }
+        ],
+    }
+    page = views([job(1)]) | {
+        "/api/discover": [running, running, done],
+        "/api/companies": {"companies": [firm("Acme")], "can_rescan": True},
+    }
+    shown = run_page(
+        page,
+        actions=[
+            {"press": "discover-jobs"},
+            {"discover": {"queries": "AI Engineer\nML Ops", "filter_prefs": True}},
+            "discover-poll",
+        ],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/discover" and c["body"]]
+    assert sent == [{"queries": ["AI Engineer", "ML Ops"], "filter_prefs": True}]
+    assert "discover-dialog" not in shown["opened"]
+    assert "Online discovery complete: 1 job discovered, 1 job added" == shown["toast"]
+    text = "\n".join(shown["text"])
+    assert "Indeed: <script>alert(1)</script>" in text
+    assert "Acme <img src=x> — AI Engineer" in text
+    assert "https://acme.example/jobs/99" in shown["links"]
+    assert requested(shown, "/api/jobs") == 2
+
+
+def test_adding_a_company_by_career_url_only_works():
+    after = {
+        "companies": [firm("Acme"), firm("Beacon")],
+        "added": True,
+        "queued": ["Beacon"],
+        "company": {"name": "Beacon", "selected": True},
+    }
+    shown = run_page(
+        company_views([firm("Acme")], add=after),
+        actions=[{"addCompany": "", "careers": "https://jobs.lever.co/beacon"}],
+    )
+    assert company_calls(shown, "add") == [{"name": "", "careers": "https://jobs.lever.co/beacon"}]
+    assert "Added Beacon: scanning it for jobs now" == shown["toast"]
+
+
+def test_refreshing_one_or_all_checked_companies_calls_refresh_endpoint():
+    after_one = {"companies": [firm("Acme", "scanning")], "queued": ["Acme"]}
+    after_all = {
+        "companies": [firm("Acme", "scanning"), firm("Zeta", "scanning")],
+        "queued": ["Acme", "Zeta"],
+    }
+    page = company_views([firm("Acme"), firm("Zeta")]) | {
+        "/api/companies/refresh": [after_one, after_all],
+    }
+    shown = run_page(
+        page,
+        actions=[
+            {"company": "Acme", "do": "refresh-company"},
+            {"press": "refresh-checked-companies"},
+        ],
+    )
+    assert company_calls(shown, "refresh") == [{"name": "Acme"}, {"all": True}]
+    assert shown["toast"] == "Refreshing checked companies in the background"
+
+
+def test_toggling_a_job_calls_toggle_and_undo_restores_it():
+    page = views([job(12), job(14)]) | {
+        "/api/jobs/toggle": [
+            {"ok": True, "id": 12, "active": False, "jobs": [job(14)], "removed": 1},
+            {"ok": True, "id": 12, "active": True, "jobs": [job(12), job(14)], "removed": 0},
+        ]
+    }
+    shown = run_page(
+        page,
+        actions=[{"click": "toggle-job", "id": 12}, {"press": "toast-action"}],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/jobs/toggle"]
+    assert sent == [{"id": 12, "active": False}, {"id": 12, "active": True}]
+    assert shown["rows"] == [12, 14]
+
+
+def test_adding_a_job_manually_or_by_url_and_aggregator_url_rejection():
+    page = views([job(1)]) | {"/api/add": {"added": True, "job": job(20, title="Controls Eng")}}
+    shown = run_page(
+        page,
+        actions=[
+            {"press": "add-job"},
+            {"addJob": {"company": "Acme", "title": "Controls Eng", "url": ""}},
+        ],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/add"]
+    assert sent == [
+        {"company": "Acme", "title": "Controls Eng", "url": "", "learned_via": "", "notes": ""}
+    ]
+    assert shown["toast"] == "Added #20"
+
+    rejected = run_page(
+        views([job(1)]),
+        actions=[
+            {"press": "add-job"},
+            {
+                "addJob": {
+                    "company": "Acme",
+                    "title": "Controls Eng",
+                    "url": "https://www.linkedin.com/jobs/view/123",
+                }
+            },
+        ],
+        statuses={
+            "/api/add": {
+                "status": 400,
+                "body": {"error": "Direct LinkedIn/Indeed links are not allowed"},
+            }
+        },
+    )
+    assert "add-job-dialog" in rejected["opened"]
+    assert "Couldn't add this job: Direct LinkedIn/Indeed links are not allowed" in rejected["text"]
+
+
+# --- resume/CV upload, custom questions and the AI setup prompt (#448) ---
+
+SETUP_409 = {
+    "status": 409,
+    "body": {"error": "Connect your AI first.", "code": "ai_setup_required"},
+}
+OPEN_REVIEW = {"click": "review", "id": 12}
+
+
+def test_index_html_has_the_packet_build_controls_and_setup_slots():
+    page = INDEX.read_text(encoding="utf-8")
+    for needle in (
+        'id="packet-upload"',
+        'id="packet-source"',
+        'id="packet-generate"',
+        'id="packet-question-new"',
+        'id="packet-answer"',
+        'id="packet-ai-setup"',
+        'id="discover-ai-setup"',
+        'id="ai-setup-page"',
+    ):
+        assert needle in page
+
+
+def test_an_uploaded_resume_goes_to_the_upload_route_and_enables_tailoring():
+    page = review_views()
+    page["/api/review/upload"] = {"upload_id": "a" * 32, "name": "cv.pdf"}
+    shown = run_page(page, actions=[OPEN_REVIEW])
+    assert shown["packetBuild"]["tailorDisabled"] is True
+    shown = run_page(page, actions=[OPEN_REVIEW, {"upload": {"name": "cv.pdf"}}])
+    sent = [c for c in shown["calls"] if c["path"] == "/api/review/upload"]
+    assert [c["body"] for c in sent] == [{"file": "cv.pdf"}]
+    assert sent[0]["headers"]["Content-Type"] == "application/octet-stream"
+    assert sent[0]["headers"]["X-File-Name"] == "cv.pdf"
+    assert shown["packetBuild"]["upload"] == "Uploaded: cv.pdf"
+    assert shown["packetBuild"]["tailorDisabled"] is False
+
+
+def test_an_unsupported_resume_type_is_refused_before_any_request():
+    shown = run_page(review_views(), actions=[OPEN_REVIEW, {"upload": {"name": "cv.exe"}}])
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/upload"]
+    assert "isn't a type we take" in shown["packetBuild"]["error"]
+
+
+def test_generating_from_the_profile_calls_the_generate_route():
+    page = review_views()
+    page["/api/review/generate"] = packet_preview(False)
+    shown = run_page(page, actions=[OPEN_REVIEW, "generate-packet"])
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/generate"]
+    assert sent == [{"job_id": 12}]
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/tailor"]
+
+
+def test_tailoring_the_upload_calls_the_tailor_route_with_its_id():
+    page = review_views()
+    page["/api/review/upload"] = {"upload_id": "b" * 32, "name": "cv.docx"}
+    page["/api/review/tailor"] = packet_preview(False)
+    shown = run_page(
+        page,
+        actions=[
+            OPEN_REVIEW,
+            {"upload": {"name": "cv.docx"}},
+            {"source": "upload"},
+            "generate-packet",
+        ],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/tailor"]
+    assert sent == [{"job_id": 12, "upload_id": "b" * 32}]
+    assert shown["packetBuild"]["generate"] == "Tailor my uploaded resume"
+
+
+def test_tailoring_without_an_upload_asks_for_one_first():
+    shown = run_page(review_views(), actions=[OPEN_REVIEW, {"source": "upload"}, "generate-packet"])
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/tailor"]
+    assert shown["packetBuild"]["generate"] == "Generate from my profile"  # fell back to profile
+
+
+def test_custom_questions_can_be_added_edited_and_removed_then_answered():
+    page = review_views()
+    page["/api/review/questions"] = packet_preview(False) | {"questions": [], "unanswered": []}
+    shown = run_page(
+        page,
+        actions=[
+            OPEN_REVIEW,
+            {"question": "Why Acme?"},
+            {"question": "Biggest win?"},
+            {"question": "<b>Salary?</b>"},
+            {"editQuestion": 1, "text": "Biggest win this year?"},
+            {"removeQuestion": 2},
+        ],
+    )
+    assert shown["packetBuild"]["questions"] == ["Why Acme?", "Biggest win this year?"]
+    assert shown["packetBuild"]["answerDisabled"] is False
+    shown = run_page(
+        page,
+        actions=[
+            OPEN_REVIEW,
+            {"question": "Why Acme?"},
+            {"question": "Biggest win?"},
+            {"editQuestion": 1, "text": "Biggest win this year?"},
+            "answer-questions",
+        ],
+    )
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/questions"]
+    assert sent == [{"job_id": 12, "questions": ["Why Acme?", "Biggest win this year?"]}]
+    assert "Jane <b>Doe</b>" in shown["packetPreview"]  # the existing preview, as plain text
+    assert shown["markup"] == []
+
+
+def test_answering_with_no_questions_sends_nothing():
+    shown = run_page(review_views(), actions=[OPEN_REVIEW, "answer-questions"])
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/questions"]
+    assert shown["packetBuild"]["answerDisabled"] is True
+
+
+def test_answers_are_shown_as_text_never_markup():
+    page = review_views()
+    evil = packet_preview(False)
+    evil["answers"] = {"present": True, "file": "answers.md", "text": "<img src=x onerror=1>"}
+    page["/api/review/questions"] = evil | {"questions": ["q"], "unanswered": []}
+    page["/api/review/preview?job_id=12"] = [packet_preview(False), evil]
+    shown = run_page(
+        page, actions=[OPEN_REVIEW, {"question": "<script>x</script>"}, "answer-questions"]
+    )
+    assert "<img src=x onerror=1>" in shown["packetPreview"]
+    assert shown["packetBuild"]["questions"] == ["<script>x</script>"]
+    assert shown["markup"] == []
+
+
+@pytest.mark.parametrize(
+    "route, actions",
+    [
+        ("/api/review/generate", ["generate-packet"]),
+        ("/api/review/questions", [{"question": "Why?"}, "answer-questions"]),
+        ("/api/review/revise", [{"packetRevise": "Shorter"}]),
+    ],
+)
+def test_packet_ai_actions_show_the_setup_prompt_linking_to_the_account(route, actions):
+    shown = run_page(review_views(), actions=[OPEN_REVIEW, *actions], statuses={route: SETUP_409})
+    prompt = shown["aiSetups"]["packet-ai-setup"]
+    assert prompt == {"shown": True, "text": "Connect your AI first.", "links": ["/account"]}
+    assert shown["banner"] == ""
+
+
+def test_a_packet_failure_that_is_not_setup_shows_its_error_not_the_prompt():
+    shown = run_page(
+        review_views(),
+        actions=[OPEN_REVIEW, "generate-packet"],
+        failing={"/api/review/generate": "the AI's reply wasn't usable"},
+    )
+    assert shown["aiSetups"]["packet-ai-setup"]["shown"] is False
+    assert "the AI's reply wasn't usable" in shown["packetBuild"]["error"]
+
+
+def test_apply_without_ai_shows_the_setup_prompt():
+    shown = run_page(
+        views([job(12)]), actions=["apply", "apply-go"], statuses={"/api/apply": SETUP_409}
+    )
+    prompt = shown["aiSetups"]["ai-setup-page"]
+    assert prompt == {"shown": True, "text": "Connect your AI first.", "links": ["/account"]}
+    assert shown["banner"] == ""
+
+
+def test_discovery_without_ai_shows_the_setup_prompt_in_its_dialog():
+    shown = run_page(
+        views([job(12)]),
+        actions=[{"press": "discover-jobs"}, {"discover": {"queries": "AI"}}],
+        statuses={"/api/discover": SETUP_409},
+    )
+    prompt = shown["aiSetups"]["discover-ai-setup"]
+    assert prompt == {"shown": True, "text": "Connect your AI first.", "links": ["/account"]}
+    assert "discover-dialog" in shown["opened"]
+
+
+def test_interview_prep_setup_prompt_links_to_the_account_page():
+    shown = open_interviews(
+        interview_views([interview_job()]),
+        [{"interviewClick": "prep-generate", "id": 7}],
+        statuses={"/api/interviews/prep": SETUP_409},
+    )
+    assert shown["interviewSetupLinks"] == ["/account"]
+
+
+def test_the_setup_prompt_and_error_sit_outside_the_collapsed_build_controls():
+    page = INDEX.read_text(encoding="utf-8")
+    start = page.index('<details class="packet-build"')
+    end = page.index("</details>", start)
+    for slot in ('id="packet-ai-setup"', 'id="packet-build-error"', 'id="packet-revise-form"'):
+        assert slot in page
+        assert not start < page.index(slot) < end, (
+            slot + " is hidden while the section is collapsed"
+        )
+
+
+def test_only_the_latest_chosen_resume_can_be_tailored():
+    page = review_views()
+    page["/api/review/upload"] = [
+        {"upload_id": "a" * 32, "name": "a.pdf"},
+        {"upload_id": "b" * 32, "name": "b.pdf"},
+    ]
+    page["/api/review/tailor"] = packet_preview(False)
+    base = [OPEN_REVIEW, {"upload": {"name": "a.pdf"}}, {"upload": {"name": "b.pdf"}}]
+    # B is still uploading: tailoring is off and says so
+    shown = run_page(page, held=["/api/review/upload"], actions=base)
+    assert shown["packetBuild"]["upload"] == "Uploading…"
+    assert shown["packetBuild"]["tailorDisabled"] is True
+    # A answers last: B stays the one that's used
+    shown = run_page(
+        page,
+        held=["/api/review/upload"],
+        actions=[
+            *base,
+            {"release": "/api/review/upload", "n": 2},
+            {"release": "/api/review/upload", "n": 1},
+            {"source": "upload"},
+            "generate-packet",
+        ],
+    )
+    assert shown["packetBuild"]["upload"] == "Uploaded: b.pdf"
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/review/tailor"]
+    assert sent == [{"job_id": 12, "upload_id": "b" * 32}]
+
+
+def _two_reviews():
+    page = review_views(
+        jobs=[
+            job(12, status="ready", can_apply=False, can_open=True),
+            job(13, status="ready", can_apply=False, can_open=True),
+        ]
+    )
+    page["/api/review/13"] = REVIEW | {"id": 13, "title": "Other", "company": "Beta"}
+    page["/api/review/preview?job_id=13"] = packet_preview(False)
+    return page
+
+
+def test_a_pending_answer_for_one_job_does_not_touch_another_jobs_review():
+    page = _two_reviews()
+    page["/api/review/questions"] = packet_preview(False) | {"questions": [], "unanswered": []}
+    shown = run_page(
+        page,
+        held=["/api/review/questions"],
+        actions=[
+            OPEN_REVIEW,
+            {"question": "Why?"},
+            "answer-questions",
+            {"click": "review", "id": 13},
+        ],
+    )
+    # job 13 has no questions: its Answer button stays off while job 12's request is out
+    assert shown["packetBuild"]["answerDisabled"] is True
+    assert shown["packetBuild"]["questions"] == []
+    shown = run_page(
+        page,
+        held=["/api/review/questions"],
+        statuses={"/api/review/questions": SETUP_409},
+        actions=[
+            OPEN_REVIEW,
+            {"question": "Why?"},
+            "answer-questions",
+            {"click": "review", "id": 13},
+        ],
+    )
+    assert shown["aiSetups"]["packet-ai-setup"]["shown"] is False
+    assert shown["packetBuild"]["error"] == ""
+
+
+def test_a_late_setup_prompt_from_another_job_does_not_show_on_this_review():
+    page = _two_reviews()
+    shown = run_page(
+        page,
+        held=["/api/review/generate"],
+        statuses={"/api/review/generate": SETUP_409},
+        actions=[
+            OPEN_REVIEW,
+            "generate-packet",
+            {"click": "review", "id": 13},
+            {"release": "/api/review/generate", "n": 1},
+        ],
+    )
+    assert shown["aiSetups"]["packet-ai-setup"]["shown"] is False
+    assert shown["packetBuild"]["generateDisabled"] is False
+
+
+def test_a_refused_replacement_file_leaves_no_resume_to_tailor():
+    page = review_views()
+    page["/api/review/upload"] = [{"upload_id": "a" * 32, "name": "a.pdf"}]
+    page["/api/review/tailor"] = packet_preview(False)
+    # A is chosen and answered, then an unsupported file is chosen: A is no longer the resume
+    shown = run_page(
+        page, actions=[OPEN_REVIEW, {"upload": {"name": "a.pdf"}}, {"upload": {"name": "b.exe"}}]
+    )
+    assert shown["packetBuild"]["tailorDisabled"] is True
+    assert shown["packetBuild"]["upload"] == "No resume uploaded yet."
+    # A is still on its way when the unsupported file is chosen: its late answer is ignored
+    shown = run_page(
+        page,
+        held=["/api/review/upload"],
+        actions=[
+            OPEN_REVIEW,
+            {"upload": {"name": "a.pdf"}},
+            {"upload": {"name": "b.exe"}},
+            {"release": "/api/review/upload", "n": 1},
+            {"source": "upload"},
+            "generate-packet",
+        ],
+    )
+    assert shown["packetBuild"]["tailorDisabled"] is True
+    assert not [c for c in shown["calls"] if c["path"] == "/api/review/tailor"]
+
+
+def test_unanswered_questions_from_another_job_do_not_show_after_the_reload():
+    page = _two_reviews()
+    page["/api/review/questions"] = packet_preview(False) | {
+        "questions": ["Why Acme?"],
+        "unanswered": ["Why Acme?"],
+    }
+    # the reload after job 12's answers is held, so job 13 opens while it is out
+    page["/api/review/12"] = [REVIEW, REVIEW]
+    shown = run_page(
+        page,
+        held=["/api/review/12"],
+        actions=[
+            OPEN_REVIEW,
+            {"release": "/api/review/12", "n": 1},
+            {"question": "Why Acme?"},
+            "answer-questions",
+            {"click": "review", "id": 13},
+            {"release": "/api/review/12", "n": 2},
+        ],
+    )
+    assert "Why Acme?" not in shown["packetBuild"]["error"]
+    assert shown["packetBuild"]["questions"] == []

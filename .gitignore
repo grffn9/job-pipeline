@@ -37,3 +37,6 @@ profiles/
 
 # Playwright traces saved when a ui browser test fails
 test-traces/
+
+# Node.js dependencies (model-backends)
+node_modules/

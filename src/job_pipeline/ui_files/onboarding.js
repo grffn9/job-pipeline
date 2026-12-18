@@ -736,13 +736,26 @@
   // show it), starting with one, with more added below. A file is uploaded when it is picked
   // (attachments) and joins the answer when the experiences are saved.
   function experiencesScreen(step, answer) {
-    const blank = () => ({ title: "", description: "", links: [], files: [] });
+    const blank = () => ({ title: "", description: "", links: [], files: [], skills: [], skillsDraft: "" });
     const copy = (x) => ({
       title: typeof x.title === "string" ? x.title : "",
       description: typeof x.description === "string" ? x.description : "",
       links: Array.isArray(x.links) ? x.links.filter((l) => typeof l === "string") : [],
       files: Array.isArray(x.files) ? x.files.filter((f) => f && typeof f === "object").map((f) => ({ ...f })) : [],
+      // Each saved skill stays one entry, even with a comma in it ("Planning, scheduling and
+      // estimating"): only text typed into the skills box is split at its commas.
+      skills: Array.isArray(x.skills) ? x.skills.filter((s) => typeof s === "string" && s.trim()) : [],
+      skillsDraft: "",
     });
+    // A card left empty is not an experience: work history is optional.
+    const blankItem = (x) =>
+      !x.title.trim() && !x.description.trim() && !x.links.length && !x.files.length && !x.skills.length && !(x.skillsDraft || "").trim();
+    const skillsIn = (text) => text.split(",").map((t) => t.trim()).filter(Boolean);
+    const withSkills = (have, text) => {
+      const out = [...have];
+      for (const t of skillsIn(text)) if (!out.some((s) => same(s, t))) out.push(t);
+      return out;
+    };
     const items = Array.isArray(answer) ? answer.filter((x) => x && typeof x === "object").map(copy) : [];
     if (!items.length) items.push(blank());
     const max = step.max || 4000;
@@ -793,7 +806,7 @@
         type: "url",
         id: id("link"),
         maxlength: 200,
-        placeholder: "https://github.com/you/project",
+        placeholder: step.link_placeholder || "https://your-work-or-portfolio.com",
         "aria-label": `A link for experience ${n}`,
         disabled: item.links.length >= linksLimit,
         oninput: () => {
@@ -815,6 +828,28 @@
         }
         if (!item.links.some((l) => same(l, text))) item.links.push(text);
         redraw(`#${id("link")}`);
+      }
+      const skill = el("input", {
+        type: "text",
+        id: id("skills"),
+        maxlength: 300,
+        placeholder: "e.g. Blueprint reading, Conduit bending, Oil painting, Python",
+        "aria-label": `A skill for experience ${n}`,
+        oninput: (e) => {
+          item.skillsDraft = e.target.value;
+        },
+        onkeydown: (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault(); // Enter adds the skill; Next moves on
+            addSkill();
+          }
+        },
+      });
+      skill.value = item.skillsDraft;
+      function addSkill() {
+        item.skills = withSkills(item.skills, item.skillsDraft);
+        item.skillsDraft = "";
+        redraw(`#${id("skills")}`);
       }
       const file = el("input", {
         type: "file",
@@ -867,6 +902,29 @@
           { class: "field" },
           el("label", { class: "field-label", for: id("description"), text: "What you did" }),
           el("div", { class: "textbox" }, about, counter),
+        ),
+        el(
+          "div",
+          { class: "field" },
+          el("label", { class: "field-label", for: id("skills"), text: "Skills, tools, or mediums (optional)" }),
+          item.skills.length
+            ? el(
+                "ul",
+                { class: "experience-list" },
+                item.skills.map((sk) => el("li", {}, el("span", { class: "experience-item", text: sk }), remove(`skill ${sk}`, item.skills, sk))),
+              )
+            : null,
+          el(
+            "div",
+            { class: "add-row" },
+            skill,
+            el("button", {
+              type: "button",
+              text: "Add skill",
+              "aria-label": `Add skill to experience ${n}`,
+              onclick: addSkill,
+            }),
+          ),
         ),
         el(
           "div",
@@ -949,17 +1007,35 @@
     return {
       body: box,
       value: () =>
-        items.map((x) => ({ title: x.title.trim(), description: x.description.trim(), links: x.links, files: x.files })),
+        items.filter((x) => !blankItem(x)).map((x) => {
+          const entry = { title: x.title.trim(), description: x.description.trim(), links: x.links, files: x.files };
+          const skills = withSkills(x.skills, x.skillsDraft || ""); // a skill typed but not added counts
+          if (skills.length) entry.skills = skills;
+          return entry;
+        }),
       valid: () =>
         !uploading &&
-        items.length >= (step.min || 1) &&
-        items.every((x) => x.title.trim() && x.description.trim() && x.description.length <= max),
+        items.length >= (step.min ?? 1) &&
+        items.every((x) => blankItem(x) || (x.title.trim() && x.description.trim() && x.description.length <= max)),
     };
+  }
+
+  // Whether an input tagged for an occupation group (creative, trades) is shown: when the
+  // person's chosen fields match the group, when no fields are chosen yet, or when it already
+  // holds a saved value so it can always be edited.
+  function shownFor(step, f, answer) {
+    if (!f.for) return true;
+    if (answer && answer[f.key]) return true;
+    const picked = survey.answers.fields || [];
+    if (!picked.length) return true;
+    const words = (step.groups || {})[f.for] || [];
+    return picked.some((p) => words.some((w) => String(p).toLowerCase().includes(w)));
   }
 
   function fieldsScreen(step, answer) {
     const value = {};
-    for (const f of step.inputs) {
+    const inputs = step.inputs.filter((f) => shownFor(step, f, answer));
+    for (const f of inputs) {
       const given = answer && Object.prototype.hasOwnProperty.call(answer, f.key) ? answer[f.key] : undefined;
       value[f.key] = given !== undefined ? given : f.type === "yesno" ? null : "";
     }
@@ -977,7 +1053,7 @@
     const problemText = (f) =>
       f.problem || (f.type === "zip" ? "Use a 5-digit ZIP like 02108" : "Start the link with https://");
 
-    const rows = step.inputs.map((f) => {
+    const rows = inputs.map((f) => {
       const id = `survey-${step.id}-${f.key}`;
       if (f.type === "yesno") {
         const choices = [
@@ -1034,7 +1110,7 @@
       body: el("div", { class: "fields" }, rows),
       value: () => value,
       valid: () =>
-        step.inputs.every((f) => (!f.required || value[f.key]) && formatOk(f)),
+        inputs.every((f) => (!f.required || value[f.key]) && formatOk(f)),
     };
   }
 
@@ -1462,6 +1538,7 @@
           { class: "summary-experiences" },
           list.map((x) => {
             const shown = [
+              ...(x.skills || []),
               ...(x.links || []).map((l) => hostOf(l) || l),
               ...(x.files || []).map((f) => f.name),
             ];

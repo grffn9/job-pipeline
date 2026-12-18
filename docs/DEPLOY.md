@@ -72,6 +72,19 @@ credentials.
 Compose passes these to the app; nothing else in `.env` reaches it unless
 `docker-compose.yml` names it.
 
+## What the image contains
+
+`docker compose build` makes one image with Python, Node, `soffice` (LibreOffice) and the
+`model-backends` package, so the bridge and the PDF rendering both run in the container. The
+build runs `npm ci` against `package-lock.json`. It takes `model-backends` from a checkout in
+`dev/model-backends` in the build context when one is there (built if it has no `dist/`), and
+from GitHub otherwise. The lock names the package by an ssh URL, so the build fetches it over
+https: no GitHub account, key or token is needed.
+
+On every start the image's self-check runs first. It checks that Node, `model-backends` and
+`soffice` are present, names each one that is missing and exits instead of starting a server
+that can't run AI or render PDFs; rebuild the image if it fails.
+
 Start it:
 
 ```sh
@@ -130,10 +143,13 @@ instead: `remove-account --token NAME` (and `import-account --token NAME`) take 
 Access gives it, case and all, and removing one is refused while `ALLOWED_SERVICE_TOKENS` still
 lists it.
 
-Every account brings its own AI. Your server's claude or copilot login is used for Apply,
-scan's classifier and the survey's drafts only by `OWNER_EMAIL`, unless you set
-`AI_ALLOWED_EMAILS` in `.env` (comma-separated emails, or `*` for everyone signed in, which then
-spends your plan for all of them). Anyone else scans with the regex prefilter only and can't
+Every account brings its own AI, the owner's too. Online discovery, Interview Prep and packet
+generation run only on the AI the signed-in account connected (`llm.user_backend`) and answer
+409 `{"error": ..., "code": "ai_setup_required"}` without it. Your server's own API keys and
+claude or copilot login are used for Apply, scan's classifier and the survey's drafts only if you
+opt in: `JOB_PIPELINE_WEB_HOST_AI=1` in `.env` lends them to `OWNER_EMAIL`, and
+`AI_ALLOWED_EMAILS` (comma-separated emails, or `*` for everyone signed in, which then spends
+your plan for all of them) to the accounts it lists. Anyone else scans with the regex prefilter only and can't
 start Apply until they connect their own AI. `JOB_PIPELINE_MAX_RUNS` (default 1) is how many apply and scan processes run at
 once across every account; the rest wait, queued (a build waiting for its questions' answers
 gives its slot back meanwhile). `JOB_PIPELINE_DAILY_APPLY_LIMIT` caps each
@@ -219,14 +235,15 @@ container request with no JWT or a forged JWT gets HTTP 403. There are no exempt
 
 Instead of Cloudflare Access's invited emails and one-time PINs, the page can have accounts of
 its own (`AUTH_PROVIDER=app`; see the README's Signing in section): it then opens on its own
-sign-in screen, people create an account with an email and a password (with an invite code you
-give them, unless `SIGN_UP=open`), and you manage them on the Account page's People section or
+sign-in screen, people create an account with an email, a password and an invite code you
+give them, and you manage them on the Account page's People section or
 with `job-pipeline users`. The tunnel stays as it is; only who checks the sign-in changes.
 
 1. In `.env`, set `AUTH_PROVIDER=app` and `OWNER_EMAIL` (your own email). `CF_ACCESS_*` and
-   `ALLOWED_EMAILS` are then not read. Leave `SIGN_UP` unset (invite codes only) unless anyone
-   who can reach the hostname may create an account; with `AI_ALLOWED_EMAILS=*` (the compose
-   default) those accounts would all use the server's AI, so set a list there first.
+   `ALLOWED_EMAILS` are then not read. Leave `SIGN_UP` unset (invite codes are required).
+   `SIGN_UP=open` is no longer supported. The compose default lends the server's AI to nobody.
+   To opt in, set `JOB_PIPELINE_WEB_HOST_AI=1` for the owner or list accounts in
+   `AI_ALLOWED_EMAILS` (`*` allows everyone signed in).
 2. In Cloudflare Zero Trust, change the Access application's policy to **Bypass** for everyone
    (or delete the application), so Access no longer asks for a PIN in front of the page's own
    sign-in screen. The page ignores Access assertions in this mode.
