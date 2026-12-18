@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import accounts, ai_adapters, cli, link_check, llm, model_backends, pages
+from job_pipeline import accounts, agent, ai_adapters, cli, link_check, llm, model_backends, pages
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +58,13 @@ def isolated_root(tmp_path_factory, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     return root
+
+
+@pytest.fixture(autouse=True)
+def no_sandbox_probe(monkeypatch):
+    """Don't run bubblewrap before a faked agent run on Linux: tests fake the programs on PATH,
+    so there is none to run. test_agent.py's `linux` fixture turns the probe back on."""
+    monkeypatch.setattr(agent, "LINUX", False)
 
 
 @pytest.fixture(autouse=True)
