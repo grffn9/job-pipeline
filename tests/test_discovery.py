@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from job_pipeline import discovery, http
+from job_pipeline import discovery, http, link_check
 from job_pipeline.discovery import (
     ArbeitnowAdapter,
     CandidateHit,
@@ -752,3 +752,62 @@ def test_board_lookup_picks_the_same_titled_posting_in_the_hits_city():
         fetch_boards=True,
     )
     assert job is None and why
+
+
+# --- links that don't open their posting ---
+
+
+def test_discover_leaves_out_a_hit_whose_link_does_not_open_its_posting(monkeypatch):
+    """A careers page the hit resolved to isn't the posting, nor is a link nothing answers."""
+    asked = []
+
+    def problem(job, *, listed=False):
+        asked.append((job.url, listed))
+        return "" if job.url.endswith("/2") else link_check.OTHER_PAGE
+
+    monkeypatch.setattr(link_check, "problem", problem)
+    hits = [
+        {
+            "title": f"Electrician {n}",
+            "company": "Beacon Mechanical",
+            "url": f"https://www.indeed.com/viewjob?jk={n}",
+            "apply_url": f"https://boards.greenhouse.io/beaconmechanical/jobs/{n}",
+        }
+        for n in (1, 2)
+    ]
+    res = discover(
+        SearchQuery(keywords=("Electrician",)),
+        adapters=[FixtureAdapter("fixture", hits)],
+        fetch_boards=False,
+    )
+    assert [j.title for j in res.jobs] == ["Electrician 2"]
+    assert [(h.title, why) for h, why in res.discarded] == [
+        ("Electrician 1", link_check.OTHER_PAGE)
+    ]
+    # the aggregator named the links: no board listed them, so each must be confirmed
+    assert sorted(asked) == [
+        ("https://boards.greenhouse.io/beaconmechanical/jobs/1", False),
+        ("https://boards.greenhouse.io/beaconmechanical/jobs/2", False),
+    ]
+
+
+def test_discover_trusts_the_board_that_listed_a_hit(monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        link_check, "problem", lambda job, *, listed=False: asked.append((job.url, listed)) or ""
+    )
+    posted = Job("", "Electrician", "https://beacon.com/jobs/7", source="fake", job_id="fake:7")
+    res = discover(
+        SearchQuery(keywords=("Electrician",)),
+        adapters=[
+            FixtureAdapter(
+                "fixture",
+                [{"title": "Electrician", "company": "Beacon", "url": "https://indeed.com/x"}],
+            )
+        ],
+        sources={"Beacon": {"source": "fake"}},
+        boards_map={"fake": Source("fake", lambda params, queries: [posted], ())},
+        fetch_page=None,
+    )
+    assert [j.url for j in res.jobs] == ["https://beacon.com/jobs/7"]
+    assert asked == [("https://beacon.com/jobs/7", True)]

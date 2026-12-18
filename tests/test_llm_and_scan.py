@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from job_pipeline import llm, match, rank, scan
+from job_pipeline import link_check, llm, match, rank, scan
 from job_pipeline.comp import Pay
 from job_pipeline.http import html_to_text
 from job_pipeline.models import Company, Job
@@ -1364,3 +1364,98 @@ def test_rescan_fills_stored_rows_with_no_job_security_and_never_replaces_one(
         backend = TaskBackend({"classify": ALL_MATCH[:2], "stability": {"stability": "stable"}})
         db.add(scan.scan_company(ACME, backend).matches, "2026-11-27")
         assert {r["title"]: r["stability"] for r in db.list()} == {"FDE": 1, "AI Researcher": -1}
+
+
+# --- links that don't open their posting ---
+
+
+def dead_links(monkeypatch, *urls, asked=None):
+    """Have link_check find nothing at these addresses, noting each (url, listed) asked."""
+
+    def problem(job, *, listed=False):
+        if asked is not None:
+            asked.append((job.url, listed))
+        return link_check.MISSING if job.url in urls else ""
+
+    monkeypatch.setattr(link_check, "problem", problem)
+
+
+def test_a_job_whose_link_is_dead_is_left_out_with_the_reason(monkeypatch):
+    postings = [posting("Machine Learning Engineer"), posting("AI Engineer")]
+    calls, asked = {}, []
+    source = fake_source(postings, details=lambda job, params: None, calls=calls)
+    monkeypatch.setattr(scan, "registry", source)
+    dead_links(monkeypatch, "https://x/0", asked=asked)
+    res = scan.scan_company(ACME, None)
+    assert titles(res.matches) == ["AI Engineer"]
+    assert [(j.url, why) for j, why in res.filtered] == [("https://x/0", link_check.MISSING)]
+    assert calls["details"] == ["AI Engineer"]  # nothing more is looked up for the dead one
+    assert sorted(asked) == [("https://x/0", True), ("https://x/1", True)]  # its board lists both
+
+
+def test_only_the_jobs_a_scan_would_add_have_their_links_checked(monkeypatch):
+    asked = []
+    postings = [posting("Office Manager"), posting("AI Engineer")]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    dead_links(monkeypatch, asked=asked)
+    scan.scan_company(ACME, None)
+    assert asked == [("https://x/1", True)]
+
+
+def test_a_job_the_ai_found_by_browsing_is_not_taken_as_listed(monkeypatch):
+    asked = []
+    found = [{"title": "AI Engineer", "url": "https://acme.com/jobs/1"}]
+    dead_links(monkeypatch, "https://acme.com/jobs/1", asked=asked)
+
+    class Browser(FakeBackend):
+        def run(self, prompt, web=False, task=None):
+            return json.dumps(found) if task == "scan_site" else super().run(prompt, web, task)
+
+    backend = Browser([{"id": 0, "match": True, "level": "entry", "category": "AI Engineer"}])
+    company = Company("Acme", source="llm", params={"careers_url": "https://acme.com/jobs"})
+    res = scan.scan_company(company, backend)
+    assert (res.error, res.matches) == ("", [])
+    assert asked == [("https://acme.com/jobs/1", False)]
+
+
+def test_a_dead_link_gives_its_place_to_the_next_posting_of_its_group(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+        posting("Machine Learning Engineer", "Austin, TX", "Short."),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    dead_links(monkeypatch, "https://x/0", "https://x/1")
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME))
+    (job,) = res.matches
+    assert (job.url, job.category, job.extra_locations) == ("https://x/2", "ML Engineer", [])
+    assert job.variants == []  # no dead link comes back as another posting of the job
+    assert [j.url for j, _ in res.filtered] == ["https://x/0", "https://x/1"]
+
+
+def test_a_dead_link_never_turns_the_clearance_filter_on(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", ACTIVE_TS),
+    ]
+    monkeypatch.setattr(scan, "registry", fake_source(postings))
+    dead_links(monkeypatch, "https://x/0")
+    (job,) = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME)).matches
+    assert (job.url, job.clearance) == ("https://x/1", "active")
+
+
+def test_a_posting_promoted_for_clearance_needs_a_working_link_too(monkeypatch):
+    postings = [
+        posting("Machine Learning Engineer", "Portsmouth, NH", "Short."),
+        posting("Machine Learning Engineer", "Boston, MA", "Short."),
+        posting("Machine Learning Engineer", "Austin, TX", "Short."),
+    ]
+    details = reveal_active("https://x/0")
+    monkeypatch.setattr(scan, "registry", fake_source(postings, details=details))
+    dead_links(monkeypatch, "https://x/1")
+    res = scan.scan_company(ACME, None, prefs=parse_prefs(NEAR_HOME | DROP_ACTIVE))
+    assert [j.url for j in res.matches] == ["https://x/2"]
+    assert [(j.url, why) for j, why in res.filtered] == [
+        ("https://x/0", scan.ACTIVE_CLEARANCE),
+        ("https://x/1", link_check.MISSING),
+    ]

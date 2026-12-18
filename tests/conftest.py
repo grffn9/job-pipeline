@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import accounts, ai_adapters, cli, llm, model_backends, pages
+from job_pipeline import accounts, ai_adapters, cli, link_check, llm, model_backends, pages
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +88,13 @@ def no_real_ai(monkeypatch):
     # run the direct path a server without Node or model-backends takes. Tests of the
     # model-backends path turn it back on (the model_backends_on fixture).
     monkeypatch.setenv(model_backends.SWITCH_VAR, "off")
+
+
+@pytest.fixture(autouse=True)
+def links_open(monkeypatch):
+    """Have every job's link open its posting, so no scan or discovery test asks the made-up
+    sites its jobs link to. A test of dead links fakes link_check.problem itself."""
+    monkeypatch.setattr(link_check, "problem", lambda job, *, listed=False: "")
 
 
 @pytest.fixture

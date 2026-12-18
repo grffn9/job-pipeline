@@ -37,14 +37,24 @@ How `scan` decides, per company:
    its variants. Only these jobs go on to the LLM, so merging never adds LLM calls.
 5. **Classify** them with an LLM (`--llm auto` by default: see [AI models](#ai-models)): is it
    really a target role, what level (entry/mid kept), which category.
-6. **Enrich** matches: required documents and essays from the job board's application form
+6. **Check each match's link** by opening it, and leave the job out when the link doesn't open
+   its posting. A 200 isn't enough, since most sites send a dead link to their search page: the
+   page must name the job in its title or main heading. Left out, with the reason in the
+   report: `link leads nowhere`, `link opens another page`, `posting has closed` and
+   `link couldn't be checked`. A page that can't be read (it rate-limits the scan, or needs
+   JavaScript) counts against a job only when an AI found it; one its own job board just listed
+   stays, as long as its link still points at that posting. When several postings were merged,
+   the next one with a working link takes a dead one's place. Online discovery checks the jobs
+   it finds the same way. Links of jobs already in the database, and of those you add yourself,
+   aren't checked.
+7. **Enrich** matches: required documents and essays from the job board's application form
    where it exposes one (Greenhouse, Ashby, Workable, Lever), otherwise documents guessed from
    the description; pay from the board's own data (Greenhouse's detail call, Ashby, Lever),
    otherwise from the description; the deadline only when the posting
    states one; the security-clearance requirement (rules first, the LLM only where the rules
    can't tell). With `filters.active_clearance: true`, jobs that need an active clearance at
    start are dropped.
-7. **Rank and save** to the job database in your prefs' rank order. A posting already there
+8. **Rank and save** to the job database in your prefs' rank order. A posting already there
    (same URL, a known variant, same title, or a near-duplicate title) is folded into its row
    instead of added again. The company is ticked in `companies.md` so the next run skips it.
 
@@ -226,7 +236,7 @@ relative to the project, `--db` to the current folder). Before the first change 
 empty log.
 
 Each run writes `runs/<date>/<Company>.json` with the matches, every posting the prefs
-filters dropped and why, and every rejected candidate with the model's reason, so you can audit
+filters or the link check dropped and why, and every rejected candidate with the model's reason, so you can audit
 what was filtered out.
 
 ### Browsing in a web page (job-pipeline ui)

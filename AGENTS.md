@@ -33,6 +33,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
   `llm.rate_company_stability` judges the employer, once per company per scan, when a posting gives none),
+  `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
+  `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
+  for a job its own board just listed, whose unreadable page is then no fault; tests stub it with
+  `links_open` in `tests/conftest.py`),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /

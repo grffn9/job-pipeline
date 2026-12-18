@@ -183,6 +183,7 @@ _CAPTCHA_RE = re.compile(
 )
 _BOT_CHECK_RE = re.compile(
     r"verify\s+(?:that\s+)?you\s+are\s+(?:a\s+)?human|are\s+you\s+a\s+robot|"
+    r"verify\s+that\s+you(?:'|’|\s+a)re\s+not\s+a\s+robot|"
     r"checking\s+(?:if\s+the\s+site\s+connection\s+is\s+secure|your\s+browser)|"
     r"<title>\s*(?:just\s+a\s+moment|attention\s+required)\b",
     re.I,

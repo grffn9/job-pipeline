@@ -1,4 +1,5 @@
-"""Scan one company: fetch postings, filter by prefs, merge duplicates, classify, enrich, rank."""
+"""Scan one company: fetch postings, filter by prefs, merge duplicates, classify, drop the jobs
+whose link doesn't open their posting, enrich, rank."""
 
 from __future__ import annotations
 
@@ -7,7 +8,19 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
-from . import balance, benefits, comp, dedup, growth, llm, location, match, rank, stability
+from . import (
+    balance,
+    benefits,
+    comp,
+    dedup,
+    growth,
+    link_check,
+    llm,
+    location,
+    match,
+    rank,
+    stability,
+)
 from .match import excluded_level, prefilter, rule_category, rule_deadline, rule_materials
 from .models import Company, Job
 from .prefs import Prefs
@@ -24,7 +37,8 @@ class Result:
     matches: list[Job] = field(default_factory=list)
     error: str = ""
     notes: list[str] = field(default_factory=list)
-    # Postings the prefs filters dropped, with the reason (location or active clearance).
+    # Postings left out, with the reason: the prefs filters (location or active clearance) or a
+    # link that doesn't open the posting (link_check).
     filtered: list[tuple[Job, str]] = field(default_factory=list)
 
 
@@ -291,8 +305,15 @@ def _copy(job: Job) -> Job:
     )
 
 
+def _link_problem(job: Job) -> str:
+    """Why job's link can't be trusted ("" when it can). A job from a board's own listing was
+    there a moment ago; one the AI found by browsing has only its link to go by."""
+    return link_check.problem(job, listed=job.source != "llm")
+
+
 def _promote(
     rep: Job,
+    why: str,
     members: list[Job],
     src: Source | None,
     params: dict,
@@ -301,18 +322,23 @@ def _promote(
     res: Result,
     company_stability: Callable[[], int] | None = None,
 ) -> Job | None:
-    """rep needs an active clearance that only its details showed: drop it, and make the next
-    best member of its group (fresh copies of the postings as merged) the row, filled the same
-    way and judged on its own clearance. The rest become the new row's variants. None when
-    every member needs one."""
-    res.filtered.append((rep, ACTIVE_CLEARANCE))
+    """rep can't be the row, for the reason why: its link doesn't open its posting, or it needs
+    an active clearance that only its details showed. Drop it, and make the next best member of
+    its group (fresh copies of the postings as merged) the row, once its own link is checked,
+    filled the same way and judged on its own clearance. The rest become the new row's variants.
+    None when no member will do."""
+    res.filtered.append((rep, why))
     others = [m for m in members if m.url != rep.url]
     for alt in _best_first(others, prefs):
+        if problem := _link_problem(alt):
+            res.filtered.append((alt, problem))
+            others = [m for m in others if m is not alt]
+            continue
         alt.category, alt.level, alt.reason = rep.category, rep.level, rep.reason
         if src is not None and src.describe and not alt.description:
             alt.description = src.describe(alt, params)  # only the best one was described
         _fill([alt], src, params, backend, prefs.mission, company_stability)
-        if alt.clearance == "active":
+        if prefs.drop_active_clearance and alt.clearance == "active":
             res.filtered.append((alt, ACTIVE_CLEARANCE))
             others = [m for m in others if m is not alt]
             continue
@@ -430,14 +456,20 @@ def scan_company(
         else:
             matches = _rule_matches(cands, target)
 
+        with ThreadPoolExecutor(4) as pool:
+            problems = dict(zip(map(id, matches), pool.map(_link_problem, matches), strict=True))
         judge = _company_stability(company.name, backend) if backend is not None else None
-        _fill(matches, src, company.params, backend, prefs.mission, judge)
+        opens = [j for j in matches if not problems[id(j)]]
+        _fill(opens, src, company.params, backend, prefs.mission, judge)
 
         kept_matches = []
         for j in matches:
-            if prefs.drop_active_clearance and j.clearance == "active":
+            why = problems[id(j)]
+            if not why and prefs.drop_active_clearance and j.clearance == "active":
+                why = ACTIVE_CLEARANCE
+            if why:
                 group_members = members.get(id(j), [])
-                j = _promote(j, group_members, src, company.params, backend, prefs, res, judge)
+                j = _promote(j, why, group_members, src, company.params, backend, prefs, res, judge)
                 if j is None:
                     continue
             j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
