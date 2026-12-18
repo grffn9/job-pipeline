@@ -18,11 +18,12 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from . import boards, http, llm, location, match, onboarding, posting
+from . import boards, http, link_check, llm, location, match, onboarding, posting
 from .companies import is_job_board
 from .db import norm
 from .models import Job
@@ -70,6 +71,7 @@ class DiscoveredJob:
     canonical_url: str
     resolution: str
     board_entry: dict[str, Any] | None = None
+    listed: bool = False  # the board's own listing has the posting: nobody only said it does
 
 
 MAX_AI_LOOKUPS = 5  # companies per run whose board the AI is asked for
@@ -561,6 +563,7 @@ def resolve_hit(
             canonical_url=resolved.url,
             resolution=resolved.kind,
             board_entry=dict(resolved.entry),
+            listed=matched is not None,
         ),
         "",
     )
@@ -606,7 +609,8 @@ def discover(
 ) -> DiscoveryResult:
     """Search pluggable public aggregator adapters and resolve hits to canonical URLs.
 
-    Unresolved aggregator-only hits are discarded cleanly and recorded in ``result.discarded``.
+    Unresolved aggregator-only hits are discarded cleanly and recorded in ``result.discarded``,
+    and so are resolved ones whose link doesn't open their posting (``link_check``).
     ai: the backend (``run(prompt, web=, task=)``) asked for the board of a hit's company
     when nothing else resolves it (see the module docstring); None asks no AI.
     """
@@ -641,6 +645,7 @@ def discover(
         page_fetcher = fetch_page
 
     result = DiscoveryResult()
+    found: list[tuple[CandidateHit, DiscoveredJob]] = []
     seen_keys: set[tuple[str, str, str]] = set()
     reg = boards.registry() if boards_map is None else boards_map
     ai_sources: dict[str, dict] = {}  # boards the AI found this run, by company
@@ -721,6 +726,13 @@ def discover(
             if dedupe_key in seen_keys:
                 continue
             seen_keys.add(dedupe_key)
-            result.discovered.append(resolved)
+            found.append((hit, resolved))
 
+    with ThreadPoolExecutor(8) as pool:
+        problems = list(pool.map(lambda f: link_check.problem(f[1].job, listed=f[1].listed), found))
+    for (hit, resolved), problem in zip(found, problems, strict=True):
+        if problem:
+            result.discarded.append((hit, problem))
+        else:
+            result.discovered.append(resolved)
     return result

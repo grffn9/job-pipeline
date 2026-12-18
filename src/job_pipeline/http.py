@@ -11,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
 from http.client import BadStatusLine, HTTPException, IncompleteRead, LineTooLong, UnknownProtocol
@@ -28,7 +29,19 @@ _BAD_GZIP = (gzip.BadGzipFile, EOFError, zlib.error)  # damaged in transit: wort
 
 
 class FetchError(RuntimeError):
-    pass
+    """A request that got no usable reply; status is the HTTP error code when there was one."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Page:
+    """A page as served: the address it ended at, after any redirects, and its HTML."""
+
+    url: str
+    html: str
 
 
 def _decode(body: bytes, encoding: str | None, url: str) -> bytes:
@@ -49,6 +62,18 @@ def _request(
     method: str | None = None,
     retries: int = 3,
 ) -> bytes:
+    return _reply(url, data, headers, method, retries)[0]
+
+
+def _reply(
+    url: str,
+    data: bytes | None = None,
+    headers: dict | None = None,
+    method: str | None = None,
+    retries: int = 3,
+    timeout: float = TIMEOUT,
+) -> tuple[bytes, str]:
+    """The reply's body and the address it came from, after any redirects."""
     hdrs = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
@@ -59,14 +84,15 @@ def _request(
     for attempt in range(retries):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                return _decode(resp.read(), resp.headers.get("Content-Encoding"), url)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = _decode(resp.read(), resp.headers.get("Content-Encoding"), url)
+                return body, resp.geturl()
         except urllib.error.HTTPError as e:
             last = e
             if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
                 time.sleep(2 * (attempt + 1))
                 continue
-            raise FetchError(f"HTTP {e.code} for {url}") from e
+            raise FetchError(f"HTTP {e.code} for {url}", e.code) from e
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -103,6 +129,15 @@ def get_text(url: str, params: dict | None = None, headers: dict | None = None) 
     hdrs = {"Accept": "text/html, */*;q=0.8"}
     hdrs.update(headers or {})
     return _request(url, headers=hdrs).decode("utf-8", errors="replace")
+
+
+def get_page(url: str, retries: int = 2, timeout: float = 15) -> Page:
+    """A page's HTML with the address it ended at, giving up sooner than get_text: for checking
+    many links, where one slow site shouldn't hold up the rest."""
+    body, final = _reply(
+        url, headers={"Accept": "text/html, */*;q=0.8"}, retries=retries, timeout=timeout
+    )
+    return Page(final, body.decode("utf-8", errors="replace"))
 
 
 def post_json(url: str, body: dict, headers: dict | None = None):
