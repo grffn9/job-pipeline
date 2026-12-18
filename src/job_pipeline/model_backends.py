@@ -13,7 +13,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-from . import service_tokens
+from . import redact, service_tokens
 
 BRIDGE = Path(__file__).with_name("model_backends_bridge.mjs")
 REPO_NODE_MODULES = Path(__file__).resolve().parents[2] / "node_modules"
@@ -105,6 +105,21 @@ def user_for(
     return user
 
 
+def _keys(payload: Mapping, environ: Mapping[str, str]) -> list[str | None]:
+    """Every key and token a request to the bridge carries, or its environment holds."""
+    user = payload.get("user") or {}
+    backends = (payload.get("connections") or {}).get("backends") or []
+    return [
+        *(payload.get(name) for name in ("key", "openrouterKey", "copilotToken")),
+        *(user.get("keys") or {}).values(),
+        user.get("copilotToken"),
+        *(b.get("apiKey") for b in backends),
+        *(key for b in backends for key in redact.env_keys(b.get("login") or {})),
+        *redact.env_keys(payload.get("cliEnv") or {}),
+        *redact.env_keys(environ),
+    ]
+
+
 def call(
     action: str,
     *,
@@ -112,7 +127,8 @@ def call(
     env: Mapping[str, str] | None = None,
     **payload,
 ) -> dict:
-    """Invoke one action on `model_backends_bridge.mjs` and return its parsed JSON response."""
+    """Invoke one action on `model_backends_bridge.mjs` and return its parsed JSON response. An
+    error never names a key the request carried, whichever model-backends answered."""
     node = shutil.which("node")
     if not node:
         raise ModelBackendsError("unavailable", "Node.js is not installed")
@@ -138,7 +154,8 @@ def call(
     except OSError as e:
         raise ModelBackendsError("unavailable", f"could not run model-backends: {e}") from None
     if done.returncode != 0 and not done.stdout.strip():
-        detail = (done.stderr or "").strip()[:300] or f"exit {done.returncode}"
+        said = redact.keys((done.stderr or "").strip(), _keys(payload, run_env))
+        detail = said[:300] or f"exit {done.returncode}"
         raise ModelBackendsError("unavailable", f"model-backends {action} failed: {detail}")
     try:
         data = json.loads(done.stdout)
@@ -151,9 +168,10 @@ def call(
     if not data.get("ok"):
         retry_ms = data.get("retryAfterMs")
         retry_s = float(retry_ms) / 1000.0 if isinstance(retry_ms, int | float) else None
+        said = str(data.get("error") or f"model-backends {action} failed")
         raise ModelBackendsError(
             str(data.get("kind") or "unavailable"),
-            str(data.get("error") or f"model-backends {action} failed"),
+            redact.keys(said, _keys(payload, run_env)),
             retry_after=retry_s,
         )
     return data

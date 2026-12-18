@@ -31,7 +31,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import culture, match, model_backends, service_tokens
+from . import culture, match, model_backends, redact, service_tokens
 from .comp import Pay, _plausible
 from .companies import is_job_board
 from .models import CATEGORIES, Job
@@ -424,6 +424,8 @@ class Backend:
                 code, out, err = self._exec(cmd, prompt, env, cwd)
         except (subprocess.TimeoutExpired, TimeoutError) as e:
             raise LLMError(f"{self.name} timed out after {self.timeout}s") from e
+        keys = redact.env_keys(env)  # what it signed in with, which it may print
+        out, err = redact.keys(out, keys), redact.keys(err, keys)
         if code != 0:
             err = (err.strip() or out.strip())[:500]
             if SIGNED_OUT.search(err):
