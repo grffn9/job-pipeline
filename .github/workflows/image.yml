@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Only main publishes, so a branch run by hand can't replace what the server runs.
+  # Only main publishes, so a branch run by hand can't replace the published image.
   PUBLISH: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:

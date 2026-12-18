@@ -294,5 +294,5 @@ are untouched either way.
 
 Every merge to `main` builds the Dockerfile and publishes `ghcr.io/grffn9/job-pipeline:main`, plus
 `:sha-<commit>` for that commit (`.github/workflows/image.yml`; pull requests build it without
-publishing). A server can run that image. Its service there mirrors the `app` service in `docker-compose.yml`: when you
-change one, change the other. To roll back, pin the deployment to an earlier `:sha-` tag.
+publishing). A server can run that image instead of building its own, with a service like `app` in
+`docker-compose.yml`. To roll back, pin it to an earlier `:sha-` tag.
