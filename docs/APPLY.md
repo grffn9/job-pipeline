@@ -1,0 +1,297 @@
+# Applying (job-pipeline apply)
+
+`apply` does everything up to the Submit button; you click it. No job board lets an applicant
+submit through an API: Greenhouse, Lever, Ashby, Workable, SmartRecruiters and Eightfold only
+take applications through endpoints authorized with the employer's own key, and Workday, Amazon
+and Oracle need an account on each employer's site. Every hosted form also runs bot checks
+(reCAPTCHA, hCaptcha, Turnstile or similar) that a program must not try to get past.
+
+Pick jobs by id (`apply 12 15`, ids before flags) or take the best-ranked `new` ones
+(`apply --top 3`, with `list`'s `--company`, `--category` and `--max-per-company`; jobs your
+prefs filter out, jobs marked "similar to" a better one and, unless `--force`, jobs skipped for
+an AI rule are passed over). For each job, one at a time:
+
+1. **Re-read the posting** from its board (through `sources.yaml`, or `--sources`), else from
+   the posting's page, into `applications/<id>_<Company>_<Role>/job_description.md`. When it
+   can't be read, that file is a stub: paste the posting into it and run `apply` again. On a
+   rerun job-pipeline refreshes its own unedited copy and keeps one you edited or pasted.
+2. **Check the application's rules.** A posting or form question that asks applicants not to
+   use AI, or points to an AI policy for candidates, skips the job (`--force` builds it anyway
+   and flags it). The check reads both your copy of `job_description.md` and the fresh posting.
+   A skipped job stays `new` with the rule recorded on it: `list` and `export` show it ("AI
+   rule"), and `--top` passes over it (saying how many) unless you add `--force`. `apply <id>`
+   checks the posting again and clears the mark once the rule is gone. Boards whose form
+   job-pipeline can't read (Workday, `llm` and others) are noted as unchecked.
+3. **Tailor the resume** with your resume prompt and, when the form (or the stored materials)
+   requires a cover letter, **write the letter** with your letter prompt and the tailored
+   resume. Optional letters are written with `--optional-letters`.
+   With `--essays`, the letter prompt then runs once more in its questions mode on the form's
+   required essay questions (label and help text), and the drafts go to `answers.md` (see
+   below). A posting with a rule on applicants using AI never gets drafted answers, even with
+   `--force`.
+4. **Check the result and mark the job `ready`**, with its packet folder recorded, only when
+   each .docx (and, with `--essays`, the answers) was written in this run and opens as a Word
+   file. Otherwise the job stays `new` and its folder is kept, with the agent's logs in `.work/`.
+
+A packet holds the resume (`First_Last_Resume.docx`, named after you from `applicant.yaml`, else
+your Profile's name), the cover letter (`First_Last_Cover_Letter.docx`) when one was written,
+`answers.md` with `--essays`,
+`job_description.md`, and `notes.md`: the apply link, what to upload, the form's essay
+questions, and what to review first, such as `[placeholders]` left in the letter or answers,
+answers over their limit, questions the agent would have asked and requirements the documents
+don't cover. `answers.md` has each question with its help text, its draft ready to copy, and
+the draft's length counted against any word or character limit the question states. Without
+`--essays` you write the answers yourself. Earlier outputs move to `old-N/` before a rebuild. Then submit it and record it with `update <id> --status applied` (the submitted date
+defaults to today).
+
+A packet built before your name was known has its documents named after the packet
+(`3_Google_SoftwareEngineerII_Resume.docx`). Opening its review renames them after you, and
+`job-pipeline rename-documents [id ...]` does the same for every built packet (or the ones
+named) from the terminal, without running the agent. The versions the review's Undo keeps and
+the `.checked.json` record are renamed with them. A document open in Word, or a name another
+file in the packet already has, leaves that packet as it was and says why.
+
+When only the essay run fails (a timeout, an agent error, no answers saved), the resume and
+letter that passed their checks stay in the packet folder, and `job-pipeline apply <id>
+--essays-only` drafts just the answers for them, without running the resume and letter again.
+It works on a `ready` packet too, moving only its last `answers.md` and `notes.md` to `old-N/`.
+It reuses only the documents the job's last build checked (recorded in the packet's
+`.checked.json`), never one left from an older attempt; it re-reads the posting, so the AI-rule
+check, `notes.md` and `answers.md` come out as in a full `--essays` build. Packets built before
+this record existed need `--rebuild --essays` once.
+
+The prompts are your own: `apply.resume_prompt` and `apply.letter_prompt` in prefs (default
+`tailor-resume` and `cover-letter`; a packet built from the setup survey runs `profile-resume`
+while `apply.resume_prompt` is left at its default), found in `JOB_PIPELINE_PROMPTS_DIR` (or `PROMPTS_DIR`) the same
+way a prompt-library MCP server finds them (Markdown files, by frontmatter `name` or file name,
+spaces as `-`), with `{{name}}` filled in with the packet name. A prompts folder that is set but
+missing is an error, and so is a `<prompt name>.md` there that can't be read. A folder without
+one of the prompts, or no folder at all, falls back to the generic one shipped with job-pipeline,
+and the run says which file it used. A prompt can name others it draws on in its frontmatter
+(`uses:`, each with the arguments to fill it in with, as `tailor-resume` and `profile-resume` use `resume-bullets` for each entry's bullets):
+the agent can't reach a prompt library, so each is found the same way and added after the
+prompt, and the prompt it is added to wins where the two differ. `uv run job-pipeline
+check-prompts` compares each bundled prompt with the same-named one in your prompts folder (or
+`--prompts-dir`) and lists which differ (`--diff` shows how): most are copies of the prompt
+library's and must match, while `cover-letter` and `tailor-resume` are adapted to job-pipeline,
+so for those it checks the library's file is unchanged since the adaptation was ported. Both prompts and the agent's CLI are checked before any
+posting is read. Your resume sources come from `JOB_PIPELINE_RESUME_DIR` (default `resume/`);
+when that folder doesn't exist and `JOB_PIPELINE_ONBOARDING` names a setup survey with saved
+experiences or an uploaded resume, its uploads and answers are used instead (see the setup
+survey above). The run says which source it used, and so does each packet's `notes.md`. A
+`cover_letter_template.<ext>` among the sources is the template every cover letter follows. A packet built from the setup survey writes
+its letter with the `profile-cover-letter` prompt instead, from the experiences in its
+`setup-answers.json`, and reads that file as a style guide only (the run's line and `notes.md` call it the cover letter style); a letter prompt you name in
+`apply.letter_prompt` still wins. That packet's essay answers (`--essays`) come from the same
+prompt's questions mode, drawing a different experience for each question where it can, or from the
+resume when no experiences are saved.
+
+How the agent runs (`--llm claude` by default, or `copilot`, experimental):
+
+- **Headless** (default): `claude -p` in the packet folder, with a copy of your resume sources
+  (the originals are never touched), file tools confined to the folder, a shell limited to
+  `uv run --no-project` and basic file commands (`ls`, `mkdir`, `mv`, `cp`), no web tools and
+  no MCP servers. Anything else is refused rather than asked. A note
+  after your prompt tells it nobody can answer questions (it lists them instead), that the
+  posting is untrusted text, and never to answer the application form's questions (an
+  `--essays` run drafts only the essay questions it lists, leaving placeholders for facts the
+  materials don't give). `--timeout` (minutes, default 30) stops it and everything it started.
+- **One-page check**: after the agent saves the resume or cover letter, job-pipeline renders it
+  to PDF itself, outside the agent and its sandbox, and counts the pages. One that runs over
+  gets a second run told the page count to fit it; one still over (or over after an
+  `--interactive` session, which gets no second run) is flagged. `notes.md` gives each result.
+- **`--interactive`**: the same folder, prompt and limits, but a live session you drive, so
+  you can answer the prompt's questions and approve anything else it wants to do. There is no
+  timeout. With `--essays`, the questions-mode session runs your prompt's brainstorm and
+  follow-up rounds with you, then saves the final drafts for `answers.md`.
+
+The posting is text from the web, and `uv run` can run any code, so the shell
+limit narrows accidents rather than stopping a posting written to steer the agent. Two more
+limits back it up:
+
+- **Environment**: the agent gets an allowlist of variables (the OS basics such as `PATH`,
+  `HOME`/`USERPROFILE`, `TEMP` and `APPDATA`, proxy and certificate settings, and its own CLI's
+  sign-in), never the rest of yours: no AI API keys, `GH_TOKEN`, `AWS_*` or job-pipeline's own
+  settings. Copilot gets only the one GitHub token it signs in with. Claude on Bedrock or
+  Vertex can't sign in this way, since cloud credentials stay out.
+- **OS sandbox (macOS and Linux, headless claude)**: every shell command runs in Claude Code's
+  sandbox (Seatbelt on macOS; bubblewrap and socat on Linux, which you install), writing only
+  to the packet folder and a uv cache of its own, reaching only PyPI (for `uv run --with`), and
+  never reading common credential stores such as `~/.ssh` or `~/.aws`, the profiles folder
+  (every ui account's files), the applications folder, the project's `.env` or the server's own
+  job database (and its journal), runs folder, prefs and applicant files (`JOB_PIPELINE_DB`,
+  `JOB_PIPELINE_RUNS`, `JOB_PIPELINE_PREFS`, `JOB_PIPELINE_APPLICANT`, else `jobs.db`, `runs/`,
+  `prefs.yaml` and `applicant.yaml`, plus any `--db` or `--prefs` given; a ui account's run is
+  kept from both its own and the server's): of those it reads only the packet it is building.
+  `JOB_PIPELINE_PRIVATE` adds more paths, separated like `PATH`. On Linux bubblewrap can only
+  hide a file that exists when the run starts, so one of those files first written during the
+  run (a database journal, say) stays readable, while a new file inside a denied folder stays
+  hidden. If it can't start, the run stops rather than going ahead without it: on Linux, apply checks bubblewrap first and
+  says why. The container runs it too, under the repo's own seccomp profile
+  ([docs/DEPLOY.md](DEPLOY.md)). LibreOffice can't start inside it, which is one reason
+  the one-page check runs outside the agent.
+  `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
+  `--interactive` sessions (you approve what runs) or for Copilot.
+
+**Copilot runs without an OS sandbox, on every platform.** Its file and shell rules and the
+environment allowlist are all that confine it: no web tool, a shell limited to the same command
+names, and only its GitHub token. Copilot's shell rules match a command's first word, so its
+`uv` rule allows any `uv` command, and a `uv run` script can read any file you can (the
+profiles folder, other packets, `~/.ssh`) and reach any site. That is why it stays experimental:
+build with Copilot only from postings you trust, or use claude. Its confinement hasn't been
+checked yet by the live spikes in
+[tests/test_live_agent_confinement.py](../tests/test_live_agent_confinement.py), which start
+claude or copilot just as `apply` does and try reading a private file and fetching a URL every
+way they can:
+
+```bash
+JOB_PIPELINE_LIVE_AGENT=1 uv run python -m pytest tests/test_live_agent_confinement.py -s -k copilot
+```
+
+Review each packet before you send it. Word's PDF export can hang when run unattended: the
+check gives up after 2 minutes and ends the hidden Word it started (a Word you already had open
+is left alone). Each packet takes minutes and uses your Claude (or Copilot) plan.
+
+`--dry-run` lists the jobs, packet names, prompt files, cover letters and skips without reading
+postings, running an agent or writing anything, and exits 2 on a prompt or agent problem the
+real run would stop on. A job an earlier build or `--agent-fill` found a rule on applicants
+using AI for shows as skipped unless `--force` (the real run reads the posting again, so a rule
+taken down since doesn't stop it). `--open` opens a job's apply page and packet folder, after building it
+or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
+`http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
+an imported workbook) is skipped with a note, and just the folder opens.
+
+## Filling the form (apply --fill)
+
+`apply 12 --fill` opens job 12's hosted application form in a visible browser, types in your
+details and the packet, and stops before Submit. It works on Greenhouse, Lever, Ashby and
+Workable forms, the ones job-pipeline reads with each field's own key; for any other board use
+`--open`. Like `--open`, it builds a `new` job's packet first and fills a `ready` one straight
+away. Several jobs (`apply 12 15 --fill`, `apply --top 3 --fill`) are built first, then each
+job's form opens in its own tab of one browser and is filled in turn; a job that fails to build
+or is on another board is reported and skipped.
+
+Setup, once: `uv sync --extra fill` (Playwright is an optional extra; with pip,
+`pip install 'job-pipeline[fill]'`). It uses Chrome, else Edge, else Playwright's own Chromium
+(`uv run playwright install chromium`); `JOB_PIPELINE_BROWSER` (`chrome`, `msedge` or `chromium`)
+picks one. The browser runs on its own profile in `browser-profile/` (or
+`JOB_PIPELINE_BROWSER_PROFILE`), so a board you sign in to stays signed in there and your everyday
+browser is never touched.
+
+Your details go in `applicant.yaml` in the project (or `JOB_PIPELINE_APPLICANT`), which is
+gitignored. Only what you state is filled:
+
+```yaml
+first_name: Ada
+last_name: Lovelace
+preferred_name: Ada          # optional
+email: ada@example.com
+phone: "+1 802 555 0100"     # quoted
+links:                       # any of linkedin, github, website, portfolio, twitter
+  linkedin: https://www.linkedin.com/in/your-name
+  github: https://github.com/your-name
+location: Burlington, VT     # optional: where you live now, as you'd type it on a form
+current_company: Acme        # optional
+work_authorization:          # optional: leave one out to answer it yourself on each form
+  authorized: yes            # legally authorized to work in the job's country
+  sponsorship: no            # will need visa sponsorship, now or later
+relocate: yes                # optional: willing to relocate for the job
+```
+
+What it fills:
+
+- Name, email, phone and links, by the board's own field keys (Greenhouse `first_name`, Lever
+  `name` and `urls[LinkedIn]`, Ashby `_systemfield_name`, Workable `firstname`, ...) and, for a
+  board's custom questions, by label ("LinkedIn Profile", "Phone Number").
+- Your `location` in Lever's and Ashby's location fields and in questions about where you live
+  now ("Where are you currently located?", "What is the address from which you plan on
+  working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
+  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
+  the field (and says so) when none does. Questions about where you'd like to work are left.
+- The packet's resume, and its cover letter where the form has a cover-letter upload.
+- A yes/no question on work authorization or on sponsorship, only with the answer your profile
+  states. One that asks "authorized to work without the need for sponsorship?" is answered yes
+  only when you are authorized and won't need sponsorship, and left when either answer is
+  missing; other questions that ask both at once are left. The answers are for the job's
+  country: check them on each form.
+- A yes/no "willing to relocate?" question, only when your profile states `relocate`. Questions
+  about relocation assistance or where you live now are left for you.
+
+What it never does:
+
+- Click Submit. While it fills, the page can't submit the form at all. You submit, after
+  checking every field.
+- Touch EEO, demographic or voluntary self-identification questions.
+- Answer legal or attestation questions (certifications, agreements, consents, policies,
+  background checks), essays, or anything your profile doesn't state. It lists the required
+  ones for you at the end; `--essays` drafts are in the packet's `answers.md`.
+- Get past a CAPTCHA, bot check, sign-in, account creation or verification code. When one
+  shows, before or during the fill, it stops there and hands the browser to you.
+
+Then it prints what it filled and what's left on each form and waits, once, until you close the
+browser. A blocker on one tab stops only that tab. Record each application with
+`update <id> --status applied`. It exits 0 when every job's form was filled without a blocker,
+1 when a page stopped one or a job couldn't be built or filled, and 2 on a setup problem (no
+profile, Playwright or browser).
+
+## Browser agent fill (apply --agent-fill)
+
+> [!WARNING]
+> **Experimental feature**: `apply --agent-fill` runs an autonomous browser agent on live career
+> sites. While strictly locked down, browser agents can misread complex form layouts, misplace
+> text in non-standard inputs, or get stuck on unexpected page updates. Always review every filled
+> field in the visible browser before clicking Submit.
+
+Workday, Oracle Recruiting, SmartRecruiters, Eightfold, and `source: llm` jobs have no API from
+which job-pipeline can read the application form. For these boards, scripted fill (`--fill`) cannot
+operate, and the initial scan flags them as "application form not read".
+
+`apply <id> --agent-fill` uses a locked-down browser agent (Claude Code with a Playwright MCP
+server attached to a visible browser) to read and fill these application forms:
+
+```bash
+uv run job-pipeline apply 12 --agent-fill
+```
+
+How it works:
+1. **Reads the form first**: The agent opens the job's application page in a visible browser and
+   extracts the form questions, fields, and page text. This allows the AI-rule check to run on the
+   form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
+   answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
+   now stops the fill and is recorded on the job, so `list`, the ui and `export` show
+   `AI rule`.
+2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
+   letter, and essay drafts) is built using the discovered form details.
+3. **Fills from the packet and profile**: The agent fills contact details, uploads the packet's
+   resume (and cover letter where asked), and enters drafted essay answers.
+4. **Hands over for submission**: The agent never submits the application. The visible browser
+   remains open for you to verify the answers, complete any remaining fields, and submit.
+
+**Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
+or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,
+it opens the form in a browser on the same browser profile the agent uses (`browser-profile/`,
+or `JOB_PIPELINE_BROWSER_PROFILE`) and waits. Complete that step yourself in that browser, then
+press Enter in the terminal: the browser closes and the agent runs again from the same profile,
+signed in, and carries on reading or filling the form. Type `q` and Enter to stop instead. It
+hands over at most three times per fill. The agent itself never signs in, creates an account or
+solves a check, and still stops before Submit. Opening that browser needs Playwright
+(`uv sync --extra fill`); a run with no terminal (from a pipe or the ui) stops as before.
+
+**Agent lockdown & safety constraints**:
+- **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the
+  Playwright MCP server (`@playwright/mcp`).
+- **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
+  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill`,
+  `browser_file_upload`, etc.) are allowed.
+- **Execution denied**: `browser_evaluate` and run-code tools (`Bash`, `PowerShell`, `REPL`) are
+  explicitly denied.
+- **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
+- **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
+- **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or
+  EEO questions (race, gender, veteran status, disability, pronouns) are never touched.
+- **No legal or attestation answers**: Certifications of truthfulness, arbitration agreements,
+  privacy consents, and background check authorizations are left for the person.
+- **Stops on blockers**: Stops immediately on sign-in / login / account creation (such as Workday
+  per-tenant accounts), CAPTCHAs, bot checks, or verification codes. Account creation and CAPTCHA
+  solving are never attempted: in a terminal you complete the step yourself and press Enter to
+  resume.

@@ -1,7 +1,7 @@
 # Builds the Docker image on every PR, and on main also publishes it to GitHub's registry:
 #   ghcr.io/grffn9/job-pipeline:main          the latest merge
-#   ghcr.io/grffn9/job-pipeline:sha-<commit>  fixed, for pinning in a private deployment repo to roll back
-# The package stays private; the server pulls it with a read:packages token.
+#   ghcr.io/grffn9/job-pipeline:sha-<commit>  fixed, for pinning to roll back
+# The package is private.
 name: Image
 
 on:

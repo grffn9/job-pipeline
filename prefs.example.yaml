@@ -1,0 +1,101 @@
+# job-pipeline search preferences: where you can work, what to filter out and how to rank jobs.
+#
+# An example: copy it to prefs.yaml (gitignored) and edit it for yourself.
+#
+# Every key is optional; a missing key keeps its built-in default, and with no prefs file at
+# all nothing is filtered and jobs rank forward-deployed (FDE) roles first. Use another file
+# with --prefs <file> or JOB_PIPELINE_PREFS=<file> in .env. `job-pipeline prefs build-commute` can
+# redraft `home` and `commute` (it keeps the rest of this file, comments included).
+
+# Where you live. The commute tiers below are drive times from here.
+home: Burlington, VT
+
+# Places you can commute to, grouped into tiers, best tier first. Write each place as
+# "City, ST", one per line. (Inside [ ] YAML splits on commas, so [Stowe, VT] would be two
+# places; quote them there: ["Stowe, VT"].) Job locations match on city AND state, so
+# Burlington, MA never counts as Burlington, VT.
+commute:
+  # A: up to about 35 minutes.
+  A:
+    - Burlington, VT
+    - South Burlington, VT
+    - Winooski, VT
+    - Colchester, VT
+    - Essex, VT
+    - Williston, VT
+    - Shelburne, VT
+    - Milton, VT
+  # B: about 35 to 60 minutes.
+  B:
+    - Montpelier, VT
+    - Waterbury, VT
+    - St. Albans, VT
+    - Middlebury, VT
+    - Stowe, VT
+    - Plattsburgh, NY
+  # C: about 60 to 90 minutes. Counts only for hybrid or remote-friendly jobs (see
+  # hybrid_only).
+  C:
+    - Barre, VT
+    - Rutland, VT
+    - St. Johnsbury, VT
+    - White River Junction, VT
+    - Lebanon, NH
+    - Hanover, NH
+
+# Tiers that count only when the job is hybrid or remote-friendly. An onsite job in one of
+# these ranks below jobs whose location is unknown.
+hybrid_only: [C]
+
+# Countries (ISO 3166 two-letter codes) a remote job may be based in. Remote jobs limited to
+# other countries, or to a US state with no place in the commute table (e.g. "Remote, CT"),
+# don't count as remote. Leave empty for any country.
+remote_from: [US]
+
+# Jobs dropped at scan time. A job is dropped only on clear evidence; anything unclear is kept.
+filters:
+  # Drop jobs with no location in these countries.
+  countries: [US]
+  # Drop jobs that need a security clearance you already hold at start. Jobs that sponsor
+  # or help you obtain one are kept.
+  active_clearance: true
+
+# Rank order, most important first; any of:
+#   location  remote, then commute tiers in order, then unknown, then everything else
+#   fde       forward-deployed roles first
+#   comp      higher base pay first (unknown pay after known)
+#   effort    less application work first (cover letter, writing sample, ATS account...)
+#   benefits  postings listing more of a retirement plan, health coverage and paid time off
+#             first (a posting that lists none ranks in the middle, with those listing
+#             two, not last)
+#   culture   postings whose team and culture the AI read as good signs first, warning signs
+#             last (a posting with no culture signal ranks with the ordinary ones)
+#   title     jobs fitting a title higher in `titles` (below) first, then jobs fitting none
+#   size      jobs at a kind of company higher in `company_types` (below) first; a company
+#             of unknown kind ranks in the middle, a kind left out last
+#   growth    postings listing more of mentorship, a learning budget, an early-career program
+#             and a career ladder first (a posting that lists none ranks in the middle)
+#   mission   jobs whose company and work best fit the causes in `mission` below first, as an
+#             AI rates them 1-5 while scanning (unrated jobs rank as neutral, not last)
+#   balance   postings leaning toward work-life balance first (flexible hours, no on-call, a
+#             four-day week, core hours) and away from it last (on-call rotation, required
+#             travel, fast-paced or long hours); one that says neither ranks in the middle
+#   stability permanent roles and public employers first, contract/temporary/fixed-term roles
+#             last (a posting that says neither ranks in the middle)
+rank: [location, fde, comp, effort]
+
+# The causes you want your work to serve, in your own words, for the mission rank key.
+# mission: climate and clean energy; public health
+# Job titles you want, most wanted first, for the `title` rank key. A job fits the title the AI
+# classified it as, or the first one whose every word is in its title. Empty: `title` ranks
+# every job the same.
+# titles: [Forward Deployed Engineer, Machine Learning Engineer, AI Engineer]
+# Kinds of company you want, most wanted first, for the `size` rank key: any of large,
+# midsize, growth (scale-ups), startup, small and public (government, nonprofits and
+# universities). employer_types gives each employer's kind; the setup survey fills both.
+# company_types: [startup, midsize, large]
+# employer_types: {Anduril: growth, Fidelity: large}
+
+# Pay is compared in bands of this many dollars of annual base pay (the bottom of the
+# range), so $151K and $155K tie and the next rank key decides.
+comp_band: 10000

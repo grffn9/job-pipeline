@@ -4915,7 +4915,7 @@ def test_an_attachment_needs_the_page_token_and_a_file_it_can_take(unfinished):
 
 def test_a_refused_upload_still_gets_its_answer_when_the_body_is_large(unfinished):
     # Closing a connection with request bytes still unread resets it, and the client can
-    # lose the answer (issue #77): a body bigger than the socket buffers shows it at once.
+    # lose the answer: a body bigger than the socket buffers shows it at once.
     big = DOCX + b"\x00" * 2_000_000
     for _ in range(5):
         assert upload(unfinished, "resume", big, **{"Content-Type": "application/json"})[0] == 415

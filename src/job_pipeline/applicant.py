@@ -3,7 +3,7 @@
 It holds only what the person states: name, email, phone, links, where they live and work now,
 and the work-authorization and relocation answers they choose to give. Anything it leaves out
 stays blank on the form for them to answer. The file is personal, so it is gitignored; the
-README shows its shape.
+docs/APPLY.md shows its shape.
 """
 
 from __future__ import annotations
@@ -139,9 +139,7 @@ def load(path: Path) -> Applicant:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
-        raise ApplicantError(
-            f"{where} not found: copy the example in the README's applicant profile section"
-        ) from None
+        raise ApplicantError(f"{where} not found: copy the example in docs/APPLY.md") from None
     except yaml.YAMLError as e:
         raise ApplicantError(f"{where} isn't valid YAML: {e}") from None
     return parse(data, where)

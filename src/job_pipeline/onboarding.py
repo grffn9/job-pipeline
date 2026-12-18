@@ -45,7 +45,7 @@ COMPANY_LIMIT = 200  # companies on the list, picked or not
 UPLOAD_LIMIT = 10 * 1024 * 1024  # bytes in one uploaded template
 LETTER_DRAFT = "cover_letter.docx"  # a style guide an earlier build drafted for a skipped upload
 LETTER_TEMPLATE = "cover_letter_template"  # + its extension: its name in a packet's resume/
-# The folder builds before #120 staged a packet's sources in, inside the survey's own folder:
+# The folder older builds staged a packet's sources in, inside the survey's own folder:
 # nothing reads it any more, so a save removes it when it holds only what they wrote there.
 OLD_STAGING = "resume"
 # Why a packet can't be built from the survey: apply prints it, and the ui's Runs show it.

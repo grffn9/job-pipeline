@@ -198,6 +198,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `Workspace.own_ai_caller()` and `own_key`: the account's own AI only, never the server's) and
   answer 409 `ai_setup_required` without AI. The page's Interview Prep tab is `loadInterviews` in `app.js`.
 - Packet API: `packet_api.py` is the per-account packet routes (`ENDPOINTS`, each `(folder, payload) -> (status, body)`): generate, preview, revise, approve and the approved zip, plus `/api/review/upload` (a .docx, .pdf or .txt resume/CV, kept as `profiles/<key>/uploads/<id>.<ext>` and named only by its `upload_id`), `/api/review/tailor` (the bundled `tailor-resume` prompt over that upload, the same preview and approval flow) and `/api/review/questions` (the person's own questions merged with the packet's answers.md ones, only new ones asked). Uploaded and posting text go to the account's own AI as untrusted data through the tool-free `read_posting` task, and no prompt is logged.
+- `README.md` is the overview; the reference guides are in `docs/` (one page per topic).
 - `companies.md` (checklist) and `sources.yaml` (company → source mapping) are data.
 
 ## Workflow
@@ -207,6 +208,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 
 ## Rules
 
+- Never commit personal data: `prefs.yaml`, `resume/`, `applicant.yaml` and `profiles/` are
+  gitignored. `prefs.example.yaml` is the committed example; tests use fictional people and places.
 - Never commit secrets. Config goes in `.env` (gitignored) with a placeholder in `.env.example`.
 - Code must work on Windows, macOS and Linux: use `pathlib`, no shell-specific scripts.
 - Never touch the user's real job database or workbook from tests; tests build their own in
@@ -228,8 +231,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Local UI development requires `APP_ENV=development` and `DEV_AUTH_EMAIL` in `.env`.
 - Remaining multi-user limits are documented in `docs/MULTI_USER_TODO.md`.
 - `.github/workflows/image.yml` builds the image on every PR and, from `main` only, publishes
-  `ghcr.io/grffn9/job-pipeline:main` and `:sha-<commit>`, which the server runs through
-  `a private deployment repo`. Its service there mirrors `app` in `docker-compose.yml`; see
+  `ghcr.io/grffn9/job-pipeline:main` and `:sha-<commit>`, which the owner's server runs from a
+  private deployment repo. Its service there mirrors `app` in `docker-compose.yml`; see
   `docs/DEPLOY.md`, "Published image".
 
 ## Charter non-goals and constraints

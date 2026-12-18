@@ -4,6 +4,9 @@ version = "0.1.0"
 description = "Scan company career sites for AI/ML and forward-deployed roles and track them in a job database."
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Griffin Munhall" }]
 dependencies = [
     "anthropic>=2.14,<3",
     "cryptography>=51,<52",
@@ -16,6 +19,10 @@ dependencies = [
 
 [project.scripts]
 job-pipeline = "job_pipeline.cli:main"
+
+[project.urls]
+Repository = "https://github.com/grffn9/job-pipeline"
+Issues = "https://github.com/grffn9/job-pipeline/issues"
 
 [project.optional-dependencies]
 fill = [

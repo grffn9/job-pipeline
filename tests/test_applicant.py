@@ -57,7 +57,7 @@ def test_answers_may_be_quoted_yes_or_no_and_a_phone_a_bare_number(tmp_path):
 
 
 def test_a_missing_profile_says_where_to_find_the_example(tmp_path):
-    with pytest.raises(ApplicantError, match="not found.*README"):
+    with pytest.raises(ApplicantError, match="not found.*APPLY"):
         applicant.load(tmp_path / "applicant.yaml")
 
 

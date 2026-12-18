@@ -374,12 +374,12 @@ def test_load_explicit_missing_file_is_an_error(tmp_path, cli, env):
         load(cli, env, tmp_path)
 
 
-REPO_PREFS = Path(__file__).resolve().parents[1] / "prefs.yaml"
+EXAMPLE_PREFS = Path(__file__).resolve().parents[1] / "prefs.example.yaml"
 
 
-def test_committed_prefs_file_loads():
-    p = load_prefs(REPO_PREFS)
-    assert p.home == "Arden, ME"
+def test_example_prefs_file_loads():
+    p = load_prefs(EXAMPLE_PREFS)
+    assert p.home == "Burlington, VT"
     assert p.tier_names == ("A", "B", "C")
     assert p.hybrid_only == frozenset({"C"})
     assert p.remote_from == frozenset({"US"})
@@ -392,70 +392,31 @@ def test_committed_prefs_file_loads():
 @pytest.mark.parametrize(
     ("place", "tier"),
     [
-        # tier A, from the commute report (<= 35 min)
-        ("Ashford, ME", "A"),
-        ("Arden, ME", "A"),
-        ("York, ME", "A"),
-        ("Oakdale, ME", "A"),
-        ("Portsmouth, NH", "A"),
-        ("Dover, NH", "A"),
-        ("Durham, NH", "A"),
-        ("Exeter, NH", "A"),
-        ("Newington, NH", "A"),
-        ("Somersworth, NH", "A"),
-        ("Rochester, NH", "A"),
-        ("Hampton, NH", "A"),
-        ("Newburyport, MA", "A"),
-        # tier B (35-60 min)
-        ("Portland, ME", "B"),
-        ("South Portland, ME", "B"),
-        ("Westbrook, ME", "B"),
-        ("Biddeford, ME", "B"),
-        ("Saco, ME", "B"),
-        ("Scarborough, ME", "B"),
-        ("Sanford, ME", "B"),
-        ("Manchester, NH", "B"),
-        ("Andover, MA", "B"),
-        ("North Andover, MA", "B"),
-        ("Haverhill, MA", "B"),
-        ("Methuen, MA", "B"),
-        ("Lawrence, MA", "B"),
-        ("Salem, NH", "B"),
-        # towns in runs/2026-11-14 matches: "North Reading, Massachusetts, USA",
-        # "Lexington, MA, US", "McLean, VA; Bedford, MA", "Burlington Massachusetts",
-        # "Quincy, Massachusetts", "Waltham, MA", "Cambridge, MA USA", "Boston, MA, US",
-        # "Nashua, New Hampshire, United States; remote", "Merrimack, New Hampshire, ..."
-        ("North Reading, MA", "B"),
-        ("Lexington, MA", "C"),
-        ("Bedford, MA", "C"),
-        ("Burlington, MA", "C"),
-        ("Quincy, MA", "C"),
-        ("Waltham, MA", "C"),
-        ("Cambridge, MA", "C"),
-        ("Boston, MA", "C"),
-        ("Nashua, NH", "C"),
-        ("Merrimack, NH", "C"),
-        # the rest of tier C (60-90 min, hybrid only)
-        ("Lowell, MA", "C"),
-        ("Woburn, MA", "C"),
-        ("Wilmington, MA", "C"),
-        ("Billerica, MA", "C"),
-        ("Chelmsford, MA", "C"),
-        ("Somerville, MA", "C"),
-        ("Concord, NH", "C"),
+        ("Burlington, VT", "A"),
+        ("South Burlington, VT", "A"),
+        ("Winooski, VT", "A"),
+        ("Essex, VT", "A"),
+        ("Montpelier, VT", "B"),
+        ("St. Albans, VT", "B"),
+        ("Plattsburgh, NY", "B"),
+        ("Barre, VT", "C"),
+        ("St. Johnsbury, VT", "C"),
+        ("White River Junction, VT", "C"),
+        ("Lebanon, NH", "C"),
+        ("Hanover, NH", "C"),
         # same names elsewhere are not commutable
-        ("Portland, OR", None),
-        ("York, PA", None),
-        ("Cambridge, UK", None),
-        ("Manchester, UK", None),
-        ("Concord, CA", None),
-        # "Hopkinton, MA, United States" and "US-MA-Natick" are in the runs but past 90 min
-        ("Hopkinton, MA", None),
-        ("Natick, MA", None),
+        ("Burlington, MA", None),
+        ("Essex, MA", None),
+        ("Lebanon, PA", None),
+        ("Hanover, MD", None),
+        ("Middlebury, CT", None),
+        # past 90 minutes
+        ("Brattleboro, VT", None),
+        ("Boston, MA", None),
     ],
 )
-def test_committed_prefs_tiers(place, tier):
-    assert load_prefs(REPO_PREFS).tier_of(place) == tier
+def test_example_prefs_tiers(place, tier):
+    assert load_prefs(EXAMPLE_PREFS).tier_of(place) == tier
 
 
 TIERS = {"A": ["Portsmouth, NH", "Ashford, ME"], "B": ["Portland, ME"], "C": ["Boston, MA"]}
@@ -506,8 +467,8 @@ def test_dump_commute_keeps_every_other_key_and_its_comments(tmp_path):
     assert text.index("commute:") < text.index("# Remote jobs") < text.index("remote_from:")
 
 
-def test_dump_commute_over_the_committed_file_keeps_its_layout(tmp_path):
-    path = write(tmp_path, REPO_PREFS.read_text(encoding="utf-8"))
+def test_dump_commute_over_the_example_file_keeps_its_layout(tmp_path):
+    path = write(tmp_path, EXAMPLE_PREFS.read_text(encoding="utf-8"))
     before = load_prefs(path)
     dump_commute(path, "Arden, ME", TIERS, force=True)
     after = load_prefs(path)

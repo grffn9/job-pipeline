@@ -2022,7 +2022,7 @@ class Handler(BaseHTTPRequestHandler):
     def _drain(self) -> None:
         """Read and drop what's left of the request body once the answer is sent. Closing a
         socket with bytes still unread resets the connection, and the client can lose the
-        answer, as a refused upload did on Windows (issue #77). A body declared bigger than
+        answer, as a refused upload did on Windows. A body declared bigger than
         DRAIN_LIMIT isn't waited for, and a client that stops sending only holds the thread
         for DRAIN_TIMEOUT."""
         left = self._unread

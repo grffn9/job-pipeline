@@ -1,0 +1,479 @@
+# The web page (job-pipeline ui)
+
+`job-pipeline ui` serves a page on this computer (`http://127.0.0.1:8737/`, `--port` or
+`APP_PORT` to change it, `--no-browser` to not open it). Every visitor signs in first: the page
+opens on its sign-in screen ([Signing in](#signing-in)). It needs two lines in `.env`, which
+`.env.example` already has:
+
+```
+APP_ENV=development
+DEV_AUTH_EMAIL=you@example.com
+```
+
+That email is the server's owner, the account you use and the one that manages everyone else's
+(see [Accounts](#accounts)); the first time, choose **Create an account** with it. Leave
+`APP_HOSTNAME` and the Cloudflare settings unset: they are only for [hosting it](DEPLOY.md).
+If `ui` stops with "needs OWNER_EMAIL", `DEV_AUTH_EMAIL` is missing; if the browser opens your
+public hostname and times out, `APP_HOSTNAME` is set.
+
+The page has three tabs:
+
+- **Profile**: the setup survey, one question per screen (see [below](#profile-setup)).
+  Until every question is answered or skipped it is the only tab: Jobs, Companies and Download
+  my data don't show at all, since there is nothing in them yet.
+- **Jobs**: the job database as a spreadsheet, in your rank order like `list`, with every
+  stored property as a column (status, category, title fit, where, pay, effort, benefits,
+  culture, growth, mission, balance, job security, materials, essays, locations, variants, notes,
+  …). Click a header to sort (Title fit sorts by your job title order, Where by how well the
+  place suits you, Pay by its annual USD minimum, Culture by its score), filter by any text or by
+  status, and hide jobs your prefs filter out. Right-click a column's header to hide it, move it
+  left or right, show a hidden column again or reset the columns; or drag a header onto another to
+  swap the two. The columns you hide and their order are kept with your account (so on any
+  computer) until Reset columns puts them back. Click a cell to read all of
+  it in the bar above
+  the grid; the arrow keys move between cells. Jobs the prefs filter out are greyed, and jobs
+  similar to a better one start with ≈. Put the rows in your own order by dragging a row by its
+  number: drop it on the top or bottom half of another row to go above or below it, or hold
+  Shift as you drop to swap the two. Alt+↑ and Alt+↓ swap the selected cell's row with the one
+  above or below. Your order is saved with your jobs (moving a row of a sorted table keeps that
+  sort as your order), jobs found later show above the ones you placed, and **Back to rank
+  order** forgets it.
+- **Companies**: the companies your profile picked, each with how it stands (scanned, with
+  the jobs its last scan found; no job board found; scan failed; scanning; unchecked), its
+  jobs, type and why it was suggested. Untick a company to skip it in scans and hide its jobs
+  from Jobs (nothing is deleted; tick it again to bring them back), **Rescan** one now, add
+  notes, **Add company** (it is ticked and scanned, its job board found first when none is on
+  file), or **Remove** one for good: it leaves your list with its notes, and its jobs you
+  haven't acted on (still `new`, no packet) are deleted after a backup; jobs you built,
+  applied to or moved on stay. Companies that only appear in your stored jobs (added by hand,
+  imported, or scanned from the command line) follow at the bottom as "Not on your list", where
+  you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
+
+When the profile is set up, the selected companies are scanned in the background and the matching
+postings appear in Jobs when it finishes. **Scan checked companies** on the Companies tab runs them again.
+Use **Add job** for a posting you found yourself. The table is where you track progress, as
+`job-pipeline update` does: change a job's status in its Status cell (a built-in, or add and
+reuse a custom label), and double-click a Submitted, Network, Interview or Notes cell (or select
+it and press Enter) to edit it in place: Enter saves, Escape cancels, and a date that can't be
+read is refused with nothing saved.
+
+When a scan got a job wrong or didn't pull something, correct it the same way: the position,
+company, link, pay (typed as you'd write it, such as `$120,000–$150,000/year`), category, level,
+workplace, clearance, deadline, locations, countries, essays and the benefits, culture, growth,
+mission, balance and job-security scores. Fields with set answers open a dropdown, and Materials
+opens a checklist of documents, each with an "optional" tick. What the table works out from them
+(rank, where, effort, title fit, similar to, filtered out) follows the change, and a later scan
+never undoes a correction, even one you cleared. Corrected cells are marked with a corner marker
+and a "Corrected by you" tooltip; right-click one (or select it and press **Let scans update
+this again**) to clear that mark so future scans can fill or merge the field again. What identifies the job and what job-pipeline
+records itself stay read-only: its ID, board job ID, source, found date, variants, classifier
+reason, form read, packet and AI rule. Marking a job `applied` fills in today as its submitted date
+when it has none, and a `ready` job has a **Mark applied** button next to **Review** for when you
+have submitted it. The day's first edit backs up the account's database to
+`runs/<date>/backup/` first.
+
+Every row ends with a **×** (Remove) button for a job you don't want. It asks first, then takes
+the job off the table, and no scan adds it again: the job stays in the database marked removed,
+so a rescan that finds the same posting, a repost at a new link or a level variant of it leaves
+it out. A job you have started on can be removed as well, and the dialog says so; its packet's
+files stay, but `apply` won't build it again until you restore it. To remove several at once,
+tick their rows and press **Remove selected**: one confirm lists them all. After a removal the
+toast offers **Undo**, and **Removed jobs (N)** in the toolbar lists every job you removed with a
+**Restore** button that puts it back as it was. Outside the page, `job-pipeline list --removed`
+shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
+too.
+
+A rescan never replaces anything on a job you have started on (one whose status is no longer
+`new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
+materials its packet was built for. It may still add a new posting or place for the role, or
+fill in a field the row has no value for.
+
+`job-pipeline update` takes the same corrections as flags, one per field the table lets you
+fix: `--title`, `--company`, `--url`, `--pay`, `--category`, `--level`, `--workplace`,
+`--clearance`, `--deadline`, `--materials` (`"Resume, Cover Letter (optional)"`), `--essays`,
+`--locations` (`"Boston, MA; Remote"`), `--countries` (`"US; CA"`), `--benefits`, `--culture`,
+`--growth`, `--mission`, `--balance`, `--stability` and `--learned-via`; `--help` lists what
+each accepts, and `''` clears one. Values are read as the table reads them, so a bad one prints
+the same error and saves nothing, even from other flags in the same command.
+
+`--unmark FIELD` is the table's **Let scans update this again**: it clears the corrected mark
+from the fields you name (repeat it, or separate them with commas, as in `--unmark pay,title`)
+so the next scan can fill or merge them again; their values stay until one does. It can go with
+other flags in one command, though not with a flag that sets the same field, and a name it can't
+un-mark (such as `notes` or `status`, which scans never change) prints the fields it can and
+saves nothing.
+
+Each `new` job has an **Apply** button; tick several and **Apply to selected** builds the ticked
+jobs that can be built in one run. A `ready` job has **Rebuild** instead, which builds its packet again
+(`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder).
+Either asks first in a dialog that names the jobs and lets you tick, for that run alone, whether
+to write cover letters the posting marks optional (`--optional-letters`) and draft the form's
+essay answers (`--essays`); they start ticked as `ui` was started. It then runs
+`job-pipeline apply <ids>` in the background exactly as you would, one run at a time in the order
+asked, with the page's `--llm`, `--model`, `--timeout` and `--sources`, and the account's own
+database and prefs (the agent is headless: `--interactive` needs a terminal, and `--force` is
+terminal-only too). While it builds, the job's row says what it is doing ("Reading the posting",
+"Tailoring your resume", "Writing your cover letter", …), and the job turns `ready` when its
+packet is built.
+
+When the AI needs details only you know (the questions the resume and cover letter prompts ask,
+or the stories the essay answers rest on), the build stops and the row shows **Answer
+questions**. Press it to answer them in a dialog: answer what you can and leave the rest blank,
+or skip them. The build then runs the AI again with your answers and finishes. A build waits 30
+minutes for answers, then goes on without them and says so in the review.
+
+**Review** opens a built packet over the page: what to check before you submit (notes.md's
+list), and the resume, cover letter and essay answers to read one at a time. Under each, ask the
+AI to change it in your own words ("Lead with the agents project"): it revises that document
+alone (`job-pipeline revise <id> resume|letter|answers --request "..."`), checks it as a build
+does, and the review shows the new version. Each revision keeps the version it replaced in the
+packet's `old-revisions/` folder (the last 10 for each piece; the oldest is deleted when an
+11th is kept): **Undo last change** puts it back (and notes the undo in notes.md), one change
+at a time, as does `job-pipeline revise <id> resume|letter|answers --undo`; a rebuild moves those versions aside with the last packet, and
+the review's zip and Download my data leave them out. If you open the application and find it
+asks for something the packet doesn't have (the build couldn't read the form, say, and wrote
+only a resume), **Found another application requirement?** in the review has the AI write it:
+pick the cover letter (optionally saying what the form asks of it), the essay answers (paste the
+form's questions, one per line, or with each one's help text under it and a blank line between
+them) or the resume, and the review shows it once it's written and checked as a build would
+(`job-pipeline revise <id> letter --add`). A piece added by mistake shows **Remove this cover
+letter** (or resume, or essay answers): it asks first, deletes that piece with any changes made to
+it, and notes the removal in notes.md; a piece the build wrote never offers it. When the packet
+already has essay answers and the form asks more, pick **More essay questions** and paste them:
+the AI drafts them after the answers already there, which stay as they were, with each new one's
+length against its limit (`job-pipeline revise <id> answers --add --request "..."`), and **Undo
+last change** takes them back off. Neither works while a run is working on the packet.
+**Check the form again**, in the same section, reads the job's application form from its board
+once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
+with the essay questions and their help text filled in for you to check. For a packet with essay
+answers it compares the form's required essays with the questions answers.md answers, marks
+**More essay questions** with only the unanswered ones filled in, and says when every one is
+answered. It never fills in more than one add takes (2000 characters): when the questions run
+longer, it fills in the first ones and names the rest, to add with a second check once those are
+written. A help text line starts "Help text:", which keeps a lone question's help text with it.
+A form only a browser can read says so, and you pick what it asks for yourself. On a server that
+runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and `npx` on PATH and a
+browser Playwright can start), it then offers **Read it in a browser**: a run, queued and logged
+like the others, in which the agent reads the form in a headless browser (`job-pipeline read-form
+<id>`, a few minutes, nothing filled in or sent), after which the same check marks what that read
+found. The server says at start whether it is on; the Docker image has no browser for Playwright,
+so it is off there. Essays are never drafted for a posting with a rule on applicants using AI, and
+a rule the form shows is recorded on the job.
+**Download for submission** downloads the pieces in one zip, and each piece
+and the packet's other files (notes, posting) download on their own. The review links the job's
+apply page; nothing opens on the computer running the server. Each run's output is
+saved in `runs/<date>/ui/`. Ctrl+C in the terminal stops the page and any packet it is building.
+
+Run locally, the page only answers requests to `127.0.0.1` or `localhost` on its own port (hosted,
+only to `APP_HOSTNAME`), and only the page
+itself can start a build: it carries a secret token made each time `ui` starts, and requests
+from other sites are refused. Job titles and notes come from scraped postings and are always
+shown as text. The page reads the database and prefs again each time it loads, so Refresh
+shows changes made in a terminal meanwhile. Viewing it never creates a database: a new
+account starts on Profile with no jobs, and its database is made by its first scan or added job.
+
+## Accounts
+
+Every email that signs in ([Signing in](#signing-in)) is its own account, whether with the
+page's own sign-in or, hosted, Cloudflare Access ([the deployment guide](DEPLOY.md)). Each has its own folder, `profiles/<account>/` (or under
+`JOB_PIPELINE_PROFILES`), with its job database, prefs, survey answers and uploads, packets,
+applicant and browser profile, and run logs, and its own apply queue and scan. Nobody sees or
+changes another account's jobs, runs or packets.
+
+Every account is the same, yours included: none of them uses the `--db`, prefs or
+`applications/` the command line uses. To start an account with the jobs and packets you
+already have, copy them in once with `job-pipeline import-account EMAIL` (it reads `--db` or
+`JOB_PIPELINE_DB`, the applications folder and the prefs file, and refuses an account that
+already has jobs or packets; the originals are left as they are).
+
+**Download my data**, on the **Data** page (in the profile picture's menu at the top right, once
+the profile is set up), gives the signed-in account a zip of its own data:
+`jobs.xlsx` (its jobs, as `export` writes them), `removed-jobs.xlsx` (the jobs it removed, when
+there are any), `survey/` (its answers, uploads and company
+notes) and
+`packets/` (every packet's files). When someone is taken out of `ALLOWED_EMAILS` (or their sign-in
+is turned off on the Account page), delete their folder with `job-pipeline remove-account EMAIL`:
+it asks you to type the email again, refuses an email still in `ALLOWED_EMAILS` or one that can
+still sign in to the page (and removes a turned-off sign-in with the folder), and never removes `OWNER_EMAIL`'s account (locally,
+`DEV_AUTH_EMAIL`'s). Both commands take `--token NAME` instead of `EMAIL` for a Cloudflare Access
+service token's account (removing one is refused while `ALLOWED_SERVICE_TOKENS` lists it).
+
+To look at or fix an account's jobs from a terminal, give a command `--account EMAIL`:
+`list`, `update`, `export`, `scan`, `apply`, `add`, `import-xlsx`, `prefs build-commute` and
+`prefs from-survey` then
+work on that account's database, prefs, packets, applicant and browser profile and run logs
+instead of the command line's own, and `apply` builds from its own `resume/`, else its Setup uploads. It
+can't be combined with `--db` or `--prefs`, an account's `scan` looks for its survey's job titles
+(as the page's Scan does; add `--survey-companies` to scan its Setup companies, as the page does,
+instead of the checklist) and never ticks the shared `companies.md`, and an email that hasn't signed in yet is refused, with nothing made.
+`job-pipeline accounts` lists every account folder with its email (once it has signed in since
+this was added), job count and last activity.
+
+Each account brings its own AI. Apply, scan's AI classifier and the survey's AI drafts run on
+the AI an account connects in its Profile (below), and online discovery, Interview Prep and
+packet generation never use anything else: without it they answer 409
+`{"error": ..., "code": "ai_setup_required"}`. The server's own keys and claude or copilot login
+are lent to nobody by default, not even the owner; to lend them, opt in with
+`JOB_PIPELINE_WEB_HOST_AI=1` (then its owner, `OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally) or by
+listing the accounts in `AI_ALLOWED_EMAILS` (`*`: everyone signed in). Until an account connects its AI it
+can still fill in its profile, add companies and jobs themselves, scan with the regex prefilter
+only, and track statuses; its Apply buttons stay off.
+
+Because every account's runs share that login and the machine, the server runs at most
+`JOB_PIPELINE_MAX_RUNS` apply and scan processes at once (default 1); the rest wait in their
+own account's queue and show as queued. A build waiting for the person's answers to its
+questions doesn't count: it gives its slot back meanwhile and, once answered, waits its turn
+for one again ("Waiting for a free slot"). `JOB_PIPELINE_DAILY_APPLY_LIMIT` optionally caps the
+application packets each account may start building per day; past it the page says how many
+are left. A list gives some accounts caps of their own: `10,friend@example.com=3` caps everyone
+at 10 and friend@example.com at 3 (`friend@example.com=3` alone caps only that account, and `=0`
+turns Apply off for one). A value that isn't a cap list stops `job-pipeline ui` at start. Each
+run's start and end, account, jobs and exit code are appended to the usage ledger
+(`JOB_PIPELINE_AI_LEDGER`), next to the AI spend. `job-pipeline usage` reads them back: each
+account's apply runs, packets, revisions and scans today and over the last 7 and 30 days, then
+the runs that failed (a non-zero exit code, or none) and those with no end recorded. Once the
+ledger passes 2 MB, entries older than 31 days are dropped, run entries included, so the report
+reaches back about a month.
+
+With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
+connect its own AI in its Profile tab. While an account has no AI, the Profile opens with a
+**Connect your AI to get started** panel above the questions; once it has some, the panel sits
+under them. It offers:
+
+| Provider | Connects with | Builds packets | Searches the web |
+| --- | --- | --- | --- |
+| Claude Pro or Max | **Sign in to Claude**: Claude Code's own sign-in, in a terminal on the card | yes | yes |
+| Anthropic | an API key | yes | yes |
+| OpenRouter | **Connect with OpenRouter** (sign in, OAuth with PKCE), or a key | yes, through OpenRouter | yes, through its web plugin |
+| GitHub Copilot | **Sign in with GitHub** (a device code), or a fine-grained token | yes, with the copilot agent | yes |
+| OpenAI | an API key | no | no |
+| Google Gemini | an API key | no | yes |
+
+Its Apply runs, AI-checked scans and survey drafts then use only the AI it connected, none of the
+server's AI logins or keys, with their spend and limit pauses in the account's own
+`runs/ai-usage.jsonl`. With several connected, each task goes to the best of them
+(`--llm auto`). A packet is built by the first of these it has: its Claude plan (Claude Code in
+its own folder), its Anthropic key (Claude Code), OpenRouter (Claude Code through OpenRouter's
+Anthropic-compatible endpoint), or its Copilot plan (the copilot agent).
+
+The plans run through their providers' own CLIs, as each provider allows:
+
+- **Claude Pro or Max.** Anthropic lets a platform host the unmodified Claude Code binary for
+  people who sign in to it with their own plan, but no app may collect, store or relay Claude.ai
+  credentials itself ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+  So Sign in to Claude runs `claude auth login` in a pseudo-terminal with `CLAUDE_CONFIG_DIR` set
+  to the account's own folder (`claude-login/`), shows the page what Claude Code prints, and types
+  what the person types into it. Claude Code keeps the sign-in there; job-pipeline never reads it,
+  and the account's runs point `CLAUDE_CONFIG_DIR` at it with none of the server's sign-ins. Your
+  server must run on macOS or Linux, and hosting Claude Code this way means accepting Anthropic's
+  Commercial Terms. Pro and Max limits assume ordinary individual use, and the plan's limits are
+  shared with the person's own Claude use.
+- **GitHub Copilot.** GitHub documents apps signing each user in to their own Copilot plan. Sign
+  in with GitHub runs GitHub's device flow through your GitHub App (`GITHUB_APP_CLIENT_ID`, see
+  `.env.example`): the person types a code at github.com/login/device, and the token GitHub
+  gives is kept encrypted and handed to the `copilot` CLI as `COPILOT_GITHUB_TOKEN`, refreshed
+  when it expires if `GITHUB_APP_CLIENT_SECRET` is set. Without an app, a fine-grained token
+  with the Copilot Requests permission can be pasted instead.
+
+Google (Gemini CLI and Antigravity), OpenAI (ChatGPT plans through Codex) and xAI (SuperGrok)
+don't let other apps use their plan sign-ins, so they connect with API keys.
+
+Connect with OpenRouter sends the browser to OpenRouter's sign-in, which comes back to the page
+(through the same sign-in as every request: Cloudflare Access, or the page's own, whose sign-in
+page carries the code on to the app) with a one-time code; the server
+exchanges it, with the verifier it kept for that sign-in, for a key OpenRouter makes for this
+app, which the person can see and revoke in their OpenRouter settings. The keys are encrypted
+at rest in the account's folder (`ai-keys.enc`; an `ai-key.enc` from before is read as its
+Anthropic key), never sent back to the page, and deleted from disk when the account disconnects
+them. The Apply agent gets only the key it signs in with, in its environment, never as a file in
+its packet folder.
+
+Saving a key first checks it with its provider by a request that bills no tokens (listing its
+models, or reading an OpenRouter key's limits): a key the provider refuses (such as a revoked or
+mistyped key) isn't saved, and the panel says why, as it does for a key pasted under the wrong
+provider. When the provider can't be reached (offline, a timeout, a busy API) the key is saved
+anyway and the page says it couldn't be checked. Once a key is saved, the same panel sets a
+monthly spending cap in US dollars, or no cap, which applies to each connected provider. Until
+the account sets one, each keeps the model list's limit for its account (`accounts.<name>.limits`
+in `src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrouter`); once set,
+the account's cap replaces those limits on its scans' AI checks and its survey drafts, pulls and
+rescans, counted against its own ledger. Apply runs are billed to the key directly by Claude
+Code and don't count toward the cap. The cap is kept in the account's folder (`ai-cap.json`),
+apart from the keys, and stays when they are replaced or removed.
+
+## Signing in
+
+The page opens on its sign-in screen. Who signs people in is `AUTH_PROVIDER` in `.env`:
+
+- `app` (the default on your own computer, `APP_ENV=development`): accounts of the page's own,
+  with an email and a password. The screen has **Sign in**, **Create an account** and **Use a
+  reset code**; a browser stays signed in for 30 days, or until **Sign out** in the profile
+  picture's menu, and signing in again opens the same account and its jobs. The owner
+  (`OWNER_EMAIL`, or `DEV_AUTH_EMAIL` locally) creates their own account first: locally with no
+  code, hosted with the one-time link the server prints at start. Anyone else needs an invite
+  code from the owner to create an account. `SIGN_UP=open` is no longer supported.
+- `cloudflare` (the default anywhere else): Cloudflare Access signs you in before the page
+  opens (an invited email and a one-time PIN; see [the deployment guide](DEPLOY.md)), and
+  the page has no sign-in screen of its own. With `APP_ENV=development` and `DEV_AUTH_EMAIL`, its
+  development sign-in signs you in as that email with no screen at all, as before.
+
+**Account**, in the profile picture's menu with `app`, shows who is signed in, signs out, and
+changes your password (your other browsers are signed out then). For the owner it also has
+**People**: everyone's account, status and last sign-in, **Make an invite code** for an email,
+**Reset password** (a reset code for someone who forgot theirs), **Turn sign-in off** (signs them
+out at once, until turned back on) and **Remove sign-in**. The page sends no email: hand each
+code over yourself, as the code or as the link it comes with; each works once, for 7 days. After
+5 failed tries in 15 minutes an email waits before it may try again.
+
+From a terminal, `job-pipeline users` lists the accounts, `job-pipeline users invite EMAIL`
+makes an invite code, and `job-pipeline users reset EMAIL` a reset code, which is also how the
+owner gets back in after forgetting their own password. The accounts live in `users.db` in the
+profiles folder: passwords as salted scrypt hashes, and sessions and codes as hashes only.
+Removing a sign-in keeps the account's files; `job-pipeline remove-account EMAIL` deletes those.
+
+## Profile setup
+
+An account with no profile yet opens on the **Profile** tab, which walks through the survey
+below. Once it is complete, the same tab shows your answers to edit.
+
+Profile asks one question per screen. Next saves the screen's answer and moves on; Back goes to
+the one before. A finished profile is a page of your answers instead: Edit opens one answer in
+place with Save and Cancel, and the questions are never walked through again. The questions, in
+order:
+
+1. **About you**: full name, contact email, and where you live: city, state (a US state name
+   becomes its code) and optional ZIP. Saving it drafts commute tiers around your home in the
+   background (`draft_commute`, a browsing AI); until they arrive, or if no AI can browse, your
+   home alone is the nearest tier. A home that matches `prefs.yaml`'s keeps its tiers. This
+   screen and the summary say whether the tiers are drafting, ready (with each tier's size) or
+   failed (with why), and **Try again** drafts them again without changing any answer.
+2. **Education**: college or university, major(s), and optional degree and graduation date.
+3. **Field or industry**: pick any number, or add your own.
+4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
+   field, and titles an AI drafts (once, no web) for a field you added; add any title. Then put
+   the titles you picked in order (drag them, or use the arrows), the one you want most first:
+   the job title fit priority ranks jobs by this order.
+5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
+   nonprofit employers into your order, and switch off any you're not interested in (at least
+   one stays on).
+6. **Companies**: choose how many employers to ask for (1 to 100, 100 unless you change it;
+   fewer is quicker and costs less), then an AI drafts that many that hire those titles in
+   those fields, split across the company types you left on by your ranking (with all six on
+   and 100 asked for, the first gets about 29, the last 5; a type you switched off gets none),
+   leaning toward employers near your home (through the same [AI models](SCANNING.md#ai-models) as
+   `scan`; it may browse, job boards such as LinkedIn and Indeed included, to see who is hiring).
+   Each company keeps its type and its own careers-site link; a LinkedIn, Indeed or other job
+   board link is never kept, and `scan` drops any posting on one. Untick any, tick them again,
+   add your own, or ask again after changing an answer it was drafted from or the number to
+   ask for (the number is saved with your answers). If no AI answers,
+   you can still add companies yourself.
+7. **Experiences**: jobs, internships, projects, research and anything else you'd put on a
+   resume, one card each: a title, what you did, and optional links (web links only) and files
+   that show it (documents, .pptx, .png or .jpg, up to 10 MB each, at most 10 links and 10 files
+   per experience). It starts with one card; **Add another experience** adds more (up to 25).
+   A file is uploaded when you pick it and kept beside your other uploads; one you remove is
+   deleted when you save. Your tailored resumes and cover letters are to be written from these.
+   Asked in turn, but a survey finished before it was added stays finished.
+8. **Resume style**: optionally upload a resume whose style to copy (.docx, .pdf, .doc, .odt,
+   .rtf, .md or .txt, up to 10 MB): a style guide only, for its layout, fonts, section order and
+   tone. Skip it to use a standard layout; your resumes are then written from your experiences
+   alone, and Apply asks you to add experiences in Profile if there are none.
+9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
+   use a standard style.
+10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
+11. **Relocation**: whether you'd move for the right job.
+12. **Workplace**: remote, hybrid and/or on-site.
+13. **Experience**: internship, entry, mid, senior, or lead.
+14. **Work authorization**: authorized to work, and need for sponsorship, or leave either to
+    answer on each form (the same answers `applicant.yaml` takes).
+15. **Anything else**: free text, such as a clearance, languages or companies to avoid.
+16. **Causes**: optional free text naming the causes you want your work to serve, such as
+    climate, public health or education. The survey counts as finished without it (it was added
+    later, so a survey finished before it stays finished), and you can answer it any time.
+17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
+    job security, team and culture, and job title fit into your order. A priorities answer
+    saved before job title fit was asked keeps its order, with job title fit last.
+
+While you rank your priorities, the companies you kept are scanned in the background and their
+matching postings are added to the job table; each company's row shows how many jobs it added,
+or why it was skipped or failed. The scan looks for your job titles (in any word order, at your
+experience level) instead of the AI/ML roles, and the AI classifier judges each posting against
+them; AI/ML titles also keep the broader AI/ML title screen. The page's Scan does the same for
+the companies you kept, each through its `sources.yaml` board, never the server's `companies.md`
+(`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
+no board yet is skipped and one that fails doesn't stop the rest. When it finishes, the Companies
+tab says how many companies it scanned, skipped and failed, names each skipped or failed one with
+the reason, and updates each company's Status (`scan --summary PATH` writes the same as JSON).
+Before you pick companies in Setup the page asks you to. With no job titles answered, a scan
+looks for the AI/ML roles as before. Your pay, location, benefits,
+career growth, work-life balance, team and culture, mission, job security, and job title fit
+priorities
+determine the supported ranking keys. Packets started from the page are built from your
+Profile, with your other answers as prompt context. Each resume is written from your experiences
+(the bundled `profile-resume` prompt): the ones that fit the posting are picked and rewritten,
+with their links and attached files as evidence, and each one's bullets are written with the
+`resume-bullets` prompt, aimed at the posting. The uploaded resume is used only for style
+(layout, fonts, section order, tone and length): a `.docx` is the layout each resume keeps, and
+another format is styled after in a standard layout. A survey finished before experiences were
+asked has none, so its resumes are tailored from the uploaded resume's content instead. With the
+resume upload skipped, each resume is written from your experiences in a standard layout, with
+your name, contact and education from the Profile. Each
+cover letter is written from your experiences too (the bundled `profile-cover-letter` prompt),
+picking the two or three that best fit the job (from your resume when no experiences are saved),
+and takes only its style from your cover letter upload: its layout, tone and length, never what
+it says. If you skipped the upload, no style is drafted and no extra run is made: each letter
+uses the prompt's standard style (a `cover_letter.docx` an earlier version drafted for you is
+still followed as your style guide until you upload your own: the Profile page downloads it,
+skipping the question again keeps it, and "Use a standard style instead" discards it). An
+account's own `resume/` folder
+(`profiles/<account>/resume/`), when it exists, wins over the uploads. Companies still need a
+matching `sources.yaml` entry to be scanned.
+
+Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
+for a company it doesn't list and an account that may use AI (the server's login or its own
+key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system.
+A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
+postings; a careers site the AI reads instead needs a public link) and only then appended to
+`sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under
+`### Added in Setup`, and scanned. Each company's row on the priorities screen says which board
+was found and how many jobs it gave, or why none was found.
+
+Finishing the survey also fills in that account's `prefs.yaml` and `applicant.yaml` (and saving
+any answer after that, or commute tiers drafted later, updates them):
+
+- `prefs.yaml`: `home` from your basics, `commute` from the tiers drafted around it, `titles`
+  from your job titles in your order, and `rank` from your priorities: pay is `comp`, location
+  and commute is `location`, benefits is `benefits`, career growth is `growth`, work-life
+  balance is `balance`, team and culture is `culture`, mission and impact is `mission`, job
+  security is `stability`, job title fit is `title`, company size is `size`, in your order,
+  ahead of whatever the file already ranks (`fde` by default). `company_types` gets your company
+  types in your order, and `employer_types` the kind each listed company was drafted as. `filters.workplace` gets the ways of working you picked, so
+  jobs known to be only another kind are filtered out, and `mission` gets the causes you named
+  (a blank answer leaves the file's own).
+- `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
+  links you gave, the work-authorization questions you answered yes or no, and `relocate` when
+  you said whether you'd move (not when you picked "Not sure").
+
+Every other key and comment in those files stays. A value you wrote yourself that your answers
+would change is kept, and that file is left as it is; the summary says which values (old → new)
+and offers **Use my answers instead**, which replaces them in your own files and re-ranks the
+Jobs table. Values the survey wrote earlier are updated freely. To do the same from the command
+line:
+
+```sh
+uv run job-pipeline prefs from-survey --account you@example.com --dry-run   # what would change
+uv run job-pipeline prefs from-survey --account you@example.com --force     # replace your values too
+uv run job-pipeline prefs from-survey --survey path/to/onboarding --prefs prefs.yaml
+```
+
+`--account` uses that account's own survey, prefs and applicant profile (`--email` still works
+as its older spelling) and, like the other commands' `--account`, refuses an account that hasn't
+signed in yet and can't be combined with `--prefs` or `--applicant`; `--survey` reads a survey folder into the prefs file and
+applicant profile you name (by default `JOB_PIPELINE_PREFS` / `prefs.yaml` and
+`JOB_PIPELINE_APPLICANT` / `applicant.yaml`). It exits 1 when a file was held.
+
+Each answer is checked by the server and saved in the signed-in account's own folder, as
+`profiles/<account>/onboarding/answers.json` (the profiles folder is `JOB_PIPELINE_PROFILES` when
+set; `<account>` is a hash of the email), with uploads beside it as `resume.<ext>` and
+`cover_letter.<ext>`. No other account reads them, and the profiles folder is gitignored.
+Reloading the page picks up where you left off.
