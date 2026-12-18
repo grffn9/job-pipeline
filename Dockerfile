@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:0.7.13 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 FROM node:24-trixie-slim AS node
 FROM python:3.12.11-slim
 COPY --from=uv /uv /uvx /bin/
