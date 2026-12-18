@@ -29,7 +29,7 @@ import secrets
 import shutil
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -472,8 +472,17 @@ class Credential:
                 ) from None
 
     def available(self) -> bool:
+        """Whether this account can have its own AI on this server."""
+        return self.can_save()
+
+    def can_save(self) -> bool:
         """Whether this server can keep own keys: it has a secret to encrypt them with."""
         return self._fernet is not None
+
+    def profile(self) -> dict | None:
+        """What the page shows of the person's AI profile in the portal; None: it has none
+        (central_ai.ProfileCredential)."""
+        return None
 
     def saved(self) -> bool:
         """Whether it has its own AI: a key saved (even one that can no longer be read), or a
@@ -503,6 +512,11 @@ class Credential:
         return self._fernet
 
     def _read(self) -> dict:
+        """The account's keys, PREFERRED and META, wherever they are kept. What is written back
+        comes from _read_local alone."""
+        return self._read_local()
+
+    def _read_local(self) -> dict:
         """Everything in the key file: the keys and META."""
         if not (self.path.is_file() or self._legacy.is_file()):
             return {}
@@ -524,12 +538,20 @@ class Credential:
     def _read_or_empty(self) -> dict:
         try:
             return self._read()
+        except CredentialError:
+            return {}
+
+    def _read_local_or_empty(self) -> dict:
+        try:
+            return self._read_local()
         except CredentialError:  # unreadable under this secret: they are lost anyway
             return {}
 
     def keys(self) -> dict[str, str]:
         """The saved keys, {provider id: key}. CredentialError when they can't be decrypted."""
-        data = self._read()
+        return self._keys(self._read())
+
+    def _keys(self, data: dict) -> dict[str, str]:
         return {p: str(data[p]) for p in PROVIDERS if isinstance(data.get(p), str)}
 
     def providers(self) -> list[str]:
@@ -543,9 +565,13 @@ class Credential:
             if isinstance(data.get(p), str) or (p == CLAUDE and self._claude_on())
         ]
 
+    def _worth_keeping(self, data: dict) -> bool:
+        """Whether data needs a key file at all."""
+        return bool(data and self._connected(data))
+
     def _write(self, data: dict) -> None:
         data = {k: v for k, v in data.items() if k != META or v}
-        if not data or not self._connected(data):
+        if not self._worth_keeping(data):
             self.path.unlink(missing_ok=True)
         else:
             fernet = self._need_fernet("keep your own AI key")
@@ -589,7 +615,7 @@ class Credential:
     ) -> None:
         """Save a provider's credential. A refresh only replaces the token it started with."""
         with self._lock:
-            data = self._read_or_empty()
+            data = self._read_local_or_empty()
             if replacing is not None and data.get(provider_id) != replacing:
                 return
             self._migrate_preferred(data)
@@ -607,7 +633,7 @@ class Credential:
                 self._write({})
                 return
             wanted = provider(provider_id)
-            data = self._read_or_empty()
+            data = self._read_local_or_empty()
             self._migrate_preferred(data)
             if self._active_provider(data) == wanted.id:
                 data[PREFERRED] = None
@@ -621,7 +647,7 @@ class Credential:
         """The saved key for a provider. CredentialError when none is saved or it can't be
         decrypted."""
         wanted = provider(provider_id)
-        if self._fernet is None:
+        if not self.available():
             raise CredentialError(f"can't read your AI key: the server has no {SECRET_VAR}")
         keys = self.keys()
         if not keys:
@@ -633,18 +659,24 @@ class Credential:
     def own_env(self) -> dict[str, str]:
         """The saved API keys by the variable each is for the model list: {env var: key}.
         Plans (Claude's, Copilot's) are logins() instead."""
-        return {PROVIDERS[p].env: k for p, k in self.keys().items() if p != COPILOT}
+        return self._own_env(self._read())
+
+    def _own_env(self, data: dict) -> dict[str, str]:
+        return {PROVIDERS[p].env: k for p, k in self._keys(data).items() if p != COPILOT}
 
     def logins(self) -> dict[str, dict[str, str]]:
         """The plans it signed in to, by the CLI each runs through, with what that CLI's
         process gets: {"claude": {CLAUDE_CONFIG_DIR}, "copilot": {COPILOT_GITHUB_TOKEN}}. An
         expiring GitHub token is refreshed first when it is about to run out."""
+        return self._logins(self._read())
+
+    def _logins(self, data: dict) -> dict[str, dict[str, str]]:
         found = {}
         if self._claude_on():  # and no server sign-in, which would win over the folder's
             found[CLAUDE] = dict.fromkeys(CLAUDE_SIGN_INS, "") | self.claude.environ()
-        if COPILOT in self.keys():
+        if COPILOT in self._keys(data):
             found[COPILOT] = dict.fromkeys(GITHUB_TOKEN_VARS, "") | {
-                PROVIDERS[COPILOT].env: self._fresh_github_token()
+                PROVIDERS[COPILOT].env: self._fresh_github_token(data)
             }
         return found
 
@@ -661,7 +693,9 @@ class Credential:
 
     def preferred_provider(self) -> str | None:
         """The connected provider the account explicitly switched to, or None."""
-        data = self._read_or_empty()
+        return self._preferred(self._read_or_empty())
+
+    def _preferred(self, data: dict) -> str | None:
         self._migrate_preferred(data)
         pref = data.get(PREFERRED)
         return pref if pref in self._connected(data) else None
@@ -669,13 +703,13 @@ class Credential:
     def set_preferred(self, provider_id: str | None) -> str | None:
         """Switch the preferred connected provider (or None to clear back to automatic)."""
         with self._lock:
-            data = self._read()
+            data = self._read_local()
             if provider_id is None or provider_id == "":
                 data.pop(PREFERRED, None)
                 selected = None
             else:
                 wanted = provider(provider_id)
-                if wanted.id not in self._connected(data):
+                if wanted.id not in self.providers():
                     raise CredentialError(f"{wanted.label} isn't connected yet")
                 data[PREFERRED] = selected = wanted.id
             self._write(data)
@@ -699,9 +733,11 @@ class Credential:
         provider if switched to one, else the Claude plan, the Anthropic key, OpenRouter's, or
         the Copilot plan. None for none of those (or keys that can't be read)."""
         try:
-            data = self._read()
+            return self._agent_provider(self._read())
         except CredentialError:
             return None
+
+    def _agent_provider(self, data: dict) -> str | None:
         self._migrate_preferred(data)
         connected = self._connected(data)
         pref = data.get(PREFERRED)
@@ -848,10 +884,9 @@ class Credential:
         self._store(pending["provider"], token, _expiry(got))
         return {"state": "connected", "checked": checked}
 
-    def _fresh_github_token(self) -> str:
-        """The saved Copilot token, refreshed first when it expires within REFRESH_EARLY and
+    def _fresh_github_token(self, data: dict) -> str:
+        """The Copilot token in data, refreshed first when it expires within REFRESH_EARLY and
         the server's GitHub App has the secret to refresh it with."""
-        data = self._read()
         token = str(data.get(COPILOT) or "")
         meta = (data.get(META) or {}).get(COPILOT) or {}
         expires = float(meta.get("expires_at") or 0)
@@ -1010,11 +1045,12 @@ class Credential:
 
     def user_ai(self) -> dict:
         """The UserAi structure for `model-backends` `forUser`."""
-        user: dict = {"keys": self.own_env()}
+        data = self._read()
+        user: dict = {"keys": self._own_env(data)}
         if self._claude_on():
             user["claudeConfigDir"] = str(self.claude.folder)
-        if COPILOT in self.keys():
-            user["copilotToken"] = self._fresh_github_token()
+        if COPILOT in self._keys(data):
+            user["copilotToken"] = self._fresh_github_token(data)
         return user
 
     def environ(self) -> dict[str, str]:
@@ -1022,12 +1058,13 @@ class Credential:
         flag that keeps it to them, its monthly cap (blank: the model list's), what its packet
         agent signs in with (OWN_AGENT_VAR), and every server AI sign-in, GitHub token and the
         secret blanked. CredentialError when it has none, or its keys can't be read."""
-        keys, logins = self.own_env(), self.logins()
+        data = self._read()  # once: a profile in the portal can change between two readings
+        keys, logins = self._own_env(data), self._logins(data)
         if not keys and not logins:
             raise CredentialError("no AI key is saved")
         cap = self.cap()
-        agent = self.agent_provider() or ""
-        pref = self.preferred_provider() or ""
+        agent = self._agent_provider(data) or ""
+        pref = self._preferred(data) or ""
         env = dict.fromkeys((*SERVER_AI_VARS, *GITHUB_TOKEN_VARS, SECRET_VAR), "") | keys
         for login in logins.values():
             env |= login
@@ -1162,14 +1199,18 @@ def exchange_code(code: str, verifier: str, timeout: float = KEY_CHECK_TIMEOUT) 
     return key.strip()
 
 
-def credential(folder: Path, environ: Mapping[str, str] | None = None) -> Credential:
+def credential(
+    folder: Path,
+    environ: Mapping[str, str] | None = None,
+    make: Callable[..., Credential] = Credential,
+) -> Credential:
     """The account's Credential, encrypted with SECRET_VAR from the environment, with the
     server's GitHub App (github_app) and the account's own Claude Code sign-in folder."""
     from .claude_login import ClaudeLogin
 
     env = os.environ if environ is None else environ
     claude = ClaudeLogin(Path(folder), environ=env)
-    return Credential(folder, env.get(SECRET_VAR), github=github_app(env), claude=claude)
+    return make(folder, env.get(SECRET_VAR), github=github_app(env), claude=claude)
 
 
 # --- copying a single-user setup's files into one account ---

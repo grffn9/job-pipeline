@@ -25,6 +25,8 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
+from . import service_tokens
+
 WINDOWS = os.name == "nt"
 EXPORT_WAIT = 120  # seconds: Word's export can hang when run unattended
 COPY = "document.docx"
@@ -69,6 +71,7 @@ def _run(
     on_timeout: Callable[[], None] | None = None,
     reason: Callable[[subprocess.CompletedProcess], str] = _last_line,
 ) -> None:
+    env = service_tokens.without(os.environ if env is None else env)
     try:
         done = subprocess.run(
             argv, capture_output=True, text=True, errors="replace", timeout=EXPORT_WAIT, env=env

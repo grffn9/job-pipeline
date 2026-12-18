@@ -43,6 +43,7 @@ from . import (
     agent_fill,
     ai_usage,
     apply,
+    central_ai,
     culture,
     discovery,
     docx_page,
@@ -58,6 +59,7 @@ from . import (
     progress,
     rank,
     redact,
+    service_tokens,
     stability,
     xlsx_io,
 )
@@ -79,7 +81,7 @@ from .db import (
 )
 from .interview_prep import NO_AI as INTERVIEW_NO_AI
 from .interview_prep import NoAIConfigured
-from .llm import AISetupRequired, LLMError
+from .llm import AISetupRequired, AIUnreachable, LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
 from .previews import Previews
@@ -604,11 +606,16 @@ def ai_provider(
     cred: accounts.Credential,
     *,
     active: bool = False,
+    from_profile: bool = False,
 ) -> dict:
     """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
     code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
-    get a key, what it opens here, and whether it is connected. Never its key."""
+    get a key, what it opens here, and whether it is connected. from_profile: its key is the
+    person's AI profile's, so it is changed in the portal and here only a key can replace it.
+    Never its key."""
     methods = [provider.signin] if provider.signin and cred.can_sign_in(provider.id) else []
+    if from_profile:
+        methods = []
     unavailable = ""
     if provider.signin == "terminal" and cred.claude is not None:
         unavailable = cred.claude.unavailable()
@@ -619,7 +626,8 @@ def ai_provider(
         "label": provider.label,
         "connected": connected,
         "active": active,
-        "methods": methods + (["key"] if provider.pasted else []),
+        "from_profile": from_profile,
+        "methods": methods + (["key"] if provider.pasted else []) if cred.can_save() else [],
         "unavailable": unavailable,
         "key_url": provider.key_url,
         "placeholder": provider.placeholder,
@@ -880,6 +888,7 @@ def launch(
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     if environ:
         env.update(environ)
+    env.update(service_tokens.BLANK)
     argv = [sys.executable, "-m", "job_pipeline.cli", *args]
     with log.open("wb") as out:
         proc = subprocess.Popen(
@@ -1014,6 +1023,8 @@ class Runs:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             lent = _Lent(self.slots, folder, self.poll, self.beat)
             code = self._launch([*run["args"], "--progress", str(folder)], log)
+        except central_ai.ProfileUnreachable as e:  # nothing started: not on the server's AI
+            error = str(e)
         except Exception:  # noqa: BLE001 - the server keeps going; the reason goes to its log
             logging.getLogger(__name__).exception("couldn't start %s run %s", what, run["id"])
             error = "couldn't run job-pipeline"
@@ -1185,6 +1196,8 @@ class ScanRun:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             summary_file.unlink(missing_ok=True)  # never an earlier scan's
             code = self._launch(args, log)
+        except central_ai.ProfileUnreachable as e:  # nothing started: not on the server's AI
+            error = str(e)
         except Exception:  # noqa: BLE001 - the reason goes to the server log
             logging.getLogger(__name__).exception("couldn't start scan")
             error = "couldn't run scan"
@@ -1774,6 +1787,8 @@ class Workspace:
         def ask(prompt: str, web: bool = False, task: str | None = None) -> str:
             try:
                 backend = self.own_ai_backend()
+            except AIUnreachable:
+                raise
             except AISetupRequired:
                 raise NoAIConfigured(INTERVIEW_NO_AI) from None
             return backend.run(prompt, web=web, task=task)
@@ -2647,6 +2662,9 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._need_ai(what)
         if not ws.may_run_agent():
+            profile = ws.credential.profile() if ws.credential is not None else None
+            if profile and profile["error"]:  # what it needs may be connected there
+                raise AIUnreachable(profile["error"])
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
                 f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
@@ -2667,15 +2685,27 @@ class Handler(BaseHTTPRequestHandler):
             preferred = cred.preferred_provider()
         except accounts.CredentialError as e:
             error = redact.paths(str(e))
+        profile = cred.profile()
+        if profile and not error:
+            error = profile["error"] or redact.paths(profile["unreadable"])
+        supplied = profile["providers"] if profile else []
         cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
         return {
             "available": True,
             "saved": cred.saved(),
+            "can_save": cred.can_save(),
             "error": error,
+            "profile": {"page": profile["page"]} if profile else None,
             "active_provider": active,
             "preferred_provider": preferred,
             "providers": [
-                ai_provider(p, p.id in connected, cred, active=(p.id == active))
+                ai_provider(
+                    p,
+                    p.id in connected,
+                    cred,
+                    active=(p.id == active),
+                    from_profile=p.id in supplied,
+                )
                 for p in accounts.PROVIDERS.values()
             ],
             "ai": ws.may_use_ai(),

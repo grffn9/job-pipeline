@@ -2937,6 +2937,45 @@ def test_once_connected_the_ai_panel_moves_under_the_questions_and_can_disconnec
     assert any("Claude, Anthropic, OpenRouter or GitHub Copilot" in t for t in shown["text"])
 
 
+PORTAL = "https://portal.example/profile"
+
+
+def profile_view(*connected, page=PORTAL, **extra):
+    """The panel's view where OpenAI comes from the person's AI profile."""
+    view = ai_view("openai", *connected) | {"profile": {"page": page}} | extra
+    view["providers"][2]["from_profile"] = True
+    return view
+
+
+def test_ai_from_the_profile_has_no_disconnect_and_a_key_here_can_replace_it():
+    shown = run_page(no_ai_views(profile_view("anthropic")))
+    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
+    assert cards["openai"] == ["Save key"]
+    assert cards["anthropic"] == ["Disconnect", "Replace key"]  # connected here
+    assert "From your AI profile in the portal: OpenAI." in shown["aiKey"]["profile"]
+    assert PORTAL in shown["links"]
+    assert any("Save a key here to use it in this app instead" in t for t in shown["text"])
+
+
+def test_without_the_portals_address_the_profile_is_named_in_plain_text():
+    shown = run_page(no_ai_views(profile_view(page="")))
+    assert "OpenAI" in shown["aiKey"]["profile"] and "Open your" not in shown["aiKey"]["profile"]
+    assert run_page(no_ai_views())["aiKey"]["profile"] is None  # a server with no profiles
+
+
+def test_the_profile_is_shown_beside_an_error_about_the_keys_saved_here():
+    why = "can't read your saved AI keys (the server's secret changed): connect them again"
+    shown = run_page(no_ai_views(profile_view(error=why)))["aiKey"]
+    assert shown["error"] == why and "OpenAI" in shown["profile"]
+
+
+def test_a_profile_that_cant_be_read_never_reads_as_the_servers_ai():
+    why = "your AI profile can't be reached right now: try again in a few minutes"
+    view = ai_view(ai=True) | {"saved": True, "error": why, "profile": {"page": PORTAL}}
+    shown = run_page(no_ai_views(view))["aiKey"]
+    assert (shown["error"], shown["status"], shown["profile"]) == (why, "", None)
+
+
 def test_a_pasted_key_is_saved_for_its_provider_and_never_kept_on_the_page():
     key = "sk-proj-" + "o" * 40
     saved = no_ai_views() | {"/api/ai-key": [ai_view(), ai_view("openai")]}

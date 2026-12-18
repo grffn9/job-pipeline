@@ -117,6 +117,11 @@ def test_compose_persists_users_db_and_profiles(app):
     assert "app-data" in yaml.safe_load((REPO / "docker-compose.yml").read_text())["volumes"]
 
 
+def test_compose_gives_the_app_its_ai_profile_settings_off_by_default(app):
+    for name in ("AI_PROFILE_URL", "AI_PROFILE_TOKEN", "AI_PROFILE_PAGE"):
+        assert app["environment"][name] == f"${{{name}:-}}"
+
+
 def test_deploy_doc_describes_the_build():
     doc = (REPO / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
     for needed in ("npm ci", "dev/model-backends", "self-check", "soffice"):

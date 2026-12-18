@@ -51,6 +51,10 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "AUTH_PROVIDER",
         "SIGN_UP",
         "OWNER_EMAIL",
+        "AI_PROFILE_URL",
+        "AI_PROFILE_TOKEN",
+        "AI_PROFILE_PAGE",
+        "SHARED_AI_TOKEN",
     ):
         monkeypatch.delenv(var, raising=False)
     return root

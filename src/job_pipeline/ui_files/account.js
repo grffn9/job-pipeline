@@ -197,6 +197,25 @@ function showAiCap(view) {
   $("#ai-cap-input").value = amount == null ? "" : String(amount);
 }
 
+// What the person's AI profile in the portal supplies, with the way to it. Hidden on a server
+// with no profiles, and while theirs can't be read, which the panel's error says.
+function showAiProfile(view) {
+  const slot = $("#ai-profile");
+  const supplied = (view.providers || []).filter((p) => p.from_profile).map((p) => p.label);
+  slot.hidden = !view.profile || (Boolean(view.error) && !supplied.length);
+  if (slot.hidden) return;
+  const text = supplied.length
+    ? `From your AI profile in the portal: ${supplied.join(", ")}.`
+    : "You can also set up your AI once for every app, in your AI profile in the portal.";
+  const page = view.profile.page;
+  slot.replaceChildren(
+    page ? `${text} ` : text,
+    ...(page
+      ? [el("a", { href: page, target: "_blank", rel: "noopener noreferrer", textContent: "Open your AI profile" })]
+      : []),
+  );
+}
+
 function showAiKey(view) {
   const section = $("#ai-key");
   section.hidden = !view.available;
@@ -205,13 +224,16 @@ function showAiKey(view) {
   const active = providers.find((p) => p.active);
   $("#ai-key-title").textContent = view.ai ? "Your AI" : "Connect your AI to get started";
   let status = active ? `Active provider: ${active.label}.` : "No active provider.";
-  if (!providers.some((p) => p.connected)) {
+  if (view.profile && view.error && !providers.some((p) => p.connected)) {
+    status = ""; // whether they have AI isn't known: the error says why
+  } else if (!providers.some((p) => p.connected)) {
     status += " Connect a provider to use your own AI account.";
   } else if (view.agent === false) {
     status += " To build application packets too, connect Claude, Anthropic, OpenRouter or GitHub Copilot.";
   }
   $("#ai-key-status").textContent = status;
   aiState.view = view;
+  showAiProfile(view);
   renderProviders();
   aiError(view.error || "");
   showAiCap(view);
@@ -322,7 +344,7 @@ function providerCard(p) {
     el("button", {
       type: "submit",
       className: p.connected ? "" : "primary",
-      textContent: p.connected ? "Replace key" : "Connect",
+      textContent: p.from_profile ? "Save key" : p.connected ? "Replace key" : "Connect",
     }),
     el("a", {
       href: p.key_url,
@@ -374,7 +396,7 @@ function providerCard(p) {
       { className: "ai-provider-head" },
       el("strong", { textContent: p.label }),
       p.connected ? el("span", { className: "ai-badge", textContent: p.active ? "Active" : "Connected" }) : null,
-      p.connected && !p.active
+      p.connected && !p.active && aiState.view.can_save !== false
         ? el("button", {
             type: "button",
             className: "ai-switch",
@@ -390,7 +412,7 @@ function providerCard(p) {
             onclick: () => validateAiKey(p),
           })
         : null,
-      p.connected
+      p.connected && !p.from_profile
         ? el("button", {
             type: "button",
             className: "ai-disconnect",
@@ -400,6 +422,12 @@ function providerCard(p) {
         : null,
     ),
     el("p", { className: "muted small", textContent: `${p.note} ${providerUses(p)}`.trim() }),
+    p.from_profile
+      ? el("p", {
+          className: "muted small",
+          textContent: "From your AI profile." + (keyForm ? " Save a key here to use it in this app instead." : ""),
+        })
+      : null,
     unavailable ? el("p", { className: "muted small ai-unavailable", textContent: p.unavailable }) : null,
     action,
     action && keyForm && !p.connected ? el("p", { className: "muted small ai-or", textContent: "or paste a key" }) : null,
