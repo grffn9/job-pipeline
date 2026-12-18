@@ -5285,7 +5285,8 @@ def test_an_account_without_a_key_or_the_servers_ai_scans_without_ai(served, mon
 def test_an_accounts_drafts_on_its_own_key_use_only_its_key(served, monkeypatch):
     app, _ = own_key_server(served, monkeypatch)
     friend = app.workspace_for(FRIEND)
-    assert friend.own_ai() is None
+    with pytest.raises(llm.AISetupRequired):  # it wasn't lent the server's
+        friend.own_ai()
     friend.credential.save(API_KEY)
     backend = friend.own_ai()
     assert backend.backends and all(b.key == API_KEY for b in backend.backends)

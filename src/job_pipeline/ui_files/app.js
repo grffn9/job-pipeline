@@ -3212,7 +3212,9 @@ function showAiKey(view) {
   section.className = state.ai ? "ai-key" : "ai-key first";
   $("#ai-key-title").textContent = state.ai ? "Your AI" : "Connect your AI to get started";
   let status;
-  if (!connected.length) {
+  if (!connected.length && view.profile && view.error) {
+    status = ""; // whether they have AI isn't known: the error says why
+  } else if (!connected.length) {
     status = state.ai
       ? "This server lends you its AI. To use your own instead, connect it here: it is billed to your account, stored encrypted, and never shown again."
       : "Job suggestions, AI-checked scans and application packets run on your own AI account, billed to you. Connect one: it is stored encrypted and never shown again. You can answer the questions below first and connect it later.";
@@ -3222,11 +3224,31 @@ function showAiKey(view) {
   }
   $("#ai-key-status").textContent = status;
   state.aiView = view;
+  showAiProfile(view);
   renderProviders();
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
   showAiCap(view);
+}
+
+// What the person's AI profile in the portal supplies, with the way to it. Hidden on a server
+// with no profiles, and while theirs can't be read, which the panel's error says.
+function showAiProfile(view) {
+  const slot = $("#ai-profile");
+  const supplied = (view.providers || []).filter((p) => p.from_profile).map((p) => p.label);
+  slot.hidden = !view.profile || (Boolean(view.error) && !supplied.length);
+  if (slot.hidden) return;
+  const text = supplied.length
+    ? `From your AI profile in the portal: ${supplied.join(", ")}.`
+    : "You can also set up your AI once for every app, in your AI profile in the portal.";
+  const page = view.profile.page;
+  slot.replaceChildren(
+    page ? `${text} ` : text,
+    ...(page
+      ? [el("a", { href: page, target: "_blank", rel: "noopener noreferrer", text: "Open your AI profile" })]
+      : []),
+  );
 }
 
 // What a provider opens here, in a line.
@@ -3255,7 +3277,7 @@ function providerCard(p) {
       },
     },
     input,
-    el("button", { type: "submit", class: p.connected ? "" : "primary", text: p.connected ? "Replace key" : "Save key" }),
+    el("button", { type: "submit", class: p.connected ? "" : "primary", text: p.connected && !p.from_profile ? "Replace key" : "Save key" }),
     el("a", { href: p.key_url, target: "_blank", rel: "noopener noreferrer", text: "Get a key" }),
   );
   const methods = p.methods || [];
@@ -3283,11 +3305,17 @@ function providerCard(p) {
       { class: "ai-provider-head" },
       el("strong", { text: p.label }),
       p.connected ? el("span", { class: "ai-badge", text: "Connected" }) : null,
-      p.connected
+      p.connected && !p.from_profile
         ? el("button", { type: "button", class: "ai-disconnect", text: "Disconnect", onclick: () => removeAiKey(p) })
         : null,
     ),
     el("p", { class: "muted small", text: `${p.note} ${providerUses(p)}`.trim() }),
+    p.from_profile
+      ? el("p", {
+          class: "muted small",
+          text: "From your AI profile." + (keyForm ? " Save a key here to use it in this app instead." : ""),
+        })
+      : null,
     unavailable ? el("p", { class: "muted small ai-unavailable", text: p.unavailable }) : null,
     action,
     action && keyForm && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,

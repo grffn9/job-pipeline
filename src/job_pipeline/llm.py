@@ -31,7 +31,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import culture, match, model_backends
+from . import culture, match, model_backends, service_tokens
 from .comp import Pay, _plausible
 from .companies import is_job_board
 from .models import CATEGORIES, Job
@@ -155,6 +155,14 @@ class AISetupRequired(LLMError):
         return {"error": str(self), "code": self.code}
 
 
+class AIUnreachable(AISetupRequired):
+    """The account's AI may be in its profile in the portal, which can't be read just now
+    (central_ai): nothing to set up, and never a reason to use the server's AI instead."""
+
+    code = "ai_unreachable"
+    status = 503  # not 502: Cloudflare swaps that for its own page, hiding the reason
+
+
 def host_ai_opted_in(environ=None) -> bool:
     """Whether the owner opted in to lending the server's own AI to web accounts: HOST_AI_VAR
     is on, or AI_ALLOWED_EMAILS names who may use it. Off unless one of them is set."""
@@ -172,9 +180,10 @@ def user_backend(folder, *, credential=None, ledger=None, environ=None):
     pauses go in its own ledger (<folder>/runs/ai-usage.jsonl unless ledger is given).
 
     AISetupRequired, before any provider is asked, when it has none connected (or its saved
-    keys can't be read, or open no model). credential: the account's Credential when the
-    caller already holds it; by default read from folder with JOB_PIPELINE_SECRET_KEY."""
-    from . import accounts, router  # they import this module
+    keys can't be read, or open no model); AIUnreachable when its profile in the portal can't be
+    read. credential: the account's Credential when the caller already holds it; by default read
+    from folder with JOB_PIPELINE_SECRET_KEY."""
+    from . import accounts, central_ai, router  # they import this module
 
     folder = Path(folder)
     cred = credential if credential is not None else accounts.credential(folder, environ)
@@ -192,6 +201,8 @@ def user_backend(folder, *, credential=None, ledger=None, environ=None):
         )
         if hasattr(backend, "preferred_provider"):
             backend.preferred_provider = cred.preferred_provider()
+    except central_ai.ProfileUnreachable as e:
+        raise AIUnreachable(str(e)) from None
     except accounts.CredentialError:
         raise AISetupRequired() from None
     if not getattr(backend, "backends", True):
@@ -208,13 +219,13 @@ BLANK_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "COPILOT_GI
 
 
 def cli_env(keep: tuple[str, ...] = (), environ=None) -> dict[str, str]:
-    """Our environment for a CLI, minus the API keys it isn't meant to use and any sign-in
-    left blank."""
+    """Our environment for a CLI, minus the API keys it isn't meant to use, this app's own
+    service tokens and any sign-in left blank."""
     env = os.environ if environ is None else environ
     drop = {v for v in API_KEY_VARS if v not in keep}
     return {
         k: v
-        for k, v in env.items()
+        for k, v in service_tokens.without(env).items()
         if k.upper() not in drop and (v.strip() or k.upper() not in BLANK_SIGN_INS)
     }
 

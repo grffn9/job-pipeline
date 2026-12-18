@@ -943,7 +943,9 @@ async function main() {
         shown: !node("ai-key").hidden,
         className: node("ai-key").className,
         title: node("ai-key-title").textContent,
+        status: node("ai-key-status").textContent,
         error: node("ai-key-error").hidden ? "" : node("ai-key-error").textContent,
+        profile: node("ai-profile").hidden ? null : [...node("ai-profile").walk()].map((n) => n.textContent).join(""),
         cards: [...node("ai-providers").walk()]
           .filter((n) => n.tag === "li")
           .map((n) => ({

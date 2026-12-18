@@ -47,6 +47,11 @@ services:
       # the secret only refreshes tokens that expire. Unset: they paste a token instead.
       GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
       GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET:-}
+      # The portal's AI profiles, where a person sets up their AI once for every app (see
+      # docs/DEPLOY.md): its address and this app's token turn them on, the page is for the link.
+      AI_PROFILE_URL: ${AI_PROFILE_URL:-}
+      AI_PROFILE_TOKEN: ${AI_PROFILE_TOKEN:-}
+      AI_PROFILE_PAGE: ${AI_PROFILE_PAGE:-}
     # Docker's default seccomp profile plus the namespace and mount calls bubblewrap needs to
     # sandbox Apply's agent shell; nothing else is loosened.
     security_opt:
@@ -61,7 +66,7 @@ services:
       timeout: 5s
       retries: 5
   cloudflared:
-    image: cloudflare/cloudflared:2025.11.1
+    image: cloudflare/cloudflared:2026.12.2
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN}
