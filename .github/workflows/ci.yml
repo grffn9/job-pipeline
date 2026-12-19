@@ -58,7 +58,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
       - run: uv sync --locked
       - run: npm ci
       - run: uv run pytest --durations=10 ${{ matrix.paths }}

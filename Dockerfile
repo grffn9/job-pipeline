@@ -1,5 +1,5 @@
 FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
-FROM node:24-trixie-slim AS node
+FROM node:26-trixie-slim AS node
 FROM python:3.15.3-slim
 COPY --from=uv /uv /uvx /bin/
 # Apply's agent is Claude Code, which runs on Node. It writes the documents with Python through
