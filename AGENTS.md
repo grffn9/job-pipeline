@@ -48,7 +48,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
   text the ui shows (the full error goes to the log) and takes AI keys out of every AI error where
   it arrives (`redact.keys`, before any shortening; each adapter is wrapped in
-  `ai_adapters._keyless`, and a new key variable goes in `redact.KEY_VARS`), `scan.py` per-company pipeline, `db.py`
+  `ai_adapters._keyless`, a new key variable goes in `redact.KEY_VARS`, and a new kind of key
+  an account may save also needs its shape in `redact._SHAPES`, which is how a key since replaced
+  or a plan's sign-in token is known). `job-pipeline ui` cleans what earlier versions and killed
+  runs left in the accounts' folders when it starts (`cli._clean_saved`): an error kept in a file
+  is also read through `redact.saved`. `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps

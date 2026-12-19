@@ -1192,8 +1192,8 @@ class Onboarding:
             raise OnboardingError(f"{ANSWERS_FILE} can't be read: it isn't the survey's answers")
         commute, titles = data.get("commute"), data.get("titles_suggested")
         if isinstance(commute, dict) and isinstance(commute.get("error"), str):
-            # a draft that failed before errors were cut to file names may still name a path
-            commute = commute | {"error": redact.paths(commute["error"])}
+            # a draft that failed on an earlier version may still name a path or an AI key
+            commute = commute | {"error": redact.saved(redact.paths(commute["error"]))}
         synced, variants = data.get("synced"), data.get("title_variants")
         return {
             "answers": data["answers"],
@@ -1203,6 +1203,17 @@ class Onboarding:
             "title_variants": variants if isinstance(variants, dict) else {},
             "synced": synced if isinstance(synced, dict) else {},
         }
+
+    def clean_saved(self) -> None:
+        """Take paths and AI keys out of the failed commute draft the file holds (Download my data
+        takes it as it is). Writes only when it has one in it."""
+        with self._lock:
+            data = self._read()
+            if data["commute"] is None:
+                return
+            stored = json.loads(_patiently(lambda: self.path.read_text(encoding="utf-8")))
+            if stored["commute"] != data["commute"]:
+                self._write(data)
 
     def _write(self, data: dict) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)

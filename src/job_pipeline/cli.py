@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import dataclasses
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -1923,7 +1924,11 @@ def _ui_workspace(
             environ |= dict.fromkeys((*accounts.SERVER_AI_VARS, *accounts.GITHUB_TOKEN_VARS), "")
             if run_args and run_args[0] == "scan":
                 run_args = _with_flag(run_args, "--llm", "none")
-        return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+        try:
+            return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+        finally:  # a run that was killed couldn't clean up after its agent
+            if run_args[:1] != ["scan"]:  # which may end while a build is writing its logs
+                agent.clean_logs(paths.applications, paths.runs, os.environ | environ)
 
     def own_ai() -> router.Router | None:
         """The AI the account connected itself, from its encrypted credentials in its own
@@ -2164,6 +2169,22 @@ def _profiles_line(access: bool) -> str:
     return "AI profiles: off (only Cloudflare Access sign-in verifies whose email it is)"
 
 
+def _clean_saved(profiles: Path) -> None:
+    """Take AI keys out of what each account's folder still holds from before: failures saved by
+    a version that kept a provider's words whole, and the logs of runs that were killed."""
+    for folder in sorted(p for p in profiles.iterdir() if p.is_dir()) if profiles.is_dir() else ():
+        survey = onboarding.Onboarding(folder / "onboarding")
+        for clean in (
+            survey.clean_saved,
+            CompanyBook(survey.folder, survey=survey).clean_saved,
+            lambda folder=folder: agent.clean_logs(folder / "applications", folder / "runs"),
+        ):
+            try:
+                clean()
+            except (onboarding.OnboardingError, OSError) as e:  # the rest still get cleaned
+                logging.getLogger(__name__).warning("couldn't clean %s: %s", folder.name, e)
+
+
 def cmd_ui(args) -> int:
     """Serve the page with the job table and an Apply button per job, each signed-in account
     on its own files."""
@@ -2185,6 +2206,7 @@ def cmd_ui(args) -> int:
     except (accounts.CredentialError, ValueError) as e:
         _print(f"error: {e}")
         return 2
+    _clean_saved(profiles)
     # The survey's answers are the person's own, not scraped text. Drafting companies and
     # commute tiers and finding job boards may browse; job titles and their variants need no
     # web. Each goes to

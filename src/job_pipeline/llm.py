@@ -220,7 +220,7 @@ BLANK_SIGN_INS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "COPILOT_GI
 
 def cli_env(keep: tuple[str, ...] = (), environ=None) -> dict[str, str]:
     """Our environment for a CLI, minus the API keys it isn't meant to use, this app's own
-    service tokens and any sign-in left blank."""
+    service tokens and secrets, and any sign-in left blank."""
     env = os.environ if environ is None else environ
     drop = {v for v in API_KEY_VARS if v not in keep}
     return {

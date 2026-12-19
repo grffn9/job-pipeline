@@ -411,32 +411,43 @@ def run_headless(
     converter, say) would keep a pipe open and block us forever. The agent gets its own
     process group/session so a timeout or Ctrl+C (or, on POSIX, a hangup or SIGTERM) can kill
     everything it started. The key or token it signed in with is taken out of its output and
-    those files, since a run that fails shows its last line on the page.
+    those files, since a run that fails shows its last line on the page. An interrupted run's
+    files are cleaned too; clean_logs does it for one that was killed outright.
     """
     env = child_env() if env is None else dict(env)
     log_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = log_dir / "prompt.md"
     out_path, err_path = log_dir / "agent.out.log", log_dir / "agent.err.log"
     prompt_path.write_text(prompt, encoding="utf-8", newline="")
-    with prompt_path.open("rb") as stdin, out_path.open("wb") as out, err_path.open("wb") as err:
-        proc = subprocess.Popen(
-            launch_command(argv),
-            cwd=cwd,
-            env=env,
-            stdin=stdin,
-            stdout=out,
-            stderr=err,
-            **_own_group(),
-        )
-        try:
-            with hangup_interrupts():  # also when the caller holds them already
-                timed_out = _wait(proc, timeout)
-        except KeyboardInterrupt:
-            _kill_tree(proc)
-            raise
-        if timed_out:
-            _kill_tree(proc)
     keys = redact.env_keys(env)
+    try:
+        with (
+            prompt_path.open("rb") as stdin,
+            out_path.open("wb") as out,
+            err_path.open("wb") as err,
+        ):
+            proc = subprocess.Popen(
+                launch_command(argv),
+                cwd=cwd,
+                env=env,
+                stdin=stdin,
+                stdout=out,
+                stderr=err,
+                **_own_group(),
+            )
+            try:
+                with hangup_interrupts():  # also when the caller holds them already
+                    timed_out = _wait(proc, timeout)
+            except KeyboardInterrupt:
+                _kill_tree(proc)
+                raise
+            if timed_out:
+                _kill_tree(proc)
+    except BaseException:  # the logs stay behind, whatever ended the run
+        for path in (out_path, err_path):
+            with suppress(OSError):
+                _read_without(keys, path)
+        raise
     out_text, err_text = (_read_without(keys, path) for path in (out_path, err_path))
     return RunResult(proc.returncode, timed_out, out_text, err_text)
 
@@ -581,10 +592,29 @@ def _read_without(keys: list[str], path: Path) -> str:
     """A log's text without the keys, which then leave the file too."""
     text = _read(path)
     clean = redact.keys(text, keys)
-    if clean != text:
+    if clean != text and not path.is_symlink():  # never through a link the agent put there
         with suppress(OSError):  # something the agent left running may hold it open
             path.write_text(clean, encoding="utf-8", newline="")
     return clean
+
+
+# Where run_headless logs: a packet's .work, and the folder of a form read without one.
+_PACKET_LOGS = (".work/agent.*.log", ".work/*/agent.*.log")
+_FORM_LOGS = "*/read-form-*/agent_*/agent.*.log"
+
+
+def clean_logs(applications: Path, runs: Path, environ: Mapping[str, str] | None = None) -> None:
+    """Take keys and tokens out of the logs that killed runs left in one account's packets and
+    runs: those environ holds (by default ours), and anything shaped like one. Links are left
+    alone, since an agent may have made them. A log that can't be read or written is skipped."""
+    keys = redact.env_keys(os.environ if environ is None else environ)
+    found = [(applications, p) for pattern in _PACKET_LOGS
+             for p in Path(applications).glob(f"*/{pattern}")]  # fmt: skip
+    found += [(runs, p) for p in Path(runs).glob(_FORM_LOGS)]
+    for root, path in found:
+        with suppress(OSError):
+            if path.resolve() == Path(root).resolve() / path.relative_to(root):
+                _read_without(keys, path)
 
 
 def run_interactive(argv: list[str], cwd: Path, env: Mapping[str, str] | None = None) -> int:
