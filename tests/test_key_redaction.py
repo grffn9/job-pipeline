@@ -156,10 +156,18 @@ def test_a_key_is_known_by_its_shape_when_nobody_names_it():
         PLAN_TOKEN.replace("oat", "ort"),
         "ghu_" + "aB3" * 12,
         "ghr_" + "c4D" * 25,
+        "gho_" + "aBc" * 12,  # about 1 in 600 has no digit in it
+        "sk-" + "Made0UpKeys4" * 4,
+        "sk-svcacct-" + "Made0Up_Key-" * 6,
+        "sk-admin-" + "Made0Up_Key-" * 4 + "Made0UpKeys4Made0UpKeys4",
     ]
+    before = ["key ", "'api_key:", "?k%3D", '["', "\\n", "\\t", "\\u000a", "\\x0a", "\\x1b[0m"]
+    colours = ["\x1b[31m", "\x1b[1;31m", "\x1b[m", "\\u001b[31m"]
     for key in (*SHAPED.values(), *tokens):
-        for text in (f"key {key} off", f"'api_key:{key}'", f"?k%3D{key}&x=1", json.dumps([key])):
-            assert redact.keys(text, ()) == text.replace(key, "[key]"), key
+        for start in (*before, *colours):
+            assert redact.keys(f"{start}{key} off", ()) == f"{start}[key] off", (start, key)
+        said = json.dumps({"error": f"Invalid token:\n{key}\nAsk for a new one"})
+        assert redact.keys(said, ()) == said.replace(key, "[key]")
 
 
 @pytest.mark.parametrize(
@@ -169,6 +177,11 @@ def test_a_key_is_known_by_its_shape_when_nobody_names_it():
         "https://jobs.example.com/sk-bratislava-software-engineer-2026",
         "https://jobs.example.com/sk/Senior-Software-Engineer-Platform-2026",
         "risk-Management-Framework-800-37-certification, desk-Based-Assessments-2024",
+        "https://jobs.example.com/regina-sk-R2026-Data-Scientist-Canada",
+        "https://jobs.example.com/job/sk-Bratislava-Senior-Data-Engineer-2026",
+        "https://jobs.example.com/sk-or-cz-Remote-Data-Engineer-R2026",
+        "https://jobs.example.com/sk-admin-assistant-Bratislava-Full-Time-R2026",
+        "https://example.com/task-da39a3ee5e6b4b0d3255bfef95601890afd80709",
         "highs_and_lows_of_the_2025_market, roughs_",
         "sk-ant-... is what a key starts with; AIza too",
     ],
@@ -177,7 +190,7 @@ def test_ordinary_text_that_looks_a_little_like_a_key_is_left_alone(text):
     assert redact.keys(text, ()) == text
 
 
-@pytest.mark.parametrize("start", ["sk-", "sk-or-", "-ghu_", "AIza", "sk-ant-"])
+@pytest.mark.parametrize("start", ["sk-", "sk-or-", "sk-admin-", "-ghu_", "AIza", "sk-ant-"])
 def test_text_made_to_look_like_the_start_of_many_keys_is_still_quick_to_clean(start):
     """An agent's log can hold anything, such as what a posting told it to print."""
     began = time.perf_counter()
@@ -399,8 +412,95 @@ def test_cleaning_a_log_never_writes_through_a_link(tmp_path):
     except OSError:
         pytest.skip("symlinks can't be made here")
     agent.clean_logs(tmp_path / "applications", tmp_path / "runs", {"ANTHROPIC_API_KEY": KEY})
-    assert_no_key(agent._read_without([KEY], work / "agent.out.log"))
+    assert redact.clean_file(work / "agent.out.log", [KEY]) is None
     assert secret.read_text(encoding="utf-8") == f"ANTHROPIC_API_KEY={KEY}"
+
+
+def in_time(run, seconds: float = 20.0):
+    """What run returns, failing instead of waiting for good when it never does."""
+    done = []
+    thread = threading.Thread(target=lambda: done.append(run()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert done, "still waiting, or it raised"
+    return done[0]
+
+
+needs_pipes = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+
+
+@needs_pipes
+def test_a_pipe_where_a_log_should_be_never_holds_the_server_up(tmp_path, caplog):
+    """Opening one waits for good for something to write to it, with the only slot held or
+    before the page is up. The logs beside it are still cleaned."""
+    account = tmp_path / "profiles" / "someone"
+    logs = killed_runs_logs(account)
+    os.mkfifo(account / "applications" / "Acme" / ".work" / "agent.z.log")
+    (account / "applications" / "Acme" / ".work" / "agent.folder.log").mkdir()
+    os.mkfifo(account / "runs" / "2026-12-18" / "read-form-3-101500" / "agent_read" / "agent.a.log")
+    in_time(lambda: agent.clean_logs(account / "applications", account / "runs"))
+    in_time(lambda: cli._clean_saved(tmp_path / "profiles"))
+    for log in logs:
+        assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
+    assert "didn't clean 2 file(s)" in caplog.text
+
+
+@needs_pipes
+def test_a_log_swapped_for_a_pipe_as_it_is_opened_is_left_alone(tmp_path, monkeypatch):
+    log = tmp_path / "agent.out.log"
+    log.write_text(KEY, encoding="utf-8")
+    opened = os.open
+
+    def swapped(path, *args, **kw):
+        if os.fspath(path) == str(log):
+            log.unlink()
+            os.mkfifo(log)
+        return opened(path, *args, **kw)
+
+    monkeypatch.setattr(redact.os, "open", swapped)
+    assert in_time(lambda: [redact.clean_file(log, [KEY])]) == [None]
+
+
+@needs_pipes
+def test_an_agent_that_swaps_its_own_log_for_a_pipe_still_ends_its_run(tmp_path):
+    logs = tmp_path / "logs"
+    script = "import os, sys; os.unlink(sys.argv[1]); os.mkfifo(sys.argv[1])"
+    argv = [sys.executable, "-c", script, str(logs / "agent.out.log")]
+    done = in_time(lambda: agent.run_headless(argv, "p", tmp_path, logs, 60, bare_env()))
+    assert (done.returncode, done.out) == (0, "")
+
+
+def test_a_log_too_big_to_read_is_skipped(tmp_path, monkeypatch, caplog):
+    """A file can say it holds a terabyte and take no room at all."""
+    logs = killed_runs_logs(tmp_path)
+    big = logs[0].with_name("agent.big.log")
+    with big.open("wb") as f:
+        f.write(KEY.encode())
+        if os.name == "nt":  # which would give it the room
+            monkeypatch.setattr(redact, "BIGGEST_FILE", 1000)
+            f.truncate(1001)
+        else:
+            f.truncate(10**12)
+    agent.clean_logs(tmp_path / "applications", tmp_path / "runs")
+    for log in logs:
+        assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
+    assert "didn't clean 1 file(s)" in caplog.text
+
+
+def test_cleaning_stops_when_it_has_taken_long_enough(tmp_path, monkeypatch, caplog):
+    """However many files an agent leaves, each within the size that is read."""
+    killed_runs_logs(tmp_path)
+    monkeypatch.setattr(redact, "CLEAN_SECONDS", -1)
+    monkeypatch.setattr(redact, "clean_file", lambda *a: pytest.fail("out of time"))
+    agent.clean_logs(tmp_path / "applications", tmp_path / "runs")
+    assert caplog.text.count("stopped cleaning") == 2
+
+
+def test_cleaning_a_file_changes_nothing_else_in_it(tmp_path):
+    log = tmp_path / "agent.out.log"
+    log.write_bytes(f"caf\u00e9\r\nkey {KEY}\r\n\nend".encode())
+    assert redact.clean_file(log, [KEY]) == "caf\u00e9\nkey [key]\n\nend"
+    assert log.read_bytes() == "caf\u00e9\r\nkey [key]\r\n\nend".encode()
 
 
 def test_no_program_it_starts_gets_the_apps_own_secrets(monkeypatch):
@@ -573,6 +673,53 @@ def test_an_unreadable_file_does_not_stop_the_others_being_cleaned(tmp_path, cap
     for log in logs:
         assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
     assert caplog.text.count("couldn't clean someone") == 2
+
+
+def deep(levels: int = 200_000) -> str:
+    return "[" * levels + "]" * levels
+
+
+@pytest.mark.parametrize("damage", ["half an emoji", "deep"])
+def test_one_accounts_damaged_files_never_stop_the_server_or_the_other_accounts(
+    tmp_path, caplog, damage
+):
+    """Neither is an OSError: text that can't be written, and JSON nested too deep to read."""
+    for name in ("a", "b"):
+        store = onboarding.Onboarding(tmp_path / "profiles" / name / "onboarding")
+        book = CompanyBook(store.folder, survey=store)
+        book.save_notes(LISTED, "notes here")
+        book.record_scan(LISTED, {"state": "failed", "message": suspended(OLD_KEY)})
+        logs = killed_runs_logs(tmp_path / "profiles" / name)
+    damaged, other = (tmp_path / "profiles" / n / "onboarding" / "companies.json" for n in "ab")
+    text = damaged.read_text(encoding="utf-8")
+    notes = {"half an emoji": '"\\ud83d"', "deep": deep()}[damage]
+    damaged.write_text(text.replace('"notes here"', notes), encoding="utf-8")
+    cli._clean_saved(tmp_path / "profiles")
+    assert_no_key(other.read_text(encoding="utf-8"), OLD_KEY)
+    for log in (*logs, *(tmp_path / "profiles" / "a").glob("applications/*/.work/*.log")):
+        assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
+    error = {"half an emoji": "UnicodeEncodeError", "deep": "RecursionError"}[damage]
+    assert f"couldn't clean a: {error}" in caplog.text
+    assert_no_key(caplog.text, OLD_KEY)
+
+
+def test_what_an_earlier_version_kept_of_a_failed_run_is_cleaned(tmp_path):
+    """Its output, its progress and a scan's summary held the error whole, as JSON in two."""
+    day = tmp_path / "profiles" / "someone" / "runs" / "2026-12-01" / "ui"
+    status = {"jobs": [{"id": 3, "state": "failed", "message": f"Invalid key:\n{OLD_KEY}"}]}
+    records = {
+        day / "101500-run1.log": f"error: {suspended(OLD_KEY)}\n",
+        day / "101500-run1" / "status.json": json.dumps(status),
+        day / "101600-scan.log": f"failed: {OLD_KEY}\n",
+        day / "101600-scan.summary.json": json.dumps({"companies": [{"message": OLD_KEY}]}),
+    }
+    for path, text in records.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    cli._clean_saved(tmp_path / "profiles")
+    for path, text in records.items():
+        assert path.read_text(encoding="utf-8") == text.replace(OLD_KEY, "[key]"), path
+        assert text != path.read_text(encoding="utf-8")
 
 
 def test_a_killed_builds_logs_are_cleaned_as_soon_as_it_ends(web, monkeypatch):  # noqa: F811

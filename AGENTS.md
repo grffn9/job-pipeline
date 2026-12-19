@@ -52,7 +52,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   an account may save also needs its shape in `redact._SHAPES`, which is how a key since replaced
   or a plan's sign-in token is known). `job-pipeline ui` cleans what earlier versions and killed
   runs left in the accounts' folders when it starts (`cli._clean_saved`): an error kept in a file
-  is also read through `redact.saved`. `scan.py` per-company pipeline, `db.py`
+  is also read through `redact.saved`, and the clean-up opens files only through
+  `redact.clean_file`, since an agent may have left a link, a pipe or a huge file among its logs.
+  `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps

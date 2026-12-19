@@ -446,9 +446,9 @@ def run_headless(
     except BaseException:  # the logs stay behind, whatever ended the run
         for path in (out_path, err_path):
             with suppress(OSError):
-                _read_without(keys, path)
+                redact.clean_file(path, keys, redact.BIGGEST_FILE)
         raise
-    out_text, err_text = (_read_without(keys, path) for path in (out_path, err_path))
+    out_text, err_text = (redact.clean_file(path, keys) or "" for path in (out_path, err_path))
     return RunResult(proc.returncode, timed_out, out_text, err_text)
 
 
@@ -584,37 +584,17 @@ def _descendants(pid: int, table: str) -> list[int]:
     return tree[1:]
 
 
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace")
-
-
-def _read_without(keys: list[str], path: Path) -> str:
-    """A log's text without the keys, which then leave the file too."""
-    text = _read(path)
-    clean = redact.keys(text, keys)
-    if clean != text and not path.is_symlink():  # never through a link the agent put there
-        with suppress(OSError):  # something the agent left running may hold it open
-            path.write_text(clean, encoding="utf-8", newline="")
-    return clean
-
-
 # Where run_headless logs: a packet's .work, and the folder of a form read without one.
-_PACKET_LOGS = (".work/agent.*.log", ".work/*/agent.*.log")
-_FORM_LOGS = "*/read-form-*/agent_*/agent.*.log"
+_PACKET_LOGS = ("*/.work/agent.*.log", "*/.work/*/agent.*.log")
+_FORM_LOGS = ("*/read-form-*/agent_*/agent.*.log",)
 
 
 def clean_logs(applications: Path, runs: Path, environ: Mapping[str, str] | None = None) -> None:
     """Take keys and tokens out of the logs that killed runs left in one account's packets and
-    runs: those environ holds (by default ours), and anything shaped like one. Links are left
-    alone, since an agent may have made them. A log that can't be read or written is skipped."""
+    runs: those environ holds (by default ours), and anything shaped like one."""
     keys = redact.env_keys(os.environ if environ is None else environ)
-    found = [(applications, p) for pattern in _PACKET_LOGS
-             for p in Path(applications).glob(f"*/{pattern}")]  # fmt: skip
-    found += [(runs, p) for p in Path(runs).glob(_FORM_LOGS)]
-    for root, path in found:
-        with suppress(OSError):
-            if path.resolve() == Path(root).resolve() / path.relative_to(root):
-                _read_without(keys, path)
+    redact.clean_files(applications, _PACKET_LOGS, keys)
+    redact.clean_files(runs, _FORM_LOGS, keys)
 
 
 def run_interactive(argv: list[str], cwd: Path, env: Mapping[str, str] | None = None) -> int:
