@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import glob
 import json
 import logging
 import os
 import sqlite3
 import sys
+import time
 import webbrowser
 from collections import Counter
 from collections.abc import Callable
@@ -551,10 +553,11 @@ def _ai_ledger() -> Path:
     (relative to the project unless absolute), else ai-usage.jsonl in the runs folder. The ui
     passes it on to the runs it starts, whose own runs folders are per account."""
     value = (os.environ.get(AI_LEDGER_VAR) or "").strip()
-    return ROOT / Path(value).expanduser() if value else _runs_root() / "ai-usage.jsonl"
+    return ROOT / Path(value).expanduser() if value else _runs_root() / _LEDGER_FILE
 
 
 AI_LEDGER_VAR = "JOB_PIPELINE_AI_LEDGER"
+_LEDGER_FILE = "ai-usage.jsonl"  # in a runs folder, the server's or an account's own
 
 
 def _open_db(args, backup: bool = False, create: bool = True) -> JobDB:
@@ -1907,7 +1910,7 @@ def _ui_workspace(
     # one ledger for the server, whose own files its runs' agents can't read
     env = paths.environ() | {AI_LEDGER_VAR: str(_ai_ledger())} | _server_private()
     env |= service_tokens.BLANK
-    own_ledger = paths.runs / "ai-usage.jsonl"
+    own_ledger = paths.runs / _LEDGER_FILE
 
     def launch_from_ui(run_args: list[str], log: Path) -> int:
         # apply builds from the account's own resume/ if it has one, else its Setup uploads
@@ -2170,36 +2173,47 @@ def _profiles_line(access: bool) -> str:
 
 
 # What the page's runs wrote in an account's runs folder, whose errors an earlier version kept
-# whole: each run's output, its progress and a scan's summary.
-_RUN_RECORDS = ("*/ui/*.log", f"*/ui/*/{progress.STATUS}", "*/ui/*.summary.json")
+# whole: the reasons its AI was paused, each run's output, its progress and a scan's summary.
+_RUN_RECORDS = (_LEDGER_FILE, "*/ui/*.log", f"*/ui/*/{progress.STATUS}", "*/ui/*.summary.json")
 
 
-def _clean_saved(profiles: Path) -> None:
-    """Take AI keys out of what each account's folder still holds from before: failures and run
-    records saved by a version that kept a provider's words whole, and the logs of runs that were
-    killed. For when the server starts, with no run going. Nothing in one account's folder keeps
-    the others from being cleaned, or the server from starting."""
+def _clean_saved(profiles: Path, ledger: Path) -> None:
+    """Take AI keys out of what the server's ledger and each account's folder still hold from
+    before: failures and run records saved by a version that kept a provider's words whole, and
+    the logs of runs that were killed. For when the server starts, with no run going. Nothing in
+    one account's folder keeps the others from being cleaned, or the server from starting: it
+    starts no file after redact.START_SECONDS. What the pages and the export show comes first in
+    every account, and the agents' logs, which can be big, last."""
+    until = time.monotonic() + redact.START_SECONDS
+    keys = redact.env_keys(os.environ)
 
     def book(folder: Path) -> CompanyBook:
         survey = onboarding.Onboarding(folder / "onboarding")
         return CompanyBook(survey.folder, survey=survey)
 
+    def server_ledger(folder: Path) -> None:
+        redact.clean_files(folder, [glob.escape(ledger.name)], keys, until, whole=True)
+
     steps = (
         lambda folder: onboarding.Onboarding(folder / "onboarding").clean_saved(),
         lambda folder: book(folder).clean_saved(),
-        lambda folder: agent.clean_logs(folder / "applications", folder / "runs"),
-        lambda folder: redact.clean_files(
-            folder / "runs", _RUN_RECORDS, redact.env_keys(os.environ)
-        ),
+        lambda folder: redact.clean_files(folder / "runs", _RUN_RECORDS, keys, until, whole=True),
+        lambda folder: agent.clean_logs(folder / "applications", folder / "runs", until=until),
     )
-    for folder in sorted(p for p in profiles.iterdir() if p.is_dir()) if profiles.is_dir() else ():
-        for clean in steps:
-            try:
-                clean(folder)
-            except Exception as e:  # noqa: BLE001 - a damaged file can raise anything
-                logging.getLogger(__name__).warning(
-                    "couldn't clean %s: %s", folder.name, type(e).__name__
-                )
+    log = logging.getLogger(__name__)
+    folders = sorted(p for p in profiles.iterdir() if p.is_dir()) if profiles.is_dir() else []
+    work = [(server_ledger, ledger.parent), *((clean, f) for clean in steps for f in folders)]
+    for clean, folder in work:
+        if time.monotonic() > until:
+            log.warning(
+                "stopped cleaning after %d seconds, at %s: some accounts' files may still name an "
+                "AI key", redact.START_SECONDS, folder.name,
+            )  # fmt: skip
+            break
+        try:
+            clean(folder)
+        except Exception as e:  # noqa: BLE001 - a damaged file can raise anything
+            log.warning("couldn't clean %s: %s", folder.name, type(e).__name__)
 
 
 def cmd_ui(args) -> int:
@@ -2223,7 +2237,7 @@ def cmd_ui(args) -> int:
     except (accounts.CredentialError, ValueError) as e:
         _print(f"error: {e}")
         return 2
-    _clean_saved(profiles)
+    _clean_saved(profiles, _ai_ledger())
     # The survey's answers are the person's own, not scraped text. Drafting companies and
     # commute tiers and finding job boards may browse; job titles and their variants need no
     # web. Each goes to

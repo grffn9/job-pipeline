@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import stat
+import tempfile
 import time
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
@@ -48,17 +49,25 @@ _START = (
     r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\[nrtbf])|(?<=\\u[0-9A-Fa-f]{4})"
     r"|(?<=\\x[0-9A-Fa-f]{2})|(?<=[0-9;\[][mK]))"
 )
+# A run of 16 letters and digits with a digit in it, which a key's random part has and the words of
+# a link don't.
+_RANDOM = (
+    r"(?=[A-Za-z0-9_-]{0,99}(?<![A-Za-z0-9])(?=[A-Za-z0-9]{16})[A-Za-z]{0,99}[0-9])"
+    r"[A-Za-z0-9_-]{20,}"
+)
 # The keys accounts.py accepts and Claude Code's sign-in tokens (sk-ant-oat, sk-ant-ort). Links
-# hold "sk-" too, for Slovakia or Saskatchewan, so an sk- key of no known kind is one long run of
-# letters and digits, and a kind that is also a word ("sk-admin-assistant-...") has such a run in
-# it. What a lookahead looks for is only looked for so far, or a long run of "sk-sk-..." would
-# take minutes.
+# hold "sk-" too, for Slovakia or Saskatchewan, and a kind of key may be a word in one
+# ("sk-admin-assistant-...", "sk-proj-manager-..."). OpenAI's keys hold "OpenAI" in base64,
+# T3BlbkFJ, after the first half of their random part, which also tells one named after a person
+# or service ("sk-None-...", "sk-my-service-...") from a link; any other sk- key is one long run
+# of letters and digits. What comes before a digit or that mark is only looked through so far, or
+# a long run of "sk-sk-..." would take minutes.
 _SHAPES = re.compile(
     r"sk-ant-[A-Za-z0-9_-]{20,}"
     r"|AIza[A-Za-z0-9_-]{30,}"
     rf"|{_START}(?:"
-    r"sk-(?:or-v[0-9]+|proj|svcacct)-[A-Za-z0-9_-]{20,}"
-    r"|sk-(?:or|admin)-(?=[A-Za-z0-9_-]{0,99}[A-Za-z0-9]{16})[A-Za-z0-9_-]{20,}"
+    rf"sk-(?:or|proj|svcacct|admin)-{_RANDOM}"
+    r"|sk-[A-Za-z0-9_-]{1,150}T3BlbkFJ[A-Za-z0-9_-]*"
     r"|sk-[A-Za-z0-9]{40,}"
     r"|gh[opusr]_[A-Za-z0-9]{36}(?![A-Za-z0-9_])"
     r"|(?:gh[opusr]_|github_pat_)(?=[A-Za-z_]{0,99}[0-9])[A-Za-z0-9_]{20,}"
@@ -66,9 +75,11 @@ _SHAPES = re.compile(
 )
 
 # The most clean_files does, so nothing an agent leaves behind can hold the server up: bytes of
-# one file it reads, and seconds it goes on starting new ones.
+# one file it reads, and seconds it goes on starting new ones. START_SECONDS is for everything the
+# server cleans before its page is up, in all accounts together.
 BIGGEST_FILE = 20_000_000
 CLEAN_SECONDS = 10.0
+START_SECONDS = 30.0
 
 _SEP = r"[\\/]+"  # an OSError's text quotes its file, so each backslash may come doubled
 # A folder's name may hold spaces on Windows ("C:\Users\Ada Lovelace\..."), since it ends at a
@@ -129,10 +140,8 @@ def _open_plain(path: Path, flags: int) -> BinaryIO | None:
     return os.fdopen(fd, "rb" if flags & os.O_WRONLY == 0 else "wb")
 
 
-def clean_file(path: Path, secrets: Iterable[str | None], most: int | None = None) -> str | None:
-    """A text file's text without the keys, which then leave the file too; None, and the file
-    left alone, if it isn't an ordinary file or holds more than most bytes. OSError if it can't
-    be read. One that can't be written keeps its keys."""
+def _read_plain(path: Path, most: int | None) -> str | None:
+    """A text file's text; None if it isn't an ordinary file or holds more than most bytes."""
     file = _open_plain(path, os.O_RDONLY)
     if file is None:
         return None
@@ -140,40 +149,92 @@ def clean_file(path: Path, secrets: Iterable[str | None], most: int | None = Non
         data = file.read() if most is None else file.read(most + 1)
     if most is not None and len(data) > most:
         return None
-    text = data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors="replace")
+
+
+def _write_over(path: Path, text: str) -> None:
+    """Put text in path, which something the agent left running may hold open. The file is only
+    cut to its new length once the text is in it, so a write that fails never empties it."""
+    file = _open_plain(path, os.O_WRONLY)
+    if file is None:
+        raise OSError(f"{path.name} is no longer an ordinary file")
+    with file:
+        file.write(text.encode("utf-8"))
+        file.truncate()
+
+
+def _replace(path: Path, text: str, read: os.stat_result) -> None:
+    """Put text in path whole or not at all, as a full disk would otherwise cut it short. read is
+    how the file was before it was read: a run still going may have added to it since, which
+    would be lost, so that is an OSError."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(text.encode("utf-8"))
+        # mkstemp makes it owner-only; one nobody may write couldn't be removed on Windows
+        os.chmod(tmp, stat.S_IMODE(read.st_mode) | stat.S_IWUSR)
+        now = path.lstat()
+        if (now.st_mtime_ns, now.st_size) != (read.st_mtime_ns, read.st_size):
+            raise OSError(f"{path.name} was written to while it was cleaned")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def clean_file(path: Path, secrets: Iterable[str | None], most: int | None = None) -> str | None:
+    """A text file's text without the keys, which then leave the file too; None, and the file
+    left alone, if it isn't an ordinary file or holds more than most bytes. OSError if it can't
+    be read. One that can't be written keeps its keys."""
+    text = _read_plain(path, most)
+    if text is None:
+        return None
     clean = keys(text, secrets)
     if clean != text:
-        with suppress(OSError):  # something the agent left running may hold it open
-            file = _open_plain(path, os.O_WRONLY)
-            if file is not None:
-                with file:
-                    file.truncate(0)
-                    file.write(clean.encode("utf-8"))
+        with suppress(OSError):
+            _write_over(path, clean)
     return io.StringIO(clean, newline=None).read()  # with the line ends read_text gives
 
 
-def clean_files(root: Path, patterns: Iterable[str], secrets: Iterable[str | None]) -> None:
+def clean_files(
+    root: Path,
+    patterns: Iterable[str],
+    secrets: Iterable[str | None],
+    until: float | None = None,
+    whole: bool = False,
+) -> None:
     """Take keys out of the files under root that match the glob patterns. It never fails for
     what a file is or holds: one that can't be cleaned, or that is reached through a link, is
-    skipped and counted in the log. It stops after CLEAN_SECONDS."""
+    skipped and counted in the log. It starts no file after until on time.monotonic's clock, by
+    default CLEAN_SECONDS from now. whole puts a new file in place of each it changes, for
+    records of which half would be no use; an agent's log may still be open elsewhere, so that
+    is written over."""
     root, secrets = Path(root), list(secrets)
-    until, skipped = time.monotonic() + CLEAN_SECONDS, 0
+    until = time.monotonic() + CLEAN_SECONDS if until is None else until
+    skipped = 0
     for path in (p for pattern in patterns for p in root.glob(pattern)):
         if time.monotonic() > until:
             logging.getLogger(__name__).warning(
-                "stopped cleaning %s after %d seconds: some files in it may still name an AI key",
-                root, CLEAN_SECONDS,
-            )  # fmt: skip
+                "stopped cleaning %s, out of time: some files in it may still name an AI key", root
+            )
             break
         try:
             ours = path.resolve() == root.resolve() / path.relative_to(root)
-            skipped += not ours or clean_file(path, secrets, BIGGEST_FILE) is None
+            read = path.lstat()
+            text = _read_plain(path, BIGGEST_FILE) if ours else None
+            if text is None:
+                skipped += 1
+            elif (clean := keys(text, secrets)) != text:
+                if whole:
+                    _replace(path, clean, read)
+                else:
+                    _write_over(path, clean)
         except Exception:  # noqa: BLE001 - whatever it is, the server goes on
             skipped += 1
     if skipped:
         logging.getLogger(__name__).warning(
-            "didn't clean %d file(s) in %s: links, pipes, or too big or damaged to read",
-            skipped, root,
+            "didn't clean %d file(s) in %s, which may still name an AI key: links, pipes, too big, "
+            "damaged, or not ours to read or write", skipped, root,
         )  # fmt: skip
 
 

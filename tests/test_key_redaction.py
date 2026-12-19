@@ -6,13 +6,17 @@ server on this computer that repeats the key it was sent, and every key is made 
 
 from __future__ import annotations
 
+import errno
 import http.server
+import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +34,7 @@ from job_pipeline import (
     accounts,
     agent,
     ai_adapters,
+    ai_usage,
     cli,
     llm,
     model_backends,
@@ -46,6 +51,10 @@ KEY = "made-up-Key_0123456789abcdefghijklmnopqrstuv"
 # One with the shape of a Gemini key, which no variable or saved key holds: one since replaced.
 OLD_KEY = "AIzaSy" + "Made0Up_Key-" * 2 + "xyz12"
 PLAN_TOKEN = "sk-ant-oat01-" + "Made0Up_" * 10  # what Claude Code signs in to a plan with
+# The random part of an OpenAI key: "OpenAI" in base64 between two halves, 20 characters each once
+# and 58 or 74 since.
+OPENAI_PART = "Made0UpKeys4Made0UpK" + "T3BlbkFJ" + "eys4Made0UpKeys4Made"
+OPENAI_LONG = "Made0Up_Key-" * 6 + "T3BlbkFJ" + "Made0Up_Key-" * 6
 FRAGMENT = 8  # enough of a key to be worth hiding
 KINDS = {400: LLMError, 401: LLMError, 402: ai_adapters.LimitError, 403: LLMError,
          429: ai_adapters.LimitError, 500: LLMError}  # fmt: skip
@@ -139,7 +148,7 @@ SHAPED = {
     "anthropic": "sk-ant-api03-Made0Up_Key-abcdefg",
     "openrouter": "sk-or-v1-" + "0a1b2c3d" * 8,
     "copilot": "github_pat_11MADEUP0_" + "aB3" * 15,
-    "openai": "sk-proj-Made0Up_Key-abcdefghijkl",
+    "openai": "sk-proj-" + OPENAI_PART,
     "gemini": OLD_KEY,
 }
 
@@ -158,8 +167,13 @@ def test_a_key_is_known_by_its_shape_when_nobody_names_it():
         "ghr_" + "c4D" * 25,
         "gho_" + "aBc" * 12,  # about 1 in 600 has no digit in it
         "sk-" + "Made0UpKeys4" * 4,
-        "sk-svcacct-" + "Made0Up_Key-" * 6,
+        "sk-proj-" + "Made0Up_Key-" * 4 + "Made0UpKeys4Made0UpKeys4",
+        "sk-svcacct-" + OPENAI_LONG,
         "sk-admin-" + "Made0Up_Key-" * 4 + "Made0UpKeys4Made0UpKeys4",
+        "sk-None-" + OPENAI_PART,  # one of a person's own, not a project's
+        "sk-None-" + OPENAI_LONG,
+        "sk-my-service-" + OPENAI_PART,  # a service's, from when they were named after it
+        "sk-a_service-2-" + OPENAI_LONG,
     ]
     before = ["key ", "'api_key:", "?k%3D", '["', "\\n", "\\t", "\\u000a", "\\x0a", "\\x1b[0m"]
     colours = ["\x1b[31m", "\x1b[1;31m", "\x1b[m", "\\u001b[31m"]
@@ -181,6 +195,13 @@ def test_a_key_is_known_by_its_shape_when_nobody_names_it():
         "https://jobs.example.com/job/sk-Bratislava-Senior-Data-Engineer-2026",
         "https://jobs.example.com/sk-or-cz-Remote-Data-Engineer-R2026",
         "https://jobs.example.com/sk-admin-assistant-Bratislava-Full-Time-R2026",
+        "https://jobs.example.com/sk-proj-manager-construction-bratislava",
+        "https://jobs.example.com/sk-proj-manager-telecommunications-R2026-104233",
+        "https://jobs.example.com/sk-proj-lead-3fa85f64-5717-4562-b3fc-2c963f66afa6",
+        "https://jobs.example.com/sk-svcacct-manager-telecommunications",
+        "https://jobs.example.com/sk-or-telecommunications-engineer-bratislava",
+        "https://jobs.example.com/ca-sk-or-internationalization-lead",
+        "https://jobs.example.com/sk-admin-telecommunications-2026",
         "https://example.com/task-da39a3ee5e6b4b0d3255bfef95601890afd80709",
         "highs_and_lows_of_the_2025_market, roughs_",
         "sk-ant-... is what a key starts with; AIza too",
@@ -190,7 +211,11 @@ def test_ordinary_text_that_looks_a_little_like_a_key_is_left_alone(text):
     assert redact.keys(text, ()) == text
 
 
-@pytest.mark.parametrize("start", ["sk-", "sk-or-", "sk-admin-", "-ghu_", "AIza", "sk-ant-"])
+@pytest.mark.parametrize(
+    "start",
+    ["sk-", "sk-or-", "sk-admin-", "-ghu_", "AIza", "sk-ant-"]
+    + ["sk-proj-", "sk-svcacct-", "sk-proj-telecommunicat-", "sk-T3BlbkF", "T3BlbkFJ-"],
+)
 def test_text_made_to_look_like_the_start_of_many_keys_is_still_quick_to_clean(start):
     """An agent's log can hold anything, such as what a posting told it to print."""
     began = time.perf_counter()
@@ -351,11 +376,12 @@ def test_a_plans_sign_in_token_is_taken_out_though_no_variable_holds_it(tmp_path
         backend.run("p")
 
 
-def test_an_interrupted_run_leaves_no_key_in_its_logs(tmp_path, monkeypatch):
-    """Ctrl+C, or the stop signal hangup_interrupts turns into one, after the agent printed it."""
+def interrupted_run(tmp_path, monkeypatch, before: str = "") -> list[str]:
+    """What the logs hold after a run is interrupted once its agent has printed its key to both,
+    to the first after the text before."""
     script = (
-        "import os, sys, time; k = os.environ['ANTHROPIC_API_KEY']; print('key', k, flush=True); "
-        "print('bad key', k, file=sys.stderr, flush=True); time.sleep(60)"
+        f"import os, sys, time; k = os.environ['ANTHROPIC_API_KEY']; print({before!r} + 'key', k, "
+        "flush=True); print('bad key', k, file=sys.stderr, flush=True); time.sleep(60)"
     )
     logs = tmp_path / "logs"
     said = [logs / "agent.out.log", logs / "agent.err.log"]
@@ -371,10 +397,20 @@ def test_an_interrupted_run_leaves_no_key_in_its_logs(tmp_path, monkeypatch):
         agent.run_headless(
             [sys.executable, "-c", script], "p", tmp_path, logs, 60, bare_env(ANTHROPIC_API_KEY=KEY)
         )
-    assert [log.read_text(encoding="utf-8").strip() for log in said] == [
-        "key [key]",
-        "bad key [key]",
-    ]
+    return [log.read_text(encoding="utf-8").strip() for log in said]
+
+
+def test_an_interrupted_run_leaves_no_key_in_its_logs(tmp_path, monkeypatch):
+    """Ctrl+C, or the stop signal hangup_interrupts turns into one, after the agent printed it."""
+    assert interrupted_run(tmp_path, monkeypatch) == ["key [key]", "bad key [key]"]
+
+
+def test_an_interrupted_run_ends_without_reading_a_log_too_big_to_read(tmp_path, monkeypatch):
+    """Whoever pressed Ctrl+C isn't kept waiting for one, and the other is still cleaned."""
+    monkeypatch.setattr(redact, "BIGGEST_FILE", 1000)
+    out, err = interrupted_run(tmp_path, monkeypatch, before="x" * 1000)
+    assert out == "x" * 1000 + f"key {KEY}"
+    assert err == "bad key [key]"
 
 
 def killed_runs_logs(folder) -> list:
@@ -416,6 +452,51 @@ def test_cleaning_a_log_never_writes_through_a_link(tmp_path):
     assert secret.read_text(encoding="utf-8") == f"ANTHROPIC_API_KEY={KEY}"
 
 
+def test_cleaning_never_follows_a_linked_folder(tmp_path, caplog):
+    """A log's own folder can be the link, and then the log itself looks like an ordinary file."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "agent.out.log").write_text(KEY, encoding="utf-8")
+    logs = killed_runs_logs(tmp_path)
+    try:
+        (logs[1].parent / "letter").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks can't be made here")
+    agent.clean_logs(tmp_path / "applications", tmp_path / "runs", {"ANTHROPIC_API_KEY": KEY})
+    assert (outside / "agent.out.log").read_text(encoding="utf-8") == KEY
+    assert "[key]" in logs[0].read_text(encoding="utf-8")
+    assert "didn't clean 1 file(s)" in caplog.text
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="links can't be refused here")
+@pytest.mark.parametrize("when", ["read", "written"])
+def test_a_log_swapped_for_a_link_as_it_is_opened_is_not_followed(tmp_path, monkeypatch, when):
+    log, secret = tmp_path / "agent.out.log", tmp_path / "outside.env"
+    for file in (log, secret):
+        file.write_text(f"ANTHROPIC_API_KEY={KEY}, and more", encoding="utf-8")
+    opened = os.open
+
+    def swapped(path, flags, *args, **kw):
+        if os.fspath(path) == str(log) and bool(flags & os.O_WRONLY) == (when == "written"):
+            log.unlink()
+            log.symlink_to(secret)
+        return opened(path, flags, *args, **kw)
+
+    monkeypatch.setattr(redact.os, "open", swapped)
+    if when == "read":  # or what it holds would be taken for what the agent said
+        with pytest.raises(OSError):
+            redact.clean_file(log, [KEY])
+    else:
+        assert redact.clean_file(log, [KEY]) == "ANTHROPIC_API_KEY=[key], and more"
+    assert log.is_symlink()
+    assert secret.read_text(encoding="utf-8") == f"ANTHROPIC_API_KEY={KEY}, and more"
+
+
+def start_clean_up(tmp_path) -> None:
+    """What `job-pipeline ui` does before its page is up, with its folders in tmp_path."""
+    cli._clean_saved(tmp_path / "profiles", tmp_path / "server-runs" / "ai-usage.jsonl")
+
+
 def in_time(run, seconds: float = 20.0):
     """What run returns, failing instead of waiting for good when it never does."""
     done = []
@@ -439,7 +520,7 @@ def test_a_pipe_where_a_log_should_be_never_holds_the_server_up(tmp_path, caplog
     (account / "applications" / "Acme" / ".work" / "agent.folder.log").mkdir()
     os.mkfifo(account / "runs" / "2026-12-18" / "read-form-3-101500" / "agent_read" / "agent.a.log")
     in_time(lambda: agent.clean_logs(account / "applications", account / "runs"))
-    in_time(lambda: cli._clean_saved(tmp_path / "profiles"))
+    in_time(lambda: start_clean_up(tmp_path))
     for log in logs:
         assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
     assert "didn't clean 2 file(s)" in caplog.text
@@ -472,18 +553,47 @@ def test_an_agent_that_swaps_its_own_log_for_a_pipe_still_ends_its_run(tmp_path)
 
 def test_a_log_too_big_to_read_is_skipped(tmp_path, monkeypatch, caplog):
     """A file can say it holds a terabyte and take no room at all."""
+    monkeypatch.setattr(redact, "BIGGEST_FILE", 1000)
     logs = killed_runs_logs(tmp_path)
-    big = logs[0].with_name("agent.big.log")
-    with big.open("wb") as f:
-        f.write(KEY.encode())
-        if os.name == "nt":  # which would give it the room
-            monkeypatch.setattr(redact, "BIGGEST_FILE", 1000)
-            f.truncate(1001)
-        else:
-            f.truncate(10**12)
+    big, most = logs[0].with_name("agent.big.log"), logs[0].with_name("agent.most.log")
+    big.write_text(OLD_KEY.ljust(1001), encoding="utf-8")
+    most.write_text(OLD_KEY.ljust(1000), encoding="utf-8")
     agent.clean_logs(tmp_path / "applications", tmp_path / "runs")
-    for log in logs:
+    for log in (*logs, most):
         assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
+    assert big.read_text(encoding="utf-8") == OLD_KEY.ljust(1001)
+    assert "didn't clean 1 file(s)" in caplog.text
+
+
+def test_nothing_one_log_does_keeps_the_others_from_being_cleaned(tmp_path, monkeypatch, caplog):
+    """Not every failure is an OSError: one within the size limit can still be too much."""
+    logs = killed_runs_logs(tmp_path)
+    logs[0].write_text("too much", encoding="utf-8")
+    cleaned = redact.keys
+
+    def keys(text, secrets):
+        if text == "too much":
+            raise MemoryError
+        return cleaned(text, secrets)
+
+    monkeypatch.setattr(redact, "keys", keys)
+    agent.clean_logs(tmp_path / "applications", tmp_path / "runs")
+    for log in logs[1:]:
+        assert "[key]" in log.read_text(encoding="utf-8")
+    assert "didn't clean 1 file(s)" in caplog.text
+
+
+def test_a_log_that_can_be_read_but_not_written_is_counted(tmp_path, caplog):
+    logs = killed_runs_logs(tmp_path)
+    logs[0].chmod(0o444)
+    if os.access(logs[0], os.W_OK):
+        pytest.skip("this user may write to any file")
+    try:
+        agent.clean_logs(tmp_path / "applications", tmp_path / "runs")
+    finally:
+        logs[0].chmod(0o644)  # or Windows can't remove it
+    assert OLD_KEY in logs[0].read_text(encoding="utf-8")
+    assert "[key]" in logs[1].read_text(encoding="utf-8")
     assert "didn't clean 1 file(s)" in caplog.text
 
 
@@ -491,9 +601,38 @@ def test_cleaning_stops_when_it_has_taken_long_enough(tmp_path, monkeypatch, cap
     """However many files an agent leaves, each within the size that is read."""
     killed_runs_logs(tmp_path)
     monkeypatch.setattr(redact, "CLEAN_SECONDS", -1)
-    monkeypatch.setattr(redact, "clean_file", lambda *a: pytest.fail("out of time"))
+    monkeypatch.setattr(redact, "_open_plain", lambda *a: pytest.fail("out of time"))
     agent.clean_logs(tmp_path / "applications", tmp_path / "runs")
     assert caplog.text.count("stopped cleaning") == 2
+
+
+@pytest.mark.parametrize("each", [5, 1])  # out of time in the run records, or in the logs
+def test_the_start_waits_for_one_clean_up_however_many_accounts_have_big_files(
+    tmp_path, monkeypatch, caplog, each
+):
+    """Each account and kind of file once had its own 10 seconds, which added up to minutes."""
+    accounts_ = [tmp_path / "profiles" / name for name in "abcd"]
+    surveys = [file for account in accounts_ for file in save_failures(OLD_KEY, account)]
+    records = [file for account in accounts_ for file in run_records(account)]
+    for account in accounts_:
+        log = killed_runs_logs(account)[0]
+    log.with_name("agent.more.log").write_text(OLD_KEY, encoding="utf-8")
+    now, opened = [0.0], redact._open_plain
+
+    def slow(path, flags):
+        now[0] += each if flags == os.O_RDONLY else 0
+        return opened(path, flags)
+
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(redact, "_open_plain", slow)
+    monkeypatch.setattr(redact, "time", clock)
+    monkeypatch.setattr(cli, "time", clock, raising=False)
+    start_clean_up(tmp_path)
+    assert 30 < now[0] <= 30 + each  # the file it was reading when the time ran out, and no more
+    assert caplog.text.count("stopped cleaning") == 2  # in that folder, and what comes after it
+    for file in surveys:  # the pages and the export show these, so no account's logs go first
+        assert_no_key(file.read_text(encoding="utf-8"), OLD_KEY)
+    assert "[key]" in records[0].read_text(encoding="utf-8")
 
 
 def test_cleaning_a_file_changes_nothing_else_in_it(tmp_path):
@@ -501,6 +640,64 @@ def test_cleaning_a_file_changes_nothing_else_in_it(tmp_path):
     log.write_bytes(f"caf\u00e9\r\nkey {KEY}\r\n\nend".encode())
     assert redact.clean_file(log, [KEY]) == "caf\u00e9\nkey [key]\n\nend"
     assert log.read_bytes() == "caf\u00e9\r\nkey [key]\r\n\nend".encode()
+
+
+def test_a_full_disk_never_costs_a_file_what_it_holds(tmp_path, monkeypatch, caplog):
+    """A run's record cut short, or emptied, would be worse than a key left in it."""
+    account = tmp_path / "profiles" / "someone"
+    files = [*run_records(account), *killed_runs_logs(account)]
+    before = {file: file.read_bytes() for file in files}
+
+    class Full(io.BufferedWriter):
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    opened = os.fdopen
+    monkeypatch.setattr(
+        redact.os,
+        "fdopen",
+        lambda fd, mode: Full(io.FileIO(fd, mode)) if "w" in mode else opened(fd, mode),
+    )
+    start_clean_up(tmp_path)
+    assert {file: file.read_bytes() for file in files} == before
+    assert {p for p in account.rglob("*") if p.is_file()} == set(files)  # no half-made ones
+    counts = re.findall(r"didn't clean (\d+) file", caplog.text)
+    assert sum(map(int, counts)) == len(files)
+
+
+def test_a_run_record_is_replaced_whole_with_the_same_permissions(tmp_path):
+    """By a new file: whoever has the old one open still reads all of it."""
+    records = run_records(tmp_path / "profiles" / "someone")
+    modes = {}
+    for record, mode in zip(records, (0o640, 0o600, 0o644, 0o664, 0o640), strict=True):
+        record.chmod(mode)
+        modes[record] = record.stat().st_mode  # Windows keeps only whether it can be written
+    inodes = {record: record.stat().st_ino for record in records}
+    start_clean_up(tmp_path)
+    assert {record: record.stat().st_mode for record in records} == modes
+    for record in records:
+        assert "[key]" in record.read_text(encoding="utf-8")
+        assert record.stat().st_ino != inodes[record]
+
+
+def test_what_a_run_still_going_adds_to_a_record_is_kept(tmp_path, monkeypatch, caplog):
+    """A build outlives the server that started it, and may write as the next one starts."""
+    ledger = tmp_path / "server-runs" / "ai-usage.jsonl"
+    ai_usage.Ledger(ledger).pause("acct", 600, suspended(OLD_KEY))
+    cleaned = redact.keys
+
+    def keys(text, secrets):
+        ai_usage.Ledger(ledger).spend("acct", "b", 0.25)
+        return cleaned(text, secrets)
+
+    monkeypatch.setattr(redact, "keys", keys)
+    start_clean_up(tmp_path)
+    assert ai_usage.Ledger(ledger).spent("acct", 600) == 0.25
+    assert "didn't clean 1 file(s)" in caplog.text
+    monkeypatch.setattr(redact, "keys", cleaned)  # the run has ended by the next start
+    start_clean_up(tmp_path)
+    assert ai_usage.Ledger(ledger).spent("acct", 600) == 0.25
+    assert ai_usage.Ledger(ledger).paused("acct")["reason"] == suspended("[key]")
 
 
 def test_no_program_it_starts_gets_the_apps_own_secrets(monkeypatch):
@@ -599,9 +796,9 @@ def test_no_key_reaches_the_page_or_the_log_through_the_bridge(web, provider, ca
 LISTED = "Fidelity"  # a company on the list test_onboarding's answers give, so its row is shown
 
 
-def save_failures(key: str) -> list:
+def save_failures(key: str, folder=None) -> list:
     """A company pull and a commute draft that failed, saved whole; the files they are in."""
-    store = onboarding.Onboarding(folder_of(A) / "onboarding")
+    store = onboarding.Onboarding((folder or folder_of(A)) / "onboarding")
     book = CompanyBook(store.folder, survey=store)
     failure = {"state": "failed", "jobs": None, "source": None, "message": suspended(key)}
     book.save_notes(LISTED, "Ask about the team")
@@ -613,11 +810,30 @@ def save_failures(key: str) -> list:
     return files
 
 
+def run_records(folder) -> list:
+    """What the runs of a version that kept errors whole left in an account's runs folder: the
+    pause in its AI ledger, two runs' output, one's progress and the other's summary."""
+    day = folder / "runs" / "2026-12-01" / "ui"
+    status = {"jobs": [{"id": 3, "state": "failed", "message": f"Invalid key:\n{OLD_KEY}"}]}
+    records = {
+        folder / "runs" / "ai-usage.jsonl": json.dumps({"reason": suspended(OLD_KEY)}) + "\n",
+        day / "101500-run1.log": f"error: {suspended(OLD_KEY)}\n",
+        day / "101500-run1" / "status.json": json.dumps(status),
+        day / "101600-scan.log": f"failed: {OLD_KEY}\n",
+        day / "101600-scan.summary.json": json.dumps({"companies": [{"message": OLD_KEY}]}),
+    }
+    for path, text in records.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode())
+    return list(records)
+
+
 @pytest.fixture
 def saved_before(host_ai_env):  # noqa: F811
-    """Failures and logs in A's folder from before the server starts."""
+    """Failures, ledgers and logs from before the server starts: A's, and the server's ledger."""
     files = save_failures(OLD_KEY)
-    logs = killed_runs_logs(folder_of(A))
+    logs = [*killed_runs_logs(folder_of(A)), *run_records(folder_of(A)), cli._ai_ledger()]
+    ai_usage.Ledger(logs[-1]).pause("acct", 600, suspended(OLD_KEY))
     return SimpleNamespace(files=files, logs=logs)
 
 
@@ -657,10 +873,13 @@ def test_files_with_no_key_in_them_are_not_written_again(tmp_path):
     store.save_commute("Worcester, MA", error="the AI gave no tiers")
     book = CompanyBook(store.folder, survey=store)
     book.record_scan("Acme", {"state": "failed", "message": "HTTP 500: try again"})
-    before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in store.folder.iterdir()}
-    cli._clean_saved(tmp_path / "profiles")
-    assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in store.folder.iterdir()} == before
-    cli._clean_saved(tmp_path / "none")
+    ai_usage.Ledger(folder / "runs" / "ai-usage.jsonl").pause("acct", 600, "HTTP 429: wait")
+    files = [p for p in folder.rglob("*") if p.is_file()]
+    before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files}
+    start_clean_up(tmp_path)
+    assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files} == before
+    assert len(files) == 3
+    start_clean_up(tmp_path / "none")
 
 
 def test_an_unreadable_file_does_not_stop_the_others_being_cleaned(tmp_path, caplog):
@@ -669,10 +888,55 @@ def test_an_unreadable_file_does_not_stop_the_others_being_cleaned(tmp_path, cap
     (folder / "onboarding").mkdir()
     (folder / "onboarding" / "answers.json").write_text("{not json", encoding="utf-8")
     (folder / "onboarding" / "companies.json").write_text("[]", encoding="utf-8")
-    cli._clean_saved(tmp_path / "profiles")
+    start_clean_up(tmp_path)
     for log in logs:
         assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
     assert caplog.text.count("couldn't clean someone") == 2
+
+
+@pytest.mark.parametrize("name", ["companies.json", "answers.json"])
+@pytest.mark.parametrize(
+    "what", [pytest.param("a pipe", marks=needs_pipes), "a link", "a folder", "too big"]
+)
+def test_a_survey_file_that_is_no_ordinary_file_never_holds_the_server_up(
+    tmp_path, monkeypatch, caplog, name, what
+):
+    """An agent with no sandbox could reach it, and reading a pipe waits for good, with the page
+    not up yet. The account's other files and the other accounts are still cleaned."""
+    files = [f for a in "ab" for f in save_failures(OLD_KEY, tmp_path / "profiles" / a)]
+    [bad] = [f for f in files[:2] if f.name == name]
+    files.remove(bad)
+    aside = tmp_path / "aside.json"
+    if what == "too big":
+        monkeypatch.setattr(redact, "BIGGEST_FILE", 100_000)
+        bad.write_text(bad.read_text(encoding="utf-8").ljust(100_001), encoding="utf-8")
+    else:
+        bad.replace(aside)
+    if what == "a pipe":
+        os.mkfifo(bad)
+    elif what == "a folder":
+        bad.mkdir()
+    elif what == "a link":
+        try:
+            bad.symlink_to(aside)
+        except OSError:
+            pytest.skip("symlinks can't be made here")
+    in_time(lambda: [start_clean_up(tmp_path)])
+    for file in files:
+        assert_no_key(file.read_text(encoding="utf-8"), OLD_KEY)
+    assert caplog.text.count("couldn't clean a: OnboardingError") == 1
+    if what in ("a link", "too big"):  # left as it was
+        assert OLD_KEY in bad.read_text(encoding="utf-8")
+        assert bad.is_symlink() == (what == "a link")
+
+
+def test_a_ledger_that_is_no_file_never_stops_the_server(tmp_path):
+    """JOB_PIPELINE_AI_LEDGER can name anything, such as the whole disk."""
+    files = save_failures(OLD_KEY, tmp_path / "profiles" / "a")
+    for ledger in (Path(tmp_path.anchor), tmp_path, tmp_path / "none" / "ai-usage.jsonl"):
+        cli._clean_saved(tmp_path / "profiles", ledger)
+    for file in files:
+        assert_no_key(file.read_text(encoding="utf-8"), OLD_KEY)
 
 
 def deep(levels: int = 200_000) -> str:
@@ -694,7 +958,7 @@ def test_one_accounts_damaged_files_never_stop_the_server_or_the_other_accounts(
     text = damaged.read_text(encoding="utf-8")
     notes = {"half an emoji": '"\\ud83d"', "deep": deep()}[damage]
     damaged.write_text(text.replace('"notes here"', notes), encoding="utf-8")
-    cli._clean_saved(tmp_path / "profiles")
+    start_clean_up(tmp_path)
     assert_no_key(other.read_text(encoding="utf-8"), OLD_KEY)
     for log in (*logs, *(tmp_path / "profiles" / "a").glob("applications/*/.work/*.log")):
         assert_no_key(log.read_text(encoding="utf-8"), OLD_KEY)
@@ -704,22 +968,30 @@ def test_one_accounts_damaged_files_never_stop_the_server_or_the_other_accounts(
 
 
 def test_what_an_earlier_version_kept_of_a_failed_run_is_cleaned(tmp_path):
-    """Its output, its progress and a scan's summary held the error whole, as JSON in two."""
-    day = tmp_path / "profiles" / "someone" / "runs" / "2026-12-01" / "ui"
-    status = {"jobs": [{"id": 3, "state": "failed", "message": f"Invalid key:\n{OLD_KEY}"}]}
-    records = {
-        day / "101500-run1.log": f"error: {suspended(OLD_KEY)}\n",
-        day / "101500-run1" / "status.json": json.dumps(status),
-        day / "101600-scan.log": f"failed: {OLD_KEY}\n",
-        day / "101600-scan.summary.json": json.dumps({"companies": [{"message": OLD_KEY}]}),
-    }
-    for path, text in records.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-    cli._clean_saved(tmp_path / "profiles")
-    for path, text in records.items():
-        assert path.read_text(encoding="utf-8") == text.replace(OLD_KEY, "[key]"), path
-        assert text != path.read_text(encoding="utf-8")
+    """Its output, its progress, a scan's summary and the AI's pause held the error whole."""
+    folder = tmp_path / "profiles" / "someone"
+    held = {path: path.read_bytes() for path in run_records(folder)}
+    start_clean_up(tmp_path)
+    for path, data in held.items():
+        assert OLD_KEY.encode() in data
+        assert path.read_bytes() == data.replace(OLD_KEY.encode(), b"[key]"), path
+    assert {p for p in folder.rglob("*") if p.is_file()} == set(held)
+
+
+@pytest.mark.parametrize("name", ["ai-usage.jsonl", "usage [1].jsonl"])
+def test_the_servers_own_ledger_is_cleaned_wherever_it_is(tmp_path, name):
+    """A pause an earlier version stored there with the provider's words whole."""
+    path = tmp_path / "elsewhere" / name
+    ledger = ai_usage.Ledger(path)
+    ledger.spend("acct", "b", 0.5)
+    ledger.pause("acct", 600, f"HTTP 429: {suspended(OLD_KEY)}")
+    beside = path.with_name("usage 1.jsonl")
+    beside.write_text(OLD_KEY, encoding="utf-8")
+    cli._clean_saved(tmp_path / "profiles", path)
+    assert_no_key(path.read_text(encoding="utf-8"), OLD_KEY)
+    assert ai_usage.Ledger(path).paused("acct")["reason"] == f"HTTP 429: {suspended('[key]')}"
+    assert ai_usage.Ledger(path).spent("acct", 600) == 0.5
+    assert beside.read_text(encoding="utf-8") == OLD_KEY  # nothing else in the folder is read
 
 
 def test_a_killed_builds_logs_are_cleaned_as_soon_as_it_ends(web, monkeypatch):  # noqa: F811

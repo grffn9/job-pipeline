@@ -589,12 +589,18 @@ _PACKET_LOGS = ("*/.work/agent.*.log", "*/.work/*/agent.*.log")
 _FORM_LOGS = ("*/read-form-*/agent_*/agent.*.log",)
 
 
-def clean_logs(applications: Path, runs: Path, environ: Mapping[str, str] | None = None) -> None:
+def clean_logs(
+    applications: Path,
+    runs: Path,
+    environ: Mapping[str, str] | None = None,
+    until: float | None = None,
+) -> None:
     """Take keys and tokens out of the logs that killed runs left in one account's packets and
-    runs: those environ holds (by default ours), and anything shaped like one."""
+    runs: those environ holds (by default ours), and anything shaped like one. until is when to
+    stop, as in redact.clean_files."""
     keys = redact.env_keys(os.environ if environ is None else environ)
-    redact.clean_files(applications, _PACKET_LOGS, keys)
-    redact.clean_files(runs, _FORM_LOGS, keys)
+    redact.clean_files(applications, _PACKET_LOGS, keys, until)
+    redact.clean_files(runs, _FORM_LOGS, keys, until)
 
 
 def run_interactive(argv: list[str], cwd: Path, env: Mapping[str, str] | None = None) -> int:
