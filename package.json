@@ -2,7 +2,7 @@
   "name": "job-pipeline-node",
   "private": true,
   "dependencies": {
-    "@anthropic-ai/sdk": "1.22.0",
+    "@anthropic-ai/sdk": "1.23.0",
     "model-backends": "github:grffn9/model-backends#ae700ad7ce69823e9b5dc23f2d0fbe1ded3f3c40"
   }
 }
