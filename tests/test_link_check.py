@@ -59,9 +59,10 @@ def ai_job(site, path="/jobs/1", title="ML Engineer"):
     return Job("Acme", title, site.url + path, source="llm", job_id="llm:1")
 
 
-def board_job(site, path="/jobs/77", title="ML Engineer"):
-    """A job its board's own listing has, with the board's id for it."""
-    return Job("Acme", title, site.url + path, source="greenhouse", job_id="gh:acme:77")
+def board_job(site, path="/jobs/700077", title="ML Engineer"):
+    """A job its board's own listing has, with the board's id for it. The id is six digits so
+    that it can't also turn up in the test server's random port."""
+    return Job("Acme", title, site.url + path, source="greenhouse", job_id="gh:acme:700077")
 
 
 def test_a_page_that_names_the_job_passes(site):
@@ -71,7 +72,7 @@ def test_a_page_that_names_the_job_passes(site):
 
 @pytest.mark.parametrize("status", [404, 410])
 def test_a_missing_page_fails_even_when_the_board_lists_the_job(site, status):
-    site.pages["/jobs/1"] = site.pages["/jobs/77"] = (status, "gone")
+    site.pages["/jobs/1"] = site.pages["/jobs/700077"] = (status, "gone")
     assert problem(ai_job(site)) == MISSING
     assert problem(board_job(site), listed=True) == MISSING
 
@@ -124,7 +125,7 @@ def test_a_closed_posting_fails(site):
 @pytest.mark.parametrize("status", [403, 429, 503])
 def test_a_page_that_cannot_be_read_fails_only_without_a_board_behind_it(site, status):
     """Workday rate-limits a scan: its own listing, read a moment ago, still vouches."""
-    site.pages["/jobs/1"] = site.pages["/jobs/77"] = (status, "no")
+    site.pages["/jobs/1"] = site.pages["/jobs/700077"] = (status, "no")
     assert problem(ai_job(site)) == UNREADABLE
     assert problem(board_job(site), listed=True) == ""
 
@@ -132,41 +133,41 @@ def test_a_page_that_cannot_be_read_fails_only_without_a_board_behind_it(site, s
 def test_a_robot_check_is_unreadable_not_another_page(site):
     """IBM answers a scan with one (and a 2xx), so the report shouldn't blame the link."""
     check = "<h1>JavaScript is disabled</h1><p>We need to verify that you're not a robot.</p>"
-    site.pages["/jobs/1"] = site.pages["/jobs/77"] = (200, check)
+    site.pages["/jobs/1"] = site.pages["/jobs/700077"] = (200, check)
     assert problem(ai_job(site)) == UNREADABLE
     assert problem(board_job(site), listed=True) == ""
 
 
 def test_a_listed_job_whose_page_needs_javascript_passes(site):
     """CoreWeave's and Amazon's pages name the job only once their scripts run."""
-    site.pages["/jobs/77"] = (200, "<title>Acme</title><div id=root></div>")
+    site.pages["/jobs/700077"] = (200, "<title>Acme</title><div id=root></div>")
     assert problem(board_job(site), listed=True) == ""
 
 
 def test_a_listed_job_whose_link_moves_but_keeps_its_id_passes(site):
-    site.pages["/jobs/77"] = (302, "/en/jobs/77?from=board")
-    site.pages["/en/jobs/77?from=board"] = (200, "<title>Acme</title>")
+    site.pages["/jobs/700077"] = (302, "/en/jobs/700077?from=board")
+    site.pages["/en/jobs/700077?from=board"] = (200, "<title>Acme</title>")
     assert problem(board_job(site), listed=True) == ""
 
 
 def test_a_listed_job_whose_link_falls_back_to_the_openings_page_fails(site):
-    site.pages["/jobs/77"] = (302, "/open-roles?error=true")
+    site.pages["/jobs/700077"] = (302, "/open-roles?error=true")
     site.pages["/open-roles?error=true"] = (200, SEARCH)
     assert problem(board_job(site), listed=True) == OTHER_PAGE
 
 
 def test_a_listed_job_whose_link_moves_to_a_page_naming_it_passes(site):
     """Databricks sends ?gh_jid= links to an address with no id in it."""
-    site.pages["/jobs/77"] = (302, "/careers/ml-engineer")
+    site.pages["/jobs/700077"] = (302, "/careers/ml-engineer")
     site.pages["/careers/ml-engineer"] = (200, POSTING.format("ML Engineer"))
     assert problem(board_job(site), listed=True) == ""
 
 
 def test_an_endless_redirect_is_unreadable(site):
     """JPMorgan's site loops for a client that keeps no cookies."""
-    site.pages["/jobs/77"] = (302, "/jobs/77")
+    site.pages["/jobs/700077"] = (302, "/jobs/700077")
     assert problem(board_job(site), listed=True) == ""
-    assert problem(ai_job(site, "/jobs/77")) == UNREADABLE
+    assert problem(ai_job(site, "/jobs/700077")) == UNREADABLE
 
 
 @pytest.mark.parametrize(
