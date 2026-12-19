@@ -496,13 +496,16 @@ def test_no_key_reaches_the_page_or_the_log_through_the_bridge(web, provider, ca
 # --- failures an earlier version saved with the key in them ---
 
 
+LISTED = "Fidelity"  # a company on the list test_onboarding's answers give, so its row is shown
+
+
 def save_failures(key: str) -> list:
     """A company pull and a commute draft that failed, saved whole; the files they are in."""
     store = onboarding.Onboarding(folder_of(A) / "onboarding")
     book = CompanyBook(store.folder, survey=store)
     failure = {"state": "failed", "jobs": None, "source": None, "message": suspended(key)}
-    book.save_notes("Acme Analytics", "Ask about the team")
-    book.record_scan("Acme Analytics", failure)  # last: the next write would clean it
+    book.save_notes(LISTED, "Ask about the team")
+    book.record_scan(LISTED, failure)  # last: the next write would clean it
     store.save_commute("Worcester, MA", error=suspended(key))
     files = [book.path, store.path]
     for file in files:
@@ -518,13 +521,14 @@ def saved_before(host_ai_env):  # noqa: F811
     return SimpleNamespace(files=files, logs=logs)
 
 
-def shown_to_a(site) -> str:
-    told = []
+def assert_shown_without(site, key: str) -> None:
+    """The Companies and Setup pages each show their failure, with [key] in place of the key."""
     for path in ("/api/companies", "/api/onboarding"):
         status, _, body = ask(site, A, "GET", path)
         assert status == 200, (path, body)
-        told.append(json.dumps(body))
-    return " ".join(told)
+        told = json.dumps(body)
+        assert suspended("[key]") in told, path
+        assert_no_key(told, key)
 
 
 def test_the_server_cleans_saved_failures_and_logs_when_it_starts(saved_before, web):  # noqa: F811
@@ -532,10 +536,10 @@ def test_the_server_cleans_saved_failures_and_logs_when_it_starts(saved_before, 
         text = file.read_text(encoding="utf-8")
         assert "[key]" in text, file
         assert_no_key(text, OLD_KEY)
-    kept = CompanyBook(saved_before.files[0].parent).entry("Acme Analytics")
+    kept = CompanyBook(saved_before.files[0].parent).entry(LISTED)
     assert kept["notes"] == "Ask about the team"
     assert kept["scan"]["state"] == "failed" and kept["scan"]["message"] == suspended("[key]")
-    assert_no_key(shown_to_a(web), OLD_KEY)
+    assert_shown_without(web, OLD_KEY)
 
 
 @pytest.mark.parametrize("key", [OLD_KEY, KEY])
@@ -544,9 +548,7 @@ def test_a_saved_failure_is_shown_without_the_key(web, monkeypatch, key):  # noq
     if key == KEY:
         monkeypatch.setenv("GEMINI_API_KEY", KEY)
     save_failures(key)
-    told = shown_to_a(web)
-    assert suspended("[key]") in told
-    assert_no_key(told, key)
+    assert_shown_without(web, key)
 
 
 def test_files_with_no_key_in_them_are_not_written_again(tmp_path):
