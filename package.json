@@ -3,6 +3,6 @@
   "private": true,
   "dependencies": {
     "@anthropic-ai/sdk": "1.23.0",
-    "model-backends": "github:grffn9/model-backends#ae700ad7ce69823e9b5dc23f2d0fbe1ded3f3c40"
+    "model-backends": "github:grffn9/model-backends#99b160f2edc0c419e9a551f23e6f87cc80fe54b0"
   }
 }
