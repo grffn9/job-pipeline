@@ -25,6 +25,7 @@ from .onboarding import (
     Onboarding,
     OnboardingError,
     SurveyError,
+    _check_cleanable,
     _patiently,
     _write_atomic,
 )
@@ -130,6 +131,7 @@ class CompanyBook:
         """Take AI keys out of the scan messages the file holds (Download my data takes it as it
         is). Writes only when one has a key in it."""
         with self._lock:
+            _check_cleanable(self.path)
             companies = self._read()
             if companies != self._stored():
                 self._write(companies)

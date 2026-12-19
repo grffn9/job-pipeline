@@ -51,9 +51,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `ai_adapters._keyless`, a new key variable goes in `redact.KEY_VARS`, and a new kind of key
   an account may save also needs its shape in `redact._SHAPES`, which is how a key since replaced
   or a plan's sign-in token is known). `job-pipeline ui` cleans what earlier versions and killed
-  runs left in the accounts' folders when it starts (`cli._clean_saved`): an error kept in a file
-  is also read through `redact.saved`, and the clean-up opens files only through
-  `redact.clean_file`, since an agent may have left a link, a pipe or a huge file among its logs.
+  runs left in the accounts' folders and the AI ledgers when it starts (`cli._clean_saved`, all of
+  it within `redact.START_SECONDS`): an error kept in a file is also read through `redact.saved`,
+  a new kind of record that keeps one goes in `cli._RUN_RECORDS`, and the clean-up opens only
+  ordinary files (`redact._open_plain`, `onboarding._check_cleanable`), since an agent may have
+  left a link, a pipe or a huge file where one was.
   `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with

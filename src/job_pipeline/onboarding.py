@@ -20,10 +20,12 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
@@ -1123,6 +1125,16 @@ def _write_atomic(path: Path, data: bytes) -> None:
         raise
 
 
+def _check_cleanable(path: Path) -> None:
+    """OnboardingError if what is at path can't be cleaned of AI keys while the server starts:
+    reading a pipe would keep it waiting for good, a link leads to a file that isn't ours to
+    change, and nothing the app saves is as big as redact.BIGGEST_FILE."""
+    with suppress(FileNotFoundError):
+        found = path.lstat()
+        if not stat.S_ISREG(found.st_mode) or found.st_size > redact.BIGGEST_FILE:
+            raise OnboardingError(f"{path.name} is no ordinary file, or too big")
+
+
 def _checked_upload(name: str, data: bytes, accept, refused: str) -> tuple[str, str]:
     """An upload's name as shown back (its last part only, tidied) and its extension;
     SurveyError for a kind accept doesn't list ("'x' <refused> one of ..."), an empty or too
@@ -1208,6 +1220,7 @@ class Onboarding:
         """Take paths and AI keys out of the failed commute draft the file holds (Download my data
         takes it as it is). Writes only when it has one in it."""
         with self._lock:
+            _check_cleanable(self.path)
             data = self._read()
             if data["commute"] is None:
                 return
