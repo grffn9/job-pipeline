@@ -24,7 +24,7 @@ from pathlib import Path
 
 import yaml
 
-from . import ai_adapters, model_backends
+from . import ai_adapters, model_backends, redact
 from .ai_adapters import LimitError, MissingError
 from .ai_usage import WINDOWS, Ledger, Limit, when
 from .llm import OWN_KEY_VARS, Chain, LLMError, _find_gemini, extract_json
@@ -387,7 +387,10 @@ class Router:
         for key in sorted(keys):
             if pause := self.ledger.paused(key):
                 what = "web search paused" if key.endswith(WEB_PAUSE) else "paused"
-                reason = pause.get("reason", "a limit")
+                # an earlier version may have stored a provider's words with the key in them
+                reason = redact.keys(
+                    str(pause.get("reason", "a limit")), ai_adapters.keys_in_use(b)
+                )
                 return f"{what} until {when(pause['until'])} ({reason})"
         for cap in self.limits.get(b.account, ()):
             spent = self.ledger.spent(b.account, cap.seconds)

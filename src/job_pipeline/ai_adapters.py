@@ -4,12 +4,13 @@ Every adapter takes the prompt and whether to search the web, and returns the mo
 a Reply, which also says how many tokens (and web searches) the call used, for the budgets. A
 failure is an LLMError; a rate or usage limit is a LimitError, so the router pauses that account
 and moves on without counting it. Keys are read from the environment at call time and never put
-in an error message.
+in an error message, even when the provider's own words quote one (_keyless).
 """
 
 from __future__ import annotations
 
 import contextvars
+import functools
 import json
 import os
 import time
@@ -20,7 +21,7 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
 
-from . import http, model_backends  # noqa: F401  (verifies TLS with the OS trust store)
+from . import http, model_backends, redact  # noqa: F401  (verifies TLS with the OS trust store)
 from .llm import Backend, LLMError
 
 # Set by router.Router.run around each call: where model-backends keeps its usage ledger
@@ -106,6 +107,39 @@ def api_key(env: str, given: str = "") -> str:
     if not key:
         raise MissingError(f"{env or 'an API key'} is not set")
     return key
+
+
+def keys_in_use(spec) -> list[str | None]:
+    """Every key and token a call on spec may carry: its own, its account's and this process's."""
+    user = RUN_USER.get() or {}
+    return [
+        spec.key,
+        os.environ.get(spec.api_key_env) if spec.api_key_env else None,
+        *redact.env_keys(spec.login),
+        *(user.get("keys") or {}).values(),
+        user.get("copilotToken"),
+        *redact.env_keys(os.environ),
+    ]
+
+
+def _keyless(run):
+    """run (an adapter) with the keys it used taken out of what it raises or answers: a
+    provider or CLI may quote one, and a CLI may print its complaint as its answer."""
+
+    @functools.wraps(run)
+    def keyless(spec, *args, **kwargs):
+        try:
+            out = run(spec, *args, **kwargs)
+        except LLMError as e:
+            e.args = (redact.keys(str(e), keys_in_use(spec)),)
+            raise
+        if not isinstance(out, str) or (clean := redact.keys(out, keys_in_use(spec))) == out:
+            return out
+        if not isinstance(out, Reply):
+            return clean
+        return Reply.of(clean, out.input_tokens, out.output_tokens, out.searches, out.usd)
+
+    return keyless
 
 
 def _mb_run(
@@ -200,6 +234,7 @@ def _mb_web(provider: str, spec, prompt: str, key: str, **extra) -> Reply:
 # ---------------------------------------------------------------- CLI
 
 
+@_keyless
 def run_cli(spec, prompt: str, web: bool) -> str:
     """The CLI backends job-pipeline always had, in their no-tools (or web-only) modes. Claude
     Code and Copilot run through model-backends when it is here; a web task, which its CLI
@@ -219,6 +254,7 @@ def run_cli(spec, prompt: str, web: bool) -> str:
 # ---------------------------------------------------------------- Claude API
 
 
+@_keyless
 def run_anthropic(spec, prompt: str, web: bool) -> str:
     """One Messages API call, streamed, with the server-side web search tool when web is set.
     A paused turn (the search loop hit its limit) is resumed; a refusal is an error, so the
@@ -271,11 +307,10 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
     except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
         raise LLMError(f"{spec.api_key_env} was refused (HTTP {e.status_code})") from None
     except anthropic.APIStatusError as e:
-        if "credit balance" in e.message.lower():  # out of prepaid credit: a limit, not a bug
-            raise LimitError(
-                f"the Claude API account is out of credit: {e.message[:200]}"
-            ) from None
-        raise LLMError(f"{spec.model} failed (HTTP {e.status_code}): {e.message[:300]}") from None
+        said = redact.keys(e.message, [key])
+        if "credit balance" in said.lower():  # out of prepaid credit: a limit, not a bug
+            raise LimitError(f"the Claude API account is out of credit: {said[:200]}") from None
+        raise LLMError(f"{spec.model} failed (HTTP {e.status_code}): {said[:300]}") from None
     except anthropic.APIConnectionError as e:
         raise LLMError(f"couldn't reach the Claude API: {type(e).__name__}") from None
     if message.stop_reason == "refusal":
@@ -311,7 +346,8 @@ def _post(url: str, body: dict, headers: dict, what: str, timeout: float = TIMEO
             detail = json.loads(detail).get("error", {}).get("message") or detail
         except (ValueError, AttributeError):
             pass
-        detail = " ".join(str(detail).split())[:300]
+        sent = [value.removeprefix("Bearer ") for value in headers.values()]  # the key
+        detail = redact.keys(" ".join(str(detail).split()), sent)[:300]
         if e.code in (402, 429):  # 402: an OpenRouter account out of credit
             wait = retry_after(e.headers.get("Retry-After") if e.headers else None)
             raise LimitError(
@@ -326,6 +362,7 @@ def _post(url: str, body: dict, headers: dict, what: str, timeout: float = TIMEO
         raise LLMError(f"{what} replied with something other than JSON") from None
 
 
+@_keyless
 def run_openai(spec, prompt: str, web: bool) -> str:
     """Chat completions on OpenAI or any host that speaks its API, with the backend's extra
     body (OpenRouter's provider settings). Web search only on a backend marked web, through
@@ -366,6 +403,7 @@ def run_openai(spec, prompt: str, web: bool) -> str:
     )
 
 
+@_keyless
 def run_gemini(spec, prompt: str, web: bool) -> str:
     """generateContent on the Gemini API, grounded in Google Search when web is set."""
     key = api_key(spec.api_key_env, spec.key)
@@ -405,6 +443,7 @@ def run_gemini(spec, prompt: str, web: bool) -> str:
 # ---------------------------------------------------------------- decision models
 
 
+@_keyless
 def run_decision(spec, state: dict, questions: dict) -> dict:
     """Ask a decision model on OpenRouter's Decisions API typed questions about a task; it
     answers each with a choice and its confidence instead of writing text."""

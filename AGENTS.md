@@ -46,7 +46,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   (`JobDB.restore_jobs`, the ui's Undo and Removed jobs list via `/api/jobs/restore` and
   `/api/jobs/removed`, puts them back), and
   a scan never replaces anything on a `db.started` job), `redact.py` cuts server paths out of error
-  text the ui shows (the full error goes to the log), `scan.py` per-company pipeline, `db.py`
+  text the ui shows (the full error goes to the log) and takes AI keys out of every AI error where
+  it arrives (`redact.keys`, before any shortening; each adapter is wrapped in
+  `ai_adapters._keyless`, and a new key variable goes in `redact.KEY_VARS`), `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps

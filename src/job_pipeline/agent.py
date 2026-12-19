@@ -11,10 +11,11 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import redact
 from .llm import (
     API_KEY_VARS,
     OPENROUTER_ANTHROPIC_URL,
@@ -409,8 +410,10 @@ def run_headless(
     Every stream is a file, never a pipe: a grandchild the agent leaves running (a stuck
     converter, say) would keep a pipe open and block us forever. The agent gets its own
     process group/session so a timeout or Ctrl+C (or, on POSIX, a hangup or SIGTERM) can kill
-    everything it started.
+    everything it started. The key or token it signed in with is taken out of its output and
+    those files, since a run that fails shows its last line on the page.
     """
+    env = child_env() if env is None else dict(env)
     log_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = log_dir / "prompt.md"
     out_path, err_path = log_dir / "agent.out.log", log_dir / "agent.err.log"
@@ -419,7 +422,7 @@ def run_headless(
         proc = subprocess.Popen(
             launch_command(argv),
             cwd=cwd,
-            env=child_env() if env is None else dict(env),
+            env=env,
             stdin=stdin,
             stdout=out,
             stderr=err,
@@ -433,7 +436,9 @@ def run_headless(
             raise
         if timed_out:
             _kill_tree(proc)
-    return RunResult(proc.returncode, timed_out, _read(out_path), _read(err_path))
+    keys = redact.env_keys(env)
+    out_text, err_text = (_read_without(keys, path) for path in (out_path, err_path))
+    return RunResult(proc.returncode, timed_out, out_text, err_text)
 
 
 def _wait(proc: subprocess.Popen, timeout: float | None) -> bool:
@@ -570,6 +575,16 @@ def _descendants(pid: int, table: str) -> list[int]:
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _read_without(keys: list[str], path: Path) -> str:
+    """A log's text without the keys, which then leave the file too."""
+    text = _read(path)
+    clean = redact.keys(text, keys)
+    if clean != text:
+        with suppress(OSError):  # something the agent left running may hold it open
+            path.write_text(clean, encoding="utf-8", newline="")
+    return clean
 
 
 def run_interactive(argv: list[str], cwd: Path, env: Mapping[str, str] | None = None) -> int:

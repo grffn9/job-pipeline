@@ -83,6 +83,11 @@ function failure(kind, error, retryAfterMs) {
   };
 }
 
+/** A provider's words, cut short, without the key: some quote it, and a cut would leave half. */
+function quoted(text, key) {
+  return (key ? String(text).replaceAll(key, "[key]") : String(text)).slice(0, 300);
+}
+
 /** A Retry-After header (seconds or a date) in milliseconds, or undefined. */
 function retryAfterMs(value) {
   if (!value) return undefined;
@@ -123,7 +128,7 @@ async function webAnthropic(req) {
     }
   } catch (error) {
     const status = error?.status;
-    const detail = String(error?.message ?? error).slice(0, 300);
+    const detail = quoted(error?.message ?? error, req.key);
     if (status === 429) {
       return failure(
         "rate_limit",
@@ -176,7 +181,7 @@ async function webGemini(req) {
     return failure("unavailable", `couldn't reach ${what}: ${error?.name ?? "error"}`);
   }
   if (!response.ok) {
-    const detail = String(reply?.error?.message ?? "").replace(/\s+/g, " ").slice(0, 300);
+    const detail = quoted(String(reply?.error?.message ?? "").replace(/\s+/g, " "), req.key);
     const wait = retryAfterMs(response.headers.get("retry-after"));
     if (response.status === 402 || response.status === 429) {
       return failure(
