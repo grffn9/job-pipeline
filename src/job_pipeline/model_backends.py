@@ -135,7 +135,8 @@ def call(
     found = entry()
     if found is None:
         raise ModelBackendsError("unavailable", "model-backends is not installed")
-    run_env = service_tokens.without(os.environ if env is None else env)
+    given = os.environ if env is None else env
+    run_env = service_tokens.without(given)
     run_env[ENTRY_VAR] = found
     body = json.dumps({"action": action, **payload})
     try:
@@ -154,7 +155,7 @@ def call(
     except OSError as e:
         raise ModelBackendsError("unavailable", f"could not run model-backends: {e}") from None
     if done.returncode != 0 and not done.stdout.strip():
-        said = redact.keys((done.stderr or "").strip(), _keys(payload, run_env))
+        said = redact.keys((done.stderr or "").strip(), _keys(payload, given))
         detail = said[:300] or f"exit {done.returncode}"
         raise ModelBackendsError("unavailable", f"model-backends {action} failed: {detail}")
     try:
@@ -171,7 +172,7 @@ def call(
         said = str(data.get("error") or f"model-backends {action} failed")
         raise ModelBackendsError(
             str(data.get("kind") or "unavailable"),
-            redact.keys(said, _keys(payload, run_env)),
+            redact.keys(said, _keys(payload, given)),
             retry_after=retry_s,
         )
     return data

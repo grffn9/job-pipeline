@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import dataclasses
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -1923,7 +1924,11 @@ def _ui_workspace(
             environ |= dict.fromkeys((*accounts.SERVER_AI_VARS, *accounts.GITHUB_TOKEN_VARS), "")
             if run_args and run_args[0] == "scan":
                 run_args = _with_flag(run_args, "--llm", "none")
-        return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+        try:
+            return ui.launch(run_args, log, cwd=Path.cwd(), environ=environ)
+        finally:  # a run that was killed couldn't clean up after its agent
+            if run_args[:1] != ["scan"]:  # which may end while a build is writing its logs
+                agent.clean_logs(paths.applications, paths.runs, os.environ | environ)
 
     def own_ai() -> router.Router | None:
         """The AI the account connected itself, from its encrypted credentials in its own
@@ -2164,6 +2169,39 @@ def _profiles_line(access: bool) -> str:
     return "AI profiles: off (only Cloudflare Access sign-in verifies whose email it is)"
 
 
+# What the page's runs wrote in an account's runs folder, whose errors an earlier version kept
+# whole: each run's output, its progress and a scan's summary.
+_RUN_RECORDS = ("*/ui/*.log", f"*/ui/*/{progress.STATUS}", "*/ui/*.summary.json")
+
+
+def _clean_saved(profiles: Path) -> None:
+    """Take AI keys out of what each account's folder still holds from before: failures and run
+    records saved by a version that kept a provider's words whole, and the logs of runs that were
+    killed. For when the server starts, with no run going. Nothing in one account's folder keeps
+    the others from being cleaned, or the server from starting."""
+
+    def book(folder: Path) -> CompanyBook:
+        survey = onboarding.Onboarding(folder / "onboarding")
+        return CompanyBook(survey.folder, survey=survey)
+
+    steps = (
+        lambda folder: onboarding.Onboarding(folder / "onboarding").clean_saved(),
+        lambda folder: book(folder).clean_saved(),
+        lambda folder: agent.clean_logs(folder / "applications", folder / "runs"),
+        lambda folder: redact.clean_files(
+            folder / "runs", _RUN_RECORDS, redact.env_keys(os.environ)
+        ),
+    )
+    for folder in sorted(p for p in profiles.iterdir() if p.is_dir()) if profiles.is_dir() else ():
+        for clean in steps:
+            try:
+                clean(folder)
+            except Exception as e:  # noqa: BLE001 - a damaged file can raise anything
+                logging.getLogger(__name__).warning(
+                    "couldn't clean %s: %s", folder.name, type(e).__name__
+                )
+
+
 def cmd_ui(args) -> int:
     """Serve the page with the job table and an Apply button per job, each signed-in account
     on its own files."""
@@ -2185,6 +2223,7 @@ def cmd_ui(args) -> int:
     except (accounts.CredentialError, ValueError) as e:
         _print(f"error: {e}")
         return 2
+    _clean_saved(profiles)
     # The survey's answers are the person's own, not scraped text. Drafting companies and
     # commute tiers and finding job boards may browse; job titles and their variants need no
     # web. Each goes to

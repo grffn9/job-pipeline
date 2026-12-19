@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from . import boards
+from . import boards, redact
 from .companies import (
     _check_derived_name,
     _check_entry,
@@ -56,6 +56,14 @@ def _stored_entry(entry: Mapping) -> dict:
     return out
 
 
+def _without_keys(entry: dict) -> dict:
+    """A stored entry whose scan message names no AI key, as one saved by an earlier version may."""
+    scan = entry["scan"]
+    if not scan or not isinstance(scan.get("message"), str):
+        return entry
+    return entry | {"scan": scan | {"message": redact.saved(scan["message"])}}
+
+
 def _clean_name(name: object) -> str:
     return " ".join(str(name or "").split())
 
@@ -87,6 +95,9 @@ class CompanyBook:
         return self.folder / BOOK_FILE
 
     def _read(self) -> dict[str, dict]:
+        return {k: _without_keys(v) for k, v in self._stored().items()}
+
+    def _stored(self) -> dict[str, dict]:
         if not self.path.exists():
             return {}
         try:
@@ -114,6 +125,14 @@ class CompanyBook:
             entry = companies.setdefault(norm(name), _blank())
             change(entry)
             self._write(companies)
+
+    def clean_saved(self) -> None:
+        """Take AI keys out of the scan messages the file holds (Download my data takes it as it
+        is). Writes only when one has a key in it."""
+        with self._lock:
+            companies = self._read()
+            if companies != self._stored():
+                self._write(companies)
 
     def entries(self) -> dict[str, dict]:
         """Every company's {"notes", "scan"}, by its matching key (db.norm of its name)."""

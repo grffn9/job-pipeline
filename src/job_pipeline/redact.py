@@ -7,25 +7,68 @@ The full error goes to the server log instead.
 
 keys() puts [key] where a text names an AI key or token: providers quote them, as Google does
 for a suspended key. It belongs where the text arrives, before anything shortens it (half a key
-no longer matches), so the page, the log and the ledgers are all given the clean text.
+no longer matches), so the page, the log and the ledgers are all given the clean text. A key
+nobody handed it, such as one replaced since the text was saved or a plan's sign-in token, is
+known by its shape. clean_files() does the same to files already written.
 """
 
 from __future__ import annotations
 
+import io
 import json
+import logging
+import os
 import re
+import stat
+import time
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
+from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote
 
-# The variables that hold an AI key or sign-in token, for this process or a CLI it starts.
+from . import service_tokens
+
+# The variables that hold an AI key or sign-in token, for this process or a CLI it starts, and
+# this app's own secrets.
 KEY_VARS = (
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
     "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
+    *service_tokens.APP_SECRET_VARS,
 )  # fmt: skip
-# Anything shorter is a stand-in for a local server that needs no key, such as "ollama": a word
-# that useful messages hold.
-SHORTEST_KEY = 8
+# Anything shorter is a stand-in for a local server that needs no key, such as "ollama" or
+# "lm-studio": a word that useful messages and answers hold. Every key accounts.py accepts is
+# longer.
+SHORTEST_KEY = 16
+# Where a key may begin: not inside a word ("task-or-..."), unless what comes before it only
+# looks like one: the end of an escape in a URL, JSON or Python's quoting, or of a terminal's
+# colour code.
+_START = (
+    r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\[nrtbf])|(?<=\\u[0-9A-Fa-f]{4})"
+    r"|(?<=\\x[0-9A-Fa-f]{2})|(?<=[0-9;\[][mK]))"
+)
+# The keys accounts.py accepts and Claude Code's sign-in tokens (sk-ant-oat, sk-ant-ort). Links
+# hold "sk-" too, for Slovakia or Saskatchewan, so an sk- key of no known kind is one long run of
+# letters and digits, and a kind that is also a word ("sk-admin-assistant-...") has such a run in
+# it. What a lookahead looks for is only looked for so far, or a long run of "sk-sk-..." would
+# take minutes.
+_SHAPES = re.compile(
+    r"sk-ant-[A-Za-z0-9_-]{20,}"
+    r"|AIza[A-Za-z0-9_-]{30,}"
+    rf"|{_START}(?:"
+    r"sk-(?:or-v[0-9]+|proj|svcacct)-[A-Za-z0-9_-]{20,}"
+    r"|sk-(?:or|admin)-(?=[A-Za-z0-9_-]{0,99}[A-Za-z0-9]{16})[A-Za-z0-9_-]{20,}"
+    r"|sk-[A-Za-z0-9]{40,}"
+    r"|gh[opusr]_[A-Za-z0-9]{36}(?![A-Za-z0-9_])"
+    r"|(?:gh[opusr]_|github_pat_)(?=[A-Za-z_]{0,99}[0-9])[A-Za-z0-9_]{20,}"
+    r")"
+)
+
+# The most clean_files does, so nothing an agent leaves behind can hold the server up: bytes of
+# one file it reads, and seconds it goes on starting new ones.
+BIGGEST_FILE = 20_000_000
+CLEAN_SECONDS = 10.0
 
 _SEP = r"[\\/]+"  # an OSError's text quotes its file, so each backslash may come doubled
 # A folder's name may hold spaces on Windows ("C:\Users\Ada Lovelace\..."), since it ends at a
@@ -52,7 +95,8 @@ def env_keys(environ: Mapping[str, str]) -> list[str]:
 
 
 def keys(text: str, secrets: Iterable[str | None]) -> str:
-    """text with [key] in place of each secret, also where one is written as in a URL or JSON."""
+    """text with [key] in place of each secret, also where one is written as in a URL or JSON,
+    and of anything else with the shape of an AI key."""
     forms = set()
     for secret in secrets:
         key = (secret or "").strip()
@@ -60,7 +104,77 @@ def keys(text: str, secrets: Iterable[str | None]) -> str:
             forms |= {key, quote(key, safe="", errors="replace"), json.dumps(key)[1:-1]}
     for form in sorted(forms, key=len, reverse=True):  # one that holds another goes whole
         text = text.replace(form, "[key]")
-    return text
+    return _SHAPES.sub("[key]", text)
+
+
+def saved(text: str) -> str:
+    """An error kept in a file, which an earlier version may have saved with a key in it: without
+    this server's keys and anything shaped like one."""
+    return keys(text, env_keys(os.environ))
+
+
+def _open_plain(path: Path, flags: int) -> BinaryIO | None:
+    """path opened, or None for anything but an ordinary file. An agent may have put something
+    else where its log was: a link leads to a file that isn't ours to change, and a pipe would
+    keep us waiting for good. The file is looked at again once open, as it may be swapped for
+    one of those in between."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        return None
+    for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_BINARY"):  # each where it exists
+        flags |= getattr(os, flag, 0)
+    fd = os.open(path, flags)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb" if flags & os.O_WRONLY == 0 else "wb")
+
+
+def clean_file(path: Path, secrets: Iterable[str | None], most: int | None = None) -> str | None:
+    """A text file's text without the keys, which then leave the file too; None, and the file
+    left alone, if it isn't an ordinary file or holds more than most bytes. OSError if it can't
+    be read. One that can't be written keeps its keys."""
+    file = _open_plain(path, os.O_RDONLY)
+    if file is None:
+        return None
+    with file:
+        data = file.read() if most is None else file.read(most + 1)
+    if most is not None and len(data) > most:
+        return None
+    text = data.decode("utf-8", errors="replace")
+    clean = keys(text, secrets)
+    if clean != text:
+        with suppress(OSError):  # something the agent left running may hold it open
+            file = _open_plain(path, os.O_WRONLY)
+            if file is not None:
+                with file:
+                    file.truncate(0)
+                    file.write(clean.encode("utf-8"))
+    return io.StringIO(clean, newline=None).read()  # with the line ends read_text gives
+
+
+def clean_files(root: Path, patterns: Iterable[str], secrets: Iterable[str | None]) -> None:
+    """Take keys out of the files under root that match the glob patterns. It never fails for
+    what a file is or holds: one that can't be cleaned, or that is reached through a link, is
+    skipped and counted in the log. It stops after CLEAN_SECONDS."""
+    root, secrets = Path(root), list(secrets)
+    until, skipped = time.monotonic() + CLEAN_SECONDS, 0
+    for path in (p for pattern in patterns for p in root.glob(pattern)):
+        if time.monotonic() > until:
+            logging.getLogger(__name__).warning(
+                "stopped cleaning %s after %d seconds: some files in it may still name an AI key",
+                root, CLEAN_SECONDS,
+            )  # fmt: skip
+            break
+        try:
+            ours = path.resolve() == root.resolve() / path.relative_to(root)
+            skipped += not ours or clean_file(path, secrets, BIGGEST_FILE) is None
+        except Exception:  # noqa: BLE001 - whatever it is, the server goes on
+            skipped += 1
+    if skipped:
+        logging.getLogger(__name__).warning(
+            "didn't clean %d file(s) in %s: links, pipes, or too big or damaged to read",
+            skipped, root,
+        )  # fmt: skip
 
 
 def paths(text: str) -> str:
