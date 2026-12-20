@@ -25,6 +25,7 @@ from job_pipeline import (
     cli,
     discovery,
     edits,
+    link_check,
     llm,
     onboarding,
     pages,
@@ -1698,6 +1699,8 @@ JOB_ROUTES = [
     ("POST", "/api/jobs/restore", {"ids": [1]}),
     ("POST", "/api/jobs/toggle", {"id": 1}),
     ("GET", "/api/jobs/removed", None),
+    ("GET", "/api/jobs/links", None),
+    ("POST", "/api/jobs/links", {}),
     ("POST", "/api/jobs/unmark", {"id": 1, "fields": ["pay"]}),
     ("POST", "/api/columns", {"order": ["company"], "hidden": []}),
     ("GET", "/api/discover", None),
@@ -7758,6 +7761,105 @@ def test_the_removed_jobs_list_leaves_out_unticked_companies_like_the_table(site
     post(site, "/api/companies/select", {"name": "Zeta", "selected": False})
     assert [j["id"] for j in call(site, "GET", "/api/jobs/removed")[2]["jobs"]] == [site.ids.ml]
     assert call(site, "GET", "/api/jobs")[2]["removed"] == 1
+
+
+@pytest.fixture
+def dead_links(site, monkeypatch):
+    """Fake links: the ML Engineer's leads nowhere and Zeta's first one can't be read; every
+    link checked is recorded in .asked."""
+    asked = []
+    reasons = {
+        "https://example.com/ML-Engineer": link_check.MISSING,
+        "https://example.com/Forward-Deployed-Engineer": link_check.UNREADABLE,
+    }
+
+    def problem(job, *, listed=False):
+        asked.append(job.url)
+        return reasons.get(job.url, "")
+
+    monkeypatch.setattr(link_check, "problem", problem)
+    monkeypatch.setattr(link_check.time, "sleep", lambda s: None)  # every link is on one host
+    site.asked = asked
+    return site
+
+
+def check_links(site) -> dict:
+    status, _, data = post(site, "/api/jobs/links", {})
+    assert status == 202, data
+    assert site.ws.links.wait_idle(10)
+    status, _, data = call(site, "GET", "/api/jobs/links")
+    assert status == 200
+    return data
+
+
+def test_checking_links_lists_dead_ones_apart_from_unchecked_and_removes_nothing(dead_links):
+    site = dead_links
+    assert call(site, "GET", "/api/jobs/links")[2] == {"state": "idle"}
+    data = check_links(site)
+    assert (data["state"], data["total"], data["checked"], data["error"]) == ("done", 3, 3, "")
+    jobs = {j["id"]: j for j in data["jobs"]}
+    assert set(jobs) == {site.ids.ml, site.ids.fde}
+    assert jobs[site.ids.ml]["problem"] == link_check.MISSING and jobs[site.ids.ml]["dead"]
+    assert jobs[site.ids.fde]["problem"] == link_check.UNREADABLE
+    assert jobs[site.ids.fde]["dead"] is False
+    assert jobs[site.ids.ml]["title"] == "ML Engineer" and jobs[site.ids.ml]["company"] == "Acme"
+    # the jobs started on (ready, applied) are never checked
+    assert sorted(site.asked) == sorted(
+        f"https://example.com/{t}"
+        for t in ("ML-Engineer", "Forward-Deployed-Engineer", "Forward-Deployed-Engineer-II")
+    )
+    with JobDB(site.db_path) as db:
+        assert db.list(removed=True) == []
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_a_job_removed_from_the_list_leaves_it_and_its_undo_brings_it_back(dead_links):
+    site = dead_links
+    check_links(site)
+    post(site, "/api/jobs/remove", {"id": site.ids.ml})
+    assert [j["id"] for j in call(site, "GET", "/api/jobs/links")[2]["jobs"]] == [site.ids.fde]
+    post(site, "/api/jobs/restore", {"ids": [site.ids.ml]})
+    listed = {j["id"] for j in call(site, "GET", "/api/jobs/links")[2]["jobs"]}
+    assert listed == {site.ids.ml, site.ids.fde}
+
+
+def test_a_job_started_on_since_the_check_leaves_its_list(dead_links):
+    site = dead_links
+    check_links(site)
+    post(site, "/api/update", {"id": site.ids.ml, "status": "applied"})
+    assert [j["id"] for j in call(site, "GET", "/api/jobs/links")[2]["jobs"]] == [site.ids.fde]
+
+
+def test_checking_links_leaves_out_unticked_companies_like_the_table(dead_links):
+    site = dead_links
+    list_companies(site)
+    post(site, "/api/companies/select", {"name": "Zeta", "selected": False})
+    data = check_links(site)
+    assert data["total"] == 1 and [j["id"] for j in data["jobs"]] == [site.ids.ml]
+    assert site.asked == ["https://example.com/ML-Engineer"]
+
+
+def test_a_check_that_fails_says_why_without_server_paths(site, monkeypatch):
+    def broken(job, *, listed=False):
+        raise OSError(f"can't open {site.tmp_path / 'secret.db'}")
+
+    monkeypatch.setattr(link_check, "problem", broken)
+    monkeypatch.setattr(link_check.time, "sleep", lambda s: None)
+    data = check_links(site)
+    assert data["state"] == "failed" and "can't open" in data["error"]
+    assert server_paths(data, site.tmp_path) == []
+
+
+@pytest.mark.parametrize("body", [{"ids": [1]}, [1], "now"])
+def test_checking_links_takes_an_empty_request(site, body):
+    status, _, data = post(site, "/api/jobs/links", body)
+    assert status == 400 and data == {"error": "send {}"}
+
+
+def test_checking_links_without_a_database_creates_nothing(new_site):
+    data = check_links(new_site)
+    assert (data["state"], data["total"], data["jobs"]) == ("done", 0, [])
+    assert not new_site.missing.exists()
 
 
 def test_restoring_puts_removed_jobs_back_on_the_table(site):
