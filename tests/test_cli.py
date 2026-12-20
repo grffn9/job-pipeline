@@ -1319,6 +1319,90 @@ def test_revise_says_why_it_failed(revising, capsys):
     assert run_revise(revising, "999", "resume", "--request", "Shorter") == 1
 
 
+@pytest.fixture
+def own_key_capped(applying, monkeypatch):
+    """applying's runs on an account's own Anthropic key with a $10 monthly cap, keeping their
+    spend in a ledger of their own (its path; ledger(): the ledger)."""
+    from job_pipeline import ai_usage, llm
+
+    path = applying.tmp / "own" / "ai-usage.jsonl"
+    env = {
+        llm.OWN_KEY_VAR: "1",
+        "ANTHROPIC_API_KEY": "sk-ant-test-key",
+        llm.OWN_AGENT_VAR: "anthropic",
+        llm.OWN_CAP_VAR: "10",
+        cli.AI_LEDGER_VAR: str(path),
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    applying.ledger = lambda: ai_usage.Ledger(path)
+    return applying
+
+
+def test_apply_on_an_own_key_over_its_cap_starts_no_job(own_key_capped, capsys):
+    from job_pipeline import progress
+
+    own_key_capped.ledger().spend("claude-api", "claude-code-agent", 10.25)
+    folder = own_key_capped.tmp / "run1"
+    assert run_apply(own_key_capped, "1", "2", "--progress", str(folder)) == 1
+    assert own_key_capped.built == []
+    out = capsys.readouterr().out
+    assert "$10 monthly spending cap" in out and "frees up at" in out
+    results = progress.read(folder)["results"]
+    assert {k: v["state"] for k, v in results.items()} == {"1": "failed", "2": "failed"}
+    assert "$10.25 spent" in results["1"]["message"]
+
+
+def test_apply_that_crosses_its_cap_finishes_that_job_and_starts_no_more(
+    own_key_capped, monkeypatch, capsys
+):
+    from job_pipeline import apply
+
+    def build_spending(db, row, entry, **kw):
+        own_key_capped.built.append(row["id"])
+        kw["runner"].spend.record(7.5)  # what its agent runs reported they cost
+        return apply.Outcome(row["id"], "built", apply.packet_for(row))
+
+    monkeypatch.setattr(apply, "build", build_spending)
+    own_key_capped.ledger().spend("claude-api", "claude-sonnet", 2.5)  # the router's calls
+    with JobDB(own_key_capped.db) as db:
+        ids = sorted(r["id"] for r in db.list())
+    assert len(ids) == 2
+    assert run_apply(own_key_capped, *map(str, ids)) == 1
+    assert own_key_capped.built == ids[:1]  # $2.50 + $7.50: it finishes, the next can't start
+    assert own_key_capped.ledger().spent("claude-api", 3600) == 10
+    out = capsys.readouterr().out
+    assert "Done: 1 built, 1 failed" in out and "$10.00 spent" in out
+
+
+def test_apply_on_a_plan_or_the_servers_ai_keeps_no_agent_spend(applying, monkeypatch):
+    from job_pipeline import llm
+
+    monkeypatch.setenv(llm.OWN_KEY_VAR, "1")
+    monkeypatch.setenv(llm.OWN_AGENT_VAR, "claude")  # its Claude plan: no per-call price
+    assert run_apply(applying, "1") == 0
+    assert applying.built[0].runner.spend is None
+    monkeypatch.delenv(llm.OWN_KEY_VAR)
+    assert run_apply(applying, "2") == 0
+    assert applying.built[1].runner.spend is None
+
+
+def test_revise_on_an_own_key_over_its_cap_doesnt_start(own_key_capped, monkeypatch, capsys):
+    from job_pipeline import apply, progress
+
+    revised = []
+    monkeypatch.setattr(apply, "revise", lambda *a, **kw: revised.append(a))
+    monkeypatch.setattr(apply, "add", lambda *a, **kw: revised.append(a))
+    own_key_capped.ledger().spend("claude-api", "claude-sonnet", 11)  # the router's calls count
+    folder = own_key_capped.tmp / "run2"
+    argv = ["1", "letter", "--request", "Warmer", "--progress", str(folder)]
+    assert run_revise(own_key_capped, *argv) == 1
+    assert run_revise(own_key_capped, "1", "resume", "--add") == 1
+    assert revised == []
+    assert "$10 monthly spending cap" in capsys.readouterr().out
+    assert progress.read(folder)["results"]["1"]["state"] == "failed"
+
+
 def test_a_revision_request_that_looks_like_a_flag_is_still_the_request(revising):
     assert run_revise(revising, "1", "resume", "--request=--db other.db, and shorter") == 0
     assert revising.revised[0].request == "--db other.db, and shorter"

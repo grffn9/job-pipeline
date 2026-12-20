@@ -1165,6 +1165,21 @@ def test_the_daily_cap_is_per_account_and_starts_again_the_next_day(tmp_path):
     assert again.wait_idle(10)
 
 
+def test_no_apply_or_revise_run_starts_while_the_own_key_is_over_its_cap(tmp_path):
+    over = {"why": "your AI key has reached its $10 monthly spending cap"}
+    launch = FakeLaunch()
+    runs = ui.Runs(launch, tmp_path, over_cap=lambda: over["why"])
+    for what in ("apply", "revise"):
+        with pytest.raises(ui.OverLimit, match=r"^Your AI key has reached its \$10 monthly"):
+            runs.submit([1], [what, "1"], what=what)
+    runs.submit([1], ["read-form", "1"], what="form")  # a form read isn't capped here
+    assert runs.wait_idle(10)
+    over["why"] = ""
+    runs.submit([2], ["apply", "2"])
+    assert runs.wait_idle(10)
+    assert [c[0] for c in launch.calls] == ["read-form", "apply"]
+
+
 def test_launch_runs_job_pipeline_as_its_own_process_into_the_log(tmp_path):
     log = tmp_path / "run.log"
     assert ui.launch(["--help"], log, cwd=tmp_path) == 0
@@ -3147,6 +3162,19 @@ def test_the_review_asks_the_ai_to_revise_one_piece(site):
         "--llm",
         "claude",
     ]  # fmt: skip  (--request=: a request starting with "-" is still the request)
+
+
+def test_a_revision_or_added_piece_over_the_cap_is_refused_with_why(site):
+    packet(site, letter=False)
+    site.ws.runs.over_cap = lambda: "your AI key has reached its $10 monthly spending cap"
+    body = {"id": site.ids.ready, "piece": "resume", "request": "Shorter"}
+    status, _, data = post(site, "/api/review/revise", body)
+    assert status == 429 and "$10 monthly spending cap" in data["error"]
+    body = {"id": site.ids.ready, "piece": "letter", "details": ""}
+    assert post(site, "/api/review/add", body)[0] == 429
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml]})
+    assert status == 429 and "$10 monthly spending cap" in data["error"]
+    assert site.launch.calls == []
 
 
 @pytest.mark.parametrize(

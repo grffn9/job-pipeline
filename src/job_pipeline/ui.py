@@ -654,7 +654,8 @@ class Conflict(Exception):
 
 
 class OverLimit(Exception):
-    """An apply run that would take the account past its packets for the day."""
+    """An apply run that would take the account past its packets for the day, or an apply or
+    revise run while its own AI key is over its spending cap (Runs over_cap)."""
 
 
 class NotWaiting(Exception):
@@ -903,7 +904,9 @@ class Runs:
     minutes and its own agent session. With slots, a run also
     waits, queued, for one of the server's slots, and gives it back while it waits for the
     person's answers (_Lent); with usage, each run's start and end are recorded and its daily
-    cap on packets is kept.
+    cap on packets is kept; with over_cap, no apply or revise run is queued while it says why
+    the account's own key may spend no more (agent_spend.AgentSpend.blocked), the check the
+    run itself makes before each job.
 
     Each run reports what it is doing to a folder of its own beside its log (`--progress`,
     progress.py), which its view shows: the job and step it is on, each job's result, and the
@@ -917,11 +920,13 @@ class Runs:
         usage: Usage | None = None,
         poll: float = 0.5,
         beat: float = progress.BEAT_EVERY,
+        over_cap: Callable[[], str] | None = None,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self.slots = slots
         self.usage = usage
+        self.over_cap = over_cap
         self.poll = poll  # seconds between looks at a running run's progress, for its slot
         self.beat = beat  # seconds between its heartbeats to a run lent its slot
         # Called in a thread of its own with a run's job ids once it ends well, after its slot
@@ -936,9 +941,12 @@ class Runs:
         """Queue one run of `job-pipeline <args>` for these job ids: what is "apply" (a packet
         build, which counts toward the daily cap), "revise" or "form" (a browser read).
         Conflict when one of them is queued or building already; OverLimit when they would
-        pass the account's daily cap."""
+        pass the account's daily cap, or an apply or revise run while its own AI key is over
+        its spending cap (over_cap)."""
         if what not in RUN_KINDS:
             raise ValueError(f"unknown run kind {what!r}")
+        if what in BUILDS and self.over_cap is not None and (why := self.over_cap()):
+            raise OverLimit(why[:1].upper() + why[1:])
         with self._lock:
             busy = sorted(set(ids) & self._active())
             if busy:
@@ -3716,6 +3724,8 @@ class Handler(BaseHTTPRequestHandler):
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+        except OverLimit as e:
+            raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
 
     def _add_piece(self, body) -> dict:
         """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
@@ -3766,6 +3776,8 @@ class Handler(BaseHTTPRequestHandler):
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+        except OverLimit as e:
+            raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
 
     def _check_form(self, body) -> dict:
         """POST /api/review/form {"id"}: read the job's application form again (no run and no
