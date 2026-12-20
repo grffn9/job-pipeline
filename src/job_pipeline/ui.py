@@ -48,6 +48,7 @@ from . import (
     discovery,
     docx_page,
     edits,
+    file_retry,
     forms,
     from_survey,
     interview_api,
@@ -578,13 +579,15 @@ def account_archive(
         tempfile.TemporaryDirectory() as tmp,
         zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf,
     ):
+        # Each sheet is read through the retry, as every file export replaces is: zf.write opens
+        # it before it writes anything to the zip, so a refused open is safe to try again.
         sheet = Path(tmp) / "jobs.xlsx"
         xlsx_io.export(rank.in_your_order(rank.rank_rows(rows, prefs)), sheet, prefs)
-        zf.write(sheet, "jobs.xlsx")
+        file_retry.retrying(lambda: zf.write(sheet, "jobs.xlsx"))
         if removed:
-            sheet = Path(tmp) / "removed-jobs.xlsx"
-            xlsx_io.export(rank.rank_rows(list(removed), prefs), sheet, prefs)
-            zf.write(sheet, "removed-jobs.xlsx")
+            gone = Path(tmp) / "removed-jobs.xlsx"
+            xlsx_io.export(rank.rank_rows(list(removed), prefs), gone, prefs)
+            file_retry.retrying(lambda: zf.write(gone, "removed-jobs.xlsx"))
         for path in own_files(survey_folder):
             zf.write(path, f"survey/{path.name}")
         for folder in _packet_folders(applications):

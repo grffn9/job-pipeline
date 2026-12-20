@@ -27,6 +27,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 from . import culture, rank, stability
 from .db import SOURCE_LABEL, DBError, JobDB, norm, parse_date
+from .file_retry import retrying
 from .models import CATEGORIES
 from .prefs import Prefs
 
@@ -540,7 +541,8 @@ def export(rows: list[dict], path: Path, prefs: Prefs | None = None) -> int:
         os.close(fd)  # closed before writing, for Windows
         tmp = Path(name)
         (_write_csv if suffix == ".csv" else _write_xlsx)(rows, tmp, prefs or Prefs())
-        os.replace(tmp, path)
+        staged = tmp
+        retrying(lambda: os.replace(staged, path))  # Windows refuses while it is being read
     except PermissionError as e:
         raise DBError(
             f"Can't write {path.name}: it is open in another program (Excel?) or not writable. "

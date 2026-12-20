@@ -3791,6 +3791,34 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
 
 
+def test_the_download_reads_each_sheet_again_when_windows_refuses_the_first_open(
+    tmp_path, monkeypatch
+):
+    # On Windows the sheet export just replaced can't be opened for a moment.
+    import io
+    import zipfile
+
+    real, refused = zipfile.ZipFile.write, []
+
+    def busy_once(self, filename, arcname=None, *args, **kwargs):
+        if arcname not in refused and str(arcname).endswith(".xlsx"):
+            refused.append(arcname)
+            raise PermissionError(13, "Permission denied", str(filename))
+        return real(self, filename, arcname, *args, **kwargs)
+
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(zipfile.ZipFile, "write", busy_once)
+    out, removed = io.BytesIO(), [{"id": 2, "title": "Data Analyst"}]
+    (tmp_path / "survey").mkdir()
+    (tmp_path / "applications").mkdir()
+    rows = [{"id": 1, "title": "ML Engineer"}]
+    ui.account_archive(rows, Prefs(), tmp_path / "survey", tmp_path / "applications", out, removed)
+    assert refused == ["jobs.xlsx", "removed-jobs.xlsx"]
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as zf:
+        assert zf.namelist() == ["jobs.xlsx", "removed-jobs.xlsx"]  # each written once
+        assert sheet_titles(zf.read("jobs.xlsx")) == ["ML Engineer"]
+
+
 def test_the_download_keeps_removed_jobs_in_a_sheet_of_their_own(site):
     assert "removed-jobs.xlsx" not in export(site)[2]  # none removed yet
     assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200  # one applied to
