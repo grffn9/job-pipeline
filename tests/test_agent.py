@@ -122,7 +122,7 @@ def test_headless_claude_runs_print_mode_with_only_folder_tools(on_path, windows
         "/bin/claude",
         "-p",
         "--output-format",
-        "text",
+        "json",
         "--no-session-persistence",
         "--restricted",
         "--strict-mcp-config",
@@ -556,6 +556,45 @@ def test_run_headless_captures_a_failing_exit_and_stderr(tmp_path, packet):
     assert (res.returncode, res.timed_out) == (1, False)
     assert res.out.strip() == "half done"
     assert res.err.strip() == "no resume.md"
+
+
+# What Claude Code prints with --output-format json (the reply and what the run cost).
+RESULT = """
+    import json, sys
+    sys.stdin.read()
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": "Wrote resume.docx.", "total_cost_usd": 0.4125,
+                      "usage": {"input_tokens": 10, "output_tokens": 20}}))
+"""
+
+
+def test_run_headless_asked_for_json_answers_with_the_reply_and_its_cost(tmp_path, packet):
+    argv = [*script(tmp_path, "claude.py", RESULT), "-p", "--output-format", "json"]
+    res = agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=60)
+    assert (res.returncode, res.out, res.cost) == (0, "Wrote resume.docx.", 0.4125)
+    assert '"total_cost_usd"' in (tmp_path / "logs" / "agent.out.log").read_text("utf-8")
+    # Not asked for JSON (another agent, or text): the output as it is, cost unknown.
+    res = agent.run_headless(script(tmp_path, "claude.py", RESULT), "Go.", packet, tmp_path, 60)
+    assert res.out.startswith('{"type": "result"') and res.cost is None
+
+
+@pytest.mark.parametrize(
+    "out, reply, cost",
+    [
+        ('{"type": "result", "result": "Done.", "total_cost_usd": 1.5}', "Done.", 1.5),
+        ('{"type": "result", "result": "Done.", "total_cost_usd": 0}', "Done.", 0.0),
+        ('{"type": "result", "is_error": true, "result": "Invalid API key"}', "Invalid API key",
+         None),
+        ('{"type": "result", "result": "x", "total_cost_usd": -1}', "x", None),
+        ('{"type": "result", "result": "x", "total_cost_usd": "lots"}', "x", None),
+        ('{"type": "result", "result": "x", "total_cost_usd": true}', "x", None),
+        ('{"answer": 1}', '{"answer": 1}', None),
+        ("half done", "half done", None),
+        ("", "", None),
+    ],
+)  # fmt: skip
+def test_read_result_takes_the_reply_and_cost_from_claude_codes_json(out, reply, cost):
+    assert agent.read_result(out) == (reply, cost)
 
 
 REPORT_ENV = """
