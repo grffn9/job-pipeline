@@ -1,6 +1,7 @@
 import io
 import json
 import math
+import sys
 import types
 import urllib.error
 
@@ -359,12 +360,23 @@ def message(stop="end_turn", text='{"ok": 1}', category=None):
     return types.SimpleNamespace(stop_reason=stop, content=blocks, stop_details=details)
 
 
+def fake_sdk() -> types.ModuleType:
+    """Stands in for the anthropic package: FakeAnthropic and the errors run_anthropic catches.
+    The real SDK loads thousands of modules on its first import (84 s on one Windows run), and
+    these tests replace its client anyway; tests/test_key_redaction.py runs the real one."""
+    sdk = types.ModuleType("anthropic")
+    sdk.Anthropic = FakeAnthropic
+    sdk.APIStatusError = type("APIStatusError", (Exception,), {})
+    sdk.APIConnectionError = type("APIConnectionError", (Exception,), {})
+    for name in ("RateLimitError", "AuthenticationError", "PermissionDeniedError"):
+        setattr(sdk, name, type(name, (sdk.APIStatusError,), {}))
+    return sdk
+
+
 @pytest.fixture
 def claude(monkeypatch):
-    import anthropic
-
     monkeypatch.setenv("T_KEY", "sk-test")
-    monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
+    monkeypatch.setitem(sys.modules, "anthropic", fake_sdk())
     FakeAnthropic.replies, FakeAnthropic.requests = [], []
     return FakeAnthropic
 
@@ -895,7 +907,9 @@ def test_the_claude_api_adapter_uses_the_backends_own_key(monkeypatch):
         seen["key"] = api_key
         raise Stop
 
-    monkeypatch.setattr("anthropic.Anthropic", client)
+    sdk = fake_sdk()
+    sdk.Anthropic = client
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "server's")
     spec = BackendSpec(id="c", adapter="anthropic", model="m", api_key_env="ANTHROPIC_API_KEY",
                        key="sk-ant-own")  # fmt: skip
