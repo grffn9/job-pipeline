@@ -74,6 +74,11 @@ accounts:
       - { window: month, usd: 20 }
   gemini-api: { label: Gemini API (free), kind: free, limitScope: model }
   openai-api: { label: OpenAI API, kind: api }
+  # OpenAI-compatible hosts a ui account may connect with its own key (accounts.PROVIDERS).
+  deepseek-api: { label: DeepSeek API, kind: api }
+  groq-api: { label: Groq API, kind: api }
+  xai-api: { label: xAI API, kind: api }
+  mistral-api: { label: Mistral API, kind: api }
   # One key for Claude, GPT and Gemini, and the decision models. A ui account may connect it by
   # signing in to OpenRouter (OAuth), so it can be all the AI an account has.
   openrouter:
@@ -123,6 +128,35 @@ templates:
     adapter: openai
     baseUrl: https://api.openai.com/v1
     apiKeyEnv: OPENAI_API_KEY
+    web: false
+    sandboxed: true
+  # Chat completions on other OpenAI-compatible hosts: no web search, no tools.
+  deepseek-api: &deepseek-api
+    account: deepseek-api
+    adapter: openai
+    baseUrl: https://api.deepseek.com
+    apiKeyEnv: DEEPSEEK_API_KEY
+    web: false
+    sandboxed: true
+  groq-api: &groq-api
+    account: groq-api
+    adapter: openai
+    baseUrl: https://api.groq.com/openai/v1
+    apiKeyEnv: GROQ_API_KEY
+    web: false
+    sandboxed: true
+  xai-api: &xai-api
+    account: xai-api
+    adapter: openai
+    baseUrl: https://api.x.ai/v1
+    apiKeyEnv: XAI_API_KEY
+    web: false
+    sandboxed: true
+  mistral-api: &mistral-api
+    account: mistral-api
+    adapter: openai
+    baseUrl: https://api.mistral.ai/v1
+    apiKeyEnv: MISTRAL_API_KEY
     web: false
     sandboxed: true
 
@@ -219,6 +253,40 @@ backends:
     model: gpt-6-luna
     price: { input: 0.1, output: 0.5 }
     skills: { classify: 6, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 6 }
+
+  # DeepSeek, Groq, xAI and Mistral over chat completions, without web search, at each
+  # provider's list prices (2026-12). Set JOB_PIPELINE_<PROVIDER>_MODEL to run another of its
+  # models (the price stays the one here).
+  - <<: *deepseek-api
+    id: deepseek-chat
+    label: DeepSeek API · DeepSeek Chat
+    model: "${JOB_PIPELINE_DEEPSEEK_MODEL:-deepseek-chat}"
+    price: { input: 0.28, output: 0.42 }
+    skills: { classify: 8, enrich: 8, mission: 8, stability: 7, read_posting: 8, suggest_titles: 8 }
+  - <<: *groq-api
+    id: groq-gpt-oss-120b
+    label: Groq API · GPT-OSS 120B
+    model: "${JOB_PIPELINE_GROQ_MODEL:-openai/gpt-oss-120b}"
+    price: { input: 0.15, output: 0.75 }
+    skills: { classify: 7, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 7 }
+  - <<: *xai-api
+    id: xai-grok-fast
+    label: xAI API · Grok Fast
+    model: "${JOB_PIPELINE_XAI_MODEL:-grok-4-1-fast-non-reasoning}"
+    price: { input: 0.2, output: 0.5 }
+    skills: { classify: 7, enrich: 8, mission: 7, stability: 7, read_posting: 8, suggest_titles: 7 }
+  - <<: *mistral-api
+    id: mistral-large
+    label: Mistral API · Mistral Large
+    model: "${JOB_PIPELINE_MISTRAL_MODEL:-mistral-large-latest}"
+    price: { input: 0.5, output: 1.5 }
+    skills: { classify: 8, enrich: 8, mission: 8, stability: 7, read_posting: 8, suggest_titles: 8 }
+  - <<: *mistral-api
+    id: mistral-small
+    label: Mistral API · Mistral Small
+    model: mistral-small-latest
+    price: { input: 0.1, output: 0.3 }
+    skills: { classify: 6, enrich: 7, mission: 7, stability: 6, read_posting: 7, suggest_titles: 6 }
 
   # Claude, Gemini and GPT through OpenRouter, at OpenRouter's prices (2026-12), skills as direct.
   - <<: *openrouter

@@ -27,7 +27,7 @@ import yaml
 from . import ai_adapters, model_backends, redact
 from .ai_adapters import LimitError, MissingError
 from .ai_usage import WINDOWS, Ledger, Limit, when
-from .llm import OWN_KEY_VARS, Chain, LLMError, _find_gemini, extract_json
+from .llm import OWN_KEY_VARS, PROVIDER_KEY_VARS, Chain, LLMError, _find_gemini, extract_json
 from .llm import own_cap as llm_own_cap
 from .llm import own_keys as llm_own_keys
 from .llm import own_logins as llm_own_logins
@@ -434,7 +434,8 @@ class Router:
             return b.account == "openai-api" or b.api_key_env == "OPENAI_API_KEY"
         if pref == "gemini":
             return b.account == "gemini-api" or b.api_key_env == "GEMINI_API_KEY"
-        return False
+        var = PROVIDER_KEY_VARS.get(pref)  # any other provider connected with a key
+        return bool(var) and b.adapter != "cli" and b.api_key_env == var
 
     def ranked(self, task: str, web: bool = False) -> list[BackendSpec]:
         """The backends that can take this task here, best score first."""
