@@ -352,18 +352,21 @@ def test_a_save_windows_refuses_partway_is_completed_by_the_next_find(files, mon
     """Windows can refuse a file past the tries (a virus scan holding it, on a busy machine).
     The next find, another account's or the next pull, must still save both files once."""
     sources, companies = files
-    real, refusals = boards.os.replace, []
+    real, refusals, held = boards.os.replace, [], [True]
 
     def busy(src, dst):
-        if Path(dst).name == refused and len(refusals) < boards.RETRIES:
+        if Path(dst).name == refused and held[0]:
             refusals.append(dst)
             raise PermissionError(13, "Access is denied", str(dst))
         return real(src, dst)
 
-    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
     monkeypatch.setattr(boards.os, "replace", busy)
     find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
     assert find("Globex")["state"] == "failed"
+    assert refusals  # refused past the tries
+    held[0] = False  # the file is let go
     assert find("Globex")["state"] == "done"
     assert sources.read_text(encoding="utf-8").count("\nGlobex:\n") == 1
     assert load_sources(sources)["Globex"] == {"source": "fakeboard", "slug": "g"}
