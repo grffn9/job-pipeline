@@ -328,6 +328,20 @@
       </div>
     </div>
   </dialog>
+  <!-- The jobs a company's last scan left out for their link, by reason, each with Add anyway
+       (app.js openLeftOut). Titles and links are set as text. -->
+  <dialog id="left-out-dialog" aria-labelledby="left-out-title">
+    <div class="questions">
+      <h2 id="left-out-title">Jobs left out</h2>
+      <p class="muted">The last scan left these jobs out for their link, for the reason above
+        each list. Open a link to see for yourself, and press Add anyway to add a job to your
+        jobs.</p>
+      <div class="left-out-groups" id="left-out-groups"></div>
+      <div class="dialog-actions">
+        <button type="button" class="primary" id="left-out-close">Done</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="questions-dialog" aria-labelledby="questions-title">
     <form id="questions-form" class="questions" method="dialog">
       <h2 id="questions-title"></h2>
