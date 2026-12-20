@@ -35,7 +35,7 @@ from . import service_tokens
 KEY_VARS = (
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
     "DEEPSEEK_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "AI_PLANS_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
     *service_tokens.APP_SECRET_VARS,
 )  # fmt: skip
@@ -56,8 +56,9 @@ _RANDOM = (
     r"(?=[A-Za-z0-9_-]{0,99}(?<![A-Za-z0-9])(?=[A-Za-z0-9]{16})[A-Za-z]{0,99}[0-9])"
     r"[A-Za-z0-9_-]{20,}"
 )
-# The keys accounts.py accepts and Claude Code's sign-in tokens (sk-ant-oat, sk-ant-ort). Links
-# hold "sk-" too, for Slovakia or Saskatchewan, and a kind of key may be a word in one
+# The keys accounts.py accepts, the owner's ai-plans token (plans.<id>.<signature>) and Claude
+# Code's sign-in tokens (sk-ant-oat, sk-ant-ort). Links hold "sk-" too, for Slovakia or
+# Saskatchewan, and a kind of key may be a word in one
 # ("sk-admin-assistant-...", "sk-proj-manager-..."). OpenAI's keys hold "OpenAI" in base64,
 # T3BlbkFJ, after the first half of their random part, which also tells one named after a person
 # or service ("sk-None-...", "sk-my-service-...") from a link; any other sk- key is one long run
@@ -80,6 +81,7 @@ _SHAPES = re.compile(
     r"|(?:gh[opusr]_|github_pat_)(?=[A-Za-z_]{0,99}[0-9])[A-Za-z0-9_]{20,}"
     r"|(?<![_-])(?=[a-z0-9]{0,31}[A-Z])(?=[A-Z0-9]{0,31}[a-z])(?=[A-Za-z]{0,31}[0-9])"
     r"[A-Za-z0-9]{32}(?![A-Za-z0-9_-])"
+    r"|plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"
     r")"
 )
 

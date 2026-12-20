@@ -691,6 +691,48 @@ def test_agent_fill_reads_form_first_for_unreadable_board(env, monkeypatch):
     assert (env.folder() / apply.ANSWERS).is_file()
 
 
+def test_agent_fill_reads_the_form_on_the_fill_steps_browser_profile(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(kw)
+        return [Field("First Name", "short", True, "first_name")], "Apply here.", None
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    env.posting = Posting(POSTING, None, "page")
+    profile = env.tmp / "profiles" / "pat" / "browser-profile"
+    out, _ = env.build(agent_fill=True, browser_channel="msedge", browser_profile=profile)
+    assert out.status == "built"
+    [kw] = reads
+    assert (kw["browser_channel"], kw["user_data_dir"]) == ("msedge", profile)
+
+
+def test_agent_fill_leaves_a_form_read_stopped_by_a_blocker_unread_for_the_fill(env, monkeypatch):
+    """The build doesn't hand a blocker over: the form stays unread, so notes.md says so and
+    the fill step after the build (cli._agent_fill) reads it again, handing it over there."""
+    from job_pipeline import agent_fill
+
+    reads = []
+
+    def stopped(url, spec, log_dir, **kw):
+        reads.append(kw)
+        return [], "", "a sign-in or account step"
+
+    monkeypatch.setattr(agent_fill, "read_form", stopped)
+    env.posting = Posting(POSTING, None, "page")
+    profile = env.tmp / "browser-profile"
+    out, _ = env.build(agent_fill=True, essays=True, browser_profile=profile)
+    assert out.status == "built" and len(reads) == 1
+    assert reads[0]["user_data_dir"] == profile
+    assert "application form read stopped: a sign-in or account step" in out.flags
+    assert "application form not read: AI rule and essay questions not checked" in out.flags
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    assert "The application form wasn't read" in notes  # what the fill step reads it again for
+    assert not (env.folder() / apply.ANSWERS).exists()
+
+
 def test_agent_fill_skips_when_read_form_finds_ai_rule(env, monkeypatch):
     from job_pipeline import agent_fill
 

@@ -40,6 +40,16 @@ def test_each_scan_outcome_is_kept_with_when_it_ended(tmp_path):
     }  # fmt: skip
 
 
+def test_a_scan_keeps_the_jobs_it_left_out_for_their_link_until_the_next(tmp_path):
+    book = CompanyBook(tmp_path, clock=lambda: 1.0)
+    gone = [{"title": "ML Engineer", "url": "https://x/1", "reason": "link couldn't be checked"}]
+    book.record_scan("Acme", {"state": "done", "jobs": 0, "message": "0 jobs",
+                              "left_out": [*gone, "junk"]})  # fmt: skip
+    assert CompanyBook(tmp_path).entry("Acme")["scan"]["left_out"] == gone
+    book.record_scan("Acme", {"state": "done", "jobs": 1, "message": "1 job"})
+    assert "left_out" not in book.entry("Acme")["scan"]
+
+
 def test_forgetting_a_company_drops_its_notes_and_scan(tmp_path):
     book = CompanyBook(tmp_path)
     book.save_notes("Acme", "x")

@@ -68,12 +68,16 @@ PROVIDER_KEY_VARS = {
     "xai": "XAI_API_KEY",
     "mistral": "MISTRAL_API_KEY",
 }
-API_KEY_VARS = tuple(PROVIDER_KEY_VARS.values())
+# AI_PLANS_KEY is the server owner's token for the ai-plans service, which runs their own plans:
+# only their AI profile in the portal hands it out (accounts.PLANS_PROVIDER), and it is a key
+# like the others.
+PLANS_KEY_VAR = "AI_PLANS_KEY"
+API_KEY_VARS = (*PROVIDER_KEY_VARS.values(), PLANS_KEY_VAR)
 # "1" in a run on a ui account's own keys (accounts.Credential): its AI is only the API models
 # those keys open, and the apply agent signs in with its Anthropic or OpenRouter key, never
 # with the server's logins.
 OWN_KEY_VAR = "JOB_PIPELINE_OWN_AI_KEY"
-OWN_KEY_VARS = API_KEY_VARS  # every provider an account may connect (accounts.PROVIDERS)
+OWN_KEY_VARS = API_KEY_VARS  # every provider an account may have (accounts.PROVIDERS, PLANS)
 # In a run on a ui account's own AI: what its packet agent signs in with (accounts.AGENT_ORDER:
 # claude, anthropic, openrouter or copilot), and the plans it signed in to, comma-separated
 # (claude: CLAUDE_CONFIG_DIR is its Claude Code folder; copilot: COPILOT_GITHUB_TOKEN its token).

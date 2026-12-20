@@ -115,7 +115,12 @@ and builds per-job application packets (tailored resume and cover letter) for th
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
   the server's slots, logged as a scan run); its Scan checked companies is `ui.ScanRun`, which
   reads the scan's `--summary` file (`ui.scan_summary`: each company scanned, skipped or failed)
-  and records each outcome in the book too. Companies that only appear in stored jobs follow
+  and records each outcome in the book too. Each outcome's `left_out` is the jobs that scan left
+  out for their link (`scan.Result.link_left_out`: only `link_check.REASONS`, never location or
+  clearance drops, nor a posting another of its group stood in for; written by
+  `cli.ScanOutcomes`, passed on by `onboarding.board_scanner` for a rescan, kept as text by
+  `onboarding.left_out`), which the row lists, less any since saved, with Add anyway
+  (`openLeftOut` in `app.js`, prefilling Add job). Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Web AI: `llm.user_backend(folder)` is the one entry point online discovery
@@ -149,7 +154,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
   the person connected in their AI profile in the portal, with nothing saved or connected here (the
   page has no connect panel and its setup links go to the portal), and an outage is `ProfileUnreachable` / `llm.AIUnreachable`, never
-  "no AI", so it can't fall to the server's; `service_tokens.py` keeps that token from every
+  "no AI", so it can't fall to the server's; a profile may also hold the owner's own plans
+  (`accounts.PLANS_PROVIDER` in `PROFILE_PROVIDERS`, never connectable here: a few-hour
+  `AI_PLANS_KEY` for the ai-plans service, the `ownOnly` `plans` backend in `ai_models.yaml`, which
+  takes only tasks with no web search or tools and never runs on a key set for the server); `service_tokens.py` keeps that token from every
   process the app starts; `job-pipeline import-account` copies existing files into one account,
   `remove-account` deletes one (never `OWNER_EMAIL`'s), `ui.account_archive` is the page's
   Download my data zip, `--account EMAIL` points a CLI command at an existing account's files

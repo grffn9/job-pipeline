@@ -27,7 +27,15 @@ import yaml
 from . import ai_adapters, model_backends, redact
 from .ai_adapters import LimitError, MissingError
 from .ai_usage import WINDOWS, Ledger, Limit, when
-from .llm import OWN_KEY_VARS, PROVIDER_KEY_VARS, Chain, LLMError, _find_gemini, extract_json
+from .llm import (
+    OWN_KEY_VARS,
+    PLANS_KEY_VAR,
+    PROVIDER_KEY_VARS,
+    Chain,
+    LLMError,
+    _find_gemini,
+    extract_json,
+)
 from .llm import own_cap as llm_own_cap
 from .llm import own_keys as llm_own_keys
 from .llm import own_logins as llm_own_logins
@@ -65,6 +73,9 @@ class BackendSpec:
     web: bool = False
     web_tool: str = ""
     sandboxed: bool = False
+    # Runs only on a signed-in person's own key (Router.load own), never on the server's: the
+    # owner's plans, whose key only their AI profile in the portal hands out.
+    own_only: bool = False
     effort: str = ""
     max_tokens: int = 0
     price_input: float = 0.0
@@ -81,6 +92,8 @@ class BackendSpec:
         """Why this backend can't run here, or "" when it can."""
         if self.key:
             return ""
+        if self.own_only:
+            return "only the AI profile of the person it belongs to opens it"
         if self.adapter == "cli":
             if self.cli == "gemini":
                 return "" if _find_gemini() else "no agy or gemini CLI installed"
@@ -169,6 +182,7 @@ def _backend(b: dict, tasks: dict[str, Task], where: str) -> BackendSpec:
         web=bool(b.get("web")),
         web_tool=str(b.get("webTool") or ""),
         sandboxed=bool(b.get("sandboxed")),
+        own_only=bool(b.get("ownOnly")),
         effort=str(b.get("effort") or ""),
         max_tokens=int(b.get("maxTokens") or 0),
         price_input=_number(price.get("input", 0), f"{bid}.price.input"),
@@ -434,6 +448,8 @@ class Router:
             return b.account == "openai-api" or b.api_key_env == "OPENAI_API_KEY"
         if pref == "gemini":
             return b.account == "gemini-api" or b.api_key_env == "GEMINI_API_KEY"
+        if pref == "plans":
+            return b.api_key_env == PLANS_KEY_VAR
         var = PROVIDER_KEY_VARS.get(pref)  # any other provider connected with a key
         return bool(var) and b.adapter != "cli" and b.api_key_env == var
 
@@ -467,7 +483,7 @@ class Router:
         if resting:
             shown = "; ".join(f"{b.label} {why}" for b, why in resting[:4])
             return LLMError(f"no AI model can do {t.name} right now: {shown}")
-        keys = sorted({b.api_key_env for b in fits if b.adapter != "cli"})
+        keys = sorted({b.api_key_env for b in fits if b.adapter != "cli" and not b.own_only})
         clis = sorted({b.cli for b in fits if b.adapter == "cli"})
         need = " (it searches the web)" if t.web else ""
         options = []

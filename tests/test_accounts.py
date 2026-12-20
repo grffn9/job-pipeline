@@ -646,7 +646,9 @@ def test_an_openai_compatible_provider_is_a_key_card_that_builds_no_packets(prov
 def test_every_provider_connected_with_a_key_has_its_variable_kept_from_clis():
     keyed = {p.id: p.env for p in accounts.PROVIDERS.values() if p.pasted and p.id != "copilot"}
     assert keyed == llm.PROVIDER_KEY_VARS
-    assert set(llm.API_KEY_VARS) == set(keyed.values()) <= set(redact.KEY_VARS)
+    # plus the plans token, which only a portal profile hands out (accounts.PLANS_PROVIDER)
+    assert set(llm.API_KEY_VARS) == {*keyed.values(), llm.PLANS_KEY_VAR}
+    assert set(llm.API_KEY_VARS) <= set(redact.KEY_VARS)
 
 
 def test_a_run_on_an_openai_compatible_key_alone_gets_it_and_builds_no_packets(tmp_path):
