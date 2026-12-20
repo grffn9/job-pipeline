@@ -3886,8 +3886,8 @@ def test_an_account_with_jobs_has_data_to_download(site):
 
 @pytest.fixture
 def temp_files(tmp_path, monkeypatch):
-    """The name of each temporary file the server makes for an answer, in a folder of their
-    own: a path on Windows, where the file is named; on macOS and Linux it never has one."""
+    """Each temporary file the server makes for an answer, in a folder of their own. Its name
+    is a path on Windows, where the file is named; on macOS and Linux it never has one."""
     import tempfile
 
     folder = tmp_path / "server-tmp"
@@ -3898,7 +3898,7 @@ def temp_files(tmp_path, monkeypatch):
 
     def tracked(*args, **kwargs):
         file = real(*args, **kwargs)
-        made.append(file.name)
+        made.append(file)
         return file
 
     monkeypatch.setattr(tempfile, "TemporaryFile", tracked)
@@ -3907,11 +3907,12 @@ def temp_files(tmp_path, monkeypatch):
 
 def left_after_cleanup(made: list, timeout: float = 30.0) -> list[Path]:
     """Which of the server's temporary files are still there once it has had up to timeout
-    seconds to remove them. Its thread removes an answer's file only after the reply has gone,
-    and on a busy Windows machine a virus scan can hold a closed file a while, so one check
-    right away can be early. Only the answer's own files count: a thread an earlier test left
-    may still be making temporary files of its own in the folder."""
-    named = [Path(name) for name in made if isinstance(name, str)]
+    seconds to close and remove them. Its thread closes an answer's file only after the reply
+    has gone, which the client can see first, and on a busy Windows machine a virus scan can
+    hold a closed file a while, so one check right away can be early. Waits first for every
+    file to be closed, which is all a file with no name shows (macOS and Linux)."""
+    wait_for(lambda: all(f.closed for f in made), timeout=timeout)
+    named = [Path(f.name) for f in made if isinstance(f.name, str)]
     deadline = time.monotonic() + timeout
     while any(p.exists() for p in named) and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -6518,9 +6519,13 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
 ):
     shutil.rmtree(new_site.onboarding)  # nothing answered yet
     page = open_page(browser, new_site)
-    assert shown_tabs(page) == ["tab-setup"]  # the survey isn't done: the first stop
+    # the survey isn't done: the first stop, waited for like every state this test checks
+    page.wait_for_function("() => !document.querySelector('#tab-setup').hidden")
+    assert shown_tabs(page) == ["tab-setup"]
+    page.close()  # it reads answers.json, which the next step replaces
     set_up_profile(new_site)
     page = open_page(browser, new_site)
+    page.set_default_timeout(60_000)  # slow with another suite running
     # Jobs shows as soon as the profile is known to be set up, before its jobs have loaded:
     # wait for the table's note, which is only drawn once they have.
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")

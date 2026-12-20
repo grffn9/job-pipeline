@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import match, onboarding
+from job_pipeline import file_retry, match, onboarding
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
 from job_pipeline.prefs import RANK_KEYS, Prefs
@@ -306,6 +306,47 @@ def test_an_answer_saved_while_another_reader_has_the_answers_open_is_kept(tmp_p
     saving.join(10)
     assert errors == []
     assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
+
+
+def test_a_save_windows_refuses_to_rename_over_answers_json_is_tried_again(tmp_path, monkeypatch):
+    # On Windows the rename of the staged .answers.json.<tmp> over answers.json is refused
+    # (WinError 5, a PermissionError) while the server or a virus scan has answers.json open.
+    # The save tries again briefly instead of failing, on every platform.
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    refused, real = [], onboarding.os.replace
+
+    def busy_once(src, dst, *args, **kwargs):
+        if Path(dst) == store.path and not refused:
+            refused.append(Path(src).name)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onboarding.os, "replace", busy_once)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    store.answer("fields", ["Healthcare"])
+    assert refused and refused[0].startswith(".answers.json.")
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
+    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []  # no staged file left
+
+
+def test_a_save_still_refused_after_the_wait_fails_and_keeps_the_old_answers(tmp_path, monkeypatch):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    real = onboarding.os.replace
+
+    def busy(src, dst, *args, **kwargs):
+        if Path(dst) == store.path:
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onboarding.os, "replace", busy)
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    with pytest.raises(PermissionError):
+        store.answer("fields", ["Healthcare"])
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Finance & Banking"]
+    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []
 
 
 def test_a_read_windows_refuses_while_the_answers_are_replaced_is_tried_again(
