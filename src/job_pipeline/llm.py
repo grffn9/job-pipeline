@@ -791,10 +791,19 @@ def rate_mission(jobs: list[Job], causes: str, backend: Backend | Chain, batch: 
 
 def company_culture(company: str, backend: Backend | Chain, careers_url: str = "") -> int:
     """What the company's own careers and about pages show of its team and culture, 0-3 on the
-    culture scale (culture.COMPANY_ASK), for the postings that say nothing themselves. Searches
-    the web, but reads only the company's own site, never review sites. 0 (no signal) when the
-    AI fails or its answer is unusable. The company and its careers link are fenced, so a stray
-    instruction in them stays data."""
+    culture scale (culture.COMPANY_ASK), for the postings that say nothing themselves; 0 (no
+    signal) when the AI fails or its answer is unusable (company_culture_answer)."""
+    score = company_culture_answer(company, backend, careers_url)
+    return 0 if score is None else score
+
+
+def company_culture_answer(
+    company: str, backend: Backend | Chain, careers_url: str = ""
+) -> int | None:
+    """company_culture's score, or None when the AI fails or its answer is unusable, so a
+    caller that keeps the score never keeps a failure as the company's 0. Searches the web, but
+    reads only the company's own site, never review sites. The company and its careers link
+    are fenced, so a stray instruction in them stays data."""
     fence = f"company-{secrets.token_hex(8)}"
     prompt = (
         f"A job seeker is looking at jobs at the company named between the <{fence}> markers "
@@ -813,8 +822,8 @@ def company_culture(company: str, backend: Backend | Chain, careers_url: str = "
     try:
         answer = extract_json(backend.run(prompt, web=True, task="company_culture"))
     except LLMError:
-        return 0
-    return culture.read(answer.get("culture")) if isinstance(answer, dict) else 0
+        return None
+    return culture.parse(answer.get("culture")) if isinstance(answer, dict) else None
 
 
 PROMPT_COMPANY_NAME = 200  # characters of an employer's name a prompt carries

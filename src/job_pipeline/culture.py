@@ -4,8 +4,9 @@ Postings rarely say anything concrete about culture, so no phrase list can score
 each description and answers on this scale. 0 means no signal (the posting says nothing about the
 team or culture, the AI was off, or its answer was unusable), so the culture rank key ranks it as
 ordinary rather than last (see rank.sort_key). A posting with no signal takes its company's score
-when the company's own careers or about pages show one (llm.company_culture, once per company
-per scan); the posting's own score always wins.
+when the company's own careers or about pages show one (llm.company_culture); the posting's
+own score always wins. The company's score is kept with when it was read (company_book's
+companies.json) and asked again only once it is COMPANY_KEEP_DAYS old.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ from __future__ import annotations
 LABELS = {1: "warning signs", 2: "ordinary", 3: "good signs"}
 MAX_SCORE = max(LABELS)
 NEUTRAL = 2  # where no signal ranks: with the ordinary postings, neither helped nor sunk
+# A company's own culture score is reused this long before the AI reads its pages again.
+COMPANY_KEEP_DAYS = 30
 
 ASK = (
     "- culture: what the posting shows about the team and its culture: 3 for concrete good "
@@ -33,14 +36,20 @@ COMPANY_ASK = (
 )
 
 
-def read(value: object) -> int:
-    """The AI's culture answer as a score, 0 (no signal) for anything off the scale."""
+def parse(value: object) -> int | None:
+    """The AI's culture answer as a score on the scale, None for anything off it."""
     if isinstance(value, bool):
-        return 0
+        return None
     if isinstance(value, str):
         value = value.strip()
         value = int(value) if value.isascii() and value.isdigit() else None
-    return value if isinstance(value, int) and 0 <= value <= MAX_SCORE else 0
+    return value if isinstance(value, int) and 0 <= value <= MAX_SCORE else None
+
+
+def read(value: object) -> int:
+    """The AI's culture answer as a score, 0 (no signal) for anything off the scale."""
+    score = parse(value)
+    return 0 if score is None else score
 
 
 def label(score: object) -> str:

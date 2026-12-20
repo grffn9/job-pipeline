@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from typing import Protocol
 
 from . import (
     balance,
@@ -27,6 +28,16 @@ from .prefs import Prefs
 from .sources import SEARCH_QUERIES, Source, registry
 
 MAX_CANDIDATES = 250  # per company, after the title prefilter
+
+
+class CultureBook(Protocol):
+    """Where a company's culture score is kept between scans (company_book.CompanyBook)."""
+
+    def culture_score(self, name: str) -> int | None:
+        """The company's score while it is fresh, else None."""
+
+    def record_culture(self, name: str, score: int) -> None:
+        """Keep the company's score as read now."""
 
 
 @dataclass
@@ -281,16 +292,34 @@ def _fill(
         llm.rate_mission(matches, causes, backend)
 
 
-def _company_culture(matches: list[Job], company: Company, backend) -> None:
+def _company_culture(
+    matches: list[Job], company: Company, backend, book: CultureBook | None = None
+) -> None:
     """Give the matches whose postings showed nothing of their team and culture (0) the score
-    the company's own pages show, asked once per company per scan and only when one needs it.
-    A posting's own score always wins."""
+    the company's own pages show, asked at most once per company per scan and only when one
+    needs it. A posting's own score always wins. With a book, a score it keeps that is still
+    fresh is used instead of asking, and a new answer is kept there; a failed or unusable
+    answer is never kept (it counts as 0 this scan and is asked again next scan). The book is
+    best-effort: one that can't be read or written only means the AI is asked."""
     todo = [j for j in matches if not j.culture]
     if not todo:
         return
-    score = llm.company_culture(company.name, backend, company.params.get("careers_url", ""))
+    score = None
+    if book is not None:
+        try:
+            score = book.culture_score(company.name)
+        except (OSError, ValueError):  # unreadable: ask, as with nothing kept
+            score = None
+    if score is None:
+        careers = company.params.get("careers_url", "")
+        score = llm.company_culture_answer(company.name, backend, careers)
+        if score is not None and book is not None:
+            try:
+                book.record_culture(company.name, score)
+            except (OSError, ValueError):  # not kept: asked again next scan
+                pass
     for j in todo:
-        j.culture = score
+        j.culture = score or 0
 
 
 def _copy(job: Job) -> Job:
@@ -380,10 +409,13 @@ def scan_company(
     backend: llm.Chain | None,
     prefs: Prefs | None = None,
     target: match.Target | None = None,
+    culture_book: CultureBook | None = None,
 ) -> Result:
     """Fetch, filter, merge, classify and enrich one company's postings. Without prefs nothing
     is filtered and matches rank FDE first. Without a target (the setup survey's job titles and
-    level) it looks for AI/ML and forward-deployed roles at entry or mid level."""
+    level) it looks for AI/ML and forward-deployed roles at entry or mid level. culture_book
+    keeps the company's culture score between scans (_company_culture); without the AI it is
+    neither read nor written."""
     prefs = prefs or Prefs()
     res = Result(company)
     try:
@@ -475,7 +507,7 @@ def scan_company(
             j.pay = comp.choose(j.pays, _places_best_first(j, prefs))
             kept_matches.append(j)
         if backend is not None:
-            _company_culture(kept_matches, company, backend)
+            _company_culture(kept_matches, company, backend, culture_book)
         kept_matches.sort(key=lambda j: rank.sort_key(rank.record(j), prefs))
         res.matches = kept_matches
     except Exception as e:  # noqa: BLE001 - one company failing must not stop the run

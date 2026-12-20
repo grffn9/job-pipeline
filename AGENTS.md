@@ -27,7 +27,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   parsing and commute-tier verdicts, `comp.py` pay parsing, `dedup.py` near-duplicate title keys,
   `benefits.py` the benefits a posting lists (a 0-3 score for the `benefits` rank key),
   `culture.py` the 0-3 team-and-culture scale the AI answers in `llm.enrich` (the `culture` key;
-  a posting's 0 takes `llm.company_culture`, the company's own pages, once per company per scan),
+  a posting's 0 takes `llm.company_culture`, the company's own pages, kept with when it was
+  read in `company_book`'s companies.json, the runs folder's without `--survey`, and asked
+  again after `culture.COMPANY_KEEP_DAYS`; a failed answer is never kept),
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),

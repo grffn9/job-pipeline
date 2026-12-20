@@ -1,6 +1,8 @@
 """What the ui's Companies tab keeps about each of the survey's companies beyond the list itself
 (which stays the survey's companies answer, onboarding.py): the person's notes and how its last
-scan went. One companies.json in the survey's folder, so Download my data takes it too."""
+scan went, and for scans the company's own culture score and when it was read (kept between
+scans, culture.COMPANY_KEEP_DAYS). One companies.json in the survey's folder, so Download my
+data takes it too."""
 
 from __future__ import annotations
 
@@ -10,7 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from . import boards, redact
+from . import boards, culture, redact
 from .companies import (
     _check_derived_name,
     _check_entry,
@@ -35,6 +37,7 @@ BOOK_FILE = "companies.json"
 VERSION = 1
 NOTES_LIMIT = TEXT_LIMIT  # characters in one company's notes
 SCAN_KEYS = ("state", "jobs", "source", "message")  # a pull's outcome (onboarding.outcome)
+DAY = 24 * 60 * 60  # seconds
 
 
 def _blank() -> dict:
@@ -48,12 +51,27 @@ def _public_entry(entry: Mapping) -> dict:
     }
 
 
+def _culture(value: object) -> dict | None:
+    """A stored company culture score, {"score": 0-3, "at": when it was read}, or None for
+    anything else (an entry from an earlier version, or one edited by hand)."""
+    if not isinstance(value, dict):
+        return None
+    score, at = value.get("score"), value.get("at")
+    if isinstance(score, bool) or not isinstance(score, int) or culture.parse(score) is None:
+        return None
+    if isinstance(at, bool) or not isinstance(at, int | float):
+        return None
+    return {"score": score, "at": at}
+
+
 def _stored_entry(entry: Mapping) -> dict:
-    """What companies.json keeps for one company: notes, last scan, and the board or careers
-    site mapped for it (source), when there is one."""
+    """What companies.json keeps for one company: notes, last scan, the board or careers site
+    mapped for it (source) and its culture score, when there are those."""
     out = _public_entry(entry)
     if isinstance(entry.get("source"), dict):
         out["source"] = dict(entry["source"])
+    if (kept := _culture(entry.get("culture"))) is not None:
+        out["culture"] = kept
     return out
 
 
@@ -115,7 +133,7 @@ class CompanyBook:
         kept = {
             k: _stored_entry(v)
             for k, v in companies.items()
-            if v.get("notes") or v.get("scan") or v.get("source")
+            if v.get("notes") or v.get("scan") or v.get("source") or v.get("culture")
         }
         text = json.dumps({"version": VERSION, "companies": kept}, indent=2, ensure_ascii=False)
         _write_atomic(self.path, (text + "\n").encode("utf-8"))
@@ -166,8 +184,27 @@ class CompanyBook:
         scan = {k: outcome.get(k) for k in SCAN_KEYS} | {"at": self.clock()}
         self._change(name, lambda entry: entry.update(scan=scan))
 
+    def culture_score(self, name: str, keep_days: float = culture.COMPANY_KEEP_DAYS) -> int | None:
+        """The company's culture score (llm.company_culture) when it was read less than
+        keep_days ago, else None: never read, stale, or read at a time still to come."""
+        with self._lock:
+            kept = self._read().get(norm(name), {}).get("culture")
+        if kept is None:
+            return None
+        age = self.clock() - kept["at"]
+        return kept["score"] if 0 <= age < keep_days * DAY else None
+
+    def record_culture(self, name: str, score: int) -> None:
+        """Keep the company's culture score as read now; ValueError for one off the scale (a
+        failed or unusable answer is never kept, so it is asked again next scan)."""
+        if isinstance(score, bool) or not isinstance(score, int) or culture.parse(score) is None:
+            raise ValueError(f"not a culture score: {score!r}")
+        kept = {"score": score, "at": self.clock()}
+        self._change(name, lambda entry: entry.update(culture=kept))
+
     def forget(self, name: str) -> None:
-        """Drop a company's notes, scan and mapping, as when it is removed from the list."""
+        """Drop a company's notes, scan, mapping and culture score, as when it is removed from
+        the list."""
         with self._lock:
             companies = self._read()
             if companies.pop(norm(name), None) is not None:
@@ -418,8 +455,9 @@ class CompanyBook:
         return self._view(found, self._sources_map())
 
     def remove(self, name: str) -> bool:
-        """Remove a company from the list and drop its notes, scan and mapping here (a shared
-        sources.yaml keeps its board for anyone else). True if it was listed or had any."""
+        """Remove a company from the list and drop its notes, scan, mapping and culture score
+        here (a shared sources.yaml keeps its board for anyone else). True if it was listed or
+        had any."""
         key = norm(name)
         listed = self._find(name) is not None
         if listed:

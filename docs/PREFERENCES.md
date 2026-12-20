@@ -65,9 +65,12 @@ kept.
   posting for `add`): good signs (mentorship or an onboarding plan, how the team works
   together, a sustainable pace, inclusion backed by specifics), ordinary or mixed, or warning
   signs ("work hard, play hard", "like a family", always on call, long hours). A scanned
-  posting that says nothing takes its company's score instead: once per company per scan, and
-  only when one of its matches needs it, the AI reads the company's own careers and about pages
-  on the same scale (the `company_culture` task; never review sites). The posting's own score
+  posting that says nothing takes its company's score instead: only when one of its matches
+  needs it, the AI reads the company's own careers and about pages on the same scale (the
+  `company_culture` task; never review sites). That score is kept with the company, in the
+  survey's `companies.json` (a scan without `--survey`: `companies.json` in the runs folder),
+  and reused for 30 days before the AI reads the pages again; an AI answer that failed or
+  couldn't be read is never kept, so the next scan asks again. The posting's own score
   always wins. A job with no signal from either, or one scanned with the AI off
   (`--llm none`), has no culture signal and ranks with the ordinary ones, not last.
 - `growth`: postings that list more career-growth signals first: mentorship (a mentorship

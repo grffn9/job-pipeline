@@ -1345,6 +1345,21 @@ def test_company_culture_is_no_signal_when_the_ai_fails():
     assert llm.company_culture("Acme", FakeBackend(error="usage limit")) == 0
 
 
+@pytest.mark.parametrize(
+    "reply", [{"culture": 7}, {"culture": "good"}, [{"culture": 3}], {"notes": "none"}, None]
+)
+def test_company_culture_answer_is_none_for_an_unusable_answer(reply):
+    assert llm.company_culture_answer("Acme", FakeBackend(reply)) is None
+
+
+def test_company_culture_answer_is_none_when_the_ai_fails():
+    assert llm.company_culture_answer("Acme", FakeBackend(error="usage limit")) is None
+
+
+def test_company_culture_answer_keeps_a_real_answer_of_no_signal():
+    assert llm.company_culture_answer("Acme", FakeBackend({"culture": 0})) == 0
+
+
 # --- rate_company_stability: how secure a job at one employer looks, from what is known of it ---
 
 

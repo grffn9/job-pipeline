@@ -320,3 +320,87 @@ def test_sources_map_returns_mapped_boards_by_listed_name(tmp_path):
     }
     book.forget("Beacon Builders")
     assert book.sources_map() == {"Civic Arts": {"source": "lever", "site": "civic-arts"}}
+
+
+# --- each company's culture score (llm.company_culture), kept between scans ---
+
+DAY = 24 * 60 * 60
+
+
+class Clock:
+    def __init__(self, now=1_790_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def test_a_culture_score_is_kept_with_when_it_was_read(tmp_path):
+    clock = Clock()
+    CompanyBook(tmp_path, clock=clock).record_culture("Acme  AI", 3)
+    again = CompanyBook(tmp_path, clock=clock)
+    assert again.culture_score("acme ai") == 3
+    saved = json.loads((tmp_path / BOOK_FILE).read_text(encoding="utf-8"))
+    assert saved["companies"]["acme ai"]["culture"] == {"score": 3, "at": 1_790_000_000.0}
+
+
+def test_a_culture_score_is_fresh_until_it_is_the_keep_age_old(tmp_path):
+    clock = Clock()
+    book = CompanyBook(tmp_path, clock=clock)
+    book.record_culture("Acme", 0)  # a real answer of no signal is kept too
+    clock.now += 30 * DAY - 1
+    assert book.culture_score("Acme") == 0
+    clock.now += 1
+    assert book.culture_score("Acme") is None
+    assert book.culture_score("Acme", keep_days=31) == 0
+
+
+def test_a_culture_score_read_at_a_time_still_to_come_is_not_fresh(tmp_path):
+    clock = Clock()
+    book = CompanyBook(tmp_path, clock=clock)
+    book.record_culture("Acme", 2)
+    clock.now -= DAY
+    assert book.culture_score("Acme") is None
+
+
+def test_a_company_never_read_has_no_culture_score(tmp_path):
+    assert CompanyBook(tmp_path).culture_score("Acme") is None
+    assert not (tmp_path / BOOK_FILE).exists()
+
+
+@pytest.mark.parametrize("score", [None, -1, 4, "3", 2.0, True])
+def test_a_score_off_the_scale_is_never_kept(tmp_path, score):
+    with pytest.raises(ValueError):
+        CompanyBook(tmp_path).record_culture("Acme", score)
+    assert not (tmp_path / BOOK_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    "stored", [{"score": 9, "at": 1.0}, {"score": "3", "at": 1.0}, {"score": 3}, {"score": 3,
+               "at": "today"}, {"score": True, "at": 1.0}, 3]
+)  # fmt: skip
+def test_a_culture_score_edited_by_hand_off_the_scale_is_ignored(tmp_path, stored):
+    data = {"version": 1, "companies": {"acme": {"notes": "x", "culture": stored}}}
+    (tmp_path / BOOK_FILE).write_text(json.dumps(data), encoding="utf-8")
+    book = CompanyBook(tmp_path, clock=lambda: 2.0)
+    assert book.culture_score("Acme") is None
+    assert book.entry("Acme")["notes"] == "x"
+
+
+def test_the_culture_score_lives_beside_the_notes_without_showing_in_the_entries(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.save_notes("Acme", "keep me")
+    book.record_culture("Acme", 3)
+    book.record_culture("Zeta", 1)
+    book.save_notes("Acme", "still here")
+    assert book.culture_score("Acme") == 3
+    assert book.entry("Acme") == {"notes": "still here", "scan": None}
+    assert book.entries() == {"acme": {"notes": "still here", "scan": None}}  # no Zeta row
+    assert book.entry("Zeta") == {"notes": "", "scan": None}
+
+
+def test_forgetting_a_company_drops_its_culture_score(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.record_culture("Acme", 3)
+    book.forget("acme")
+    assert book.culture_score("Acme") is None
