@@ -644,6 +644,7 @@ def test_the_summary_says_commute_tiers_are_being_drafted():
             "/api/onboarding/commute": commute("drafting"),
         },
         [],
+        fake_timers=True,  # the page's next commute poll is 3 s off: don't wait for it to end
     )
     assert "Drafting commute tiers around Boston, MA" in shown["text"]
     assert "Try again" not in shown["text"]
