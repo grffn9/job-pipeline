@@ -687,16 +687,31 @@ def send_once_up(ready: Path, send):
         thread.join(15)
 
 
-def test_run_headless_ctrl_c_mid_wait_kills_the_tree_promptly(tmp_path, packet, pid_dir):
+def test_run_headless_ctrl_c_mid_wait_kills_the_tree_promptly(
+    tmp_path, packet, pid_dir, monkeypatch
+):
     """On Windows one long wait can't be interrupted, so Ctrl+C would only land once the agent
-    exited (its own process group ignores Ctrl+C, so it never would)."""
+    exited (its own process group ignores Ctrl+C, so it never would).
+
+    Timed from the Ctrl+C to the moment it lands (the tree's kill starts), not to the end of
+    the kill and reap: those are bounded by agent.KILL_WAIT and can take seconds on a busy
+    machine. A wait that ignores the interrupt lands it at the run's timeout (60 s) at the
+    earliest, so half that still tells the two apart under any load."""
     assert threading.current_thread() is threading.main_thread()  # where signals land
+    landed, kill_tree = [], agent._kill_tree
+
+    def timed_kill_tree(proc):
+        landed.append(time.monotonic())
+        kill_tree(proc)
+
+    monkeypatch.setattr(agent, "_kill_tree", timed_kill_tree)
     argv = [*script(tmp_path, "tree.py", TREE), str(pid_dir)]
     ctrl_c = lambda: signal.raise_signal(signal.SIGINT)  # noqa: E731
     with send_once_up(pid_dir / "grandchild.pid", ctrl_c) as sent:
         with pytest.raises(KeyboardInterrupt):
             agent.run_headless(argv, "Go.", packet, tmp_path / "logs", timeout=60)
-    assert sent and time.monotonic() - sent[0] < 5
+    assert sent and len(landed) == 1
+    assert landed[0] - sent[0] < 30, f"Ctrl+C landed {landed[0] - sent[0]:.1f} s after it was sent"
     pids = {f.stem: int(f.read_text()) for f in pid_dir.glob("*.pid")}
     assert set(pids) == {"parent", "spawned", "grandchild"}
     assert [role for role, pid in pids.items() if not wait_gone(pid)] == []
