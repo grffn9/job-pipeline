@@ -13,6 +13,16 @@ def test_read_treats_anything_else_as_no_signal(answer):
     assert culture.read(answer) == 0
 
 
+@pytest.mark.parametrize("answer, score", [(0, 0), (3, 3), ("2", 2)])
+def test_parse_takes_a_score_on_the_scale(answer, score):
+    assert culture.parse(answer) == score
+
+
+@pytest.mark.parametrize("answer", [None, "", "great", 4, -1, 2.5, True, False, [3]])
+def test_parse_tells_an_answer_off_the_scale_from_a_real_zero(answer):
+    assert culture.parse(answer) is None
+
+
 def test_every_score_has_a_label_and_no_signal_has_none():
     assert culture.MAX_SCORE == 3
     assert [culture.label(s) for s in range(4)] == ["", "warning signs", "ordinary", "good signs"]
