@@ -147,7 +147,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
   the person connected in their AI profile in the portal, with nothing saved or connected here (the
   page has no connect panel and its setup links go to the portal), and an outage is `ProfileUnreachable` / `llm.AIUnreachable`, never
-  "no AI", so it can't fall to the server's; `service_tokens.py` keeps that token from every
+  "no AI", so it can't fall to the server's; a profile may also hold the owner's own plans
+  (`accounts.PLANS_PROVIDER` in `PROFILE_PROVIDERS`, never connectable here: a few-hour
+  `AI_PLANS_KEY` for the ai-plans service, the `ownOnly` `plans` backend in `ai_models.yaml`, which
+  takes only tasks with no web search or tools and never runs on a key set for the server); `service_tokens.py` keeps that token from every
   process the app starts; `job-pipeline import-account` copies existing files into one account,
   `remove-account` deletes one (never `OWNER_EMAIL`'s), `ui.account_archive` is the page's
   Download my data zip, `--account EMAIL` points a CLI command at an existing account's files

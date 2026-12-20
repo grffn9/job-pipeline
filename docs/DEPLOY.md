@@ -206,6 +206,21 @@ If the service can't be reached, the app uses what it last read for up to 10 min
 the account is told its profile can't be reached. It never falls back to the server's AI, even for
 an account you lend it to.
 
+#### Your own plans through ai-plans
+
+Where the server also runs an `ai-plans` service, which runs your own Claude, ChatGPT and
+Antigravity plans through their CLIs, the portal gives your profile alone one more connection:
+"Your plans", a key that works for a few hours. Your account then uses the `plans` backend in
+`ai_models.yaml`, the service's OpenAI-compatible endpoint with that key and model `plans` (Claude,
+then ChatGPT, then Antigravity). Set `AI_PLANS_URL` only if it isn't at the default,
+`http://ai-plans:8092/v1`.
+
+It takes only the tasks that need no web search and no tools: classifying, enriching and rating
+jobs, reading a pasted posting and drafting titles. Company suggestions, site scans and other web
+tasks, and the Apply agent, still need a provider that can do them. It is never the server's own
+AI: nobody else's account uses it, the single-user CLI doesn't either, and like any profile key it
+stays in memory and out of every CLI the app starts.
+
 Profiles work only with Cloudflare Access sign-in, which verifies each email. With
 `AUTH_PROVIDER=app` or the development bypass (`DEV_AUTH_EMAIL`) they stay off, and a service
 token's account has none.
