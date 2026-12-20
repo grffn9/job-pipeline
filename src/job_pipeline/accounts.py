@@ -480,8 +480,8 @@ class Credential:
         return self._fernet is not None
 
     def profile(self) -> dict | None:
-        """What the page shows of the person's AI profile in the portal; None: it has none
-        (central_ai.ProfileCredential)."""
+        """The person's AI profile in the portal, {"page", "error"}, where that is what supplies
+        their AI (central_ai.ProfileCredential); None: they connect it in this app."""
         return None
 
     def saved(self) -> bool:

@@ -1,8 +1,8 @@
 """A signed-in person's AI from their profile in the portal, which every app there shares.
 
 The portal's ai-profiles service keeps the keys. This app asks it for one person's, by the email
-their sign-in verified, holds them in memory only, and fills in what they haven't connected here
-themselves. An outage is never taken for an empty profile: that would hand the account to
+their sign-in verified, and holds them in memory only. Where it is on, it is the only place a
+person connects AI. An outage is never taken for an empty profile: that would hand the account to
 the server's own AI (cli._ui_workspace).
 """
 
@@ -26,13 +26,14 @@ from .accounts import PREFERRED, PROVIDERS, Credential, CredentialError
 from .service_tokens import PROFILE_TOKEN_VAR
 
 URL_VAR = "AI_PROFILE_URL"
-PAGE_VAR = "AI_PROFILE_PAGE"  # the portal's profile page, for the link in this app's Profile
+PAGE_VAR = "AI_PROFILE_PAGE"  # the portal's profile page, for this app's links to it
 TIMEOUT = 3  # seconds for the whole request
 FRESH = 60  # seconds a profile is used without asking again
 KEPT = 600  # seconds a profile is still used while the service can't be reached
 RETRY = 10  # seconds after a failure before asking again: one page view asks several times
 MAX_REPLY = 64 * 1024  # bytes
 UNREACHABLE = "your AI profile can't be reached right now: try again in a few minutes"
+IN_PORTAL = "your AI is set up in your AI profile in the portal, not in this app"
 
 log = logging.getLogger(__name__)
 
@@ -168,58 +169,41 @@ def profiles(environ: Mapping[str, str] | None = None) -> Profiles | None:
 
 
 class ProfileCredential(Credential):
-    """One account's AI where the portal keeps profiles: what it connected here first, then its
-    profile's. Only what it did here is ever written to its folder."""
+    """One account's AI where the portal keeps profiles: its profile's and no other. Keys and
+    sign-ins it saved in this app before stay in its folder, unused."""
 
     def __init__(self, profiles: Profiles, email: str, folder: Path, secret: str | None, **kw):
-        super().__init__(folder, secret, **kw)
+        super().__init__(folder, secret, **kw | {"claude": None})
         self._profiles, self._email = profiles, email
 
     def available(self) -> bool:
-        return True  # reading a profile needs no secret; saving a key here still does
+        return True
+
+    def can_save(self) -> bool:
+        return False
+
+    def _need_fernet(self, doing: str):
+        raise CredentialError(IN_PORTAL)
+
+    def _write(self, data: dict) -> None:
+        raise CredentialError(IN_PORTAL)
+
+    def _migrate_preferred(self, data: dict) -> None:
+        """The profile's choice is the only one."""
 
     def _read(self) -> dict:
-        here, lost = self._read_here()
-        self._migrate_preferred(here)
-        try:
-            profile = self._profiles.of(self._email)
-        except ProfileUnreachable:
-            if lost is None and self._connected(here):
-                return here
-            raise
-        if lost is not None and not profile.keys:
-            raise lost
-        data = profile.keys | here
-        if profile.preferred and data.get(PREFERRED) not in self._connected(data):
-            data[PREFERRED] = profile.preferred
-        return data
-
-    def _read_here(self) -> tuple[dict, CredentialError | None]:
-        """What it connected here, or nothing and why that can't be read."""
-        try:
-            return self._read_local(), None
-        except CredentialError as e:
-            return {}, e
-
-    def _worth_keeping(self, data: dict) -> bool:
-        # a provider picked here may be the profile's, with no key here
-        return bool(data.get(PREFERRED)) or super()._worth_keeping(data)
+        profile = self._profiles.of(self._email)
+        chosen = {PREFERRED: profile.preferred} if profile.preferred else {}
+        return profile.keys | chosen
 
     def profile(self) -> dict:
-        """The providers the profile supplies (not the ones a key here replaces), the portal's
-        page for changing them ("" when not set), why it can't be read, or "", and why the keys
-        saved here can't be ("unreadable"), or "": the profile's are used without them."""
+        """The portal's page for changing it ("" when not set), and why it can't be read, or ""."""
         try:
-            keys, error = self._profiles.of(self._email).keys, ""
+            self._profiles.of(self._email)
+            error = ""
         except ProfileUnreachable as e:
-            keys, error = {}, str(e)
-        here, lost = self._read_here()
-        return {
-            "providers": [p for p in PROVIDERS if p in keys and p not in here],
-            "page": self._profiles.page,
-            "error": error,
-            "unreadable": str(lost or ""),
-        }
+            error = str(e)
+        return {"page": self._profiles.page, "error": error}
 
 
 def credential(
@@ -228,8 +212,9 @@ def credential(
     profiles: Profiles | None,
     environ: Mapping[str, str] | None = None,
 ) -> Credential:
-    """The account's Credential (accounts.credential), filled in from the profile of the person
-    whose sign-in verified email. A service token has no email, and so no profile."""
+    """The account's Credential: the profile of the person whose sign-in verified email, or
+    without profiles what it connects here (accounts.credential). A service token has no email,
+    and so no profile."""
     email = (email or "").strip().lower()
     if profiles is None or not email:
         return accounts.credential(folder, environ)

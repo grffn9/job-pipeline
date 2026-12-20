@@ -110,37 +110,10 @@ def test_connect_validate_make_active_and_remove_from_the_account_page():
     assert key not in json.dumps(views)
 
 
-def test_ai_from_the_profile_can_be_made_active_but_not_removed_here():
-    page = "https://portal.example/profile"
-    before = ai_view("anthropic", "openai", active="anthropic", profile={"page": page})
-    before["providers"][1]["from_profile"] = True
-    (view,) = run_account(before, [], [])
-    openai, anthropic = view["providers"]["openai"], view["providers"]["anthropic"]
-    assert "Make active" in openai and "Save key" in openai and "Remove" not in openai
-    assert "From your AI profile. Save a key here to use it in this app instead." in openai
-    assert "Remove" in anthropic
-    assert "From your AI profile in the portal: OpenAI." in view["profile"]
-    assert view["links"] == [page]
-
-
 def test_without_a_way_to_save_the_choice_no_provider_can_be_made_active():
     view = ai_view("anthropic", "openai", active="anthropic", can_save=False)
     (shown,) = run_account(view, [], [])
     assert "Make active" not in shown["providers"]["openai"]
-
-
-def test_the_profile_is_shown_beside_an_error_about_the_keys_saved_here():
-    why = "can't read your saved AI keys (the server's secret changed): connect them again"
-    before = ai_view("openai", error=why, profile={"page": ""})
-    before["providers"][1]["from_profile"] = True
-    (view,) = run_account(before, [], [])
-    assert view["text"][1] == why and "OpenAI" in view["profile"]
-
-
-def test_a_profile_that_cant_be_read_doesnt_ask_to_connect_an_ai():
-    why = "your AI profile can't be reached right now: try again in a few minutes"
-    (view,) = run_account(ai_view(error=why, profile={"page": ""}), [], [])
-    assert view["text"] == ["", why, ""] and view["profile"] is None
 
 
 def test_oauth_failure_stays_visible_on_the_account_page():

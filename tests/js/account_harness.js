@@ -74,10 +74,7 @@ async function main() {
 
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const providers = elements.get("#ai-providers");
-  const profile = elements.get("#ai-profile");
   const view = () => ({
-    profile: profile.hidden ? null : profile.children.map((c) => c.textContent ?? c).join(""),
-    links: profile.children.flatMap((c) => (c.attrs?.href ? [c.attrs.href] : [])),
     text: ["#ai-key-status", "#ai-key-error", "#ai-key-notice"].map((id) => {
       const node = elements.get(id);
       return node.hidden ? "" : node.textContent;

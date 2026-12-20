@@ -37,6 +37,7 @@ const state = {
   statuses: [],
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
   ownKey: false, // whether this server can keep the account's own AI keys
+  portal: null, // {page}, where the account's AI comes from its AI profile in the portal, not from here
   agent: true, // whether its AI can build packets (runs Claude): the Apply and review buttons
   aiBusy: false, // a key being saved or removed, or a sign-in starting
   aiView: null, // the last /api/ai-key view, which the provider cards are drawn from
@@ -134,8 +135,8 @@ async function api(path, body) {
 }
 
 // The "connect an AI first" prompt every web AI action shows on ai_setup_required: the server's
-// reason as text, and a link to the account page, where a provider is connected. slot is the id
-// of the element it goes in; "" for message clears it.
+// reason as text, and a link to where a provider is connected (aiSetupLink). slot is the id of the
+// element it goes in; "" for message clears it.
 function showAiSetup(slot, message) {
   const holder = $(`#${slot}`);
   holder.hidden = !message;
@@ -143,10 +144,19 @@ function showAiSetup(slot, message) {
     ...(message
       ? [
           el("p", { class: "ai-setup-text", text: message }),
-          el("a", { class: "button primary", href: "/account", text: "Set up your AI on the account page" }),
+          aiSetupLink("button primary", "Set up your AI on the account page"),
         ]
       : []),
   );
+}
+
+// The link to where this account's AI is set up: its AI profile in the portal, where that supplies
+// it (null when the server doesn't know its address), else the account page, with that text.
+function aiSetupLink(className, accountText) {
+  if (!state.portal) return el("a", { class: className, href: "/account", text: accountText });
+  if (!state.portal.page) return null;
+  const link = { class: className, href: state.portal.page, target: "_blank", rel: "noopener noreferrer" };
+  return el("a", { ...link, text: "Open your AI profile in the portal" });
 }
 
 // Show the setup prompt in slot when e is the server's "no AI connected" answer; false otherwise.
@@ -1026,12 +1036,13 @@ function renderRemoved() {
 }
 
 function applyBlocked(job) {
+  const place = state.portal ? "your AI profile in the portal" : "your Profile";
   if (!state.ai) {
     return state.ownKey
-      ? "Apply needs AI: connect your own in your Profile, or ask the server's owner"
+      ? `Apply needs AI: connect your own in ${place}, or ask the server's owner`
       : "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
   }
-  if (!state.agent) return "Building a packet needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in your Profile";
+  if (!state.agent) return `Building a packet needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in ${place}`;
   if (job.status === "ready") return "Its packet is built: Review it, then submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
@@ -3201,20 +3212,24 @@ function canBuild(view) {
 
 function showAiKey(view) {
   state.ownKey = view.available;
+  state.portal = view.profile || null;
   const section = $("#ai-key");
-  section.hidden = !view.available;
+  section.hidden = !view.available || Boolean(state.portal);
   if (!view.available) return;
   if ("ai" in view) state.ai = view.ai !== false;
   if ("agent" in view) state.agent = canBuild(view);
+  if (state.portal) {
+    if (!state.ai) showAiSetup("ai-setup-page", "Job suggestions, AI-checked scans and application packets need AI: set it up in your AI profile in the portal.");
+    if (state.columns.length) renderGrid(); // its Apply buttons say where to set it up
+    return;
+  }
   const providers = view.providers || [];
   const connected = providers.filter((p) => p.connected).map((p) => p.label);
   // With no AI at all, connecting one is the first thing the Profile asks for.
   section.className = state.ai ? "ai-key" : "ai-key first";
   $("#ai-key-title").textContent = state.ai ? "Your AI" : "Connect your AI to get started";
   let status;
-  if (!connected.length && view.profile && view.error) {
-    status = ""; // whether they have AI isn't known: the error says why
-  } else if (!connected.length) {
+  if (!connected.length) {
     status = state.ai
       ? "This server lends you its AI. To use your own instead, connect it here: it is billed to your account, stored encrypted, and never shown again."
       : "Job suggestions, AI-checked scans and application packets run on your own AI account, billed to you. Connect one: it is stored encrypted and never shown again. You can answer the questions below first and connect it later.";
@@ -3224,31 +3239,11 @@ function showAiKey(view) {
   }
   $("#ai-key-status").textContent = status;
   state.aiView = view;
-  showAiProfile(view);
   renderProviders();
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
   showAiCap(view);
-}
-
-// What the person's AI profile in the portal supplies, with the way to it. Hidden on a server
-// with no profiles, and while theirs can't be read, which the panel's error says.
-function showAiProfile(view) {
-  const slot = $("#ai-profile");
-  const supplied = (view.providers || []).filter((p) => p.from_profile).map((p) => p.label);
-  slot.hidden = !view.profile || (Boolean(view.error) && !supplied.length);
-  if (slot.hidden) return;
-  const text = supplied.length
-    ? `From your AI profile in the portal: ${supplied.join(", ")}.`
-    : "You can also set up your AI once for every app, in your AI profile in the portal.";
-  const page = view.profile.page;
-  slot.replaceChildren(
-    page ? `${text} ` : text,
-    ...(page
-      ? [el("a", { href: page, target: "_blank", rel: "noopener noreferrer", text: "Open your AI profile" })]
-      : []),
-  );
 }
 
 // What a provider opens here, in a line.
@@ -3277,7 +3272,7 @@ function providerCard(p) {
       },
     },
     input,
-    el("button", { type: "submit", class: p.connected ? "" : "primary", text: p.connected && !p.from_profile ? "Replace key" : "Save key" }),
+    el("button", { type: "submit", class: p.connected ? "" : "primary", text: p.connected ? "Replace key" : "Save key" }),
     el("a", { href: p.key_url, target: "_blank", rel: "noopener noreferrer", text: "Get a key" }),
   );
   const methods = p.methods || [];
@@ -3305,17 +3300,11 @@ function providerCard(p) {
       { class: "ai-provider-head" },
       el("strong", { text: p.label }),
       p.connected ? el("span", { class: "ai-badge", text: "Connected" }) : null,
-      p.connected && !p.from_profile
+      p.connected
         ? el("button", { type: "button", class: "ai-disconnect", text: "Disconnect", onclick: () => removeAiKey(p) })
         : null,
     ),
     el("p", { class: "muted small", text: `${p.note} ${providerUses(p)}`.trim() }),
-    p.from_profile
-      ? el("p", {
-          class: "muted small",
-          text: "From your AI profile." + (keyForm ? " Save a key here to use it in this app instead." : ""),
-        })
-      : null,
     unavailable ? el("p", { class: "muted small ai-unavailable", text: p.unavailable }) : null,
     action,
     action && keyForm && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
@@ -4360,10 +4349,9 @@ async function makePrep(job, refresh) {
 function showInterviewAiSetup(message) {
   $("#interview-ai-setup").hidden = !message;
   $("#interview-ai-setup-text").textContent = message || "";
-  const link = $("#interview-ai-setup-link");
-  link.replaceChildren(
-    ...(message ? [el("a", { href: "/account", text: "Open the account page" })] : []),
-  );
+  $("#interview-ai-setup-open").hidden = Boolean(state.portal); // it opens the Profile's panel
+  const link = message && aiSetupLink("", "Open the account page");
+  $("#interview-ai-setup-link").replaceChildren(...(link ? [link] : []));
 }
 
 // --- wiring ---

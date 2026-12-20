@@ -384,7 +384,7 @@ def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> 
     if not (env.get("ANTHROPIC_API_KEY") or "").strip() and not on_openrouter(env):
         raise LLMError(
             "building a packet on your own AI needs Claude, Anthropic, OpenRouter or GitHub "
-            "Copilot connected: connect one in your Profile"
+            "Copilot connected"
         )
 
 

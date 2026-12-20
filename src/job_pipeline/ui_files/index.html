@@ -71,12 +71,12 @@
         <div class="survey-stage" id="survey-stage">
           <p class="muted">Loading the setup questions…</p>
         </div>
-        <!-- Shown when this server can keep an account's own AI (app.js showAiKey): first, above
+        <!-- Shown when this server can keep an account's own AI, never where that comes from the
+             person's AI profile in the portal (app.js showAiKey): first, above
              the questions, while the account has no AI at all, else under them. -->
         <section class="ai-key" id="ai-key" aria-labelledby="ai-key-title" hidden>
           <h2 id="ai-key-title">Your AI</h2>
           <p class="muted" id="ai-key-status"></p>
-          <p class="muted" id="ai-profile" hidden></p>
           <!-- One card per provider: sign in, paste a key, or disconnect (app.js providerCard). -->
           <ul class="ai-providers" id="ai-providers" aria-label="AI providers"></ul>
           <p class="survey-error" id="ai-key-error" role="alert" hidden></p>

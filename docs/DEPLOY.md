@@ -192,17 +192,19 @@ in `.env`, all unset by default:
 - `AI_PROFILE_URL` is the service's address on the Docker network, `http://ai-profiles:8091`.
 - `AI_PROFILE_TOKEN` is this app's own token for it. Both are needed to turn profiles on. The token
   can ask for any allowed person's keys, so no scan, build or agent the app starts gets it.
-- `AI_PROFILE_PAGE` is the portal's profile page, `https://<portal>/profile`, for a link in the
-  Profile tab. Without it the tab names the profile in plain text.
+- `AI_PROFILE_PAGE` is the portal's profile page, `https://<portal>/profile`, which the page links
+  to wherever it asks someone to set up their AI. Without it the page names the profile in plain
+  text.
 
-A key someone saves in this app wins over their profile's key for the same provider, as does a
-provider they make active here; the profile fills in the rest. Profile keys stay in memory, for
-about a minute, and are never written to `/data`. Reading them doesn't need
-`JOB_PIPELINE_SECRET_KEY`; saving a key or making a provider active here still does.
+With profiles on, the portal is the only place to connect AI: the Profile tab has no AI panel, and
+keys or plan sign-ins someone saved in this app before stay in their folder, unused. A monthly cap
+set here before still applies, but can't be changed in the page. Without one, each provider keeps
+the limit in `ai_models.yaml`. Profile keys stay in memory, for about a minute, are never written
+to `/data`, and don't need `JOB_PIPELINE_SECRET_KEY`.
 
 If the service can't be reached, the app uses what it last read for up to 10 minutes. After that
-an account with AI connected here runs on that alone, and any other is told its profile can't be
-reached. It never falls back to the server's AI, even for an account you lend it to.
+the account is told its profile can't be reached. It never falls back to the server's AI, even for
+an account you lend it to.
 
 Profiles work only with Cloudflare Access sign-in, which verifies each email. With
 `AUTH_PROVIDER=app` or the development bypass (`DEV_AUTH_EMAIL`) they stay off, and a service
