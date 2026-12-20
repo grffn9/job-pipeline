@@ -15,6 +15,7 @@ import pytest
 from test_ui import FakeAccess, FakeServer, call, insert, set_up_profile
 
 from job_pipeline import accounts, agent, central_ai, cli, llm, model_backends, pages, ui
+from job_pipeline.claude_login import ClaudeLogin
 
 REAL_SERVE = ui.serve
 TOKEN = "made-up-profile-token"
@@ -284,11 +285,6 @@ def credential(folder, profiles, secret=SECRET, email=EMAIL):
     return central_ai.credential(folder, email, profiles, env)
 
 
-def saved_here(cred) -> dict:
-    """What this app's own encrypted file holds, read without the profile."""
-    return accounts.Credential(cred.path.parent, SECRET)._read()
-
-
 def test_an_accounts_ai_can_be_its_profiles(service, ada):
     service.answer(ANTHROPIC, OPENAI, preferred="openai")
     assert ada.saved() and ada.providers() == ["anthropic", "openai"]
@@ -301,51 +297,63 @@ def test_an_accounts_ai_can_be_its_profiles(service, ada):
     assert list(ada.path.parent.iterdir()) == []  # no key reaches the disk
 
 
-def test_with_no_profile_the_account_has_no_ai(ada):
-    assert not ada.saved() and ada.providers() == []
+@pytest.fixture
+def saved_before(tmp_path, monkeypatch):
+    """An Anthropic key, the choice to use it and a Claude plan, kept in Ada's folder from before
+    her AI came from the portal. Returns the key file."""
+    monkeypatch.setattr(accounts, "check_key", lambda *args, **kwargs: True)
+    monkeypatch.setattr(ClaudeLogin, "connected", lambda self: True)
+    here = accounts.credential(tmp_path, {accounts.SECRET_VAR: SECRET})
+    here.save(OWN_ANTHROPIC)
+    here.set_preferred("anthropic")
+    assert here.providers() == ["claude", "anthropic"]
+    return here.path
 
 
-def test_a_key_saved_here_wins_and_the_profile_fills_in_the_rest(service, ada):
-    service.answer(ANTHROPIC, OPENAI)
-    ada.save(OWN_ANTHROPIC)
-    assert ada.keys() == {"anthropic": OWN_ANTHROPIC, "openai": PROFILE_OPENAI}
-    assert ada.profile()["providers"] == ["openai"]
-    assert saved_here(ada) == {"anthropic": OWN_ANTHROPIC}
-    ada.remove("anthropic")
+def test_ai_saved_in_this_app_before_is_kept_but_never_used(service, ada, saved_before):
+    kept = saved_before.read_bytes()
+    assert not ada.saved() and ada.providers() == [] and ada.logins() == {}
+    ada._profiles._copies.clear()
+    service.answer(OPENAI, ANTHROPIC, preferred="openai")
     assert ada.keys() == {"anthropic": PROFILE_ANTHROPIC, "openai": PROFILE_OPENAI}
-    assert not ada.path.exists()
+    assert ada.preferred_provider() == "openai" and ada.agent_provider() == "anthropic"
+    assert OWN_ANTHROPIC not in ada.environ().values()
+    assert saved_before.read_bytes() == kept
 
 
-def test_a_provider_picked_here_wins_over_the_profiles_and_copies_no_key(service, ada):
-    service.answer(ANTHROPIC, OPENAI, preferred="openai")
-    ada.set_preferred("anthropic")
-    assert ada.preferred_provider() == "anthropic"
-    assert saved_here(ada) == {"_preferred": "anthropic"}
-    ada.save(OWN_GEMINI, "gemini")
-    ada.remove("gemini")
-    assert ada.preferred_provider() == "anthropic"
-    ada.set_preferred(None)
-    assert ada.preferred_provider() == "openai" and not ada.path.exists()
+def test_in_an_outage_ai_saved_in_this_app_before_is_no_fallback(service, ada, saved_before):
+    service.answer(status=503)
+    with pytest.raises(central_ai.ProfileUnreachable):
+        ada.keys()
 
 
-def test_removing_the_active_key_here_leaves_the_profiles_choice(service, ada):
-    service.answer(OPENAI, preferred="openai")
-    ada.save(OWN_ANTHROPIC)
-    ada.save(OWN_GEMINI, "gemini")
-    ada.set_preferred("anthropic")
-    ada.remove("anthropic")
-    assert ada.preferred_provider() == ada.active_provider() == "openai"
-
-
-def test_a_profile_is_read_without_the_servers_secret_but_saving_here_needs_it(
-    service, tmp_path, profiles
-):
+@pytest.mark.parametrize("secret", [SECRET, None])
+def test_a_profile_is_read_without_the_servers_secret(service, tmp_path, profiles, secret):
     service.answer(ANTHROPIC)
-    ada = credential(tmp_path, profiles, secret=None)
+    ada = credential(tmp_path, profiles, secret=secret)
     assert ada.available() and not ada.can_save()
     assert ada.key() == PROFILE_ANTHROPIC and ada.environ()["ANTHROPIC_API_KEY"]
-    with pytest.raises(accounts.CredentialError, match=accounts.SECRET_VAR):
-        ada.save(OWN_ANTHROPIC)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda cred: cred.save(OWN_GEMINI, "gemini"),
+        lambda cred: cred.remove("anthropic"),
+        lambda cred: cred.set_preferred("anthropic"),
+        lambda cred: cred.start_oauth("openrouter", "https://jobs.example/?ai_connect=openrouter"),
+    ],
+)
+def test_ai_is_only_connected_or_changed_in_the_portal(service, ada, saved_before, change):
+    service.answer(ANTHROPIC)
+    kept = saved_before.read_bytes()
+    with pytest.raises(accounts.CredentialError, match="in the portal"):
+        change(ada)
+    assert saved_before.read_bytes() == kept
+
+
+def test_with_no_profile_the_account_has_no_ai(ada):
+    assert not ada.saved() and ada.providers() == []
 
 
 def test_a_copilot_token_from_the_profile_is_used_as_it_is(service, ada, monkeypatch):
@@ -368,49 +376,6 @@ def test_an_outage_is_an_error_and_never_an_account_with_no_ai(service, ada):
     assert ada.profile()["error"] == central_ai.UNREACHABLE
     with pytest.raises(llm.AIUnreachable, match="can't be reached"):
         llm.user_backend(ada.path.parent, credential=ada)
-
-
-def test_in_an_outage_the_ai_connected_here_still_works(service, ada, clock):
-    service.answer(OPENAI)
-    ada.save(OWN_ANTHROPIC)
-    service.answer(status=503)
-    clock.now += central_ai.KEPT + 1
-    assert ada.keys() == {"anthropic": OWN_ANTHROPIC}
-    assert ada.profile() == {
-        "providers": [], "page": "", "error": central_ai.UNREACHABLE, "unreadable": "",
-    }  # fmt: skip
-
-
-def test_saving_in_an_outage_keeps_the_other_keys_saved_here(service, ada):
-    service.answer(status=503)
-    ada.save(OWN_ANTHROPIC)
-    ada.save(OWN_GEMINI, "gemini")
-    assert saved_here(ada) == {"anthropic": OWN_ANTHROPIC, "gemini": OWN_GEMINI}
-
-
-@pytest.mark.parametrize("secret", [None, "b2xkLXNlY3JldC1tYWRlLWZvci10aGVzZS10ZXN0cyE="])
-def test_keys_saved_here_that_cant_be_read_dont_hide_the_profiles(
-    service, tmp_path, profiles, secret
-):
-    credential(tmp_path, profiles).save(OWN_GEMINI, "gemini")
-    ada = credential(tmp_path, profiles, secret=secret)
-    service.answer(OPENAI)
-    assert ada.keys() == {"openai": PROFILE_OPENAI}
-    assert ada.environ()["OPENAI_API_KEY"] == PROFILE_OPENAI
-    assert "can't" in ada.profile()["unreadable"]
-
-
-def test_keys_saved_here_that_cant_be_read_are_an_error_with_nothing_in_the_profile(
-    service, tmp_path, profiles, clock
-):
-    credential(tmp_path, profiles).save(OWN_GEMINI, "gemini")
-    ada = credential(tmp_path, profiles, secret=None)
-    with pytest.raises(accounts.CredentialError, match=accounts.SECRET_VAR):
-        ada.keys()
-    service.answer(status=503)
-    clock.now += central_ai.KEPT + 1
-    with pytest.raises(central_ai.ProfileUnreachable):  # the profile may have AI
-        ada.keys()
 
 
 def test_a_runs_settings_all_come_from_one_reading_of_the_profile(tmp_path):
@@ -600,7 +565,6 @@ def test_ai_gone_since_the_check_never_hands_an_account_to_ai_it_wasnt_lent(
 def test_a_packet_waiting_when_the_profile_goes_says_so_and_doesnt_start(service, server):
     service.answer(ANTHROPIC)
     ws = server.start().workspace_for(BOB)
-    ws.credential.save(OWN_GEMINI, "gemini")  # which can't build one
     assert ws.may_run_agent()
     ws.credential._profiles._copies.clear()
     service.answer(status=503)
@@ -609,8 +573,6 @@ def test_a_packet_waiting_when_the_profile_goes_says_so_and_doesnt_start(service
         assert ws.runs.wait_idle(10)
     assert [r["error"] for r in ws.runs.snapshot()] == [central_ai.UNREACHABLE] * 2
     assert server.launched == []
-    ws.scan_run.start(["Fidelity"])  # which Gemini can do
-    assert ws.scan_run.wait_idle(10) and len(server.launched) == 1
 
 
 def test_a_service_token_is_never_looked_up(service, server):
@@ -641,7 +603,7 @@ def test_the_development_bypass_verifies_nobody_so_profiles_are_off(
     assert "AI profiles: off" in capsys.readouterr().out
 
 
-# --- the Profile page's panel ---
+# --- what the page is told ---
 
 
 @pytest.fixture
@@ -663,42 +625,32 @@ def ask(site, method, path, body=None):
     return status, data
 
 
-def card(view, provider) -> dict:
-    return next(p for p in view["providers"] if p["id"] == provider)
-
-
-def test_the_panel_says_which_ai_comes_from_the_profile(service, site):
+def test_the_page_is_told_its_ai_is_the_portals_and_gets_no_way_to_connect_any(service, site):
     service.answer(OPENAI)
     view = ask(site, "GET", "/api/ai-key")[1]
     assert view["profile"] == {"page": "https://portal.example/profile"}
-    openai, gemini = card(view, "openai"), card(view, "gemini")
-    assert openai["connected"] and openai["from_profile"] and openai["methods"] == ["key"]
-    assert not gemini["connected"] and not gemini["from_profile"]
-    own = "sk-proj-" + "o" * 40
-    status, view = ask(site, "POST", "/api/ai-key", {"key": own, "provider": "openai"})
-    assert status == 200 and not card(view, "openai")["from_profile"]
-    assert site.app.workspace_for(ADA).credential.keys() == {"openai": own}
+    assert [p["id"] for p in view["providers"] if p["connected"]] == ["openai"]
+    assert view["can_save"] is False and all(p["methods"] == [] for p in view["providers"])
+    status, data = ask(site, "POST", "/api/ai-key", {"key": OWN_GEMINI, "provider": "gemini"})
+    assert status == 400 and "in the portal" in data["error"]
+    assert ask(site, "POST", "/api/ai-key/claude", {})[0] == 409
 
 
-def test_without_the_servers_secret_the_panel_offers_no_way_to_save(service, site, monkeypatch):
-    service.answer(OPENAI)
-    site.app.workspace_for(ADA).credential._fernet = None
-    view = ask(site, "GET", "/api/ai-key")[1]
-    assert view["available"] and card(view, "openai")["from_profile"]
-    assert all(p["methods"] == [] for p in view["providers"])
-    assert view["can_save"] is False  # nor to pick a provider, which is saved too
+def test_what_needs_ai_says_to_connect_it_in_the_portal(service, site):
+    ws = site.app.workspace_for(ADA)
+    set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
+    with ws.open_db(create=True) as db:
+        job = insert(db, title="Engineer")
+    ws.ai = False  # the owner lends her none
+    status, data = ask(site, "POST", "/api/apply", {"ids": [job]})
+    assert status == 409 and "in your AI profile in the portal" in data["error"]
+    ws.credential._profiles._copies.clear()
+    service.answer(OPENAI)  # which can't build packets
+    status, data = ask(site, "POST", "/api/apply", {"ids": [job]})
+    assert status == 403 and "in your AI profile in the portal" in data["error"]
 
 
-def test_the_panel_says_keys_saved_here_cant_be_read_beside_the_profiles(service, site):
-    service.answer(OPENAI)
-    cred = site.app.workspace_for(ADA).credential
-    cred.path.write_bytes(b"encrypted under an older secret")
-    view = ask(site, "GET", "/api/ai-key")[1]
-    assert "connect them again" in view["error"]
-    assert card(view, "openai")["connected"] and card(view, "openai")["from_profile"]
-
-
-def test_in_an_outage_the_panel_and_apply_say_the_profile_cant_be_reached(service, site):
+def test_in_an_outage_the_page_and_apply_say_the_profile_cant_be_reached(service, site):
     service.answer(status=503)
     view = ask(site, "GET", "/api/ai-key")[1]
     assert view["error"] == central_ai.UNREACHABLE
@@ -709,10 +661,3 @@ def test_in_an_outage_the_panel_and_apply_say_the_profile_cant_be_reached(servic
         job = insert(db, title="Engineer")
     status, data = ask(site, "POST", "/api/apply", {"ids": [job]})
     assert status == 503 and data == {"error": central_ai.UNREACHABLE, "code": "ai_unreachable"}
-
-
-def test_in_an_outage_with_ai_connected_here_the_panel_still_says_so(service, site):
-    service.answer(status=503)
-    ask(site, "POST", "/api/ai-key", {"key": OWN_ANTHROPIC, "provider": "anthropic"})
-    view = ask(site, "GET", "/api/ai-key")[1]
-    assert view["error"] == central_ai.UNREACHABLE and card(view, "anthropic")["connected"]

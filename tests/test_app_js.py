@@ -2940,40 +2940,49 @@ def test_once_connected_the_ai_panel_moves_under_the_questions_and_can_disconnec
 PORTAL = "https://portal.example/profile"
 
 
-def profile_view(*connected, page=PORTAL, **extra):
-    """The panel's view where OpenAI comes from the person's AI profile."""
-    view = ai_view("openai", *connected) | {"profile": {"page": page}} | extra
-    view["providers"][2]["from_profile"] = True
+def portal_view(*connected, page=PORTAL, **extra):
+    """The view on a server whose accounts' AI comes from their AI profile in the portal."""
+    view = ai_view(*connected) | {"profile": {"page": page}} | extra
+    for p in view["providers"]:
+        p["methods"] = []
     return view
 
 
-def test_ai_from_the_profile_has_no_disconnect_and_a_key_here_can_replace_it():
-    shown = run_page(no_ai_views(profile_view("anthropic")))
-    cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
-    assert cards["openai"] == ["Save key"]
-    assert cards["anthropic"] == ["Disconnect", "Replace key"]  # connected here
-    assert "From your AI profile in the portal: OpenAI." in shown["aiKey"]["profile"]
-    assert PORTAL in shown["links"]
-    assert any("Save a key here to use it in this app instead" in t for t in shown["text"])
+@pytest.mark.parametrize("connected", [(), ("openai",)])
+def test_where_ai_comes_from_the_portal_the_page_has_no_ai_panel(connected):
+    lent = portal_view(*connected, ai=True)  # as by a server that lends its own
+    shown = run_page(no_ai_views(lent) | {"/api/auth/me": {"user": {}, "ai": True}})
+    assert not shown["aiKey"]["shown"] and shown["aiKey"]["cards"] == []
+    assert not shown["aiSetups"]["ai-setup-page"]["shown"]
+
+
+def test_an_account_with_no_ai_is_sent_to_the_portal_to_set_it_up():
+    shown = run_page(no_ai_views(portal_view()), locked=True)
+    prompt = shown["aiSetups"]["ai-setup-page"]
+    assert prompt["shown"] and prompt["links"] == [PORTAL]
+    assert "in your AI profile in the portal" in prompt["text"]
+    assert not shown["aiKey"]["shown"]
 
 
 def test_without_the_portals_address_the_profile_is_named_in_plain_text():
-    shown = run_page(no_ai_views(profile_view(page="")))
-    assert "OpenAI" in shown["aiKey"]["profile"] and "Open your" not in shown["aiKey"]["profile"]
-    assert run_page(no_ai_views())["aiKey"]["profile"] is None  # a server with no profiles
+    prompt = run_page(no_ai_views(portal_view(page="")))["aiSetups"]["ai-setup-page"]
+    assert prompt["shown"] and prompt["links"] == []
 
 
-def test_the_profile_is_shown_beside_an_error_about_the_keys_saved_here():
-    why = "can't read your saved AI keys (the server's secret changed): connect them again"
-    shown = run_page(no_ai_views(profile_view(error=why)))["aiKey"]
-    assert shown["error"] == why and "OpenAI" in shown["profile"]
-
-
-def test_a_profile_that_cant_be_read_never_reads_as_the_servers_ai():
-    why = "your AI profile can't be reached right now: try again in a few minutes"
-    view = ai_view(ai=True) | {"saved": True, "error": why, "profile": {"page": PORTAL}}
-    shown = run_page(no_ai_views(view))["aiKey"]
-    assert (shown["error"], shown["status"], shown["profile"]) == (why, "", None)
+def test_where_ai_comes_from_the_portal_every_setup_prompt_links_there():
+    portal = {"/api/ai-key": portal_view(ai=True)}
+    shown = run_page(
+        views([job(12)]) | portal,
+        actions=["apply", "apply-go"],
+        statuses={"/api/apply": SETUP_409},
+    )
+    assert shown["aiSetups"]["ai-setup-page"]["links"] == [PORTAL]
+    shown = open_interviews(
+        interview_views([interview_job()]) | portal,
+        [{"interviewClick": "prep-generate", "id": 7}],
+        statuses={"/api/interviews/prep": SETUP_409},
+    )
+    assert shown["interviewSetupLinks"] == [PORTAL]
 
 
 def test_a_pasted_key_is_saved_for_its_provider_and_never_kept_on_the_page():

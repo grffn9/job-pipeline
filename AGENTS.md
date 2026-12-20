@@ -131,9 +131,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`; its apply agent signs in
   with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
   `Workspace.may_run_agent` keeps Apply off without either); with `AI_PROFILE_URL` and
-  `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` fills in what the person connected in
-  their AI profile in the portal under the account's own keys (`_read`; what is written back comes
-  from `_read_local` only), and an outage is `ProfileUnreachable` / `llm.AIUnreachable`, never
+  `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
+  the person connected in their AI profile in the portal, with nothing saved or connected here (the
+  page has no connect panel and its setup links go to the portal), and an outage is `ProfileUnreachable` / `llm.AIUnreachable`, never
   "no AI", so it can't fall to the server's; `service_tokens.py` keeps that token from every
   process the app starts; `job-pipeline import-account` copies existing files into one account,
   `remove-account` deletes one (never `OWNER_EMAIL`'s), `ui.account_archive` is the page's

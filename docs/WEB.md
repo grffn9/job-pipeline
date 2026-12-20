@@ -235,6 +235,10 @@ the runs that failed (a non-zero exit code, or none) and those with no end recor
 ledger passes 2 MB, entries older than 31 days are dropped, run entries included, so the report
 reaches back about a month.
 
+On a server that gets people's AI from their [AI profile in a portal](DEPLOY.md#ai-profiles-from-the-portal),
+that profile is the only place to connect it, and the Profile tab has no AI panel. The rest of
+this section is for a server without one.
+
 With `JOB_PIPELINE_SECRET_KEY` set (make one with `job-pipeline secret-key`), any account can
 connect its own AI in its Profile tab. While an account has no AI, the Profile opens with a
 **Connect your AI to get started** panel above the questions; once it has some, the panel sits

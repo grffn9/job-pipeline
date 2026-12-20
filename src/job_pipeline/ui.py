@@ -606,16 +606,11 @@ def ai_provider(
     cred: accounts.Credential,
     *,
     active: bool = False,
-    from_profile: bool = False,
 ) -> dict:
     """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
     code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
-    get a key, what it opens here, and whether it is connected. from_profile: its key is the
-    person's AI profile's, so it is changed in the portal and here only a key can replace it.
-    Never its key."""
+    get a key, what it opens here, and whether it is connected. Never its key."""
     methods = [provider.signin] if provider.signin and cred.can_sign_in(provider.id) else []
-    if from_profile:
-        methods = []
     unavailable = ""
     if provider.signin == "terminal" and cred.claude is not None:
         unavailable = cred.claude.unavailable()
@@ -626,7 +621,6 @@ def ai_provider(
         "label": provider.label,
         "connected": connected,
         "active": active,
-        "from_profile": from_profile,
         "methods": methods + (["key"] if provider.pasted else []) if cred.can_save() else [],
         "unavailable": unavailable,
         "key_url": provider.key_url,
@@ -2625,6 +2619,12 @@ class Handler(BaseHTTPRequestHandler):
     def _onboarding(self) -> survey.Onboarding:
         return self._ws().onboarding
 
+    def _ai_place(self) -> str:
+        """Where this account connects its AI, for a message."""
+        cred = self._ws().credential
+        in_portal = cred is not None and cred.profile() is not None
+        return "your AI profile in the portal" if in_portal else "your Profile"
+
     def _no_ai(self, what: str) -> str:
         """Why this account can't do what (it would spend the server's AI account), or ""."""
         ws = self._ws()
@@ -2635,7 +2635,7 @@ class Handler(BaseHTTPRequestHandler):
         if own:
             return (
                 f"{what} needs AI: connect your own (Anthropic, OpenRouter, OpenAI or Gemini) "
-                "in your Profile, or ask whoever runs this server to let you use theirs"
+                f"in {self._ai_place()}, or ask whoever runs this server to let you use theirs"
             )
         return (
             f"{what} uses the server's AI account, which {who} isn't allowed to use: "
@@ -2658,7 +2658,7 @@ class Handler(BaseHTTPRequestHandler):
         if setup_required and not ws.may_use_ai():
             raise AISetupRequired(
                 f"{what} needs AI: connect your own (Claude, Anthropic, OpenRouter or GitHub "
-                "Copilot) in your Profile"
+                f"Copilot) in {self._ai_place()}"
             )
         self._need_ai(what)
         if not ws.may_run_agent():
@@ -2668,7 +2668,7 @@ class Handler(BaseHTTPRequestHandler):
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
                 f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
-                "your Profile",
+                + self._ai_place(),
             )
 
     # --- the account's own AI: keys saved and removed here, never sent back ---
@@ -2687,8 +2687,7 @@ class Handler(BaseHTTPRequestHandler):
             error = redact.paths(str(e))
         profile = cred.profile()
         if profile and not error:
-            error = profile["error"] or redact.paths(profile["unreadable"])
-        supplied = profile["providers"] if profile else []
+            error = profile["error"]
         cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
         return {
             "available": True,
@@ -2699,13 +2698,7 @@ class Handler(BaseHTTPRequestHandler):
             "active_provider": active,
             "preferred_provider": preferred,
             "providers": [
-                ai_provider(
-                    p,
-                    p.id in connected,
-                    cred,
-                    active=(p.id == active),
-                    from_profile=p.id in supplied,
-                )
+                ai_provider(p, p.id in connected, cred, active=(p.id == active))
                 for p in accounts.PROVIDERS.values()
             ],
             "ai": ws.may_use_ai(),

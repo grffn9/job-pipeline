@@ -2168,7 +2168,7 @@ def _own_keys_line(secret: bool) -> str:
 def _profiles_line(access: bool) -> str:
     """What the server says at start about people's AI profiles in the portal."""
     if access:
-        return "AI profiles: on (an account uses the AI its person set up in the portal)"
+        return "AI profiles: on (an account's own AI is the one its person set up in the portal)"
     return "AI profiles: off (only Cloudflare Access sign-in verifies whose email it is)"
 
 
@@ -2304,7 +2304,8 @@ def cmd_ui(args) -> int:
         for line in _sign_in_lines(sign_in, server.url):
             _print(line)
         _print(_ai_line(policy, host_ai))
-        _print(_own_keys_line(secret))
+        if not verified:
+            _print(_own_keys_line(secret))
         if ai_profiles is not None:
             _print(_profiles_line(access))
         _print(_limits_line(limits))

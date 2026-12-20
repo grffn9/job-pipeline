@@ -132,7 +132,7 @@ def own_cap(environ=None) -> float | None:
 # the exception into it, and nothing is sent to any provider first.
 AI_SETUP_REQUIRED = "ai_setup_required"
 AI_SETUP_STATUS = 409
-NO_AI = "Connect your AI first: add an AI key or sign-in in your account settings."
+NO_AI = "Connect your AI first: this needs an AI key or sign-in of your own."
 # The owner's explicit opt-in (off by default) to lend this server's own AI, its API keys in
 # the environment and its CLI logins, to the web accounts accounts.Policy allows
 # (OWNER_EMAIL, or AI_ALLOWED_EMAILS; setting AI_ALLOWED_EMAILS also opts in). Off, every web
