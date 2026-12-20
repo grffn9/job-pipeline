@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from job_pipeline import accounts, agent, ai_adapters, cli, link_check, llm, model_backends, pages
+from job_pipeline.auth import users
 
 
 @pytest.fixture(autouse=True)
@@ -172,6 +173,15 @@ def fake_bridge(monkeypatch):
     monkeypatch.setattr(model_backends, "available", lambda: True)
     monkeypatch.setattr(model_backends, "call", bridge)
     return bridge
+
+
+@pytest.fixture(autouse=True)
+def cheap_password_hashes(request, monkeypatch):
+    """Hash passwords at a token scrypt cost: at the real one (about 50 ms a hash) the sign-in
+    tests spent most of their time hashing. A hash still records its cost, so checking it works
+    the same. Tests marked real_password_hashes keep the real cost."""
+    if not request.node.get_closest_marker("real_password_hashes"):
+        monkeypatch.setattr(users, "SCRYPT_N", 2**4)
 
 
 @pytest.fixture(autouse=True)

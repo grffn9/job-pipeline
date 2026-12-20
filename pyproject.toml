@@ -51,3 +51,6 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
+markers = [
+    "real_password_hashes: hash passwords at the real scrypt cost (tests/conftest.py makes it cheap)",
+]
