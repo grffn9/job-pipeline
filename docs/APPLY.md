@@ -294,4 +294,5 @@ solves a check, and still stops before Submit. Opening that browser needs Playwr
 - **Stops on blockers**: Stops immediately on sign-in / login / account creation (such as Workday
   per-tenant accounts), CAPTCHAs, bot checks, or verification codes. Account creation and CAPTCHA
   solving are never attempted: in a terminal you complete the step yourself and press Enter to
-  resume.
+  resume. A stop is read only from the line the agent starts with `STOPPED:`, so a filled form
+  whose report mentions a login or security-code field isn't counted as stopped.

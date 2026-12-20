@@ -68,6 +68,16 @@ _SIGN_IN_ALERT_RE = re.compile(
 _CODE_ALERT_RE = re.compile(
     r"\b(verification|security|confirmation|one[- ]time|access)[- ]code\b", re.IGNORECASE
 )
+# The line both prompts tell the agent to report a blocker on: "STOPPED: <blocker>", at the
+# start of a line (after spaces, a list bullet, the quote marks the prompts' examples carry, or
+# markdown bold). Only this line is a blocker: a finished fill's report may say "login" or
+# "security code" about a field it filled or left.
+_STOPPED_RE = re.compile(
+    r"^[ \t]*(?:[-*+>][ \t]+)?[\"'`*_]*stopped[*_]*[ \t]*:(?P<what>.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# What a STOPPED line names that is none of a CAPTCHA, sign-in or code.
+OTHER_BLOCKER = "a step for you to complete"
 
 
 def mcp_config(
@@ -239,17 +249,26 @@ asked), fill any matching essay drafts, and report actions taken and fields left
 """
 
 
+def _blocker(output: str) -> str | None:
+    """What the agent stopped on, from the first "STOPPED:" line of its output (None without
+    one): a CAPTCHA, a sign-in or a code when that line names one, else OTHER_BLOCKER. Words
+    like "login" anywhere else in the output are the agent's report, not a stop."""
+    stopped = _STOPPED_RE.search(output)
+    if not stopped:
+        return None
+    what = stopped["what"]
+    if _CAPTCHA_ALERT_RE.search(what):
+        return "a CAPTCHA (a bot check for you to complete)"
+    if _SIGN_IN_ALERT_RE.search(what):
+        return "a sign-in or account step"
+    if _CODE_ALERT_RE.search(what):
+        return "a verification code"
+    return OTHER_BLOCKER
+
+
 def parse_form_response(output: str) -> tuple[list[forms.Field], str, str | None]:
     """Parse the agent's form-reading response into (fields, page_text, blocker)."""
-    low = output.lower()
-    blocker = None
-    if _CAPTCHA_ALERT_RE.search(low):
-        blocker = "a CAPTCHA (a bot check for you to complete)"
-    elif _SIGN_IN_ALERT_RE.search(low):
-        blocker = "a sign-in or account step"
-    elif _CODE_ALERT_RE.search(low):
-        blocker = "a verification code"
-
+    blocker = _blocker(output)
     fields: list[forms.Field] = []
     text = output
 
