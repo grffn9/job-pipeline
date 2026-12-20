@@ -3730,13 +3730,13 @@ function showAiCap(view) {
   const none = Boolean(cap.own) && cap.monthly_usd === null;
   let status;
   if (none) {
-    status = "No cap: AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
+    status = "No cap: Apply, AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
   } else if (cap.own) {
-    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
+    status = `Apply, AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
   } else if (cap.default != null) {
-    status = `AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
+    status = `Apply, AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
   } else {
-    status = "This server sets no cap on your AI. Set one to pause its scans and drafts at an amount each month.";
+    status = "This server sets no cap on your AI. Set one to pause Apply, scans and drafts at an amount each month.";
   }
   $("#ai-cap-status").textContent = status;
   $("#ai-cap-none").checked = none;

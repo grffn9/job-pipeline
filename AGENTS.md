@@ -148,8 +148,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `finish_oauth`, coming back to the page's `?ai_connect=` link, the Profile's connect panel in
   `app.js` `showAiKey`, which comes first while the account has no AI); its runs then get
   `llm.OWN_KEY_VAR` and route only to those keys, under the account's own monthly cap when it
-  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`; its apply agent signs in
-  with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
+  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`, which its apply and
+  revise agents' spend counts toward too (`agent_spend.AgentSpend`, from Claude Code's JSON
+  result's `total_cost_usd`, checked before each job and by `ui.Runs`' `over_cap`); its apply
+  agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
   `Workspace.may_run_agent` keeps Apply off without either); with `AI_PROFILE_URL` and
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
   the person connected in their AI profile in the portal, with nothing saved or connected here (the

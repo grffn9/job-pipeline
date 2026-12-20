@@ -50,6 +50,7 @@ from . import (
 )
 from . import progress as progress_
 from .agent import AgentSpec, RunResult
+from .agent_spend import AgentSpend
 from .db import DBError, JobDB, JobNotFound
 from .llm import SIGNED_OUT, LLMError
 from .prefs import Prefs, resolve_prefs_path
@@ -929,17 +930,23 @@ def private_roots(root: Path, environ: Mapping[str, str] | None = None) -> tuple
 
 class Runner:
     """Runs the agent; the seam tests replace. A headless run's sandboxed shell can't read
-    the `private` paths (private_roots), only the packet it runs in."""
+    the `private` paths (private_roots), only the packet it runs in. With spend (a run on the
+    account's own key, agent_spend.AgentSpend.for_run), what each headless run reports it cost
+    is kept in the account's AI ledger, toward its cap."""
 
-    def __init__(self, private: Iterable[Path] = ()) -> None:
+    def __init__(self, private: Iterable[Path] = (), spend: AgentSpend | None = None) -> None:
         self.private = tuple(private)
+        self.spend = spend
 
     def headless(
         self, spec: AgentSpec, prompt: str, cwd: Path, log_dir: Path, timeout: float | None
     ) -> RunResult:
         argv = agent.headless_argv(spec, packet=cwd, private=self.private)
         env = agent.child_env(backend=spec.name)
-        return agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
+        res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
+        if self.spend is not None:
+            self.spend.record(res.cost)
+        return res
 
     def interactive(self, spec: AgentSpec, line: str, cwd: Path) -> int:
         argv, env = agent.interactive_argv(spec, line), agent.child_env(backend=spec.name)

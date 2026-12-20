@@ -50,6 +50,7 @@ from . import (
     ui,
 )
 from . import prefs as prefs_file
+from .agent_spend import AgentSpend
 from .auth import cloudflare_access
 from .auth import users as app_users
 from .companies import (
@@ -891,7 +892,8 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
         "survey": apply.survey_source(resume_dir),
         "person": apply.applicant_name(ROOT),
         "prompts_dir": prompts.prompts_dir(ROOT),
-        "runner": apply.Runner(_private_roots(args)),
+        # on the account's own key, the agent's spend goes in its ledger, toward its cap
+        "runner": apply.Runner(_private_roots(args), AgentSpend.for_run(_ai_ledger())),
         "opts": apply.Options(
             spec,
             interactive=getattr(args, "interactive", False),
@@ -908,6 +910,13 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             progress=progress.FileProgress(Path(folder)) if folder else None,
         ),
     }
+
+
+def _over_cap(setup: dict) -> str:
+    """Why no job may start now: the account's own key is over its spending cap, which its
+    agent's spend counts toward (agent_spend); "" when it isn't, or the run isn't on it."""
+    spend = getattr(setup["runner"], "spend", None)
+    return spend.blocked() if spend is not None else ""
 
 
 def _undo_revision(args) -> int:
@@ -953,6 +962,11 @@ def cmd_revise(args) -> int:
             row = db.get(args.id)
         except JobNotFound as e:
             _print(f"error: {e}")
+            return 1
+        if why := _over_cap(setup):
+            if setup["opts"].progress is not None:
+                setup["opts"].progress.finished(row["id"], "failed", why)
+            _print(f"  ✗ {_label(row)}: {why}")
             return 1
         try:
             with agent.hangup_interrupts():
@@ -1374,7 +1388,10 @@ def _run_plan(
                 db, row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
             )
             continue
-        out = apply.build(db, row, entry, **setup)
+        if why := _over_cap(setup):  # the jobs before it spent the cap: start no more
+            out = apply.Outcome(row["id"], "failed", apply.packet_for(row), why)
+        else:
+            out = apply.build(db, row, entry, **setup)
         counts[out.status] += 1
         reporter.finished(row["id"], out.status, out.message)
         _print(_outcome_line(row, out))
@@ -2003,6 +2020,20 @@ def _ui_workspace(
             if run_args[:1] != ["scan"]:  # which may end while a build is writing its logs
                 agent.clean_logs(paths.applications, paths.runs, os.environ | environ)
 
+    def over_cap() -> str:
+        """Why an apply or revise run on the account's own key may not start: the key is over
+        its spending cap, which its agent's spend counts toward (agent_spend); "" when it isn't,
+        or its packet agent isn't on a key. A credential that can't be read is the run's to
+        report."""
+        if not credential.saved():
+            return ""
+        try:
+            environ = credential.environ()
+        except accounts.CredentialError:
+            return ""
+        spend = AgentSpend.for_run(own_ledger, environ)
+        return spend.blocked() if spend is not None else ""
+
     def own_ai() -> router.Router | None:
         """The AI the account connected itself, from its encrypted credentials in its own
         folder (llm.user_backend, the entry point discovery, interview prep and packets share),
@@ -2133,7 +2164,7 @@ def _ui_workspace(
         applications=paths.applications,
         apply_args=_ui_apply_args(args, paths.db, paths.prefs),
         revise_args=_ui_revise_args(args, paths.db, paths.prefs),
-        runs=ui.Runs(launch_from_ui, log_dir, slots=limits.slots, usage=usage),
+        runs=ui.Runs(launch_from_ui, log_dir, slots=limits.slots, usage=usage, over_cap=over_cap),
         onboarding=store,
         pull=pull,
         database=str(paths.db),

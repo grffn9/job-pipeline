@@ -239,6 +239,23 @@ def test_apply_builds_on_user_as_own_key_and_never_the_hosts(web):
     assert environ["OPENROUTER_API_KEY"] == "" and environ["CLAUDE_CODE_OAUTH_TOKEN"] == ""
 
 
+def test_apply_on_an_own_key_over_its_cap_doesnt_start(web):
+    from job_pipeline import ai_usage
+
+    accounts.Credential(folder_of(A), SECRET).set_cap(10)
+    ledger = ai_usage.Ledger(folder_of(A) / "runs" / "ai-usage.jsonl")
+    ledger.spend("claude-api", "claude-code-agent", 10.5)  # an earlier apply run's agent
+    job = web.jobs[A["email"]]
+    status, _, body = ask(web, A, "POST", "/api/apply", {"ids": [job]})
+    assert status == 429 and body["error"].startswith("Your AI key has reached its $10 monthly")
+    assert "frees up at" in body["error"] and web.launched == []
+    # Another account's key, or one under its cap, starts as before.
+    ledger.spend("openrouter", "x", 50)
+    accounts.Credential(folder_of(A), SECRET).set_cap(None)  # no cap
+    assert ask(web, A, "POST", "/api/apply", {"ids": [job]})[0] == 202
+    assert web.app.workspace_for(A).runs.wait_idle(10)
+
+
 def test_apply_for_a_user_with_no_ai_is_the_setup_error_even_for_the_owner(web):
     assert web.app.workspace_for(B).ai is False  # the owner, but nobody opted in
     status, _, body = ask(web, B, "POST", "/api/apply", {"ids": [web.jobs[B["email"]]]})

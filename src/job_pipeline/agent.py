@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -104,15 +105,15 @@ def headless_argv(
 
     Claude: --restricted and --strict-mcp-config keep the user's settings, hooks and MCP
     servers out, and dontAsk denies anything off the allow list instead of waiting for an
-    answer. Where its shell is sandboxed, it can't read the `private` paths except `packet`
-    (sandbox_settings). Copilot support is experimental: its flags are less proven than
-    Claude's.
+    answer; its reply comes as JSON, with what the run cost (read_result). Where its shell is
+    sandboxed, it can't read the `private` paths except `packet` (sandbox_settings). Copilot
+    support is experimental: its flags are less proven than Claude's.
     """
     check_own_key(spec)
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-s", "--no-ask-user", *_copilot_allow(), *_model(spec)]
-    return [exe, "-p", "--output-format", "text", "--no-session-persistence", "--restricted",
+    return [exe, "-p", "--output-format", "json", "--no-session-persistence", "--restricted",
             "--strict-mcp-config", "--permission-mode", "dontAsk",
             *_sandbox(spec, packet, private), *_claude_allow(), *_model(spec)]  # fmt: skip
 
@@ -394,6 +395,26 @@ class RunResult:
     timed_out: bool
     out: str
     err: str
+    cost: float | None = None  # USD the agent says the run cost (read_result); None: unknown
+
+
+def read_result(out: str) -> tuple[str, float | None]:
+    """A Claude Code run's reply and what it cost in USD, from its --output-format json result
+    ({"type": "result", "result": reply, "total_cost_usd": cost, ...}); out as it is and None
+    when it isn't one (a run killed before it answered, or another agent's text)."""
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return out, None
+    if not isinstance(data, dict) or data.get("type") != "result":
+        return out, None
+    reply = data.get("result")
+    cost = data.get("total_cost_usd")
+    usd = float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None
+    return (
+        reply if isinstance(reply, str) else "",
+        usd if usd is not None and math.isfinite(usd) and usd >= 0 else None,
+    )
 
 
 def run_headless(
@@ -412,7 +433,8 @@ def run_headless(
     process group/session so a timeout or Ctrl+C (or, on POSIX, a hangup or SIGTERM) can kill
     everything it started. The key or token it signed in with is taken out of its output and
     those files, since a run that fails shows its last line on the page. An interrupted run's
-    files are cleaned too; clean_logs does it for one that was killed outright.
+    files are cleaned too; clean_logs does it for one that was killed outright. A run asked
+    for JSON (headless_argv) answers with its reply as out and what it cost (read_result).
     """
     env = child_env() if env is None else dict(env)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -449,7 +471,15 @@ def run_headless(
                 redact.clean_file(path, keys, redact.BIGGEST_FILE)
         raise
     out_text, err_text = (redact.clean_file(path, keys) or "" for path in (out_path, err_path))
-    return RunResult(proc.returncode, timed_out, out_text, err_text)
+    cost = None
+    if _json_output(argv):
+        out_text, cost = read_result(out_text)
+    return RunResult(proc.returncode, timed_out, out_text, err_text, cost)
+
+
+def _json_output(argv: list[str]) -> bool:
+    """Whether argv asks Claude Code for its reply as JSON (headless_argv)."""
+    return any(a == "--output-format" and b == "json" for a, b in zip(argv, argv[1:], strict=False))
 
 
 def _wait(proc: subprocess.Popen, timeout: float | None) -> bool:

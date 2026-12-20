@@ -127,6 +127,23 @@ class Ledger:
             if e.get("kind") == "spend" and e.get("account") == account and e.get("t", 0) >= since
         )
 
+    def frees(self, account: str, cap: Limit) -> float | None:
+        """When account's spend in cap's rolling window drops back under cap.usd, if it spends
+        nothing more: the moment its oldest spends that keep it at or over the cap leave the
+        window. None when it is under the cap already."""
+        since = self.clock() - cap.seconds
+        spends = sorted(
+            (float(e.get("t", 0)), float(e.get("usd") or 0))
+            for e in self.entries()
+            if e.get("kind") == "spend" and e.get("account") == account and e.get("t", 0) >= since
+        )
+        total, freed = sum(usd for _, usd in spends), None
+        for t, usd in spends:
+            if total < cap.usd:
+                break
+            total, freed = total - usd, t + cap.seconds
+        return freed
+
     def paused(self, key: str) -> dict | None:
         """The pause on an account (or "account/model") still running, or None."""
         now = self.clock()
