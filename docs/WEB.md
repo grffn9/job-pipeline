@@ -309,9 +309,13 @@ monthly spending cap in US dollars, or no cap, which applies to each connected p
 the account sets one, each keeps the model list's limit for its account (`accounts.<name>.limits`
 in `src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrouter`); once set,
 the account's cap replaces those limits on its scans' AI checks and its survey drafts, pulls and
-rescans, counted against its own ledger. Apply runs are billed to the key directly by Claude
-Code and don't count toward the cap. The cap is kept in the account's folder (`ai-cap.json`),
-apart from the keys, and stays when they are replaced or removed.
+rescans, counted against its own ledger. Apply counts toward it too: an apply or revise run whose
+agent signs in with the account's Anthropic or OpenRouter key keeps what Claude Code reports each
+of its runs cost in the same ledger, under `claude-api` or `openrouter`. While the key is over its
+cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
+that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
+per-call price and doesn't count. The cap is kept in the account's folder (`ai-cap.json`), apart
+from the keys, and stays when they are replaced or removed.
 
 ## Signing in
 

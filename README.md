@@ -30,7 +30,8 @@ flowchart LR
 - **Runs in a browser or a terminal.** The web page has a profile survey, the job table, packet
   review and interview prep. [Web page](docs/WEB.md) · [Command line](docs/CLI.md)
 - **Takes several users.** Each account has its own files and connects its own AI, with the keys
-  encrypted on disk. [Hosting it](docs/DEPLOY.md)
+  encrypted on disk, and may set a monthly spending cap on it that Apply, AI-checked scans and
+  setup drafts all count toward. [Hosting it](docs/DEPLOY.md) · [Your own AI](docs/WEB.md#accounts)
 
 It never submits an application, and never tries to get past a login or a CAPTCHA.
 
