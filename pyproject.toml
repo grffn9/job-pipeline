@@ -52,5 +52,8 @@ select = ["E", "F", "I", "UP", "B"]
 testpaths = ["tests"]
 filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
 markers = [
+    "browser: starts a browser (Playwright); marked in tests/conftest.py",
+    "node: starts Node (a page harness or the model-backends bridge); marked in tests/conftest.py",
+    "nested_pytest: runs pytest in a subprocess; marked in tests/conftest.py",
     "real_password_hashes: hash passwords at the real scrypt cost (tests/conftest.py makes it cheap)",
 ]

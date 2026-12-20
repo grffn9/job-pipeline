@@ -1,3 +1,4 @@
+import inspect
 import io
 import re
 from pathlib import Path
@@ -193,16 +194,63 @@ def no_real_exporters(monkeypatch):
 
 BROWSER_TIMEOUT = 180  # seconds one browser test may take, setup and teardown included
 BROWSER_FIXTURES = {"browser", "page"}
+NESTED_PYTEST_HELPERS = {"_run_isolated_pytest"}  # test_ui.py's: runs pytest in a subprocess
 
 
+@pytest.hookimpl(tryfirst=True)  # before -m picks tests by the markers added here
 def pytest_collection_modifyitems(items):
     """Give each browser test a time limit (pytest-timeout), so a Playwright action or wait
     that never returns, as a native drag in headless Chrome on macOS did, fails that test
     instead of hanging the suite. Playwright's own timeouts don't cover a wedged browser. On
-    Windows, which has no SIGALRM, the limit ends the run with each thread's stack instead."""
+    Windows, which has no SIGALRM, the limit ends the run with each thread's stack instead.
+
+    Also mark the kinds of slow test, so `-m "not browser and not node and not nested_pytest"`
+    runs the quick rest (see AGENTS.md): browser, a test that starts a browser (Playwright);
+    node, one that starts Node (the page harnesses, the real model-backends bridge);
+    nested_pytest, one that runs pytest itself in a subprocess."""
     for item in items:
         if BROWSER_FIXTURES & set(item.fixturenames) and not item.get_closest_marker("timeout"):
             item.add_marker(pytest.mark.timeout(BROWSER_TIMEOUT))
+        if _starts_a_browser(item):
+            item.add_marker(pytest.mark.browser)
+        if item.path.name.endswith("_js.py") or "model_backends_on" in item.fixturenames:
+            item.add_marker(pytest.mark.node)
+        if _runs_pytest(getattr(item, "function", None)):
+            item.add_marker(pytest.mark.nested_pytest)
+
+
+def _starts_a_browser(item) -> bool:
+    if item.path.name.endswith("_browser.py"):
+        return True
+    defs = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", {})
+    for name in BROWSER_FIXTURES & set(item.fixturenames):
+        func = defs[name][-1].func if defs.get(name) else None
+        if func is not None and "playwright" in _code_text(func):
+            return True
+    return False
+
+
+def _code_text(func) -> str:
+    try:
+        return inspect.getsource(func)
+    except (OSError, TypeError):
+        return ""
+
+
+def _runs_pytest(func, depth: int = 2) -> bool:
+    """Whether func calls a NESTED_PYTEST_HELPERS helper, itself or through a function of its
+    module that it calls (as one test that runs two others does)."""
+    code = getattr(func, "__code__", None)
+    if code is None:
+        return False
+    if NESTED_PYTEST_HELPERS & set(code.co_names):
+        return True
+    if depth <= 1:
+        return False
+    names = func.__globals__
+    return any(
+        _runs_pytest(names.get(n), depth - 1) for n in code.co_names if callable(names.get(n))
+    )
 
 
 TRACE_DIR = Path(__file__).resolve().parent.parent / "test-traces"
