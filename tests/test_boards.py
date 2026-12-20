@@ -469,3 +469,12 @@ def test_resolve_url_rejects_another_employers_ats_board_and_reads_the_right_pag
         "https://www.indeed.com/viewjob?jk=abc", company="Initech", fetch_page=lambda _u: page
     )
     assert res is None
+
+
+def test_read_sources_is_empty_without_a_file_and_reads_the_boards_otherwise(tmp_path):
+    path = tmp_path / "sources.yaml"
+    assert boards.read_sources(path) == {}
+    path.write_text("Acme Analytics:\n  source: greenhouse\n  board: acme\n", encoding="utf-8")
+    assert boards.read_sources(path) == {
+        "Acme Analytics": {"source": "greenhouse", "board": "acme"}
+    }

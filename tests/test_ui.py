@@ -5089,6 +5089,30 @@ def test_ui_reads_each_jobs_form_from_its_board_in_sources_yaml(served, monkeypa
     assert seen == [("anthropic", entry), ("Nobody Inc", None)]
 
 
+def test_ui_reads_sources_yaml_again_when_windows_refuses_the_first_open(served, monkeypatch):
+    # On Windows, opening sources.yaml while the pull's Finder replaces it is refused for a
+    # moment (PermissionError): the ui's reader waits for the save and tries again.
+    assert cli.main(["ui", "--no-browser"]) == 0
+    ws = served.servers[0].app.workspace_for(ME)
+    own = ws.onboarding.folder / "sources.yaml"  # boards its own rescans found
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text("Zeta Labs:\n  source: greenhouse\n  board: zetalabs\n", encoding="utf-8")
+    real, refused = boards.load_sources, []
+
+    def busy_once(path):
+        if path not in refused:
+            refused.append(path)
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(boards, "load_sources", busy_once)
+    on_file = ws.sources()
+    assert on_file["Anthropic"] == cli.load_sources(Path("sources.yaml"))["Anthropic"]
+    assert on_file["Zeta Labs"] == {"source": "greenhouse", "board": "zetalabs"}
+    assert refused == [Path("sources.yaml").resolve(), own]  # each read refused once
+
+
 def test_ui_never_shows_an_account_the_servers_own_database(tmp_path, served, monkeypatch):
     server_db = tmp_path / "jobs.db"
     with JobDB(server_db) as db:

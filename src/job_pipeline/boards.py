@@ -458,6 +458,17 @@ def _retrying[T](step: Callable[[], T]) -> T:
     raise AssertionError("unreachable")
 
 
+def read_sources(path: Path) -> dict[str, dict]:
+    """The boards in a sources.yaml (`companies.load_sources`), {} when there is none. Read
+    under the save lock, so no account's save replaces the file mid-read, and tried again
+    while Windows refuses the open for a moment (`_retrying`)."""
+    path = Path(path)
+    with _SAVING:
+        if not path.exists():
+            return {}
+        return _retrying(lambda: load_sources(path))
+
+
 def write_file(path: Path, text: str) -> None:
     """Replace path's text in one step, so a reader never sees half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -513,11 +524,7 @@ class Finder:
         self.can_propose = can_propose or (lambda: True)
 
     def _on_file(self) -> dict[str, dict]:
-        # Read under the save lock, so no other account's save replaces the file mid-read.
-        with _SAVING:
-            if not self.sources.exists():
-                return {}
-            return _retrying(lambda: load_sources(self.sources))
+        return read_sources(self.sources)
 
     def __call__(self, company: str) -> dict:
         on_file = self._on_file()
