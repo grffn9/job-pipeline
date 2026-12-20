@@ -83,6 +83,14 @@ toast offers **Undo**, and **Removed jobs (N)** in the toolbar lists every job y
 shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
 too.
 
+**Check links** in the toolbar checks again that each saved job's link still opens its posting,
+since a posting can close after the scan that found it. It runs in the background, a few seconds
+apart on each site, and lists the links that are dead, each with the reason (it leads nowhere,
+opens another page, or the posting has closed), apart from the ones it couldn't check (the page
+couldn't be read, so the job may still be open: open the link to see). Nothing goes unless you
+press a job's **Remove**, which works like the table's, Undo included. Jobs you have started on
+are never checked or listed.
+
 A rescan never replaces anything on a job you have started on (one whose status is no longer
 `new`, or whose packet is built): your status, packet, notes and dates stay, and so do the
 materials its packet was built for. It may still add a new posting or place for the role, or
