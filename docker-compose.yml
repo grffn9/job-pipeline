@@ -52,6 +52,9 @@ services:
       AI_PROFILE_URL: ${AI_PROFILE_URL:-}
       AI_PROFILE_TOKEN: ${AI_PROFILE_TOKEN:-}
       AI_PROFILE_PAGE: ${AI_PROFILE_PAGE:-}
+      # The ai-plans service that runs the owner's own plans, for the key their profile gives
+      # them alone. Empty: http://ai-plans:8092/v1.
+      AI_PLANS_URL: ${AI_PLANS_URL:-}
     # Docker's default seccomp profile plus the namespace and mount calls bubblewrap needs to
     # sandbox Apply's agent shell; nothing else is loosened.
     security_opt:

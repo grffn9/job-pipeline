@@ -14,7 +14,19 @@ from types import SimpleNamespace
 import pytest
 from test_ui import FakeAccess, FakeServer, call, insert, set_up_profile
 
-from job_pipeline import accounts, agent, central_ai, cli, llm, model_backends, pages, ui
+from job_pipeline import (
+    accounts,
+    agent,
+    ai_adapters,
+    central_ai,
+    cli,
+    llm,
+    model_backends,
+    pages,
+    redact,
+    router,
+    ui,
+)
 from job_pipeline.claude_login import ClaudeLogin
 
 REAL_SERVE = ui.serve
@@ -661,3 +673,225 @@ def test_in_an_outage_the_page_and_apply_say_the_profile_cant_be_reached(service
         job = insert(db, title="Engineer")
     status, data = ask(site, "POST", "/api/apply", {"ids": [job]})
     assert status == 503 and data == {"error": central_ai.UNREACHABLE, "code": "ai_unreachable"}
+
+
+# --- the owner's own plans, through the server's ai-plans service ---
+
+PLANS_KEY = "plans." + "QWRhTG92ZWxhY2U" * 3 + "." + "0123456789abcdef" * 4
+PLANS = connection("plans", "AI_PLANS_KEY", PLANS_KEY)
+ANSWER = '{"titles": [1, 2]}'
+
+
+def test_a_well_formed_plans_entry_is_kept_and_may_be_preferred(service, profiles):
+    service.answer(ANTHROPIC, PLANS, preferred="plans")
+    found = profiles.of(EMAIL)
+    assert found.keys == {"anthropic": PROFILE_ANTHROPIC, "plans": PLANS_KEY}
+    assert found.preferred == "plans" and PLANS_KEY not in repr(found)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        connection("plans", "OPENAI_API_KEY", PLANS_KEY),  # not its variable
+        connection("plans", "", PLANS_KEY),
+        connection("ai-plans", "AI_PLANS_KEY", PLANS_KEY),  # not a provider this app knows
+        connection("openai", "AI_PLANS_KEY", PLANS_KEY),
+        connection("plans", "AI_PLANS_KEY", PLANS_KEY[:-1]),  # a signature one short
+        connection("plans", "AI_PLANS_KEY", PLANS_KEY[:-64] + "0123456789ABCDEF" * 4),
+        connection("plans", "AI_PLANS_KEY", PLANS_KEY.removeprefix("plans.")),
+        connection("plans", "AI_PLANS_KEY", "plans.short." + "0" * 64),
+        connection("plans", "AI_PLANS_KEY", "plans.has+slash/" + "a" * 20 + "." + "0" * 64),
+        connection("plans", "AI_PLANS_KEY", "plans." + "a" * 701 + "." + "0" * 64),
+        connection("plans", "AI_PLANS_KEY", PLANS_KEY + "\n"),
+        connection("plans", "AI_PLANS_KEY", PROFILE_OPENAI),
+        connection("plans", "AI_PLANS_KEY", None),
+    ],
+)
+def test_a_malformed_plans_entry_is_left_out(service, profiles, entry):
+    service.answer(entry, OPENAI, preferred="plans")
+    assert profiles.of(EMAIL) == central_ai.Profile({"openai": PROFILE_OPENAI}, None)
+
+
+def test_the_owners_plans_are_their_own_ai_but_never_build_packets(service, ada):
+    service.answer(PLANS, preferred="plans")
+    assert ada.saved() and ada.providers() == ["plans"]
+    assert ada.own_env() == {"AI_PLANS_KEY": PLANS_KEY}
+    assert ada.preferred_provider() == ada.active_provider() == "plans"
+    assert ada.agent_provider() is None and not ada.can_run_agent()
+    env = ada.environ()
+    assert (env["AI_PLANS_KEY"], env[llm.OWN_KEY_VAR], env[llm.OWN_PROVIDER_VAR]) == (
+        PLANS_KEY, "1", "plans")  # fmt: skip
+    assert llm.own_keys(env)["AI_PLANS_KEY"] == PLANS_KEY  # what the run's router reads
+    assert list(ada.path.parent.iterdir()) == []  # no key reaches the disk
+
+
+@pytest.fixture
+def ai_plans(monkeypatch):
+    """A fake ai-plans service at AI_PLANS_URL: reply(...) sets its answer, asked is every
+    request it got, and the openai adapter is the real one (no model-backends)."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            server.asked.append((self.path, self.headers, json.loads(body)))
+            reply = json.dumps(server.reply).encode()
+            self.send_response(server.status)
+            for name, value in server.headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.asked, server.status, server.headers = [], 200, {}
+    server.reply = {
+        "choices": [{"message": {"role": "assistant", "content": ANSWER}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+    }
+    monkeypatch.setenv("AI_PLANS_URL", f"http://127.0.0.1:{server.server_address[1]}/v1")
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "openai", ai_adapters.run_openai)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_tool_free_task_runs_on_ai_plans_with_the_token(service, ada, ai_plans):
+    service.answer(PLANS)
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    assert [b.id for b in backend.backends] == ["plans"]
+    assert backend.run("Which of these titles fit?", task="classify") == ANSWER
+    ((path, headers, body),) = ai_plans.asked
+    assert path == "/v1/chat/completions"
+    assert headers["Authorization"] == f"Bearer {PLANS_KEY}"
+    assert body["model"] == "plans"
+    assert body["messages"] == [{"role": "user", "content": "Which of these titles fit?"}]
+    assert not {"tools", "plugins", "web_search_options"} & set(body)
+
+
+def test_ai_plans_errors_never_carry_the_token(service, ada, ai_plans):
+    service.answer(PLANS)
+    ai_plans.status = 401
+    ai_plans.reply = {"error": {"message": f"token {PLANS_KEY} expired", "type": "auth"}}
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    with pytest.raises(llm.LLMError) as failed:
+        backend.run("Rate these jobs", task="mission")
+    assert "refused its key (HTTP 401)" in str(failed.value)
+    assert PLANS_KEY not in str(failed.value) and "plans." not in str(failed.value)
+
+
+def test_a_limit_at_ai_plans_pauses_it_until_its_retry_after(service, ada, ai_plans):
+    service.answer(PLANS)
+    ai_plans.status, ai_plans.headers = 429, {"Retry-After": "120"}
+    ai_plans.reply = {"error": {"message": "every plan is at its limit", "type": "rate_limit"}}
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    with pytest.raises(llm.LLMError, match="rate or usage limit"):
+        backend.run("Rate these jobs", task="mission")
+    assert backend.blocked(backend.backends[0]).startswith("paused until")
+
+
+def test_on_model_backends_ai_plans_is_an_openai_backend_bound_to_the_person(
+    service, ada, fake_bridge, monkeypatch
+):
+    monkeypatch.setenv("AI_PLANS_URL", "")  # empty: the service on the Docker network
+    fake_bridge.handlers["run"] = lambda **kw: {"text": ANSWER, "inputTokens": 3}
+    service.answer(PLANS, OPENAI, preferred="plans")
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "openai", ai_adapters.run_openai)
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    assert backend.run("Pull this posting's fields", task="read_posting") == ANSWER
+    (sent,) = fake_bridge.sent("run")
+    (plans,) = sent["connections"]["backends"]
+    assert (plans["adapter"], plans["model"], plans["apiKeyEnv"], plans["baseUrl"]) == (
+        "openai", "plans", "AI_PLANS_KEY", "http://ai-plans:8092/v1")  # fmt: skip
+    assert plans["apiKey"] == PLANS_KEY and "extraBody" not in plans
+    assert sent["user"]["keys"] == {"AI_PLANS_KEY": PLANS_KEY, "OPENAI_API_KEY": PROFILE_OPENAI}
+
+
+def test_tasks_that_search_the_web_never_go_to_ai_plans(service, ada, ai_plans):
+    service.answer(PLANS)
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    for name, task in backend.tasks.items():
+        if task.web:
+            assert backend.ranked(name) == []
+            with pytest.raises(llm.LLMError, match="no AI model"):
+                backend.run("Find companies like these", task=name)
+        else:
+            assert [b.id for b in backend.ranked(name)] == ["plans"]
+    assert backend.ranked("classify", web=True) == []  # asked to search on a plain task
+    assert ai_plans.asked == []
+
+
+def test_the_profiles_preferred_provider_comes_first(service, ada):
+    service.answer(ANTHROPIC, PLANS, preferred="anthropic")
+    first = llm.user_backend(ada.path.parent, credential=ada).ranked("classify")[0]
+    assert first.adapter == "anthropic"
+    ada._profiles._copies.clear()
+    service.answer(ANTHROPIC, PLANS, preferred="plans")
+    first = llm.user_backend(ada.path.parent, credential=ada).ranked("classify")[0]
+    assert first.id == "plans"
+    web = llm.user_backend(ada.path.parent, credential=ada).ranked("suggest_companies")
+    assert web and all(b.id != "plans" for b in web)  # preferred or not
+
+
+def test_nothing_uses_ai_plans_without_the_persons_token(service, ada, monkeypatch):
+    monkeypatch.setenv("AI_PLANS_KEY", PLANS_KEY)  # even one set for the server
+    server_ai = router.Router.load()
+    assert all(b.id != "plans" for t in server_ai.tasks for b in server_ai.ranked(t))
+    assert "AI_PLANS_KEY" not in str(server_ai._none_available(server_ai.tasks["classify"]))
+    own = router.Router.load(own={"OPENAI_API_KEY": PROFILE_OPENAI})
+    assert [b.id for b in own.backends if b.api_key_env == "AI_PLANS_KEY"] == []
+    service.answer(OPENAI, preferred="plans")
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    assert all(b.id != "plans" for b in backend.backends)
+    assert backend.preferred_provider is None
+
+
+def test_the_plans_token_is_kept_out_of_clis_agents_and_error_text():
+    env = {"AI_PLANS_KEY": PLANS_KEY, "PATH": "/bin"}
+    assert llm.cli_env(environ=env) == {"PATH": "/bin"}
+    for cli_name in ("claude", "copilot"):
+        assert PLANS_KEY not in agent.child_env(env, cli_name).values()
+        own = env | {llm.OWN_KEY_VAR: "1", llm.OWN_AGENT_VAR: "anthropic"}
+        assert PLANS_KEY not in agent.child_env(own, cli_name).values()
+    assert redact.keys(f"refused {PLANS_KEY}.", []) == "refused [key]."
+    assert redact.env_keys(env) == [PLANS_KEY]
+
+
+def test_a_plans_key_cant_be_saved_in_this_app(tmp_path):
+    here = accounts.credential(tmp_path, {accounts.SECRET_VAR: SECRET})
+    with pytest.raises(accounts.CredentialError, match="isn't an AI provider"):
+        here.save(PLANS_KEY, "plans")
+    with pytest.raises(accounts.CredentialError):
+        here.save(PLANS_KEY, "openai")
+    assert "plans" not in accounts.PROVIDERS and not here.path.exists()
+
+
+def test_the_page_calls_the_plans_your_plans_and_never_shows_the_token(service, site):
+    service.answer(PLANS, preferred="plans")
+    status, view = ask(site, "GET", "/api/ai-key")
+    assert status == 200 and PLANS_KEY not in json.dumps(view)
+    (plans,) = [p for p in view["providers"] if p["connected"]]
+    assert (plans["id"], plans["label"], plans["methods"]) == ("plans", "Your plans", [])
+    assert not plans["packets"] and not plans["web"]
+    assert view["active_provider"] == "plans" and view["ai"] and not view["agent"]
+
+
+def test_the_plans_dont_show_for_someone_whose_profile_has_none(service, site):
+    service.answer(OPENAI)
+    view = ask(site, "GET", "/api/ai-key")[1]
+    assert "plans" not in [p["id"] for p in view["providers"]]
+
+
+def test_apply_says_the_plans_cant_build_packets(service, site):
+    ws = site.app.workspace_for(ADA)
+    set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
+    with ws.open_db(create=True) as db:
+        job = insert(db, title="Engineer")
+    ws.ai = False  # the owner lends her none of the server's
+    service.answer(PLANS)
+    status, data = ask(site, "POST", "/api/apply", {"ids": [job]})
+    assert status == 403 and "in your AI profile in the portal" in data["error"]

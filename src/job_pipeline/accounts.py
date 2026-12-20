@@ -51,6 +51,7 @@ from .llm import (
     OWN_KEY_VAR,
     OWN_LOGINS_VAR,
     OWN_PROVIDER_VAR,
+    PLANS_KEY_VAR,
 )
 
 AI_VAR = "AI_ALLOWED_EMAILS"
@@ -347,6 +348,18 @@ PROVIDERS: dict[str, Provider] = {
         ),
     )
 }  # fmt: skip
+# The server owner's own Claude, ChatGPT and Antigravity plans, which the server's ai-plans service
+# runs behind an OpenAI-compatible endpoint (the `plans` backend in ai_models.yaml). Nothing in this
+# app connects it: only the owner's AI profile in the portal hands out its key, a token that works
+# for a few hours (central_ai.ProfileCredential). Text in, text out: no web search, tools or agent.
+PLANS = "plans"
+PLANS_PROVIDER = Provider(
+    PLANS, "Your plans", PLANS_KEY_VAR,
+    re.compile(r"plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"), "", "", "bearer", pasted=False,
+    note="Your own Claude, ChatGPT and Antigravity plans, which this server runs for you. Your AI "
+    "profile in the portal connects them.",
+)  # fmt: skip
+PROFILE_PROVIDERS: dict[str, Provider] = {PLANS: PLANS_PROVIDER}  # only a profile gives these
 OAUTH_FILE = "ai-oauth.enc"  # a sign-in under way: its PKCE verifier and state
 DEVICE_FILE = "ai-device.enc"  # a GitHub device sign-in under way: its device code
 GITHUB_DEVICE_URL = "https://github.com/login/device/code"
@@ -447,6 +460,8 @@ class Credential:
     """One account's own AI keys, one per provider it connected, encrypted at rest in its
     folder with the server's secret. Never sent to the page: providers(), not the keys, is what
     it shows."""
+
+    known: Mapping[str, Provider] = PROVIDERS  # the providers whose keys it holds
 
     def __init__(
         self,
@@ -552,7 +567,7 @@ class Credential:
         return self._keys(self._read())
 
     def _keys(self, data: dict) -> dict[str, str]:
-        return {p: str(data[p]) for p in PROVIDERS if isinstance(data.get(p), str)}
+        return {p: str(data[p]) for p in self.known if isinstance(data.get(p), str)}
 
     def providers(self) -> list[str]:
         """The providers connected, a key saved or a plan signed in, in PROVIDERS' order."""
@@ -561,7 +576,7 @@ class Credential:
     def _connected(self, data: dict) -> list[str]:
         return [
             p
-            for p in PROVIDERS
+            for p in self.known
             if isinstance(data.get(p), str) or (p == CLAUDE and self._claude_on())
         ]
 
@@ -662,7 +677,7 @@ class Credential:
         return self._own_env(self._read())
 
     def _own_env(self, data: dict) -> dict[str, str]:
-        return {PROVIDERS[p].env: k for p, k in self._keys(data).items() if p != COPILOT}
+        return {self.known[p].env: k for p, k in self._keys(data).items() if p != COPILOT}
 
     def logins(self) -> dict[str, dict[str, str]]:
         """The plans it signed in to, by the CLI each runs through, with what that CLI's
@@ -741,7 +756,7 @@ class Credential:
         self._migrate_preferred(data)
         connected = self._connected(data)
         pref = data.get(PREFERRED)
-        if pref in connected and PROVIDERS[pref].agent:
+        if pref in connected and self.known[pref].agent:
             return pref
         return next((p for p in AGENT_ORDER if p in connected), None)
 
