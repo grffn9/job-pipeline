@@ -4,6 +4,7 @@ import io
 import re
 import socket
 import socketserver
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -207,6 +208,24 @@ def prompt_server_shutdown(monkeypatch):
         return real(self)
 
     monkeypatch.setattr(socketserver.BaseServer, "shutdown", shutdown)
+
+
+@pytest.fixture(autouse=True)
+def unsynced_databases(monkeypatch):
+    """Open every SQLite database with synchronous=OFF: tests' databases are thrown away, so
+    they needn't wait for each commit to reach the disk (a third of the database-heavy tests'
+    time on Linux, more where syncing is slower, as on Windows). Locking, transactions and
+    errors work as before: one the pragma meets (a file that isn't a database, a database
+    locked mid-change) is left for the code under test to meet."""
+    real = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        with contextlib.suppress(sqlite3.Error):  # a file that isn't a database fails later
+            conn.execute("PRAGMA synchronous=OFF")
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
 
 
 @pytest.fixture(autouse=True)
