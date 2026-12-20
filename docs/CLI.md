@@ -18,6 +18,7 @@ uv run job-pipeline update 12 --pay "$120k-$150k/year" --locations "Boston, MA; 
 uv run job-pipeline update 12 --unmark pay,locations   # let scans update fields you corrected again
 uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
 uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
+uv run job-pipeline check-links                # saved jobs whose link no longer opens the posting (removes nothing)
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -172,6 +173,14 @@ fills the scores of older rows). The old file is copied first to `runs/<date>/ba
 Rescanning a job whose form wasn't read before fills
 `form_read` and `essays`, and replaces the guessed `materials` of rows the scanner added, unless
 you have started on the job.
+
+A scan checks a job's link before saving it, but a saved link can die later, and a rescan leaves
+the old row as it was. `job-pipeline check-links` checks each saved job's link again
+(`--company` for some of them, `--account` for a ui account's): its board is asked first whether
+it still lists the posting, then the link itself is opened, a few seconds apart on the same site
+(Workday blocks quick runs of requests). It lists the dead ones (`x`) with the reason, and those
+whose page couldn't be read (`?`, which may still be fine), and removes nothing: `remove` the
+ones you choose. Jobs you have started on are left out.
 
 ## Moving from the Excel log
 

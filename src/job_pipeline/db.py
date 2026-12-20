@@ -17,6 +17,7 @@ from pathlib import Path
 from . import culture, edits, stability
 from .comp import Pay
 from .dedup import group_key
+from .file_retry import retrying
 from .models import Job, category_priority
 
 SCHEMA_VERSION = 17
@@ -523,8 +524,8 @@ class JobDB:
             except FileExistsError:
                 pass  # that finished copy is the day's backup: keep it
             except OSError:  # no hard links on this file system
-                if not bak.exists():
-                    os.replace(tmp, bak)
+                if not bak.exists():  # Windows refuses for a moment while another copy opens it
+                    retrying(lambda: os.replace(tmp, bak))
         finally:
             tmp.unlink(missing_ok=True)
         return bak

@@ -15,7 +15,6 @@ import os
 import re
 import tempfile
 import threading
-import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +24,7 @@ import yaml
 
 from . import location, match, onboarding, posting
 from .companies import add_item, is_job_board, load_sources, parse_checklist
+from .file_retry import retrying
 from .llm import LLMError, one_line
 from .models import Job
 from .sources import SEARCH_QUERIES, Source, parse_board, parse_link, registry
@@ -37,8 +37,6 @@ NOTE_LIMIT = 300  # characters of the agent's note kept in the comment and on th
 HINT_LIMIT = 600  # characters of an llm source's hint
 HOST_RE = re.compile(r"(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 PRIVATE_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".test")
-RETRIES = 5  # tries at a file Windows refuses while another thread opens or replaces it
-RETRY_WAIT = 0.05  # seconds before the first try again; each later one waits longer
 
 Propose = Callable[[str, str], object]  # (company, careers link) -> the agent's answer
 
@@ -444,18 +442,15 @@ def probe(entry: dict, boards: Mapping[str, Source]) -> int:
     return len(src.fetch(params, SEARCH_QUERIES[:3] if src.searchable else []))
 
 
-def _retrying[T](step: Callable[[], T]) -> T:
-    """step's result, tried again briefly while it raises PermissionError: on Windows, opening a
-    file another thread is replacing, or replacing one another thread has open, is refused for
-    a moment. POSIX never refuses either. The last refusal is raised."""
-    for attempt in range(RETRIES):
-        try:
-            return step()
-        except PermissionError:
-            if attempt == RETRIES - 1:
-                raise
-            time.sleep(RETRY_WAIT * (attempt + 1))
-    raise AssertionError("unreachable")
+def read_sources(path: Path) -> dict[str, dict]:
+    """The boards in a sources.yaml (`companies.load_sources`), {} when there is none. Read
+    under the save lock, so no account's save replaces the file mid-read, and tried again
+    while Windows refuses the open for a moment (`file_retry.retrying`)."""
+    path = Path(path)
+    with _SAVING:
+        if not path.exists():
+            return {}
+        return retrying(lambda: load_sources(path))
 
 
 def write_file(path: Path, text: str) -> None:
@@ -465,14 +460,14 @@ def write_file(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)
-        _retrying(lambda: os.replace(tmp, path))
+        retrying(lambda: os.replace(tmp, path))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
 def _read(path: Path) -> str:
-    return _retrying(lambda: path.read_text(encoding="utf-8")) if path.exists() else ""
+    return retrying(lambda: path.read_text(encoding="utf-8")) if path.exists() else ""
 
 
 def _with_entry(text: str, name: str, entry: dict, note: str) -> str:
@@ -513,11 +508,7 @@ class Finder:
         self.can_propose = can_propose or (lambda: True)
 
     def _on_file(self) -> dict[str, dict]:
-        # Read under the save lock, so no other account's save replaces the file mid-read.
-        with _SAVING:
-            if not self.sources.exists():
-                return {}
-            return _retrying(lambda: load_sources(self.sources))
+        return read_sources(self.sources)
 
     def __call__(self, company: str) -> dict:
         on_file = self._on_file()

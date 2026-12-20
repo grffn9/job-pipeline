@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import boards, llm
+from job_pipeline import boards, file_retry, llm
 from job_pipeline.companies import load_sources, parse_checklist
 from job_pipeline.models import Job
 from job_pipeline.sources import Source
@@ -381,7 +381,7 @@ def test_a_read_windows_refuses_once_is_tried_again(files, monkeypatch):
             raise PermissionError(13, "Permission denied", str(path))
         return real(path)
 
-    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(file_retry, "POLL", 0)
     monkeypatch.setattr(boards, "load_sources", busy_once)
     agent = FakeAgent({"source": "fakeboard", "params": {"slug": "g"}})
     assert finder(files, agent)("Fidelity")["source"] == "workday"
@@ -395,11 +395,12 @@ def test_a_read_windows_keeps_refusing_raises(files, monkeypatch):
         calls.append(path)
         raise PermissionError(13, "Permission denied", str(path))
 
-    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
     monkeypatch.setattr(boards, "load_sources", busy)
     with pytest.raises(PermissionError):
         finder(files, FakeAgent())("Fidelity")
-    assert len(calls) == boards.RETRIES
+    assert len(calls) > 1  # tried again until the wait ran out
 
 
 def test_a_replace_windows_refuses_once_is_tried_again(tmp_path, monkeypatch):
@@ -411,7 +412,7 @@ def test_a_replace_windows_refuses_once_is_tried_again(tmp_path, monkeypatch):
             raise PermissionError(13, "Access is denied", str(dst))
         return real(src, dst)
 
-    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(file_retry, "POLL", 0)
     monkeypatch.setattr(boards.os, "replace", busy_once)
     target = tmp_path / "sources.yaml"
     target.write_text("old\n", encoding="utf-8")
@@ -510,3 +511,12 @@ def test_resolve_url_rejects_another_employers_ats_board_and_reads_the_right_pag
         "https://www.indeed.com/viewjob?jk=abc", company="Initech", fetch_page=lambda _u: page
     )
     assert res is None
+
+
+def test_read_sources_is_empty_without_a_file_and_reads_the_boards_otherwise(tmp_path):
+    path = tmp_path / "sources.yaml"
+    assert boards.read_sources(path) == {}
+    path.write_text("Acme Analytics:\n  source: greenhouse\n  board: acme\n", encoding="utf-8")
+    assert boards.read_sources(path) == {
+        "Acme Analytics": {"source": "greenhouse", "board": "acme"}
+    }

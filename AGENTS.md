@@ -36,7 +36,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
   `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
   for a job its own board just listed, whose unreadable page is then no fault; tests stub it with
-  `links_open` in `tests/conftest.py`),
+  `links_open` in `tests/conftest.py`; `check_saved` checks saved jobs again on request, never
+  `db.started` or removed ones, asking `posting.still_listed` for `listed` and spacing requests
+  per host with `Pace`, for `job-pipeline check-links` and the Jobs tab's Check links,
+  `ui.LinkCheck` behind `/api/jobs/links`; it removes nothing, the person removes what they pick),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
@@ -58,6 +61,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   left a link, a pipe or a huge file where one was.
   `scan.py` per-company pipeline, `db.py`
   SQLite job store, `xlsx_io.py` Excel import and csv/xlsx export, `cli.py` commands.
+  `file_retry.retrying` waits out Windows' brief `PermissionError` on opening a file being
+  replaced, or replacing one being read; the writers that replace a file the ui reads (prefs,
+  progress, the survey and company files, sources.yaml, backups, exports) and those reads go
+  through it, and so should a new one (`boards.read_sources` reads a sources.yaml that way).
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
   scrypt password hashes, hashed session tokens (the `jp_session` cookie), the owner's one-time

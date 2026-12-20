@@ -817,7 +817,7 @@ def company_culture(company: str, backend: Backend | Chain, careers_url: str = "
     return culture.read(answer.get("culture")) if isinstance(answer, dict) else 0
 
 
-COMPANY_NAME = 200  # characters of an employer's name a prompt carries
+PROMPT_COMPANY_NAME = 200  # characters of an employer's name a prompt carries
 _COMPANY_STABILITY = {"stable": 1, "risky": -1, "unknown": 0}  # stability.STABLE/TEMPORARY
 
 
@@ -826,7 +826,7 @@ def rate_company_stability(company: str, backend: Backend | Chain) -> int:
     age, public or private, recent layoffs): 1 stable, -1 risky, 0 unknown. A failed call, an
     answer it can't read or no name gives 0 (no signal). The name is fenced, so a stray
     instruction in it stays data."""
-    name = one_line(company)[:COMPANY_NAME]
+    name = one_line(company)[:PROMPT_COMPANY_NAME]
     if not name:
         return 0
     fence = f"company-{secrets.token_hex(8)}"
@@ -1067,7 +1067,7 @@ def read_posting(text: str, backend: Backend | Chain) -> Job:
     )
 
 
-COMPANY_NAME = 100  # characters in a company name the survey takes
+SURVEY_COMPANY_NAME = 100  # characters in a company name the survey takes
 SUGGEST_LIMIT = 100  # companies suggest_companies asks for
 CAREERS_URL = re.compile(r"https?://[^\s/?#]+\.[^\s/?#]+(?:[/?#]\S*)?", re.I)
 NO_JOB_BOARDS = (
@@ -1182,7 +1182,7 @@ def _companies_batch(
         if not isinstance(item, dict):
             continue
         name = _short(item.get("name"))
-        if not name or len(name) > COMPANY_NAME:
+        if not name or len(name) > SURVEY_COMPANY_NAME:
             continue
         out.setdefault(
             name.lower(),
@@ -1213,7 +1213,7 @@ def classify_company(name: str, kinds: list[tuple[str, str]], backend: Backend |
         "Use your own knowledge; if you don't recognise the company, pick the likeliest "
         "kind from its name.\n\n"
         'Reply with ONLY a JSON object: {"type": "<one of the kinds above>"}\n\n'
-        f"<{fence}>\nCompany: {one_line(name)[:COMPANY_NAME]}\n</{fence}>"
+        f"<{fence}>\nCompany: {one_line(name)[:SURVEY_COMPANY_NAME]}\n</{fence}>"
     )
     try:
         answer = extract_json(backend.run(prompt, web=False, task="stability"))
@@ -1325,7 +1325,7 @@ def suggest_titles(
         raw = given.get(field_name.lower())
         for title in raw if isinstance(raw, list) else []:
             text = _short(title)
-            if text and len(text) <= COMPANY_NAME and len(titles) < limit:
+            if text and len(text) <= SURVEY_COMPANY_NAME and len(titles) < limit:
                 titles.setdefault(text.lower(), text)
         if titles:
             out[field_name] = list(titles.values())
@@ -1376,7 +1376,7 @@ def title_variants(
             text = _short(variant)
             if (
                 text
-                and len(text) <= COMPANY_NAME
+                and len(text) <= SURVEY_COMPANY_NAME
                 and len(variants) < limit
                 and match.is_variant(text, title)
             ):

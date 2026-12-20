@@ -3,10 +3,11 @@ questions, through two small files in the run's own folder."""
 
 import json
 import threading
+from pathlib import Path
 
 import pytest
 
-from job_pipeline import progress
+from job_pipeline import file_retry, progress
 
 
 def test_the_quiet_progress_reports_nothing_and_never_asks():
@@ -280,7 +281,8 @@ def failing_replace(monkeypatch, times: int):
         return real(src, dst)
 
     monkeypatch.setattr(progress.os, "replace", replace)
-    monkeypatch.setattr(progress, "RETRY_WAIT", 0)
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
 
 
 def test_a_status_file_being_read_is_written_once_it_is_free(tmp_path, monkeypatch):
@@ -290,8 +292,31 @@ def test_a_status_file_being_read_is_written_once_it_is_free(tmp_path, monkeypat
     assert [p.name for p in tmp_path.iterdir()] == [progress.STATUS]  # no temp file left
 
 
+def test_a_replace_refused_for_good_raises(tmp_path, monkeypatch):
+    failing_replace(monkeypatch, 10**9)
+    with pytest.raises(PermissionError):
+        progress.grant(tmp_path, 1)
+    assert list(tmp_path.iterdir()) == []  # no temp file left
+
+
+def test_a_status_being_replaced_is_read_once_it_can_be_opened(tmp_path, monkeypatch):
+    # The ui reads status.json while the run replaces it; Windows refuses the open meanwhile.
+    progress.FileProgress(tmp_path).step(12, "Tailoring your resume")
+    real, refused = Path.read_text, []
+
+    def busy_once(self, *args, **kwargs):
+        if self.name == progress.STATUS and not refused:
+            refused.append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(Path, "read_text", busy_once)
+    assert progress.read(tmp_path)["step"] == "Tailoring your resume" and refused
+
+
 def test_a_status_that_cant_be_written_never_stops_the_build(tmp_path, monkeypatch):
-    failing_replace(monkeypatch, 10_000)
+    failing_replace(monkeypatch, 10**9)
     files = progress.FileProgress(tmp_path)
     files.step(12, "Tailoring your resume")  # no error: the page just misses this step
     files.finished(12, "built")
