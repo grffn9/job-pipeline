@@ -2,6 +2,7 @@ import pytest
 
 from job_pipeline import edits
 from job_pipeline.edits import EditError, read
+from job_pipeline.models import CATEGORIES
 
 
 def test_tracking_and_scanned_fields_are_editable_but_identity_and_derived_ones_are_not():
@@ -128,3 +129,26 @@ def test_status_must_not_be_blank():
 def test_an_unknown_field_is_refused():
     with pytest.raises(EditError, match="Can't edit"):
         read("job_id", "123")
+
+
+def test_category_offers_the_survey_titles_first_then_the_ai_categories():
+    titles = ("Financial Analyst", " accountant ", "ML engineer", "Financial analyst", "")
+    spec = edits.spec("category", titles)
+    # Each once, as the survey first spells it; an AI category the survey names isn't repeated.
+    assert spec["options"] == [
+        "", "Financial Analyst", "accountant", "ML engineer",
+        "FDE", "Applied AI/ML", "AI Engineer", "AI Automation", "Similar",
+    ]  # fmt: skip
+    assert read("category", "ACCOUNTANT", titles) == "accountant"
+    assert read("category", "Applied AI/ML", titles) == "Applied AI/ML"
+    with pytest.raises(EditError, match="Financial Analyst"):
+        read("category", "Chef", titles)
+
+
+def test_with_no_survey_titles_the_category_choices_are_unchanged():
+    assert edits.category_field(()) is edits.FIELDS["category"]
+    assert edits.spec("category", ()) == edits.spec("category")
+    assert edits.spec("category")["options"] == ["", *CATEGORIES]
+    with pytest.raises(EditError, match="category"):
+        read("category", "Financial Analyst")
+    assert edits.spec("culture", ("Accountant",)) == edits.spec("culture")

@@ -122,7 +122,12 @@ and builds per-job application packets (tailored resume and cover letter) for th
   tab's rows; `ui.CompanyScans` rescans one company at a time with the survey pull's fetch (in
   the server's slots, logged as a scan run); its Scan checked companies is `ui.ScanRun`, which
   reads the scan's `--summary` file (`ui.scan_summary`: each company scanned, skipped or failed)
-  and records each outcome in the book too. Companies that only appear in stored jobs follow
+  and records each outcome in the book too. Each outcome's `left_out` is the jobs that scan left
+  out for their link (`scan.Result.link_left_out`: only `link_check.REASONS`, never location or
+  clearance drops, nor a posting another of its group stood in for; written by
+  `cli.ScanOutcomes`, passed on by `onboarding.board_scanner` for a rescan, kept as text by
+  `onboarding.left_out`), which the row lists, less any since saved, with Add anyway
+  (`openLeftOut` in `app.js`, prefilling Add job). Companies that only appear in stored jobs follow
   the list as `listed: false` rows (notes, Add to list, Remove work on them). An unticked company's jobs are hidden from
   `/api/jobs`, never deleted; Remove deletes only its untouched jobs (`JobDB.remove_company`).
 - Web AI: `llm.user_backend(folder)` is the one entry point online discovery
@@ -137,7 +142,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login once
   the owner opts in (`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set) and keeps the AI every other account brings:
-  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, Copilot, OpenAI, Gemini;
+  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, Copilot, OpenAI, Gemini, and
+  the OpenAI-compatible DeepSeek, Groq, xAI and Mistral, whose variables are `llm.PROVIDER_KEY_VARS`
+  and whose keys are checked here, not by model-backends, as `Provider.catalog` is off for them;
   a Claude plan is `claude_login.ClaudeLogin`, the unmodified `claude auth login` in a
   pseudo-terminal in the account's own `CLAUDE_CONFIG_DIR`, whose credential the app never
   touches; Copilot signs in by GitHub's device flow, `Credential.start_device` / `poll_device`,
@@ -148,8 +155,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `finish_oauth`, coming back to the page's `?ai_connect=` link, the Profile's connect panel in
   `app.js` `showAiKey`, which comes first while the account has no AI); its runs then get
   `llm.OWN_KEY_VAR` and route only to those keys, under the account's own monthly cap when it
-  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`; its apply agent signs in
-  with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
+  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`, which its apply and
+  revise agents' spend counts toward too (`agent_spend.AgentSpend`, from Claude Code's JSON
+  result's `total_cost_usd`, checked before each job and by `ui.Runs`' `over_cap`); its apply
+  agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
   `Workspace.may_run_agent` keeps Apply off without either); with `AI_PROFILE_URL` and
   `AI_PROFILE_TOKEN` set, `central_ai.ProfileCredential` is the account's own AI instead: only what
   the person connected in their AI profile in the portal, with nothing saved or connected here (the

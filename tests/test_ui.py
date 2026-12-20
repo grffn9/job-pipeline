@@ -37,7 +37,7 @@ from job_pipeline import (
 from job_pipeline.column_prefs import ColumnPrefs
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.forms import Field
-from job_pipeline.models import Job
+from job_pipeline.models import CATEGORIES, Job
 from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.sources import Source
 
@@ -708,6 +708,20 @@ def test_a_scan_summary_shows_no_server_paths_and_only_known_states(tmp_path):
     assert view["summary"]["failed"] == 1 and server_paths(view, tmp_path) == []
 
 
+def test_a_scan_passes_on_the_jobs_each_company_left_out_for_their_link(tmp_path):
+    recorded = []
+    gone = {"title": "ML Engineer", "url": "https://x/1", "reason": "link couldn't be checked"}
+    summary = scan_summary(("Acme", "done", "2 jobs"), ("Zeta", "done", "1 job"))
+    summary["companies"][0]["left_out"] = [gone, {"title": "no reason"}, "junk"]
+    scan = ui.ScanRun(FakeLaunch(0, summary=summary), tmp_path / "logs", ["scan"],
+                      on_done=lambda name, outcome: recorded.append((name, outcome)))  # fmt: skip
+    scan.start(["Acme", "Zeta"])
+    assert scan.wait_idle(10)
+    companies = scan.snapshot()["summary"]["companies"]
+    assert [c["left_out"] for c in companies] == [[gone], []]
+    assert [(n, o["left_out"]) for n, o in recorded] == [("Acme", [gone]), ("Zeta", [])]
+
+
 def test_a_scan_whose_outcomes_cannot_be_recorded_still_finishes(tmp_path):
     def broken(name, outcome):
         raise OSError("disk full")
@@ -727,9 +741,12 @@ def test_a_second_accounts_run_waits_queued_for_a_free_slot(tmp_path):
     a = ui.Runs(launch, tmp_path / "a", slots=slots)
     b = ui.Runs(launch, tmp_path / "b", slots=slots)
     a.submit([3], ["apply", "3"])
-    wait_for(lambda: a.snapshot()[0]["state"] == "running")
+    # Waited for by its process, not its state: a run shows "running" as it takes the slot,
+    # a moment before its process starts, which a busy machine can stretch out.
+    wait_for(lambda: launch.calls == [["apply", "3"]])
+    assert a.snapshot()[0]["state"] == "running"
     b.submit([3], ["apply", "3"])  # another account's job 3
-    time.sleep(0.1)
+    wait_for(lambda: queued(slots) == 1)  # b's turn has asked for the slot a holds, and waits
     assert b.snapshot()[0]["state"] == "queued"
     assert launch.calls == [["apply", "3"]]  # only one process at a time across accounts
     launch.release.set()
@@ -968,6 +985,17 @@ def test_company_rescans_go_one_at_a_time_and_report_each_outcome():
     ]  # fmt: skip
 
 
+def test_a_company_rescan_reports_the_jobs_it_left_out_for_their_link():
+    gone = [{"title": "ML Engineer", "url": "https://x/1", "reason": "link leads nowhere"}]
+    fetch = HeldFetch({"Acme": {"state": "done", "jobs": 0, "message": "0 jobs",
+                                "left_out": gone}}, hold=False)  # fmt: skip
+    done = []
+    scans = ui.CompanyScans(fetch, on_done=lambda name, outcome: done.append(outcome))
+    scans.submit(["Acme"])
+    assert scans.wait_idle(10)
+    assert done[0]["left_out"] == gone
+
+
 def test_a_company_already_waiting_or_scanning_is_not_queued_again():
     fetch = HeldFetch()
     scans = ui.CompanyScans(fetch)
@@ -1073,6 +1101,20 @@ def test_company_rows_carry_the_notes_and_what_the_survey_has():
     assert acme["careers"] == "https://acme.ai/jobs"
 
 
+def test_company_rows_list_the_jobs_the_last_scan_left_out_less_ones_since_added():
+    gone = [
+        {"title": "ML Engineer", "url": "https://x/1", "reason": "link couldn't be checked"},
+        {"title": "AI Engineer", "url": "https://x/2", "reason": "link leads nowhere"},
+    ]
+    book = {"acme": {"notes": "", "scan": {"state": "done", "jobs": 0, "message": "0 jobs",
+                                           "at": 1.0, "left_out": [*gone, {"x": 1}]}}}  # fmt: skip
+    added = job_row("Acme") | {"url": "https://x/2"}  # added through Add job since
+    rows = by_name(ui.company_rows([company("Acme"), company("Zeta")], book,
+                                   [added, job_row("Other")], {}))  # fmt: skip
+    assert rows["Acme"]["left_out"] == gone[:1]
+    assert rows["Zeta"]["left_out"] == [] and rows["Other"]["left_out"] == []
+
+
 def test_company_rows_list_stored_jobs_companies_that_are_not_on_the_list():
     rows = ui.company_rows(
         [company("Listed")],
@@ -1163,6 +1205,21 @@ def test_the_daily_cap_is_per_account_and_starts_again_the_next_day(tmp_path):
     now["t"] = clock_at("2026-11-27 00:30")()
     again.submit([2], ["apply", "2"])
     assert again.wait_idle(10)
+
+
+def test_no_apply_or_revise_run_starts_while_the_own_key_is_over_its_cap(tmp_path):
+    over = {"why": "your AI key has reached its $10 monthly spending cap"}
+    launch = FakeLaunch()
+    runs = ui.Runs(launch, tmp_path, over_cap=lambda: over["why"])
+    for what in ("apply", "revise"):
+        with pytest.raises(ui.OverLimit, match=r"^Your AI key has reached its \$10 monthly"):
+            runs.submit([1], [what, "1"], what=what)
+    runs.submit([1], ["read-form", "1"], what="form")  # a form read isn't capped here
+    assert runs.wait_idle(10)
+    over["why"] = ""
+    runs.submit([2], ["apply", "2"])
+    assert runs.wait_idle(10)
+    assert [c[0] for c in launch.calls] == ["read-form", "apply"]
 
 
 def test_launch_runs_job_pipeline_as_its_own_process_into_the_log(tmp_path):
@@ -1267,7 +1324,7 @@ def test_requests_naming_another_host_are_refused(site):
 def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
     status, _, data = call(site, "GET", "/api/jobs")
     assert status == 200
-    assert data["columns"] == ui.COLUMNS
+    assert data["columns"] == ui.columns_for(("Financial Analyst",))  # the survey's title
     ids = site.ids
     # The survey ranks pay, then place, first: the paid Boston job leads.
     assert [j["id"] for j in data["jobs"]] == [ids.ml, ids.fde, ids.fde2, ids.gone, ids.ready,
@@ -1315,7 +1372,7 @@ def test_jobs_api_without_a_database_says_so_and_creates_nothing(new_site):
     status, _, data = call(new_site, "GET", "/api/jobs")
     assert status == 200
     assert data["jobs"] == [] and data["no_database"] is True
-    assert data["columns"] == ui.COLUMNS
+    assert data["columns"] == ui.columns_for(("Financial Analyst",))
     assert not new_site.missing.exists() and not new_site.missing.parent.exists()
 
 
@@ -1373,6 +1430,25 @@ def companies_of(site) -> dict:
 
 def shown_companies(site) -> list[str]:
     return [j["company"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+def test_a_rescan_shows_the_jobs_it_left_out_until_one_is_added_anyway(site):
+    list_companies(site)
+    gone = [
+        {"title": "Robotics Researcher", "url": "https://example.com/jobs/7",
+         "reason": "link couldn't be checked"},
+        {"title": "AI Engineer", "url": "https://example.com/jobs/8",
+         "reason": "posting has closed"},
+    ]  # fmt: skip
+    site.rescan.results["Acme"] = {"state": "done", "jobs": 0, "message": "0 jobs",
+                                   "left_out": gone}  # fmt: skip
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 202
+    assert site.ws.company_scans.wait_idle(10)
+    assert companies_of(site)["Acme"]["left_out"] == gone
+    assert companies_of(site)["Zeta"]["left_out"] == []
+    body = {"company": "Acme", "title": "Robotics Researcher", "url": "https://example.com/jobs/7"}
+    assert post(site, "/api/add", body)[0] == 201  # Add anyway
+    assert companies_of(site)["Acme"]["left_out"] == gone[1:]
 
 
 def test_the_companies_api_lists_the_surveys_companies_with_their_jobs(site):
@@ -2122,6 +2198,44 @@ def test_columns_say_how_each_correctable_field_is_edited():
     for key in ("rank", "id", "effort", "where", "title_fit", "size", "job_id", "source",
                 "scan_date", "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
+
+
+def test_category_choices_are_the_survey_titles_then_the_ai_categories():
+    plain = {c["key"]: c for c in ui.columns_for(())}
+    assert ui.columns_for(()) is ui.COLUMNS  # no survey titles: unchanged
+    assert plain["category"]["edit"]["options"] == ["", *CATEGORIES]
+    cols = ui.columns_for(("Financial Analyst", "Accountant"))
+    by_key = {c["key"]: c for c in cols}
+    assert by_key["category"]["edit"]["options"] == ["", "Financial Analyst", "Accountant",
+                                                     *CATEGORIES]  # fmt: skip
+    assert [c["key"] for c in cols] == [c["key"] for c in ui.COLUMNS]
+    assert {k: c for k, c in by_key.items() if k != "category"} == {
+        k: c for k, c in plain.items() if k != "category"
+    }
+
+
+def test_the_jobs_category_choices_follow_the_accounts_survey_titles(site):
+    def options():
+        cols = call(site, "GET", "/api/jobs")[2]["columns"]
+        return next(c for c in cols if c["key"] == "category")["edit"]["options"]
+
+    assert options() == ["", "Financial Analyst", *CATEGORIES]
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant", "Auditor"]})
+    assert options() == ["", "Accountant", "Auditor", *CATEGORIES]
+
+
+def test_a_job_moved_to_a_survey_title_ranks_with_that_title(site):
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant", "Auditor"]})
+    status, _, data = post(site, "/api/update", {"id": site.ids.ready, "category": "auditor"})
+    assert status == 200
+    job = data["job"]
+    assert job["category"] == "Auditor"  # as the survey spells it
+    assert job["title_fit"] == "Auditor" and job["edited"] == ["category"]
+    assert stored(site, site.ids.ready)["category"] == "Auditor"
+    # An AI category is still a choice, and a name on neither list is not.
+    assert post(site, "/api/update", {"id": site.ids.ready, "category": "FDE"})[0] == 200
+    status, _, data = post(site, "/api/update", {"id": site.ids.ready, "category": "Chef"})
+    assert status == 400 and "Auditor" in data["error"]
 
 
 def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
@@ -3149,6 +3263,19 @@ def test_the_review_asks_the_ai_to_revise_one_piece(site):
     ]  # fmt: skip  (--request=: a request starting with "-" is still the request)
 
 
+def test_a_revision_or_added_piece_over_the_cap_is_refused_with_why(site):
+    packet(site, letter=False)
+    site.ws.runs.over_cap = lambda: "your AI key has reached its $10 monthly spending cap"
+    body = {"id": site.ids.ready, "piece": "resume", "request": "Shorter"}
+    status, _, data = post(site, "/api/review/revise", body)
+    assert status == 429 and "$10 monthly spending cap" in data["error"]
+    body = {"id": site.ids.ready, "piece": "letter", "details": ""}
+    assert post(site, "/api/review/add", body)[0] == 429
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml]})
+    assert status == 429 and "$10 monthly spending cap" in data["error"]
+    assert site.launch.calls == []
+
+
 @pytest.mark.parametrize(
     "body, code",
     [
@@ -3883,8 +4010,8 @@ def test_an_account_with_jobs_has_data_to_download(site):
 
 @pytest.fixture
 def temp_files(tmp_path, monkeypatch):
-    """The name of each temporary file the server makes for an answer, in a folder of their
-    own: a path on Windows, where the file is named; on macOS and Linux it never has one."""
+    """Each temporary file the server makes for an answer, in a folder of their own. Its name
+    is a path on Windows, where the file is named; on macOS and Linux it never has one."""
     import tempfile
 
     folder = tmp_path / "server-tmp"
@@ -3895,7 +4022,7 @@ def temp_files(tmp_path, monkeypatch):
 
     def tracked(*args, **kwargs):
         file = real(*args, **kwargs)
-        made.append(file.name)
+        made.append(file)
         return file
 
     monkeypatch.setattr(tempfile, "TemporaryFile", tracked)
@@ -3904,11 +4031,12 @@ def temp_files(tmp_path, monkeypatch):
 
 def left_after_cleanup(made: list, timeout: float = 30.0) -> list[Path]:
     """Which of the server's temporary files are still there once it has had up to timeout
-    seconds to remove them. Its thread removes an answer's file only after the reply has gone,
-    and on a busy Windows machine a virus scan can hold a closed file a while, so one check
-    right away can be early. Only the answer's own files count: a thread an earlier test left
-    may still be making temporary files of its own in the folder."""
-    named = [Path(name) for name in made if isinstance(name, str)]
+    seconds to close and remove them. Its thread closes an answer's file only after the reply
+    has gone, which the client can see first, and on a busy Windows machine a virus scan can
+    hold a closed file a while, so one check right away can be early. Waits first for every
+    file to be closed, which is all a file with no name shows (macOS and Linux)."""
+    wait_for(lambda: all(f.closed for f in made), timeout=timeout)
+    named = [Path(f.name) for f in made if isinstance(f.name, str)]
     deadline = time.monotonic() + timeout
     while any(p.exists() for p in named) and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -4285,13 +4413,17 @@ def test_the_ai_view_lists_every_provider_how_it_connects_and_which_are_connecte
 ):
     b = "b@example.com"
     shown = providers(accounts_site, b)
-    assert list(shown) == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini"]
+    assert list(shown) == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini",
+                           "deepseek", "groq", "xai", "mistral"]  # fmt: skip
     assert not any(p["connected"] for p in shown.values())
     assert shown["openrouter"]["methods"] == ["oauth", "key"]
     assert shown["openai"]["methods"] == ["key"]
     assert shown["openai"]["key_url"].startswith("https://platform.openai.com/")
     assert shown["anthropic"]["packets"] and shown["openrouter"]["packets"]
     assert not shown["openai"]["packets"] and not shown["openai"]["web"]
+    for pid in ("deepseek", "groq", "xai", "mistral"):
+        assert shown[pid]["methods"] == ["key"] and shown[pid]["key_url"].startswith("https://")
+        assert not shown[pid]["packets"] and not shown[pid]["web"] and shown[pid]["note"]
     body = {"key": OPENAI_KEY, "provider": "openai"}
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", body)
     assert status == 200 and data["saved"] is True and data["checked"] is True
@@ -5103,6 +5235,27 @@ def test_ui_reads_forms_in_a_browser_only_where_the_server_can(served, monkeypat
     assert "Browser form reads: on" in capsys.readouterr().out
     assert cli.main(["ui", "--no-browser", "--llm", "claude:sonnet"]) == 0
     assert served.servers[2].app.workspace_for(ME).browser_forms.args[-2:] == ["--model", "sonnet"]
+
+
+def test_each_accounts_browser_reads_run_on_its_own_browser_profile(served, monkeypatch):
+    launched = []
+
+    def fake_launch(args, log, cwd=None, environ=None):
+        launched.append((args, environ))
+        return 0
+
+    monkeypatch.setattr(ui, "launch", fake_launch)
+    monkeypatch.setattr(cli.agent_fill, "unavailable", lambda: None)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    for who in (ME, FRIEND):
+        runs = app.workspace_for(who).runs
+        runs.submit([1], ["read-form", "1", "--headless"], what="form")
+        assert runs.wait_idle(10)
+    profiles = [env["JOB_PIPELINE_BROWSER_PROFILE"] for args, env in launched]
+    assert [args[0] for args, _ in launched] == ["read-form", "read-form"]
+    assert profiles == [str(folder_of(ME) / "browser-profile"),
+                        str(folder_of(FRIEND) / "browser-profile")]  # fmt: skip
 
 
 def test_ui_reads_each_jobs_form_from_its_board_in_sources_yaml(served, monkeypatch):
@@ -6515,9 +6668,13 @@ def test_a_new_account_opens_on_the_profile_and_its_jobs_tab_says_there_are_no_j
 ):
     shutil.rmtree(new_site.onboarding)  # nothing answered yet
     page = open_page(browser, new_site)
-    assert shown_tabs(page) == ["tab-setup"]  # the survey isn't done: the first stop
+    # the survey isn't done: the first stop, waited for like every state this test checks
+    page.wait_for_function("() => !document.querySelector('#tab-setup').hidden")
+    assert shown_tabs(page) == ["tab-setup"]
+    page.close()  # it reads answers.json, which the next step replaces
     set_up_profile(new_site)
     page = open_page(browser, new_site)
+    page.set_default_timeout(60_000)  # slow with another suite running
     # Jobs shows as soon as the profile is known to be set up, before its jobs have loaded:
     # wait for the table's note, which is only drawn once they have.
     page.wait_for_function("() => !document.querySelector('#tab-jobs').hidden")
@@ -6568,6 +6725,16 @@ def jobs_page(site, browser, **context_options):
 def row_ids(page) -> list[int]:
     return [int(i) for i in page.eval_on_selector_all(
         "#grid tbody tr[data-id]", "rows => rows.map(r => r.dataset.id)")]  # fmt: skip
+
+
+def wait_for_rows(page, ids: list[int]) -> None:
+    """Wait, up to the page's default timeout, until the table shows exactly these rows in
+    this order."""
+    page.wait_for_function(
+        "ids => [...document.querySelectorAll('#grid tbody tr[data-id]')]"
+        ".map(r => Number(r.dataset.id)).join() === ids.join()",
+        arg=ids,
+    )
 
 
 def column(page, key: str) -> list[str]:
@@ -6663,13 +6830,19 @@ def test_back_to_rank_order_forgets_the_order_after_asking(site, browser):
     page = jobs_page(site, browser)
     ranked = row_ids(page)
     assert page.is_hidden("#order-reset")
+    # Each step waits for the state it checks, in the page and in the database, for up to a
+    # minute: a drop's or reset's save can be slow with another suite running.
+    page.set_default_timeout(60_000)
     drag_row(page, ranked[0], ranked[2], top=False)
-    wait_for(lambda: stored_order(site) != [])
+    moved = [ranked[1], ranked[2], ranked[0], *ranked[3:]]
+    wait_for_rows(page, moved)
+    page.wait_for_selector("#order-reset", state="visible")
+    wait_for(lambda: stored_order(site) == moved, timeout=60)  # the drop's save went through
     page.once("dialog", lambda dialog: dialog.accept())
     page.click("#order-reset")
-    wait_for(lambda: stored_order(site) == [])
-    assert row_ids(page) == ranked
-    assert page.is_hidden("#order-reset")
+    wait_for_rows(page, ranked)
+    page.wait_for_selector("#order-reset", state="hidden")
+    wait_for(lambda: stored_order(site) == [], timeout=60)  # and the reset's
 
 
 def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):
@@ -7515,7 +7688,18 @@ def test_with_no_ai_the_connect_panel_comes_before_the_questions(site, browser):
     stage = page.locator("#survey-stage").bounding_box()
     assert panel["y"] < stage["y"]
     cards = page.eval_on_selector_all("#ai-providers li", "els => els.map(e => e.dataset.provider)")
-    assert cards == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini"]
+    assert cards == [
+        "claude",
+        "anthropic",
+        "openrouter",
+        "copilot",
+        "openai",
+        "gemini",
+        "deepseek",
+        "groq",
+        "xai",
+        "mistral",
+    ]
     assert page.is_visible("#ai-providers li[data-provider='openrouter'] .ai-sign-in")
 
 

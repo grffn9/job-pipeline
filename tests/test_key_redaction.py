@@ -150,6 +150,10 @@ SHAPED = {
     "copilot": "github_pat_11MADEUP0_" + "aB3" * 15,
     "openai": "sk-proj-" + OPENAI_PART,
     "gemini": OLD_KEY,
+    "deepseek": "sk-" + "0a1b2c3d4e5f6a7b" * 2,
+    "groq": "gsk_" + "Made0UpKeys4" * 4 + "aB3c",
+    "xai": "xai-" + "Made0UpKeys4" * 6 + "aB3c",
+    "mistral": "Made0UpKeys4" * 2 + "aBcDeF12",  # built, so no scanner takes it for a real one
 }
 
 
@@ -204,6 +208,10 @@ def test_a_key_is_known_by_its_shape_when_nobody_names_it():
         "https://jobs.example.com/sk-admin-telecommunications-2026",
         "https://example.com/task-da39a3ee5e6b4b0d3255bfef95601890afd80709",
         "highs_and_lows_of_the_2025_market, roughs_",
+        "https://jobs.example.com/xai-Senior-Engineer-R2026, gsk_ and xai- start keys",
+        "build " + "3fa85f6457174562" * 2 + ", md5 " + "D41D8CD98F00B204" * 2,
+        "https://jobs.example.com/job/Senior-Engineer_Abc" + "1234567890" * 2 + "123456789",
+        "SoftwareEngineerMachineLearning2026 and requisitionNumberR2026123",
         "sk-ant-... is what a key starts with; AIza too",
     ],
 )
@@ -213,7 +221,7 @@ def test_ordinary_text_that_looks_a_little_like_a_key_is_left_alone(text):
 
 @pytest.mark.parametrize(
     "start",
-    ["sk-", "sk-or-", "sk-admin-", "-ghu_", "AIza", "sk-ant-"]
+    ["sk-", "sk-or-", "sk-admin-", "-ghu_", "AIza", "sk-ant-", "gsk_", "xai-", "aB3"]
     + ["sk-proj-", "sk-svcacct-", "sk-proj-telecommunicat-", "sk-T3BlbkF", "T3BlbkFJ-"],
 )
 def test_text_made_to_look_like_the_start_of_many_keys_is_still_quick_to_clean(start):

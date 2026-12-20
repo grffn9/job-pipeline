@@ -57,6 +57,10 @@ CLI is installed or its key is set:
 | `ANTHROPIC_API_KEY` | Claude Opus, Sonnet and Haiku | yes |
 | `GEMINI_API_KEY` | Gemini 4 Hydrogen (free tier) | no |
 | `OPENAI_API_KEY` | GPT-6.1 Terra and GPT-6 Luna | no |
+| `DEEPSEEK_API_KEY` | DeepSeek Chat | no |
+| `GROQ_API_KEY` | GPT-OSS 120B on Groq | no |
+| `XAI_API_KEY` | Grok Fast | no |
+| `MISTRAL_API_KEY` | Mistral Large and Small | no |
 | `OPENROUTER_API_KEY` | the decision models below (they pick, never answer) | - |
 
 With `OPENROUTER_API_KEY` set, a decision model picks the model for each call from the eight

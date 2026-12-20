@@ -40,6 +40,7 @@ MISSING = "link leads nowhere"
 OTHER_PAGE = "link opens another page"
 CLOSED = "posting has closed"
 UNREADABLE = "link couldn't be checked"
+REASONS = (MISSING, OTHER_PAGE, CLOSED, UNREADABLE)
 
 _CLOSED_RE = re.compile(
     r"\b(?:job|position|posting|role|requisition|vacancy|opening)\b[^.!?\n]{0,40}"

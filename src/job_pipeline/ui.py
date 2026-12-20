@@ -116,7 +116,8 @@ HELP = {
 }
 # The spreadsheet's columns, in order: a row's key, its header, for a field the person may
 # correct or track how its cell is edited (edits.spec; status has its own picker), and for a
-# score that needs it what its "?" explains (HELP).
+# score that needs it what its "?" explains (HELP). An account with survey job titles gets
+# them as category choices too (columns_for).
 COLUMNS = [
     {"key": key, "label": label}
     | ({"edit": spec} if (spec := edits.spec(key)) else {})
@@ -157,6 +158,20 @@ COLUMNS = [
         ("scan_date", "Found"),
     )
 ]
+
+
+def columns_for(titles: Sequence[str] = ()) -> list[dict]:
+    """COLUMNS for an account whose survey asked for titles (most wanted first): its category
+    correction offers them ahead of the AI categories (edits.category_field). No titles:
+    COLUMNS itself."""
+    if not titles:
+        return COLUMNS
+    return [
+        c | {"edit": edits.spec("category", titles)} if c["key"] == "category" else c
+        for c in COLUMNS
+    ]
+
+
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
 # whether it was removed (a shown row never is), the classifier's old reasons, the places
 # and ways of working that the Location column sums up, and the hash of the causes the
@@ -654,7 +669,8 @@ class Conflict(Exception):
 
 
 class OverLimit(Exception):
-    """An apply run that would take the account past its packets for the day."""
+    """An apply run that would take the account past its packets for the day, or an apply or
+    revise run while its own AI key is over its spending cap (Runs over_cap)."""
 
 
 class NotWaiting(Exception):
@@ -903,7 +919,9 @@ class Runs:
     minutes and its own agent session. With slots, a run also
     waits, queued, for one of the server's slots, and gives it back while it waits for the
     person's answers (_Lent); with usage, each run's start and end are recorded and its daily
-    cap on packets is kept.
+    cap on packets is kept; with over_cap, no apply or revise run is queued while it says why
+    the account's own key may spend no more (agent_spend.AgentSpend.blocked), the check the
+    run itself makes before each job.
 
     Each run reports what it is doing to a folder of its own beside its log (`--progress`,
     progress.py), which its view shows: the job and step it is on, each job's result, and the
@@ -917,11 +935,13 @@ class Runs:
         usage: Usage | None = None,
         poll: float = 0.5,
         beat: float = progress.BEAT_EVERY,
+        over_cap: Callable[[], str] | None = None,
     ):
         self._launch = launch
         self._log_dir = Path(log_dir)
         self.slots = slots
         self.usage = usage
+        self.over_cap = over_cap
         self.poll = poll  # seconds between looks at a running run's progress, for its slot
         self.beat = beat  # seconds between its heartbeats to a run lent its slot
         # Called in a thread of its own with a run's job ids once it ends well, after its slot
@@ -936,9 +956,12 @@ class Runs:
         """Queue one run of `job-pipeline <args>` for these job ids: what is "apply" (a packet
         build, which counts toward the daily cap), "revise" or "form" (a browser read).
         Conflict when one of them is queued or building already; OverLimit when they would
-        pass the account's daily cap."""
+        pass the account's daily cap, or an apply or revise run while its own AI key is over
+        its spending cap (over_cap)."""
         if what not in RUN_KINDS:
             raise ValueError(f"unknown run kind {what!r}")
+        if what in BUILDS and self.over_cap is not None and (why := self.over_cap()):
+            raise OverLimit(why[:1].upper() + why[1:])
         with self._lock:
             busy = sorted(set(ids) & self._active())
             if busy:
@@ -1099,7 +1122,8 @@ SCAN_OUTCOMES = ("done", "skipped", "failed")  # a company's state in `scan --su
 def scan_summary(path: Path) -> dict | None:
     """What a scan's --summary file says, as the page shows it: how many companies were
     scanned, skipped (no job board) and failed, and each one's outcome (name, state, jobs,
-    source, message without server paths) in the order scanned. None when the file is missing
+    source, message without server paths, left_out: the jobs it left out for their link, as
+    survey.left_out keeps them) in the order scanned. None when the file is missing
     or can't be read; a company row that isn't one is left out."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -1120,6 +1144,7 @@ def scan_summary(path: Path) -> dict | None:
             "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
             "source": str(row["source"]) if row.get("source") else None,
             "message": redact.paths(str(row.get("message") or "")),
+            "left_out": survey.left_out(row.get("left_out")),
         })  # fmt: skip
     states = Counter(c["state"] for c in companies)
     return {"scanned": states["done"], "skipped": states["skipped"], "failed": states["failed"],
@@ -1585,7 +1610,9 @@ def company_rows(
     """The survey's companies, in its list's order, as the Companies tab shows them: what the
     survey has (name, selected, custom, type, why, careers), the person's notes, the company's
     stored jobs (jobs, new_jobs, last_found: the latest day one was found) and how it stands:
-    status, one of COMPANY_STATES, with the last scan's message, source and scanned_at. book is
+    status, one of COMPANY_STATES, with the last scan's message, source and scanned_at, and
+    left_out: the jobs that scan left out for their link (title, url, reason), less any whose
+    link is a stored job's now, as one added through Add job is. book is
     CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
     scanning ("queued" | "running"), each keyed by db.norm of the name. Companies that have
     stored jobs but aren't on the list follow the listed ones, by name, with listed False and
@@ -1593,6 +1620,7 @@ def company_rows(
     found: dict[str, list[dict]] = {}
     for row in rows:
         found.setdefault(norm(row.get("company")), []).append(row)
+    saved = {str(r.get("url") or "").strip() for r in rows} - {""}
     out = []
     for c in companies:
         key = norm(c.get("name"))
@@ -1621,6 +1649,9 @@ def company_rows(
                 "message": str(scan.get("message") or ""),
                 "source": scan.get("source") or None,
                 "scanned_at": scan.get("at"),
+                "left_out": [
+                    j for j in survey.left_out(scan.get("left_out")) if j["url"] not in saved
+                ],
             }
             | _job_counts(jobs)
         )
@@ -1645,6 +1676,7 @@ def company_rows(
                 "message": "",
                 "source": None,
                 "scanned_at": None,
+                "left_out": [],
             }
             | _job_counts(found[key])
         )
@@ -2423,6 +2455,10 @@ class Handler(BaseHTTPRequestHandler):
         store = self._onboarding()
         return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
 
+    def _survey_titles(self) -> tuple[str, ...]:
+        """The account's survey job titles, most wanted first: its own category choices."""
+        return survey.titles_answered(self._onboarding().answers())
+
     def _stored(self, removed: bool = False) -> tuple[list[dict], bool]:
         """The account's stored jobs (with removed, only the ones the person removed), and
         whether it has no database yet (viewing the page never creates one)."""
@@ -2496,7 +2532,7 @@ class Handler(BaseHTTPRequestHandler):
         rows, missing = self._stored()
         shown = self._shown(rows)
         return {
-            "columns": COLUMNS,
+            "columns": columns_for(self._survey_titles()),
             "layout": ws.columns.load(),
             "jobs": job_rows(shown, prefs, ws.applications),
             "hidden": len(rows) - len(shown),
@@ -3718,6 +3754,8 @@ class Handler(BaseHTTPRequestHandler):
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+        except OverLimit as e:
+            raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
 
     def _add_piece(self, body) -> dict:
         """POST /api/review/add {"id", "piece": resume|letter|answers, "details"}: queue a run
@@ -3768,6 +3806,8 @@ class Handler(BaseHTTPRequestHandler):
             return ws.runs.submit([job_id], args, what="revise")
         except Conflict as e:
             raise _Refused(HTTPStatus.CONFLICT, str(e)) from None
+        except OverLimit as e:
+            raise _Refused(HTTPStatus.TOO_MANY_REQUESTS, str(e)) from None
 
     def _check_form(self, body) -> dict:
         """POST /api/review/form {"id"}: read the job's application form again (no run and no
@@ -4001,7 +4041,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
         with self._edit_db() as db:
-            db.edit(job_id, date.today().isoformat(), **fields)
+            db.edit(job_id, date.today().isoformat(), titles=self._survey_titles(), **fields)
             row = db.get(job_id)
             rows = db.list()
         job, table = self._job_and_table(row, rows)

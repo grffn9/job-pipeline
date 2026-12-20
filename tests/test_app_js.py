@@ -2359,6 +2359,93 @@ def test_a_finished_rescan_reloads_the_jobs():
     assert requested(shown, "/api/jobs") == 2
 
 
+def left(title: str, reason: str = "link couldn't be checked", url: str = "") -> dict:
+    """A job a company's last scan left out for its link, as /api/companies gives it."""
+    return {"title": title, "url": url or f"https://jobs.example.com/{title.split()[-1]}",
+            "reason": reason}  # fmt: skip
+
+
+LEFT_OUT = [
+    left("ML Engineer 1"),
+    left("ML Engineer 2", "link leads nowhere"),
+    left("<b>Data</b> Scientist 3"),
+    left("Research Engineer 4", "link opens another page", url="javascript:alert(1)"),
+]
+
+
+def test_a_company_shows_how_many_jobs_its_scan_left_out_for_their_link_by_reason():
+    shown = run_page(company_views([firm("Acme", left_out=LEFT_OUT), firm("Zeta")]))
+    text = shown["text"]
+    assert text.count("4 jobs left out for their link") == 1  # Zeta left none out
+    assert (
+        "link couldn't be checked (2), link leads nowhere (1), link opens another page (1)" in text
+    )
+    assert_no_cli_details(text)
+
+
+def test_the_left_out_jobs_show_each_title_link_and_reason_as_text():
+    shown = run_page(
+        company_views([firm("Acme", left_out=LEFT_OUT)]),
+        actions=[{"company": "Acme", "do": "left-out-open"}],
+    )
+    assert "left-out-dialog" in shown["opened"]
+    text = shown["text"]
+    assert "Jobs left out at Acme" in text
+    assert "Link couldn't be checked (2)" in text and "Link leads nowhere (1)" in text
+    assert text.index("ML Engineer 1") < text.index("Link leads nowhere (1)")
+    assert any("may still be open" in t for t in text)  # the couldn't-be-checked note
+    assert "<b>Data</b> Scientist 3" in text and shown["markup"] == []  # text, never markup
+    assert "https://jobs.example.com/1" in shown["links"]
+    assert "javascript:alert(1)" in text  # shown so the person sees it, never a link
+    assert not any(link.startswith("javascript:") for link in shown["links"])
+    assert text.count("Add anyway") == 4
+    assert_no_cli_details(text)
+
+
+def test_add_anyway_opens_add_job_with_the_job_filled_in():
+    shown = run_page(
+        company_views([firm("Acme", left_out=LEFT_OUT)]),
+        actions=[{"company": "Acme", "do": "left-out-open"}, {"addLeftOut": "ML Engineer 1"}],
+    )
+    assert shown["opened"] == ["add-job-dialog"]
+    assert shown["addJob"] == {
+        "company": "Acme", "title": "ML Engineer 1", "url": "https://jobs.example.com/1"
+    }  # fmt: skip
+    assert not [c for c in shown["calls"] if c["path"] == "/api/add"]  # the person saves it
+
+
+def test_add_anyway_leaves_out_a_link_that_is_not_a_web_link():
+    shown = run_page(
+        company_views([firm("Acme", left_out=LEFT_OUT)]),
+        actions=[
+            {"company": "Acme", "do": "left-out-open"},
+            {"addLeftOut": "Research Engineer 4"},
+        ],
+    )
+    assert shown["addJob"] == {"company": "Acme", "title": "Research Engineer 4", "url": ""}
+
+
+def test_add_job_from_the_jobs_tab_still_opens_empty():
+    page = company_views([firm("Acme", left_out=LEFT_OUT)])
+    shown = run_page(page, actions=[{"press": "add-job"}])
+    assert shown["opened"] == ["add-job-dialog"]
+    assert shown["addJob"] == {"company": "", "title": "", "url": ""}
+
+
+def test_the_last_scans_summary_says_how_many_jobs_were_left_out_for_their_link():
+    view = scan_done(("Fidelity", "done", "2 jobs"), ("Zeta", "done", "1 job"))
+    view["summary"]["companies"][0]["left_out"] = LEFT_OUT[:3]
+    shown = run_page(views([job(1)]) | {"/api/scan": view})
+    assert any(s.startswith("3 jobs were left out for their link") for s in shown["text"])
+    clean = run_page(views([job(1)]) | {"/api/scan": scan_done(("Zeta", "done", "1 job"))})
+    assert not any("left out" in s for s in clean["text"])
+
+
+def test_the_page_has_the_left_out_dialog():
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="left-out-dialog"' in page and 'id="left-out-groups"' in page
+
+
 def test_the_jobs_tab_says_how_many_jobs_unticked_companies_hide():
     page = views([job(1)]) | {"/api/jobs": jobs_view([job(1)], hidden=4)}
     shown = run_page(page)
