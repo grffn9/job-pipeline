@@ -1,5 +1,6 @@
 """Tests for apply --agent-fill: locked-down browser agent configuration, prompts, and execution."""
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -147,6 +148,41 @@ def test_fill_form_prompt_includes_profile_packet_and_safety_rules():
     assert "sign-in" in low or "log in" in low or "account" in low
     assert "eeo" in low or "demographic" in low or "voluntary" in low
     assert "legal" in low or "attestation" in low or "certification" in low
+
+
+def test_fill_form_prompt_lists_location_and_current_company():
+    person = dataclasses.replace(ADA, location="Burlington, VT", current_company="Initech")
+    prompt = agent_fill.fill_form_prompt("https://example.com/apply", person, RESUME)
+    assert "- Location (where they live now): Burlington, VT" in prompt
+    assert "- Current Company: Initech" in prompt
+
+
+def test_fill_form_prompt_says_not_provided_without_location_or_company():
+    prompt = agent_fill.fill_form_prompt("https://example.com/apply", ADA, RESUME)
+    assert "- Location (where they live now): Not provided" in prompt
+    assert "- Current Company: Not provided" in prompt
+
+
+def _rule_6(prompt: str) -> str:
+    return " ".join(prompt.split("\n6. ", 1)[1].split("\n7. ", 1)[0].split())
+
+
+def test_fill_form_prompt_answers_authorized_without_sponsorship_from_both_answers():
+    prompt = agent_fill.fill_form_prompt("https://example.com/apply", ADA, RESUME)
+    rule = _rule_6(prompt)
+    assert "authorized to work without the need for sponsorship is Yes only when" in rule
+    assert "Work Authorization is Yes and Visa Sponsorship is No, otherwise No" in rule
+    assert 'leave it blank when either of those says "Not stated"' in rule
+    assert "Leave blank any other question that combines two questions into one" in rule
+    # The two answers it reads are both in the profile section.
+    assert "- Work Authorization (legally authorized to work in the country): Yes" in prompt
+    assert "- Visa Sponsorship (requires sponsorship now or in the future): No" in prompt
+
+
+def test_fill_form_prompt_shows_an_unstated_sponsorship_answer_as_not_stated():
+    person = dataclasses.replace(ADA, sponsorship=None)
+    prompt = agent_fill.fill_form_prompt("https://example.com/apply", person, RESUME)
+    assert "- Visa Sponsorship (requires sponsorship now or in the future): Not stated" in prompt
 
 
 # ---------------------------------------------------------------- parse_form_response
