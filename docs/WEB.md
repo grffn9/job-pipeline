@@ -462,7 +462,8 @@ any answer after that, or commute tiers drafted later, updates them):
   types in your order, and `employer_types` the kind each listed company was drafted as. `filters.workplace` gets the ways of working you picked, so
   jobs known to be only another kind are filtered out, and `mission` gets the causes you named
   (a blank answer leaves the file's own).
-- `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email, the
+- `applicant.yaml`: your name (first word as `first_name`, the rest as `last_name`), email,
+  `location` from your basics' city and state (no ZIP; nothing when the basics give no home), the
   links you gave, the work-authorization questions you answered yes or no, and `relocate` when
   you said whether you'd move (not when you picked "Not sure").
 

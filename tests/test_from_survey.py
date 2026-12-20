@@ -395,3 +395,63 @@ def test_licenses_apprenticeships_and_skills_reach_both_profiles(files):
     assert profile.certifications == ("Journeyman Electrician #4821", "IBEW")
     assert profile.skills == ("wiring",)
     assert profile.links["portfolio"] == "https://maya.art"
+
+
+# --- location from the basics' home ---
+
+
+def test_the_basics_home_becomes_the_applicant_location(files):
+    _, _, person = files
+    result = sync(files)
+    assert applicant.load(person).location == "Boston, MA"
+    assert changes(result, person)["location"] == (None, "Boston, MA")
+
+
+def test_the_applicant_location_leaves_out_the_zip(files):
+    store, _, person = files
+    store.answer("personal", BASICS | {"city": "Arden", "state": "ME", "zip": "04001"})
+    sync(files)
+    assert applicant.load(person).location == "Arden, ME"
+    assert "04001" not in person.read_text(encoding="utf-8")
+
+
+def test_no_home_in_the_answers_leaves_location_out(files):
+    store, _, person = files
+    # Basics saved without a city or state (before the survey asked for them).
+    record = json.loads(store.path.read_text(encoding="utf-8"))
+    for key in ("city", "state"):
+        del record["answers"]["personal"][key]
+    store.path.write_text(json.dumps(record), encoding="utf-8")
+    result = sync(files)
+    assert person in result.written
+    assert applicant.load(person).location == ""
+    assert "location" not in changes(result, person)
+    assert "location" not in yaml.safe_load(person.read_text(encoding="utf-8"))
+
+
+def test_a_hand_written_location_is_held_unless_forced(files):
+    _, _, person = files
+    hand = (
+        "# mine\nfirst_name: Ada\nlast_name: Lovelace\nemail: ada@example.com\n"
+        "location: Arden, ME   # where I live\n"
+    )
+    person.write_text(hand, encoding="utf-8")
+    result = sync(files)
+    assert person in result.held
+    assert [(c.key, c.old, c.new) for c in result.conflicts] == [
+        ("location", "Arden, ME", "Boston, MA")
+    ]
+    assert person.read_text(encoding="utf-8") == hand
+    result = sync(files, force=True)
+    assert person in result.written
+    assert applicant.load(person).location == "Boston, MA"
+    assert person.read_text(encoding="utf-8").startswith("# mine\n")
+
+
+def test_a_location_the_survey_wrote_follows_a_new_home(files):
+    store, _, person = files
+    sync(files)
+    store.answer("personal", BASICS | {"city": "Arden", "state": "ME"})
+    result = sync(files)
+    assert result.conflicts == [] and person in result.written
+    assert applicant.load(person).location == "Arden, ME"
