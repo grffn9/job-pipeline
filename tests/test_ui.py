@@ -727,9 +727,12 @@ def test_a_second_accounts_run_waits_queued_for_a_free_slot(tmp_path):
     a = ui.Runs(launch, tmp_path / "a", slots=slots)
     b = ui.Runs(launch, tmp_path / "b", slots=slots)
     a.submit([3], ["apply", "3"])
-    wait_for(lambda: a.snapshot()[0]["state"] == "running")
+    # Waited for by its process, not its state: a run shows "running" as it takes the slot,
+    # a moment before its process starts, which a busy machine can stretch out.
+    wait_for(lambda: launch.calls == [["apply", "3"]])
+    assert a.snapshot()[0]["state"] == "running"
     b.submit([3], ["apply", "3"])  # another account's job 3
-    time.sleep(0.1)
+    wait_for(lambda: queued(slots) == 1)  # b's turn has asked for the slot a holds, and waits
     assert b.snapshot()[0]["state"] == "queued"
     assert launch.calls == [["apply", "3"]]  # only one process at a time across accounts
     launch.release.set()
@@ -6570,6 +6573,16 @@ def row_ids(page) -> list[int]:
         "#grid tbody tr[data-id]", "rows => rows.map(r => r.dataset.id)")]  # fmt: skip
 
 
+def wait_for_rows(page, ids: list[int]) -> None:
+    """Wait, up to the page's default timeout, until the table shows exactly these rows in
+    this order."""
+    page.wait_for_function(
+        "ids => [...document.querySelectorAll('#grid tbody tr[data-id]')]"
+        ".map(r => Number(r.dataset.id)).join() === ids.join()",
+        arg=ids,
+    )
+
+
 def column(page, key: str) -> list[str]:
     return page.eval_on_selector_all(
         f"#grid tbody td.c-{key}", "cells => cells.map(c => c.textContent)"
@@ -6663,13 +6676,19 @@ def test_back_to_rank_order_forgets_the_order_after_asking(site, browser):
     page = jobs_page(site, browser)
     ranked = row_ids(page)
     assert page.is_hidden("#order-reset")
+    # Each step waits for the state it checks, in the page and in the database, for up to a
+    # minute: a drop's or reset's save can be slow with another suite running.
+    page.set_default_timeout(60_000)
     drag_row(page, ranked[0], ranked[2], top=False)
-    wait_for(lambda: stored_order(site) != [])
+    moved = [ranked[1], ranked[2], ranked[0], *ranked[3:]]
+    wait_for_rows(page, moved)
+    page.wait_for_selector("#order-reset", state="visible")
+    wait_for(lambda: stored_order(site) == moved, timeout=60)  # the drop's save went through
     page.once("dialog", lambda dialog: dialog.accept())
     page.click("#order-reset")
-    wait_for(lambda: stored_order(site) == [])
-    assert row_ids(page) == ranked
-    assert page.is_hidden("#order-reset")
+    wait_for_rows(page, ranked)
+    page.wait_for_selector("#order-reset", state="hidden")
+    wait_for(lambda: stored_order(site) == [], timeout=60)  # and the reset's
 
 
 def test_a_column_sorts_up_then_down_then_back_to_rank_order(site, browser):
