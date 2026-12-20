@@ -876,10 +876,10 @@ def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_s
     slots = ui.Slots(1)
     slots.acquire()  # the run's own
     lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.02)
-    # One beat's write may retry for up to RETRIES * RETRY_WAIT while the run has slot.json
-    # open (Windows refuses the replace meanwhile), so a beat wait shorter than that would
-    # take one slow beat for a stopped server.
-    beat_wait = progress.RETRIES * progress.RETRY_WAIT + 0.5
+    # One beat's write may retry for up to file_retry.WAIT while the run has slot.json open
+    # (Windows refuses the replace meanwhile), so a beat wait shorter than that would take
+    # one slow beat for a stopped server.
+    beat_wait = file_retry.WAIT + 2.0
     files = progress.FileProgress(tmp_path, poll=0.05, beat_wait=beat_wait)
     got = {}
 

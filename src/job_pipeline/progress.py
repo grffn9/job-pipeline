@@ -32,6 +32,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from .file_retry import retrying
+
 STATUS = "status.json"
 ANSWERS = "answers.json"
 SLOT = "slot.json"  # the server's grant of a slot back to the run after each question round
@@ -43,8 +45,6 @@ MAX_ANSWER = 4000  # characters of one answer kept
 SLOT_WAIT = 4 * 60 * 60.0  # seconds a run waits for its grant while the server is there
 BEAT_EVERY = 15.0  # seconds between the server's beats in SLOT
 BEAT_WAIT = 90.0  # seconds without a new beat before a waiting run takes the server as stopped
-RETRIES = 40  # tries to replace a file another process is reading (Windows refuses meanwhile)
-RETRY_WAIT = 0.05  # seconds between them
 
 
 class ServerGone(Exception):
@@ -72,28 +72,23 @@ class Progress:
 def _write(path: Path, data: dict) -> None:
     """Write JSON whole or not at all, so a reader never sees half of it. On Windows a file
     can't be replaced while the other side has it open to read, for a moment: that is tried
-    again, RETRIES times; OSError if it never frees."""
+    again (`file_retry`); PermissionError if it never frees."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             json.dump(data, out)
-        for tries_left in range(RETRIES, 0, -1):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if tries_left == 1:
-                    raise
-                time.sleep(RETRY_WAIT)
+        retrying(lambda: os.replace(tmp, path))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
 def _load(path: Path) -> dict:
+    """path's JSON object; {} when it is missing or not one. On Windows a file the other side
+    is replacing can't be opened for a moment: that is tried again (`file_retry`)."""
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        found = json.loads(retrying(lambda: path.read_text(encoding="utf-8")))
     except (OSError, ValueError, RecursionError):  # missing, half-copied or not JSON
         return {}
     return found if isinstance(found, dict) else {}
