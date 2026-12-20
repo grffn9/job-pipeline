@@ -26,6 +26,7 @@ from job_pipeline import (
     discovery,
     edits,
     file_retry,
+    link_check,
     llm,
     onboarding,
     pages,
@@ -1699,6 +1700,8 @@ JOB_ROUTES = [
     ("POST", "/api/jobs/restore", {"ids": [1]}),
     ("POST", "/api/jobs/toggle", {"id": 1}),
     ("GET", "/api/jobs/removed", None),
+    ("GET", "/api/jobs/links", None),
+    ("POST", "/api/jobs/links", {}),
     ("POST", "/api/jobs/unmark", {"id": 1, "fields": ["pay"]}),
     ("POST", "/api/columns", {"order": ["company"], "hidden": []}),
     ("GET", "/api/discover", None),
@@ -3949,15 +3952,15 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
         raise ConnectionResetError("the browser went away")
 
     monkeypatch.setattr(shutil, "copyfileobj", hang_up)
-    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=30)
     conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
     resp = conn.getresponse()
     assert resp.status == 200  # the headers went before the body failed
     conn.close()
-    deadline = time.monotonic() + 5
-    while not (calls and calls[0].closed) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert calls and calls[0].closed
+    # Waited for, up to 30 s like the file's removal below: the server's thread closes the
+    # file only once its failed copy unwinds, which can lag on a busy machine. A file that is
+    # never closed still times out.
+    wait_for(lambda: calls and calls[0].closed, timeout=30)
     assert len(temp_files) == 1
     assert left_after_cleanup(temp_files) == []
     assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
@@ -5193,6 +5196,19 @@ def test_ui_refuses_a_bad_run_limit(served, monkeypatch, capsys, var, value):
     monkeypatch.setenv(var, value)
     assert cli.main(["ui", "--no-browser"]) == 2
     assert var in capsys.readouterr().out and served.servers == []
+
+
+@pytest.mark.parametrize("value", ["\u00b2", "\u0663", "1\u00b2"])  # superscript 2, Arabic-Indic 3
+def test_ui_refuses_a_run_limit_in_non_ascii_digits_like_a_word(served, monkeypatch, capsys, value):
+    monkeypatch.setenv("JOB_PIPELINE_MAX_RUNS", "two")
+    assert cli.main(["ui", "--no-browser"]) == 2
+    word = capsys.readouterr().out
+    monkeypatch.setenv("JOB_PIPELINE_MAX_RUNS", value)
+    assert cli.main(["ui", "--no-browser"]) == 2
+    out = capsys.readouterr().out
+    assert "JOB_PIPELINE_MAX_RUNS" in out and "invalid literal" not in out
+    assert out == word.replace(repr("two"), repr(value))
+    assert served.servers == []
 
 
 def test_ui_gives_an_account_its_own_daily_cap(served, monkeypatch, capsys):
@@ -6964,16 +6980,22 @@ def test_a_reload_that_drops_the_job_being_edited_closes_its_editor(site, browse
 
 def test_corrected_cell_is_marked_and_can_be_reset_for_scans_in_browser(site, browser):
     page = jobs_page(site, browser)
+    # Each mark is waited for, not read once, and for up to a minute (Playwright's default is
+    # 30 s, which a save, reload or redraw can use up with another suite running): the page
+    # draws the cell from the server's answer, so once it shows, the job is stored that way.
+    # A cell that never gets (or loses) its mark still fails at the deadline.
+    page.set_default_timeout(60_000)
     cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-pay"
+    marked = f"{cell}.corrected[title='Corrected by you']"
     page.dblclick(cell)
     page.fill(f"{cell} input", "")
     page.keyboard.press("Enter")
-    page.wait_for_selector(f"{cell}.corrected")
+    page.wait_for_selector(marked)
     assert page.get_attribute(cell, "title") == "Corrected by you"
     assert stored(site, site.ids.ml)["edited"] == ["pay"]
 
     page.reload()
-    page.wait_for_selector(f"{cell}.corrected")
+    page.wait_for_selector(marked)
     page.click(cell)
     page.wait_for_selector("#cell-reset:not([hidden])")
     assert page.inner_text("#cell-reset") == "Let scans update this again"
@@ -6983,7 +7005,7 @@ def test_corrected_cell_is_marked_and_can_be_reset_for_scans_in_browser(site, br
     page.click("#cell-menu [role=menuitem]:text-is('Let scans update this again')")
     page.wait_for_selector("#cell-menu", state="hidden")
     page.wait_for_selector(f"{cell}:not(.corrected)")
-    assert page.is_hidden("#cell-reset")
+    page.wait_for_selector("#cell-reset", state="hidden")
     assert stored(site, site.ids.ml)["edited"] == []
 
 
@@ -7811,6 +7833,105 @@ def test_the_removed_jobs_list_leaves_out_unticked_companies_like_the_table(site
     post(site, "/api/companies/select", {"name": "Zeta", "selected": False})
     assert [j["id"] for j in call(site, "GET", "/api/jobs/removed")[2]["jobs"]] == [site.ids.ml]
     assert call(site, "GET", "/api/jobs")[2]["removed"] == 1
+
+
+@pytest.fixture
+def dead_links(site, monkeypatch):
+    """Fake links: the ML Engineer's leads nowhere and Zeta's first one can't be read; every
+    link checked is recorded in .asked."""
+    asked = []
+    reasons = {
+        "https://example.com/ML-Engineer": link_check.MISSING,
+        "https://example.com/Forward-Deployed-Engineer": link_check.UNREADABLE,
+    }
+
+    def problem(job, *, listed=False):
+        asked.append(job.url)
+        return reasons.get(job.url, "")
+
+    monkeypatch.setattr(link_check, "problem", problem)
+    monkeypatch.setattr(link_check.time, "sleep", lambda s: None)  # every link is on one host
+    site.asked = asked
+    return site
+
+
+def check_links(site) -> dict:
+    status, _, data = post(site, "/api/jobs/links", {})
+    assert status == 202, data
+    assert site.ws.links.wait_idle(10)
+    status, _, data = call(site, "GET", "/api/jobs/links")
+    assert status == 200
+    return data
+
+
+def test_checking_links_lists_dead_ones_apart_from_unchecked_and_removes_nothing(dead_links):
+    site = dead_links
+    assert call(site, "GET", "/api/jobs/links")[2] == {"state": "idle"}
+    data = check_links(site)
+    assert (data["state"], data["total"], data["checked"], data["error"]) == ("done", 3, 3, "")
+    jobs = {j["id"]: j for j in data["jobs"]}
+    assert set(jobs) == {site.ids.ml, site.ids.fde}
+    assert jobs[site.ids.ml]["problem"] == link_check.MISSING and jobs[site.ids.ml]["dead"]
+    assert jobs[site.ids.fde]["problem"] == link_check.UNREADABLE
+    assert jobs[site.ids.fde]["dead"] is False
+    assert jobs[site.ids.ml]["title"] == "ML Engineer" and jobs[site.ids.ml]["company"] == "Acme"
+    # the jobs started on (ready, applied) are never checked
+    assert sorted(site.asked) == sorted(
+        f"https://example.com/{t}"
+        for t in ("ML-Engineer", "Forward-Deployed-Engineer", "Forward-Deployed-Engineer-II")
+    )
+    with JobDB(site.db_path) as db:
+        assert db.list(removed=True) == []
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_a_job_removed_from_the_list_leaves_it_and_its_undo_brings_it_back(dead_links):
+    site = dead_links
+    check_links(site)
+    post(site, "/api/jobs/remove", {"id": site.ids.ml})
+    assert [j["id"] for j in call(site, "GET", "/api/jobs/links")[2]["jobs"]] == [site.ids.fde]
+    post(site, "/api/jobs/restore", {"ids": [site.ids.ml]})
+    listed = {j["id"] for j in call(site, "GET", "/api/jobs/links")[2]["jobs"]}
+    assert listed == {site.ids.ml, site.ids.fde}
+
+
+def test_a_job_started_on_since_the_check_leaves_its_list(dead_links):
+    site = dead_links
+    check_links(site)
+    post(site, "/api/update", {"id": site.ids.ml, "status": "applied"})
+    assert [j["id"] for j in call(site, "GET", "/api/jobs/links")[2]["jobs"]] == [site.ids.fde]
+
+
+def test_checking_links_leaves_out_unticked_companies_like_the_table(dead_links):
+    site = dead_links
+    list_companies(site)
+    post(site, "/api/companies/select", {"name": "Zeta", "selected": False})
+    data = check_links(site)
+    assert data["total"] == 1 and [j["id"] for j in data["jobs"]] == [site.ids.ml]
+    assert site.asked == ["https://example.com/ML-Engineer"]
+
+
+def test_a_check_that_fails_says_why_without_server_paths(site, monkeypatch):
+    def broken(job, *, listed=False):
+        raise OSError(f"can't open {site.tmp_path / 'secret.db'}")
+
+    monkeypatch.setattr(link_check, "problem", broken)
+    monkeypatch.setattr(link_check.time, "sleep", lambda s: None)
+    data = check_links(site)
+    assert data["state"] == "failed" and "can't open" in data["error"]
+    assert server_paths(data, site.tmp_path) == []
+
+
+@pytest.mark.parametrize("body", [{"ids": [1]}, [1], "now"])
+def test_checking_links_takes_an_empty_request(site, body):
+    status, _, data = post(site, "/api/jobs/links", body)
+    assert status == 400 and data == {"error": "send {}"}
+
+
+def test_checking_links_without_a_database_creates_nothing(new_site):
+    data = check_links(new_site)
+    assert (data["state"], data["total"], data["jobs"]) == ("done", 0, [])
+    assert not new_site.missing.exists()
 
 
 def test_restoring_puts_removed_jobs_back_on_the_table(site):

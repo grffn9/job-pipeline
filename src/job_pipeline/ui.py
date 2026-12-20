@@ -52,6 +52,7 @@ from . import (
     forms,
     from_survey,
     interview_api,
+    link_check,
     location,
     manual,
     packet_api,
@@ -1491,6 +1492,76 @@ class DiscoveryRun:
             return self._lock.wait_for(lambda: not self._busy(), timeout)
 
 
+class LinkCheck:
+    """One account's check of its saved jobs' links (link_check.check_saved), in the background,
+    one at a time: start(rows) while one runs returns that one's view. The view lists only the
+    jobs whose link failed, each with its reason and whether it is dead or only couldn't be
+    checked; it removes nothing, so what goes is the person's choice. sources: the boards on
+    file (Workspace.effective_sources); check: a seam for tests."""
+
+    def __init__(
+        self,
+        sources: Callable[[], Mapping[str, Mapping]],
+        *,
+        check: Callable[..., list[link_check.Checked]] | None = None,
+        clock: Callable[[], float] = time.time,
+    ):
+        self._sources = sources
+        self._check = check
+        self._clock = clock
+        self._lock = threading.Condition()
+        self._run: dict | None = None
+
+    def _busy(self) -> bool:
+        return self._run is not None and self._run["state"] == "running"
+
+    def start(self, rows: list[dict]) -> dict:
+        """Check the links of rows (decoded DB rows; link_check.checkable leaves out the ones
+        removed or started on) in a thread of its own."""
+        rows = [r for r in rows if link_check.checkable(r)]
+        with self._lock:
+            if self._busy():
+                return self._view()
+            self._run = {"state": "running", "total": len(rows), "checked": 0, "jobs": [],
+                         "error": "", "started": self._clock(), "ended": None}  # fmt: skip
+            run = self._run
+        threading.Thread(target=self._work, args=(run, rows), name="ui-links", daemon=True).start()
+        return self.snapshot()
+
+    def _work(self, run: dict, rows: list[dict]) -> None:
+        def done(c: link_check.Checked) -> None:
+            with self._lock:
+                run["checked"] += 1
+                if c.problem:
+                    keys = ("id", "company", "title", "url", "problem")
+                    run["jobs"].append({k: getattr(c, k) for k in keys} | {"dead": c.dead})
+
+        state, error = "done", ""
+        try:
+            check = self._check or link_check.check_saved
+            check(rows, dict(self._sources() or {}), done=done)
+        except Exception as e:  # noqa: BLE001 - shown on the page without paths
+            logging.getLogger(__name__).exception("checking the jobs' links failed")
+            state, error = "failed", redact.paths(str(e)) or type(e).__name__
+        with self._lock:
+            run |= {"state": state, "error": error, "ended": self._clock()}
+            self._lock.notify_all()
+
+    def _view(self) -> dict:
+        if self._run is None:
+            return {"state": "idle"}
+        return {k: [dict(j) for j in v] if k == "jobs" else v for k, v in self._run.items()}
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return self._view()
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait for the check to finish; useful in tests."""
+        with self._lock:
+            return self._lock.wait_for(lambda: not self._busy(), timeout)
+
+
 # How a company stands, by the word company_rows gives: busy first, then how its last scan went.
 COMPANY_STATES = (
     "unchecked", "queued", "scanning", "scanned", "no_board", "failed", "not_scanned", "unlisted",
@@ -1628,7 +1699,16 @@ PACKET_AI_POSTS = frozenset(
 )
 PACKET_UPLOAD = "/api/review/upload"  # a resume/CV, as raw bytes (X-File-Name) or JSON base64
 SET_UP_GETS = (
-    frozenset({"/api/jobs", "/api/jobs/removed", "/api/runs", "/api/companies", "/api/discover"})
+    frozenset(
+        {
+            "/api/jobs",
+            "/api/jobs/removed",
+            "/api/jobs/links",
+            "/api/runs",
+            "/api/companies",
+            "/api/discover",
+        }
+    )
     | INTERVIEW_GETS
     | PACKET_GETS
 )  # + PACKET_, REVIEW_PATH
@@ -1658,6 +1738,7 @@ SET_UP_POSTS = (
             "/api/add",
             "/api/jobs/remove",
             "/api/jobs/restore",
+            "/api/jobs/links",
             "/api/jobs/toggle",
             "/api/jobs/unmark",
             "/api/columns",
@@ -1752,6 +1833,8 @@ class Workspace:
     discovery_adapters: Callable[[], Sequence[discovery.AggregatorAdapter] | None] | None = None
     discovery_fetch_page: Callable[[str], str] | None = None
     discovery: DiscoveryRun | None = None
+    # The check of its saved jobs' links (the Jobs tab's Check links); made when not given.
+    links: LinkCheck | None = None
     # Its own folder (profiles/<key>/, accounts.own_paths), where the Interview Prep section
     # keeps its stages, interviews and prep; None: the folder its job database is in.
     folder: Path | None = None
@@ -1810,6 +1893,8 @@ class Workspace:
                 backups=lambda: self.backups,
                 ai=self.own_ai_backend,
             )
+        if self.links is None:
+            self.links = LinkCheck(self.effective_sources)
         self.runs.after_build = self.prerender
 
     def effective_sources(self) -> dict[str, dict]:
@@ -2267,6 +2352,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._jobs())
         elif path == "/api/jobs/removed":
             self._json(self._removed_jobs())
+        elif path == "/api/jobs/links":
+            self._json(self._links())
         elif path == "/api/runs":
             self._json({"runs": self._ws().runs.snapshot()})
         elif path == "/api/companies":
@@ -2330,6 +2417,27 @@ class Handler(BaseHTTPRequestHandler):
         rows = sorted(self._shown(rows), key=lambda r: (r["removed"], r["id"]), reverse=True)
         keys = ("id", "company", "title", "status", "url", "removed")
         return {"jobs": [{k: r.get(k) or "" for k in keys} for r in rows]}
+
+    def _check_links(self, body) -> dict:
+        """Start checking the links of the account's saved jobs shown on its table ({}), leaving
+        out the ones it has started on; the check's view, as _links gives it."""
+        if body not in (None, {}):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "send {}")
+        rows, _ = self._stored()
+        self._ws().links.start(self._shown(rows))
+        return self._links()
+
+    def _links(self) -> dict:
+        """The latest check of the saved jobs' links: {"state": idle|running|done|failed,
+        "total", "checked", "error", "jobs": [{id, company, title, url, problem, dead}]}. Only
+        jobs still on the table and not started on since are listed, so one removed (or put
+        back) leaves (or rejoins) the list."""
+        view = self._ws().links.snapshot()
+        if "jobs" in view:
+            rows, _ = self._stored()
+            here = {r["id"] for r in self._shown(rows) if link_check.checkable(r)}
+            view["jobs"] = [j for j in view["jobs"] if j["id"] in here]
+        return view
 
     def _unticked(self) -> set[str]:
         """The norm()ed names of the companies unchecked on the Companies tab, whose jobs the
@@ -2461,6 +2569,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._remove_job(body))
         elif path == "/api/jobs/restore":
             self._json(self._restore_jobs(body))
+        elif path == "/api/jobs/links":
+            self._json(self._check_links(body), HTTPStatus.ACCEPTED)
         elif path == "/api/jobs/toggle":
             self._json(self._toggle_job(body))
         elif path == "/api/jobs/unmark":

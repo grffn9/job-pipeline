@@ -1257,8 +1257,21 @@ dialog::backdrop {
 }
 
 .questions h2,
+.questions h3,
 .questions p {
   margin: 0;
+}
+
+.questions h3 {
+  font-size: 1rem;
+}
+
+#links-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+
+#links-dialog .removed-list {
+  max-height: 30vh;
 }
 
 #questions-dialog {

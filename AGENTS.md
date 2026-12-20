@@ -36,7 +36,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
   `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
   for a job its own board just listed, whose unreadable page is then no fault; tests stub it with
-  `links_open` in `tests/conftest.py`),
+  `links_open` in `tests/conftest.py`; `check_saved` checks saved jobs again on request, never
+  `db.started` or removed ones, asking `posting.still_listed` for `listed` and spacing requests
+  per host with `Pace`, for `job-pipeline check-links` and the Jobs tab's Check links,
+  `ui.LinkCheck` behind `/api/jobs/links`; it removes nothing, the person removes what they pick),
   `rank.py` rank order shared by scan/list/export/ui, `edits.py` which job fields the ui may
   correct and how each typed value is read (`JobDB.update`; corrected fields are recorded in
   the `edited` column and a scan never changes them again, and `JobDB.unmark_edited` /
