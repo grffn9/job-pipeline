@@ -1460,6 +1460,9 @@ def test_a_job_whose_link_is_dead_is_left_out_with_the_reason(monkeypatch):
     assert [(j.url, why) for j, why in res.filtered] == [("https://x/0", link_check.MISSING)]
     assert calls["details"] == ["AI Engineer"]  # nothing more is looked up for the dead one
     assert sorted(asked) == [("https://x/0", True), ("https://x/1", True)]  # its board lists both
+    assert res.link_left_out() == [
+        {"title": "Machine Learning Engineer", "url": "https://x/0", "reason": "link leads nowhere"}
+    ]
 
 
 def test_only_the_jobs_a_scan_would_add_have_their_links_checked(monkeypatch):
@@ -1500,6 +1503,24 @@ def test_a_dead_link_gives_its_place_to_the_next_posting_of_its_group(monkeypatc
     assert (job.url, job.category, job.extra_locations) == ("https://x/2", "ML Engineer", [])
     assert job.variants == []  # no dead link comes back as another posting of the job
     assert [j.url for j, _ in res.filtered] == ["https://x/0", "https://x/1"]
+    assert res.link_left_out() == []  # the job itself is saved, from its working link
+
+
+def test_only_jobs_left_out_for_their_link_are_listed_as_left_out():
+    res = scan.Result(ACME)
+    res.filtered = [
+        (Job("Acme", "AI Engineer", "https://x/1", location="Toronto, ON"), "no location in US"),
+        (Job("Acme", "FDE, Defense", "https://x/2"), scan.ACTIVE_CLEARANCE),
+        (Job("Acme", "ML Engineer", "https://x/3"), link_check.UNREADABLE),
+        (Job("Acme", "Old Role", "https://x/4"), link_check.CLOSED),
+        (Job("Acme", "Old Role", "https://x/4"), link_check.CLOSED),
+        (Job("Acme", "Moved Role", "https://x/5"), link_check.OTHER_PAGE),
+    ]
+    res.replaced = {"https://x/5"}
+    assert res.link_left_out() == [
+        {"title": "ML Engineer", "url": "https://x/3", "reason": "link couldn't be checked"},
+        {"title": "Old Role", "url": "https://x/4", "reason": "posting has closed"},
+    ]
 
 
 def test_a_dead_link_never_turns_the_clearance_filter_on(monkeypatch):
@@ -1528,3 +1549,4 @@ def test_a_posting_promoted_for_clearance_needs_a_working_link_too(monkeypatch):
         ("https://x/0", scan.ACTIVE_CLEARANCE),
         ("https://x/1", link_check.MISSING),
     ]
+    assert res.link_left_out() == []  # its group's job is saved from https://x/2

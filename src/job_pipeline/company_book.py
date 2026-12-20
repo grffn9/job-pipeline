@@ -31,6 +31,7 @@ from .onboarding import (
     _check_cleanable,
     _write_atomic,
 )
+from .onboarding import left_out as onboarding_left_out
 from .sources import registry
 
 BOOK_FILE = "companies.json"
@@ -180,8 +181,11 @@ class CompanyBook:
         self._change(name, lambda entry: entry.update(notes=text))
 
     def record_scan(self, name: str, outcome: Mapping) -> None:
-        """Keep how a company's last scan went (a pull's outcome) and when it ended."""
+        """Keep how a company's last scan went (a pull's outcome) and when it ended, with the
+        jobs it left out for their link (left_out, kept only when there are some)."""
         scan = {k: outcome.get(k) for k in SCAN_KEYS} | {"at": self.clock()}
+        if left_out := onboarding_left_out(outcome.get("left_out")):
+            scan["left_out"] = left_out
         self._change(name, lambda entry: entry.update(scan=scan))
 
     def culture_score(self, name: str, keep_days: float = culture.COMPANY_KEEP_DAYS) -> int | None:

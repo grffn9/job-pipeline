@@ -238,7 +238,7 @@ def cmd_scan(args) -> int:
                     + (f" [{'; '.join(res.notes)}]" if res.notes else "")
                 )
                 if db is None:
-                    outcomes.done(c, len(res.matches))
+                    outcomes.done(c, len(res.matches), res.link_left_out())
                     for j in res.matches:
                         _print(f"      {_dry_run_line(j, prefs)}")
                     continue
@@ -252,7 +252,7 @@ def cmd_scan(args) -> int:
                     outcomes.failed(c, f"matches not saved: {e}")
                     _print(f"  ✗ {c.name}: matches not saved: {e}")
                     continue
-                outcomes.done(c, len(res.matches))
+                outcomes.done(c, len(res.matches), res.link_left_out())
                 if not args.no_tick:
                     tick(Path(args.companies), c.name)
     finally:
@@ -288,7 +288,8 @@ def cmd_scan(args) -> int:
 class ScanOutcomes:
     """How each company of a scan went, for --summary: a JSON file of each one's outcome in
     the order they were chosen (name, state: "done" | "skipped" | "failed", jobs, message, as
-    onboarding.outcome gives a pull's, without server paths) and how many companies were
+    onboarding.outcome gives a pull's, without server paths, and left_out: the jobs a done
+    scan left out for their link, scan.Result.link_left_out) and how many companies were
     scanned, skipped and failed. Nothing is written without a path."""
 
     def __init__(self, path: str | None, names: list[str]):
@@ -296,17 +297,26 @@ class ScanOutcomes:
         self._order = list(names)
         self._found: dict[str, dict] = {}
 
-    def _keep(self, company: Company, state: str, jobs: int | None, message: str) -> None:
+    def _keep(
+        self,
+        company: Company,
+        state: str,
+        jobs: int | None,
+        message: str,
+        left_out: list[dict] | None = None,
+    ) -> None:
         self._found[company.name] = {
             "name": company.name,
             "state": state,
             "jobs": jobs,
             "source": (company.source or None) if state != "skipped" else None,
             "message": redact.paths(message),
+            "left_out": onboarding.left_out(left_out or []),
         }
 
-    def done(self, company: Company, jobs: int) -> None:
-        self._keep(company, "done", jobs, f"{jobs} job" if jobs == 1 else f"{jobs} jobs")
+    def done(self, company: Company, jobs: int, left_out: list[dict] | None = None) -> None:
+        message = f"{jobs} job" if jobs == 1 else f"{jobs} jobs"
+        self._keep(company, "done", jobs, message, left_out)
 
     def skipped(self, company: Company) -> None:
         self._keep(company, "skipped", None, "no job board on file yet")

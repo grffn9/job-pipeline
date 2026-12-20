@@ -48,6 +48,11 @@ The page has three tabs:
   applied to or moved on stay. Companies that only appear in your stored jobs (added by hand,
   imported, or scanned from the command line) follow at the bottom as "Not on your list", where
   you can add notes, add them to your list in one click, or remove their untouched jobs. The list is the same one the Profile's Companies question edits.
+  A scan leaves out a job whose link doesn't open its posting; under its Status each company
+  says how many its last scan left out, by reason (the link leads nowhere, opens another page,
+  the posting has closed, or the link couldn't be checked: some sites turn scans away, so those
+  jobs may still be open). Press it to see each one's title, link and reason, and **Add anyway**
+  to open Add job with it filled in. A job you add that way drops off the list.
 
 When the profile is set up, the selected companies are scanned in the background and the matching
 postings appear in Jobs when it finishes. **Scan checked companies** on the Companies tab runs them again.
@@ -419,7 +424,8 @@ the companies you kept, each through its `sources.yaml` board, never the server'
 (`job-pipeline scan --survey profiles/<account>/onboarding --survey-companies`): a company with
 no board yet is skipped and one that fails doesn't stop the rest. When it finishes, the Companies
 tab says how many companies it scanned, skipped and failed, names each skipped or failed one with
-the reason, and updates each company's Status (`scan --summary PATH` writes the same as JSON).
+the reason, and how many jobs were left out for their link, and updates each company's Status
+(`scan --summary PATH` writes the same as JSON, each company's left-out jobs as `left_out`).
 Before you pick companies in Setup the page asks you to. With no job titles answered, a scan
 looks for the AI/ML roles as before. Your pay, location, benefits,
 career growth, work-life balance, team and culture, mission, job security, and job title fit

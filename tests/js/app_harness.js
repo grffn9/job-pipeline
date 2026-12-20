@@ -31,7 +31,9 @@
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
 // toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
 // {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {removeLink: id}
-// presses Remove on that job in the Check links dialog. setup
+// presses Remove on that job in the Check links dialog, {addLeftOut: title} presses Add anyway
+// on that job in a company's Jobs left out dialog (opened with {company, do: "left-out-open"});
+// `addJob` in the output is what the Add job dialog's company, position and link boxes hold. setup
 // `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
 // key: {id: {key: text}}), `orderReset` (whether Back to rank order shows) and `moveButtons`
@@ -776,6 +778,8 @@ async function main() {
       const where = ["links-dead", "links-unchecked"].map((id) => node(id));
       const button = where.map((n) => n.querySelector(`button[data-id="${action.removeLink}"]`)).find(Boolean);
       button.fire("click");
+    } else if (action.addLeftOut !== undefined) {
+      node("left-out-groups").querySelector(`button[aria-label="Add ${action.addLeftOut} anyway"]`).fire("click");
     } else if (action.openTab) {
       tabs.find((b) => b.dataset.tab === action.openTab).fire("click");
       for (let i = 0; i < 10; i++) await tick();
@@ -932,6 +936,7 @@ async function main() {
         },
       },
       opened: [...byId.entries()].filter(([, n]) => "open" in n.attrs).map(([id]) => id),
+      addJob: { company: node("add-company").value, title: node("add-title").value, url: node("add-url").value },
       top: topLayer.filter((n) => !n.hidden).map((n) => n.attrs.id),
       links: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.attrs.href && !n.hidden).map((n) => n.attrs.href),
       sheets: [...node("review-preview").walk()]
