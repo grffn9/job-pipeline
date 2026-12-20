@@ -3,6 +3,8 @@ import sqlite3
 
 import pytest
 
+from job_pipeline import db as db_module
+from job_pipeline import file_retry
 from job_pipeline.comp import Pay
 from job_pipeline.db import (
     EDITABLE,
@@ -276,6 +278,49 @@ def test_backup_never_replaces_a_finished_backup(tmp_path, monkeypatch):
     with JobDB(bak) as b:
         assert [r["title"] for r in b.list()] == ["Before"]
     assert [p.name for p in day.iterdir()] == [bak.name]  # no temp files left
+
+
+def no_hard_links(monkeypatch, refusals: int) -> list:
+    """A file system without hard links, so the backup is moved into place with os.replace,
+    which Windows refuses refusals times first while another copy has the file open."""
+
+    def link(src, dst):
+        raise OSError("hard links aren't supported here")
+
+    real, refused = db_module.os.replace, []
+
+    def replace(src, dst):
+        if len(refused) < refusals:
+            refused.append(dst)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(db_module.os, "link", link)
+    monkeypatch.setattr(db_module.os, "replace", replace)
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    return refused
+
+
+def test_a_backup_replace_refused_for_a_moment_is_tried_again(tmp_path, monkeypatch):
+    path, day = tmp_path / "jobs.db", tmp_path / "backup"
+    with JobDB(path) as db:
+        db.add([make("ML Engineer")], "2026-11-14")
+        refused = no_hard_links(monkeypatch, 1)
+        bak = db.backup(day)
+    assert refused == [bak]
+    with JobDB(bak) as b:
+        assert [r["title"] for r in b.list()] == ["ML Engineer"]
+    assert [p.name for p in day.iterdir()] == [bak.name]  # no temp file left
+
+
+def test_a_backup_replace_refused_for_good_raises(tmp_path, monkeypatch):
+    path, day = tmp_path / "jobs.db", tmp_path / "backup"
+    with JobDB(path) as db:
+        no_hard_links(monkeypatch, 10**9)
+        with pytest.raises(PermissionError):
+            db.backup(day)
+    assert list(day.iterdir()) == []  # no temp file left
 
 
 def test_open_wraps_sqlite_errors(tmp_path):
