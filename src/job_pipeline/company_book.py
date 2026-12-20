@@ -20,13 +20,13 @@ from .companies import (
 )
 from .companies import map_source as map_company_source
 from .db import norm
+from .file_retry import retrying
 from .onboarding import (
     TEXT_LIMIT,
     Onboarding,
     OnboardingError,
     SurveyError,
     _check_cleanable,
-    _patiently,
     _write_atomic,
 )
 from .sources import registry
@@ -102,7 +102,7 @@ class CompanyBook:
         if not self.path.exists():
             return {}
         try:
-            data = json.loads(_patiently(lambda: self.path.read_text(encoding="utf-8")))
+            data = json.loads(retrying(lambda: self.path.read_text(encoding="utf-8")))
         except ValueError as e:
             raise OnboardingError(f"{BOOK_FILE} can't be read: {e}") from None
         companies = data.get("companies") if isinstance(data, dict) else None

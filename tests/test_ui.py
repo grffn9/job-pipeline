@@ -25,6 +25,7 @@ from job_pipeline import (
     cli,
     discovery,
     edits,
+    file_retry,
     llm,
     onboarding,
     pages,
@@ -5105,7 +5106,7 @@ def test_ui_reads_sources_yaml_again_when_windows_refuses_the_first_open(served,
             raise PermissionError(13, "Permission denied", str(path))
         return real(path)
 
-    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(file_retry, "POLL", 0)
     monkeypatch.setattr(boards, "load_sources", busy_once)
     on_file = ws.sources()
     assert on_file["Anthropic"] == cli.load_sources(Path("sources.yaml"))["Anthropic"]
