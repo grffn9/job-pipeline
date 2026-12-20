@@ -1,8 +1,10 @@
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from openpyxl import Workbook
 
+from job_pipeline import file_retry
 from job_pipeline.db import DBError, JobDB
 from job_pipeline.xlsx_io import import_xlsx
 
@@ -278,12 +280,33 @@ def test_export_uses_its_own_temp_file(tmp_path):
     assert (tmp_path / "out.csv").exists()
 
 
+def test_export_replace_refused_for_a_moment_is_tried_again(tmp_path, monkeypatch):
+    # On Windows the replace is refused while another thread or process reads the file.
+    import job_pipeline.xlsx_io as xio
+
+    real, refused = xio.os.replace, []
+
+    def busy_once(src, dst):
+        if Path(dst).name not in refused:  # each file refused once
+            refused.append(Path(dst).name)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(xio.os, "replace", busy_once)
+    for name in ("out.xlsx", "out.csv"):
+        assert xio.export([{"id": 1, "title": "x"}], tmp_path / name) == 1
+    assert refused == ["out.xlsx", "out.csv"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.csv", "out.xlsx"]  # no temp
+
+
 def test_export_to_a_file_open_in_excel_is_a_clear_error(tmp_path, monkeypatch):
     import job_pipeline.xlsx_io as xio
 
     def locked(src, dst):
         raise PermissionError(13, "Permission denied")
 
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)  # tried again until the wait runs out
     monkeypatch.setattr(xio.os, "replace", locked)
     for name in ("out.xlsx", "out.csv"):
         with pytest.raises(DBError, match="open in another program"):

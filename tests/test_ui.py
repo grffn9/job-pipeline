@@ -25,6 +25,7 @@ from job_pipeline import (
     cli,
     discovery,
     edits,
+    file_retry,
     link_check,
     llm,
     onboarding,
@@ -876,10 +877,10 @@ def test_a_run_queued_for_a_slot_waits_while_the_server_beats_and_ends_once_it_s
     slots = ui.Slots(1)
     slots.acquire()  # the run's own
     lent = ui._Lent(slots, tmp_path, poll=0.01, beat=0.02)
-    # One beat's write may retry for up to RETRIES * RETRY_WAIT while the run has slot.json
-    # open (Windows refuses the replace meanwhile), so a beat wait shorter than that would
-    # take one slow beat for a stopped server.
-    beat_wait = progress.RETRIES * progress.RETRY_WAIT + 0.5
+    # One beat's write may retry for up to file_retry.WAIT while the run has slot.json open
+    # (Windows refuses the replace meanwhile), so a beat wait shorter than that would take
+    # one slow beat for a stopped server.
+    beat_wait = file_retry.WAIT + 2.0
     files = progress.FileProgress(tmp_path, poll=0.05, beat_wait=beat_wait)
     got = {}
 
@@ -3793,6 +3794,34 @@ def test_the_accounts_data_downloads_as_one_zip(site):
     assert "ML Engineer" in sheet_titles(files["jobs.xlsx"])
 
 
+def test_the_download_reads_each_sheet_again_when_windows_refuses_the_first_open(
+    tmp_path, monkeypatch
+):
+    # On Windows the sheet export just replaced can't be opened for a moment.
+    import io
+    import zipfile
+
+    real, refused = zipfile.ZipFile.write, []
+
+    def busy_once(self, filename, arcname=None, *args, **kwargs):
+        if arcname not in refused and str(arcname).endswith(".xlsx"):
+            refused.append(arcname)
+            raise PermissionError(13, "Permission denied", str(filename))
+        return real(self, filename, arcname, *args, **kwargs)
+
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(zipfile.ZipFile, "write", busy_once)
+    out, removed = io.BytesIO(), [{"id": 2, "title": "Data Analyst"}]
+    (tmp_path / "survey").mkdir()
+    (tmp_path / "applications").mkdir()
+    rows = [{"id": 1, "title": "ML Engineer"}]
+    ui.account_archive(rows, Prefs(), tmp_path / "survey", tmp_path / "applications", out, removed)
+    assert refused == ["jobs.xlsx", "removed-jobs.xlsx"]
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as zf:
+        assert zf.namelist() == ["jobs.xlsx", "removed-jobs.xlsx"]  # each written once
+        assert sheet_titles(zf.read("jobs.xlsx")) == ["ML Engineer"]
+
+
 def test_the_download_keeps_removed_jobs_in_a_sheet_of_their_own(site):
     assert "removed-jobs.xlsx" not in export(site)[2]  # none removed yet
     assert post(site, "/api/jobs/remove", {"id": site.ids.uk})[0] == 200  # one applied to
@@ -5108,7 +5137,7 @@ def test_ui_reads_sources_yaml_again_when_windows_refuses_the_first_open(served,
             raise PermissionError(13, "Permission denied", str(path))
         return real(path)
 
-    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(file_retry, "POLL", 0)
     monkeypatch.setattr(boards, "load_sources", busy_once)
     on_file = ws.sources()
     assert on_file["Anthropic"] == cli.load_sources(Path("sources.yaml"))["Anthropic"]

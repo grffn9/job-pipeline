@@ -31,6 +31,7 @@ from pathlib import Path, PurePosixPath
 
 from . import redact
 from .companies import attach_sources, is_job_board
+from .file_retry import retrying
 from .location import state_code
 from .match import LEVELS, Target
 from .models import Company, Job
@@ -1096,30 +1097,13 @@ def _drop_old_staging(folder: Path) -> None:
         logging.getLogger(__name__).warning("couldn't remove the old staging folder %s", staging)
 
 
-BUSY_WAIT = 5.0  # seconds a read or replace waits out a file Windows has busy elsewhere
-
-
-def _patiently[T](do: Callable[[], T]) -> T:
-    """do(), tried again for up to BUSY_WAIT seconds while Windows refuses it with a
-    PermissionError: there a file open elsewhere (another thread or process reading it) can't
-    be replaced, and a file being replaced can't be opened, but never for long."""
-    deadline = time.monotonic() + BUSY_WAIT
-    while True:
-        try:
-            return do()
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.02)
-
-
 def _write_atomic(path: Path, data: bytes) -> None:
     """Write path whole or not at all: a crash mid-write never leaves half a file."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(data)
-        _patiently(lambda: os.replace(tmp, path))
+        retrying(lambda: os.replace(tmp, path))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -1193,7 +1177,7 @@ class Onboarding:
             return {"answers": {}, "suggested": None, "commute": None, "titles_suggested": {},
                     "title_variants": {}, "synced": {}}  # fmt: skip
         try:
-            data = json.loads(_patiently(lambda: self.path.read_text(encoding="utf-8")))
+            data = json.loads(retrying(lambda: self.path.read_text(encoding="utf-8")))
         except ValueError as e:
             raise OnboardingError(f"{ANSWERS_FILE} can't be read: {e}") from None
         if (
@@ -1224,7 +1208,7 @@ class Onboarding:
             data = self._read()
             if data["commute"] is None:
                 return
-            stored = json.loads(_patiently(lambda: self.path.read_text(encoding="utf-8")))
+            stored = json.loads(retrying(lambda: self.path.read_text(encoding="utf-8")))
             if stored["commute"] != data["commute"]:
                 self._write(data)
 

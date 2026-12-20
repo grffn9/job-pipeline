@@ -14,6 +14,7 @@ from pathlib import Path
 
 import yaml
 
+from .file_retry import retrying
 from .match import LEVELS
 
 
@@ -477,9 +478,10 @@ class _Loader(yaml.SafeLoader):
 
 
 def _read_text(path: Path) -> str:
-    """The file's text with its line endings as they are."""
+    """The file's text with its line endings as they are. Tried again while Windows refuses
+    the open because the ui is replacing the file at that moment (`file_retry`)."""
     try:
-        return path.read_bytes().decode("utf-8")
+        return retrying(path.read_bytes).decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise PrefsError(f"Can't read {path}: {e}") from e
 
@@ -668,7 +670,7 @@ def _write_atomic(path: Path, text: str) -> None:
         tmp.write_bytes(text.encode("utf-8"))
         if path.exists():
             shutil.copymode(path, tmp)  # mkstemp makes it owner-only (0600)
-        os.replace(tmp, path)
+        retrying(lambda: os.replace(tmp, path))  # Windows refuses while it is being read
         tmp = None
     except OSError as e:
         raise PrefsError(f"Can't write {path}: {e}") from e
