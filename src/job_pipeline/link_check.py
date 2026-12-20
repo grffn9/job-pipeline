@@ -137,13 +137,13 @@ class Pace:
         self,
         gap: float = GAP,
         slow: Mapping[str, float] | None = None,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], object] = time.sleep,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], object] | None = None,
     ) -> None:
         self.gap = gap
         self.slow = dict(SLOW_HOSTS if slow is None else slow)
-        self._clock = clock
-        self._sleep = sleep
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
         self._last: dict[str, float] = {}
 
     def _gap(self, host: str) -> float:
