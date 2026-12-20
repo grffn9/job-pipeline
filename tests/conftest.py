@@ -1,6 +1,9 @@
+import contextlib
 import inspect
 import io
 import re
+import socket
+import socketserver
 from pathlib import Path
 
 import pytest
@@ -183,6 +186,27 @@ def cheap_password_hashes(request, monkeypatch):
     the same. Tests marked real_password_hashes keep the real cost."""
     if not request.node.get_closest_marker("real_password_hashes"):
         monkeypatch.setattr(users, "SCRYPT_N", 2**4)
+
+
+@pytest.fixture(autouse=True)
+def prompt_server_shutdown(monkeypatch):
+    """Have a test server's shutdown() wake its serve_forever loop instead of waiting out the
+    loop's poll interval (up to 0.5 s; the ui tests' 0.05 s, over 500 of them, was 25 s): it
+    sets the loop's stop flag as shutdown() does, then connects once so the loop's wait ends."""
+    real = socketserver.BaseServer.shutdown
+
+    def shutdown(self):
+        address = getattr(self, "server_address", None)
+        if getattr(self, "address_family", None) not in (socket.AF_INET, socket.AF_INET6):
+            return real(self)
+        self._BaseServer__shutdown_request = True  # what shutdown() itself sets first
+        host, port = address[0], address[1]
+        host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+        with contextlib.suppress(OSError), socket.create_connection((host, port), timeout=1):
+            pass
+        return real(self)
+
+    monkeypatch.setattr(socketserver.BaseServer, "shutdown", shutdown)
 
 
 @pytest.fixture(autouse=True)
