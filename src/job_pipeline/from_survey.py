@@ -8,8 +8,9 @@ the person's order, the company types in their order and the kind each listed co
 drafted as (company_types and employer_types, for the size key),
 filters.workplace from the ways of working picked, and mission from the causes the person named.
 Priorities no rank key measures yet stay in the answers and are listed
-as not used. The applicant profile gets the name, email, links, work-authorization answers and
-willingness to relocate the person gave, nothing they left blank.
+as not used. The applicant profile gets the name, email, home (city and state, as its location),
+links, work-authorization answers and willingness to relocate the person gave, nothing they left
+blank.
 
 Each file keeps every other key and its comments. A value already in a file that the survey
 would change is replaced only when the survey wrote it last time (recorded beside the answers)
@@ -27,6 +28,7 @@ from . import applicant
 from .onboarding import (
     Onboarding,
     credentials,
+    home,
     prefs_for_answers,
     skills_answered,
     unused_priorities,
@@ -161,8 +163,9 @@ def _prefs_record(path: Path) -> dict:
 
 def applicant_values(answers: dict) -> dict[str, object]:
     """The applicant profile values the survey's answers state, by dotted key: the basics'
-    name (first word, then the rest as the last name) and email, the links given and the
-    work-authorization and relocation questions answered yes or no."""
+    name (first word, then the rest as the last name), email and home (city and state, no ZIP,
+    as the location), the links given and the work-authorization and relocation questions
+    answered yes or no."""
     basics = answers.get("personal") if isinstance(answers.get("personal"), dict) else {}
     out: dict[str, object] = {}
     name = str(basics.get("name") or "").split()
@@ -172,6 +175,8 @@ def applicant_values(answers: dict) -> dict[str, object]:
         out["last_name"] = " ".join(name[1:])
     if basics.get("email"):
         out["email"] = str(basics["email"])
+    if where := home(answers):
+        out["location"] = where
     links = answers.get("links") if isinstance(answers.get("links"), dict) else {}
     for key in applicant.LINKS:
         if links.get(key):
