@@ -282,7 +282,8 @@ solves a check, and still stops before Submit. Opening that browser needs Playwr
 
 **Agent lockdown & safety constraints**:
 - **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the
-  Playwright MCP server (`@playwright/mcp`).
+  Playwright MCP server (`@playwright/mcp`, pinned to `agent_fill.PLAYWRIGHT_MCP_VERSION`: an
+  installed `playwright-mcp` runs as is, else `npx` fetches that release).
 - **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
   tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill`,
   `browser_file_upload`, etc.) are allowed.

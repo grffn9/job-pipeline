@@ -5105,6 +5105,27 @@ def test_ui_reads_forms_in_a_browser_only_where_the_server_can(served, monkeypat
     assert served.servers[2].app.workspace_for(ME).browser_forms.args[-2:] == ["--model", "sonnet"]
 
 
+def test_each_accounts_browser_reads_run_on_its_own_browser_profile(served, monkeypatch):
+    launched = []
+
+    def fake_launch(args, log, cwd=None, environ=None):
+        launched.append((args, environ))
+        return 0
+
+    monkeypatch.setattr(ui, "launch", fake_launch)
+    monkeypatch.setattr(cli.agent_fill, "unavailable", lambda: None)
+    assert cli.main(["ui", "--no-browser"]) == 0
+    app = served.servers[0].app
+    for who in (ME, FRIEND):
+        runs = app.workspace_for(who).runs
+        runs.submit([1], ["read-form", "1", "--headless"], what="form")
+        assert runs.wait_idle(10)
+    profiles = [env["JOB_PIPELINE_BROWSER_PROFILE"] for args, env in launched]
+    assert [args[0] for args, _ in launched] == ["read-form", "read-form"]
+    assert profiles == [str(folder_of(ME) / "browser-profile"),
+                        str(folder_of(FRIEND) / "browser-profile")]  # fmt: skip
+
+
 def test_ui_reads_each_jobs_form_from_its_board_in_sources_yaml(served, monkeypatch):
     seen = []
 

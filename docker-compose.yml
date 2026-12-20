@@ -40,6 +40,12 @@ services:
       # Apply's OS sandbox for the agent's shell (bubblewrap), which security_opt below allows
       # (see docs/DEPLOY.md).
       JOB_PIPELINE_AGENT_SANDBOX: ${JOB_PIPELINE_AGENT_SANDBOX:-on}
+      # The review's Read it in a browser: the browser agent reads a form its board can't serve
+      # in the image's headless Chromium, on each account's own browser profile; and Chromium's
+      # own sandbox, which the seccomp profile below allows as it does bubblewrap's (see
+      # docs/DEPLOY.md).
+      JOB_PIPELINE_BROWSER_AGENT: ${JOB_PIPELINE_BROWSER_AGENT:-on}
+      JOB_PIPELINE_BROWSER_SANDBOX: ${JOB_PIPELINE_BROWSER_SANDBOX:-on}
       # Encrypts the AI keys each account connects (`job-pipeline secret-key` makes one): without
       # it, nobody but the owner has AI.
       JOB_PIPELINE_SECRET_KEY: ${JOB_PIPELINE_SECRET_KEY:-}
