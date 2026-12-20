@@ -31,6 +31,7 @@ def scanner():
         filtered={},
         prefs=[],
         targets=[],
+        books=[],
     )
 
 
@@ -43,9 +44,10 @@ def project(tmp_path, monkeypatch, scanner):
         encoding="utf-8",
     )
 
-    def fake_scan(company: Company, backend, prefs=None, target=None):
+    def fake_scan(company: Company, backend, prefs=None, target=None, culture_book=None):
         scanner.prefs.append(prefs)
         scanner.targets.append(target)
+        scanner.books.append(culture_book)
         return Result(
             company,
             fetched=10,
@@ -463,11 +465,23 @@ def test_scan_survey_companies_scans_the_surveys_picks_not_the_checklist(project
     assert "- [ ] Acme\n- [ ] Zeta" in checklist  # the shared checklist is never ticked
 
 
+def test_a_survey_scan_keeps_culture_scores_in_the_surveys_company_book(project, scanner):
+    survey = survey_picks(project, ("Acme", True), ("Zeta", True))
+    args = ("scan", "--db", str(project / "pat.db"), "--survey", str(survey), "--survey-companies")
+    assert run(project, *args) == 0
+    assert {book.path for book in scanner.books} == {survey / "companies.json"}
+
+
+def test_a_scan_without_a_survey_keeps_culture_scores_in_the_runs_folder(project, scanner):
+    assert run(project, "scan", "--db", str(project / "jobs.db"), "--dry-run") == 0
+    assert {book.path for book in scanner.books} == {project / "runs" / "companies.json"}
+
+
 def test_scan_survey_companies_keeps_scanning_after_one_fails(project, scanner, monkeypatch):
     survey = survey_picks(project, ("Acme", True), ("Zeta", True))
     fake = cli.scan_company
 
-    def acme_down(company, backend, prefs=None, target=None):
+    def acme_down(company, backend, prefs=None, target=None, culture_book=None):
         if company.name == "Acme":
             return Result(company, error="board is down")
         return fake(company, backend, prefs, target)
@@ -487,7 +501,7 @@ def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypa
                           ("Initech", True))  # fmt: skip
     fake = cli.scan_company
 
-    def acme_down(company, backend, prefs=None, target=None):
+    def acme_down(company, backend, prefs=None, target=None, culture_book=None):
         if company.name == "Acme":
             return Result(company, error=f"board is down; see {project / 'acme.log'}")
         return fake(company, backend, prefs, target)

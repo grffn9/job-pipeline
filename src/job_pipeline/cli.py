@@ -119,6 +119,13 @@ def _survey_companies(folder: str, sources: dict[str, dict]) -> list[Company]:
     return [Company(name) for name in names]
 
 
+def _culture_book(args) -> CompanyBook:
+    """Where a scan keeps each company's culture score between scans: the --survey folder's
+    companies.json, as the ui's Companies tab keeps that account's companies, else the same
+    file in the runs folder, beside the AI ledger CLI scans also keep there."""
+    return CompanyBook(Path(args.survey) if args.survey else _runs_root())
+
+
 def cmd_scan(args) -> int:
     prefs = _prefs(args)  # once, here on the main thread, before anything is written
     try:
@@ -195,6 +202,7 @@ def cmd_scan(args) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     db = None if args.dry_run else _open_db(args, backup=True)
+    culture_book = _culture_book(args)
     _print(f"Scanning {len(chosen)} companies with LLM={args.llm} ...")
     totals = {"companies": 0, "errors": 0, "matches": 0, "added": 0, "removed": 0}
     updated: list[int] = []
@@ -203,7 +211,10 @@ def cmd_scan(args) -> int:
     try:
         with ThreadPoolExecutor(args.workers) as pool:
             futures = {
-                pool.submit(scan_company, c, backend, prefs, target=target): c for c in chosen
+                pool.submit(
+                    scan_company, c, backend, prefs, target=target, culture_book=culture_book
+                ): c
+                for c in chosen
             }
             for fut in as_completed(futures):
                 res = fut.result()
@@ -2022,7 +2033,8 @@ def _ui_workspace(
         except llm.AISetupRequired:
             backend = None
         target = onboarding.target_for_answers(answers, store.title_variants())
-        return scan_company(company, backend, prefs, target=target)
+        # the account's companies.json keeps each company's culture score between scans
+        return scan_company(company, backend, prefs, target=target, culture_book=book)
 
     def save(matches: list) -> None:
         with JobDB(paths.db, create=True, timeout=DB_TIMEOUT) as db:
