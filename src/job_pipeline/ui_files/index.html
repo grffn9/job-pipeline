@@ -109,6 +109,9 @@
         <button type="button" id="discover-jobs"
                 title="Search online job aggregators and resolve postings to company career sites">Online discovery</button>
         <button type="button" id="refresh">Refresh</button>
+        <!-- The saved jobs' links checked again, to remove the dead ones you pick (app.js openLinks). -->
+        <button type="button" id="check-links"
+                title="Check that each saved job's link still opens its posting">Check links</button>
         <!-- Shown once the account has removed jobs, to put any back (app.js openRemoved). -->
         <button type="button" id="removed-jobs" hidden
                 title="See the jobs you removed and put any back">Removed jobs</button>
@@ -302,6 +305,26 @@
       <ul class="removed-list" id="removed-list"></ul>
       <div class="dialog-actions">
         <button type="button" class="primary" id="removed-close">Done</button>
+      </div>
+    </div>
+  </dialog>
+  <!-- Check links: the saved jobs whose link no longer opens the posting, and those that
+       couldn't be checked, each with Remove (app.js openLinks). -->
+  <dialog id="links-dialog" aria-labelledby="links-title">
+    <div class="questions">
+      <h2 id="links-title">Check links</h2>
+      <p class="muted">Checks that each saved job's link still opens its posting. Nothing is
+        removed unless you press Remove. Jobs you've started on are left alone.</p>
+      <p id="links-status" role="status"></p>
+      <h3 id="links-dead-title" hidden>Dead links</h3>
+      <ul class="removed-list" id="links-dead" hidden></ul>
+      <h3 id="links-unchecked-title" hidden>Couldn't be checked</h3>
+      <p class="muted small" id="links-unchecked-note" hidden>Their pages couldn't be read, so
+        these jobs may still be open: open a link to see for yourself.</p>
+      <ul class="removed-list" id="links-unchecked" hidden></ul>
+      <div class="dialog-actions">
+        <button type="button" id="links-start">Check now</button>
+        <button type="button" class="primary" id="links-close">Done</button>
       </div>
     </div>
   </dialog>

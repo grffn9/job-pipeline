@@ -2762,6 +2762,99 @@ def test_a_failed_removed_jobs_list_shows_why_in_the_dialog():
     assert shown["bannerIn"] == "removed-dialog"
 
 
+def dead(id_: int, problem: str = "link opens another page", **extra) -> dict:
+    """A job the link check listed, as /api/jobs/links gives it."""
+    return {"id": id_, "company": "Acme", "title": f"ML Engineer {id_}",
+            "url": f"https://jobs.example.com/{id_}", "problem": problem,
+            "dead": problem != "link couldn't be checked"} | extra  # fmt: skip
+
+
+def checked(*jobs: dict, state: str = "done", total: int = 3, **extra) -> dict:
+    return {
+        "state": state,
+        "total": total,
+        "checked": total,
+        "error": "",
+        "jobs": list(jobs),
+    } | extra
+
+
+def links_calls(shown: dict) -> list[tuple[str, object]]:
+    return [(c["method"], c["body"]) for c in shown["calls"] if c["path"] == "/api/jobs/links"]
+
+
+def test_check_links_shows_dead_links_apart_from_those_it_could_not_check():
+    out = views([job(12), job(14), job(16)])
+    out["/api/jobs/links"] = checked(
+        dead(12), dead(14, "link couldn't be checked"), dead(16, "javascript:x", url="javascript:x")
+    )
+    shown = run_page(out, actions=[{"press": "check-links"}])
+    assert "links-dialog" in shown["opened"]
+    text = shown["text"]
+    assert "Checked 3 links: 2 dead, 1 couldn't be checked." in text
+    assert "Dead links (2)" in text and "Couldn't be checked (1)" in text
+    assert text.index("#12 Acme — ML Engineer 12") < text.index("Couldn't be checked (1)")
+    assert text.index("#14 Acme — ML Engineer 14") > text.index("Couldn't be checked (1)")
+    assert "link opens another page" in text and "link couldn't be checked" in text
+    assert "https://jobs.example.com/12" in shown["links"]
+    assert not any(link.startswith("javascript:") for link in shown["links"])  # only web links
+    assert links_calls(shown) == [("GET", None)]  # opening the dialog checks nothing
+    assert removes(shown) == []
+    assert_no_cli_details(text)
+
+
+def test_check_now_starts_a_check_and_shows_how_far_it_got():
+    out = views([job(12)])
+    out["/api/jobs/links"] = [{"state": "idle"}, checked(state="running", total=5, checked=2)]
+    shown = run_page(out, actions=[{"press": "check-links"}, {"press": "links-start"}])
+    assert links_calls(shown) == [("GET", None), ("POST", {})]
+    assert "Checking links… 2 of 5" in shown["text"]
+    assert "Checking…" in shown["text"]
+
+
+def test_a_check_that_found_nothing_wrong_says_so():
+    out = views([job(12)])
+    out["/api/jobs/links"] = checked(total=2)
+    shown = run_page(out, actions=[{"press": "check-links"}])
+    assert "All 2 links open their postings." in shown["text"]
+    assert "Check again" in shown["text"]
+
+
+def test_removing_a_dead_link_asks_first_and_offers_undo():
+    out = remove_views([job(12), job(14)], [job(14)])
+    out["/api/jobs/links"] = [checked(dead(12), dead(14)), checked(dead(14))]
+    shown = run_page(out, actions=[{"press": "check-links"}, {"removeLink": 12}], confirm=True)
+    (asked,) = shown["confirms"]
+    assert "Remove #12 Acme — ML Engineer 12?" in asked
+    assert removes(shown) == [{"id": 12}]
+    assert shown["rows"] == [14]
+    assert any(t.startswith("Removed #12") for t in shown["text"]) and "Undo" in shown["text"]
+    assert "Checked 3 links: 1 dead, 0 couldn't be checked." in shown["text"]  # listed again
+
+
+def test_a_dead_link_is_kept_when_the_person_cancels():
+    out = remove_views([job(12)], [])
+    out["/api/jobs/links"] = checked(dead(12))
+    shown = run_page(out, actions=[{"press": "check-links"}, {"removeLink": 12}])
+    assert len(shown["confirms"]) == 1 and removes(shown) == []
+    assert shown["rows"] == [12]
+
+
+def test_a_failed_link_check_shows_why_in_the_dialog():
+    shown = run_page(
+        views([job(12)]),
+        failing={"/api/jobs/links": "Database is locked"},
+        actions=[{"press": "check-links"}],
+    )
+    assert shown["banner"] == "Couldn't check the links: Database is locked"
+    assert shown["bannerIn"] == "links-dialog"
+
+
+def test_the_page_has_the_check_links_button_and_dialog():
+    page = INDEX.read_text(encoding="utf-8")
+    assert 'id="check-links"' in page and 'id="links-dialog"' in page
+
+
 def test_ticked_rows_are_removed_together_after_one_confirm_that_lists_them():
     out = remove_views([job(12), job(14, status="applied", can_apply=False), job(16)], [job(16)])
     out["/api/jobs/restore"] = {"ok": True, "ids": [12, 14], "jobs": [job(12), job(16)]}

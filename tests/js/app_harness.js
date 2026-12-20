@@ -30,7 +30,8 @@
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
 // toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
-// {restoreRemoved: id} presses Restore on that job in the Removed jobs list. setup
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {removeLink: id}
+// presses Remove on that job in the Check links dialog. setup
 // `confirm: true` answers every window.confirm OK, else Cancel. The output
 // also has `rows` (the table's job ids, top to bottom), `cells` (each row's cell text by column
 // key: {id: {key: text}}), `orderReset` (whether Back to rank order shows) and `moveButtons`
@@ -771,6 +772,10 @@ async function main() {
       box.fire("change");
     } else if (action.restoreRemoved) {
       node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
+    } else if (action.removeLink) {
+      const where = ["links-dead", "links-unchecked"].map((id) => node(id));
+      const button = where.map((n) => n.querySelector(`button[data-id="${action.removeLink}"]`)).find(Boolean);
+      button.fire("click");
     } else if (action.openTab) {
       tabs.find((b) => b.dataset.tab === action.openTab).fire("click");
       for (let i = 0; i < 10; i++) await tick();

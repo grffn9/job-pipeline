@@ -75,6 +75,7 @@ const state = {
   hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
   removedCount: 0, // jobs the person removed (of the companies shown), which Removed jobs lists
   removedList: null, // the Removed jobs dialog's jobs, as /api/jobs/removed gave them, while open
+  links: null, // the latest check of the saved jobs' links, as /api/jobs/links gave it
   companies: [], // the Companies tab's list, as the server gives it
   canRescan: true, // whether this server can rescan one company
   companyQuery: "",
@@ -250,7 +251,10 @@ function statusOptions() {
 
 // A modal dialog keeps the rest of the page inert, so an error raised while one is open is drawn
 // inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
-const DIALOGS = ["#add-job-dialog", "#discover-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog"];
+const DIALOGS = [
+  "#add-job-dialog", "#discover-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog",
+  "#links-dialog",
+];
 
 function showError(message) {
   $("#banner-text").textContent = message;
@@ -954,6 +958,7 @@ async function restoreJobs(ids) {
       state.removedList = state.removedList.filter((j) => !ids.includes(j.id));
       renderRemoved();
     }
+    if (state.links && linksOpen()) await refreshLinks(); // a job the check listed is back
     toast(`Put back ${which}: ${ids.length === 1 ? "it's" : "they're"} on your table again`);
   } catch (e) {
     showError(`Couldn't put back ${which}: ${e.message}`);
@@ -1033,6 +1038,118 @@ function renderRemoved() {
       );
     }),
   );
+}
+
+// --- Check links: the saved jobs' links checked again, to remove the dead ones you pick ---
+
+let linksTimer;
+
+function linksOpen() {
+  return $("#links-dialog").hasAttribute("open");
+}
+
+async function openLinks() {
+  state.links = null;
+  openDialog($("#links-dialog"));
+  renderLinks();
+  await refreshLinks();
+}
+
+function closeLinks() {
+  clearTimeout(linksTimer);
+  closeDialog($("#links-dialog"));
+}
+
+// The check as the server has it now; while it runs and the dialog is open, again shortly.
+async function refreshLinks() {
+  clearTimeout(linksTimer);
+  try {
+    state.links = await api("/api/jobs/links");
+  } catch (e) {
+    showError(`Couldn't check the links: ${e.message}`);
+    return;
+  }
+  renderLinks();
+  if (state.links.state === "running" && linksOpen()) linksTimer = setTimeout(refreshLinks, POLL_ACTIVE);
+}
+
+async function startLinks() {
+  clearTimeout(linksTimer);
+  try {
+    state.links = await api("/api/jobs/links", {});
+  } catch (e) {
+    showError(`Couldn't check the links: ${e.message}`);
+    return;
+  }
+  renderLinks();
+  if (state.links.state === "running") linksTimer = setTimeout(refreshLinks, POLL_ACTIVE);
+}
+
+// Remove one job the check listed, as the table's Remove does (asking first, with Undo).
+async function removeLinkJob(j) {
+  await removeJob({ id: j.id, company: j.company, title: j.title, status: "new" });
+  if (linksOpen()) await refreshLinks();
+}
+
+function linksSummary(links, dead, unchecked) {
+  if (!links) return "Loading…";
+  if (links.state === "idle") return "Press Check now to check every saved job's link.";
+  if (links.state === "running") return `Checking links… ${links.checked || 0} of ${links.total || 0}`;
+  if (links.state === "failed") return `Couldn't finish checking the links: ${links.error || "something went wrong"}`;
+  if (!links.total) return "There are no saved jobs to check: ones you've started on are left alone.";
+  if (!dead.length && !unchecked.length) return `All ${plural(links.total, "link")} open their postings.`;
+  return `Checked ${plural(links.total, "link")}: ${dead.length} dead, ${unchecked.length} couldn't be checked.`;
+}
+
+function linkItem(j) {
+  const name = `#${j.id} ${j.company} — ${j.title}`;
+  const url = String(j.url || "");
+  return el(
+    "li",
+    {},
+    el(
+      "span",
+      { class: "removed-name" },
+      WEB_LINK.test(url)
+        ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: name })
+        : el("span", { text: name }),
+      el("span", { class: "muted small", text: j.problem }),
+    ),
+    el("button", {
+      type: "button",
+      class: "restore",
+      "data-id": j.id,
+      title: "Remove it from your jobs: a scan won't add it again",
+      "aria-label": `Remove #${j.id}`,
+      text: "Remove",
+      onclick: () => removeLinkJob(j),
+    }),
+  );
+}
+
+function renderLinks() {
+  const links = state.links;
+  const jobs = links && Array.isArray(links.jobs) ? links.jobs : [];
+  const dead = jobs.filter((j) => j.dead);
+  const unchecked = jobs.filter((j) => !j.dead);
+  $("#links-status").textContent = linksSummary(links, dead, unchecked);
+  const groups = [
+    ["dead", dead, `Dead links (${dead.length})`],
+    ["unchecked", unchecked, `Couldn't be checked (${unchecked.length})`],
+  ];
+  for (const [key, list, heading] of groups) {
+    const title = $(`#links-${key}-title`);
+    title.textContent = heading;
+    title.hidden = !list.length;
+    const box = $(`#links-${key}`);
+    box.replaceChildren(...list.map(linkItem));
+    box.hidden = !list.length;
+  }
+  $("#links-unchecked-note").hidden = !unchecked.length;
+  const start = $("#links-start");
+  const running = Boolean(links) && links.state === "running";
+  start.disabled = !links || running;
+  start.textContent = running ? "Checking…" : links && links.state !== "idle" ? "Check again" : "Check now";
 }
 
 function applyBlocked(job) {
@@ -4605,6 +4722,10 @@ function wire() {
   $("#removed-jobs").addEventListener("click", () => openRemoved());
   $("#removed-close").addEventListener("click", () => closeDialog($("#removed-dialog")));
   $("#removed-dialog").addEventListener("close", () => (state.removedList = null));
+  $("#check-links").addEventListener("click", () => openLinks());
+  $("#links-start").addEventListener("click", () => startLinks());
+  $("#links-close").addEventListener("click", closeLinks);
+  $("#links-dialog").addEventListener("close", () => clearTimeout(linksTimer));
   $("#toast-action").addEventListener("click", pressToast);
   $("#order-reset").addEventListener("click", resetOrder);
   $("#cell-reset").addEventListener("click", () => {
