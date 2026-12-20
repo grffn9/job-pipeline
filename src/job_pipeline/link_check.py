@@ -9,17 +9,28 @@ Some pages can't be read that way (they rate-limit a scan, or name the job only 
 scripts run). A job its own board listed a moment ago (listed=True) is then kept, unless its
 link was sent somewhere that no longer carries the posting's id. Any other job, such as one an
 AI found by browsing, has only its link to show for itself, so it must be confirmed.
+
+A job already saved is checked again on request (check_saved: the Jobs page's Check links and
+`job-pipeline check-links`), since a link can die after the scan that found it. Its board is
+asked first whether it still lists the posting, which stands in for the scan's listed=True;
+requests are spaced per host (Pace), since Workday answers a quick run of them with HTTP 429.
 """
 
 from __future__ import annotations
 
+import math
 import re
+import time
 import unicodedata
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
+from . import posting
 from .boards import is_public_url
+from .db import started
 from .http import FetchError, Page, get_page, html_to_text
 from .models import Job
 from .posting import is_gated
@@ -110,3 +121,104 @@ def problem(job: Job, *, listed: bool = False) -> str:
     if listed and not _lost_id(job, page.url):
         return ""
     return UNREADABLE if is_gated(html_to_text(page.html)) else OTHER_PAGE
+
+
+# How long a check waits after one request to a host before the next (seconds): GAP, or longer
+# for the hosts ending in a SLOW_HOSTS name, which rate-limit sooner.
+GAP = 1.0
+SLOW_HOSTS = {"myworkdayjobs.com": 4.0}
+
+
+class Pace:
+    """Spaces requests per host: wait(url) returns once its host's gap since the last request
+    there has passed. clock and sleep are seams for tests."""
+
+    def __init__(
+        self,
+        gap: float = GAP,
+        slow: Mapping[str, float] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], object] = time.sleep,
+    ) -> None:
+        self.gap = gap
+        self.slow = dict(SLOW_HOSTS if slow is None else slow)
+        self._clock = clock
+        self._sleep = sleep
+        self._last: dict[str, float] = {}
+
+    def _gap(self, host: str) -> float:
+        ends = (g for end, g in self.slow.items() if host == end or host.endswith("." + end))
+        return next(ends, self.gap)
+
+    def wait(self, url: str) -> None:
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:  # a malformed address asks no host
+            return
+        now = self._clock()
+        due = self._last.get(host, -math.inf) + self._gap(host)
+        if now < due:
+            self._sleep(due - now)
+            now = due
+        self._last[host] = now
+
+
+@dataclass(frozen=True)
+class Checked:
+    """A saved job's link checked again: problem is "" when it opens the posting."""
+
+    id: int
+    company: str
+    title: str
+    url: str
+    problem: str
+
+    @property
+    def dead(self) -> bool:
+        """Whether the link was found not to open the posting, not merely left unchecked."""
+        return bool(self.problem) and self.problem != UNREADABLE
+
+
+def checkable(row: dict) -> bool:
+    """Whether a saved job (a decoded DB row) is one check_saved looks at: one with a link, and
+    never one removed or one the person has started on (db.started)."""
+    has_link = bool(str(row.get("url") or "").strip())
+    return has_link and not row.get("removed") and not started(row)
+
+
+def check_saved(
+    rows: Iterable[dict],
+    sources: Mapping[str, dict],
+    *,
+    pace: Pace | None = None,
+    done: Callable[[Checked], object] | None = None,
+) -> list[Checked]:
+    """Each saved job's link (decoded DB rows, those checkable) checked with problem(): listed
+    when its board, found through sources (sources.yaml and the account's own boards), still
+    has the posting. done is told of each job as it is checked. Nothing is changed or removed:
+    the person decides what goes."""
+    pace = pace or Pace()
+    listings = posting.Listings()  # a board without read_one or describe is downloaded once
+    out = []
+    for row in rows:
+        if not checkable(row):
+            continue
+        entry = posting.lookup(dict(sources), str(row.get("company") or ""))
+        url = str(row.get("url") or "")
+        listed = False
+        if posting.board(row, entry) is not None:
+            pace.wait(url)
+            listed = posting.still_listed(row, entry, listings)
+        job = Job(
+            company=str(row.get("company") or ""),
+            title=str(row.get("title") or ""),
+            url=url,
+            source=str(row.get("source") or ""),
+            job_id=str(row.get("job_id") or ""),
+        )
+        pace.wait(url)
+        checked = Checked(row["id"], job.company, job.title, url, problem(job, listed=listed))
+        out.append(checked)
+        if done is not None:
+            done(checked)
+    return out

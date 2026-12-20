@@ -359,6 +359,47 @@ def test_apply_url_is_the_boards_form_page_else_the_jobs_link(monkeypatch):
     assert posting.apply_url(stored(url=None), None) == ""
 
 
+def test_still_listed_asks_the_board_for_the_one_posting(monkeypatch):
+    board = use(monkeypatch, Board(one=(listed("fake:acme:42", LONG), None)))
+    assert posting.still_listed(stored(), ENTRY)
+    [(name, job, params, form)] = board.calls  # no board download, no form
+    assert (name, job.job_id, params, form) == (
+        "read_one",
+        "fake:acme:42",
+        {"board": "acme"},
+        False,
+    )
+    board.one = (None, None)
+    assert not posting.still_listed(stored(), ENTRY)
+
+
+def test_still_listed_takes_a_described_posting_as_still_there(monkeypatch):
+    board = use(monkeypatch, Board())
+    assert posting.still_listed(stored(), ENTRY)
+    board.text = ""  # describe() answers nothing for a posting it no longer has
+    assert not posting.still_listed(stored(), ENTRY)
+
+
+def test_still_listed_finds_the_posting_in_the_boards_listing_once_per_batch(monkeypatch):
+    board = use(monkeypatch, Board(describe=False, jobs=[listed("fake:acme:42", LONG)]))
+    listings = posting.Listings()
+    assert posting.still_listed(stored(), ENTRY, listings)
+    assert not posting.still_listed(stored(id=8, job_id="fake:acme:43"), ENTRY, listings)
+    assert [c[0] for c in board.calls] == ["fetch"]  # the board was downloaded once
+
+
+@pytest.mark.parametrize("reply", [RuntimeError("boom"), (None, None)])
+def test_a_board_that_fails_or_lost_the_posting_cannot_vouch_for_it(monkeypatch, reply):
+    use(monkeypatch, Board(one=reply))
+    assert not posting.still_listed(stored(), ENTRY)
+
+
+def test_a_job_with_no_board_is_not_listed(monkeypatch):
+    board = use(monkeypatch, Board())
+    assert not posting.still_listed(stored(source="llm", job_id="llm:1"), None)
+    assert board.calls == []
+
+
 def test_page_text_skips_aggregator_urls(monkeypatch):
     monkeypatch.setattr(posting, "get_text", lambda _u: pytest.fail("must not fetch aggregator"))
     assert posting.page_text("https://www.linkedin.com/jobs/view/123") == ""
