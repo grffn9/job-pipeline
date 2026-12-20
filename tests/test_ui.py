@@ -708,6 +708,20 @@ def test_a_scan_summary_shows_no_server_paths_and_only_known_states(tmp_path):
     assert view["summary"]["failed"] == 1 and server_paths(view, tmp_path) == []
 
 
+def test_a_scan_passes_on_the_jobs_each_company_left_out_for_their_link(tmp_path):
+    recorded = []
+    gone = {"title": "ML Engineer", "url": "https://x/1", "reason": "link couldn't be checked"}
+    summary = scan_summary(("Acme", "done", "2 jobs"), ("Zeta", "done", "1 job"))
+    summary["companies"][0]["left_out"] = [gone, {"title": "no reason"}, "junk"]
+    scan = ui.ScanRun(FakeLaunch(0, summary=summary), tmp_path / "logs", ["scan"],
+                      on_done=lambda name, outcome: recorded.append((name, outcome)))  # fmt: skip
+    scan.start(["Acme", "Zeta"])
+    assert scan.wait_idle(10)
+    companies = scan.snapshot()["summary"]["companies"]
+    assert [c["left_out"] for c in companies] == [[gone], []]
+    assert [(n, o["left_out"]) for n, o in recorded] == [("Acme", [gone]), ("Zeta", [])]
+
+
 def test_a_scan_whose_outcomes_cannot_be_recorded_still_finishes(tmp_path):
     def broken(name, outcome):
         raise OSError("disk full")
@@ -968,6 +982,17 @@ def test_company_rescans_go_one_at_a_time_and_report_each_outcome():
     ]  # fmt: skip
 
 
+def test_a_company_rescan_reports_the_jobs_it_left_out_for_their_link():
+    gone = [{"title": "ML Engineer", "url": "https://x/1", "reason": "link leads nowhere"}]
+    fetch = HeldFetch({"Acme": {"state": "done", "jobs": 0, "message": "0 jobs",
+                                "left_out": gone}}, hold=False)  # fmt: skip
+    done = []
+    scans = ui.CompanyScans(fetch, on_done=lambda name, outcome: done.append(outcome))
+    scans.submit(["Acme"])
+    assert scans.wait_idle(10)
+    assert done[0]["left_out"] == gone
+
+
 def test_a_company_already_waiting_or_scanning_is_not_queued_again():
     fetch = HeldFetch()
     scans = ui.CompanyScans(fetch)
@@ -1071,6 +1096,20 @@ def test_company_rows_carry_the_notes_and_what_the_survey_has():
     assert acme["notes"] == "met them" and acme["why"] == "robots"
     assert (acme["type"], acme["custom"]) == ("startup", True)
     assert acme["careers"] == "https://acme.ai/jobs"
+
+
+def test_company_rows_list_the_jobs_the_last_scan_left_out_less_ones_since_added():
+    gone = [
+        {"title": "ML Engineer", "url": "https://x/1", "reason": "link couldn't be checked"},
+        {"title": "AI Engineer", "url": "https://x/2", "reason": "link leads nowhere"},
+    ]
+    book = {"acme": {"notes": "", "scan": {"state": "done", "jobs": 0, "message": "0 jobs",
+                                           "at": 1.0, "left_out": [*gone, {"x": 1}]}}}  # fmt: skip
+    added = job_row("Acme") | {"url": "https://x/2"}  # added through Add job since
+    rows = by_name(ui.company_rows([company("Acme"), company("Zeta")], book,
+                                   [added, job_row("Other")], {}))  # fmt: skip
+    assert rows["Acme"]["left_out"] == gone[:1]
+    assert rows["Zeta"]["left_out"] == [] and rows["Other"]["left_out"] == []
 
 
 def test_company_rows_list_stored_jobs_companies_that_are_not_on_the_list():
@@ -1373,6 +1412,25 @@ def companies_of(site) -> dict:
 
 def shown_companies(site) -> list[str]:
     return [j["company"] for j in call(site, "GET", "/api/jobs")[2]["jobs"]]
+
+
+def test_a_rescan_shows_the_jobs_it_left_out_until_one_is_added_anyway(site):
+    list_companies(site)
+    gone = [
+        {"title": "Robotics Researcher", "url": "https://example.com/jobs/7",
+         "reason": "link couldn't be checked"},
+        {"title": "AI Engineer", "url": "https://example.com/jobs/8",
+         "reason": "posting has closed"},
+    ]  # fmt: skip
+    site.rescan.results["Acme"] = {"state": "done", "jobs": 0, "message": "0 jobs",
+                                   "left_out": gone}  # fmt: skip
+    assert post(site, "/api/companies/rescan", {"names": ["Acme"]})[0] == 202
+    assert site.ws.company_scans.wait_idle(10)
+    assert companies_of(site)["Acme"]["left_out"] == gone
+    assert companies_of(site)["Zeta"]["left_out"] == []
+    body = {"company": "Acme", "title": "Robotics Researcher", "url": "https://example.com/jobs/7"}
+    assert post(site, "/api/add", body)[0] == 201  # Add anyway
+    assert companies_of(site)["Acme"]["left_out"] == gone[1:]
 
 
 def test_the_companies_api_lists_the_surveys_companies_with_their_jobs(site):

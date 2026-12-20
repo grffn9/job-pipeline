@@ -1099,7 +1099,8 @@ SCAN_OUTCOMES = ("done", "skipped", "failed")  # a company's state in `scan --su
 def scan_summary(path: Path) -> dict | None:
     """What a scan's --summary file says, as the page shows it: how many companies were
     scanned, skipped (no job board) and failed, and each one's outcome (name, state, jobs,
-    source, message without server paths) in the order scanned. None when the file is missing
+    source, message without server paths, left_out: the jobs it left out for their link, as
+    survey.left_out keeps them) in the order scanned. None when the file is missing
     or can't be read; a company row that isn't one is left out."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -1120,6 +1121,7 @@ def scan_summary(path: Path) -> dict | None:
             "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
             "source": str(row["source"]) if row.get("source") else None,
             "message": redact.paths(str(row.get("message") or "")),
+            "left_out": survey.left_out(row.get("left_out")),
         })  # fmt: skip
     states = Counter(c["state"] for c in companies)
     return {"scanned": states["done"], "skipped": states["skipped"], "failed": states["failed"],
@@ -1585,7 +1587,9 @@ def company_rows(
     """The survey's companies, in its list's order, as the Companies tab shows them: what the
     survey has (name, selected, custom, type, why, careers), the person's notes, the company's
     stored jobs (jobs, new_jobs, last_found: the latest day one was found) and how it stands:
-    status, one of COMPANY_STATES, with the last scan's message, source and scanned_at. book is
+    status, one of COMPANY_STATES, with the last scan's message, source and scanned_at, and
+    left_out: the jobs that scan left out for their link (title, url, reason), less any whose
+    link is a stored job's now, as one added through Add job is. book is
     CompanyBook.entries(), rows the account's stored jobs, busy the companies queued or
     scanning ("queued" | "running"), each keyed by db.norm of the name. Companies that have
     stored jobs but aren't on the list follow the listed ones, by name, with listed False and
@@ -1593,6 +1597,7 @@ def company_rows(
     found: dict[str, list[dict]] = {}
     for row in rows:
         found.setdefault(norm(row.get("company")), []).append(row)
+    saved = {str(r.get("url") or "").strip() for r in rows} - {""}
     out = []
     for c in companies:
         key = norm(c.get("name"))
@@ -1621,6 +1626,9 @@ def company_rows(
                 "message": str(scan.get("message") or ""),
                 "source": scan.get("source") or None,
                 "scanned_at": scan.get("at"),
+                "left_out": [
+                    j for j in survey.left_out(scan.get("left_out")) if j["url"] not in saved
+                ],
             }
             | _job_counts(jobs)
         )
@@ -1645,6 +1653,7 @@ def company_rows(
                 "message": "",
                 "source": None,
                 "scanned_at": None,
+                "left_out": [],
             }
             | _job_counts(found[key])
         )
