@@ -116,7 +116,8 @@ HELP = {
 }
 # The spreadsheet's columns, in order: a row's key, its header, for a field the person may
 # correct or track how its cell is edited (edits.spec; status has its own picker), and for a
-# score that needs it what its "?" explains (HELP).
+# score that needs it what its "?" explains (HELP). An account with survey job titles gets
+# them as category choices too (columns_for).
 COLUMNS = [
     {"key": key, "label": label}
     | ({"edit": spec} if (spec := edits.spec(key)) else {})
@@ -157,6 +158,20 @@ COLUMNS = [
         ("scan_date", "Found"),
     )
 ]
+
+
+def columns_for(titles: Sequence[str] = ()) -> list[dict]:
+    """COLUMNS for an account whose survey asked for titles (most wanted first): its category
+    correction offers them ahead of the AI categories (edits.category_field). No titles:
+    COLUMNS itself."""
+    if not titles:
+        return COLUMNS
+    return [
+        c | {"edit": edits.spec("category", titles)} if c["key"] == "category" else c
+        for c in COLUMNS
+    ]
+
+
 # Stored properties the page doesn't show: the duplicate-check keys, how the row got here,
 # whether it was removed (a shown row never is), the classifier's old reasons, the places
 # and ways of working that the Location column sums up, and the hash of the causes the
@@ -2423,6 +2438,10 @@ class Handler(BaseHTTPRequestHandler):
         store = self._onboarding()
         return survey.prefs_for_answers(self._ws().prefs(), store.answers(), store.commute())
 
+    def _survey_titles(self) -> tuple[str, ...]:
+        """The account's survey job titles, most wanted first: its own category choices."""
+        return survey.titles_answered(self._onboarding().answers())
+
     def _stored(self, removed: bool = False) -> tuple[list[dict], bool]:
         """The account's stored jobs (with removed, only the ones the person removed), and
         whether it has no database yet (viewing the page never creates one)."""
@@ -2496,7 +2515,7 @@ class Handler(BaseHTTPRequestHandler):
         rows, missing = self._stored()
         shown = self._shown(rows)
         return {
-            "columns": COLUMNS,
+            "columns": columns_for(self._survey_titles()),
             "layout": ws.columns.load(),
             "jobs": job_rows(shown, prefs, ws.applications),
             "hidden": len(rows) - len(shown),
@@ -4001,7 +4020,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "send each field as text")
         with self._edit_db() as db:
-            db.edit(job_id, date.today().isoformat(), **fields)
+            db.edit(job_id, date.today().isoformat(), titles=self._survey_titles(), **fields)
             row = db.get(job_id)
             rows = db.list()
         job, table = self._job_and_table(row, rows)
