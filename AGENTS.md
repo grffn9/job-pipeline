@@ -135,7 +135,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Accounts: `accounts.py` maps each signed-in identity to its own files (`profiles/<key>/`; no
   account uses the server's --db or packets) and decides who may use the server's AI login once
   the owner opts in (`OWNER_EMAIL`, or `AI_ALLOWED_EMAILS` when set) and keeps the AI every other account brings:
-  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, Copilot, OpenAI, Gemini;
+  one key per provider in `accounts.PROVIDERS` (Anthropic, OpenRouter, Copilot, OpenAI, Gemini, and
+  the OpenAI-compatible DeepSeek, Groq, xAI and Mistral, whose variables are `llm.PROVIDER_KEY_VARS`
+  and whose keys are checked here, not by model-backends, as `Provider.catalog` is off for them;
   a Claude plan is `claude_login.ClaudeLogin`, the unmodified `claude auth login` in a
   pseudo-terminal in the account's own `CLAUDE_CONFIG_DIR`, whose credential the app never
   touches; Copilot signs in by GitHub's device flow, `Credential.start_device` / `poll_device`,

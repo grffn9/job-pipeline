@@ -10,10 +10,11 @@ command line's --account works on an account that is already there (existing); e
 account.json names whose it is, so `job-pipeline accounts` can list them (listing).
 
 Each account brings its own AI: it connects Anthropic, OpenRouter (by signing in, or a key),
-OpenAI or Gemini in its Profile (Credential, PROVIDERS). The keys are encrypted with the server's
-JOB_PIPELINE_SECRET_KEY in the account's folder, and that account's runs then use them and none
-of the server's AI logins. The server's own CLI login (claude or copilot) is spent only for its
-owner (OWNER_EMAIL), or for the accounts AI_ALLOWED_EMAILS lists ("*": everyone signed in).
+OpenAI, Gemini, DeepSeek, Groq, xAI or Mistral in its Profile (Credential, PROVIDERS). The keys
+are encrypted with the server's JOB_PIPELINE_SECRET_KEY in the account's folder, and that
+account's runs then use them and none of the server's AI logins. The server's own CLI login
+(claude or copilot) is spent only for its owner (OWNER_EMAIL), or for the accounts
+AI_ALLOWED_EMAILS lists ("*": everyone signed in).
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ from .llm import (
     OWN_LOGINS_VAR,
     OWN_PROVIDER_VAR,
     PLANS_KEY_VAR,
+    PROVIDER_KEY_VARS,
 )
 
 AI_VAR = "AI_ALLOWED_EMAILS"
@@ -290,6 +292,12 @@ class Provider:
     signin: str = ""
     pasted: bool = True  # takes a pasted key; False: only its own sign-in
     note: str = ""
+    # model-backends' PROVIDER_CATALOG has it, so its key is checked there when Node is here.
+    # Those it doesn't have are checked here, always.
+    catalog: bool = True
+    # The providers whose broader pattern its own, narrower one is part of: a DeepSeek key (sk-
+    # and 32 hex digits) has the shape of an OpenAI one too, and is DeepSeek's.
+    shadows: tuple[str, ...] = ()
 
 
 OPENROUTER_AUTH_URL = "https://openrouter.ai/auth"
@@ -345,6 +353,34 @@ PROVIDERS: dict[str, Provider] = {
             "x-goog-api-key", refused=(400, 401, 403), placeholder="AIza…", web=True,
             note="Gemini models. On the free tier Google may use what is sent to improve its "
             "products.",
+        ),
+        # OpenAI-compatible hosts, which route through ai_adapters.run_openai. Their keys are
+        # checked by listing models, which bills nothing.
+        Provider(
+            "deepseek", "DeepSeek", PROVIDER_KEY_VARS["deepseek"], re.compile(r"sk-[0-9a-f]{32}"),
+            "https://platform.deepseek.com/api_keys", "https://api.deepseek.com/models",
+            "bearer", placeholder="sk-…", catalog=False, shadows=("openai",),
+            note="DeepSeek models, billed per token. DeepSeek keeps what is sent on servers in "
+            "China.",
+        ),
+        Provider(
+            "groq", "Groq", PROVIDER_KEY_VARS["groq"], re.compile(r"gsk_[A-Za-z0-9]{40,200}"),
+            "https://console.groq.com/keys", "https://api.groq.com/openai/v1/models", "bearer",
+            placeholder="gsk_…", catalog=False,
+            note="Open models on Groq's fast hardware, billed per token.",
+        ),
+        Provider(
+            # xAI answers a key it doesn't know with 400, and one whose team can't spend with 403.
+            "xai", "xAI", PROVIDER_KEY_VARS["xai"], re.compile(r"xai-[A-Za-z0-9]{40,200}"),
+            "https://console.x.ai", "https://api.x.ai/v1/models", "bearer",
+            refused=(400, 401, 403), placeholder="xai-…", catalog=False,
+            note="Grok models, billed per token.",
+        ),
+        Provider(
+            "mistral", "Mistral", PROVIDER_KEY_VARS["mistral"], re.compile(r"[A-Za-z0-9]{32}"),
+            "https://console.mistral.ai/api-keys", "https://api.mistral.ai/v1/models", "bearer",
+            catalog=False,
+            note="Mistral models, billed per token.",
         ),
     )
 }  # fmt: skip
@@ -416,8 +452,9 @@ def _a(label: str) -> str:
 
 
 def _wrong_provider(key: str, wanted: Provider) -> str:
-    """What to say when key is another provider's, or "" when it is no other's."""
-    for other in PROVIDERS.values():
+    """What to say when key is another provider's, or "" when it is no other's. A narrower
+    pattern is asked first, so a DeepSeek key is called DeepSeek's, not OpenAI's."""
+    for other in sorted(PROVIDERS.values(), key=lambda p: not p.shadows):
         if other.id != wanted.id and other.pattern.fullmatch(key):
             return (
                 f"that looks like {_a(other.label)} key, not {_a(wanted.label)} one: paste it "
@@ -429,7 +466,10 @@ def _wrong_provider(key: str, wanted: Provider) -> str:
 def _validate_key(key: str, wanted: Provider) -> str:
     """Validate and trim a pasted API key, routing through `model-backends` when available."""
     raw = (key or "").strip() if isinstance(key, str) else ""
-    if model_backends.available():
+    for other in PROVIDERS.values():
+        if wanted.id in other.shadows and other.pattern.fullmatch(raw):
+            raise CredentialError(_wrong_provider(raw, wanted))
+    if wanted.catalog and model_backends.available():
         try:
             return model_backends.validate_key(wanted.id, raw)
         except model_backends.ModelBackendsError as e:
@@ -1117,7 +1157,7 @@ def check_key(key: str, provider_id: str = ANTHROPIC, timeout: float = KEY_CHECK
     couldn't be asked (offline, a timeout, a busy or failing API). CredentialError when it
     refuses the key."""
     wanted = provider(provider_id)
-    if model_backends.available():
+    if wanted.catalog and model_backends.available():
         try:
             return model_backends.check_key(wanted.id, key, timeout=timeout)
         except model_backends.ModelBackendsError as e:

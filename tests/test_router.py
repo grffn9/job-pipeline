@@ -772,6 +772,54 @@ def test_each_connected_provider_opens_only_its_own_models(monkeypatch):
     assert not r.ranked("suggest_companies", web=True)  # neither searches the web
 
 
+@pytest.mark.parametrize(
+    "var, account, base_url",
+    [("DEEPSEEK_API_KEY", "deepseek-api", "https://api.deepseek.com"),
+     ("GROQ_API_KEY", "groq-api", "https://api.groq.com/openai/v1"),
+     ("XAI_API_KEY", "xai-api", "https://api.x.ai/v1"),
+     ("MISTRAL_API_KEY", "mistral-api", "https://api.mistral.ai/v1")],
+)  # fmt: skip
+def test_an_openai_compatible_key_alone_runs_its_own_models(monkeypatch, var, account, base_url):
+    monkeypatch.setattr(router.shutil, "which", lambda name: f"/bin/{name}")
+    for other in llm.API_KEY_VARS:
+        monkeypatch.setenv(other, "server's")
+    r = Router.load(own={var: "own-key-0123456789"})
+    assert r.backends and {b.account for b in r.backends} == {account}
+    for b in r.backends:
+        assert b.adapter == "openai" and b.base_url == base_url and b.key == "own-key-0123456789"
+        assert b.sandboxed and not b.web and b.price_output > 0
+    for task in ("classify", "enrich", "mission", "stability", "read_posting", "suggest_titles"):
+        assert r.ranked(task, web=r.tasks[task].web), f"nothing on {account} for {task}"
+    assert not r.ranked("suggest_companies", web=True)  # none searches the web
+    assert r.deciders == []  # the decision models are OpenRouter's
+
+
+def test_an_openai_compatible_backend_calls_its_host_with_the_accounts_key(monkeypatch):
+    sent = {}
+
+    def post(url, body, headers, what):
+        sent.update(url=url, body=body, headers=headers)
+        return {"choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}  # fmt: skip
+
+    monkeypatch.setattr(ai_adapters, "_post", post)
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "openai", ai_adapters.run_openai)
+    monkeypatch.setenv("GROQ_API_KEY", "server's")
+    r = Router.load(own={"GROQ_API_KEY": "gsk_own"})
+    assert r.run("p", task="classify") == '{"ok": true}'
+    assert sent["url"] == "https://api.groq.com/openai/v1/chat/completions"
+    assert sent["headers"] == {"Authorization": "Bearer gsk_own"}
+    assert "plugins" not in sent["body"] and r.spent > 0
+
+
+def test_switching_to_an_openai_compatible_provider_puts_its_models_first(monkeypatch):
+    own = {"MISTRAL_API_KEY": "own-m", "ANTHROPIC_API_KEY": "sk-ant-own"}
+    assert Router.load(own=own).ranked("classify")[0].account == "claude-api"
+    switched = Router.load(own=own, own_provider="mistral").ranked("classify")
+    assert switched[0].account == "mistral-api"
+    assert {b.account for b in switched} == {"mistral-api", "claude-api"}
+
+
 def test_a_server_with_direct_keys_prefers_them_to_the_same_model_on_openrouter(monkeypatch):
     for var in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"):
         monkeypatch.setenv(var, "server's")

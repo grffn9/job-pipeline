@@ -56,14 +56,23 @@ MATERIALS = ("Resume", "Cover Letter", "References", "Transcript", "Portfolio", 
 
 # Keys the router's API adapters use. A CLI never gets them: a signed-in claude given
 # ANTHROPIC_API_KEY bills that key instead of the subscription, and an agent with tools could
-# read them. The Gemini CLI keeps GEMINI_API_KEY, which it may sign in with.
+# read them. The Gemini CLI keeps GEMINI_API_KEY, which it may sign in with. Each provider an
+# account may connect with a key (accounts.PROVIDERS), by its id: the variable its key is.
+PROVIDER_KEY_VARS = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "xai": "XAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+}
 # AI_PLANS_KEY is the server owner's token for the ai-plans service, which runs their own plans:
 # only their AI profile in the portal hands it out (accounts.PLANS_PROVIDER), and it is a key
 # like the others.
 PLANS_KEY_VAR = "AI_PLANS_KEY"
-API_KEY_VARS = (
-    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", PLANS_KEY_VAR,
-)  # fmt: skip
+API_KEY_VARS = (*PROVIDER_KEY_VARS.values(), PLANS_KEY_VAR)
 # "1" in a run on a ui account's own keys (accounts.Credential): its AI is only the API models
 # those keys open, and the apply agent signs in with its Anthropic or OpenRouter key, never
 # with the server's logins.

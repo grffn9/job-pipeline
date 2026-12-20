@@ -191,8 +191,8 @@ lists each account's runs and packets and the runs that failed.
 
 To let them connect it, put a secret in `.env` as `JOB_PIPELINE_SECRET_KEY` (print one with
 `docker compose run --rm app job-pipeline secret-key`) and restart `app`. Each account can then
-connect Anthropic, OpenAI or Gemini with an API key, or OpenRouter by signing in, in its Profile
-tab; its Apply, scans and drafts use only that AI, billed to the person, never your login or
+connect Anthropic, OpenAI, Gemini, DeepSeek, Groq, xAI or Mistral with an API key, or OpenRouter
+by signing in, in its Profile tab; its Apply, scans and drafts use only that AI, billed to the person, never your login or
 keys. OpenRouter's sign-in comes back to `https://$APP_HOSTNAME/?ai_connect=openrouter`, through
 Access like every other page load, so it needs no Access exemption. The keys are stored
 encrypted with the secret under `/data/profiles/`; keep the secret out of backups of the volume,

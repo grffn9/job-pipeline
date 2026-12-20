@@ -11,9 +11,10 @@ make the real requests, to pin what the providers actually do:
   call exist (they answer 401 to no key, not 404)
 
 They send no real key unless you give one. With a key in LIVE_<VAR> (LIVE_ANTHROPIC_API_KEY,
-LIVE_OPENAI_API_KEY, LIVE_GEMINI_API_KEY, LIVE_OPENROUTER_API_KEY), its provider's key check
-must accept it, and with LIVE_OPENROUTER_API_KEY each OpenRouter text model answers a tiny
-prompt (one with a web search), reporting what it billed: a few cents in all. Run them with:
+LIVE_OPENAI_API_KEY, LIVE_GEMINI_API_KEY, LIVE_OPENROUTER_API_KEY, LIVE_DEEPSEEK_API_KEY and the
+like), its provider's key check must accept it, and with LIVE_OPENROUTER_API_KEY each
+OpenRouter text model answers a tiny prompt (one with a web search), reporting what it billed: a
+few cents in all. Run them with:
 
     JOB_PIPELINE_LIVE_PROVIDERS=1 uv run python -m pytest tests/test_live_providers.py -v
 
@@ -50,6 +51,10 @@ MADE_UP = {  # each matches its provider's pattern, and no provider issued it
     "openrouter": "sk-or-v1-" + "0" * 64,
     "openai": "sk-proj-" + "x" * 60,
     "gemini": "AIza" + "x" * 35,
+    "deepseek": "sk-" + "0" * 32,
+    "groq": "gsk_" + "x" * 52,
+    "xai": "xai-" + "x" * 80,
+    "mistral": "x" * 32,
 }
 MODELS_URL = "https://openrouter.ai/api/v1/models"
 REAL_ADAPTERS = dict(ai_adapters.ADAPTERS)  # read before conftest's no_real_ai swaps them out
