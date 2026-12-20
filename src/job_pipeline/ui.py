@@ -2835,7 +2835,9 @@ class Handler(BaseHTTPRequestHandler):
             "preferred_provider": preferred,
             "providers": [
                 ai_provider(p, p.id in connected, cred, active=(p.id == active))
-                for p in accounts.PROVIDERS.values()
+                for p in cred.known.values()
+                # the owner's plans only once their profile gives them: nobody connects them here
+                if p.id in accounts.PROVIDERS or p.id in connected
             ],
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),
