@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, edits, llm, onboarding, router
+from job_pipeline import cli, edits, link_check, llm, onboarding, router
 from job_pipeline.comp import Pay
 from job_pipeline.db import JobDB
 from job_pipeline.match import Target
@@ -3034,6 +3034,34 @@ def test_remove_reports_a_missing_job_and_changes_nothing(tmp_path, capsys):
     assert "No job with id 99" in capsys.readouterr().out
     with JobDB(path) as db:
         assert len(db.list()) == 2
+
+
+def test_check_links_lists_dead_links_apart_from_unchecked_and_removes_nothing(
+    tmp_path, monkeypatch, capsys
+):
+    path = make_db(tmp_path)
+    with JobDB(path) as db:
+        db.add([Job("Beta", "AI Engineer", "https://beta/1", category="ML Engineer")], "2026-11-14")
+        db.edit(1, "2026-11-20", status="applied")  # started on: never checked
+    reasons = {"https://zeta/1": link_check.OTHER_PAGE, "https://beta/1": link_check.UNREADABLE}
+    asked = []
+
+    def problem(job, *, listed=False):
+        asked.append((job.url, listed))
+        return reasons.get(job.url, "")
+
+    monkeypatch.setattr(link_check, "problem", problem)
+    monkeypatch.setattr(link_check.time, "sleep", lambda s: None)
+    sources = tmp_path / "sources.yaml"
+    assert cli.main(["check-links", "--db", str(path), "--sources", str(sources)]) == 0
+    out = capsys.readouterr().out
+    assert sorted(asked) == [("https://beta/1", False), ("https://zeta/1", False)]  # no board
+    assert "x #2 Zeta: Forward Deployed Engineer: link opens another page" in out
+    assert "? #3 Beta: AI Engineer: link couldn't be checked" in out
+    assert "1 with a dead link, 1 couldn't be checked, 0 open their postings" in out
+    assert "job-pipeline remove 2" in out
+    with JobDB(path) as db:
+        assert len(db.list()) == 3 and not db.list(removed=True)
 
 
 def test_scan_summary_counts_the_removed_jobs_it_left_out(project, scanner, capsys):

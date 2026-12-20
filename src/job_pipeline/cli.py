@@ -35,6 +35,7 @@ from . import (
     edits,
     fill,
     from_survey,
+    link_check,
     llm,
     manual,
     onboarding,
@@ -612,6 +613,51 @@ def cmd_list(args) -> int:
     for r in rows:
         _print(_fmt(r, prefs, marks.get(r["id"])))
     _print(f"{len(rows)} jobs")
+    return 0
+
+
+def _check_sources(args) -> dict[str, dict]:
+    """--sources, plus with --account the boards that account's own scans found, as its ui
+    reads them (its survey folder's sources.yaml and companies.json)."""
+    path = Path(args.sources)
+    merged = load_sources(path) if path.exists() else {}
+    if not getattr(args, "account", None):
+        return merged
+    folder = accounts.existing(onboarding.profiles_folder(ROOT), args.account).onboarding
+    own = folder / "sources.yaml"
+    by_lower = {k.lower(): k for k in merged}
+    for extra in (load_sources(own) if own.exists() else {}, CompanyBook(folder).sources_map()):
+        for name, entry in extra.items():
+            merged[by_lower.setdefault(name.lower(), name)] = entry
+    return merged
+
+
+def cmd_check_links(args) -> int:
+    """Check again that each saved job's link opens its posting, and list the ones that don't.
+    Nothing is removed: `remove` takes away the ones you choose. Jobs you've started on are
+    left alone."""
+    with _open_db(args, create=False) as db:
+        rows = [r for r in db.list(company=args.company) if link_check.checkable(r)]
+    sources = _check_sources(args)
+    _print(f"Checking the links of {len(rows)} saved jobs (ones you've started on are skipped)")
+
+    def say(c: link_check.Checked) -> None:
+        if c.problem:
+            _print(f"  {'x' if c.dead else '?'} #{c.id} {c.company}: {c.title}: {c.problem}")
+            _print(f"      {c.url}")
+
+    checked = link_check.check_saved(rows, sources, done=say)
+    dead = [c.id for c in checked if c.dead]
+    unchecked = sum(1 for c in checked if c.problem and not c.dead)
+    fine = len(checked) - len(dead) - unchecked
+    _print(
+        f"{len(dead)} with a dead link, {unchecked} couldn't be checked, {fine} open their postings"
+    )
+    if dead:
+        ids = " ".join(str(i) for i in dead)
+        _print(
+            f"Remove the ones you don't want, e.g. `job-pipeline remove {ids}` (`restore` undoes)"
+        )
     return 0
 
 
@@ -2800,6 +2846,16 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--db", help=DB_HELP)
     _account_flag(ls)
     ls.set_defaults(func=cmd_list)
+
+    cl = sub.add_parser(
+        "check-links",
+        help="check that each saved job's link still opens its posting (removes nothing)",
+    )
+    cl.add_argument("--company", help="company name contains this text")
+    cl.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
+    cl.add_argument("--db", help=DB_HELP)
+    _account_flag(cl)
+    cl.set_defaults(func=cmd_check_links)
 
     rm = sub.add_parser(
         "remove", help="remove jobs you don't want, e.g. remove 12: scans never add them again"

@@ -133,6 +133,25 @@ def read_form(row: dict, entry: dict | None) -> list[forms.Field] | None:
     return _one(b, True)[0] if b.source.read_one else None
 
 
+def still_listed(row: dict, entry: dict | None, listings: Listings | None = None) -> bool:
+    """Whether row's board (a decoded DB row, found as read() finds it) still has its posting:
+    read_one or describe ask for just that one, other boards are searched in their listing
+    (reused from listings when given). False when it has no board, or the board can't say."""
+    b = board(row, entry)
+    if b is None:
+        return False
+    src, job = b.source, b.job
+    try:
+        if src.read_one:
+            return src.read_one(job, b.params, False)[0] is not None
+        if src.describe:
+            return bool((src.describe(job, b.params) or "").strip())
+        queries = [job.title] if src.searchable else []
+        return (listings or Listings()).find(src, b.params, queries, job.job_id) is not None
+    except Exception:  # noqa: BLE001 - a board that changed or failed can't vouch for it
+        return False
+
+
 def _board_text(
     src: Source, job: Job, params: dict, listings: Listings | None = None
 ) -> tuple[str, str, Job | None]:
