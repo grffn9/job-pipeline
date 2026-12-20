@@ -3920,15 +3920,15 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
         raise ConnectionResetError("the browser went away")
 
     monkeypatch.setattr(shutil, "copyfileobj", hang_up)
-    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=30)
     conn.request("GET", "/api/export", headers={"Host": f"127.0.0.1:{site.port}"})
     resp = conn.getresponse()
     assert resp.status == 200  # the headers went before the body failed
     conn.close()
-    deadline = time.monotonic() + 5
-    while not (calls and calls[0].closed) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert calls and calls[0].closed
+    # Waited for, up to 30 s like the file's removal below: the server's thread closes the
+    # file only once its failed copy unwinds, which can lag on a busy machine. A file that is
+    # never closed still times out.
+    wait_for(lambda: calls and calls[0].closed, timeout=30)
     assert len(temp_files) == 1
     assert left_after_cleanup(temp_files) == []
     assert call(site, "GET", "/api/jobs")[0] == 200  # and the server carries on
@@ -6911,16 +6911,22 @@ def test_a_reload_that_drops_the_job_being_edited_closes_its_editor(site, browse
 
 def test_corrected_cell_is_marked_and_can_be_reset_for_scans_in_browser(site, browser):
     page = jobs_page(site, browser)
+    # Each mark is waited for, not read once, and for up to a minute (Playwright's default is
+    # 30 s, which a save, reload or redraw can use up with another suite running): the page
+    # draws the cell from the server's answer, so once it shows, the job is stored that way.
+    # A cell that never gets (or loses) its mark still fails at the deadline.
+    page.set_default_timeout(60_000)
     cell = f"#grid tr[data-id='{site.ids.ml}'] td.c-pay"
+    marked = f"{cell}.corrected[title='Corrected by you']"
     page.dblclick(cell)
     page.fill(f"{cell} input", "")
     page.keyboard.press("Enter")
-    page.wait_for_selector(f"{cell}.corrected")
+    page.wait_for_selector(marked)
     assert page.get_attribute(cell, "title") == "Corrected by you"
     assert stored(site, site.ids.ml)["edited"] == ["pay"]
 
     page.reload()
-    page.wait_for_selector(f"{cell}.corrected")
+    page.wait_for_selector(marked)
     page.click(cell)
     page.wait_for_selector("#cell-reset:not([hidden])")
     assert page.inner_text("#cell-reset") == "Let scans update this again"
@@ -6930,7 +6936,7 @@ def test_corrected_cell_is_marked_and_can_be_reset_for_scans_in_browser(site, br
     page.click("#cell-menu [role=menuitem]:text-is('Let scans update this again')")
     page.wait_for_selector("#cell-menu", state="hidden")
     page.wait_for_selector(f"{cell}:not(.corrected)")
-    assert page.is_hidden("#cell-reset")
+    page.wait_for_selector("#cell-reset", state="hidden")
     assert stored(site, site.ids.ml)["edited"] == []
 
 
