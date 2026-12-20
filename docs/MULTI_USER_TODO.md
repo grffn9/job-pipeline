@@ -25,5 +25,6 @@ Remaining limits and why they remain:
   profile. Offering interactive server browser control on the page needs a separate design.
 - The app does not verify email ownership or send invite and reset codes by email. The owner
   hands codes to people directly, as intended for private deployment. Failed sign-ins are
-  limited per email, but there is no per-address limit or second factor. Those controls need
-  separate design and are outside invite-code management.
+  limited per email and sign-in tries per client address (in memory, per server process), but
+  there is no second factor or CAPTCHA. Those need separate design and are outside invite-code
+  management.

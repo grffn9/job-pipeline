@@ -285,7 +285,12 @@ with `job-pipeline users`. The tunnel stays as it is; only who checks the sign-i
 
 The accounts are kept in `/data/profiles/users.db` on the volume (salted scrypt password hashes;
 sessions and codes as hashes only), which the Apply agent's sandbox can't read. On the public
-hostname the session cookie is `Secure`, `HttpOnly` and `SameSite=Strict`. In this mode the
+hostname the session cookie is `Secure`, `HttpOnly` and `SameSite=Strict`. Sign-in, sign-up and
+reset tries are limited per email (5 failures in 15 minutes, kept in `users.db`) and per client
+address (20 tries in 15 minutes, kept in the server's memory, so a restart forgets them), and at
+most two password hashes run at once. With `APP_HOSTNAME` set the client's address is the
+`CF-Connecting-IP` header Cloudflare adds; without it, the connection's own address, so a
+made-up header changes nothing. In this mode the
 sign-in page, `/signin.js`, `/app.css`, `/api/auth/options` and the sign-in, sign-up and
 reset actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`); every other
 route needs one, and a request with none gets 401 (a page is sent to `/signin`). To go back to
