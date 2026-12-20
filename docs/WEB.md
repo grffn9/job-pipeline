@@ -335,7 +335,10 @@ changes your password (your other browsers are signed out then). For the owner i
 **Reset password** (a reset code for someone who forgot theirs), **Turn sign-in off** (signs them
 out at once, until turned back on) and **Remove sign-in**. The page sends no email: hand each
 code over yourself, as the code or as the link it comes with; each works once, for 7 days. After
-5 failed tries in 15 minutes an email waits before it may try again.
+5 failed tries in 15 minutes an email waits before it may try again, and one network gets 20
+sign-in, sign-up and reset tries in 15 minutes, whatever emails it names; either way the screen
+says how many minutes to wait. At most two passwords are checked at once, so when many people
+sign in together the screen may ask you to try again in a minute.
 
 From a terminal, `job-pipeline users` lists the accounts, `job-pipeline users invite EMAIL`
 makes an invite code, and `job-pipeline users reset EMAIL` a reset code, which is also how the

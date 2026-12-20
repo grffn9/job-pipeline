@@ -70,7 +70,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
   scrypt password hashes, hashed session tokens (the `jp_session` cookie), the owner's one-time
-  invite and reset codes and failed tries; `ui.App.users` turns it on, `Handler._signed_in` sets
+  invite and reset codes and failed tries per email; `UserStore.addresses` (`AddressLimit`, in
+  memory) limits sign-in, sign-up and reset tries per client address, which
+  `Handler._client_address` takes from `CF-Connecting-IP` only with `APP_HOSTNAME` set, else the
+  socket's peer, and `users.HASH_SLOTS` caps scrypt hashes at once (429/503 with Retry-After);
+  `ui.App.users` turns it on, `Handler._signed_in` sets
   `request.user` from the cookie, and only `ui.PUBLIC_GETS`/`PUBLIC_POSTS` answer without one
   (`/signin`, signin.js; everything else 401s or redirects there). `/account` (account.js) changes
   the password and signs out, and for `OWNER_EMAIL` manages the others (`/api/users/*`);
