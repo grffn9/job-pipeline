@@ -262,8 +262,11 @@ How it works:
    `AI rule`.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
-3. **Fills from the packet and profile**: The agent fills contact details, uploads the packet's
-   resume (and cover letter where asked), and enters drafted essay answers.
+3. **Fills from the packet and profile**: The agent fills contact details, current location and
+   company, and the work-authorization answers the profile states (an "authorized to work
+   without the need for sponsorship" question is Yes only when you're authorized and won't need
+   sponsorship, and left when either answer is unstated), uploads the packet's resume (and cover
+   letter where asked), and enters drafted essay answers.
 4. **Hands over for submission**: The agent never submits the application. The visible browser
    remains open for you to verify the answers, complete any remaining fields, and submit.
 

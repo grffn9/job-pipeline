@@ -209,6 +209,8 @@ Apply URL: {url}
 - Email: {person.email}
 - Phone: {person.phone or "Not provided"}
 - Preferred Name: {person.preferred_name or "Not provided"}
+- Location (where they live now): {person.location or "Not provided"}
+- Current Company: {person.current_company or "Not provided"}
 - Links:
 {links_str}
 - Work Authorization (legally authorized to work in the country): {auth_str}
@@ -230,8 +232,12 @@ Apply URL: {url}
 5. NEVER answer any legal, attestation, acknowledgment, consent, or certification questions
    (e.g., certifying truthfulness, agreeing to terms, arbitration, background checks).
 6. For work authorization questions: ONLY select an answer if the applicant profile states
-   it explicitly above. If the question combines authorization and sponsorship into one,
-   or if the profile says "Not stated", leave it blank.
+   it explicitly above, and leave it blank if the profile says "Not stated". A question asking
+   whether the applicant is authorized to work without the need for sponsorship is Yes only
+   when Work Authorization is Yes and Visa Sponsorship is No, otherwise No; leave it blank
+   when either of those says "Not stated". Leave blank any other question that combines two
+   questions into one (such as authorization and sponsorship asked some other way, or
+   relocation with work authorization).
 7. Leave anything else not covered above untouched.
 
 Navigate to the form, fill the appropriate fields, upload the resume (and cover letter where
