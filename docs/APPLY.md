@@ -259,7 +259,10 @@ How it works:
    form questions (skipping the job unless `--force`), and lets `--essays` draft required essay
    answers into `answers.md`. On a `ready` packet whose form the build couldn't read, a rule found
    now stops the fill and is recorded on the job, so `list`, the ui and `export` show
-   `AI rule`.
+   `AI rule`. A new job's form is read during its build in the same browser and on the same
+   profile the fill uses (`JOB_PIPELINE_BROWSER`, and `browser-profile/` or
+   `JOB_PIPELINE_BROWSER_PROFILE`, an account's own with `--account`), so a board you signed in
+   to there stays signed in for the read too.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, current location and
@@ -279,6 +282,11 @@ signed in, and carries on reading or filling the form. Type `q` and Enter to sto
 hands over at most three times per fill. The agent itself never signs in, creates an account or
 solves a check, and still stops before Submit. Opening that browser needs Playwright
 (`uv sync --extra fill`); a run with no terminal (from a pipe or the ui) stops as before.
+The read during a new job's build doesn't hand over itself: when it stops on such a step, the
+build goes on with the form unread (notes.md flags `application form read stopped`), and the fill
+step right after reads the form again first, handing that step to you as above and checking its
+AI rule before it fills. Essays aren't drafted for that build, since its form wasn't read; a
+later build with `--agent-fill` reads it on the same profile, where you're now signed in.
 
 **Agent lockdown & safety constraints**:
 - **Strict MCP configuration**: Runs Claude Code with `--strict-mcp-config` loading only the
