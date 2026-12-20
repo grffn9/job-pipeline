@@ -547,16 +547,21 @@ class Finder:
         return _row("done", f"{found}: ready to scan", source) | {"found": found}
 
     def _save(self, name: str, entry: dict, note: str) -> None:
+        """Add the company to companies.md, then its board to sources.yaml. sources.yaml goes
+        last because a find that sees the board there saves nothing: a save Windows refuses
+        partway leaves the board unsaved, so the next find saves both again."""
         with _SAVING:
             text = _read(self.sources)
             parsed = (yaml.safe_load(text) or {}) if text else {}
             if not isinstance(parsed, dict):
                 raise BoardError(f"{self.sources.name} isn't a list of companies")
-            if name.lower() not in {str(k).lower() for k in parsed}:  # not saved meanwhile
-                write_file(self.sources, _with_entry(text, name, entry, note))
+            saved = name.lower() in {str(k).lower() for k in parsed}  # saved meanwhile
+            updated_sources = None if saved else _with_entry(text, name, entry, note)
             listed = _read(self.companies)
             if (updated := _with_company(listed, name)) != listed:
                 write_file(self.companies, updated)
+            if updated_sources is not None:
+                write_file(self.sources, updated_sources)
 
 
 def _row(state: str, message: str, source: str | None = None) -> dict:

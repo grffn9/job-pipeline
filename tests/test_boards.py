@@ -1,4 +1,6 @@
 import threading
+import time
+from pathlib import Path
 
 import pytest
 
@@ -319,15 +321,57 @@ def test_accounts_finding_at_once_never_lose_or_repeat_an_entry(files):
     sources, companies = files
     find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
     names = [f"Company {n}" for n in range(12)] * 2
-    threads = [threading.Thread(target=find, args=(name,)) for name in names]
+    raised = []
+
+    def pull(name):  # as a Pull runs each company: one that raises is only that one failing
+        try:
+            find(name)
+        except Exception as e:  # noqa: BLE001 - kept to show if an entry goes missing
+            raised.append(e)
+
+    threads = [threading.Thread(target=pull, args=(name,)) for name in names]
     for t in threads:
         t.start()
+    # One deadline for them all, then checked: the finds save one at a time, so on a busy
+    # machine a thread can wait its turn longer than any fixed wait on it, and the files must
+    # not be read while one is still saving (or left saving into the next test).
+    deadline = time.monotonic() + 120
     for t in threads:
-        t.join(10)
+        t.join(max(0, deadline - time.monotonic()))
+    assert not any(t.is_alive() for t in threads), "finds still saving after 2 minutes"
     saved = load_sources(sources)
-    assert sorted(n for n in saved if n.startswith("Company")) == sorted(set(names))
+    assert sorted(n for n in saved if n.startswith("Company")) == sorted(set(names)), raised
+    text = sources.read_text(encoding="utf-8")
+    assert all(text.count(f"\n{name}:\n") == 1 for name in set(names))  # no key twice
     listed = [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
-    assert sorted(n for n in listed if n.startswith("Company")) == sorted(set(names))
+    assert sorted(n for n in listed if n.startswith("Company")) == sorted(set(names)), raised
+
+
+@pytest.mark.parametrize("refused", ["sources.yaml", "companies.md"])
+def test_a_save_windows_refuses_partway_is_completed_by_the_next_find(files, monkeypatch, refused):
+    """Windows can refuse a file past the tries (a virus scan holding it, on a busy machine).
+    The next find, another account's or the next pull, must still save both files once."""
+    sources, companies = files
+    real, refusals, held = boards.os.replace, [], [True]
+
+    def busy(src, dst):
+        if Path(dst).name == refused and held[0]:
+            refusals.append(dst)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(boards.os, "replace", busy)
+    find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
+    assert find("Globex")["state"] == "failed"
+    assert refusals  # refused past the tries
+    held[0] = False  # the file is let go
+    assert find("Globex")["state"] == "done"
+    assert sources.read_text(encoding="utf-8").count("\nGlobex:\n") == 1
+    assert load_sources(sources)["Globex"] == {"source": "fakeboard", "slug": "g"}
+    listed = [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
+    assert listed.count("Globex") == 1
 
 
 def test_a_read_windows_refuses_once_is_tried_again(files, monkeypatch):
