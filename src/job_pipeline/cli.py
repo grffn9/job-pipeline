@@ -1988,15 +1988,13 @@ def _ui_workspace(
     book = CompanyBook(paths.onboarding, survey=store)  # per-account notes, scans, and boards
 
     def base_sources() -> dict:
-        """The server's read-only sources.yaml."""
-        return load_sources(sources) if sources.exists() else {}
+        """The server's sources.yaml, which the pull's Finder appends boards to: read as the
+        Finder reads it, so its save can't replace the file mid-read."""
+        return boards.read_sources(sources)
 
     def own_sources_map() -> dict:
         """Boards learned during this account's own company scans (isolated under profiles/)."""
-        with boards._SAVING:
-            if not own_sources.exists():
-                return {}
-            return boards._retrying(lambda: load_sources(own_sources))
+        return boards.read_sources(own_sources)
 
     def on_file() -> dict:
         """sources.yaml plus this account's own boards (never shared across accounts)."""
