@@ -521,6 +521,28 @@ def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypa
     ]
 
 
+def test_scan_summary_file_lists_the_jobs_left_out_for_their_link(project, scanner):
+    scanner.filtered = {
+        "Acme": [
+            (Job("Acme", "AI Engineer", "https://acme/9"), link_check.UNREADABLE),
+            (Job("Acme", "AI Engineer, Toronto", "https://acme/8"), "no location in US"),
+            (Job("Acme", "Old Role", "https://acme/7"), link_check.CLOSED),
+            (Job("Acme", "Old Role", "https://acme/7"), link_check.CLOSED),  # once
+        ],
+        "Zeta": [(Job("Zeta", "FDE, Defense", "https://zeta/7"), "active clearance required")],
+    }
+    summary = project / "scan.summary.json"
+    for dry in ((), ("--dry-run",)):
+        args = ("scan", "--db", str(project / "pat.db"), "--summary", str(summary), "--rescan")
+        assert run(project, *args, *dry) == 0
+        saved = {c["name"]: c for c in json.loads(summary.read_text(encoding="utf-8"))["companies"]}
+        assert saved["Acme"]["left_out"] == [  # never the location or clearance drops
+            {"title": "AI Engineer", "url": "https://acme/9", "reason": "link couldn't be checked"},
+            {"title": "Old Role", "url": "https://acme/7", "reason": "posting has closed"},
+        ]
+        assert saved["Zeta"]["left_out"] == []
+
+
 def test_scan_summary_counts_matches_it_could_not_save_as_failed(project, monkeypatch):
     survey = survey_picks(project, ("Acme", True), ("Zeta", True))
     real_add = JobDB.add

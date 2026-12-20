@@ -1221,6 +1221,36 @@ def test_the_pull_scans_each_board_saves_its_matches_and_counts_them():
     assert saved == [two, one]
 
 
+def test_the_pull_says_which_jobs_the_scan_left_out_for_their_link():
+    one = [Job("Fidelity", "Financial Analyst", "u1")]
+    gone = [{"title": "Budget Analyst", "url": "https://x/2", "reason": "link leads nowhere"}]
+
+    def scanned(company):
+        return SimpleNamespace(matches=one, error="", link_left_out=lambda: gone)
+
+    result = onboarding.board_scanner(SOURCES, scanned, list)("Fidelity")
+    assert result["left_out"] == gone and result["message"] == "1 job"
+    assert onboarding.outcome(result)["left_out"] == gone  # as a pull and a rescan report it
+
+
+def test_the_jobs_left_out_are_kept_only_as_short_text():
+    long = {"title": "T" * 400, "url": "https://x/" + "a" * 3000, "reason": "link leads nowhere"}
+    kept = onboarding.left_out([
+        long,
+        {"title": "Two\n  lines", "url": "https://x/1", "reason": "link couldn't be checked"},
+        {"title": "No reason", "url": "https://x/2"},
+        {"title": 3, "url": None, "reason": "posting has closed"},
+        "not a job",
+    ])  # fmt: skip
+    assert [len(kept[0]["title"]), len(kept[0]["url"])] == [300, 2000]
+    assert kept[1] == {"title": "Two lines", "url": "https://x/1",
+                       "reason": "link couldn't be checked"}  # fmt: skip
+    assert len(kept) == 2
+    assert len(onboarding.left_out([long] * 500)) == onboarding.LEFT_OUT_LIMIT
+    assert onboarding.left_out("nope") == [] and onboarding.left_out(None) == []
+    assert "left_out" not in onboarding.outcome({"state": "done", "left_out": "nope"})
+
+
 def test_the_pull_skips_a_company_with_no_board_and_says_why():
     scanned, saved = FakeScan({}), []
     pull = onboarding.board_scanner(SOURCES, scanned, saved.append)
