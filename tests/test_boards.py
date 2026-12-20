@@ -1,4 +1,5 @@
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -328,6 +329,30 @@ def test_accounts_finding_at_once_never_lose_or_repeat_an_entry(files):
     assert sorted(n for n in saved if n.startswith("Company")) == sorted(set(names))
     listed = [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
     assert sorted(n for n in listed if n.startswith("Company")) == sorted(set(names))
+
+
+@pytest.mark.parametrize("refused", ["sources.yaml", "companies.md"])
+def test_a_save_windows_refuses_partway_is_completed_by_the_next_find(files, monkeypatch, refused):
+    """Windows can refuse a file past the tries (a virus scan holding it, on a busy machine).
+    The next find, another account's or the next pull, must still save both files once."""
+    sources, companies = files
+    real, refusals = boards.os.replace, []
+
+    def busy(src, dst):
+        if Path(dst).name == refused and len(refusals) < boards.RETRIES:
+            refusals.append(dst)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(boards, "RETRY_WAIT", 0)
+    monkeypatch.setattr(boards.os, "replace", busy)
+    find = finder(files, FakeAgent({"source": "fakeboard", "params": {"slug": "g"}}))
+    assert find("Globex")["state"] == "failed"
+    assert find("Globex")["state"] == "done"
+    assert sources.read_text(encoding="utf-8").count("\nGlobex:\n") == 1
+    assert load_sources(sources)["Globex"] == {"source": "fakeboard", "slug": "g"}
+    listed = [c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))]
+    assert listed.count("Globex") == 1
 
 
 def test_a_read_windows_refuses_once_is_tried_again(files, monkeypatch):
