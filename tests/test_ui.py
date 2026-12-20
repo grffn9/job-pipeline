@@ -5142,6 +5142,19 @@ def test_ui_refuses_a_bad_run_limit(served, monkeypatch, capsys, var, value):
     assert var in capsys.readouterr().out and served.servers == []
 
 
+@pytest.mark.parametrize("value", ["\u00b2", "\u0663", "1\u00b2"])  # superscript 2, Arabic-Indic 3
+def test_ui_refuses_a_run_limit_in_non_ascii_digits_like_a_word(served, monkeypatch, capsys, value):
+    monkeypatch.setenv("JOB_PIPELINE_MAX_RUNS", "two")
+    assert cli.main(["ui", "--no-browser"]) == 2
+    word = capsys.readouterr().out
+    monkeypatch.setenv("JOB_PIPELINE_MAX_RUNS", value)
+    assert cli.main(["ui", "--no-browser"]) == 2
+    out = capsys.readouterr().out
+    assert "JOB_PIPELINE_MAX_RUNS" in out and "invalid literal" not in out
+    assert out == word.replace(repr("two"), repr(value))
+    assert served.servers == []
+
+
 def test_ui_gives_an_account_its_own_daily_cap(served, monkeypatch, capsys):
     monkeypatch.setenv("JOB_PIPELINE_DAILY_APPLY_LIMIT", "10,Friend@Example.com=3")
     assert cli.main(["ui", "--no-browser"]) == 0

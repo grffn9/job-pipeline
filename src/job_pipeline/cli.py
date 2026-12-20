@@ -1810,7 +1810,7 @@ def _env_count(name: str) -> int | None:
     value = (os.environ.get(name) or "").strip()
     if not value:
         return None
-    if not value.isdigit() or int(value) < 1:
+    if not (value.isascii() and value.isdigit()) or int(value) < 1:
         raise ValueError(f"{name} must be a whole number of at least 1, not {value!r}")
     return int(value)
 
