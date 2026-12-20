@@ -64,7 +64,7 @@ def site(tmp_path):
     server.server_close()
 
 
-def call(site, method, path, body=None, cookie=None, token=True, host=None):
+def call(site, method, path, body=None, cookie=None, token=True, host=None, headers=None):
     """(status, headers, body as JSON when it is JSON, else text)."""
     conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=20)
     sent = {"Host": host or site.host}
@@ -76,6 +76,7 @@ def call(site, method, path, body=None, cookie=None, token=True, host=None):
         sent["X-Job-Pipeline-Token"] = site.app.token
     if cookie:
         sent["Cookie"] = f"{users.COOKIE}={cookie}"
+    sent.update(headers or {})
     conn.request(method, path, body=data, headers=sent)
     resp = conn.getresponse()
     text = resp.read().decode("utf-8")
@@ -246,6 +247,93 @@ def test_the_cookie_is_secure_on_the_public_hostname(tmp_path):
         body = {"email": OWNER, "name": "Owner", "password": PASSWORD}
         status, headers, _ = call(site, "POST", "/api/auth/signup", body)
         assert status == 201 and "Secure" in headers["set-cookie"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class Clock:
+    def __init__(self, now: float = 1_800_000_000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def guess(site, n: int, address: str | None = None):
+    """A sign-in try for made-up email n, from address (sent as CF-Connecting-IP)."""
+    body = {"email": f"guess{n}@example.com", "password": "wrong password!"}
+    sent = {ui.CLIENT_IP_HEADER: address} if address else None
+    return call(site, "POST", "/api/auth/signin", body, headers=sent)
+
+
+def test_one_client_gets_a_few_tries_across_emails_and_actions_then_waits(site):
+    clock = Clock()
+    site.store.addresses = users.AddressLimit(tries=3, window=600, now=clock)
+    assert guess(site, 1)[0] == 400
+    body = {"email": "pat@example.com", "name": "Pat", "password": PASSWORD, "code": "made-up"}
+    assert call(site, "POST", "/api/auth/signup", body)[0] == 400
+    body = {"email": "pat@example.com", "password": PASSWORD, "code": "made-up"}
+    assert call(site, "POST", "/api/auth/reset", body)[0] == 400
+    status, headers, data = guess(site, 2)
+    assert status == 429 and headers["retry-after"] == "600"
+    assert data["error"] == (
+        "Too many sign-in tries from your network: wait 10 minutes and try again."
+    )
+    assert "set-cookie" not in headers
+    # a made-up CF-Connecting-IP doesn't make a direct client someone else
+    assert guess(site, 3, address="198.51.100.7")[0] == 429
+    clock.now += 600
+    assert guess(site, 4)[0] == 400
+
+
+def test_too_many_tries_for_one_email_get_the_same_kind_of_answer(site):
+    sign_up_owner(site)
+    for _ in range(users.MAX_FAILURES):
+        body = {"email": OWNER, "password": "wrong password!"}
+        assert call(site, "POST", "/api/auth/signin", body)[0] == 400
+    status, headers, data = call(
+        site, "POST", "/api/auth/signin", {"email": OWNER, "password": PASSWORD}
+    )
+    assert status == 429 and "for this email: wait 15 minutes" in data["error"]
+    assert 0 < int(headers["retry-after"]) <= users.FAILURE_WINDOW
+
+
+def test_a_busy_server_says_to_try_again_soon(site, monkeypatch):
+    slot = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(users, "_HASHES", slot)
+    monkeypatch.setattr(users, "HASH_WAIT", 0.05)
+    slot.acquire()
+    try:
+        status, headers, data = guess(site, 1)
+    finally:
+        slot.release()
+    assert status == 503 and headers["retry-after"] == "60" and "busy" in data["error"]
+
+
+def test_behind_the_tunnel_each_client_counts_by_the_address_cloudflare_gives(tmp_path):
+    clock = Clock()
+    store = UserStore(tmp_path / "users.db", owner=OWNER, now=clock)
+    store.addresses = users.AddressLimit(tries=2, window=600, now=clock)
+    app = ui.App(
+        workspace_for=lambda user: workspace(tmp_path),
+        suggest=lambda *a: [],
+        users=store,
+        hostname="jobs.example.com",
+    )
+    server, port = start(app)
+    try:
+        site = SimpleNamespace(app=app, port=port, host="jobs.example.com")
+        for n in range(2):
+            assert guess(site, n, address="203.0.113.5")[0] == 400
+        assert guess(site, 2, address="203.0.113.5")[0] == 429
+        assert guess(site, 3, address="2001:db8::5")[0] == 400  # another client
+        assert guess(site, 4, address="2001:db8::6")[0] == 400  # the same /64
+        assert guess(site, 5, address="2001:db8::7")[0] == 429
+        # no usable header: the tunnel's own address, shared by every such request
+        assert guess(site, 6)[0] == 400
+        assert guess(site, 7, address="not an address")[0] == 400
+        assert guess(site, 8)[0] == 429
     finally:
         server.shutdown()
         server.server_close()

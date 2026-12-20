@@ -10,6 +10,7 @@ sign-in (App.users, AUTH_PROVIDER=app), the account whose session cookie it carr
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -1762,6 +1763,9 @@ PAGES = {SIGN_IN_PAGE: "signin.html", ACCOUNT_PAGE: "account.html"}
 # What a signed-out visitor may reach: the sign-in page and what it loads, and its actions.
 PUBLIC_GETS = frozenset({SIGN_IN_PAGE, "/signin.js", "/app.css", "/api/auth/options"})
 PUBLIC_POSTS = frozenset({"/api/auth/signin", "/api/auth/signup", "/api/auth/reset"})
+# Behind the Cloudflare tunnel (APP_HOSTNAME set), the address Cloudflare saw the client at;
+# trusted only there, since anyone may send it to a server reached directly.
+CLIENT_IP_HEADER = "CF-Connecting-IP"
 SIGN_IN_FIRST = "You're signed out: sign in again."
 NO_SIGN_IN = "this server signs in with Cloudflare Access, not accounts of its own"
 OWNER_ONLY = "Only the server's owner manages accounts."
@@ -2150,6 +2154,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": redact.paths(str(e))}, e.status)
         except AISetupRequired as e:  # every web AI action: 409 {"error", "code"}, nothing asked
             self._json({**e.body(), "error": redact.paths(str(e))}, HTTPStatus(e.status))
+        except app_users.TryLater as e:  # too many tries, or every hashing slot taken
+            self._retry_after = e.seconds
+            busy = isinstance(e, app_users.ServerBusy)
+            status = HTTPStatus.SERVICE_UNAVAILABLE if busy else HTTPStatus.TOO_MANY_REQUESTS
+            self._json({"error": redact.paths(str(e))}, status)
         except app_users.SignInError as e:
             self._json({"error": redact.paths(str(e))}, HTTPStatus.BAD_REQUEST)
         except accounts.AccountError as e:
@@ -2261,6 +2270,18 @@ class Handler(BaseHTTPRequestHandler):
             "owner": self._is_owner(),
         }
 
+    def _client_address(self) -> str:
+        """The address a sign-in try counts against: behind the Cloudflare tunnel
+        (APP_HOSTNAME set) the client's address that Cloudflare puts in CF-Connecting-IP, and
+        otherwise the socket's peer, so a made-up header can't dodge the limit."""
+        if self.app.hostname:
+            given = (self.headers.get(CLIENT_IP_HEADER) or "").strip()
+            try:
+                return str(ipaddress.ip_address(given))
+            except ValueError:
+                pass  # no address Cloudflare gave: the tunnel's own, like every such request
+        return self.client_address[0]
+
     def _start_session(self, email: str, password: str) -> dict:
         store = self._store()
         token = store.sign_in(email, password)
@@ -2270,6 +2291,8 @@ class Handler(BaseHTTPRequestHandler):
     def _auth_post(self, path: str, body) -> bool:
         """The sign-in page's and Account page's actions; False for any other path."""
         text = _texts(body)
+        if path in PUBLIC_POSTS:  # each costs a password hash: limited per client address
+            self._store().addresses.attempt(self._client_address())
         if path == "/api/auth/signin":
             self._json(self._start_session(text("email"), text("password")))
         elif path == "/api/auth/signup":
@@ -4242,6 +4265,10 @@ class Handler(BaseHTTPRequestHandler):
         if cookie:
             self.send_header("Set-Cookie", cookie)
             del self._set_cookie
+        retry = getattr(self, "_retry_after", None)
+        if retry:
+            self.send_header("Retry-After", str(retry))
+            del self._retry_after
         self.end_headers()
 
 
