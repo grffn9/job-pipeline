@@ -1,6 +1,8 @@
 """The page's own sign-in (auth.users): accounts with passwords, sessions, invite and reset
 codes, and who may manage the others. Every store lives in tmp_path."""
 
+import threading
+
 import pytest
 
 from job_pipeline.auth import users
@@ -109,8 +111,9 @@ def test_too_many_failed_sign_ins_wait_a_while(store, clock):
     for _ in range(users.MAX_FAILURES):
         with pytest.raises(SignInError):
             store.sign_in(OWNER, "wrong password!")
-    with pytest.raises(SignInError, match="Too many"):
+    with pytest.raises(users.TooManyTries, match="Too many") as refused:
         store.sign_in(OWNER, PASSWORD)  # even the right one, for now
+    assert refused.value.seconds == users.FAILURE_WINDOW
     clock.now += users.FAILURE_WINDOW + 1
     assert store.session(store.sign_in(OWNER, PASSWORD))
 
@@ -238,3 +241,112 @@ def test_owner_setup_code_only_while_the_owner_has_no_account(store):
     assert code
     store.sign_up(OWNER, "Owner", PASSWORD, code=code)
     assert store.owner_setup_code() is None
+
+
+# --- tries per client address, and how many hashes run at once ---
+
+
+def test_one_address_gets_a_few_tries_whatever_emails_it_names(clock):
+    limit = users.AddressLimit(tries=3, window=600, now=clock)
+    for _ in range(3):
+        limit.attempt("203.0.113.5")
+        clock.now += 1
+    with pytest.raises(users.TooManyTries, match="wait 10 minutes") as refused:
+        limit.attempt("203.0.113.5")
+    assert refused.value.seconds == 600 - 3
+    limit.attempt("198.51.100.7")  # another client has its own tries
+    clock.now += 600 - 3 - 1
+    with pytest.raises(users.TooManyTries, match="wait 1 minute and"):
+        limit.attempt(" 203.0.113.5 ")  # refused tries counted nothing: the first expires next
+    clock.now += 1
+    limit.attempt("203.0.113.5")
+    with pytest.raises(users.TooManyTries):
+        limit.attempt("203.0.113.5")  # the second and third still count
+
+
+def test_an_ipv6_client_counts_by_its_64_and_a_mapped_ipv4_as_itself(clock):
+    limit = users.AddressLimit(tries=2, now=clock)
+    limit.attempt("2001:db8:1:2::1")
+    limit.attempt("2001:db8:1:2:ffff::9")  # the same home network
+    with pytest.raises(users.TooManyTries):
+        limit.attempt("2001:db8:1:2::77")
+    limit.attempt("2001:db8:1:3::1")  # the next /64 is someone else
+    limit.attempt("::ffff:203.0.113.5")
+    limit.attempt("203.0.113.5")
+    with pytest.raises(users.TooManyTries):
+        limit.attempt("203.0.113.5")
+    assert users.address_key("not an address") == "not an address"
+    assert users.address_key("") == "unknown"
+
+
+def test_the_limit_remembers_at_most_so_many_addresses(clock):
+    limit = users.AddressLimit(tries=1, window=600, now=clock, most=2)
+    limit.attempt("192.0.2.1")
+    clock.now += 700
+    limit.attempt("192.0.2.2")
+    limit.attempt("192.0.2.3")  # makes room by forgetting the expired 192.0.2.1
+    assert set(limit._seen) == {"192.0.2.2", "192.0.2.3"}
+    limit.attempt("192.0.2.4")  # all recent: the longest-known goes
+    assert set(limit._seen) == {"192.0.2.3", "192.0.2.4"}
+
+
+def test_each_store_counts_addresses_on_its_own_clock(store, clock):
+    for _ in range(users.MAX_ADDRESS_TRIES):
+        store.addresses.attempt("203.0.113.5")
+    with pytest.raises(users.TooManyTries, match="from your network"):
+        store.addresses.attempt("203.0.113.5")
+    clock.now += users.ADDRESS_WINDOW
+    store.addresses.attempt("203.0.113.5")
+
+
+@pytest.fixture
+def one_slot(monkeypatch):
+    """Hashing with one slot that waits a moment; the test may hold it."""
+    slot = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(users, "_HASHES", slot)
+    monkeypatch.setattr(users, "HASH_WAIT", 0.05)
+    return slot
+
+
+def test_a_hash_waits_for_a_free_slot_then_says_the_server_is_busy(store, one_slot):
+    store.sign_up(OWNER, "Owner", PASSWORD, owner_without_code=True)
+    stored = users.hash_password(PASSWORD)  # a free slot: it hashes and gives it back
+    one_slot.acquire()  # another request is hashing
+    try:
+        with pytest.raises(users.ServerBusy, match="busy") as busy:
+            users.hash_password(PASSWORD)
+        assert busy.value.seconds == 60
+        with pytest.raises(users.ServerBusy):
+            users.check_password(PASSWORD, stored)  # not a wrong password
+        with pytest.raises(users.ServerBusy):
+            store.sign_in(OWNER, PASSWORD)
+    finally:
+        one_slot.release()
+    assert users.check_password(PASSWORD, stored)
+    for _ in range(users.MAX_FAILURES - 1):  # the busy try didn't count as a failure
+        with pytest.raises(SignInError, match="don't match"):
+            store.sign_in(OWNER, "wrong password!")
+    assert store.sign_in(OWNER, PASSWORD)
+
+
+def test_at_most_hash_slots_hashes_run_at_once(monkeypatch):
+    running, most, lock = [0], [0], threading.Lock()
+    real = users.hashlib.scrypt
+
+    def counting(*args, **kwargs):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        try:
+            return real(*args, **kwargs)
+        finally:
+            with lock:
+                running[0] -= 1
+
+    monkeypatch.setattr(users.hashlib, "scrypt", counting)
+    threads = [threading.Thread(target=users.hash_password, args=(PASSWORD,)) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert 1 <= most[0] <= users.HASH_SLOTS

@@ -11,6 +11,12 @@ one SQLite file, `users.db` in the profiles folder, holding only what signing in
   password), one of each per email, made by the owner and good for CODE_SECONDS;
 - failures: failed sign-ins per email, so a guesser waits after MAX_FAILURES.
 
+Two limits live in this process's memory instead (`AddressLimit`, `HASH_SLOTS`): each client
+address gets MAX_ADDRESS_TRIES sign-in, sign-up and reset tries per ADDRESS_WINDOW, whatever
+emails it tries, and at most HASH_SLOTS scrypt hashes run at once across all requests, so a
+flood can't use up the server's memory. A restart forgets the first, which only gives a guesser
+one more window.
+
 Nothing secret is stored in the clear: a stolen file gives no session, code or password.
 Making an account needs an invite code for that email; the owner
 (OWNER_EMAIL) makes their own account with the setup code the server prints at start, or,
@@ -23,12 +29,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
+import math
 import os
 import re
 import secrets
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +48,11 @@ SESSION_SECONDS = 30 * 24 * 3600  # a browser stays signed in for 30 days
 CODE_SECONDS = 7 * 24 * 3600  # an invite or reset code works for a week
 MAX_FAILURES = 5  # failed sign-ins per email ...
 FAILURE_WINDOW = 15 * 60  # ... in this many seconds, then it waits out the rest of them
+MAX_ADDRESS_TRIES = 20  # sign-in, sign-up and reset tries per client address ...
+ADDRESS_WINDOW = 15 * 60  # ... in this many seconds, whatever emails they name
+MAX_ADDRESSES = 10_000  # client addresses remembered at once (the oldest go first)
+HASH_SLOTS = 2  # scrypt hashes running at once across every request ...
+HASH_WAIT = 10.0  # ... and how long one waits for a slot before the server says it's busy
 MIN_PASSWORD, MAX_PASSWORD = 10, 200
 MAX_NAME = 100
 MAX_EMAIL = 254
@@ -88,34 +102,126 @@ class SignInError(ValueError):
     """What the person typed can't sign in or make an account; its text is for them to read."""
 
 
+class TryLater(SignInError):
+    """Refused for now, whatever was typed: seconds is how long until a try may go ahead."""
+
+    def __init__(self, message: str, seconds: float):
+        super().__init__(message)
+        self.seconds = max(1, math.ceil(seconds))
+
+
+class TooManyTries(TryLater):
+    """Too many tries for one email or from one client address."""
+
+
+class ServerBusy(TryLater):
+    """Every password-hashing slot stayed taken for HASH_WAIT seconds."""
+
+
+def _wait(seconds: float) -> str:
+    minutes = max(1, math.ceil(seconds / 60))
+    return f"wait {minutes} minute{'s' if minutes != 1 else ''} and try again."
+
+
+# At most HASH_SLOTS scrypt hashes at once (16 MB each), however many requests ask.
+_HASHES = threading.BoundedSemaphore(HASH_SLOTS)
+
+
+def _scrypt(password: str, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
+    """hashlib.scrypt in one of the HASH_SLOTS; ServerBusy when none frees up in HASH_WAIT."""
+    if not _HASHES.acquire(timeout=HASH_WAIT):
+        raise ServerBusy(f"The server is busy signing other people in: {_wait(60)}", 60)
+    try:
+        return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=dklen)
+    finally:
+        _HASHES.release()
+
+
 def hash_password(password: str) -> str:
     """The password's salted scrypt hash, with its cost, as one string to store."""
     salt = os.urandom(16)
-    digest = hashlib.scrypt(
-        password.encode("utf-8"), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=32
-    )
+    digest = _scrypt(password, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P, 32)
     parts = ("scrypt", str(SCRYPT_N), str(SCRYPT_R), str(SCRYPT_P), _b64(salt), _b64(digest))
     return "$".join(parts)
 
 
 def check_password(password: str, stored: str) -> bool:
-    """Whether password is the one stored was made from (False for anything unreadable)."""
+    """Whether password is the one stored was made from (False for anything unreadable).
+    ServerBusy when no hashing slot frees up."""
     try:
         kind, n, r, p, salt, digest = stored.split("$")
-        if kind != "scrypt":
-            return False
-        want = base64.urlsafe_b64decode(digest)
-        got = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=base64.urlsafe_b64decode(salt),
-            n=int(n),
-            r=int(r),
-            p=int(p),
-            dklen=len(want),
+        want, salt_bytes, cost = (
+            base64.urlsafe_b64decode(digest),
+            base64.urlsafe_b64decode(salt),
+            (int(n), int(r), int(p)),
         )
     except (ValueError, TypeError):
         return False
+    if kind != "scrypt":
+        return False
+    try:
+        got = _scrypt(password, salt_bytes, *cost, len(want))
+    except ServerBusy:
+        raise
+    except (ValueError, TypeError):  # a cost scrypt refuses
+        return False
     return hmac.compare_digest(got, want)
+
+
+def address_key(address: str) -> str:
+    """The client a sign-in try counts against: its IPv4 address, or its IPv6 /64 (one home or
+    phone often has a whole /64), or the text itself when it isn't an address."""
+    text = (address or "").strip()
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return text[:64] or "unknown"
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network((int(ip) >> 64 << 64, 64)))
+    return str(ip)
+
+
+class AddressLimit:
+    """Sign-in, sign-up and reset tries per client address (address_key), in this process's
+    memory: MAX_ADDRESS_TRIES in any ADDRESS_WINDOW, counting every try, right or wrong, since
+    each costs a password hash; a refused try doesn't count. At most MAX_ADDRESSES are kept."""
+
+    def __init__(
+        self,
+        tries: int = MAX_ADDRESS_TRIES,
+        window: float = ADDRESS_WINDOW,
+        now: Callable[[], float] = time.time,
+        most: int = MAX_ADDRESSES,
+    ):
+        self.tries, self.window, self.now, self.most = tries, window, now, most
+        self._seen: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def attempt(self, address: str) -> None:
+        """Count a try from address; TooManyTries, counting nothing, when it has had its
+        MAX_ADDRESS_TRIES in the last window."""
+        key = address_key(address)
+        with self._lock:
+            now = self.now()
+            times = self._seen.get(key)
+            wait = times[0] + self.window - now if times and len(times) == self.tries else 0
+            if wait > 0:
+                raise TooManyTries(f"Too many sign-in tries from your network: {_wait(wait)}", wait)
+            if times is None:
+                self._make_room(now)
+                times = self._seen[key] = deque(maxlen=self.tries)
+            times.append(now)
+
+    def _make_room(self, now: float) -> None:
+        if len(self._seen) < self.most:
+            return
+        since = now - self.window
+        for key in [k for k, t in self._seen.items() if t[-1] <= since]:
+            del self._seen[key]
+        while len(self._seen) >= self.most:  # all recent: forget the longest-known
+            del self._seen[next(iter(self._seen))]
 
 
 def _b64(data: bytes) -> str:
@@ -190,6 +296,9 @@ class UserStore:
         self.now = now
         self._lock = threading.Lock()
         self._dummy = hash_password(secrets.token_urlsafe(16))  # an unknown email's check
+        # tries per client address, which the server counts before each sign-in, sign-up
+        # and reset (in memory: see the module's notes)
+        self.addresses = AddressLimit(now=now)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         new = not self.path.exists()
         with self._db() as db:
@@ -228,11 +337,7 @@ class UserStore:
         ).fetchall()
         if len(rows) >= MAX_FAILURES:
             wait = rows[-MAX_FAILURES]["at"] + FAILURE_WINDOW - self.now()
-            minutes = max(1, round(wait / 60))
-            raise SignInError(
-                f"Too many tries for this email: wait {minutes} minute"
-                f"{'s' if minutes != 1 else ''} and try again."
-            )
+            raise TooManyTries(f"Too many tries for this email: {_wait(wait)}", wait)
 
     def _fail(self, email: str, message: str):
         """Record a failed try for email, then refuse it with message."""
