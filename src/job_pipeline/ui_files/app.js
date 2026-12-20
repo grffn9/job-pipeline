@@ -253,7 +253,7 @@ function statusOptions() {
 // inside it, where it can be read and dismissed; closing the dialog puts it back on the page.
 const DIALOGS = [
   "#add-job-dialog", "#discover-dialog", "#questions-dialog", "#review-dialog", "#removed-dialog",
-  "#links-dialog",
+  "#links-dialog", "#left-out-dialog",
 ];
 
 function showError(message) {
@@ -3063,8 +3063,12 @@ function renderScanSummary() {
   box.hidden = !summary;
   if (!summary) return;
   const problems = (summary.companies || []).filter((c) => c.state !== "done");
+  const leftOut = (summary.companies || []).reduce((n, c) => n + (Array.isArray(c.left_out) ? c.left_out.length : 0), 0);
   box.replaceChildren(
     el("p", { text: `Last scan: ${scanCounts(summary)}.` }),
+    leftOut
+      ? el("p", { text: `${plural(leftOut, "job was", "jobs were")} left out for their link: see which under each company's status.` })
+      : null,
     problems.length
       ? el("ul", {}, problems.map((c) => el("li", { class: c.state, text: `${c.name}: ${c.message}` })))
       : null,
@@ -3231,12 +3235,17 @@ async function startDiscover(event) {
   }
 }
 
-function addJobDialog() {
+// prefill: {company, title, url} to start from, as a job a scan left out gives them (set as
+// the boxes' values, never as markup; a link only when it is a web link, as the box takes).
+function addJobDialog(prefill = {}) {
   const dialog = $("#add-job-dialog");
   $("#add-job-error").hidden = true;
   $("#add-job-form").reset();
+  $("#add-company").value = prefill.company || "";
+  $("#add-title").value = prefill.title || "";
+  $("#add-url").value = WEB_LINK.test(prefill.url || "") ? prefill.url : "";
   openDialog(dialog);
-  $("#add-company").focus();
+  (prefill.company ? $("#add-learned-via") : $("#add-company")).focus();
 }
 
 function closeAddJobDialog() {
@@ -4021,6 +4030,7 @@ function companyRow(c) {
       { class: "company-status" },
       el("span", { class: `badge ${look}`, text: label }),
       detail ? el("span", { class: "muted small", text: ` ${detail}` }) : null,
+      leftOutLine(c),
     ),
     el("td", { class: "num", title: c.jobs ? `${c.new_jobs} new` : undefined, text: String(c.jobs) }),
     el("td", { text: c.type || "" }),
@@ -4028,6 +4038,86 @@ function companyRow(c) {
     el("td", { class: "c-notes" }, notes),
     el("td", { class: "actions" }, buttons),
   );
+}
+
+// --- the jobs a company's last scan left out for their link (the server's left_out) ---
+
+// Each reason with the jobs left out for it, in the order the scan found them: [[reason, jobs]].
+function leftOutGroups(jobs) {
+  const groups = new Map();
+  for (const j of jobs) {
+    if (!groups.has(j.reason)) groups.set(j.reason, []);
+    groups.get(j.reason).push(j);
+  }
+  return [...groups];
+}
+
+// The row's line under its status: how many jobs were left out, by reason, and a button that
+// lists them. Nothing when the last scan left none out.
+function leftOutLine(c) {
+  const jobs = Array.isArray(c.left_out) ? c.left_out : [];
+  if (!jobs.length) return null;
+  const reasons = leftOutGroups(jobs).map(([reason, list]) => `${reason} (${list.length})`);
+  return el(
+    "div",
+    { class: "left-out small" },
+    el("button", {
+      type: "button",
+      class: "link left-out-open",
+      title: "See each one, and add any you want anyway",
+      text: `${plural(jobs.length, "job")} left out for their link`,
+      onclick: () => openLeftOut(c),
+    }),
+    el("span", { class: "muted", text: reasons.join(", ") }),
+  );
+}
+
+// Why a reason's jobs may still be worth a look, where the reason says so.
+const LEFT_OUT_NOTES = {
+  "link couldn't be checked":
+    "Their pages couldn't be read (some sites turn scans away), so these jobs may still be open: open a link to see for yourself.",
+};
+
+function leftOutItem(c, j) {
+  const url = String(j.url || "");
+  const title = j.title || "Untitled job";
+  return el(
+    "li",
+    {},
+    el(
+      "span",
+      { class: "removed-name" },
+      WEB_LINK.test(url)
+        ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: title })
+        : el("span", { text: title }),
+      url ? el("span", { class: "muted small left-out-url", text: url }) : null,
+      el("span", { class: "muted small", text: j.reason }),
+    ),
+    el("button", {
+      type: "button",
+      class: "restore add-left-out",
+      title: "Open Add job with this job filled in",
+      "aria-label": `Add ${title} anyway`,
+      text: "Add anyway",
+      onclick: () => {
+        closeDialog($("#left-out-dialog"));
+        addJobDialog({ company: c.name, title: j.title, url });
+      },
+    }),
+  );
+}
+
+function openLeftOut(c) {
+  const jobs = Array.isArray(c.left_out) ? c.left_out : [];
+  $("#left-out-title").textContent = `Jobs left out at ${c.name}`;
+  $("#left-out-groups").replaceChildren(
+    ...leftOutGroups(jobs).flatMap(([reason, list]) => [
+      el("h3", { text: `${reason[0].toUpperCase()}${reason.slice(1)} (${list.length})` }),
+      LEFT_OUT_NOTES[reason] ? el("p", { class: "muted small", text: LEFT_OUT_NOTES[reason] }) : null,
+      el("ul", { class: "removed-list" }, list.map((j) => leftOutItem(c, j))),
+    ]),
+  );
+  openDialog($("#left-out-dialog"));
 }
 
 // Send one change and show the list the server answers with; reload the jobs it may have
@@ -4660,7 +4750,7 @@ function wire() {
       renderCompanies();
     }, 120);
   });
-  $("#add-job").addEventListener("click", addJobDialog);
+  $("#add-job").addEventListener("click", () => addJobDialog());
   $("#add-job-cancel").addEventListener("click", closeAddJobDialog);
   $("#questions-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -4725,6 +4815,7 @@ function wire() {
   $("#check-links").addEventListener("click", () => openLinks());
   $("#links-start").addEventListener("click", () => startLinks());
   $("#links-close").addEventListener("click", closeLinks);
+  $("#left-out-close").addEventListener("click", () => closeDialog($("#left-out-dialog")));
   $("#links-dialog").addEventListener("close", () => clearTimeout(linksTimer));
   $("#toast-action").addEventListener("click", pressToast);
   $("#order-reset").addEventListener("click", resetOrder);

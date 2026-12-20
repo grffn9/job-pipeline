@@ -51,6 +51,22 @@ class Result:
     # Postings left out, with the reason: the prefs filters (location or active clearance) or a
     # link that doesn't open the posting (link_check).
     filtered: list[tuple[Job, str]] = field(default_factory=list)
+    # Links of filtered postings whose job is saved all the same, through another posting of
+    # its group that took its place (_promote): the job itself wasn't left out.
+    replaced: set[str] = field(default_factory=set)
+
+    def link_left_out(self) -> list[dict]:
+        """The jobs left out for their link (link_check.REASONS, never location or clearance),
+        each {"title", "url", "reason"} once, in the order found, for the scan's summary and
+        the Companies tab. A posting whose job another posting stood in for isn't one."""
+        out: list[dict] = []
+        seen: set[str] = set()
+        for job, reason in self.filtered:
+            if reason not in link_check.REASONS or job.url in self.replaced or job.url in seen:
+                continue
+            seen.add(job.url)
+            out.append({"title": job.title, "url": job.url, "reason": reason})
+        return out
 
 
 def _judge(job: Job, prefs: Prefs) -> location.Verdict:
@@ -356,6 +372,7 @@ def _promote(
     its group (fresh copies of the postings as merged) the row, once its own link is checked,
     filled the same way and judged on its own clearance. The rest become the new row's variants.
     None when no member will do."""
+    first = len(res.filtered)
     res.filtered.append((rep, why))
     others = [m for m in members if m.url != rep.url]
     for alt in _best_first(others, prefs):
@@ -379,6 +396,7 @@ def _promote(
                 if m.location not in alt.extra_locations:
                     alt.extra_locations.append(m.location)
             _fold(alt, m)
+        res.replaced.update(j.url for j, _ in res.filtered[first:])
         return alt
     return None
 

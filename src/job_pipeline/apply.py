@@ -886,6 +886,11 @@ class Options:
     essays_only: bool = False  # draft just those, for the documents the last build checked
     rebuild: bool = False
     agent_fill: bool = False
+    # The browser --agent-fill's form read runs in, the fill step's own: JOB_PIPELINE_BROWSER's
+    # channel (None: Playwright's default) and the profile its sign-ins are kept in
+    # (fill.profile_dir: the project's, or an account's own). None: a throwaway profile.
+    browser_channel: str | None = None
+    browser_profile: Path | None = None
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
     # What the build is doing, for the page that started it, which can also answer the
     # agent's questions (progress.FileProgress); None: a terminal run, which reports nothing.
@@ -1802,7 +1807,11 @@ class _Job:
                     url,
                     self.opts.agent,
                     log_dir=read_log,
+                    browser_channel=self.opts.browser_channel,
+                    user_data_dir=self.opts.browser_profile,
                 )
+                # Not handed over here: the form stays unread, so the fill step after the build
+                # reads it again, and that read hands a blocker to the person in a terminal.
                 if blocker:
                     self.flags.append(f"application form read stopped: {blocker}")
                 elif fields:

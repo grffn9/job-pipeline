@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from job_pipeline import match, onboarding
+from job_pipeline import file_retry, match, onboarding
 from job_pipeline.models import Job
 from job_pipeline.onboarding import Onboarding, OnboardingError, SurveyError
 from job_pipeline.prefs import RANK_KEYS, Prefs
@@ -306,6 +306,47 @@ def test_an_answer_saved_while_another_reader_has_the_answers_open_is_kept(tmp_p
     saving.join(10)
     assert errors == []
     assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
+
+
+def test_a_save_windows_refuses_to_rename_over_answers_json_is_tried_again(tmp_path, monkeypatch):
+    # On Windows the rename of the staged .answers.json.<tmp> over answers.json is refused
+    # (WinError 5, a PermissionError) while the server or a virus scan has answers.json open.
+    # The save tries again briefly instead of failing, on every platform.
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    refused, real = [], onboarding.os.replace
+
+    def busy_once(src, dst, *args, **kwargs):
+        if Path(dst) == store.path and not refused:
+            refused.append(Path(src).name)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onboarding.os, "replace", busy_once)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    store.answer("fields", ["Healthcare"])
+    assert refused and refused[0].startswith(".answers.json.")
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Healthcare"]
+    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []  # no staged file left
+
+
+def test_a_save_still_refused_after_the_wait_fails_and_keeps_the_old_answers(tmp_path, monkeypatch):
+    store = Onboarding(tmp_path)
+    store.answer("fields", ["Finance & Banking"])
+    real = onboarding.os.replace
+
+    def busy(src, dst, *args, **kwargs):
+        if Path(dst) == store.path:
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(onboarding.os, "replace", busy)
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    with pytest.raises(PermissionError):
+        store.answer("fields", ["Healthcare"])
+    assert Onboarding(tmp_path).view()["answers"]["fields"] == ["Finance & Banking"]
+    assert [p.name for p in tmp_path.glob(".answers.json.*")] == []
 
 
 def test_a_read_windows_refuses_while_the_answers_are_replaced_is_tried_again(
@@ -1219,6 +1260,36 @@ def test_the_pull_scans_each_board_saves_its_matches_and_counts_them():
     assert (fidelity.name, fidelity.source, fidelity.params) == ("Fidelity", "workday",
                                                                   {"tenant": "fmr"})  # fmt: skip
     assert saved == [two, one]
+
+
+def test_the_pull_says_which_jobs_the_scan_left_out_for_their_link():
+    one = [Job("Fidelity", "Financial Analyst", "u1")]
+    gone = [{"title": "Budget Analyst", "url": "https://x/2", "reason": "link leads nowhere"}]
+
+    def scanned(company):
+        return SimpleNamespace(matches=one, error="", link_left_out=lambda: gone)
+
+    result = onboarding.board_scanner(SOURCES, scanned, list)("Fidelity")
+    assert result["left_out"] == gone and result["message"] == "1 job"
+    assert onboarding.outcome(result)["left_out"] == gone  # as a pull and a rescan report it
+
+
+def test_the_jobs_left_out_are_kept_only_as_short_text():
+    long = {"title": "T" * 400, "url": "https://x/" + "a" * 3000, "reason": "link leads nowhere"}
+    kept = onboarding.left_out([
+        long,
+        {"title": "Two\n  lines", "url": "https://x/1", "reason": "link couldn't be checked"},
+        {"title": "No reason", "url": "https://x/2"},
+        {"title": 3, "url": None, "reason": "posting has closed"},
+        "not a job",
+    ])  # fmt: skip
+    assert [len(kept[0]["title"]), len(kept[0]["url"])] == [300, 2000]
+    assert kept[1] == {"title": "Two lines", "url": "https://x/1",
+                       "reason": "link couldn't be checked"}  # fmt: skip
+    assert len(kept) == 2
+    assert len(onboarding.left_out([long] * 500)) == onboarding.LEFT_OUT_LIMIT
+    assert onboarding.left_out("nope") == [] and onboarding.left_out(None) == []
+    assert "left_out" not in onboarding.outcome({"state": "done", "left_out": "nope"})
 
 
 def test_the_pull_skips_a_company_with_no_board_and_says_why():

@@ -17,7 +17,9 @@ from job_pipeline.db import (
     JobNotFound,
     NoDatabase,
 )
-from job_pipeline.models import STATUSES, Job
+from job_pipeline.models import STATUSES, Job, category_priority
+from job_pipeline.prefs import Prefs
+from job_pipeline.rank import rank_rows
 
 
 def test_open_creates_schema(tmp_path):
@@ -1767,6 +1769,28 @@ def test_update_corrects_scanned_fields_and_their_duplicate_keys(tmp_path):
         ):
             with pytest.raises(DBError, match="Can't edit"):
                 db.update(row["id"], **bad)
+
+
+def test_a_survey_title_is_a_category_the_account_may_pick_and_it_ranks_with_it(tmp_path):
+    titles = ("Financial Analyst", "Accountant")
+    prefs = Prefs(rank=("fde",), titles=titles)
+    with JobDB(tmp_path / "jobs.db") as db:
+        jobs = [
+            make("Analyst", url="https://acme/1", category="Similar"),
+            make("ML Engineer", url="https://acme/2", category="FDE"),
+        ]
+        db.add(jobs, "2026-11-14")
+        analyst = next(r for r in db.list() if r["title"] == "Analyst")
+        with pytest.raises(DBError, match="category"):
+            db.update(analyst["id"], category="Accountant")  # no survey titles given
+        db.edit(analyst["id"], "2026-11-15", titles=titles, category="accountant")
+        row = db.get(analyst["id"])
+        assert (row["category"], row["edited"]) == ("Accountant", ["category"])
+        # It ranks with that title: ahead of every AI category, behind the first title.
+        assert category_priority(row["category"], titles) == 1
+        assert [r["title"] for r in rank_rows(db.list(), prefs)] == ["Analyst", "ML Engineer"]
+        db.update(analyst["id"], titles=titles, category="FDE")  # the AI categories still are
+        assert db.get(analyst["id"])["category"] == "FDE"
 
 
 def test_a_rescan_never_undoes_a_correction(tmp_path):

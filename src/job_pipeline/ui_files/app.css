@@ -1274,6 +1274,26 @@ dialog::backdrop {
   max-height: 30vh;
 }
 
+#left-out-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+
+#left-out-dialog .removed-list {
+  max-height: 30vh;
+}
+
+.left-out-url {
+  overflow-wrap: anywhere;
+}
+
+.companies-grid .left-out {
+  white-space: normal;
+}
+
+.companies-grid .left-out button.link {
+  padding-left: 0;
+}
+
 #questions-dialog {
   width: min(640px, calc(100vw - 32px));
 }

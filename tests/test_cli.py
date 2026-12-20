@@ -521,6 +521,28 @@ def test_scan_summary_file_says_how_each_company_went(project, scanner, monkeypa
     ]
 
 
+def test_scan_summary_file_lists_the_jobs_left_out_for_their_link(project, scanner):
+    scanner.filtered = {
+        "Acme": [
+            (Job("Acme", "AI Engineer", "https://acme/9"), link_check.UNREADABLE),
+            (Job("Acme", "AI Engineer, Toronto", "https://acme/8"), "no location in US"),
+            (Job("Acme", "Old Role", "https://acme/7"), link_check.CLOSED),
+            (Job("Acme", "Old Role", "https://acme/7"), link_check.CLOSED),  # once
+        ],
+        "Zeta": [(Job("Zeta", "FDE, Defense", "https://zeta/7"), "active clearance required")],
+    }
+    summary = project / "scan.summary.json"
+    for dry in ((), ("--dry-run",)):
+        args = ("scan", "--db", str(project / "pat.db"), "--summary", str(summary), "--rescan")
+        assert run(project, *args, *dry) == 0
+        saved = {c["name"]: c for c in json.loads(summary.read_text(encoding="utf-8"))["companies"]}
+        assert saved["Acme"]["left_out"] == [  # never the location or clearance drops
+            {"title": "AI Engineer", "url": "https://acme/9", "reason": "link couldn't be checked"},
+            {"title": "Old Role", "url": "https://acme/7", "reason": "posting has closed"},
+        ]
+        assert saved["Zeta"]["left_out"] == []
+
+
 def test_scan_summary_counts_matches_it_could_not_save_as_failed(project, monkeypatch):
     survey = survey_picks(project, ("Acme", True), ("Zeta", True))
     real_add = JobDB.add
@@ -2757,6 +2779,53 @@ def test_apply_agent_fill_resumes_reading_the_form_after_a_blocker(blocked, monk
     assert len(blocked.holds) == 1 and len(blocked.agent_runs) == 1
 
 
+def test_apply_agent_fill_builds_with_the_fill_steps_browser_and_profile(filling, monkeypatch):
+    from job_pipeline import agent_fill
+
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER", "msedge")
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER_PROFILE", "private/browser")
+    filled = agent_fill.AgentFillResult(None, "Filled OK", True)
+    monkeypatch.setattr(agent_fill, "run_agent_fill", lambda *a, **kw: filled)
+    packet_files("3_Acme_AIEngineer")
+    assert run_apply(filling, "3", "--agent-fill") == 0
+    [build] = filling.built
+    assert build.opts.agent_fill
+    assert build.opts.browser_channel == "msedge"
+    assert build.opts.browser_profile == cli.ROOT / "private" / "browser"
+
+
+def test_apply_agent_fill_hands_over_a_blocker_the_builds_read_stopped_on(
+    blocked, monkeypatch, capsys
+):
+    """A new job whose read during the build stopped on a sign-in: the build leaves the form
+    unread, and the fill step reads it again, handing the sign-in to the person first."""
+    from job_pipeline import agent_fill, apply
+
+    real_build = apply.build  # the fixture's fake: records the call and says built
+
+    def build_leaving_it_unread(db, row, entry, **kw):
+        out = real_build(db, row, entry, **kw)
+        unread_form_packet(out.packet)
+        return out
+
+    monkeypatch.setattr(apply, "build", build_leaving_it_unread)
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(kw)
+        return ([], "", SIGN_IN) if len(reads) == 1 else ([], "Apply here.", None)
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    blocked.stops = 0
+    assert run_apply(blocked, "4", "--agent-fill") == 0  # job 4 is new: built first
+    assert len(blocked.built) == 1
+    assert [r.get("resumed") for r in reads] == [None, SIGN_IN]
+    assert {r["user_data_dir"] for r in reads} == {cli.ROOT / "browser-profile"}
+    [hold] = blocked.holds
+    assert hold.profile_dir == cli.ROOT / "browser-profile"
+    assert len(blocked.agent_runs) == 1
+
+
 def unread_form_packet(name):
     """A ready packet whose notes say the form wasn't read, so --agent-fill reads it first."""
     folder = packet_files(name)
@@ -3252,6 +3321,17 @@ def test_a_read_that_stops_says_why_and_keeps_no_read(reading, capsys, reply, wh
     result = progress.read(folder)["results"]["1"]
     assert result["state"] == "failed" and why in result["message"]
     assert why in capsys.readouterr().out
+
+
+def test_read_form_runs_on_the_browser_profile_its_run_names(reading, monkeypatch, tmp_path):
+    # the ui points each account's read at its own folder's profile (accounts' environ)
+    profile = tmp_path / "profiles" / "pat" / "browser-profile"
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER_PROFILE", str(profile))
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER", "chromium")
+    assert run_read_form(reading, "1", "--headless") == 0
+    [read] = reading.reads
+    assert (read.user_data_dir, read.browser_channel) == (profile, "chromium")
+    assert read.visible is False
 
 
 def test_read_form_of_a_job_that_isnt_there(reading, capsys):

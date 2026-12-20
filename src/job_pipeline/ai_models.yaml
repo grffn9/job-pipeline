@@ -81,6 +81,9 @@ accounts:
     kind: api
     limits:
       - { window: month, usd: 20 }
+  # The server owner's own Claude, ChatGPT and Antigravity plans, which the server's ai-plans
+  # service runs. Only the owner's AI profile in the portal hands out its key (AI_PLANS_KEY).
+  plans: { label: Your plans, kind: subscription }
 
 # skills: 0-10 estimates per task. A task left out means the backend can't do it.
 # web: the backend can search the web. sandboxed: it runs with no tools beyond web search.
@@ -90,6 +93,7 @@ accounts:
 # bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
 # subscription quota is spent before API money, and Claude quota last.
 # effort: the reasoning effort sent to an API model; left out, the model's default.
+# ownOnly: runs only on a signed-in person's own key, never on one set for the server.
 templates:
   claude-api: &claude-api
     account: claude-api
@@ -250,6 +254,23 @@ backends:
       { classify: 7, enrich: 7, mission: 7, stability: 7,
         read_posting: 7, suggest_titles: 7, suggest_companies: 7,
         draft_commute: 8, scan_site: 7, company_culture: 7, find_board: 7 }
+
+  # The owner's plans through ai-plans' OpenAI-compatible endpoint (AI_PLANS_URL; unset or empty:
+  # the service on the server's Docker network). Model `plans` tries Claude, then ChatGPT, then
+  # Antigravity. Text in, text out: no web search and no tools, so it takes only the tasks that
+  # need neither. Never the server's own AI: only the person whose profile gives the key uses it.
+  - id: plans
+    label: Your plans
+    account: plans
+    adapter: openai
+    baseUrl: "${AI_PLANS_URL:-http://ai-plans:8092/v1}"
+    apiKeyEnv: AI_PLANS_KEY
+    model: plans
+    ownOnly: true
+    web: false
+    sandboxed: true
+    price: { input: 0, output: 0 }
+    skills: { classify: 9, enrich: 9, mission: 9, stability: 9, read_posting: 9, suggest_titles: 9 }
 
   # Decision models on OpenRouter's Decisions API: they answer typed questions with
   # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they

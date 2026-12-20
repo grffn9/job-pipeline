@@ -1675,8 +1675,32 @@ def skills_answered(answers: dict) -> list[str]:
 
 # --- pulling jobs from the approved companies while the person ranks their priorities ---
 
-Fetch = Callable[[str], dict]  # company -> {"state", "jobs", "source", "message"}
+# company -> {"state", "jobs", "source", "message"} and, when it left any out, "left_out"
+Fetch = Callable[[str], dict]
 PULL_STATES = ("done", "skipped", "failed")
+# The jobs a scan left out for their link, as a pull's outcome keeps them: at most this many
+# per company, each title, link and reason cut to these lengths (an Add job's own limits).
+LEFT_OUT_LIMIT = 100
+LEFT_OUT_TEXT = {"title": 300, "url": 2000, "reason": 100}
+
+
+def left_out(value: object) -> list[dict]:
+    """The jobs a scan left out for their link (scan.Result.link_left_out) as the page is
+    given them: each {"title", "url", "reason"} as text, cut to LEFT_OUT_TEXT and at most
+    LEFT_OUT_LIMIT of them; anything that isn't one (a hand-edited file's) is left out."""
+    out: list[dict] = []
+    for item in value if isinstance(value, list) else ():
+        if not isinstance(item, dict):
+            continue
+        row = {
+            k: " ".join(item[k].split())[:n] if isinstance(item.get(k), str) else ""
+            for k, n in LEFT_OUT_TEXT.items()
+        }
+        if row["reason"] and (row["title"] or row["url"]):
+            out.append(row)
+        if len(out) == LEFT_OUT_LIMIT:
+            break
+    return out
 
 
 def board_finder(sources: Mapping[str, Mapping]) -> Fetch:
@@ -1707,10 +1731,11 @@ def board_scanner(
 ) -> Fetch:
     """Pull one company's jobs: find its board (find, else board_finder in sources.yaml,
     either skipping a company with none), scan it (scan(company) answers like
-    scan.scan_company: .matches and .error), and save the matches. sources may be a function
-    that reads sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the
-    row then says what was found. The company keeps its sources.yaml name, as a scan of the
-    checklist would. A scan's error is that company's failure; one that raises fails too."""
+    scan.scan_company: .matches, .error and .link_left_out(), the jobs its link kept out, which
+    the outcome's left_out lists), and save the matches. sources may be a function that reads
+    sources.yaml afresh, so a board find just added (boards.Finder) is scanned; the row then
+    says what was found. The company keeps its sources.yaml name, as a scan of the checklist
+    would. A scan's error is that company's failure; one that raises fails too."""
 
     def on_file() -> Mapping[str, Mapping]:
         return sources() if callable(sources) else sources
@@ -1735,24 +1760,32 @@ def board_scanner(
         message = _jobs(len(matches))
         if found.get("found"):  # a board just found: say so
             message = f"{found['found']}: {message}"
-        return {"state": "done", "source": found["source"], "jobs": len(matches),
+        done = {"state": "done", "source": found["source"], "jobs": len(matches),
                 "message": message}  # fmt: skip
+        dropped = getattr(result, "link_left_out", None)
+        if kept_out := left_out(dropped() if callable(dropped) else []):
+            done["left_out"] = kept_out
+        return done
 
     return pull
 
 
 def outcome(result: object) -> dict:
-    """A fetch's answer in the shape the page shows; anything else is the fetch failing."""
+    """A fetch's answer in the shape the page shows, with left_out only when it left jobs out
+    for their link; anything else is the fetch failing."""
     if not isinstance(result, dict):
         return {"state": "failed", "message": "the pull returned nothing usable"}
     state = result.get("state", "done")
     jobs = result.get("jobs")
-    return {
+    out = {
         "state": state if state in PULL_STATES else "done",
         "jobs": jobs if isinstance(jobs, int) and not isinstance(jobs, bool) else None,
         "source": str(result["source"]) if result.get("source") else None,
         "message": redact.paths(str(result.get("message") or "")),
     }
+    if kept_out := left_out(result.get("left_out")):
+        out["left_out"] = kept_out
+    return out
 
 
 def fetch_once(fetch: Fetch, company: str) -> dict:
