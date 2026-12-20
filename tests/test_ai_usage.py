@@ -170,3 +170,20 @@ def test_an_account_capped_at_zero_is_told_apply_is_off_for_it(tmp_path):
     usage = ui.Usage(ai_usage.Ledger(), "bot-token", daily_jobs=0)
     with pytest.raises(ui.OverLimit, match="can't build application packets"):
         usage.check(1, 0)
+
+
+def test_frees_is_when_the_oldest_spends_over_a_cap_leave_its_window(ledger):
+    book, clock = ledger
+    cap = ai_usage.Limit("month", 10)
+    for when, usd in (("2026-11-01 09:00", 4), ("2026-11-10 09:00", 5), ("2026-11-20 09:00", 3)):
+        clock.now = at(when)
+        book.spend("claude-api", "claude-code-agent", usd)
+    book.spend("openrouter", "x", 50)  # another account's spend isn't this one's
+    clock.now = at("2026-11-27 12:00")
+    assert book.spent("claude-api", cap.seconds) == 12
+    # Dropping the $4 leaves $8, under $10: free once it is 30 days old.
+    assert book.frees("claude-api", cap) == at("2026-11-01 09:00") + cap.seconds
+    assert book.frees("claude-api", ai_usage.Limit("month", 3)) == at("2026-11-20 09:00") + (
+        cap.seconds
+    )  # every spend has to go
+    assert book.frees("claude-api", ai_usage.Limit("month", 20)) is None  # under it already
