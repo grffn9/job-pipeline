@@ -198,6 +198,73 @@ def test_parse_form_response_detects_blockers():
     assert blocker_c == "a CAPTCHA (a bot check for you to complete)"
 
 
+@pytest.mark.parametrize(
+    ("line", "blocker"),
+    [
+        (
+            "STOPPED: encountered a Cloudflare bot check",
+            "a CAPTCHA (a bot check for you to complete)",
+        ),
+        ("stopped: the page asks me to log in", "a sign-in or account step"),
+        ("Stopped: create an account to continue", "a sign-in or account step"),
+        ("STOPPED: a security code was emailed", "a verification code"),
+        ('  "STOPPED: encountered a reCAPTCHA"', "a CAPTCHA (a bot check for you to complete)"),
+        ("- STOPPED: sign-in required", "a sign-in or account step"),
+        ("**STOPPED:** login wall", "a sign-in or account step"),
+    ],
+)
+def test_parse_form_response_classifies_only_the_stopped_line(line, blocker):
+    output = f"I opened the form.\n{line}\nNothing else was filled."
+    assert agent_fill.parse_form_response(output)[2] == blocker
+
+
+def test_parse_form_response_classifies_the_stopped_line_not_the_report():
+    # The report mentions a login field; the STOPPED line names a code, and that is the stop.
+    output = (
+        "Filled the login email field.\n"
+        "STOPPED: the next page asks for a verification code sent to the applicant."
+    )
+    assert agent_fill.parse_form_response(output)[2] == "a verification code"
+
+
+def test_parse_form_response_counts_any_other_stopped_line_as_a_blocker():
+    output = "Uploaded the resume.\nSTOPPED: the page shows a payment step I may not continue."
+    assert agent_fill.parse_form_response(output)[2] == agent_fill.OTHER_BLOCKER
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "Filled name and email. Left the login email field for you.",
+        "Filled every field. The page says to sign in later to track your application.",
+        "Done. The site is protected by Cloudflare; no check was shown.",
+        "Left the security code question (a background-check consent) for the applicant.",
+        'The rules say to report "STOPPED: <blocker>" on a blocker; there was none.',
+    ],
+)
+def test_parse_form_response_ignores_blocker_words_outside_a_stopped_line(report):
+    assert agent_fill.parse_form_response(report)[2] is None
+
+
+def test_run_agent_fill_succeeds_when_its_report_mentions_a_login(on_path, monkeypatch, tmp_path):
+    def fake_run(argv, prompt, cwd, log_dir, timeout, env=None):
+        out = "Filled name and email, uploaded resume. Left the login email field for you."
+        return agent.RunResult(returncode=0, timed_out=False, out=out, err="")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    res = agent_fill.run_agent_fill(
+        "https://example.com/apply",
+        ADA,
+        RESUME,
+        letter=None,
+        answers="",
+        spec=agent.AgentSpec("claude"),
+        log_dir=tmp_path,
+    )
+    assert res.success is True
+    assert res.stopped is None
+
+
 # ---------------------------------------------------------------- execution runners
 
 
