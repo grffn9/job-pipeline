@@ -781,19 +781,21 @@ class JobDB:
         cur = self.conn.execute(f"INSERT INTO jobs ({cols}) VALUES ({marks})", list(rec.values()))
         return cur.lastrowid
 
-    def update(self, job_id: int, **fields) -> None:
+    def update(self, job_id: int, *, titles: Sequence[str] = (), **fields) -> None:
         """Set any EDITABLE fields on one job, each typed as the person typed it (edits.read):
         what they track (status, submitted, network, interview, notes) or a scanned field they
         correct, which is then recorded in edited so a scan never changes it again.
 
         Dates accept the same forms as deadlines and are stored as YYYY-MM-DD; "" clears one.
-        Every value is checked first: one that can't be stored saves nothing.
+        titles: the account's survey job titles, which category accepts besides the AI
+        categories (edits.category_field). Every value is checked first: one that can't be
+        stored saves nothing.
         """
         unknown = set(fields) - EDITABLE
         if unknown:
             raise DBError(f"Can't edit {', '.join(sorted(unknown))}")
         try:
-            fields = {k: edits.read(k, v) for k, v in fields.items()}
+            fields = {k: edits.read(k, v, titles) for k, v in fields.items()}
         except edits.EditError as e:
             raise DBError(str(e)) from None
         corrected = [k for k in fields if k not in edits.TRACKING]
@@ -831,15 +833,15 @@ class JobDB:
             if after != before:
                 self.set_fields(job_id, edited=after)
 
-    def edit(self, job_id: int, today: str, **fields) -> None:
+    def edit(self, job_id: int, today: str, *, titles: Sequence[str] = (), **fields) -> None:
         """update, as `job-pipeline update` and the ui's table edit a job: marking it applied
         records today (YYYY-MM-DD) as submitted, unless it already has a date or fields give
-        one ("" clears it)."""
+        one ("" clears it). titles: as update takes them."""
         status = fields.get("status")
         if isinstance(status, str) and status.strip() == "applied" and "submitted" not in fields:
             if not self.get(job_id)["submitted"]:
                 fields["submitted"] = today
-        self.update(job_id, **fields)
+        self.update(job_id, titles=titles, **fields)
 
     def mark_ready(self, job_id: int, packet: str, expect: Iterable[str] = ("new",)) -> bool:
         """Mark one job "ready" with its packet folder's name, only while its status is one of
