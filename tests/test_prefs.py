@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from job_pipeline import file_retry
 from job_pipeline.prefs import (
     COMPANY_TYPES,
     Prefs,
@@ -572,11 +573,60 @@ def test_dump_commute_failed_write_leaves_the_file_alone(tmp_path, monkeypatch):
     def locked(src, dst):
         raise PermissionError("file is in use")
 
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)  # refused for good: tried, then raised
     monkeypatch.setattr("os.replace", locked)
     with pytest.raises(PrefsError, match="Can't write.*in use"):
         dump_commute(path, "Arden, ME", TIERS, force=True)
     assert path.read_text(encoding="utf-8") == YAML
     assert files_in(tmp_path) == ["prefs.yaml"]  # the temp file is cleaned up
+
+
+def test_dump_commute_write_refused_for_a_moment_is_tried_again(tmp_path, monkeypatch):
+    # On Windows the replace is refused while another thread or process reads prefs.yaml.
+    path = write(tmp_path, YAML)
+    real, refused = os.replace, []
+
+    def busy_once(src, dst):
+        if not refused:
+            refused.append(dst)
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr("os.replace", busy_once)
+    dump_commute(path, "Arden, ME", TIERS, force=True)
+    assert refused and load_prefs(path).home == "Arden, ME"
+    assert files_in(tmp_path) == ["prefs.yaml"]
+
+
+def test_a_prefs_read_refused_for_a_moment_is_tried_again(tmp_path, monkeypatch):
+    # On Windows prefs.yaml can't be opened for a moment while it is being replaced.
+    path = write(tmp_path, YAML)
+    expected = load_prefs(path)
+    real, refused = Path.read_bytes, []
+
+    def busy_once(self):
+        if self == path and not refused:
+            refused.append(self)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(Path, "read_bytes", busy_once)
+    assert load_prefs(path) == expected and refused == [path]
+
+
+def test_a_prefs_read_refused_for_good_is_the_read_error(tmp_path, monkeypatch):
+    path = write(tmp_path, YAML)
+
+    def busy(self):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(file_retry, "WAIT", 0.05)
+    monkeypatch.setattr(file_retry, "POLL", 0)
+    monkeypatch.setattr(Path, "read_bytes", busy)
+    with pytest.raises(PrefsError, match="Can't read"):
+        load_prefs(path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
