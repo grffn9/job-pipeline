@@ -86,14 +86,7 @@ def no_real_ai(monkeypatch):
         monkeypatch.setitem(ai_adapters.ADAPTERS, name, refuse)
     for name in list(ai_adapters.DECIDERS):
         monkeypatch.setitem(ai_adapters.DECIDERS, name, refuse_decision)
-    for var in (
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "JOB_PIPELINE_AI_MODELS",
-        "JOB_PIPELINE_AI_LEDGER",
-    ):
+    for var in (*llm.API_KEY_VARS, "JOB_PIPELINE_AI_MODELS", "JOB_PIPELINE_AI_LEDGER"):
         monkeypatch.delenv(var, raising=False)
     # model-backends would reach the real providers from Node, past the fakes above: these tests
     # run the direct path a server without Node or model-backends takes. Tests of the

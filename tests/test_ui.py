@@ -4285,13 +4285,17 @@ def test_the_ai_view_lists_every_provider_how_it_connects_and_which_are_connecte
 ):
     b = "b@example.com"
     shown = providers(accounts_site, b)
-    assert list(shown) == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini"]
+    assert list(shown) == ["claude", "anthropic", "openrouter", "copilot", "openai", "gemini",
+                           "deepseek", "groq", "xai", "mistral"]  # fmt: skip
     assert not any(p["connected"] for p in shown.values())
     assert shown["openrouter"]["methods"] == ["oauth", "key"]
     assert shown["openai"]["methods"] == ["key"]
     assert shown["openai"]["key_url"].startswith("https://platform.openai.com/")
     assert shown["anthropic"]["packets"] and shown["openrouter"]["packets"]
     assert not shown["openai"]["packets"] and not shown["openai"]["web"]
+    for pid in ("deepseek", "groq", "xai", "mistral"):
+        assert shown[pid]["methods"] == ["key"] and shown[pid]["key_url"].startswith("https://")
+        assert not shown[pid]["packets"] and not shown[pid]["web"] and shown[pid]["note"]
     body = {"key": OPENAI_KEY, "provider": "openai"}
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", body)
     assert status == 200 and data["saved"] is True and data["checked"] is True

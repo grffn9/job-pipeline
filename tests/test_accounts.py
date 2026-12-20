@@ -10,7 +10,7 @@ from datetime import datetime
 
 import pytest
 
-from job_pipeline import accounts
+from job_pipeline import accounts, llm, redact
 from job_pipeline.db import JobDB
 
 
@@ -491,8 +491,14 @@ def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
 OPENAI_KEY = "sk-proj-" + "o" * 40
 GEMINI_KEY = "AIza" + "g" * 35
 OPENROUTER_KEY = "sk-or-v1-" + "r" * 64
+DEEPSEEK_KEY = "sk-" + "0123456789abcdef" * 2
+GROQ_KEY = "gsk_" + "Gq3" * 18
+XAI_KEY = "xai-" + "Xa4" * 26
+MISTRAL_KEY = "Mi5" * 10 + "aB"
 KEYS = {"anthropic": API_KEY, "openai": OPENAI_KEY, "gemini": GEMINI_KEY,
-        "openrouter": OPENROUTER_KEY}  # fmt: skip
+        "openrouter": OPENROUTER_KEY, "deepseek": DEEPSEEK_KEY, "groq": GROQ_KEY,
+        "xai": XAI_KEY, "mistral": MISTRAL_KEY}  # fmt: skip
+OPENAI_COMPATIBLE = ("deepseek", "groq", "xai", "mistral")
 
 
 def test_each_providers_key_is_saved_encrypted_and_listed_in_catalog_order(tmp_path):
@@ -513,7 +519,7 @@ def test_removing_one_provider_keeps_the_others_and_removing_all_deletes_the_fil
     for provider, key in KEYS.items():
         cred.save(key, provider)
     cred.remove("gemini")
-    assert cred.providers() == ["anthropic", "openrouter", "openai"]
+    assert cred.providers() == ["anthropic", "openrouter", "openai", *OPENAI_COMPATIBLE]
     cred.remove()
     assert not cred.saved() and cred.providers() == []
     assert not (tmp_path / "acct" / accounts.CREDENTIAL_FILE).exists()
@@ -553,7 +559,10 @@ def test_switching_migrates_the_old_selection_into_the_encrypted_credentials(tmp
 @pytest.mark.parametrize(
     "provider, key, named",
     [("openai", API_KEY, "Anthropic"), ("anthropic", OPENROUTER_KEY, "OpenRouter"),
-     ("gemini", OPENAI_KEY, "OpenAI"), ("openrouter", GEMINI_KEY, "Gemini")],
+     ("gemini", OPENAI_KEY, "OpenAI"), ("openrouter", GEMINI_KEY, "Gemini"),
+     ("openai", DEEPSEEK_KEY, "DeepSeek"), ("gemini", DEEPSEEK_KEY, "DeepSeek"),
+     ("deepseek", OPENAI_KEY, "OpenAI"), ("xai", GROQ_KEY, "Groq"), ("groq", XAI_KEY, "xAI"),
+     ("openai", MISTRAL_KEY, "Mistral"), ("mistral", GEMINI_KEY, "Gemini")],
 )  # fmt: skip
 def test_a_key_pasted_under_the_wrong_provider_is_refused_by_its_name(tmp_path, provider, key,
                                                                       named):  # fmt: skip
@@ -575,7 +584,11 @@ def test_an_unknown_provider_is_refused(tmp_path):
      ("gemini", "https://generativelanguage.googleapis.com/v1beta/models", "X-goog-api-key",
       GEMINI_KEY),
      ("openrouter", "https://openrouter.ai/api/v1/key", "Authorization",
-      f"Bearer {OPENROUTER_KEY}")],
+      f"Bearer {OPENROUTER_KEY}"),
+     ("deepseek", "https://api.deepseek.com/models", "Authorization", f"Bearer {DEEPSEEK_KEY}"),
+     ("groq", "https://api.groq.com/openai/v1/models", "Authorization", f"Bearer {GROQ_KEY}"),
+     ("xai", "https://api.x.ai/v1/models", "Authorization", f"Bearer {XAI_KEY}"),
+     ("mistral", "https://api.mistral.ai/v1/models", "Authorization", f"Bearer {MISTRAL_KEY}")],
 )  # fmt: skip
 def test_each_provider_checks_its_key_with_a_request_that_bills_nothing(tmp_path, monkeypatch,
                                                                         provider, url, header,
@@ -588,7 +601,9 @@ def test_each_provider_checks_its_key_with_a_request_that_bills_nothing(tmp_path
 
 
 @pytest.mark.parametrize("provider, status", [("openai", 401), ("gemini", 400),
-                                              ("openrouter", 401)])  # fmt: skip
+                                              ("openrouter", 401), ("deepseek", 401),
+                                              ("groq", 401), ("xai", 400),
+                                              ("mistral", 401)])  # fmt: skip
 def test_a_key_its_provider_refuses_is_not_saved(tmp_path, monkeypatch, provider, status):
     monkeypatch.setattr(accounts, "urlopen", KeyCheck(status))
     cred = credential(tmp_path)
@@ -596,6 +611,56 @@ def test_a_key_its_provider_refuses_is_not_saved(tmp_path, monkeypatch, provider
     with pytest.raises(accounts.CredentialError, match=f"{label} refused"):
         cred.save(KEYS[provider], provider)
     assert not cred.saved()
+
+
+@pytest.mark.parametrize("provider", OPENAI_COMPATIBLE)
+def test_a_key_its_provider_could_not_be_asked_about_is_saved_unchecked(tmp_path, monkeypatch,
+                                                                       provider):  # fmt: skip
+    monkeypatch.setattr(accounts, "urlopen", KeyCheck(503))
+    cred = credential(tmp_path)
+    assert cred.save(KEYS[provider], provider) is False
+    assert cred.providers() == [provider] and cred.key(provider) == KEYS[provider]
+
+
+@pytest.mark.parametrize("provider", OPENAI_COMPATIBLE)
+def test_a_provider_model_backends_doesnt_list_is_checked_here_even_with_node(
+    tmp_path, monkeypatch, fake_bridge, provider
+):
+    # model-backends' catalog has no such provider: asking it would answer "unavailable", and
+    # the key would be saved unchecked. It is checked here instead, and never sent to Node.
+    monkeypatch.setattr(accounts, "urlopen", check := KeyCheck())
+    assert credential(tmp_path).save(KEYS[provider], provider) is True
+    assert len(check.requests) == 1
+    assert not [c for c in fake_bridge.calls if c[0] in ("validate_key", "check_key")]
+
+
+@pytest.mark.parametrize("provider", OPENAI_COMPATIBLE)
+def test_an_openai_compatible_provider_is_a_key_card_that_builds_no_packets(provider):
+    p = accounts.PROVIDERS[provider]
+    assert p.pasted and not p.signin and not p.agent and not p.web
+    assert p.key_url.startswith("https://") and p.check_url.startswith("https://")
+    assert p.pattern.fullmatch(KEYS[provider])
+    assert p.env == llm.PROVIDER_KEY_VARS[provider] and p.env in llm.OWN_KEY_VARS
+
+
+def test_every_provider_connected_with_a_key_has_its_variable_kept_from_clis():
+    keyed = {p.id: p.env for p in accounts.PROVIDERS.values() if p.pasted and p.id != "copilot"}
+    assert keyed == llm.PROVIDER_KEY_VARS
+    assert set(llm.API_KEY_VARS) == set(keyed.values()) <= set(redact.KEY_VARS)
+
+
+def test_a_run_on_an_openai_compatible_key_alone_gets_it_and_builds_no_packets(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(DEEPSEEK_KEY, "deepseek")
+    cred.save(MISTRAL_KEY, "mistral")
+    env = cred.environ()
+    assert env["DEEPSEEK_API_KEY"] == DEEPSEEK_KEY and env["MISTRAL_API_KEY"] == MISTRAL_KEY
+    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "XAI_API_KEY",
+                "CLAUDE_CODE_OAUTH_TOKEN", accounts.SECRET_VAR):  # fmt: skip
+        assert env[var] == ""
+    assert not cred.can_run_agent() and env[accounts.OWN_AGENT_VAR] == ""
+    assert cred.set_preferred("mistral") == "mistral"
+    assert cred.environ()[accounts.OWN_PROVIDER_VAR] == "mistral"
 
 
 def test_a_key_saved_before_there_were_providers_is_its_anthropic_key(tmp_path):
