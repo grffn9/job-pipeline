@@ -160,13 +160,14 @@ answered. It never fills in more than one add takes (2000 characters): when the 
 longer, it fills in the first ones and names the rest, to add with a second check once those are
 written. A help text line starts "Help text:", which keeps a lone question's help text with it.
 A form only a browser can read says so, and you pick what it asks for yourself. On a server that
-runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and `npx` on PATH and a
-browser Playwright can start), it then offers **Read it in a browser**: a run, queued and logged
-like the others, in which the agent reads the form in a headless browser (`job-pipeline read-form
-<id>`, a few minutes, nothing filled in or sent), after which the same check marks what that read
-found. The server says at start whether it is on; the Docker image has no browser for Playwright,
-so it is off there. Essays are never drafted for a posting with a rule on applicants using AI, and
-a rule the form shows is recorded on the job.
+runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and Playwright MCP, or
+`npx` to fetch it, on PATH and a browser Playwright can start), it then offers **Read it in a
+browser**: a run, queued and logged like the others, in which the agent reads the form in a
+headless browser on the account's own browser profile (`job-pipeline read-form <id>`, a few
+minutes, nothing filled in or sent), after which the same check marks what that read found. The
+server says at start whether it is on; the Docker image has the browser and docker-compose.yml
+turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting with a rule on
+applicants using AI, and a rule the form shows is recorded on the job.
 **Download for submission** downloads the pieces in one zip, and each piece
 and the packet's other files (notes, posting) download on their own. The review links the job's
 apply page; nothing opens on the computer running the server. Each run's output is

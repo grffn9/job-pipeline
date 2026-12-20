@@ -69,6 +69,37 @@ after each document is saved; the agent's shell has no LibreOffice. Either way t
 only an allowlisted environment: no API keys, GitHub tokens or cloud
 credentials.
 
+The review's **Read it in a browser** (for a form its board can't serve: Workday, Oracle,
+SmartRecruiters, Eightfold) runs `job-pipeline read-form <id> --headless` in the container: the
+same locked-down browser agent, Claude Code with only Playwright MCP's browser tools, reading the
+form in a headless Chromium. Compose turns it on (`JOB_PIPELINE_BROWSER_AGENT=on`), and the
+server's start log says so: `Browser form reads: on`. Set `JOB_PIPELINE_BROWSER_AGENT=off` in
+`.env` to stop the review offering it. Each read runs on the account's own browser profile,
+`/data/profiles/<account>/browser-profile/`, never a shared one, so one account's cookies or
+sign-ins never reach another's reads.
+
+The image installs `@playwright/mcp` at the version `agent_fill.PLAYWRIGHT_MCP_VERSION` names
+(the Dockerfile's `PLAYWRIGHT_MCP_VERSION`, which `tests/test_deploy.py` keeps equal to it), and
+the agent runs that `playwright-mcp` command: nothing is fetched at run time. It is pinned in the
+Dockerfile, like Claude Code, rather than in `package.json`: adding it to the lock file needs
+`npm install`, and would download Playwright for every local `npm ci` that doesn't use it. Outside
+the image, where `playwright-mcp` isn't on PATH, the agent runs `npx --yes
+@playwright/mcp@<that version>`, the same release. The build also installs the Chromium that
+release drives (Chrome for Testing, in `appuser`'s `~/.cache/ms-playwright`) and the system
+libraries it needs, and starts it once, so an image that can't run it fails to build. The
+browser adds a few hundred MB to the image.
+
+Chromium's own sandbox stays on (`JOB_PIPELINE_BROWSER_SANDBOX=on`, the compose default, which
+passes Playwright MCP `--sandbox`; on Linux it would otherwise start Chromium with
+`--no-sandbox`). It isolates the renderer that runs a career site's own scripts, and builds on the
+same user namespaces bubblewrap uses, which `deploy/seccomp.json` already lets through, so no
+other syscall or capability is added. A host that refuses unprivileged user namespaces fails
+bubblewrap's check and Chromium's start alike ("No usable sandbox"); fix the host, or set
+`JOB_PIPELINE_BROWSER_SANDBOX=off` in `.env` to run Chromium without it. Bubblewrap itself never
+wraps the browser: the agent has no shell (`--tools ""`), and Playwright MCP runs beside Claude
+Code, not inside its sandbox. Filling or submitting forms stays a local command (`apply
+--agent-fill`); the server only reads.
+
 Compose passes these to the app; nothing else in `.env` reaches it unless
 `docker-compose.yml` names it.
 

@@ -32,19 +32,42 @@ def on_path(monkeypatch):
 # ---------------------------------------------------------------- mcp_config
 
 
+NO_INSTALL = {"npx": "/bin/npx"}.get  # PATH with npx, but no playwright-mcp installed
+
+
 def test_mcp_config_structures_playwright_mcp_server():
-    cfg = agent_fill.mcp_config()
+    cfg = agent_fill.mcp_config(environ={}, which=NO_INSTALL)
     server = cfg["mcpServers"]["playwright"]
     assert server["command"] == "npx"
     assert "--yes" in server["args"]
-    assert "@playwright/mcp" in server["args"]
+    # the pinned release, never whatever is newest when it runs
+    assert f"@playwright/mcp@{agent_fill.PLAYWRIGHT_MCP_VERSION}" in server["args"]
     # Visible browser: does not pass --headless
     assert "--headless" not in server["args"]
+    # Chromium's sandbox: Playwright MCP's own default unless the server chose
+    assert not {"--sandbox", "--no-sandbox"} & set(server["args"])
+
+
+def test_mcp_config_runs_an_installed_playwright_mcp_without_fetching_it():
+    installed = {"playwright-mcp": "/usr/local/bin/playwright-mcp", "npx": "/bin/npx"}.get
+    cfg = agent_fill.mcp_config(browser_channel="chromium", environ={}, which=installed)
+    server = cfg["mcpServers"]["playwright"]
+    assert server["command"] == "playwright-mcp"
+    assert server["args"] == ["--browser", "chromium"]  # no npx, no download
+
+
+@pytest.mark.parametrize(
+    ("value", "flag"), [("on", "--sandbox"), (" OFF ", "--no-sandbox"), ("", None), ("x", None)]
+)
+def test_mcp_config_turns_chromiums_sandbox_on_or_off_as_the_server_says(value, flag):
+    env = {agent_fill.BROWSER_SANDBOX_VAR: value}
+    args = agent_fill.mcp_config(environ=env, which=NO_INSTALL)["mcpServers"]["playwright"]["args"]
+    assert [a for a in args if a.endswith("sandbox")] == ([flag] if flag else [])
 
 
 def test_mcp_config_includes_browser_and_user_data_dir(tmp_path):
     user_data = tmp_path / "browser-profile"
-    cfg = agent_fill.mcp_config(browser_channel="chrome", user_data_dir=user_data)
+    cfg = agent_fill.mcp_config(browser_channel="chrome", user_data_dir=user_data, environ={})
     args = cfg["mcpServers"]["playwright"]["args"]
     assert "--browser" in args
     assert args[args.index("--browser") + 1] == "chrome"
@@ -496,12 +519,19 @@ def test_the_browser_agent_is_off_until_the_server_turns_it_on():
     assert agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: " On "}, found.get) is None
 
 
-@pytest.mark.parametrize("missing", ["claude", "npx"])
-def test_the_browser_agent_needs_claude_and_npx(missing):
-    found = {"claude": "/bin/claude", "npx": "/bin/npx"}
-    del found[missing]
-    why = agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: "on"}, found.get)
-    assert why == f"'{missing}' isn't on PATH"
+def test_the_browser_agent_needs_claude():
+    why = agent_fill.unavailable({agent_fill.BROWSER_AGENT_VAR: "on"}, {"npx": "/bin/npx"}.get)
+    assert why == "'claude' isn't on PATH"
+
+
+def test_the_browser_agent_needs_playwright_mcp_installed_or_npx_to_fetch_it():
+    on = {agent_fill.BROWSER_AGENT_VAR: "on"}
+    claude = {"claude": "/bin/claude"}
+    assert agent_fill.unavailable(on, claude.get) == "neither 'playwright-mcp' nor 'npx' is on PATH"
+    assert agent_fill.unavailable(on, (claude | {"npx": "/bin/npx"}).get) is None
+    # the Docker image: the pinned install, and no npx
+    image = claude | {"playwright-mcp": "/usr/local/bin/playwright-mcp"}
+    assert agent_fill.unavailable(on, image.get) is None
 
 
 def test_read_form_can_run_its_browser_headless(on_path, monkeypatch, tmp_path):

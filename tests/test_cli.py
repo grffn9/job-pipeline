@@ -3217,6 +3217,17 @@ def test_a_read_that_stops_says_why_and_keeps_no_read(reading, capsys, reply, wh
     assert why in capsys.readouterr().out
 
 
+def test_read_form_runs_on_the_browser_profile_its_run_names(reading, monkeypatch, tmp_path):
+    # the ui points each account's read at its own folder's profile (accounts' environ)
+    profile = tmp_path / "profiles" / "pat" / "browser-profile"
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER_PROFILE", str(profile))
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER", "chromium")
+    assert run_read_form(reading, "1", "--headless") == 0
+    [read] = reading.reads
+    assert (read.user_data_dir, read.browser_channel) == (profile, "chromium")
+    assert read.visible is False
+
+
 def test_read_form_of_a_job_that_isnt_there(reading, capsys):
     assert run_read_form(reading, "999") == 1
     assert reading.reads == []

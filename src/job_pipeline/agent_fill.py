@@ -80,24 +80,50 @@ _STOPPED_RE = re.compile(
 OTHER_BLOCKER = "a step for you to complete"
 
 
+# The @playwright/mcp release the browser agent runs. The Docker image installs this one
+# (its PLAYWRIGHT_MCP_VERSION, which tests/test_deploy.py keeps equal to this) and the Chromium
+# its playwright-core drives; elsewhere npx fetches this version once into its cache.
+PLAYWRIGHT_MCP_VERSION = "0.0.87"
+PLAYWRIGHT_MCP = "playwright-mcp"  # the command the package installs
+# Chromium's own sandbox for the agent's browser: on passes --sandbox, off --no-sandbox, and
+# unset leaves Playwright MCP's default (on Linux: off for chromium, on for chrome and msedge).
+BROWSER_SANDBOX_VAR = "JOB_PIPELINE_BROWSER_SANDBOX"
+
+
+def mcp_server(which: Callable[[str], str | None] | None = None) -> tuple[str, list[str]]:
+    """The command that starts Playwright MCP, and its first arguments: an installed
+    playwright-mcp when one is on PATH (the image's pinned install), else npx fetching the
+    pinned PLAYWRIGHT_MCP_VERSION, never whatever release is newest."""
+    if (which or shutil.which)(PLAYWRIGHT_MCP):
+        return PLAYWRIGHT_MCP, []
+    return "npx", ["--yes", f"@playwright/mcp@{PLAYWRIGHT_MCP_VERSION}"]
+
+
 def mcp_config(
     browser_channel: str | None = None,
     user_data_dir: Path | str | None = None,
     visible: bool = True,
+    environ: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """MCP configuration dict defining the Playwright MCP server."""
-    args = ["--yes", "@playwright/mcp"]
+    """MCP configuration dict defining the Playwright MCP server (mcp_server), with
+    BROWSER_SANDBOX_VAR's choice of Chromium's sandbox."""
+    command, args = mcp_server(which)
     if not visible:
         args.append("--headless")
     if browser_channel:
         args.extend(["--browser", str(browser_channel)])
     if user_data_dir:
         args.extend(["--user-data-dir", str(user_data_dir)])
+    env = os.environ if environ is None else environ
+    sandbox = (env.get(BROWSER_SANDBOX_VAR) or "").strip().lower()
+    if sandbox in ("on", "off"):
+        args.append("--sandbox" if sandbox == "on" else "--no-sandbox")
 
     return {
         "mcpServers": {
             "playwright": {
-                "command": "npx",
+                "command": command,
                 "args": args,
             }
         }
@@ -418,7 +444,8 @@ def wait_for_person(
 # ---------------------------------------------------------------- the review's browser read
 
 # The ui offers to read a form its board can't serve in a browser only when its server says so:
-# it needs Claude Code, npx and a browser Playwright can start, which the Docker image lacks.
+# it needs Claude Code, Playwright MCP (installed, or npx to fetch it) and a browser Playwright
+# can start, which the Docker image has (docker-compose.yml turns it on).
 BROWSER_AGENT_VAR = "JOB_PIPELINE_BROWSER_AGENT"
 
 
@@ -427,13 +454,15 @@ def unavailable(
     which: Callable[[str], str | None] = shutil.which,
 ) -> str | None:
     """Why this server can't read application forms with the browser agent for the ui, or
-    None when it can: BROWSER_AGENT_VAR is on, and claude and npx are on PATH."""
+    None when it can: BROWSER_AGENT_VAR is on, claude is on PATH, and playwright-mcp or npx
+    is (mcp_server)."""
     env = os.environ if environ is None else environ
     if (env.get(BROWSER_AGENT_VAR) or "").strip().lower() != "on":
         return f"{BROWSER_AGENT_VAR} isn't on"
-    for name in ("claude", "npx"):
-        if not which(name):
-            return f"'{name}' isn't on PATH"
+    if not which("claude"):
+        return "'claude' isn't on PATH"
+    if not which(PLAYWRIGHT_MCP) and not which("npx"):
+        return f"neither '{PLAYWRIGHT_MCP}' nor 'npx' is on PATH"
     return None
 
 
