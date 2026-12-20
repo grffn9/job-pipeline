@@ -891,6 +891,9 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             essays_only=getattr(args, "essays_only", False),
             rebuild=getattr(args, "rebuild", False),
             agent_fill=getattr(args, "agent_fill", False),
+            # --agent-fill's form read during the build: the fill step's browser and profile
+            browser_channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
+            browser_profile=fill.profile_dir(ROOT),
             timeout=args.timeout * 60,
             progress=progress.FileProgress(Path(folder)) if folder else None,
         ),

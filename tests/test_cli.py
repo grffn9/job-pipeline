@@ -2673,6 +2673,53 @@ def test_apply_agent_fill_resumes_reading_the_form_after_a_blocker(blocked, monk
     assert len(blocked.holds) == 1 and len(blocked.agent_runs) == 1
 
 
+def test_apply_agent_fill_builds_with_the_fill_steps_browser_and_profile(filling, monkeypatch):
+    from job_pipeline import agent_fill
+
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER", "msedge")
+    monkeypatch.setenv("JOB_PIPELINE_BROWSER_PROFILE", "private/browser")
+    filled = agent_fill.AgentFillResult(None, "Filled OK", True)
+    monkeypatch.setattr(agent_fill, "run_agent_fill", lambda *a, **kw: filled)
+    packet_files("3_Acme_AIEngineer")
+    assert run_apply(filling, "3", "--agent-fill") == 0
+    [build] = filling.built
+    assert build.opts.agent_fill
+    assert build.opts.browser_channel == "msedge"
+    assert build.opts.browser_profile == cli.ROOT / "private" / "browser"
+
+
+def test_apply_agent_fill_hands_over_a_blocker_the_builds_read_stopped_on(
+    blocked, monkeypatch, capsys
+):
+    """A new job whose read during the build stopped on a sign-in: the build leaves the form
+    unread, and the fill step reads it again, handing the sign-in to the person first."""
+    from job_pipeline import agent_fill, apply
+
+    real_build = apply.build  # the fixture's fake: records the call and says built
+
+    def build_leaving_it_unread(db, row, entry, **kw):
+        out = real_build(db, row, entry, **kw)
+        unread_form_packet(out.packet)
+        return out
+
+    monkeypatch.setattr(apply, "build", build_leaving_it_unread)
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(kw)
+        return ([], "", SIGN_IN) if len(reads) == 1 else ([], "Apply here.", None)
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    blocked.stops = 0
+    assert run_apply(blocked, "4", "--agent-fill") == 0  # job 4 is new: built first
+    assert len(blocked.built) == 1
+    assert [r.get("resumed") for r in reads] == [None, SIGN_IN]
+    assert {r["user_data_dir"] for r in reads} == {cli.ROOT / "browser-profile"}
+    [hold] = blocked.holds
+    assert hold.profile_dir == cli.ROOT / "browser-profile"
+    assert len(blocked.agent_runs) == 1
+
+
 def unread_form_packet(name):
     """A ready packet whose notes say the form wasn't read, so --agent-fill reads it first."""
     folder = packet_files(name)
