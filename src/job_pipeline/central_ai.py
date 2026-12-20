@@ -22,7 +22,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import accounts
-from .accounts import PREFERRED, PROVIDERS, Credential, CredentialError
+from .accounts import PREFERRED, PROFILE_PROVIDERS, PROVIDERS, Credential, CredentialError
 from .service_tokens import PROFILE_TOKEN_VAR
 
 URL_VAR = "AI_PROFILE_URL"
@@ -34,6 +34,9 @@ RETRY = 10  # seconds after a failure before asking again: one page view asks se
 MAX_REPLY = 64 * 1024  # bytes
 UNREACHABLE = "your AI profile can't be reached right now: try again in a few minutes"
 IN_PORTAL = "your AI is set up in your AI profile in the portal, not in this app"
+# What a profile may hold: the providers a person connects, and the owner's own plans
+# (accounts.PLANS_PROVIDER), which the portal hands out to the server's owner alone.
+KNOWN = PROVIDERS | PROFILE_PROVIDERS
 
 log = logging.getLogger(__name__)
 
@@ -151,7 +154,7 @@ def _parse(body: bytes) -> Profile:
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
             continue
-        for p in PROVIDERS.values():
+        for p in KNOWN.values():
             if (p.id, p.env) == (entry.get("provider"), entry.get("env")):
                 if p.pattern.fullmatch(entry["key"]):
                     keys[p.id] = entry["key"]
@@ -171,6 +174,8 @@ def profiles(environ: Mapping[str, str] | None = None) -> Profiles | None:
 class ProfileCredential(Credential):
     """One account's AI where the portal keeps profiles: its profile's and no other. Keys and
     sign-ins it saved in this app before stay in its folder, unused."""
+
+    known = KNOWN
 
     def __init__(self, profiles: Profiles, email: str, folder: Path, secret: str | None, **kw):
         super().__init__(folder, secret, **kw | {"claude": None})
