@@ -37,7 +37,7 @@ from job_pipeline import (
 from job_pipeline.column_prefs import ColumnPrefs
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
 from job_pipeline.forms import Field
-from job_pipeline.models import Job
+from job_pipeline.models import CATEGORIES, Job
 from job_pipeline.prefs import Prefs, load_prefs
 from job_pipeline.sources import Source
 
@@ -1267,7 +1267,7 @@ def test_requests_naming_another_host_are_refused(site):
 def test_jobs_api_gives_the_columns_and_every_job_best_first(site):
     status, _, data = call(site, "GET", "/api/jobs")
     assert status == 200
-    assert data["columns"] == ui.COLUMNS
+    assert data["columns"] == ui.columns_for(("Financial Analyst",))  # the survey's title
     ids = site.ids
     # The survey ranks pay, then place, first: the paid Boston job leads.
     assert [j["id"] for j in data["jobs"]] == [ids.ml, ids.fde, ids.fde2, ids.gone, ids.ready,
@@ -1315,7 +1315,7 @@ def test_jobs_api_without_a_database_says_so_and_creates_nothing(new_site):
     status, _, data = call(new_site, "GET", "/api/jobs")
     assert status == 200
     assert data["jobs"] == [] and data["no_database"] is True
-    assert data["columns"] == ui.COLUMNS
+    assert data["columns"] == ui.columns_for(("Financial Analyst",))
     assert not new_site.missing.exists() and not new_site.missing.parent.exists()
 
 
@@ -2122,6 +2122,44 @@ def test_columns_say_how_each_correctable_field_is_edited():
     for key in ("rank", "id", "effort", "where", "title_fit", "size", "job_id", "source",
                 "scan_date", "status", "packet", "form_read"):  # fmt: skip
         assert spec[key] is None, key  # status has its own picker
+
+
+def test_category_choices_are_the_survey_titles_then_the_ai_categories():
+    plain = {c["key"]: c for c in ui.columns_for(())}
+    assert ui.columns_for(()) is ui.COLUMNS  # no survey titles: unchanged
+    assert plain["category"]["edit"]["options"] == ["", *CATEGORIES]
+    cols = ui.columns_for(("Financial Analyst", "Accountant"))
+    by_key = {c["key"]: c for c in cols}
+    assert by_key["category"]["edit"]["options"] == ["", "Financial Analyst", "Accountant",
+                                                     *CATEGORIES]  # fmt: skip
+    assert [c["key"] for c in cols] == [c["key"] for c in ui.COLUMNS]
+    assert {k: c for k, c in by_key.items() if k != "category"} == {
+        k: c for k, c in plain.items() if k != "category"
+    }
+
+
+def test_the_jobs_category_choices_follow_the_accounts_survey_titles(site):
+    def options():
+        cols = call(site, "GET", "/api/jobs")[2]["columns"]
+        return next(c for c in cols if c["key"] == "category")["edit"]["options"]
+
+    assert options() == ["", "Financial Analyst", *CATEGORIES]
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant", "Auditor"]})
+    assert options() == ["", "Accountant", "Auditor", *CATEGORIES]
+
+
+def test_a_job_moved_to_a_survey_title_ranks_with_that_title(site):
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant", "Auditor"]})
+    status, _, data = post(site, "/api/update", {"id": site.ids.ready, "category": "auditor"})
+    assert status == 200
+    job = data["job"]
+    assert job["category"] == "Auditor"  # as the survey spells it
+    assert job["title_fit"] == "Auditor" and job["edited"] == ["category"]
+    assert stored(site, site.ids.ready)["category"] == "Auditor"
+    # An AI category is still a choice, and a name on neither list is not.
+    assert post(site, "/api/update", {"id": site.ids.ready, "category": "FDE"})[0] == 200
+    status, _, data = post(site, "/api/update", {"id": site.ids.ready, "category": "Chef"})
+    assert status == 400 and "Auditor" in data["error"]
 
 
 def test_correcting_a_job_answers_with_what_it_now_ranks_and_costs(site):
