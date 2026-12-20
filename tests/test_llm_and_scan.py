@@ -4,6 +4,7 @@ import pytest
 
 from job_pipeline import link_check, llm, match, rank, scan
 from job_pipeline.comp import Pay
+from job_pipeline.company_book import CompanyBook
 from job_pipeline.http import html_to_text
 from job_pipeline.models import Company, Job
 from job_pipeline.prefs import Prefs, parse_prefs
@@ -1287,6 +1288,74 @@ def test_without_the_ai_no_company_culture_is_recorded(monkeypatch):
     monkeypatch.setattr(scan, "registry", fake_source(postings))
     (j,) = scan.scan_company(ACME, None).matches
     assert j.culture == 0
+
+
+# --- the company culture score kept between scans (company_book's companies.json) ---
+
+DAY = 24 * 60 * 60
+
+
+class Clock:
+    def __init__(self, now=1_790_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def kept_culture_scan(monkeypatch, book, company):
+    """One scan of one posting that says nothing of its culture, keeping the score in book."""
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", "x")]))
+    backend = CultureBackend([{**MATCH, "id": 0}], company=company)
+    (j,) = scan.scan_company(ACME, backend, culture_book=book).matches
+    return j.culture, backend.tasks.count("company_culture")
+
+
+def test_a_kept_culture_score_is_reused_until_it_is_stale(monkeypatch, tmp_path):
+    clock = Clock()
+    book = CompanyBook(tmp_path, clock=clock)
+    assert kept_culture_scan(monkeypatch, book, {"culture": 3}) == (3, 1)
+    clock.now += 29 * DAY
+    assert kept_culture_scan(monkeypatch, book, {"culture": 1}) == (3, 0)  # not asked
+    clock.now += 2 * DAY  # 31 days since it was read: asked again, and the new answer kept
+    assert kept_culture_scan(monkeypatch, book, {"culture": 1}) == (1, 1)
+    assert kept_culture_scan(monkeypatch, book, {"culture": 3}) == (1, 0)
+    assert book.culture_score("Acme") == 1
+
+
+def test_a_kept_answer_of_no_signal_is_reused_too(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    assert kept_culture_scan(monkeypatch, book, {"culture": 0}) == (0, 1)
+    assert kept_culture_scan(monkeypatch, book, {"culture": 3}) == (0, 0)
+
+
+@pytest.mark.parametrize("failed", [None, {"culture": "great"}, {"culture": 9}, {"notes": "?"}])
+def test_a_failed_or_unusable_culture_answer_is_not_kept(monkeypatch, tmp_path, failed):
+    book = CompanyBook(tmp_path, clock=Clock())
+    assert kept_culture_scan(monkeypatch, book, failed) == (0, 1)
+    assert book.culture_score("Acme") is None
+    assert not (tmp_path / "companies.json").exists()
+    assert kept_culture_scan(monkeypatch, book, {"culture": 2}) == (2, 1)  # asked again
+
+
+def test_without_the_ai_no_culture_score_is_kept_or_read(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    book.record_culture("Acme", 3)
+    before = (tmp_path / "companies.json").read_text(encoding="utf-8")
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", "x")]))
+    (j,) = scan.scan_company(ACME, None, culture_book=book).matches
+    assert j.culture == 0
+    assert (tmp_path / "companies.json").read_text(encoding="utf-8") == before
+    empty = CompanyBook(tmp_path / "other", clock=Clock())
+    scan.scan_company(ACME, None, culture_book=empty)
+    assert not (tmp_path / "other").exists()
+
+
+def test_an_unreadable_company_book_still_lets_the_ai_answer(monkeypatch, tmp_path):
+    (tmp_path / "companies.json").write_text("not json", encoding="utf-8")
+    book = CompanyBook(tmp_path, clock=Clock())
+    assert kept_culture_scan(monkeypatch, book, {"culture": 2}) == (2, 1)
+    assert (tmp_path / "companies.json").read_text(encoding="utf-8") == "not json"
 
 
 # --- the company's own job security (llm.rate_company_stability) when a posting says nothing ---
