@@ -848,11 +848,17 @@ _COMPANY_STABILITY = {"stable": 1, "risky": -1, "unknown": 0}  # stability.STABL
 def rate_company_stability(company: str, backend: Backend | Chain) -> int:
     """How secure a job at the employer looks from what is widely known about it (its size and
     age, public or private, recent layoffs): 1 stable, -1 risky, 0 unknown. A failed call, an
-    answer it can't read or no name gives 0 (no signal). The name is fenced, so a stray
-    instruction in it stays data."""
+    answer it can't read or no name gives 0 (no signal; company_stability_answer)."""
+    return company_stability_answer(company, backend) or 0
+
+
+def company_stability_answer(company: str, backend: Backend | Chain) -> int | None:
+    """rate_company_stability's judgement, or None when the AI fails or its answer is unusable,
+    so a caller that keeps judgements can tell a failure from a real "unknown" (0). The name is
+    fenced, so a stray instruction in it stays data."""
     name = one_line(company)[:PROMPT_COMPANY_NAME]
     if not name:
-        return 0
+        return None
     fence = f"company-{secrets.token_hex(8)}"
     prompt = (
         f"Judge how secure a job at the employer named between the <{fence}> markers below "
@@ -870,9 +876,9 @@ def rate_company_stability(company: str, backend: Backend | Chain) -> int:
     try:
         answer = extract_json(backend.run(prompt, task="stability"))
     except LLMError:
-        return 0
+        return None
     value = answer.get("stability") if isinstance(answer, dict) else None
-    return _COMPANY_STABILITY.get(value.strip().lower(), 0) if isinstance(value, str) else 0
+    return _COMPANY_STABILITY.get(value.strip().lower()) if isinstance(value, str) else None
 
 
 _AI_SEARCH = (
