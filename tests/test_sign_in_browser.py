@@ -8,7 +8,7 @@ import threading
 
 import browsers
 import pytest
-from test_ui_sign_in import OWNER, PASSWORD, workspace
+from test_ui_sign_in import OWNER, PASSWORD, wait_for, workspace
 
 from job_pipeline import ui
 from job_pipeline.auth.users import UserStore
@@ -222,7 +222,7 @@ def test_emailed_links_in_a_browser(tmp_path, browser):
         page.locator("#form-forgot").get_by_label("Email").fill(OWNER)
         page.get_by_role("button", name="Email me a reset link").click()
         expect(page.locator("#forgot-done")).to_be_visible()
-        assert sent[-1][:2] == ("forgotten", OWNER)
+        wait_for(lambda: sent[-1][:2] == ("forgotten", OWNER))
 
         other = browser.new_page()
         other.goto(f"{url}/signin#reset={sent[-1][2]}")
