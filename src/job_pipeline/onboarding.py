@@ -33,7 +33,7 @@ from . import redact
 from .companies import attach_sources, is_job_board
 from .file_retry import retrying
 from .location import state_code
-from .match import LEVELS, Target
+from .match import LEVELS, Target, is_variant
 from .models import Company, Job
 from .prefs import COMPANY_TYPES as COMPANY_KINDS
 from .prefs import Prefs, _place_key, workplace_key
@@ -1009,6 +1009,7 @@ def titles_for(fields: list[str], drafted: Mapping[str, list[str]]) -> dict[str,
 
 
 TITLES_PER_FIELD = 10  # AI-drafted titles kept for one field
+VARIANTS_PER_TITLE = 10  # ways to write one title, the drafted ones and the person's own
 
 
 def titles_answered(answers: Mapping[str, object]) -> tuple[str, ...]:
@@ -1019,6 +1020,24 @@ def titles_answered(answers: Mapping[str, object]) -> tuple[str, ...]:
         if isinstance(t, str) and (title := " ".join(t.split())):
             out.setdefault(title.lower(), title)
     return tuple(out.values())
+
+
+def answered_title(answers: Mapping[str, object], title: object) -> str:
+    """title as the survey answer spells it (any case); SurveyError if it isn't one of them."""
+    wanted = " ".join(title.split()).lower() if isinstance(title, str) else ""
+    for answered in titles_answered(answers):
+        if answered.lower() == wanted:
+            return answered
+    raise SurveyError("that isn't one of your job titles")
+
+
+def _variants_key(variants: Mapping[str, object], title: str) -> str:
+    """The key title's variants are kept under (any case, as target_for_answers reads them)."""
+    return next((t for t in variants if t.lower() == title.lower()), title)
+
+
+def _listed(variants: object) -> list[str]:
+    return [v for v in variants if isinstance(v, str)] if isinstance(variants, list) else []
 
 
 def target_for_answers(
@@ -1392,12 +1411,55 @@ class Onboarding:
         with self._lock:
             return self._read()["title_variants"]
 
-    def save_title_variants(self, drafted: Mapping[str, list[str]]) -> dict:
-        """Keep AI-drafted variants of the survey's job titles (match.Target.variants)."""
+    def save_title_variants(self, drafted: Mapping[str, list[str]], new_only: bool = False) -> dict:
+        """Keep AI-drafted variants of the survey's job titles (match.Target.variants), each
+        replacing that title's list. new_only: leave a title that has a list by now, which the
+        person may have edited while the draft ran."""
         with self._lock:
             data = self._read()
-            data["title_variants"].update({t: list(vs) for t, vs in drafted.items()})
+            kept = data["title_variants"]
+            for title, variants in drafted.items():
+                key = _variants_key(kept, title)
+                if not (new_only and key in kept):
+                    kept[key] = list(variants)
             self._write(data)
+            return self._shown(data)
+
+    def add_title_variant(self, title: object, variant: object) -> dict:
+        """Add the person's own way of writing an answered title; the view after it.
+        SurveyError, leaving everything as it was, for one match.is_variant refuses."""
+        with self._lock:
+            data = self._read()
+            title = answered_title(data["answers"], title)
+            text = _line(variant, "The other way to write it")
+            if not is_variant(text, title):
+                raise SurveyError(
+                    f"'{text}' can't stand for '{title}': use other words, not the same ones or "
+                    "only some of them, and no level (such as Senior) the title doesn't have"
+                )
+            key = _variants_key(data["title_variants"], title)
+            listed = _listed(data["title_variants"].get(key))
+            if text.lower() not in {v.lower() for v in listed}:
+                if len(listed) >= VARIANTS_PER_TITLE:
+                    raise SurveyError(
+                        f"'{title}' has {VARIANTS_PER_TITLE} already: remove one first"
+                    )
+                data["title_variants"][key] = [*listed, text]
+                self._write(data)
+            return self._shown(data)
+
+    def remove_title_variant(self, title: object, variant: object) -> dict:
+        """Take one way of writing an answered title off its list; the view after it. One not
+        there (removed in another tab) is no error."""
+        with self._lock:
+            data = self._read()
+            title = answered_title(data["answers"], title)
+            key = _variants_key(data["title_variants"], title)
+            if key in data["title_variants"]:
+                gone = str(variant).lower()
+                listed = _listed(data["title_variants"][key])
+                data["title_variants"][key] = [v for v in listed if v.lower() != gone]
+                self._write(data)
             return self._shown(data)
 
     def synced(self) -> dict:

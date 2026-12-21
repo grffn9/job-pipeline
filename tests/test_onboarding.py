@@ -1215,6 +1215,67 @@ def test_the_scan_target_carries_the_drafted_variants_of_the_answered_titles():
     assert onboarding.target_for_answers(answers, {}) == onboarding.target_for_answers(answers)
 
 
+def with_titles(tmp_path, *titles: str) -> Onboarding:
+    store = Onboarding(tmp_path)
+    store.answer("titles", list(titles))
+    return store
+
+
+def test_a_person_adds_and_removes_the_ways_a_title_is_written(tmp_path):
+    store = with_titles(tmp_path, "Accountant", "Auditor")
+    store.save_title_variants({"Accountant": ["Staff Accountant"]})
+    view = store.add_title_variant("accountant", "  Bookkeeping   Clerk ")
+    assert view["title_variants"] == {"Accountant": ["Staff Accountant", "Bookkeeping Clerk"]}
+    store.add_title_variant("Accountant", "staff accountant")  # there already, in another case
+    store.add_title_variant("Auditor", "Audit Associate")  # a title nothing was drafted for
+    view = store.remove_title_variant("Accountant", "Staff Accountant")
+    assert view["title_variants"] == {
+        "Accountant": ["Bookkeeping Clerk"], "Auditor": ["Audit Associate"]}  # fmt: skip
+    assert store.remove_title_variant("Accountant", "Staff Accountant") == view  # gone: no error
+    target = onboarding.target_for_answers(store.answers(), store.title_variants())
+    assert target.title_match("Bookkeeping Clerk") == "Accountant"
+    assert target.title_match("Audit Associate") == "Auditor"
+
+
+@pytest.mark.parametrize(
+    ("title", "variant"),
+    [
+        ("Senior Tax Accountant", "Accountant"),  # broader: only some of its words
+        ("Accountant", "accountant"),  # the same words
+        ("Accountant", "Senior Accountant"),  # a level the title doesn't have
+        ("Accountant", "  "),
+        ("Accountant", None),
+        ("Accountant", "x" * 101),
+        ("Plumber", "Pipefitter"),  # not one of their titles
+        (None, "Bookkeeper"),
+    ],
+)
+def test_a_variant_that_cant_stand_for_the_title_is_refused(tmp_path, title, variant):
+    store = with_titles(tmp_path, "Accountant", "Senior Tax Accountant")
+    with pytest.raises(SurveyError):
+        store.add_title_variant(title, variant)
+    assert store.title_variants() == {}
+
+
+def test_a_title_holds_only_so_many_variants(tmp_path):
+    store = with_titles(tmp_path, "Accountant")
+    full = [f"Bookkeeper {chr(97 + n)}" for n in range(onboarding.VARIANTS_PER_TITLE)]
+    store.save_title_variants({"Accountant": full})
+    with pytest.raises(SurveyError, match="remove one first"):
+        store.add_title_variant("Accountant", "Ledger Clerk")
+    assert store.title_variants() == {"Accountant": full}
+
+
+def test_a_first_draft_never_replaces_a_list_made_while_it_ran(tmp_path):
+    store = with_titles(tmp_path, "Accountant", "Auditor")
+    store.add_title_variant("Accountant", "Bookkeeper")
+    drafted = {"accountant": ["Staff Accountant"], "Auditor": []}
+    view = store.save_title_variants(drafted, new_only=True)
+    assert view["title_variants"] == {"Accountant": ["Bookkeeper"], "Auditor": []}
+    view = store.save_title_variants(drafted)  # drafted again: that title's list, whatever case
+    assert view["title_variants"] == {"Accountant": ["Staff Accountant"], "Auditor": []}
+
+
 def test_drafted_title_variants_are_kept_per_title_beside_the_answers(tmp_path):
     store = Onboarding(tmp_path)
     assert store.title_variants() == {} and store.view()["title_variants"] == {}

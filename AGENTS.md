@@ -184,8 +184,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `llm.find_board`, probes it, and appends it to sources.yaml and companies.md);
   `llm.suggest_companies` drafts the
   company list, `llm.suggest_titles` the titles, and `llm.title_variants` (drafted in the
-  background once per answered title, `Onboarding.title_variants`) the other ways each title is
-  written, which `match.Target.variants` also matches and searches (checked by
+  background once per answered title, `Onboarding.title_variants`; the Profile page edits and
+  redrafts them through `ui.VARIANTS_PATH`) the other ways each title is written, which `match.Target.variants` also matches and searches (checked by
   `match.is_variant`); `llm.classify_company` gives a company the person typed in its kind
   (`ui.Handler._classify_typed_in`, in the background, only when the account may use AI, as
   the `stability` task); `ui_files/onboarding.js` draws each screen from
