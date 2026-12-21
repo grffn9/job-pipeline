@@ -22,5 +22,8 @@ The Word export (`pages.py`) is tested without Word: its PowerShell script is pi
 `subprocess.run` is replaced. To open the real Word once, on a Windows machine that has it,
 set `JOB_PIPELINE_REAL_WORD=1` and run `uv run pytest tests/test_pages.py`.
 
+`tests/test_libreoffice.py` runs the one-page check with the real LibreOffice, and is skipped where
+`soffice` isn't installed. `.github/workflows/image.yml` runs it inside the image on every PR.
+
 CI (`.github/workflows/ci.yml`) runs lint, the test suite in parallel groups and the acceptance
 tests on Ubuntu. `.github/workflows/image.yml` builds the Docker image.

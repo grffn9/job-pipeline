@@ -75,6 +75,7 @@ const state = {
   hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
   removedCount: 0, // jobs the person removed (of the companies shown), which Removed jobs lists
   removedList: null, // the Removed jobs dialog's jobs, as /api/jobs/removed gave them, while open
+  removedTicked: new Set(), // the ids ticked in it, for Restore selected
   links: null, // the latest check of the saved jobs' links, as /api/jobs/links gave it
   companies: [], // the Companies tab's list, as the server gives it
   canRescan: true, // whether this server can rescan one company
@@ -269,14 +270,14 @@ function returnBanner() {
 
 // The toast is a popover, so it shows in the top layer over any open dialog. Showing it again
 // puts it back on top of whatever opened since (raiseToast). action ({label, run}) gives it a
-// button, a removal's Undo, and keeps it up longer so there is time to press it.
+// button, a removal's Undo (undoToast), and keeps it up longer so there is time to press it.
 let toastTimer;
-let toastAction = null; // what the toast's button does, while it shows one
+let toastAction = null; // the toast's button (action), while it shows one
 function toast(message, action) {
   const box = $("#toast");
   $("#toast-text").textContent = message;
   const button = $("#toast-action");
-  toastAction = action ? action.run : null;
+  toastAction = action || null;
   button.hidden = !action;
   if (action) button.textContent = action.label;
   box.hidden = false;
@@ -293,10 +294,19 @@ function hideToast() {
 }
 
 function pressToast() {
-  const run = toastAction;
+  const action = toastAction;
   clearTimeout(toastTimer);
   hideToast();
-  if (run) run();
+  if (action) action.run();
+}
+
+// A removal's toast, whose Undo puts ids back. When it replaces an Undo still showing, it says
+// where the jobs that one would have put back are now.
+function undoToast(message, ids, run) {
+  const onTable = new Set(state.jobs.map((j) => j.id));
+  const earlier = ((toastAction && toastAction.gone) || []).filter((id) => !onTable.has(id) && !ids.includes(id));
+  const where = earlier.length ? `. To put back ${jobRefs(earlier)}, open Removed jobs` : "";
+  toast(message + where, { label: "Undo", run, gone: [...earlier, ...ids] });
 }
 
 function raiseToast() {
@@ -920,10 +930,7 @@ async function removeJobs(jobs) {
     else state.jobs = state.jobs.filter((j) => !ids.includes(j.id));
     state.removedCount = typeof data.removed === "number" ? data.removed : state.removedCount + ids.length;
     ids.forEach((id) => state.selected.delete(id));
-    toast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, {
-      label: "Undo",
-      run: () => restoreJobs(ids),
-    });
+    undoToast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, ids, () => restoreJobs(ids));
   } catch (e) {
     showError(`Couldn't remove ${which}: ${e.message}`);
   }
@@ -957,10 +964,8 @@ async function toggleJob(job, active) {
     else if (!data.active) state.jobs = state.jobs.filter((j) => j.id !== job.id);
     if (typeof data.removed === "number") state.removedCount = data.removed;
     if (!data.active) state.selected.delete(job.id);
-    toast(
-      data.active ? `Restored #${job.id}` : `Hid #${job.id}: you can restore it anytime`,
-      data.active ? undefined : { label: "Undo", run: () => toggleJob(job, true) },
-    );
+    if (data.active) toast(`Restored #${job.id}`);
+    else undoToast(`Hid #${job.id}: you can restore it anytime`, [job.id], () => toggleJob(job, true));
   } catch (e) {
     showError(`Couldn't toggle #${job.id}: ${e.message}`);
   }
@@ -972,6 +977,8 @@ async function toggleJob(job, active) {
 async function openRemoved() {
   const list = $("#removed-list");
   state.removedList = null;
+  state.removedTicked = new Set();
+  renderRestoreSelected();
   list.replaceChildren(el("li", { class: "muted", text: "Loading…" }));
   openDialog($("#removed-dialog"));
   try {
@@ -986,9 +993,22 @@ async function openRemoved() {
   }
 }
 
+// The ticked jobs still in the list: what Restore selected puts back, in one request.
+function tickedRemoved() {
+  return (state.removedList || []).filter((j) => state.removedTicked.has(j.id)).map((j) => j.id);
+}
+
+function renderRestoreSelected() {
+  const n = tickedRemoved().length;
+  const button = $("#restore-selected");
+  button.disabled = n === 0;
+  button.textContent = n ? `Restore ${plural(n, "job")}` : "Restore selected";
+}
+
 function renderRemoved() {
   const list = $("#removed-list");
   if (!state.removedList) return;
+  renderRestoreSelected();
   if (!state.removedList.length) {
     list.replaceChildren(
       el("li", { class: "muted", text: "You haven't removed any jobs. The ones you remove show here, to put back." }),
@@ -1002,6 +1022,17 @@ function renderRemoved() {
       return el(
         "li",
         {},
+        el("input", {
+          type: "checkbox",
+          "data-id": j.id,
+          "aria-label": `Select #${j.id} to restore`,
+          checked: state.removedTicked.has(j.id),
+          onchange: (e) => {
+            if (e.target.checked) state.removedTicked.add(j.id);
+            else state.removedTicked.delete(j.id);
+            renderRestoreSelected();
+          },
+        }),
         el(
           "span",
           { class: "removed-name" },
@@ -1473,6 +1504,9 @@ function renderStatus() {
   const button = $("#apply-selected");
   button.disabled = buildable.length === 0;
   button.textContent = buildable.length ? `Apply to ${plural(buildable.length, "job")}` : "Apply to selected";
+  const ready = rebuildableSelected();
+  $("#rebuild-selected").hidden = ready.length === 0;
+  $("#rebuild-selected").textContent = `Rebuild ${plural(ready.length, "job")}`;
   const remove = $("#remove-selected");
   remove.disabled = picked.length === 0;
   remove.textContent = picked.length ? `Remove ${plural(picked.length, "job")}` : "Remove selected";
@@ -1737,8 +1771,15 @@ function buildableSelected() {
   return state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j));
 }
 
-// Apply (new jobs) or Rebuild (ready ones): the dialog names the jobs and says what happens,
-// with this run's options ticked as the server would build them, and starts the run on Build.
+// The ticked jobs Rebuild builds again: the ready ones no run is working on.
+function rebuildableSelected() {
+  return state.jobs.filter(
+    (j) => state.selected.has(j.id) && state.agent && j.status === "ready" && !state.active.has(j.id),
+  );
+}
+
+// Apply (new jobs) or Rebuild (ready ones, or only their essays): the dialog names the jobs and
+// says what happens, with this run's options ticked as the server would build them, and starts the run on Build.
 function applyTo(jobs, rebuild = false) {
   if (!jobs.length) return;
   const n = jobs.length;
@@ -1749,20 +1790,37 @@ function applyTo(jobs, rebuild = false) {
     ...jobs.slice(0, 12).map((j) => el("li", { text: `#${j.id} ${j.company} — ${j.title}` })),
   );
   if (n > 12) list.append(el("li", { text: `…and ${n - 12} more` }));
+  $("#apply-optional-letters").checked = state.applyOptions.optional_letters === true;
+  $("#apply-essays").checked = state.applyOptions.essays === true;
+  $("#apply-essays-only-row").hidden = !rebuild;
+  $("#apply-essays-only").checked = false;
+  state.applying = { ids: jobs.map((j) => j.id), rebuild };
+  renderApplyMode();
+  openDialog($("#apply-dialog"));
+  $("#apply-go").focus();
+}
+
+// What the dialog's run will do: build, rebuild or (ticked there) only redraft the essays, which
+// keeps the resume and letter, so the other options don't apply.
+function renderApplyMode() {
+  const { rebuild } = state.applying;
+  const essaysOnly = rebuild && $("#apply-essays-only").checked;
+  let does = "";
+  if (essaysOnly) {
+    does = "Only the essay answers are written again. The resume and cover letter stay as they are. ";
+  } else if (rebuild) {
+    does =
+      "Each packet is written again from the start. The one it has now moves to an old- folder " +
+      "inside its packet folder, and comes back if the rebuild doesn't finish. ";
+  }
   $("#apply-note").textContent =
-    (rebuild
-      ? "Each packet is written again from the start. The one it has now moves to an old- folder " +
-        "inside its packet folder, and comes back if the rebuild doesn't finish. "
-      : "") +
+    does +
     "They're built in the background, one packet at a time, and each row shows how its packet " +
     "is going. Each takes minutes and uses your agent's plan. If the AI has questions for you, " +
     "the row asks you to answer them. You review and submit each one yourself.";
-  $("#apply-optional-letters").checked = state.applyOptions.optional_letters === true;
-  $("#apply-essays").checked = state.applyOptions.essays === true;
-  $("#apply-go").textContent = rebuild ? "Rebuild" : "Build";
-  state.applying = { ids: jobs.map((j) => j.id), rebuild };
-  openDialog($("#apply-dialog"));
-  $("#apply-go").focus();
+  $("#apply-optional-letters").disabled = essaysOnly;
+  $("#apply-essays").disabled = essaysOnly;
+  $("#apply-go").textContent = essaysOnly ? "Redraft essays" : rebuild ? "Rebuild" : "Build";
 }
 
 async function startApply(event) {
@@ -1771,19 +1829,25 @@ async function startApply(event) {
   closeDialog($("#apply-dialog"));
   if (!applying) return;
   const { ids, rebuild } = applying;
-  const body = {
-    ids,
-    optional_letters: $("#apply-optional-letters").checked,
-    essays: $("#apply-essays").checked,
-  };
-  if (rebuild) body.rebuild = true;
+  const essaysOnly = rebuild && $("#apply-essays-only").checked;
+  const body = essaysOnly
+    ? { ids, essays_only: true }
+    : {
+        ids,
+        optional_letters: $("#apply-optional-letters").checked,
+        essays: $("#apply-essays").checked,
+        ...(rebuild ? { rebuild: true } : {}),
+      };
   showAiSetup("ai-setup-page", "");
   try {
     const { run } = await api("/api/apply", body);
     ids.forEach((id) => state.selected.delete(id));
     const which = run.ids.map((id) => `#${id}`).join(", ");
     const verb = rebuild ? "Rebuilding" : "Building";
-    toast(`${verb} ${run.ids.length === 1 ? "the packet" : "packets"} for ${which}: each row shows how it's going`);
+    const doing = essaysOnly
+      ? "Redrafting the essays"
+      : `${verb} ${run.ids.length === 1 ? "the packet" : "packets"}`;
+    toast(`${doing} for ${which}: each row shows how it's going`);
     await refreshRuns();
     schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
@@ -1944,7 +2008,7 @@ function renderReview() {
           ? []
           : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
   );
-  if (showPage) drawPages(preview, piece.page);
+  if (showPage) drawPages(preview, piece.page, `/api/review/${data.id}/image/${piece.piece}/`);
   const note = $("#review-pdf-note");
   note.textContent = pdfNote(data, piece, pdf);
   note.hidden = !note.textContent;
@@ -2256,7 +2320,7 @@ const ADD_DETAILS = {
   answers: {
     label: "Paste the form's essay questions",
     placeholder:
-      "One question per line. To keep a question's help text (such as its word limit), put it on the line under the question and leave a blank line between questions.",
+      'One question per line. Put help text, such as what to cover, on the line under its question, starting "Help text:".',
   },
 };
 
@@ -2539,10 +2603,22 @@ function drawRun(run) {
   return span;
 }
 
+// An image at its size, from the server (images: the path its name goes after); one of a type
+// the page can't show keeps its place empty.
+function drawImage(run, images) {
+  const shown = run.image && images;
+  const box = shown
+    ? el("img", { class: "doc-image", src: images + encodeURIComponent(run.image), alt: run.alt || "" })
+    : el("span", { class: "doc-image", title: run.alt || null });
+  box.style.width = pt(run.width);
+  box.style.height = pt(run.height);
+  return box;
+}
+
 // A paragraph: an outer box for the space before and after (paddings, so they add up as in
 // Word rather than collapse) around the text box with its indents, border and runs. A tab is
 // an empty inline box sized once the paragraph is on the page (placeTabs).
-function drawParagraph(p) {
+function drawParagraph(p, images) {
   const text = el("div", { class: "doc-text" });
   const s = text.style;
   s.textAlign = p.align;
@@ -2572,11 +2648,17 @@ function drawParagraph(p) {
   }
   let seg = el("span", { class: "doc-seg" });
   text.append(seg);
+  text.docImages = []; // for lineBoxes
   for (const run of p.runs) {
     if (run.tab) {
       seg = el("span", { class: "doc-seg" });
       text.append(tab(), seg);
     } else if (run.br) seg.append(el("br"));
+    else if ("image" in run) {
+      const image = drawImage(run, images);
+      text.docImages.push(image);
+      seg.append(image);
+    }
     else seg.append(drawRun(run));
   }
   const box = el("div", { class: "doc-p" }, text);
@@ -2587,7 +2669,7 @@ function drawParagraph(p) {
   return box;
 }
 
-function drawTable(t) {
+function drawTable(t, images) {
   const table = el("table", { class: t.borders ? "doc-table ruled" : "doc-table" });
   table.append(el("colgroup", {}, ...t.cols.map((w) => {
     const col = el("col");
@@ -2598,7 +2680,7 @@ function drawTable(t) {
   for (const row of t.rows) {
     body.append(el("tr", {}, ...row.cells.map((cell) => {
       const td = el("td", cell.span > 1 ? { colspan: cell.span } : {});
-      for (const block of cell.blocks) td.append(drawBlock(block));
+      for (const block of cell.blocks) td.append(drawBlock(block, images));
       return td;
     })));
   }
@@ -2606,8 +2688,8 @@ function drawTable(t) {
   return table;
 }
 
-function drawBlock(block) {
-  return block.kind === "table" ? drawTable(block) : block.kind === "p" ? drawParagraph(block) : el("div");
+function drawBlock(block, images) {
+  return block.kind === "table" ? drawTable(block, images) : block.kind === "p" ? drawParagraph(block, images) : el("div");
 }
 
 // Size each tab of a paragraph on the page so the text after it starts at (or, for a right
@@ -2637,7 +2719,8 @@ function placeTabs(box, layout) {
   }
 }
 
-function newSheet(pages, page) {
+// A new sheet of that page, with the document's header and footer in its margins: its text area.
+function newSheet(pages, page, layout, images) {
   const body = el("div", { class: "doc-body" });
   const sheet = el("div", { class: "doc-sheet" }, body);
   const s = sheet.style;
@@ -2645,23 +2728,53 @@ function newSheet(pages, page) {
   s.minHeight = pt(page.height);
   s.padding = [page.top, page.right, page.bottom, page.left].map(pt).join(" ");
   pages.append(sheet);
+  body.docMargins = { top: drawMargin(sheet, layout, "header", images), bottom: drawMargin(sheet, layout, "footer", images) };
   return body;
+}
+
+// The document's header (or footer: side) in the sheet's margin, its distance from the sheet's
+// edge: how far it reaches in from that edge, in points (0 when there is none).
+function drawMargin(sheet, layout, side, images) {
+  const part = layout[side];
+  if (!part || !part.blocks.length) return 0;
+  const box = el("div", { class: "doc-margin" });
+  const s = box.style;
+  s.left = pt(layout.page.left);
+  s.right = pt(layout.page.right);
+  s[side === "header" ? "top" : "bottom"] = pt(part.distance);
+  if (side === "header") sheet.prepend(box);
+  else sheet.append(box);
+  for (const block of part.blocks) {
+    const drawn = drawBlock(block, images);
+    box.append(drawn);
+    placeTabs(drawn, layout);
+  }
+  return part.distance + box.getBoundingClientRect().height / PX;
+}
+
+// The page with its top and bottom margins grown to clear a header or footer that reaches past
+// them, as Word does; as it is when those would leave less than a quarter of it for the text.
+function clearMargins(page, reach) {
+  const top = Math.max(page.top, reach.top);
+  const bottom = Math.max(page.bottom, reach.bottom);
+  return page.height - top - bottom < page.height / 4 ? page : { ...page, top, bottom };
 }
 
 // The document's blocks laid onto sheets the size of its pages: each is drawn once on one long
 // sheet and measured, then planPages says which lines of it go on which sheet, and a block
 // split across sheets is drawn on each, clipped to its lines there (drawPiece), so its lines
-// break the same way on both. Then the sheets are scaled to fit.
-function drawPages(preview, layout) {
-  const { page } = layout;
+// break the same way on both. Then the sheets are scaled to fit. images: the path the server
+// serves the document's images under (drawImage).
+function drawPages(preview, layout, images) {
   const pages = el("div", { class: "doc-pages" });
   const frame = el("div", { class: "doc-frame" }, pages);
   preview.append(frame);
+  const measuring = newSheet(pages, layout.page, layout, images);
+  const page = clearMargins(layout.page, measuring.docMargins);
   const room = (page.height - page.top - page.bottom) * PX;
-  const measuring = newSheet(pages, page);
   const boxes = layout.blocks.map((block) => {
     if (block.kind === "break") return null;
-    const box = drawBlock(block);
+    const box = drawBlock(block, images);
     measuring.append(box);
     placeTabs(box, layout);
     return box;
@@ -2670,11 +2783,11 @@ function drawPages(preview, layout) {
   pages.replaceChildren();
   const used = new Set();
   for (const sheet of planPages(items, room)) {
-    const body = newSheet(pages, page);
+    const body = newSheet(pages, page, layout, images);
     for (const piece of sheet) {
       const reuse = !used.has(piece.at);
       used.add(piece.at);
-      drawPiece(body, reuse ? boxes[piece.at] : drawBlock(layout.blocks[piece.at]), piece, reuse ? null : layout);
+      drawPiece(body, reuse ? boxes[piece.at] : drawBlock(layout.blocks[piece.at], images), piece, reuse ? null : layout);
     }
   }
   fitPages(frame);
@@ -2684,8 +2797,9 @@ function drawPages(preview, layout) {
 // may run past the bottom margin, as in Word), its space before, the boundaries between its
 // lines and its paragraph's keep and widow flags. A table's boundaries are those between its
 // rows and, in a row that may split (not cant_split, nor a header row), between its lines
-// (rowCuts); header: where its leading header rows end, which repeat atop each sheet it runs
-// onto (when there are rows after them).
+// (rowCuts); avoid: the ones of those that break a rule of a paragraph in a cell; header: where
+// its leading header rows end, which repeat atop each sheet it runs onto (when there are rows
+// after them).
 function measureBlock(box, block) {
   const { top, height } = box.getBoundingClientRect();
   const item = { height, bottom: height, before: 0, cuts: [] };
@@ -2698,25 +2812,31 @@ function measureBlock(box, block) {
   } else if (box.tBodies && box.tBodies[0]) {
     const rows = [...box.tBodies[0].rows];
     const flags = (r) => (block.rows && block.rows[r]) || {};
+    item.avoid = [];
     let lead = 0;
     while (lead < rows.length && flags(lead).header) lead++;
     if (lead && lead < rows.length) item.header = rows[lead].getBoundingClientRect().top - top;
     rows.forEach((row, r) => {
       if (r) item.cuts.push(row.getBoundingClientRect().top - top);
-      if (!flags(r).cant_split && !flags(r).header) item.cuts.push(...rowCuts(row, top));
+      if (flags(r).cant_split || flags(r).header) return;
+      const { cuts, avoid } = rowCuts(row, top);
+      item.cuts.push(...cuts);
+      item.avoid.push(...avoid);
     });
     item.cuts.sort((a, b) => a - b);
   }
   return item;
 }
 
-// The lines of a paragraph's text, top to bottom: its rectangles grouped by the line they sit on.
+// The lines of a paragraph's text, top to bottom: its rectangles, and its images' (which stand
+// taller than the text beside them), grouped by the line they sit on.
 function lineBoxes(text) {
   const range = document.createRange();
   range.selectNodeContents(text);
   const mid = (r) => (r.top + r.bottom) / 2;
   const lines = [];
-  for (const r of [...range.getClientRects()].filter((r) => r.height > 0).sort((a, b) => a.top - b.top)) {
+  const images = (text.docImages || []).map((image) => image.getBoundingClientRect());
+  for (const r of [...range.getClientRects(), ...images].filter((r) => r.height > 0).sort((a, b) => a.top - b.top)) {
     const line = lines[lines.length - 1];
     const same = line && ((mid(r) >= line.top && mid(r) <= line.bottom) || (mid(line) >= r.top && mid(line) <= r.bottom));
     if (same) {
@@ -2738,18 +2858,34 @@ function lineCuts(text, origin) {
 
 // Where a table row may split, in px from origin: between two lines of one of its cells (in a
 // paragraph or from one to the next), where no line of any cell runs across, as Word splits
-// each cell between its own lines.
+// each cell between its own lines: {cuts, avoid}, avoid being the cuts that would split a cell
+// paragraph that keeps its lines together, or leave one line of a widow-controlled one alone.
 function rowCuts(row, origin) {
   const { top, bottom } = row.getBoundingClientRect();
   const lines = [];
+  const paragraphs = []; // [{lines, keep_lines, widow}]
   const cuts = new Set();
   for (const cell of row.cells) {
-    const own = [...cell.querySelectorAll(".doc-text")].flatMap(lineBoxes).sort((a, b) => a.top - b.top);
+    const own = [];
+    for (const text of cell.querySelectorAll(".doc-text")) {
+      const { keep_lines, widow } = text.parentNode.docBlock || {};
+      const boxes = lineBoxes(text);
+      paragraphs.push({ lines: boxes, keep_lines, widow });
+      own.push(...boxes);
+    }
+    own.sort((a, b) => a.top - b.top);
     lines.push(...own);
     for (const cut of between(own, origin)) cuts.add(cut);
   }
   const across = (y) => lines.some((l) => l.top < y - 0.5 && l.bottom > y + 0.5);
-  return [...cuts].filter((c) => c + origin > top + 0.5 && c + origin < bottom - 0.5 && !across(c + origin));
+  const breaksRule = (y) =>
+    paragraphs.some((p) => {
+      const above = p.lines.filter((l) => (l.top + l.bottom) / 2 < y).length;
+      const below = p.lines.length - above;
+      return above > 0 && below > 0 && (p.keep_lines || (p.widow && (above === 1 || below === 1)));
+    });
+  const found = [...cuts].filter((c) => c + origin > top + 0.5 && c + origin < bottom - 0.5 && !across(c + origin));
+  return { cuts: found, avoid: found.filter((c) => breaksRule(c + origin)) };
 }
 
 // Which part of each measured block goes on which sheet, as Word breaks pages: a list of sheets,
@@ -2760,8 +2896,10 @@ function rowCuts(row, origin) {
 // kept with it) to the sheet the next block starts on; a sheet that begins where the last ran
 // out drops the space before of its first block. A rule is dropped where keeping it would need
 // more than a sheet. A table that runs onto another sheet starts it with its header rows again,
-// a piece {at, from: 0, to: header, header: true}. items: {kind: "break"} or {height, bottom,
-// before, cuts, keep_next, keep_lines, widow, header} (measureBlock).
+// a piece {at, from: 0, to: header, header: true}; it isn't split at a cut to avoid (a rule of a
+// paragraph in a cell), nor where only header rows would be left above: it then starts on the
+// next sheet. items: {kind: "break"} or {height, bottom, before, cuts, avoid, keep_next,
+// keep_lines, widow, header} (measureBlock).
 function planPages(items, room) {
   const sheets = [[]];
   let y = 0;
@@ -2774,12 +2912,15 @@ function planPages(items, room) {
     natural = true;
   };
   const start = (item) => (natural && !sheet().length ? item.before || 0 : 0);
+  // Whether a table may split at this cut, going by its cells' rules and its header rows.
+  const allowed = (item, cut) => !(item.avoid && item.avoid.includes(cut)) && !(cut <= item.header);
   // The least of a block that must go on the sheet it starts on: a line, two with widow
   // control, all of it when its lines keep together.
   const head = (item) => {
-    const n = item.cuts.length;
+    const cuts = item.cuts.filter((c) => allowed(item, c));
+    const n = cuts.length;
     if (!n || item.keep_lines || (item.widow && n < 2)) return item.bottom;
-    return item.cuts[item.widow ? 1 : 0];
+    return cuts[item.widow ? 1 : 0];
   };
   // How far a run of keep-with-next blocks from i reaches into the block after it, or null
   // when nothing follows it to keep with (the end, or a page break).
@@ -2818,6 +2959,7 @@ function planPages(items, room) {
       const left = item.cuts.filter((c) => c > from);
       const fit = left.filter((c) => fits(c - from)).length;
       let lines = item.keep_lines && !empty ? 0 : fit;
+      while (lines > 0 && !allowed(item, left[lines - 1])) lines -= 1;
       if (item.widow && left.length + 1 - lines === 1) lines -= 1;
       if (item.widow && lines === 1) lines = 0;
       if (lines <= 0 && !empty) {
@@ -3350,7 +3492,6 @@ function showAiKey(view) {
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
-  showAiCap(view);
 }
 
 // What a provider opens here, in a line.
@@ -3416,6 +3557,7 @@ function providerCard(p) {
     action,
     action && keyForm && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
     keyForm,
+    p.connected && p.cap ? capForm(p) : null,
   );
 }
 
@@ -3699,56 +3841,67 @@ async function finishSignIn() {
   return true;
 }
 
-// The monthly cap on the account's own key: its own amount, none, or the server's default.
 function dollars(usd) {
   return `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 }
 
-function showAiCap(view) {
-  const cap = view.cap || {};
-  $("#ai-cap-form").hidden = !view.saved;
-  $("#ai-cap-error").hidden = true;
-  const none = Boolean(cap.own) && cap.monthly_usd === null;
+// The monthly cap on a connected provider's key, on its card: the account's own amount, none, or
+// the server's default for it.
+function capForm(p) {
+  const { own, monthly_usd: usd, default: listed } = p.cap;
+  const none = own && usd === null;
+  const what = `Apply, AI-checked scans and setup drafts on your ${p.label} key`;
   let status;
-  if (none) {
-    status = "No cap: Apply, AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
-  } else if (cap.own) {
-    status = `Apply, AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
-  } else if (cap.default != null) {
-    status = `Apply, AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
-  } else {
-    status = "This server sets no cap on your AI. Set one to pause Apply, scans and drafts at an amount each month.";
-  }
-  $("#ai-cap-status").textContent = status;
-  $("#ai-cap-none").checked = none;
-  $("#ai-cap-input").disabled = none;
-  const amount = cap.own ? cap.monthly_usd : cap.default;
-  $("#ai-cap-input").value = amount == null ? "" : String(amount);
+  if (none) status = `No cap: ${what} stop only at ${p.label}'s own limits.`;
+  else if (own) status = `${what} pause for the month at ${dollars(usd)} spent.`;
+  else if (listed != null) status = `${what} pause for the month at ${dollars(listed)} spent, this server's default.`;
+  else status = `No cap is set on your ${p.label} key. Set one to pause Apply, scans and drafts at an amount each month.`;
+  const amount = own ? usd : listed;
+  const input = el("input", {
+    type: "number",
+    class: "ai-cap-input",
+    min: "0.01",
+    max: "100000",
+    step: "0.01",
+    inputmode: "decimal",
+    disabled: none,
+    "aria-label": `Monthly cap on ${p.label} in US dollars`,
+  });
+  input.value = amount == null ? "" : String(amount);
+  const box = el("input", {
+    type: "checkbox",
+    class: "ai-cap-box",
+    checked: none,
+    "aria-label": `No cap on ${p.label}`,
+    onchange: () => (input.disabled = box.checked),
+  });
+  return el(
+    "form",
+    {
+      class: "ai-key-form ai-cap-form",
+      novalidate: true,
+      onsubmit: (e) => {
+        e.preventDefault();
+        saveAiCap(p, box.checked ? null : input.value);
+      },
+    },
+    el("span", { class: "ai-key-label", text: "Monthly spending cap" }),
+    el("p", { class: "muted small ai-cap-status", text: status }),
+    el("span", {}, "$ ", input),
+    el("label", { class: "ai-cap-none" }, box, " No cap"),
+    el("button", { type: "submit", text: "Save cap" }),
+  );
 }
 
-async function saveAiCap(e) {
-  e.preventDefault();
-  const error = $("#ai-cap-error");
-  error.hidden = true;
-  let monthly = null;
-  if (!$("#ai-cap-none").checked) {
-    monthly = Number($("#ai-cap-input").value);
-    if (!$("#ai-cap-input").value.trim() || !(monthly > 0)) {
-      error.textContent = "Type a monthly amount in US dollars, or tick No cap";
-      error.hidden = false;
-      return;
-    }
+// typed: the amount in the box, or null for no cap.
+async function saveAiCap(p, typed) {
+  const monthly = typed === null ? null : Number(typed);
+  if (monthly !== null && !(monthly > 0)) {
+    aiError(`Type a monthly amount in US dollars for ${p.label}, or tick No cap`);
+    return;
   }
-  $("#ai-cap-save").disabled = true;
-  try {
-    showAiKey(await api("/api/ai-key/cap", { monthly_usd: monthly }));
-    toast(monthly === null ? "Removed the cap on your AI" : `Capped your AI at ${dollars(monthly)} a month per provider`);
-  } catch (err) {
-    error.textContent = err.message;
-    error.hidden = false;
-  } finally {
-    $("#ai-cap-save").disabled = false;
-  }
+  const done = monthly === null ? `Removed the cap on ${p.label}` : `Capped ${p.label} at ${dollars(monthly)} a month`;
+  await aiKeyChanged(() => api("/api/ai-key/cap", { monthly_usd: monthly, provider: p.id }), done, p.label);
 }
 
 // Each job a run is working on now, and what for it: "running" (with the run's step) or
@@ -4784,13 +4937,12 @@ function wire() {
   $("#apply-form").addEventListener("submit", startApply);
   $("#apply-cancel").addEventListener("click", () => closeDialog($("#apply-dialog")));
   $("#apply-dialog").addEventListener("close", () => (state.applying = null));
-  $("#ai-cap-form").addEventListener("submit", saveAiCap);
-  $("#ai-cap-none").addEventListener("change", () => {
-    $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
-  });
   $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
+  $("#rebuild-selected").addEventListener("click", () => applyTo(rebuildableSelected(), true));
+  $("#apply-essays-only").addEventListener("change", renderApplyMode);
   $("#remove-selected").addEventListener("click", () => removeSelected());
   $("#removed-jobs").addEventListener("click", () => openRemoved());
+  $("#restore-selected").addEventListener("click", () => restoreJobs(tickedRemoved()));
   $("#removed-close").addEventListener("click", () => closeDialog($("#removed-dialog")));
   $("#removed-dialog").addEventListener("close", () => (state.removedList = null));
   $("#check-links").addEventListener("click", () => openLinks());

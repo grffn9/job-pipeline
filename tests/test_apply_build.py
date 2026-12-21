@@ -691,6 +691,60 @@ def test_agent_fill_reads_form_first_for_unreadable_board(env, monkeypatch):
     assert (env.folder() / apply.ANSWERS).is_file()
 
 
+FORM_URL = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"  # job #1's
+
+
+def saved_read(env, *fields, **kw):
+    """Keep a browser read of job #1's form, as the review does; the folder it is in."""
+    from job_pipeline import agent_fill
+
+    folder = env.tmp / "runs" / "forms"
+    agent_fill.save_form(folder / "1.json", list(fields), **{"url": FORM_URL, **kw})
+    return folder
+
+
+def test_agent_fill_uses_the_reviews_browser_read_and_says_so(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: pytest.fail("read again"))
+    folder = saved_read(env, Field("Why Acme?", "long", True, "q_essay", "Share your motivations"))
+    env.posting = Posting("", None, "page")  # the page the board gives has no text
+    kept = agent_fill.load_form(folder / "1.json")
+    agent_fill.save_form(folder / "1.json", kept, url=FORM_URL, text=POSTING)
+    out, _ = env.build(agent_fill=True, essays=True, browser_forms=folder)
+    assert out.status == "built", out.message
+    assert "application form not read" not in "\n".join(out.flags)
+    assert "## 1. Why Acme?" in (env.folder() / apply.ANSWERS).read_text(encoding="utf-8")
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    asks = notes.split("## Questions the application asks")[1]
+    assert "The form as the browser read it on 20" in asks and "used again for this build" in asks
+
+
+def test_a_rule_on_using_ai_the_saved_read_found_stops_the_build(env, monkeypatch):
+    folder = saved_read(env, Field("Resume", "file", True, "resume"), rule=BAN)
+    env.posting = Posting(POSTING, None, "page")
+    out, runner = env.build(agent_fill=True, browser_forms=folder)
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []
+
+
+def test_agent_fill_reads_the_form_when_the_saved_read_is_another_pages(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(url)
+        return [Field("First Name", "short", True, "first_name")], "Apply here.", None
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    folder = saved_read(env, Field("Resume", "file", True, "resume"), url="https://beta/jobs/1")
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build(agent_fill=True, browser_forms=folder)
+    assert out.status == "built" and reads == [FORM_URL]
+    assert "used again" not in (env.folder() / "notes.md").read_text(encoding="utf-8")
+
+
 def test_agent_fill_reads_the_form_on_the_fill_steps_browser_profile(env, monkeypatch):
     from job_pipeline import agent_fill
 
@@ -3145,6 +3199,29 @@ def test_more_essay_questions_are_drafted_after_the_answers_already_there(env):
     assert not apply.was_added(env.folder(), "answers")  # the build wrote answers.md
     assert undo(env, "answers").status == "undone"  # Undo last change takes them back
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_more_essay_questions_are_told_which_ones_are_already_answered(env):
+    path = essays_built(env)
+    asked = apply.answered_questions(path.read_text(encoding="utf-8"))
+    assert len(asked) == 2
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    listed, _, done = runner.prompts[0].partition("### Questions already answered")
+    assert "1. Why now?" in listed
+    assert "`answers.md`" in done and "don't repeat a story" in done
+    assert all(f"- {q}\n" in done and q not in listed for q in asked)
+
+
+def test_a_first_draft_of_the_essays_lists_no_answered_questions(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, runner = env.build(FakeRunner([Run(), Run(answers=answers(WHY, STORY))]), essays=True)
+    assert out.status == "built", out.message
+    assert "already answered" not in runner.prompts[1]
+    (env.folder() / "answers.md").unlink()
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    assert "already answered" not in runner.prompts[0]
 
 
 def test_a_failed_run_for_more_questions_leaves_the_answers_as_they_were(env):

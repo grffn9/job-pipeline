@@ -78,21 +78,9 @@
         <section class="ai-key" id="ai-key" aria-labelledby="ai-key-title" hidden>
           <h2 id="ai-key-title">Your AI</h2>
           <p class="muted" id="ai-key-status"></p>
-          <!-- One card per provider: sign in, paste a key, or disconnect (app.js providerCard). -->
+          <!-- One card per provider: sign in, paste a key, cap its spend, or disconnect (app.js providerCard). -->
           <ul class="ai-providers" id="ai-providers" aria-label="AI providers"></ul>
           <p class="survey-error" id="ai-key-error" role="alert" hidden></p>
-          <!-- The monthly cap on the account's own key (app.js showAiCap). -->
-          <form class="ai-key-form" id="ai-cap-form" hidden>
-            <label for="ai-cap-input" class="ai-key-label">Monthly spending cap, per provider</label>
-            <p class="muted small ai-cap-status" id="ai-cap-status"></p>
-            <span class="ai-cap-amount">$
-              <input type="number" id="ai-cap-input" min="0.01" max="100000" step="0.01"
-                     inputmode="decimal" aria-label="Monthly cap in US dollars">
-            </span>
-            <label class="ai-cap-none"><input type="checkbox" id="ai-cap-none"> No cap</label>
-            <button type="submit" id="ai-cap-save">Save cap</button>
-          </form>
-          <p class="survey-error" id="ai-cap-error" role="alert" hidden></p>
         </section>
       </div>
     </section>
@@ -126,6 +114,9 @@
                 title="See the jobs you removed and put any back">Removed jobs</button>
         <button type="button" id="remove-selected" disabled
                 title="Remove the ticked jobs: a scan won't add them again">Remove selected</button>
+        <!-- Shown while ready jobs are ticked (app.js renderStatus). -->
+        <button type="button" id="rebuild-selected" hidden
+                title="Build the ticked ready jobs' packets again"></button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
       </div>
       <!-- The setup survey's company pull, while it is still adding jobs (app.js showPullProgress). -->
@@ -303,6 +294,7 @@
       <p class="muted" id="apply-note"></p>
       <fieldset class="apply-options">
         <legend>For this run</legend>
+        <label class="toggle" id="apply-essays-only-row" hidden><input type="checkbox" id="apply-essays-only"> Only redraft the essays</label>
         <label class="toggle"><input type="checkbox" id="apply-optional-letters"> Write cover letters the posting marks optional</label>
         <label class="toggle"><input type="checkbox" id="apply-essays"> Draft answers to the form's essay questions</label>
       </fieldset>
@@ -313,13 +305,16 @@
     </form>
   </dialog>
   <!-- The questions a run's AI asks, opened from its row's Answer questions (app.js). -->
-  <!-- The jobs you removed, each with a Restore button (app.js openRemoved). -->
+  <!-- The jobs you removed, each with a tick for Restore selected and a Restore button of its
+       own (app.js openRemoved). -->
   <dialog id="removed-dialog" aria-labelledby="removed-title">
     <div class="questions">
       <h2 id="removed-title">Removed jobs</h2>
-      <p class="muted">Scans leave these out. Restore one to put it back on your table as it was.</p>
+      <p class="muted">Scans leave these out. Restore one, or tick several and restore them
+        together, to put them back on your table as they were.</p>
       <ul class="removed-list" id="removed-list"></ul>
       <div class="dialog-actions">
+        <button type="button" id="restore-selected" disabled>Restore selected</button>
         <button type="button" class="primary" id="removed-close">Done</button>
       </div>
     </div>
