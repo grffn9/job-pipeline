@@ -153,3 +153,98 @@ def test_signing_in_after_an_ai_sign_in_carries_on_to_finish_it(server, browser)
         form.get_by_role("button", name="Sign in").click()
     expect(page).to_have_url(server + "/")
     assert finish.value.post_data_json == {"code": "c1", "state": "s1"}
+
+
+def test_emailed_links_in_a_browser(tmp_path, browser):
+    """Invite, verify and forgotten-password links as they are mailed, opened from another site."""
+    sent = []
+
+    class Mailer:
+        def __getattr__(self, kind):
+            return lambda email, code: sent.append((kind, email, code))
+
+    spaces = {}
+    app = ui.App(
+        workspace_for=lambda user: spaces.setdefault(
+            user["email"], workspace(tmp_path / user["email"])
+        ),
+        suggest=lambda *a: [],
+        users=UserStore(tmp_path / "users.db", owner=OWNER),
+        local_owner=True,
+        mailer=Mailer(),
+        background=lambda work: work(),
+    )
+    srv = ui.serve(app, port=0)
+    threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        page = browser.new_page()
+        page.goto(url + "/signin#signup")
+        sign_up(page, "Owner", OWNER)
+        expect(page).to_have_url(url + "/")
+
+        page.goto(url + "/account")
+        page.get_by_role("button", name="Email me a verification link").click()
+        expect(page.locator("#verify-status")).to_contain_text("on its way")
+        # A click in webmail: the session cookie is SameSite=Strict, so it isn't sent
+        page.route("https://mail.example/", lambda r: r.fulfill(
+            body=f'<a href="{url}/account#verify={sent[-1][2]}">Verify</a>',
+            content_type="text/html",
+        ))  # fmt: skip
+        page.goto("https://mail.example/")
+        page.get_by_role("link", name="Verify").click()
+        expect(page.locator("#verify-status")).to_have_text("Your email is verified.")
+        assert app.users.verified(OWNER)
+
+        page.get_by_label("Invite someone by email").fill("pat@example.com")
+        page.get_by_role("button", name="Email an invite").click()
+        expect(page.locator("#mail-done")).to_have_text("Emailed an invite to pat@example.com.")
+        expect(page.locator("#code-box")).to_be_hidden()
+        assert sent[-1][:2] == ("invite", "pat@example.com")
+
+        page.get_by_role("button", name="Sign out").click()
+        page.get_by_role("link", name="Email me a reset link").click()
+        page.locator("#form-forgot").get_by_label("Email").fill(OWNER)
+        page.get_by_role("button", name="Email me a reset link").click()
+        expect(page.locator("#forgot-done")).to_be_visible()
+        assert sent[-1][:2] == ("forgotten", OWNER)
+
+        other = browser.new_page()
+        other.goto(f"{url}/signin#reset={sent[-1][2]}")
+        form = other.locator("#form-reset")
+        expect(form.get_by_label("Reset code")).to_have_value(sent[-1][2])
+        form.get_by_label("Email").fill(OWNER)
+        form.get_by_label("New password", exact=True).fill("a new long password")
+        form.get_by_label("Confirm new password").fill("a new long password")
+        form.get_by_role("button", name="Set password and sign in").click()
+        expect(other).to_have_url(url + "/")
+
+        # signed out, a verification link signs in first and then finishes
+        fresh = browser.new_context().new_page()
+        fresh.goto(f"{url}/account#verify={app.users.verification_code(OWNER)}")
+        expect(fresh.locator("#auth-lead")).to_have_text("Sign in to verify your email.")
+        signin = fresh.locator("#form-signin")
+        signin.get_by_label("Email").fill(OWNER)
+        signin.get_by_label("Password").fill("a new long password")
+        signin.get_by_role("button", name="Sign in").click()
+        expect(fresh.locator("#verify-status")).to_have_text("Your email is verified.")
+        expect(fresh).to_have_url(url + "/account")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_without_email_the_pages_offer_none(server, browser):
+    page = browser.new_page()
+    page.goto(server + "/signin#forgot")
+    expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+    expect(page.get_by_role("link", name="Email me a reset link")).to_be_hidden()
+    expect(page.get_by_role("link", name="Use a reset code")).to_be_visible()
+    page.goto(server + "/signin")
+    page.get_by_role("link", name="Create an account").click()
+    sign_up(page, "Owner", OWNER)
+    expect(page).to_have_url(server + "/")
+    page.goto(server + "/account")
+    expect(page.get_by_role("button", name="Make an invite code")).to_be_visible()
+    expect(page.get_by_role("button", name="Email an invite")).to_be_hidden()
+    expect(page.locator("#verify")).to_be_hidden()

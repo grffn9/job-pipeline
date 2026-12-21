@@ -23,8 +23,9 @@ Remaining limits and why they remain:
 - `apply --fill` and `--agent-fill` use a browser on the server and remain terminal workflows.
   The page offers only `read-form`, which reads without submitting in each account's browser
   profile. Offering interactive server browser control on the page needs a separate design.
-- The app does not verify email ownership or send invite and reset codes by email. The owner
-  hands codes to people directly, as intended for private deployment. Failed sign-ins are
+- With a mail server set (`SMTP_HOST`; [Email](WEB.md#email)) the page emails invite, reset and
+  verification links; without one the owner hands codes to people directly. Sign-up stays
+  invite-only either way: public sign-up is a charter non-goal. Failed sign-ins are
   limited per email and sign-in tries per client address (in memory, per server process), but
   there is no second factor or CAPTCHA. Those need separate design and are outside invite-code
   management.
