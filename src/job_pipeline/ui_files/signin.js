@@ -46,7 +46,7 @@ function show(mode, focus = true) {
   }
   $("#auth-title").textContent = MODES[mode].title;
   $("#auth-lead").textContent = MODES[mode].lead;
-  document.title = `${MODES[mode].title} · job-pipeline`;
+  document.title = `${MODES[mode].title} · Job Pipeline`;
   showError("");
   const first = $(`#form-${mode} input`);
   if (focus && first) first.focus();

@@ -90,7 +90,7 @@ says which jobs are now in Removed jobs. Outside the page, `job-pipeline list --
 shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
 too.
 
-**Check links** in the toolbar checks again that each saved job's link still opens its posting,
+**Check links** at the top of Jobs checks again that each saved job's link still opens its posting,
 since a posting can close after the scan that found it. It runs in the background, a few seconds
 apart on each site, and lists the links that are dead, each with the reason (it leads nowhere,
 opens another page, or the posting has closed), apart from the ones it couldn't check (the page

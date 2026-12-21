@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="job-pipeline-token" content="{{TOKEN}}">
-  <title>job-pipeline</title>
+  <title>Job Pipeline</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f6b4f'/%3E%3Cpath d='M6 7.5h12M6 12h8M6 16.5h4' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
   <script src="/onboarding.js" defer></script>
@@ -12,7 +13,7 @@
 <body>
   <div id="app-shell">
   <header class="top">
-    <span class="brand">job-pipeline</span>
+    <span class="brand"><svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><rect width="24" height="24" rx="6"/><path d="M6 7.5h12M6 12h8M6 16.5h4"/></svg><span class="brand-name">Job Pipeline</span></span>
     <nav class="tabs" role="tablist" aria-label="Views">
       <!-- Hidden until the profile is set up: onboarding.js shows them (app.js lockTabs). -->
       <button type="button" role="tab" id="tab-btn-jobs" data-tab="jobs" aria-selected="false" hidden>
@@ -85,6 +86,21 @@
     </section>
 
     <section class="tab" id="tab-jobs" role="tabpanel" aria-labelledby="tab-btn-jobs" hidden>
+      <header class="page-head">
+        <div class="page-title">
+          <h1>Jobs</h1>
+          <p>Roles from company career sites, ranked by how well they fit your profile.</p>
+        </div>
+        <div class="page-actions">
+          <!-- The saved jobs' links checked again, to remove the dead ones you pick (app.js openLinks). -->
+          <button type="button" class="quiet" id="check-links"
+                  title="Check that each saved job's link still opens its posting">Check links</button>
+          <button type="button" class="quiet" id="refresh">Refresh</button>
+          <button type="button" id="discover-jobs"
+                  title="Search online job aggregators and resolve postings to company career sites">Online discovery</button>
+          <button type="button" id="add-job">Add job</button>
+        </div>
+      </header>
       <div class="toolbar">
         <input type="search" id="search" placeholder="Filter every column…" aria-label="Filter jobs">
         <div class="chips" id="status-chips" role="group" aria-label="Status"></div>
@@ -93,13 +109,6 @@
         <!-- Shown once rows have been moved into your own order (app.js renderStatus). -->
         <button type="button" id="order-reset" hidden
                 title="Forget the order you moved the rows into and show them best first">Back to rank order</button>
-        <button type="button" id="add-job">Add job</button>
-        <button type="button" id="discover-jobs"
-                title="Search online job aggregators and resolve postings to company career sites">Online discovery</button>
-        <button type="button" id="refresh">Refresh</button>
-        <!-- The saved jobs' links checked again, to remove the dead ones you pick (app.js openLinks). -->
-        <button type="button" id="check-links"
-                title="Check that each saved job's link still opens its posting">Check links</button>
         <!-- Shown once the account has removed jobs, to put any back (app.js openRemoved). -->
         <button type="button" id="removed-jobs" hidden
                 title="See the jobs you removed and put any back">Removed jobs</button>
@@ -115,7 +124,6 @@
       <section class="discover-status small" id="discover-status" role="status" hidden></section>
       <div class="formula-bar" aria-live="polite">
         <span class="cell-ref" id="cell-ref">—</span>
-        <span class="fx">fx</span>
         <span class="cell-value" id="cell-value"></span>
         <button type="button" id="cell-reset" class="cell-reset" hidden>Let scans update this again</button>
       </div>
@@ -135,6 +143,17 @@
     </section>
 
     <section class="tab" id="tab-companies" role="tabpanel" aria-labelledby="tab-btn-companies" hidden>
+      <header class="page-head">
+        <div class="page-title">
+          <h1>Companies</h1>
+          <p>The employers whose career sites are scanned for you.</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="quiet" id="companies-refresh">Refresh</button>
+          <button type="button" id="refresh-checked-companies" title="Refresh all checked companies">Refresh checked</button>
+          <button type="button" id="scan-selected">Scan checked companies</button>
+        </div>
+      </header>
       <div class="toolbar">
         <input type="search" id="company-search" placeholder="Filter companies…" aria-label="Filter companies">
         <form class="company-add" id="company-add-form">
@@ -144,10 +163,6 @@
                  placeholder="Career URL (optional if name given)" aria-label="Its careers page">
           <button type="submit" class="primary" id="company-add">Add company</button>
         </form>
-        <span class="spacer"></span>
-        <button type="button" id="scan-selected">Scan checked companies</button>
-        <button type="button" id="refresh-checked-companies" title="Refresh all checked companies">Refresh checked</button>
-        <button type="button" id="companies-refresh">Refresh</button>
       </div>
       <div class="scan-summary small" id="scan-summary" role="status" hidden></div>
       <p class="company-help muted small">
@@ -180,6 +195,15 @@
          interviews, the interviews it has had, and practice questions and prep advice from the
          account's AI. Every job, interview and AI text is set as text, never as markup. -->
     <section class="tab" id="tab-interviews" role="tabpanel" aria-labelledby="tab-btn-interviews" hidden>
+      <header class="page-head">
+        <div class="page-title">
+          <h1>Interview Prep</h1>
+          <p>Track each job's stage and interviews, then practise with questions drawn from its posting and your profile.</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="quiet" id="interviews-refresh">Refresh</button>
+        </div>
+      </header>
       <div class="toolbar">
         <form class="interview-track" id="interview-track-form">
           <select id="interview-track-job" aria-label="Job to track" required></select>
@@ -193,16 +217,8 @@
           </select>
           <button type="submit" class="primary" id="interview-track">Track this job</button>
         </form>
-        <span class="spacer"></span>
-        <button type="button" id="interviews-refresh">Refresh</button>
       </div>
       <div class="interview-page">
-        <p class="muted small interview-help">
-          Keep each job's stage (applied, screening, interviewing, offer, rejected or withdrawn),
-          its upcoming interviews and who the interviewer is, and a log of the interviews you've
-          had with their outcomes. Generate practice questions and prep advice for a job from its
-          posting, your profile and those interviews.
-        </p>
         <!-- Shown when generating prep finds no AI connected (app.js showInterviewAiSetup). -->
         <div class="interview-ai-setup" id="interview-ai-setup" role="alert" hidden>
           <p><strong>Set up your AI</strong> to get practice questions and prep advice.
@@ -219,7 +235,7 @@
 
     <section class="tab" id="tab-data" role="tabpanel" aria-labelledby="menu-data" hidden>
       <div class="data-page">
-        <h2>Your data</h2>
+        <h1>Your data</h1>
         <p class="muted">Download a zip of everything this account keeps: your jobs as a
           spreadsheet, your profile answers and uploads, and every application packet's files.</p>
         <!-- Shown once the account has something to put in the zip (app.js showDownload). -->
