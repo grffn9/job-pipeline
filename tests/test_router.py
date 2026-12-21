@@ -194,6 +194,60 @@ def test_the_prompt_functions_name_their_task(keys):
         r.run("p")
 
 
+def test_a_web_task_falls_back_to_what_a_model_knows_only_after_every_searching_one(keys):
+    recall = frozenset({"suggest_companies"})
+    script = Script(search=LimitError("429"), knows='{"ok": 1}')
+    r = make([api("knows", 10, web=False, recall=recall, account="k"),
+              api("search", 5, account="s")], script)  # fmt: skip
+    assert [b.id for b in r.ranked("suggest_companies")] == ["search", "knows"]
+    out = r.run("p", task="suggest_companies")
+    assert isinstance(out, ai_adapters.Recalled) and script.calls == [
+        ("search", True), ("knows", False)]  # fmt: skip
+
+
+def test_a_decision_model_cant_put_a_model_that_cant_search_first(keys):
+    recall = frozenset({"suggest_companies"})
+    r = make([api("a"), api("b"), api("knows", 10, web=False, recall=recall)], Script())
+    seen = []
+    r.deciders = [api("decider")]
+    r.decide = {"fake": lambda d, state, q: seen.append(q["backend"]["criteria"]) or Answers()}
+    r.run("p", task="suggest_companies")
+    assert list(seen[0]) == ["a", "b"]
+
+
+def test_a_limit_on_a_recalled_answer_pauses_the_whole_account(keys):
+    recall = frozenset({"suggest_companies"})
+    r = make([api("knows", web=False, recall=recall, account="k")],
+             Script(knows=LimitError("429", 60)))  # fmt: skip
+    with pytest.raises(llm.LLMError):
+        r.run("p", task="suggest_companies")
+    assert r.blocked(r.backends[0]).startswith("paused until")
+
+
+@pytest.mark.parametrize("task", ["classify", "scan_site"])
+def test_recall_takes_only_web_tasks_the_backend_has_a_skill_for(tmp_path, task):
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "tasks: {classify: {}, scan_site: {web: true}}\n"
+        "backends:\n  - {id: x, adapter: openai, baseUrl: 'https://x.example', model: m,"
+        f" apiKeyEnv: K, recall: [{task}], skills: {{classify: 5}}}}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(llm.LLMError, match="recall needs web tasks"):
+        router.load_config(path)
+
+
+@pytest.mark.parametrize("source, kept", [("greenhouse", "greenhouse"), ("llm", "none")])
+def test_a_recalled_board_is_kept_only_when_it_can_be_probed(keys, source, kept):
+    script = Script(knows=json.dumps({"source": source, "careers_url": "https://globex.com/jobs"}))
+    r = Router(
+        {"find_board": Task("find_board", web=True)},
+        [api("knows", web=False, skills={"find_board": 5}, recall=frozenset({"find_board"}))],
+        adapters={"fake": script},
+    )
+    assert llm.find_board("Globex", {}, r)["source"] == kept
+
+
 # ---------------------------------------------------------------- adapters
 
 

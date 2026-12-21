@@ -48,6 +48,13 @@ SHORTLIST = 8  # top-scored candidates a decision model chooses between
 WEB_PAUSE = "+web"  # ledger pause keys for a limit hit while searching the web
 EXCERPT_CHARS = 1500  # of the prompt a decision model reads
 CUT = "\n[...]\n"
+# Put before a web task's prompt when a backend with no web search takes it (BackendSpec.recall).
+NO_WEB_NOTE = (
+    "You have no web access or tools for this task. Where the instructions below say to search "
+    "the web, open pages or check a source, use what you already know instead. Leave out "
+    "anything you aren't confident of; never make up a name, link or identifier. Reply in the "
+    "format asked for, without mentioning this.\n\n"
+)
 COST_TEXT = {"subscription": "included in a subscription", "free": "free"}
 
 
@@ -76,6 +83,9 @@ class BackendSpec:
     # Runs only on a signed-in person's own key (Router.load own), never on the server's: the
     # owner's plans, whose key only their AI profile in the portal hands out.
     own_only: bool = False
+    # Web tasks it may answer from what it knows, with no web search, when no backend that
+    # searches can take them: only tasks whose answer a person or the code checks afterwards.
+    recall: frozenset[str] = frozenset()
     effort: str = ""
     max_tokens: int = 0
     price_input: float = 0.0
@@ -101,6 +111,14 @@ class BackendSpec:
         if not os.environ.get(self.api_key_env, "").strip():
             return f"{self.api_key_env} isn't set"
         return ""
+
+    def fits(self, task: Task) -> bool:
+        """Whether it can do this kind of task at all, set up here or not."""
+        return (
+            task.name in self.skills
+            and (self.web or not task.web or task.name in self.recall)
+            and (self.sandboxed or not task.untrusted)
+        )
 
     def score(self, task: Task) -> float:
         cost = math.log10(1 + max(self.price_output, 0.0))
@@ -164,6 +182,10 @@ def _backend(b: dict, tasks: dict[str, Task], where: str) -> BackendSpec:
         if task_name not in tasks:
             raise LLMError(f"{where}: backend {bid} has a skill for unknown {task_name}")
         skills[task_name] = _number(value, f"{bid}.skills.{task_name}")
+    recall = frozenset(b.get("recall") or ())
+    for task_name in sorted(recall):
+        if task_name not in skills or not tasks[task_name].web:
+            raise LLMError(f"{where}: backend {bid} recall needs web tasks it has a skill for")
     if adapter in ai_adapters.DECIDERS and skills:
         raise LLMError(f"{where}: decision backend {bid} only decides, so it takes no skills")
     extra = b.get("extraBody") or {}
@@ -183,6 +205,7 @@ def _backend(b: dict, tasks: dict[str, Task], where: str) -> BackendSpec:
         web_tool=str(b.get("webTool") or ""),
         sandboxed=bool(b.get("sandboxed")),
         own_only=bool(b.get("ownOnly")),
+        recall=recall,
         effort=str(b.get("effort") or ""),
         max_tokens=int(b.get("maxTokens") or 0),
         price_input=_number(price.get("input", 0), f"{bid}.price.input"),
@@ -454,32 +477,34 @@ class Router:
         return bool(var) and b.adapter != "cli" and b.api_key_env == var
 
     def ranked(self, task: str, web: bool = False) -> list[BackendSpec]:
-        """The backends that can take this task here, best score first."""
+        """The backends that can take this task here, best score first; for a web task, any that
+        can't search and would answer from what they know (recall) come after all that can."""
         t = self._task(task, web)
         able = [
             b
             for b in self.backends
-            if t.name in b.skills
-            and (b.web or not t.web)
-            and (b.sandboxed or not t.untrusted)
+            if b.fits(t)
             and b.id not in self._missing
             and not b.missing()
-            and not self.blocked(b, t.web)
+            and not self.blocked(b, t.web and b.web)
         ]
         order = {b.id: i for i, b in enumerate(self.backends)}
         return sorted(
             able,
-            key=lambda b: (-(1 if self._matches_provider(b) else 0), -b.score(t), order[b.id]),
+            key=lambda b: (
+                t.web and not b.web,
+                -(1 if self._matches_provider(b) else 0),
+                -b.score(t),
+                order[b.id],
+            ),
         )
 
     def _none_available(self, t: Task) -> LLMError:
         """What would let some backend take this task: the keys to set, the CLIs to install."""
-        fits = [
-            b
-            for b in self.backends
-            if t.name in b.skills and (b.web or not t.web) and (b.sandboxed or not t.untrusted)
+        fits = [b for b in self.backends if b.fits(t)]
+        resting = [
+            (b, why) for b in fits if not b.missing() and (why := self.blocked(b, t.web and b.web))
         ]
-        resting = [(b, why) for b in fits if not b.missing() and (why := self.blocked(b, t.web))]
         if resting:
             shown = "; ".join(f"{b.label} {why}" for b, why in resting[:4])
             return LLMError(f"no AI model can do {t.name} right now: {shown}")
@@ -538,7 +563,8 @@ class Router:
 
     def _decided(self, t: Task, prompt: str, ranked: list[BackendSpec]) -> list[BackendSpec]:
         """ranked with the decision model's pick moved first; unchanged if none answers."""
-        shortlist = ranked[:SHORTLIST]
+        # a backend that can't search never goes ahead of one that can
+        shortlist = [b for b in ranked if not t.web or b.web == ranked[0].web][:SHORTLIST]
         if len(shortlist) < 2:
             return ranked
         request = None
@@ -580,7 +606,8 @@ class Router:
         errors: list[str] = []
         failed = 0
         for b in ranked:
-            if b is not ranked[0] and (why := self.blocked(b, t.web)):  # paused since ranking
+            web_call = t.web and b.web  # else a web task answered from what the model knows
+            if b is not ranked[0] and (why := self.blocked(b, web_call)):  # paused since ranking
                 errors.append(f"{b.label}: {why}")
                 continue
             with self._lock:
@@ -593,17 +620,19 @@ class Router:
             token = ai_adapters.LEDGER_PATH.set(mb_ledger)
             user_token = ai_adapters.RUN_USER.set(self.user)
             try:
-                out = self.adapters[b.adapter](b, prompt, t.web)
+                recalled = t.web and not b.web
+                asked = NO_WEB_NOTE + prompt if recalled else prompt
+                out = self.adapters[b.adapter](b, asked, web_call)
                 self._record(b, out)
                 extract_json(out)  # only accept answers we can parse, as Chain does
-                return out
+                return ai_adapters.Recalled(out) if recalled else out
             except LLMError as e:
                 with self._lock:
                     self.failures[b.id] = self.failures.get(b.id, 0) + 1
                     if isinstance(e, MissingError):
                         self._missing.add(b.id)
                 if isinstance(e, LimitError):
-                    self._rest(b, e, t.web)
+                    self._rest(b, e, web_call)
                 errors.append(f"{b.label}: {e}")
                 if not isinstance(e, LimitError | MissingError):
                     failed += 1

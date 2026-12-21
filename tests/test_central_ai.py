@@ -811,11 +811,14 @@ def test_on_model_backends_ai_plans_is_an_openai_backend_bound_to_the_person(
     assert sent["user"]["keys"] == {"AI_PLANS_KEY": PLANS_KEY, "OPENAI_API_KEY": PROFILE_OPENAI}
 
 
-def test_tasks_that_search_the_web_never_go_to_ai_plans(service, ada, ai_plans):
+RECALLED = {"suggest_companies", "draft_commute", "find_board"}
+
+
+def test_only_checked_web_tasks_go_to_ai_plans(service, ada, ai_plans):
     service.answer(PLANS)
     backend = llm.user_backend(ada.path.parent, credential=ada)
     for name, task in backend.tasks.items():
-        if task.web:
+        if task.web and name not in RECALLED:
             assert backend.ranked(name) == []
             with pytest.raises(llm.LLMError, match="no AI model"):
                 backend.run("Find companies like these", task=name)
@@ -823,6 +826,21 @@ def test_tasks_that_search_the_web_never_go_to_ai_plans(service, ada, ai_plans):
             assert [b.id for b in backend.ranked(name)] == ["plans"]
     assert backend.ranked("classify", web=True) == []  # asked to search on a plain task
     assert ai_plans.asked == []
+
+
+def test_the_plans_alone_suggest_companies_of_every_kind(service, ada, ai_plans):
+    service.answer(PLANS)
+    ai_plans.reply["choices"][0]["message"]["content"] = (
+        '[{"name": "Globex", "why": "hires analysts", "careers": "https://globex.com/careers"}]'
+    )
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    kinds = [("large", "Large companies", 5), ("startup", "Startups", 5)]
+    found = llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=kinds)
+    assert [c["name"] for c in found] == ["Globex"]
+    assert len(ai_plans.asked) == 2
+    for _, _, body in ai_plans.asked:
+        assert body["messages"][0]["content"].startswith(router.NO_WEB_NOTE)
+        assert not {"tools", "plugins", "web_search_options"} & set(body)
 
 
 def test_the_profiles_preferred_provider_comes_first(service, ada):
@@ -834,7 +852,8 @@ def test_the_profiles_preferred_provider_comes_first(service, ada):
     first = llm.user_backend(ada.path.parent, credential=ada).ranked("classify")[0]
     assert first.id == "plans"
     web = llm.user_backend(ada.path.parent, credential=ada).ranked("suggest_companies")
-    assert web and all(b.id != "plans" for b in web)  # preferred or not
+    # preferred or not, the plans can't search: they come after every model that can
+    assert len(web) > 1 and [b.id for b in web].index("plans") == len(web) - 1
 
 
 def test_nothing_uses_ai_plans_without_the_persons_token(service, ada, monkeypatch):
