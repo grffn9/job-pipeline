@@ -130,16 +130,30 @@ limits back it up:
   says why. The container runs it too, under the repo's own seccomp profile
   ([docs/DEPLOY.md](DEPLOY.md)). LibreOffice can't start inside it, which is one reason
   the one-page check runs outside the agent.
-  `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
-  `--interactive` sessions (you approve what runs) or for Copilot.
+  `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows or for
+  `--interactive` sessions (you approve what runs). Copilot has one of a different kind, below.
 
-**Copilot runs without an OS sandbox, on every platform.** Its file and shell rules and the
-environment allowlist are all that confine it: no web tool, a shell limited to the same command
-names, and only its GitHub token. Copilot's shell rules match a command's first word, so its
-`uv` rule allows any `uv` command, and a `uv run` script can read any file you can (the
-profiles folder, other packets, `~/.ssh`) and reach any site. That is why it stays experimental:
-build with Copilot only from postings you trust, or use claude. Its confinement hasn't been
-checked yet by the live spikes in
+**Copilot's sandbox covers files, not the network.** On macOS and Linux, a headless copilot runs
+whole inside an OS sandbox of job-pipeline's own (`sandbox-exec` on macOS; bubblewrap on Linux,
+which you install). It can't read the private paths listed above, except the packet it is
+building, and writes only that packet, a temp folder, the agents' uv cache and copilot's own
+folder (`COPILOT_HOME`, else `~/.copilot`). If it can't start, the run stops, and
+`JOB_PIPELINE_AGENT_SANDBOX=off` turns it off here too. What it doesn't cover:
+
+- **Network**: copilot must reach GitHub, so its shell can reach any site too. Copilot's shell
+  rules match a command's first word, so its `uv` rule allows any `uv` command, and a `uv run`
+  script can send what it can read anywhere.
+- **Everything else you can read**: only the paths above are hidden, so other files in your home
+  folder stay readable, as does copilot's own folder with its sign-in.
+- **Copilot's own folder**: a script can change its settings, which your next copilot session
+  reads.
+- **Programs outside it**: a script can still ask one that is already running, such as Docker, to
+  do something.
+
+Sign copilot in with `copilot` itself or a token variable: it can't fall back on `gh`'s sign-in,
+which is hidden. On Windows and in `--interactive` sessions there is no sandbox. That is why
+Copilot stays experimental: build with it only from postings you trust, or use claude. Its
+confinement hasn't been checked yet with a real copilot by the live spikes in
 [tests/test_live_agent_confinement.py](../tests/test_live_agent_confinement.py), which start
 claude or copilot just as `apply` does and try reading a private file and fetching a URL every
 way they can:
