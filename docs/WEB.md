@@ -320,18 +320,20 @@ Saving a key first checks it with its provider by a request that bills no tokens
 models, or reading an OpenRouter key's limits): a key the provider refuses (such as a revoked or
 mistyped key) isn't saved, and the panel says why, as it does for a key pasted under the wrong
 provider. When the provider can't be reached (offline, a timeout, a busy API) the key is saved
-anyway and the page says it couldn't be checked. Once a key is saved, the same panel sets a
-monthly spending cap in US dollars, or no cap, which applies to each connected provider. Until
-the account sets one, each keeps the model list's limit for its account (`accounts.<name>.limits`
-in `src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrouter`); once set,
-the account's cap replaces those limits on its scans' AI checks and its survey drafts, pulls and
-rescans, counted against its own ledger. Apply counts toward it too: an apply or revise run whose
+anyway and the page says it couldn't be checked. Once a key is saved, its provider's card sets a
+monthly spending cap in US dollars, or no cap, for that provider. Until the account sets one, a
+provider keeps the model list's limit for its account (`accounts.<name>.limits` in
+`src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrouter`); once set, the
+cap replaces that limit on the account's scans' AI checks and its survey drafts, pulls and
+rescans, counted against its own ledger. Each provider pauses at its own cap, and the others carry
+on. A cap set when there was one for all of them still applies to every provider that hasn't been
+given its own. Apply counts toward it too: an apply or revise run whose
 agent signs in with the account's Anthropic or OpenRouter key keeps what Claude Code reports each
 of its runs cost in the same ledger, under `claude-api` or `openrouter`. While the key is over its
 cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
 that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
-per-call price and doesn't count. The cap is kept in the account's folder (`ai-cap.json`), apart
-from the keys, and stays when they are replaced or removed.
+per-call price and doesn't count. The caps are kept in the account's folder (`ai-cap.json`),
+apart from the keys, and stay when they are replaced or removed.
 
 ## Signing in
 

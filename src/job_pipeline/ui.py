@@ -84,7 +84,7 @@ from .db import (
 )
 from .interview_prep import NO_AI as INTERVIEW_NO_AI
 from .interview_prep import NoAIConfigured
-from .llm import AISetupRequired, AIUnreachable, LLMError
+from .llm import PROVIDER_KEY_VARS, AISetupRequired, AIUnreachable, LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
 from .previews import Previews
@@ -626,10 +626,12 @@ def ai_provider(
     cred: accounts.Credential,
     *,
     active: bool = False,
+    cap: dict | None = None,
 ) -> dict:
     """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
     code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
-    get a key, what it opens here, and whether it is connected. Never its key."""
+    get a key, what it opens here, whether it is connected, and the monthly cap on it (None: a
+    plan, which has no per-call price). Never its key."""
     methods = [provider.signin] if provider.signin and cred.can_sign_in(provider.id) else []
     unavailable = ""
     if provider.signin == "terminal" and cred.claude is not None:
@@ -648,6 +650,7 @@ def ai_provider(
         "packets": provider.agent,  # signs in the agent that builds packets
         "web": provider.web,  # searches the web: company suggestions and site scans
         "note": provider.note,
+        "cap": cap,
     }
 
 
@@ -1848,8 +1851,9 @@ class Workspace:
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
-    # The model list's monthly cap (USD) its own key keeps until it sets one; None: no cap.
-    own_cap_default: float | None = None
+    # The model list's monthly cap (USD) each provider's own key keeps until the account sets
+    # one, by provider id; one left out has no cap.
+    own_cap_defaults: Mapping[str, float] = field(default_factory=dict)
     # The flags every revision the review starts gets after its id, piece and request; None:
     # apply_args.
     revise_args: list[str] | None = None
@@ -2874,7 +2878,18 @@ class Handler(BaseHTTPRequestHandler):
         profile = cred.profile()
         if profile and not error:
             error = profile["error"]
-        cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
+        every, caps = cred.cap(), cred.caps()
+
+        def cap_of(p: str) -> dict | None:
+            if p not in PROVIDER_KEY_VARS:
+                return None
+            cap = caps.get(p, every)  # None: the model list's; math.inf: none, not for JSON
+            return {
+                "monthly_usd": None if cap is None or cap == math.inf else cap,
+                "own": cap is not None,
+                "default": ws.own_cap_defaults.get(p),
+            }
+
         return {
             "available": True,
             "saved": cred.saved(),
@@ -2884,18 +2899,13 @@ class Handler(BaseHTTPRequestHandler):
             "active_provider": active,
             "preferred_provider": preferred,
             "providers": [
-                ai_provider(p, p.id in connected, cred, active=(p.id == active))
+                ai_provider(p, p.id in connected, cred, active=(p.id == active), cap=cap_of(p.id))
                 for p in cred.known.values()
                 # the owner's plans only once their profile gives them: nobody connects them here
                 if p.id in accounts.PROVIDERS or p.id in connected
             ],
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),
-            "cap": {
-                "monthly_usd": None if cap is None or cap == math.inf else cap,
-                "own": cap is not None,
-                "default": ws.own_cap_default,
-            },
         }
 
     def _credential(self) -> accounts.Credential:
@@ -2952,14 +2962,18 @@ class Handler(BaseHTTPRequestHandler):
         return self._ai_key() | {"switched": switched}
 
     def _set_ai_cap(self, body) -> dict:
-        """The monthly cap on the account's own key: {"monthly_usd": amount, or null for none}."""
+        """The monthly cap on the account's own keys: {"monthly_usd": amount, or null for none,
+        "provider": whose key}; with no provider, every one's."""
         cred = self._credential()
         if not isinstance(body, dict) or "monthly_usd" not in body:
             raise _Refused(
                 HTTPStatus.BAD_REQUEST, 'send {"monthly_usd": an amount in USD, or null for no cap}'
             )
+        provider_id = body.get("provider")
+        if provider_id is not None and not isinstance(provider_id, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send "provider" as whose key the cap is on')
         try:
-            cred.set_cap(body["monthly_usd"])
+            cred.set_cap(body["monthly_usd"], provider_id)
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key()

@@ -28,7 +28,6 @@ from . import ai_adapters, model_backends, redact
 from .ai_adapters import LimitError, MissingError
 from .ai_usage import WINDOWS, Ledger, Limit, when
 from .llm import (
-    OWN_KEY_VARS,
     PLANS_KEY_VAR,
     PROVIDER_KEY_VARS,
     Chain,
@@ -37,6 +36,7 @@ from .llm import (
     extract_json,
 )
 from .llm import own_cap as llm_own_cap
+from .llm import own_caps as llm_own_caps
 from .llm import own_keys as llm_own_keys
 from .llm import own_logins as llm_own_logins
 from .llm import own_provider as llm_own_provider
@@ -283,17 +283,22 @@ def _own_accounts(c: Config, own: Mapping[str, str]) -> set[str]:
     return {b.account for b in c.backends if b.adapter != "cli" and b.api_key_env in own}
 
 
-def own_default_cap(path: Path | None = None) -> float | None:
-    """The model list's monthly cap on the accounts an account's own key runs on: what its
-    runs keep until it sets its own (Router.load own_cap), or None when it has none."""
+def own_default_caps(path: Path | None = None) -> dict[str, float]:
+    """The model list's monthly cap on the account each provider's key runs on, {provider id:
+    USD}: what an account's runs keep until it sets its own (Router.load own_cap, own_caps). A
+    provider it doesn't cap is left out."""
     c = load_config(path)
-    months = [
-        cap.usd
-        for acct in sorted(_own_accounts(c, dict.fromkeys(OWN_KEY_VARS, "")))
-        for cap in c.limits.get(acct, ())
-        if cap.window == "month"
-    ]
-    return min(months) if months else None
+    out: dict[str, float] = {}
+    for provider, var in PROVIDER_KEY_VARS.items():
+        months = [
+            cap.usd
+            for acct in _own_accounts(c, {var: ""})
+            for cap in c.limits.get(acct, ())
+            if cap.window == "month"
+        ]
+        if months:
+            out[provider] = min(months)
+    return out
 
 
 def excerpt(text: str, limit: int = EXCERPT_CHARS) -> str:
@@ -356,6 +361,7 @@ class Router:
         ledger: Path | None = None,
         own: Mapping[str, str] | None = None,
         own_cap: float | None = None,
+        own_caps: Mapping[str, float] | None = None,
         own_logins: Mapping[str, Mapping[str, str]] | None = None,
         own_provider: str | None = None,
     ) -> Router:
@@ -368,6 +374,8 @@ class Router:
         own_cap: the monthly USD cap the account set on its own keys (math.inf: none), used on
         their accounts instead of the model list's limits; None keeps those. Read from the
         environment with own (llm.own_cap) when own isn't given, and ignored without own.
+        own_caps: the caps it set for one provider each, {accounts.PROVIDERS id: USD}, which win
+        over own_cap there (llm.own_caps from the environment).
         own_logins: the plans the account signed in to ({cli: what its process gets},
         accounts.Credential.logins; llm.own_logins from the environment): their CLI backends
         run too, on that login, and no other CLI does."""
@@ -375,6 +383,7 @@ class Router:
         backends, deciders, limits = c.backends, c.deciders, c.limits
         if own is None:
             own, own_cap, own_logins = llm_own_keys(), llm_own_cap(), llm_own_logins()
+            own_caps = llm_own_caps()
             if own_provider is None:
                 own_provider = llm_own_provider()
         if own is not None:
@@ -391,9 +400,12 @@ class Router:
                 )
             ]
             deciders = tuple(d for d in deciders if any(b.id == d for b in backends))
-            if own_cap is not None:
-                caps = () if own_cap == math.inf else (Limit("month", float(own_cap)),)
-                limits = limits | {acct: caps for acct in _own_accounts(c, own)}
+            by_var = {PROVIDER_KEY_VARS[p]: cap for p, cap in (own_caps or {}).items()}
+            for var in own:
+                cap = by_var.get(var, own_cap)
+                if cap is not None:
+                    caps = () if cap == math.inf else (Limit("month", float(cap)),)
+                    limits = limits | {acct: caps for acct in _own_accounts(c, {var: ""})}
         return cls(
             c.tasks,
             backends,

@@ -2314,7 +2314,7 @@ def _ui_workspace(
         backups=paths.runs,  # as `update --account` backs up: <runs>/<today>/backup
         own_ai=own_ai,
         folder=paths.folder,  # the Interview Prep section's stages, interviews and prep
-        own_cap_default=router.own_default_cap(),
+        own_cap_defaults=router.own_default_caps(),
         prefs_path=paths.prefs,
         applicant_path=paths.applicant,
         book=book,

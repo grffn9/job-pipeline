@@ -120,15 +120,34 @@ def own_provider(environ=None) -> str | None:
 # blank, or a value that isn't one, keeps the model list's limits (accounts.Credential.cap).
 OWN_CAP_VAR = "JOB_PIPELINE_OWN_AI_CAP"
 NO_CAP = "none"
+# The caps it set for one provider each, which win over OWN_CAP_VAR there: comma-separated
+# provider=cap, such as "anthropic=50,openrouter=none" (accounts.Credential.caps).
+OWN_CAPS_VAR = "JOB_PIPELINE_OWN_AI_CAPS"
 
 
 def own_cap(environ=None) -> float | None:
-    """The account's own monthly cap when this run is on its own key: an amount in USD,
-    math.inf for no cap, or None for the model list's limits."""
+    """The account's own monthly cap when this run is on its own key, for each provider without
+    one of its own (own_caps): an amount in USD, math.inf for no cap, or None for the model
+    list's limits."""
     env = os.environ if environ is None else environ
     if own_keys(env) is None:
         return None
-    value = (env.get(OWN_CAP_VAR) or "").strip().lower()
+    return _cap(env.get(OWN_CAP_VAR))
+
+
+def own_caps(environ=None) -> dict[str, float]:
+    """The monthly caps the account set for one provider each when this run is on its own keys,
+    {provider id: USD, or math.inf for no cap}; one that can't be read is left out."""
+    env = os.environ if environ is None else environ
+    if own_keys(env) is None:
+        return {}
+    pairs = (item.partition("=") for item in (env.get(OWN_CAPS_VAR) or "").split(","))
+    caps = {name.strip(): _cap(value) for name, _, value in pairs}
+    return {p: cap for p, cap in caps.items() if p in PROVIDER_KEY_VARS and cap is not None}
+
+
+def _cap(value: str | None) -> float | None:
+    value = (value or "").strip().lower()
     if value == NO_CAP:
         return math.inf
     try:
@@ -190,7 +209,7 @@ def host_ai_opted_in(environ=None) -> bool:
 def user_backend(folder, *, credential=None, ledger=None, environ=None):
     """The AI a web account's requests run on: a router.Router built only from the encrypted
     credentials in its own folder (profiles/<key>/, accounts.Credential): its API keys, the
-    plans it signed in to, its monthly cap and the provider it picked. Host API keys in the
+    plans it signed in to, its monthly caps and the provider it picked. Host API keys in the
     environment and the server's CLI logins are never among its backends, and its spend and
     pauses go in its own ledger (<folder>/runs/ai-usage.jsonl unless ledger is given).
 
@@ -212,6 +231,7 @@ def user_backend(folder, *, credential=None, ledger=None, environ=None):
             ledger=Path(ledger) if ledger is not None else folder / "runs" / "ai-usage.jsonl",
             own=own,
             own_cap=cred.cap(),
+            own_caps=cred.caps(),
             own_logins=logins,
         )
         if hasattr(backend, "preferred_provider"):

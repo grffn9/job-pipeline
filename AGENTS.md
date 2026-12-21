@@ -159,8 +159,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `accounts.check_key`; OpenRouter also connects by OAuth PKCE, `Credential.start_oauth` /
   `finish_oauth`, coming back to the page's `?ai_connect=` link, the Profile's connect panel in
   `app.js` `showAiKey`, which comes first while the account has no AI); its runs then get
-  `llm.OWN_KEY_VAR` and route only to those keys, under the account's own monthly cap when it
-  set one: `Credential.cap`, `llm.OWN_CAP_VAR`, `Router.load(own_cap=)`, which its apply and
+  `llm.OWN_KEY_VAR` and route only to those keys, each provider under the account's own monthly cap
+  when it set one: `Credential.caps` (per provider), else `Credential.cap` (an older ai-cap.json's,
+  for all of them), `llm.OWN_CAPS_VAR` and `OWN_CAP_VAR`, `Router.load(own_caps=, own_cap=)`, which its apply and
   revise agents' spend counts toward too (`agent_spend.AgentSpend`, from Claude Code's JSON
   result's `total_cost_usd`, checked before each job and by `ui.Runs`' `over_cap`); its apply
   agent signs in with the Anthropic key, else through OpenRouter (`agent.on_openrouter`), and
