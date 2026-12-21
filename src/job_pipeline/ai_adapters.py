@@ -259,8 +259,6 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
     """One Messages API call, streamed, with the server-side web search tool when web is set.
     A paused turn (the search loop hit its limit) is resumed; a refusal is an error, so the
     router moves the task to another model."""
-    import anthropic
-
     key = api_key(spec.api_key_env, spec.key)
     if model_backends.available():
         if not web:
@@ -278,6 +276,8 @@ def run_anthropic(spec, prompt: str, web: bool) -> str:
             web_tool=spec.web_tool or "web_search_20260209",
             key_name=spec.api_key_env,
         )
+    import anthropic  # only here: the SDK is thousands of modules, slow to load the first time
+
     client = anthropic.Anthropic(api_key=key, timeout=TIMEOUT)
     messages: list[dict] = [{"role": "user", "content": prompt}]
     request: dict = {"model": spec.model, "max_tokens": spec.max_tokens or MAX_TOKENS}

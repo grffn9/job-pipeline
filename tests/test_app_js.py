@@ -6,10 +6,10 @@ Node isn't installed: the harness in tests/js/ stands in for a browser.
 
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from node_pool import NodePool
 
 from job_pipeline import ui
 
@@ -19,6 +19,15 @@ pytestmark = pytest.mark.skipif(NODE is None, reason="needs Node.js")
 HARNESS = Path(__file__).parent / "js" / "app_harness.js"
 SCRIPT = Path(ui.__file__).parent / "ui_files" / "app.js"
 INDEX = Path(ui.__file__).parent / "ui_files" / "index.html"
+
+PAGES = NodePool(NODE, HARNESS)  # one Node process runs every page in this file
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _stop_pages():
+    yield
+    PAGES.close()
+
 
 DB = "/data/profiles/abc123/jobs.db"
 LOG = "/data/profiles/abc123/logs/20261126-101500-run1.log"
@@ -57,17 +66,9 @@ def run_page(
         "statuses": statuses or {},
         "held": held or [],
     }
-    done = subprocess.run(
-        [NODE, str(HARNESS)],
-        input=json.dumps(setup),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-        check=False,
-    )
-    assert done.returncode == 0, done.stderr
-    return json.loads(done.stdout)
+    out, err, code = PAGES.run(setup)
+    assert code == 0, err
+    return json.loads(out)
 
 
 def job(id_: int, **extra) -> dict:

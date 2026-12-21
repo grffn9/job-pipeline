@@ -30,6 +30,14 @@ def store(tmp_path, clock):
     return UserStore(tmp_path / "users.db", owner=OWNER, now=clock)
 
 
+@pytest.mark.real_password_hashes
+def test_passwords_are_hashed_at_owasps_minimum_scrypt_cost():
+    stored = users.hash_password(PASSWORD)
+    assert stored.split("$")[:4] == ["scrypt", str(2**14), "8", "1"]
+    assert users.check_password(PASSWORD, stored)
+    assert not users.check_password("wrong password!", stored)
+
+
 def test_a_password_is_stored_only_as_a_salted_hash():
     one, two = users.hash_password(PASSWORD), users.hash_password(PASSWORD)
     assert PASSWORD not in one and one != two  # salted
@@ -329,6 +337,7 @@ def test_a_hash_waits_for_a_free_slot_then_says_the_server_is_busy(store, one_sl
     assert store.sign_in(OWNER, PASSWORD)
 
 
+@pytest.mark.real_password_hashes  # hashes long enough to overlap
 def test_at_most_hash_slots_hashes_run_at_once(monkeypatch):
     running, most, lock = [0], [0], threading.Lock()
     real = users.hashlib.scrypt

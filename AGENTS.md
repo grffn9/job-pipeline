@@ -13,6 +13,13 @@ and builds per-job application packets (tailored resume and cover letter) for th
 - Install: `uv sync`
 - Run locally: `uv run job-pipeline scan --dry-run --only <Company>`
 - Test: `uv run pytest`
+  - Quick run, leaving out the tests that start a browser, Node or a nested pytest (markers set
+    in `tests/conftest.py`): `uv run pytest -m "not browser and not node and not nested_pytest"`.
+  - A full run can outlast a 10-minute command limit (it took 28 minutes on Windows): run it in
+    the parts CI uses (`.github/workflows/ci.yml`), each a command of its own: `tests/test_ui.py`;
+    `tests/test_app_js.py tests/test_onboarding.py tests/test_onboarding_js.py tests/test_account_js.py`;
+    `tests/test_apply.py tests/test_apply_build.py tests/test_agent.py tests/test_cli.py`; then
+    `tests` with an `--ignore=` for each of those files. Add `--durations=10` to see the slowest.
 - Lint / format: `uv run ruff check . && uv run ruff format --check .`
 
 ## Layout
