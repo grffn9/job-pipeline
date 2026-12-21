@@ -474,7 +474,7 @@ matching `sources.yaml` entry to be scanned.
 Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
 for a company it doesn't list and an account that may use AI (the server's login or its own
 key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system
-(or, on the owner's plans alone, by a model that names a board it knows).
+(or, when the owner's plans can't search, by a model that names a board it knows).
 A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
 postings; a careers site the AI reads instead needs a public link) and only then appended to
 `sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under

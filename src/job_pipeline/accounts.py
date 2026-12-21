@@ -392,7 +392,8 @@ PROVIDERS: dict[str, Provider] = {
 PLANS = "plans"
 PLANS_PROVIDER = Provider(
     PLANS, "Your plans", PLANS_KEY_VAR,
-    re.compile(r"plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"), "", "", "bearer", pasted=False,
+    re.compile(r"plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"), "", "", "bearer",
+    web=True, pasted=False,
     note="Your own Claude, ChatGPT and Antigravity plans, which this server runs for you. Your AI "
     "profile in the portal connects them.",
 )  # fmt: skip
