@@ -63,6 +63,7 @@ from .companies import (
 )
 from .company_book import CompanyBook
 from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
+from .file_lock import locked
 from .match import prefilter, target_for_prefs
 from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
@@ -513,15 +514,25 @@ def _data_default(var: str) -> str:
 
 def _merge_data_file(var: str, target: Path, seed: Path) -> None:
     """Add the companies the project's copy has and target lacks to target, keeping everything
-    target has (its comments, the boards Setup found, its ticks and its own mappings)."""
-    try:
+    target has (its comments, the boards Setup found, its ticks and its own mappings). Most
+    starts find nothing to add and only read. One that does reads and merges again under the
+    file's lock, so a board another process saves meanwhile (boards.Finder) is kept."""
+
+    def merge() -> tuple[bool, str, list[str], list[str]]:
         text, repo = target.read_text(encoding="utf-8"), seed.read_text(encoding="utf-8")
         if var == SOURCES_VAR:
             merged, added, conflicts = merge_sources(text, repo)
         else:
             (merged, added), conflicts = merge_checklist(text, repo), []
-        if merged != text:
-            boards.write_file(target, merged)
+        return merged != text, merged, added, conflicts
+
+    try:
+        changed, merged, added, conflicts = merge()
+        if changed:
+            with locked(target):
+                changed, merged, added, conflicts = merge()
+                if changed:
+                    boards.write_file(target, merged)
     except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
         _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
         return
