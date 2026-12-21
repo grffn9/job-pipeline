@@ -750,7 +750,8 @@ def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
 
 
 # Where the drawn page breaks: planPages lays measured blocks (px from each block's top: its
-# height, where its text ends, its space before and the boundaries between its lines) onto
+# height, where its text ends, its space before, the boundaries between its lines and, in a
+# table, which of those to avoid and where its header rows end) onto
 # sheets with room px each, as a list of sheets of pieces {at: block, from, to}.
 
 ROOM = 100
@@ -854,6 +855,38 @@ def test_a_table_longer_than_two_sheets_repeats_its_header_rows_on_each():
 
 def test_a_table_moved_whole_to_the_next_sheet_has_its_header_rows_once():
     assert plan(block(95), block(30, lines=3, header=10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
+def test_a_row_is_not_split_at_a_cut_that_breaks_a_rule_of_a_cell_paragraph():
+    # one row of a five-line, widow-controlled paragraph: its first and last line never go alone
+    row = block(50, lines=5, avoid=[10, 40])
+    assert plan(block(60), row) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+    assert plan(block(90), row) == [[(0, 0, None)], [(1, 0, None)]]
+
+
+def test_a_row_is_not_split_inside_a_cell_paragraph_that_keeps_its_lines_together():
+    # rows end at 20 and 50; the second row's three lines keep together
+    table = block(50, lines=5, avoid=[30, 40])
+    assert plan(block(55), table) == [[(0, 0, None), (1, 0, 20)], [(1, 20, None)]]
+
+
+def test_a_cell_paragraphs_rules_are_dropped_in_a_row_taller_than_a_sheet():
+    row = block(150, lines=15, avoid=[10 * n for n in range(1, 15)])
+    assert plan(block(10), row) == [[(0, 0, None)], [(1, 0, 100)], [(1, 100, None)]]
+
+
+def test_a_tables_header_rows_are_not_left_alone_at_the_bottom_of_a_sheet():
+    # two header rows of 10 px, then rows of 20 px that can't split
+    table = block(60, header=20) | {"cuts": [10, 20, 40]}
+    for above in (75, 65):  # room for both header rows, and for part of a row under them
+        assert plan(block(above), table) == [[(0, 0, None)], [(1, 0, None)]]
+    assert plan(block(60), table) == [[(0, 0, None), (1, 0, 40)], [(1, 0, 20), (1, 40, None)]]
+
+
+def test_a_heading_kept_with_a_table_goes_with_it_when_only_its_header_rows_would_fit():
+    heading = block(10, keep_next=True)
+    table = block(50, header=10) | {"cuts": [10, 30]}
+    assert plan(block(75), heading, table) == [[(0, 0, None)], [(1, 0, None), (2, 0, None)]]
 
 
 def test_a_piece_without_a_layout_still_shows_its_text():

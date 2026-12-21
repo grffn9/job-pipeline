@@ -160,3 +160,24 @@ def test_a_row_splits_only_where_no_cell_has_a_line_across_the_cut(page, tmp_pat
     got = sheets(page, tmp_path, body + f"<w:tbl>{grid}<w:tr>{cells}</w:tr></w:tbl>")
     # 73 pt left: a cut at 25 pt would slice the 50 pt line "big", so it cuts at 50 pt
     assert got == [[*(f"line {n}" for n in range(1, 24)), "a", "b", "big"], ["c", "d", "big2"]]
+
+
+def test_a_row_leaves_no_line_of_a_widow_controlled_cell_paragraph_alone(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    cell = para("a", "b", "c", ppr="<w:widowControl/>")
+    got = sheets(page, tmp_path, body + table((cell, "")))
+    assert got == [[f"line {n}" for n in range(1, 24)], ["a", "b", "c"]]
+
+
+def test_a_row_does_not_split_inside_a_cell_paragraph_that_keeps_its_lines(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    cell = para("a") + para("b", "c", ppr="<w:keepLines/>")
+    got = sheets(page, tmp_path, body + table((cell, "")))
+    assert got == [[*(f"line {n}" for n in range(1, 24)), "a"], ["b", "c"]]
+
+
+def test_a_table_whose_header_row_alone_fits_starts_on_the_next_sheet(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 25))
+    rows = [(para("head"), "<w:tblHeader/>"), (para("row 1"), ""), (para("row 2"), "")]
+    got = sheets(page, tmp_path, body + table(*rows))
+    assert got == [[f"line {n}" for n in range(1, 25)], ["head", "row 1", "row 2"]]
