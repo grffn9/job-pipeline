@@ -418,6 +418,46 @@ def test_a_company_site_link_needs_one_job_id_and_a_greenhouse_entry(url, entry)
     assert parse_link(url, entry) is None
 
 
+ASHBY_SITE = f"https://www.acme.example/careers/roles?ashby_jid={UUID}"
+ASHBY_ENTRY = {"source": "ashby", "org": "Acme%20AI"}
+JOB_LINK = "https://www.acme.example/careers/roles?ashby_jid={id}"
+
+
+@pytest.mark.parametrize("url", [ASHBY_SITE, ASHBY_SITE.replace(UUID, UUID.upper())])
+def test_a_company_site_link_uses_the_ashby_org_in_sources(url):
+    assert parse_link(url, ASHBY_ENTRY) == Link(
+        "ashby", {"org": "Acme%20AI"}, f"ashby:Acme%20AI:{UUID}"
+    )
+
+
+def test_a_hand_added_ashby_site_link_opens_the_form_the_companys_site_embeds():
+    """With job_link the board's hosted pages are off, so the plain form page is a 404."""
+    row = {"entered": ENTERED_MANUAL, "url": ASHBY_SITE, "company": "Acme"}
+    page = f"https://jobs.ashbyhq.com/acme/{UUID}/application"
+    entry = {"source": "ashby", "org": "acme"}
+    assert posting.apply_url(row, entry) == page
+    assert posting.apply_url(row, entry | {"job_link": JOB_LINK}) == f"{page}?embed=js"
+
+
+@pytest.mark.parametrize(
+    ("url", "entry"),
+    [
+        (ASHBY_SITE, None),
+        (ASHBY_SITE, ACME_ENTRY),
+        (ASHBY_SITE, {"source": "ashby"}),
+        (ASHBY_SITE, {"source": "ashby", "org": ""}),
+        (ASHBY_SITE, {"source": "ashby", "org": "../other"}),
+        (ASHBY_SITE, {"source": "ashby", "org": "acme%2Fother"}),
+        ("https://www.acme.example/careers/roles", ASHBY_ENTRY),
+        ("https://www.acme.example/careers/roles?ashby_jid=123", ASHBY_ENTRY),
+        (f"{ASHBY_SITE}x", ASHBY_ENTRY),
+        (f"{ASHBY_SITE}&ashby_jid={UUID}", ASHBY_ENTRY),
+    ],
+)
+def test_a_company_site_link_needs_one_posting_id_and_an_ashby_org(url, entry):
+    assert parse_link(url, entry) is None
+
+
 def test_a_boards_own_link_wins_over_the_board_in_sources():
     found = parse_link(GREENHOUSE, {"source": "greenhouse", "board": "someone-else"})
     assert found.params == {"board": "acme"}
