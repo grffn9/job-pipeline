@@ -70,9 +70,11 @@ services:
       # The ai-plans service that runs the owner's own plans, for the key their profile gives
       # them alone. Empty: http://ai-plans:8092/v1.
       AI_PLANS_URL: ${AI_PLANS_URL:-}
+    cap_drop: [ALL]
     # Docker's default seccomp profile plus the namespace and mount calls bubblewrap needs to
     # sandbox Apply's agent shell; nothing else is loosened.
     security_opt:
+      - no-new-privileges:true
       - seccomp=deploy/seccomp.json
     expose:
       - "${APP_PORT:-8737}"

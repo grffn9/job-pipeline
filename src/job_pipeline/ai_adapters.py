@@ -70,6 +70,11 @@ class Reply(str):
         return reply
 
 
+class Recalled(str):
+    """A web task's answer from a backend that couldn't search the web: what the model already
+    knew (router.BackendSpec.recall), for callers that must not take it as looked up."""
+
+
 def _billed(value) -> float | None:
     """A reply's reported cost in USD, or None when it isn't a usable amount."""
     if isinstance(value, bool) or not isinstance(value, int | float):

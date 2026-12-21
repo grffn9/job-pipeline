@@ -127,6 +127,7 @@ def test_a_signed_out_visitor_is_sent_to_the_sign_in_page(site):
     status, _, data = call(site, "GET", "/api/jobs")
     assert status == 401 and data["error"]
     assert call(site, "GET", "/api/auth/me")[0] == 401
+    assert call(site, "GET", "/api/review/1/image/resume/image1.png")[0] == 401
     assert site.seen == []  # no account's files were touched
 
 

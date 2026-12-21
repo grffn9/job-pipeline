@@ -553,3 +553,269 @@ def test_three_columns_of_content_fit_on_two_physical_pages(tmp_path):
     checked = docx_page.check_layout(path, convention="eu")
     assert checked["pages"] == 2
     assert checked["ok"] is True
+
+
+# --- headers and footers, images and text boxes ---
+
+NS = (
+    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" '
+    'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+    'xmlns:v="urn:schemas-microsoft-com:vml"'
+)
+PNG = b"\x89PNG\r\n\x1a\npixels"
+
+
+def rels(**targets):
+    """A part's relationships, by id; a target that starts http is outside the document."""
+    return (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + "".join(
+            f'<Relationship Id="{rid}" Target="{target}" Type="t"'
+            + (' TargetMode="External"/>' if target.startswith("http") else "/>")
+            for rid, target in targets.items()
+        )
+        + "</Relationships>"
+    )
+
+
+def package(tmp_path, body, **parts):
+    """A .docx of that body with other parts: path with "/" as "__" and no "word/" -> content."""
+    path = tmp_path / "d.docx"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", TYPES)
+        z.writestr("word/document.xml", f"<w:document {NS}><w:body>{body}</w:body></w:document>")
+        for name, content in parts.items():
+            z.writestr(f"word/{name.replace('__', '/')}", content)
+    return path
+
+
+def picture(rid="rId1", cx=914400, cy=457200, frame="inline", attrs="", descr=""):
+    """A run holding an image, one inch by half an inch unless it says."""
+    return (
+        f'<w:r><w:drawing><wp:{frame} {attrs}><wp:extent cx="{cx}" cy="{cy}"/>'
+        f'<wp:docPr id="1" name="p" descr="{descr}"/><a:graphic><a:graphicData><pic:pic>'
+        f'<pic:blipFill><a:blip r:embed="{rid}"/></pic:blipFill></pic:pic></a:graphicData>'
+        f"</a:graphic></wp:{frame}></w:drawing></w:r>"
+    )
+
+
+def text_box(content):
+    """A run holding a text box as Word saves one: a drawing, and the same again as VML."""
+    return (
+        '<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><a:graphic>'
+        f"<a:graphicData><wps:wsp><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx>"
+        "</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice>"
+        f"<mc:Fallback><w:pict><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox>"
+        "</w:pict></mc:Fallback></mc:AlternateContent></w:r>"
+    )
+
+
+def texts(blocks):
+    return ["".join(r.get("text", "") for r in b["runs"]) for b in blocks if b["kind"] == "p"]
+
+
+def margin_xml(tag, content):
+    return f"<w:{tag} {NS}>{content}</w:{tag}>"
+
+
+def test_the_default_header_and_footer_of_the_bodys_section_are_read(tmp_path):
+    body = para("Body") + (
+        '<w:sectPr><w:headerReference w:type="first" r:id="r1"/>'
+        '<w:headerReference w:type="default" r:id="r2"/><w:footerReference r:id="r3"/>'
+        '<w:pgMar w:header="360"/></w:sectPr>'
+    )
+    layout = docx_page.read(
+        package(
+            tmp_path, body,
+            **{
+                "_rels__document.xml.rels": rels(r1="h1.xml", r2="h2.xml", r3="/word/f1.xml"),
+                "h1.xml": margin_xml("hdr", para("First page")),
+                "h2.xml": margin_xml("hdr", para("Jane Doe")),
+                "f1.xml": margin_xml("ftr", para("Page 1")),
+            },
+        )
+    )  # fmt: skip
+    assert texts(layout["header"]["blocks"]) == ["Jane Doe"]
+    assert texts(layout["footer"]["blocks"]) == ["Page 1"]
+    assert (layout["header"]["distance"], layout["footer"]["distance"]) == (18, 36)
+    assert texts(layout["blocks"]) == ["Body"]
+
+
+def test_a_section_without_a_header_has_the_one_before_it(tmp_path):
+    first = '<w:sectPr><w:headerReference w:type="default" r:id="r1"/></w:sectPr>'
+    body = para("One", ppr=first) + para("Two") + "<w:sectPr/>"
+    parts = {
+        "_rels__document.xml.rels": rels(r1="h1.xml"),
+        "h1.xml": margin_xml("hdr", para("Jane Doe")),
+    }
+    layout = docx_page.read(package(tmp_path, body, **parts))
+    assert texts(layout["header"]["blocks"]) == ["Jane Doe"]
+    assert layout["footer"] is None
+
+
+def test_a_header_that_is_missing_or_damaged_is_left_out(tmp_path):
+    body = para("Body") + (
+        '<w:sectPr><w:headerReference w:type="default" r:id="r1"/>'
+        '<w:footerReference w:type="default" r:id="r2"/></w:sectPr>'
+    )
+    parts = {"_rels__document.xml.rels": rels(r1="gone.xml", r2="f.xml"), "f.xml": "<nope"}
+    layout = docx_page.read(package(tmp_path, body, **parts))
+    assert (layout["header"], layout["footer"]) == (None, None)
+
+
+def test_an_inline_image_is_a_run_of_its_size_in_points(tmp_path):
+    body = f"<w:p>{picture(descr='My  photo')}<w:r><w:t>Jane</w:t></w:r></w:p>"
+    path = package(tmp_path, body, **{"_rels__document.xml.rels": rels(rId1="media/image1.png")})
+    [p] = blocks(path)
+    assert p["runs"][0] == {"image": "image1.png", "width": 72, "height": 36, "alt": "My photo"}
+    assert p["runs"][1]["text"] == "Jane"
+
+
+def test_a_headers_image_is_found_through_the_headers_own_relationships(tmp_path):
+    body = para("x") + '<w:sectPr><w:headerReference r:id="rId1"/></w:sectPr>'
+    parts = {
+        "_rels__document.xml.rels": rels(rId1="h.xml"),
+        "_rels__h.xml.rels": rels(rId1="media/logo.png"),
+        "h.xml": margin_xml("hdr", f"<w:p>{picture()}</w:p>"),
+    }
+    [p] = docx_page.read(package(tmp_path, body, **parts))["header"]["blocks"]
+    assert p["runs"][0]["image"] == "logo.png"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://evil.example/track.png",
+        "../docProps/thumbnail.png",
+        "media/../document.xml",
+        "media/deeper/image1.png",
+        "media/image1.svg",
+        "media/image1.emf",
+        "media/a&quot;onerror=x.png",
+    ],
+)
+def test_an_image_the_page_may_not_fetch_only_keeps_its_place(tmp_path, target):
+    parts = {"_rels__document.xml.rels": rels(rId1=target)}
+    [p] = blocks(package(tmp_path, f"<w:p>{picture()}</w:p>", **parts))
+    assert p["runs"] == [{"image": None, "width": 72, "height": 36, "alt": ""}]
+
+
+@pytest.mark.parametrize(("cx", "size"), [(-5, None), ("nan", None), ("x", None), (10**12, 1584)])
+def test_an_images_size_is_a_number_a_page_can_hold(tmp_path, cx, size):
+    [p] = blocks(package(tmp_path, f"<w:p>{picture(cx=cx)}</w:p>"))
+    assert [r["width"] for r in p["runs"]] == ([size] if size else [])
+
+
+def test_a_floating_image_is_drawn_in_its_line_unless_it_is_behind_the_text(tmp_path):
+    drawn, behind = (
+        f"<w:p>{picture(frame='anchor', attrs=f'behindDoc={quoted}')}</w:p>"
+        for quoted in ("'0'", "'1'")
+    )
+    first, second = blocks(package(tmp_path, drawn + behind))
+    assert len(first["runs"]) == 1 and second["runs"] == []
+
+
+def test_a_text_boxs_paragraphs_follow_the_paragraph_that_holds_it_once(tmp_path):
+    box = text_box(para("Skills") + para("Python"))
+    body = f"<w:p><w:r><w:t>Jane Doe</w:t></w:r>{box}</w:p>" + para("Experience")
+    got = blocks(package(tmp_path, body))
+    assert texts(got) == ["Jane Doe", "Skills", "Python", "Experience"]
+    assert [b.get("box", False) for b in got] == [False, True, True, False]
+
+
+def test_an_older_text_box_and_one_inside_another_keep_their_text(tmp_path):
+    def vml(content):
+        return (
+            "<w:r><w:pict><v:shape><v:textbox><w:txbxContent>"
+            f"{content}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>"
+        )
+
+    inner = f"<w:p><w:r><w:t>outer</w:t></w:r>{vml(para('inner'))}</w:p>"
+    assert texts(blocks(package(tmp_path, f"<w:p>{vml(inner)}</w:p>"))) == ["", "outer", "inner"]
+
+
+def test_a_text_box_leaves_the_page_estimate_and_the_spacing_around_it_alone(tmp_path):
+    ppr = '<w:contextualSpacing/><w:spacing w:before="120" w:after="240"/>'
+    holder = f"<w:p><w:pPr>{ppr}</w:pPr>{text_box(para('side', ppr=ppr) * 200)}</w:p>"
+    layout = docx_page.read(package(tmp_path, holder + para("b", ppr=ppr)))
+    assert docx_page.estimate_pages(layout) == 1
+    first, *_, last = layout["blocks"]
+    assert (first["after"], last["before"]) == (0, 0)
+
+
+def test_markup_in_a_document_stays_text(tmp_path):
+    evil = "&lt;script&gt;alert(1)&lt;/script&gt;"
+    body = f"<w:p>{picture(descr=evil)}{text_box(para(evil))}</w:p>"
+    first, second = blocks(package(tmp_path, body))
+    assert first["runs"][0]["alt"] == second["runs"][0]["text"] == "<script>alert(1)</script>"
+
+
+def test_a_document_nested_too_deep_is_refused(tmp_path):
+    body = "<w:p>" + "<w:ins>" * 5000 + "</w:ins>" * 5000 + "</w:p>"
+    with pytest.raises(ValueError):
+        docx_page.read(package(tmp_path, body))
+
+
+def test_a_part_that_unpacks_to_too_much_is_not_read(tmp_path):
+    body = para("x") + '<w:sectPr><w:headerReference r:id="r1"/></w:sectPr>'
+    huge = margin_xml("hdr", para("big") + " " * docx_page.MAX_PART)
+    parts = {"_rels__document.xml.rels": rels(r1="h.xml"), "h.xml": huge}
+    path = package(tmp_path, body, **parts)
+    assert path.stat().st_size < 100_000
+    assert docx_page.read(path)["header"] is None
+    with pytest.raises(ValueError):
+        docx_page.read(package(tmp_path, para("x") + " " * docx_page.MAX_PART))
+
+
+@pytest.mark.parametrize(
+    ("data", "kind"),
+    [
+        (PNG, "image/png"),
+        (b"\xff\xd8\xff\xe0jfif", "image/jpeg"),
+        (b"GIF89a...", "image/gif"),
+        (b"RIFF\x0a\x00\x00\x00WEBPVP8 ", "image/webp"),
+        (b"BM......", "image/bmp"),
+    ],
+)
+def test_an_images_type_comes_from_its_bytes(tmp_path, data, kind):
+    path = package(tmp_path, para("x"), **{"media__image1.png": data})
+    assert docx_page.image(path, "image1.png") == (data, kind)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", ".", "..", "gone.png", "../document.xml", "/etc/passwd", "..\\document.xml",
+     "sub/image1.png", "image1.png\n", "page.png", "drawing.svg", "bomb.png"],
+)  # fmt: skip
+def test_nothing_but_a_media_image_is_served(tmp_path, name):
+    parts = {
+        "media__image1.png": PNG,
+        "media__sub__image1.png": PNG,
+        "media__page.png": b"<html><script>alert(1)</script>",
+        "media__drawing.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+        "media__bomb.png": PNG + bytes(docx_page.MAX_IMAGE),
+    }
+    with pytest.raises(ValueError):
+        docx_page.image(package(tmp_path, para("x"), **parts), name)
+
+
+def test_an_image_whose_zip_entry_lies_about_its_size_is_not_served_whole(tmp_path):
+    data = PNG + bytes(docx_page.MAX_IMAGE)
+    path = package(tmp_path, para("x"), **{"media__image1.png": data})
+    size = len(data).to_bytes(4, "little")
+    path.write_bytes(path.read_bytes().replace(size, (64).to_bytes(4, "little")))
+    with pytest.raises(ValueError):
+        docx_page.image(path, "image1.png")
+
+
+def test_an_image_packed_in_a_way_word_never_uses_is_not_served(tmp_path):
+    path = package(tmp_path, para("x"))
+    with zipfile.ZipFile(path, "a", zipfile.ZIP_LZMA) as z:
+        z.writestr("word/media/image1.png", PNG)
+    with pytest.raises(ValueError):
+        docx_page.image(path, "image1.png")

@@ -1476,6 +1476,7 @@ dialog::backdrop {
 }
 
 .doc-sheet {
+  position: relative; /* its header and footer sit in its margins */
   box-sizing: border-box;
   margin: 0 0 16px;
   background: #fff;
@@ -1493,8 +1494,16 @@ dialog::backdrop {
   position: relative; /* the tabs measure from the left margin */
 }
 
+.doc-margin {
+  position: absolute;
+}
+
 .doc-p {
   margin: 0;
+}
+
+.doc-image {
+  display: inline-block;
 }
 
 .doc-clip {
@@ -2617,6 +2626,35 @@ button.link:hover:not(:disabled) {
 .summary .tag.off {
   color: var(--muted);
   text-decoration: line-through;
+}
+
+.variants {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.variants p {
+  margin: 0;
+}
+
+.variants-row,
+.variant-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.variant {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
 }
 
 .summary-pairs {

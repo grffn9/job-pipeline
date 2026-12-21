@@ -19,7 +19,7 @@ import re
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -105,10 +105,15 @@ def mcp_config(
     visible: bool = True,
     environ: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] | None = None,
+    endpoint: str | None = None,
 ) -> dict[str, Any]:
     """MCP configuration dict defining the Playwright MCP server (mcp_server), with
-    BROWSER_SANDBOX_VAR's choice of Chromium's sandbox."""
+    BROWSER_SANDBOX_VAR's choice of Chromium's sandbox. With endpoint it attaches to the
+    browser already open there (fill.Shared) and starts none, so no other option applies."""
     command, args = mcp_server(which)
+    if endpoint:
+        args += ["--cdp-endpoint", endpoint]
+        return {"mcpServers": {"playwright": {"command": command, "args": args}}}
     if not visible:
         args.append("--headless")
     if browser_channel:
@@ -175,6 +180,15 @@ def _resumed_note(blocker: str | None) -> str:
     )
 
 
+# A run in a browser whose other tabs hold the forms filled before this one (fill.Shared).
+_SHARED_NOTE = """
+This browser has other tabs open, holding the applicant's other application forms. Before
+anything else, open a new tab for this form: call browser_tabs with action "new" and the Apply
+URL below as its url. Work only in that tab. Never navigate, fill, select or close another tab,
+and leave yours open when you finish.
+"""
+
+
 def read_form_prompt(url: str, resumed: str | None = None) -> str:
     """Prompt for the browser agent to navigate to the application form and read its fields;
     resumed is the blocker the person cleared since the last run, if any."""
@@ -212,9 +226,11 @@ def fill_form_prompt(
     letter: Path | None = None,
     answers: str = "",
     resumed: str | None = None,
+    shared: bool = False,
 ) -> str:
     """Prompt for browser agent to fill application form from profile and packet; resumed is
-    the blocker the person cleared since the last run, if any."""
+    the blocker the person cleared since the last run, if any; shared says the browser also
+    holds the applicant's other forms, which the agent must leave alone."""
     auth_str = (
         "Yes" if person.authorized is True else "No" if person.authorized is False else "Not stated"
     )
@@ -235,7 +251,7 @@ def fill_form_prompt(
     )
 
     return f"""You are a browser agent filling an application form for an applicant.
-{_resumed_note(resumed)}
+{_resumed_note(resumed)}{_SHARED_NOTE if shared else ""}
 Apply URL: {url}
 
 ### Applicant Profile:
@@ -386,16 +402,28 @@ def run_agent_fill(
     user_data_dir: Path | str | None = None,
     timeout: float | None = 300,
     resumed: str | None = None,
+    endpoint: str | None = None,
 ) -> AgentFillResult:
     """Run the browser agent to fill the application form from profile and packet (resumed:
-    the blocker the person cleared since the last run)."""
+    the blocker the person cleared since the last run), in a new tab of the browser open at
+    endpoint (fill.Shared) when given, else in a browser of its own."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
-    cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir)
+    cfg = mcp_config(
+        browser_channel=browser_channel, user_data_dir=user_data_dir, endpoint=endpoint
+    )
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     argv = agent_fill_argv(spec, cfg_file)
-    prompt = fill_form_prompt(url, person, resume, letter=letter, answers=answers, resumed=resumed)
+    prompt = fill_form_prompt(
+        url,
+        person,
+        resume,
+        letter=letter,
+        answers=answers,
+        resumed=resumed,
+        shared=endpoint is not None,
+    )
     run_log_dir = log_dir / "agent_fill"
 
     res = agent.run_headless(
@@ -466,20 +494,53 @@ def unavailable(
     return None
 
 
-def save_form(path: Path, fields: list[forms.Field], url: str = "", rule: str = "") -> None:
+def save_form(
+    path: Path, fields: list[forms.Field], url: str = "", rule: str = "", text: str = ""
+) -> None:
     """Keep a browser read of a job's application form at path (JSON, written whole), for the
-    review to mark what the form asks for: its fields, the page it read and any rule on
-    applicants using AI it found."""
+    review to mark what the form asks for and an --agent-fill build to use (saved_read): its
+    fields, the page it read, that page's text and any rule on applicants using AI it found."""
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "read": datetime.now().isoformat(timespec="seconds"),
         "url": url,
         "rule": rule,
+        "text": text,
         "fields": [asdict(f) for f in fields],
     }
     part = path.with_name(f"{path.name}.part")
     part.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.replace(part, path)
+
+
+SAVED_READ_AGE = timedelta(days=1)  # how long an --agent-fill build uses a saved read
+
+
+@dataclass(frozen=True)
+class SavedRead:
+    """A browser read save_form kept: what read_form returned, any AI rule, and when."""
+
+    fields: list[forms.Field]
+    text: str
+    rule: str
+    read: datetime
+
+
+def saved_read(path: Path, url: str, now: datetime | None = None) -> SavedRead | None:
+    """The browser read of the form at url kept at path, if it is from the last day; None
+    otherwise. The url must match, since another database's job may have the same id."""
+    fields = load_form(path)
+    if not fields:
+        return None
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        read = datetime.fromisoformat(str(data.get("read")))
+        age = (now or datetime.now()) - read
+    except (ValueError, TypeError):  # no date, or one with a time zone, which save_form never adds
+        return None
+    if data.get("url") != url or not timedelta(0) <= age <= SAVED_READ_AGE:
+        return None
+    return SavedRead(fields, str(data.get("text") or ""), str(data.get("rule") or ""), read)
 
 
 def load_form(path: Path) -> list[forms.Field] | None:
