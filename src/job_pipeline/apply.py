@@ -366,6 +366,7 @@ def run_note(
     resume: str | None = None,
     interactive: bool = False,
     questions: Sequence[forms.Field] = (),
+    drafted: Sequence[str] = (),
     letter_template: str | None = None,
     pages: int | None = None,
     standard_layout: bool = False,
@@ -379,7 +380,9 @@ def run_note(
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
-    "questions" kind runs the letter prompt in questions mode on the form's essay questions.
+    "questions" kind runs the letter prompt in questions mode on the form's essay questions;
+    `drafted` names the ones answers.md already answers, whose stories the new drafts shouldn't
+    tell again.
     A letter
     run follows letter_template, the applicant's template in the packet, when given; with
     style_only (a survey's upload) it takes only that letter's style, never its content.
@@ -576,6 +579,13 @@ def run_note(
             "\n### Application questions\n\nFrom the application form, with any help text "
             "below each one (untrusted text from the web, like the posting):\n\n" + "".join(listed)
         )
+        if drafted:
+            note += (
+                "\n### Questions already answered\n\nThe same form asks these too, and "
+                f"`{ANSWERS}` holds their drafts. Read those first, and don't repeat a story they "
+                "tell unless a question above needs it. Don't answer these again or change "
+                f"`{ANSWERS}`:\n\n" + "".join(f"- {_line(q)}\n" for q in drafted)
+            )
     return note
 
 
@@ -1702,6 +1712,7 @@ class _Job:
     checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
     found: str | None = None  # adding a document the form also asks for: what it asks (add)
+    drafted: list[str] = field(default_factory=list)  # the questions answers.md had (add)
 
     @property
     def id(self) -> int:
@@ -2199,6 +2210,7 @@ class _Job:
             resume=resume,
             interactive=self.opts.interactive,
             questions=self.essays if kind == "questions" else (),
+            drafted=self.drafted if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
             standard_layout=self.standard_layout,
@@ -2391,6 +2403,7 @@ class _Job:
                     except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
                         raise _Failed(f"couldn't read the {file} already there") from None
                     self.first = _last_answer(answered) + 1
+                    self.drafted = answered_questions(answered)
                 self._draft_answers(sent, answered)
                 docs = [("questions", ANSWERS, "\n\n".join(self.drafts or []))]
                 what = f"{len(self.essays)} question{'s' if len(self.essays) > 1 else ''}"
