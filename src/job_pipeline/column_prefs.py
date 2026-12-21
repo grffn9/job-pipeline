@@ -8,6 +8,7 @@ import json
 import threading
 from pathlib import Path
 
+from .file_retry import retrying
 from .onboarding import SurveyError, _write_atomic
 
 LAYOUT_FILE = "columns.json"
@@ -33,10 +34,10 @@ class ColumnPrefs:
     def load(self) -> dict:
         """{"order": [column key, ...], "hidden": [column key, ...]}; both empty for an
         account with no saved layout, which shows the server's own column order."""
-        if not self.path.exists():
-            return _blank()
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(retrying(lambda: self.path.read_text(encoding="utf-8")))
+        except FileNotFoundError:  # never saved, or reset by another request just now
+            return _blank()
         except ValueError:  # a layout is a convenience: never let it hide the jobs
             return _blank()
         if not isinstance(data, dict):
@@ -57,7 +58,8 @@ class ColumnPrefs:
         layout = {"order": order, "hidden": hidden}
         with self._lock:
             if not order and not hidden:
-                self.path.unlink(missing_ok=True)
+                # Windows refuses while it is being read
+                retrying(lambda: self.path.unlink(missing_ok=True))
             else:
                 self.folder.mkdir(parents=True, exist_ok=True)
                 text = json.dumps({"version": VERSION} | layout, indent=2, ensure_ascii=False)
