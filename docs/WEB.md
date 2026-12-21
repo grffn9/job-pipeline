@@ -288,7 +288,14 @@ Docker image ([how it is confined](APPLY.md)): on Windows, with `JOB_PIPELINE_AG
 without the `codex` CLI, the OpenAI card says why this server can't build with it, and the next
 connected provider does. **Read it in a browser** still needs Claude, Anthropic or OpenRouter.
 
-The plans run through their providers' own CLIs, as each provider allows:
+The server owner's own plans, where their AI profile in the portal gives them
+([Your own plans](DEPLOY.md#your-own-plans-through-ai-plans)), come right after a Claude plan
+signed in here, so before any key billed per token. Switch to another provider to build with that
+one instead. When the plans reach their limits a build stops and says so; it doesn't move on to a
+billed key by itself.
+
+The plans an account signs in to here run through their providers' own CLIs, as each provider
+allows:
 
 - **Claude Pro or Max.** Anthropic lets a platform host the unmodified Claude Code binary for
   people who sign in to it with their own plan, but no app may collect, store or relay Claude.ai

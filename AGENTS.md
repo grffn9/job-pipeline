@@ -235,7 +235,10 @@ and builds per-job application packets (tailored resume and cover letter) for th
   the Codex agent for an account on its own OpenAI key: its config confines every tool to the
   packet, it runs only where its OS sandbox does (`codex_agent.unavailable`, `accounts.no_agent`),
   and `tests/test_codex_sandbox.py` checks the real CLI against a fake OpenAI API (rerun it before
-  raising the Dockerfile's `CODEX_CLI_VERSION`); `manual.py` gathers
+  raising the Dockerfile's `CODEX_CLI_VERSION`); `plans_agent.py` is the agent on the owner's own
+  plans: `ai-plans` answers one tool-free turn at a time (model `plans-turns`) and this side does
+  the file edits and runs the scripts, in bubblewrap with no network (`sandbox_argv`), never
+  without it (`plans_agent.unavailable`); keep every tool on this side; `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
   `manual.rate_mission`, its fit with prefs `mission`, and `manual.fill_culture`, its company's
   culture score when the posting shows none; the ui's Add job rates its jobs
