@@ -1,6 +1,7 @@
 """The packet agent's spend on an account's own key, kept toward its monthly cap: no real CLI
 runs and nothing is spent; each agent run's reported cost is faked."""
 
+import contextlib
 import math
 import time
 
@@ -9,7 +10,14 @@ import pytest
 from job_pipeline import agent, ai_usage, apply, router
 from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.agent_spend import BACKEND, AgentSpend, billed_account, caps_for
-from job_pipeline.llm import OPENROUTER_ANTHROPIC_URL, OWN_AGENT_VAR, OWN_CAP_VAR, OWN_KEY_VAR
+from job_pipeline.codex_agent import Tokens
+from job_pipeline.llm import (
+    OPENROUTER_ANTHROPIC_URL,
+    OWN_AGENT_VAR,
+    OWN_CAP_VAR,
+    OWN_KEY_VAR,
+    LLMError,
+)
 
 ANTHROPIC = {OWN_KEY_VAR: "1", "ANTHROPIC_API_KEY": "sk-ant-test-key", OWN_AGENT_VAR: "anthropic"}
 OPENROUTER = {
@@ -19,6 +27,8 @@ OPENROUTER = {
     "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC_URL,
 }
 
+OPENAI = {OWN_KEY_VAR: "1", "OPENAI_API_KEY": "sk-openai-test-key", OWN_AGENT_VAR: "openai"}
+
 
 @pytest.mark.parametrize(
     "env, account",
@@ -27,6 +37,7 @@ OPENROUTER = {
         (ANTHROPIC | {OWN_AGENT_VAR: ""}, "claude-api"),  # an older run's environment
         (OPENROUTER | {OWN_AGENT_VAR: "openrouter"}, "openrouter"),
         (OPENROUTER, "openrouter"),
+        (OPENAI, "openai-api"),
         (ANTHROPIC | {OWN_AGENT_VAR: "claude"}, None),  # a Claude plan has no per-call price
         ({OWN_KEY_VAR: "1", OWN_AGENT_VAR: "copilot"}, None),
         ({"ANTHROPIC_API_KEY": "sk-ant-server"}, None),  # the server's own AI: not capped here
@@ -108,3 +119,38 @@ def test_the_runner_keeps_what_each_headless_run_cost(tmp_path, monkeypatch):
         assert runner.headless(AgentSpec("claude"), "Go.", tmp_path, tmp_path, 60).out == "Done."
     assert spend.ledger.spent("claude-api", 3600) == 0.75
     assert apply.Runner().spend is None  # off the account's own key: nothing kept
+
+
+def codex_runner(tmp_path, monkeypatch, tokens, cap="10"):
+    """A Runner on an OpenAI key whose Codex runs are faked, each using these tokens."""
+    spend = AgentSpend.for_run(tmp_path / "ledger.jsonl", OPENAI | {OWN_CAP_VAR: cap})
+    started = []
+    monkeypatch.setattr(agent, "headless_argv", lambda spec, packet=None, private=(): ["codex"])
+    monkeypatch.setattr(agent, "run_env", lambda *a: contextlib.nullcontext({}))
+    monkeypatch.setattr(
+        agent,
+        "run_headless",
+        lambda *a: started.append(a) or RunResult(0, False, "Done.", "", None, tokens),
+    )
+    return apply.Runner(spend=spend), started
+
+
+def test_a_codex_runs_tokens_are_priced_and_count_toward_the_accounts_cap(tmp_path, monkeypatch):
+    runner, _ = codex_runner(tmp_path, monkeypatch, Tokens(2_000_000, 100_000), cap="2")
+    runner.headless(AgentSpec("codex"), "Go.", tmp_path, tmp_path, 60)
+    # gpt-6.1-terra in ai_models.yaml: $1 and $5 per million
+    assert runner.spend.ledger.spent("openai-api", 3600) == pytest.approx(2.5)
+    assert "$2 monthly spending cap" in runner.spend.blocked()
+
+
+def test_codex_never_starts_on_a_model_whose_spend_couldnt_be_counted(tmp_path, monkeypatch):
+    runner, started = codex_runner(tmp_path, monkeypatch, Tokens(1, 1))
+    with pytest.raises(LLMError, match="no price for gpt-unlisted"):
+        runner.headless(AgentSpec("codex", "gpt-unlisted"), "Go.", tmp_path, tmp_path, 60)
+    assert not started
+
+
+def test_a_codex_run_killed_before_it_said_what_it_used_keeps_no_spend(tmp_path, monkeypatch):
+    runner, _ = codex_runner(tmp_path, monkeypatch, None)
+    runner.headless(AgentSpec("codex"), "Go.", tmp_path, tmp_path, 60)
+    assert runner.spend.ledger.spent("openai-api", 3600) == 0

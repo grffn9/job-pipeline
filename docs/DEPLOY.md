@@ -65,7 +65,10 @@ whose AppArmor or kernel settings refuse unprivileged user namespaces (some Ubun
 `JOB_PIPELINE_AGENT_SANDBOX=off` in `.env` to run the agent's shell without the sandbox.
 Under the sandbox LibreOffice can't start (it needs a unix socket and a writable `/tmp`, which
 the sandbox blocks), so job-pipeline runs the one-page PDF check itself, outside the sandbox,
-after each document is saved; the agent's shell has no LibreOffice. Either way the agent gets
+after each document is saved; the agent's shell has no LibreOffice. The image also has OpenAI's
+Codex CLI (pinned by `CODEX_CLI_VERSION` in the Dockerfile), which builds packets for accounts on
+an OpenAI key alone, in the same kind of sandbox under the same seccomp profile; with the sandbox
+off it builds none. Either way the agent gets
 only an allowlisted environment: no API keys, GitHub tokens or cloud
 credentials.
 

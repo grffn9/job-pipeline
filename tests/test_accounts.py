@@ -686,7 +686,36 @@ def test_a_run_on_own_keys_gets_each_and_none_of_the_servers(tmp_path):
     for var in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
                 "ANTHROPIC_AUTH_TOKEN", accounts.SECRET_VAR):  # fmt: skip
         assert env[var] == ""
-    assert not cred.can_run_agent()  # neither signs in Claude Code
+    assert not cred.can_run_agent()  # no Codex here, and Gemini signs in no agent
+
+
+def test_an_openai_key_builds_packets_where_codex_runs_after_every_other_agent(
+    tmp_path, codex_here
+):
+    cred = credential(tmp_path)
+    cred.save(GEMINI_KEY, "gemini")
+    assert not cred.can_run_agent()  # Gemini signs in no agent
+    cred.save(OPENAI_KEY, "openai")
+    assert cred.can_run_agent() and cred.environ()[accounts.OWN_AGENT_VAR] == "openai"
+    cred.save(API_KEY, "anthropic")
+    assert cred.agent_provider() == "anthropic"
+    cred.set_preferred("openai")  # unless the person switched to it
+    assert cred.agent_provider() == "openai"
+
+
+def test_where_codex_cant_run_a_preferred_openai_key_leaves_packets_to_the_next_agent(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENAI_KEY, "openai")
+    cred.set_preferred("openai")
+    assert cred.agent_provider() is None
+    cred.save(API_KEY, "anthropic")
+    assert cred.agent_provider() == "anthropic"
+
+
+def test_builders_names_openai_only_where_codex_runs(monkeypatch):
+    assert accounts.builders() == "Claude, Anthropic, OpenRouter or GitHub Copilot"
+    monkeypatch.setattr(accounts.codex_agent, "unavailable", lambda environ=None: "")
+    assert accounts.builders() == "Claude, Anthropic, OpenRouter, GitHub Copilot or OpenAI"
 
 
 def test_on_openrouter_alone_the_apply_agent_signs_in_through_openrouter(tmp_path):

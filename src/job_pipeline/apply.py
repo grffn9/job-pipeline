@@ -942,10 +942,14 @@ class Runner:
         self, spec: AgentSpec, prompt: str, cwd: Path, log_dir: Path, timeout: float | None
     ) -> RunResult:
         argv = agent.headless_argv(spec, packet=cwd, private=self.private)
-        env = agent.child_env(backend=spec.name)
-        res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
         if self.spend is not None:
-            self.spend.record(res.cost)
+            self.spend.check_priced(spec)
+        with agent.run_env(spec, cwd, self.private) as env:
+            res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
+        if self.spend is not None:
+            self.spend.record(
+                res.cost if res.tokens is None else self.spend.price(spec, res.tokens)
+            )
         return res
 
     def interactive(self, spec: AgentSpec, line: str, cwd: Path) -> int:
@@ -2232,6 +2236,10 @@ class _Job:
             if res.returncode != 0:
                 last = _last_line(res.err) or _last_line(res.out)
                 if SIGNED_OUT.search(f"{res.err}\n{res.out}"):
+                    if self.opts.agent.name == "codex":
+                        raise _Failed(
+                            f"OpenAI refused your key ({last}): check it in Profile {logs}"
+                        )
                     raise _Failed(
                         f"the {self.opts.agent.name} agent isn't signed in ({last}). Sign it in "
                         "here, or on a server set CLAUDE_CODE_OAUTH_TOKEN from `claude "

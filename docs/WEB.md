@@ -264,7 +264,7 @@ under them. It offers:
 | Anthropic | an API key | yes | yes |
 | OpenRouter | **Connect with OpenRouter** (sign in, OAuth with PKCE), or a key | yes, through OpenRouter | yes, through its web plugin |
 | GitHub Copilot | **Sign in with GitHub** (a device code), or a fine-grained token | yes, with the copilot agent | yes |
-| OpenAI | an API key | no | no |
+| OpenAI | an API key | yes, with OpenAI's Codex, where the server's sandbox runs | no |
 | Google Gemini | an API key | no | yes |
 
 Its Apply runs, AI-checked scans and survey drafts then use only the AI it connected, none of the
@@ -272,7 +272,11 @@ server's AI logins or keys, with their spend and limit pauses in the account's o
 `runs/ai-usage.jsonl`. With several connected, each task goes to the best of them
 (`--llm auto`). A packet is built by the first of these it has: its Claude plan (Claude Code in
 its own folder), its Anthropic key (Claude Code), OpenRouter (Claude Code through OpenRouter's
-Anthropic-compatible endpoint), or its Copilot plan (the copilot agent).
+Anthropic-compatible endpoint), its Copilot plan (the copilot agent), or its OpenAI key (Codex, on
+the model list's GPT-6.1 Terra). Codex builds packets only where its OS sandbox runs, as in the
+Docker image ([how it is confined](APPLY.md)): on Windows, with `JOB_PIPELINE_AGENT_SANDBOX=off` or
+without the `codex` CLI, the OpenAI card says why this server can't build with it, and the next
+connected provider does. **Read it in a browser** still needs Claude, Anthropic or OpenRouter.
 
 The plans run through their providers' own CLIs, as each provider allows:
 
@@ -317,7 +321,10 @@ in `src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrout
 the account's cap replaces those limits on its scans' AI checks and its survey drafts, pulls and
 rescans, counted against its own ledger. Apply counts toward it too: an apply or revise run whose
 agent signs in with the account's Anthropic or OpenRouter key keeps what Claude Code reports each
-of its runs cost in the same ledger, under `claude-api` or `openrouter`. While the key is over its
+of its runs cost in the same ledger, under `claude-api` or `openrouter`. On an OpenAI key, Codex
+reports the tokens each run used, which are priced from the model list (cached ones at the full
+rate) and kept under `openai-api`; it won't start on a model with no price there. An agent run that
+is stopped before it finishes (a timeout, say) reports nothing, so its cost isn't counted. While the key is over its
 cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
 that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
 per-call price and doesn't count. The cap is kept in the account's folder (`ai-cap.json`), apart

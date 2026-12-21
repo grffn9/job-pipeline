@@ -217,7 +217,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
-  runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
+  runs claude/copilot locked down to one folder (headless or interactive), `codex_agent.py` is
+  the Codex agent for an account on its own OpenAI key: its config confines every tool to the
+  packet, it runs only where its OS sandbox does (`codex_agent.unavailable`, `accounts.no_agent`),
+  and `tests/test_codex_sandbox.py` checks the real CLI against a fake OpenAI API (rerun it before
+  raising the Dockerfile's `CODEX_CLI_VERSION`); `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
   and `manual.rate_mission`, its fit with prefs `mission`; the ui's Add job rates its jobs
   through `App.rate_mission`).
