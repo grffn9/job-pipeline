@@ -2027,7 +2027,7 @@ function renderReview() {
           ? []
           : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
   );
-  if (showPage) drawPages(preview, piece.page);
+  if (showPage) drawPages(preview, piece.page, `/api/review/${data.id}/image/${piece.piece}/`);
   const note = $("#review-pdf-note");
   note.textContent = pdfNote(data, piece, pdf);
   note.hidden = !note.textContent;
@@ -2622,10 +2622,22 @@ function drawRun(run) {
   return span;
 }
 
+// An image at its size, from the server (images: the path its name goes after); one of a type
+// the page can't show keeps its place empty.
+function drawImage(run, images) {
+  const shown = run.image && images;
+  const box = shown
+    ? el("img", { class: "doc-image", src: images + encodeURIComponent(run.image), alt: run.alt || "" })
+    : el("span", { class: "doc-image", title: run.alt || null });
+  box.style.width = pt(run.width);
+  box.style.height = pt(run.height);
+  return box;
+}
+
 // A paragraph: an outer box for the space before and after (paddings, so they add up as in
 // Word rather than collapse) around the text box with its indents, border and runs. A tab is
 // an empty inline box sized once the paragraph is on the page (placeTabs).
-function drawParagraph(p) {
+function drawParagraph(p, images) {
   const text = el("div", { class: "doc-text" });
   const s = text.style;
   s.textAlign = p.align;
@@ -2655,11 +2667,17 @@ function drawParagraph(p) {
   }
   let seg = el("span", { class: "doc-seg" });
   text.append(seg);
+  text.docImages = []; // for lineBoxes
   for (const run of p.runs) {
     if (run.tab) {
       seg = el("span", { class: "doc-seg" });
       text.append(tab(), seg);
     } else if (run.br) seg.append(el("br"));
+    else if ("image" in run) {
+      const image = drawImage(run, images);
+      text.docImages.push(image);
+      seg.append(image);
+    }
     else seg.append(drawRun(run));
   }
   const box = el("div", { class: "doc-p" }, text);
@@ -2670,7 +2688,7 @@ function drawParagraph(p) {
   return box;
 }
 
-function drawTable(t) {
+function drawTable(t, images) {
   const table = el("table", { class: t.borders ? "doc-table ruled" : "doc-table" });
   table.append(el("colgroup", {}, ...t.cols.map((w) => {
     const col = el("col");
@@ -2681,7 +2699,7 @@ function drawTable(t) {
   for (const row of t.rows) {
     body.append(el("tr", {}, ...row.cells.map((cell) => {
       const td = el("td", cell.span > 1 ? { colspan: cell.span } : {});
-      for (const block of cell.blocks) td.append(drawBlock(block));
+      for (const block of cell.blocks) td.append(drawBlock(block, images));
       return td;
     })));
   }
@@ -2689,8 +2707,8 @@ function drawTable(t) {
   return table;
 }
 
-function drawBlock(block) {
-  return block.kind === "table" ? drawTable(block) : block.kind === "p" ? drawParagraph(block) : el("div");
+function drawBlock(block, images) {
+  return block.kind === "table" ? drawTable(block, images) : block.kind === "p" ? drawParagraph(block, images) : el("div");
 }
 
 // Size each tab of a paragraph on the page so the text after it starts at (or, for a right
@@ -2720,7 +2738,8 @@ function placeTabs(box, layout) {
   }
 }
 
-function newSheet(pages, page) {
+// A new sheet of that page, with the document's header and footer in its margins: its text area.
+function newSheet(pages, page, layout, images) {
   const body = el("div", { class: "doc-body" });
   const sheet = el("div", { class: "doc-sheet" }, body);
   const s = sheet.style;
@@ -2728,23 +2747,53 @@ function newSheet(pages, page) {
   s.minHeight = pt(page.height);
   s.padding = [page.top, page.right, page.bottom, page.left].map(pt).join(" ");
   pages.append(sheet);
+  body.docMargins = { top: drawMargin(sheet, layout, "header", images), bottom: drawMargin(sheet, layout, "footer", images) };
   return body;
+}
+
+// The document's header (or footer: side) in the sheet's margin, its distance from the sheet's
+// edge: how far it reaches in from that edge, in points (0 when there is none).
+function drawMargin(sheet, layout, side, images) {
+  const part = layout[side];
+  if (!part || !part.blocks.length) return 0;
+  const box = el("div", { class: "doc-margin" });
+  const s = box.style;
+  s.left = pt(layout.page.left);
+  s.right = pt(layout.page.right);
+  s[side === "header" ? "top" : "bottom"] = pt(part.distance);
+  if (side === "header") sheet.prepend(box);
+  else sheet.append(box);
+  for (const block of part.blocks) {
+    const drawn = drawBlock(block, images);
+    box.append(drawn);
+    placeTabs(drawn, layout);
+  }
+  return part.distance + box.getBoundingClientRect().height / PX;
+}
+
+// The page with its top and bottom margins grown to clear a header or footer that reaches past
+// them, as Word does; as it is when those would leave less than a quarter of it for the text.
+function clearMargins(page, reach) {
+  const top = Math.max(page.top, reach.top);
+  const bottom = Math.max(page.bottom, reach.bottom);
+  return page.height - top - bottom < page.height / 4 ? page : { ...page, top, bottom };
 }
 
 // The document's blocks laid onto sheets the size of its pages: each is drawn once on one long
 // sheet and measured, then planPages says which lines of it go on which sheet, and a block
 // split across sheets is drawn on each, clipped to its lines there (drawPiece), so its lines
-// break the same way on both. Then the sheets are scaled to fit.
-function drawPages(preview, layout) {
-  const { page } = layout;
+// break the same way on both. Then the sheets are scaled to fit. images: the path the server
+// serves the document's images under (drawImage).
+function drawPages(preview, layout, images) {
   const pages = el("div", { class: "doc-pages" });
   const frame = el("div", { class: "doc-frame" }, pages);
   preview.append(frame);
+  const measuring = newSheet(pages, layout.page, layout, images);
+  const page = clearMargins(layout.page, measuring.docMargins);
   const room = (page.height - page.top - page.bottom) * PX;
-  const measuring = newSheet(pages, page);
   const boxes = layout.blocks.map((block) => {
     if (block.kind === "break") return null;
-    const box = drawBlock(block);
+    const box = drawBlock(block, images);
     measuring.append(box);
     placeTabs(box, layout);
     return box;
@@ -2753,11 +2802,11 @@ function drawPages(preview, layout) {
   pages.replaceChildren();
   const used = new Set();
   for (const sheet of planPages(items, room)) {
-    const body = newSheet(pages, page);
+    const body = newSheet(pages, page, layout, images);
     for (const piece of sheet) {
       const reuse = !used.has(piece.at);
       used.add(piece.at);
-      drawPiece(body, reuse ? boxes[piece.at] : drawBlock(layout.blocks[piece.at]), piece, reuse ? null : layout);
+      drawPiece(body, reuse ? boxes[piece.at] : drawBlock(layout.blocks[piece.at], images), piece, reuse ? null : layout);
     }
   }
   fitPages(frame);
@@ -2798,13 +2847,15 @@ function measureBlock(box, block) {
   return item;
 }
 
-// The lines of a paragraph's text, top to bottom: its rectangles grouped by the line they sit on.
+// The lines of a paragraph's text, top to bottom: its rectangles, and its images' (which stand
+// taller than the text beside them), grouped by the line they sit on.
 function lineBoxes(text) {
   const range = document.createRange();
   range.selectNodeContents(text);
   const mid = (r) => (r.top + r.bottom) / 2;
   const lines = [];
-  for (const r of [...range.getClientRects()].filter((r) => r.height > 0).sort((a, b) => a.top - b.top)) {
+  const images = (text.docImages || []).map((image) => image.getBoundingClientRect());
+  for (const r of [...range.getClientRects(), ...images].filter((r) => r.height > 0).sort((a, b) => a.top - b.top)) {
     const line = lines[lines.length - 1];
     const same = line && ((mid(r) >= line.top && mid(r) <= line.bottom) || (mid(line) >= r.top && mid(line) <= r.bottom));
     if (same) {

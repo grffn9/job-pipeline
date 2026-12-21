@@ -24,6 +24,7 @@ from job_pipeline import (
     boards,
     cli,
     discovery,
+    docx_page,
     edits,
     file_retry,
     link_check,
@@ -1790,6 +1791,7 @@ JOB_ROUTES = [
     ("GET", "/api/review/4/packet-with-pdfs.zip", None),
     ("GET", "/api/review/4/pdf/resume", None),
     ("GET", "/api/review/4/resume.pdf", None),
+    ("GET", "/api/review/4/image/resume/image1.png", None),
     ("POST", "/api/review/revise", {"id": 4, "piece": "resume", "request": "Shorter"}),
     ("POST", "/api/review/undo", {"id": 4, "piece": "resume"}),
     ("GET", "/api/companies", None),
@@ -3116,6 +3118,70 @@ def test_only_a_packets_documents_have_a_pdf(site, rest):
     packet(site, letter=False)
     with_pdfs(site)
     assert call(site, "GET", f"/api/review/{site.ids.ready}/{rest}")[0] == 404
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
+
+
+def add_parts(path: Path, **parts: bytes) -> None:
+    """Add word/media/ files (name -> bytes, "__" for a dot) to a .docx."""
+    import zipfile
+
+    with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr("word/media/" + name.replace("__", "."), data)
+
+
+def test_the_review_serves_a_documents_images_as_images_only(site):
+    folder = packet(site)
+    add_parts(folder / "4_Acme_AI_Resume.docx", image1__png=PNG)
+    status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/image/resume/image1.png")
+    assert status == 200 and body == PNG
+    assert headers["content-type"] == "image/png"
+    assert headers["x-content-type-options"] == "nosniff"
+    assert "script-src 'self'" in headers["content-security-policy"]
+    # only of the document asked for
+    assert raw_get(site, f"/api/review/{site.ids.ready}/image/letter/image1.png")[0] == 404
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "resume/nope.png",
+        "resume/",
+        "resume",
+        "",
+        "resume/..%2Fdocument.xml",
+        "resume/%2E%2E/document.xml",
+        "resume/..%5C..%5Cnotes.md",
+        "resume/%2Fetc%2Fpasswd",
+        "resume/folder/image1.png",
+        "resume/image1.png%00",
+        "answers/image1.png",
+        "notes/image1.png",
+        "..%2Fresume/image1.png",
+        "resume/drawing.svg",
+        "resume/script.png",
+        "resume/bomb.png",
+    ],
+)
+def test_the_image_route_reaches_nothing_but_a_documents_images(site, rest):
+    folder = packet(site)
+    add_parts(
+        folder / "4_Acme_AI_Resume.docx",
+        image1__png=PNG,
+        drawing__svg=b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+        script__png=b"<!doctype html><script>alert(1)</script>",
+        bomb__png=PNG + bytes(docx_page.MAX_IMAGE),
+    )
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/image/{rest}")
+    assert status == 404 and data["error"]
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_an_image_of_a_job_without_a_packet_is_refused(site):
+    assert call(site, "GET", f"/api/review/{site.ids.ml}/image/resume/image1.png")[0] == 409
+    assert call(site, "GET", "/api/review/999/image/resume/image1.png")[0] == 404
 
 
 def test_a_server_without_an_exporter_says_pdfs_are_not_available(site):
