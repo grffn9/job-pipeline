@@ -1765,6 +1765,7 @@ def _add_link(
     if args.category:
         entry.job.category = llm.one_line(args.category)
     manual.rate_mission(entry.job, entry.text, causes, backend)
+    manual.fill_culture(entry.job, backend, _culture_book(args))
     job_id, added = db.add_manual(entry.job, date.today().isoformat())
     row = db.get(job_id)
     if not added:
@@ -1833,6 +1834,8 @@ def cmd_add(args) -> int:
     if entry.existing is not None:
         return _already_saved(entry.existing, prefs)
     manual.rate_mission(entry.job, entry.text, prefs.mission, backend)  # after your corrections
+    if entry.text:  # a job typed in without its posting asks the AI nothing more
+        manual.fill_culture(entry.job, backend, _culture_book(args))
     with _open_db(args, backup=True) as db:
         job_id, added = db.add_manual(entry.job, date.today().isoformat())
         row = db.get(job_id)
@@ -2702,6 +2705,8 @@ def _account_environ(args) -> dict[str, str]:
     if args.cmd == "scan":  # as the ui scans for it
         args.no_tick = True  # companies.md is the server's, shared by every account
         args.survey = args.survey or str(paths.onboarding)  # its survey's job titles
+    elif args.cmd == "add":  # where the account's scans keep each company's culture score
+        args.survey = str(paths.onboarding)
     return env
 
 
@@ -3123,7 +3128,9 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument("--prefs", help=PREFS_HELP)
     ad.add_argument("--sources", default=_data_default(SOURCES_VAR), help=SOURCES_HELP)
     _account_flag(ad)
-    ad.set_defaults(func=cmd_add, rebuild=False, essays_only=False, dry_run=False, fill=False)
+    ad.set_defaults(
+        func=cmd_add, rebuild=False, essays_only=False, dry_run=False, fill=False, survey=None
+    )
 
     e = sub.add_parser("export", help="write jobs to a .xlsx or .csv file (a read-only copy)")
     e.add_argument("file", help="the file to write: .xlsx or .csv")

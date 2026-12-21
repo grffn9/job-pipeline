@@ -219,7 +219,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
   runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
-  and `manual.rate_mission`, its fit with prefs `mission`; the ui's Add job rates its jobs
+  `manual.rate_mission`, its fit with prefs `mission`, and `manual.fill_culture`, its company's
+  culture score when the posting shows none; the ui's Add job rates its jobs
   through `App.rate_mission`).
 - Form fill (`apply --fill`): `applicant.py` loads the gitignored applicant profile, `fill.py`
   plans which profile value or packet file goes into which board field key, spots CAPTCHAs and

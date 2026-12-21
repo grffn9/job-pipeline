@@ -120,6 +120,8 @@ Build application packet now? [Y/n]:
   them 1-5, as a scan does (for the `mission` rank key). The page's Add job does this too, from
   the company and title, once the job is saved. With no causes, `--llm none` or an AI that
   couldn't answer, the job is saved unrated and ranks as neutral.
+- **Culture.** When the AI is on and the posting says nothing of its team and culture, the job
+  takes its company's score, read from the company's own pages and kept for 30 days, as in a scan.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
   instead of adding another. A merely similar title is a new job.
