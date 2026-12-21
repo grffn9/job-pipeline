@@ -297,13 +297,16 @@
     </form>
   </dialog>
   <!-- The questions a run's AI asks, opened from its row's Answer questions (app.js). -->
-  <!-- The jobs you removed, each with a Restore button (app.js openRemoved). -->
+  <!-- The jobs you removed, each with a tick for Restore selected and a Restore button of its
+       own (app.js openRemoved). -->
   <dialog id="removed-dialog" aria-labelledby="removed-title">
     <div class="questions">
       <h2 id="removed-title">Removed jobs</h2>
-      <p class="muted">Scans leave these out. Restore one to put it back on your table as it was.</p>
+      <p class="muted">Scans leave these out. Restore one, or tick several and restore them
+        together, to put them back on your table as they were.</p>
       <ul class="removed-list" id="removed-list"></ul>
       <div class="dialog-actions">
+        <button type="button" id="restore-selected" disabled>Restore selected</button>
         <button type="button" class="primary" id="removed-close">Done</button>
       </div>
     </div>

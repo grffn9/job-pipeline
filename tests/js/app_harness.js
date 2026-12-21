@@ -30,7 +30,8 @@
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
 // toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
-// {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {removeLink: id}
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {tickRemoved: id}
+// ticks it there (for {press: "restore-selected"}), {removeLink: id}
 // presses Remove on that job in the Check links dialog, {addLeftOut: title} presses Add anyway
 // on that job in a company's Jobs left out dialog (opened with {company, do: "left-out-open"});
 // `addJob` in the output is what the Add job dialog's company, position and link boxes hold. setup
@@ -774,6 +775,10 @@ async function main() {
       box.fire("change");
     } else if (action.restoreRemoved) {
       node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
+    } else if (action.tickRemoved) {
+      const box = node("removed-list").querySelector(`input[data-id="${action.tickRemoved}"]`);
+      box.checked = true;
+      box.fire("change");
     } else if (action.removeLink) {
       const where = ["links-dead", "links-unchecked"].map((id) => node(id));
       const button = where.map((n) => n.querySelector(`button[data-id="${action.removeLink}"]`)).find(Boolean);

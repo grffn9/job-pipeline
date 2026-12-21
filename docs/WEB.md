@@ -84,7 +84,9 @@ it out. A job you have started on can be removed as well, and the dialog says so
 files stay, but `apply` won't build it again until you restore it. To remove several at once,
 tick their rows and press **Remove selected**: one confirm lists them all. After a removal the
 toast offers **Undo**, and **Removed jobs (N)** in the toolbar lists every job you removed with a
-**Restore** button that puts it back as it was. Outside the page, `job-pipeline list --removed`
+**Restore** button that puts it back as it was; tick several and press **Restore selected** to
+put them back together. A second removal while an Undo still shows replaces it, and its toast
+says which jobs are now in Removed jobs. Outside the page, `job-pipeline list --removed`
 shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
 too.
 
