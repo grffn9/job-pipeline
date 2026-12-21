@@ -65,6 +65,15 @@ def state_code(text: str) -> str | None:
     return _STATE_NAMES.get(_key(text))
 
 
+def spell_out_state(place: str) -> str:
+    """A "City, ST" place with its two-letter US state written out ("Burlington, VT" ->
+    "Burlington, Vermont"); any other place as it is."""
+    city, comma, rest = place.partition(",")
+    state, tail_comma, tail = rest.partition(",")
+    name = _US_STATES.get(state.strip().upper())
+    return f"{city}{comma} {name}{tail_comma}{tail}" if name else place
+
+
 # Country names and codes seen in job boards -> ISO2.
 _COUNTRY_NAMES = {
     _key(name): iso

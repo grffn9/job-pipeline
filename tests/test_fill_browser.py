@@ -366,7 +366,7 @@ PLACE_STATE = """() => ({
 })"""
 
 
-def run_places(site, packet, tmp_path, where: str):
+def run_places(site, packet, tmp_path, where: str, page: str = PLACES):
     resume, _ = packet
     person = Applicant("Ada", "Lovelace", "ada@example.com", location=where)
     plan = fill.plan("greenhouse", PLACE_FIELDS, person, resume, None)
@@ -374,7 +374,7 @@ def run_places(site, packet, tmp_path, where: str):
     seen = {}
     try:
         [result] = fill.run(
-            [fill.Tab(site("places.html", PLACES), plan)],
+            [fill.Tab(site("places.html", page), plan)],
             profile_dir=tmp_path / "browser-profile",
             headless=True,
             say=said.append,
@@ -398,6 +398,18 @@ def test_a_location_autocomplete_gets_the_first_suggestion_that_starts_with_it(
         "address": "Burlington, VT",  # a plain text box keeps the typed text
         "submitted": False,
     }
+
+
+def test_a_location_autocomplete_that_spells_the_state_out_takes_its_two_letters(
+    site, packet, tmp_path
+):
+    page = PLACES.replace("'Burlington, VT, USA'", "'Burlington, Vermont, United States'")
+    page = page.replace("o.toLowerCase().includes(typed)", "o.includes(box.value.split(',')[0])")
+    result, state, _ = run_places(site, packet, tmp_path, "Burlington, VT", page)
+    assert result.missing == []
+    # not South Burlington, listed first
+    assert state["picked"] == state["location"] == "Burlington, Vermont, United States"
+    assert state["submitted"] is False
 
 
 def test_a_location_autocomplete_with_no_suggestion_starting_with_it_is_left(
