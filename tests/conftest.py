@@ -1,6 +1,7 @@
 import contextlib
 import inspect
 import io
+import os
 import re
 import socket
 import socketserver
@@ -328,6 +329,24 @@ def _runs_pytest(func, depth: int = 2) -> bool:
     )
 
 
+def _fail_if_required(report) -> None:
+    """Turn a browser test's skip into a failure where REQUIRE_BROWSER is set, as CI's browser
+    job sets it: a browser that doesn't start there must not pass for tests that ran."""
+    if os.environ.get("REQUIRE_BROWSER"):
+        why = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = f"REQUIRE_BROWSER is set, but this was skipped: {why}"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    """A browser test file that skips itself whole (no Playwright) has no tests to mark."""
+    outcome = yield
+    report = outcome.get_result()
+    if report.skipped and collector.path.name.endswith("_browser.py"):
+        _fail_if_required(report)
+
+
 TRACE_DIR = Path(__file__).resolve().parent.parent / "test-traces"
 
 
@@ -336,6 +355,8 @@ def pytest_runtest_makereport(item, call):
     """When a browser test fails, save its Playwright trace and print where it went."""
     outcome = yield
     report = outcome.get_result()
+    if report.skipped and item.get_closest_marker("browser"):
+        _fail_if_required(report)
     tracer = getattr(item, "browser_tracer", None)
     if call.when in ("setup", "call") and report.failed and tracer is not None:
         name = re.sub(r"[^\w.-]+", "_", item.nodeid)

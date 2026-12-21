@@ -149,6 +149,13 @@ function wire() {
 
 async function start() {
   if (location.hash.startsWith("#verify=")) verifyLink = location.hash;
+  // Before anything is waited for: the form is on screen already, and until it is wired its
+  // button would make the browser submit it itself, with the password in the address.
+  wire();
+  const { mode, code } = fromAddress();
+  const box = $(`#form-${mode} input[name=code]`); // only sign-up and reset take a code
+  if (code && box) box.value = code;
+  show(mode);
   if (appAddress() !== "/") {
     // This page's own requests carry the session cookie: still signed in, go straight on.
     try {
@@ -157,14 +164,9 @@ async function start() {
         return;
       }
     } catch {
-      // signed out, or the server is unreachable: the form below signs in first
+      // signed out, or the server is unreachable: the form signs in first
     }
   }
-  wire();
-  const { mode, code } = fromAddress();
-  const box = $(`#form-${mode} input[name=code]`); // only sign-up and reset take a code
-  if (code && box) box.value = code;
-  show(mode);
   try {
     sendsMail = (await (await fetch("/api/auth/options")).json()).mail === true;
   } catch {

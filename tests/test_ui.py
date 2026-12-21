@@ -14,6 +14,7 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
+import browsers
 import pytest
 import yaml
 
@@ -6568,18 +6569,10 @@ class TracedBrowser:
 
 @pytest.fixture
 def browser(request):
-    """Headless Chrome, Edge or Playwright's Chromium; skipped when none starts."""
+    """Headless: Playwright's Chromium, else Chrome or Edge; skipped when none starts."""
     sync_api = pytest.importorskip("playwright.sync_api")
     with sync_api.sync_playwright() as p:
-        problems = []
-        for channel in ("chrome", "msedge", None):
-            try:
-                found = p.chromium.launch(channel=channel, headless=True)
-                break
-            except Exception as e:  # noqa: BLE001 - try the next browser
-                problems.append(f"{channel or 'chromium'}: {str(e).splitlines()[0]}")
-        else:
-            pytest.skip("couldn't start a browser (" + "; ".join(problems) + ")")
+        found = browsers.launch(p)
         traced = request.node.browser_tracer = TracedBrowser(found)
         yield traced
         found.close()
@@ -6739,6 +6732,7 @@ def test_run_isolated_pytest_writes_no_bytecode_beside_modules_it_imports(tmp_pa
     assert list(shared.rglob("__pycache__")) == []
 
 
+@pytest.mark.browser
 def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_nothing(tmp_path):
     import zipfile
 
@@ -6803,6 +6797,7 @@ def test_failing_browser_test_saves_trace_and_prints_path_while_passing_saves_no
     assert [p for p in traces.iterdir() if p.is_dir()] == [zips[0].parent]
 
 
+@pytest.mark.browser
 def test_a_browser_test_that_never_finishes_fails_at_its_time_limit(tmp_path):
     # A Playwright action that never returns (a native header drag in headless Chrome on
     # macOS did) must fail its test at a time limit, not stall the whole suite.

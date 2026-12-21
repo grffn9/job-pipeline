@@ -19,7 +19,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
     the parts CI uses (`.github/workflows/ci.yml`), each a command of its own: `tests/test_ui.py`;
     `tests/test_app_js.py tests/test_onboarding.py tests/test_onboarding_js.py tests/test_account_js.py`;
     `tests/test_apply.py tests/test_apply_build.py tests/test_agent.py tests/test_cli.py`; then
-    `tests` with an `--ignore=` for each of those files. Add `--durations=10` to see the slowest.
+    `tests` with an `--ignore=` for each of those files. CI gives those parts `-m "not browser"`
+    and runs `-m browser` as a job of its own, with `REQUIRE_BROWSER=1` so a skip there fails. Add `--durations=10` to see the slowest.
 - Lint / format: `uv run ruff check . && uv run ruff format --check .`
 
 ## Layout
