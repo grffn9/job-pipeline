@@ -623,20 +623,36 @@ def answered_questions(text: str) -> list[str]:
 
 
 _HELP_RE = re.compile(r"^help text:\s*", re.I)
+# A line that only states a length limit ("In 200 words or fewer.", "Max 60 chars",
+# "(150-200 words)"): never a question of its own, unlike "Describe a project in 200 words".
+_ONLY_LIMIT_RE = re.compile(
+    r"^\W*(?:(?:please|answer|respond|in|to|at|most|up|max(?:imum)?|limit(?:ed)?|keep|it|your"
+    r"|answer|response|no|more|than|under|about|around|approximately|between|and|of|is|or|less"
+    r"|fewer|words?|char(?:acter)?s?|only|[\d,]*\d)\b\W*)+$",
+    re.I,
+)
+
+
+def _is_help(line: str) -> bool:
+    """Whether a pasted line is help text for the question above it, whatever separates them."""
+    if _HELP_RE.match(line):
+        return True
+    limit = forms.answer_limit(forms.Field(line, "long", True))
+    return limit is not None and bool(_ONLY_LIMIT_RE.match(line))
 
 
 def essay_fields(text: str) -> list[forms.Field]:
     """The essay questions an applicant pasted from an application form, as required long
     answers: separated by blank lines, each block's first line is the question and the rest
     its help text ("In 200 words or fewer."); with no blank line, each line is a question. A
-    line that starts "Help text:" (as answers.md and the review's form check write it) is
-    always help text for the question above it."""
+    line that starts "Help text:" (as answers.md and the review's form check write it), or that
+    only states a length limit, is always help text for the question above it."""
     text = _tidy(text).strip()
     blocks = _BLANK_LINE_RE.split(text) if _BLANK_LINE_RE.search(text) else text.split("\n")
     groups: list[list[str]] = []
     for block in blocks:
         lines = [line.strip() for line in block.split("\n") if line.strip()]
-        if lines and groups and _HELP_RE.match(lines[0]):
+        if lines and groups and _is_help(lines[0]):
             groups[-1] += lines
         elif lines:
             groups.append(lines)

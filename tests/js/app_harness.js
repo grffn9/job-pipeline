@@ -921,6 +921,7 @@ async function main() {
         shown: !node("review-add").hidden,
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
         label: node("review-add-details-label").textContent,
+        placeholder: node("review-add-details").getAttribute("placeholder"),
         disabled: Boolean(node("review-add-submit").disabled),
         suggested: node("review-add-piece")
           .children.filter((n) => n.tag === "option" && n.dataset.suggested !== undefined)

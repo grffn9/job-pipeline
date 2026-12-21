@@ -2275,7 +2275,7 @@ const ADD_DETAILS = {
   answers: {
     label: "Paste the form's essay questions",
     placeholder:
-      "One question per line. To keep a question's help text (such as its word limit), put it on the line under the question and leave a blank line between questions.",
+      'One question per line. Put help text, such as what to cover, on the line under its question, starting "Help text:".',
   },
 };
 
