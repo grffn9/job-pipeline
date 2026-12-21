@@ -117,6 +117,9 @@
                 title="See the jobs you removed and put any back">Removed jobs</button>
         <button type="button" id="remove-selected" disabled
                 title="Remove the ticked jobs: a scan won't add them again">Remove selected</button>
+        <!-- Shown while ready jobs are ticked (app.js renderStatus). -->
+        <button type="button" id="rebuild-selected" hidden
+                title="Build the ticked ready jobs' packets again"></button>
         <button type="button" class="primary" id="apply-selected" disabled>Apply to selected</button>
       </div>
       <!-- The setup survey's company pull, while it is still adding jobs (app.js showPullProgress). -->
@@ -287,6 +290,7 @@
       <p class="muted" id="apply-note"></p>
       <fieldset class="apply-options">
         <legend>For this run</legend>
+        <label class="toggle" id="apply-essays-only-row" hidden><input type="checkbox" id="apply-essays-only"> Only redraft the essays</label>
         <label class="toggle"><input type="checkbox" id="apply-optional-letters"> Write cover letters the posting marks optional</label>
         <label class="toggle"><input type="checkbox" id="apply-essays"> Draft answers to the form's essay questions</label>
       </fieldset>

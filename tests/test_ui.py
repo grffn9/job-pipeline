@@ -2054,6 +2054,27 @@ def test_rebuild_takes_only_ready_jobs(site):
     assert site.launch.calls == []
 
 
+def test_essays_only_redrafts_a_ready_packets_essays(site):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ready], "essays_only": True})
+    assert status == 202 and data["run"]["ids"] == [site.ids.ready]
+    assert site.ws.runs.wait_idle(10)
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    assert site.launch.calls == [["apply", str(site.ids.ready), "--essays-only", *tail]]
+
+
+def test_essays_only_takes_only_ready_jobs_and_no_rebuild(site):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml], "essays_only": True})
+    assert status == 409
+    assert data["error"] == (
+        f"#{site.ids.ml} is new, not ready: only a ready packet's essays are redrafted here"
+    )
+    assert post(site, "/api/apply", {"ids": [site.ids.uk], "essays_only": True})[0] == 409
+    both = {"ids": [site.ids.ready], "essays_only": True, "rebuild": True}
+    status, _, data = post(site, "/api/apply", both)
+    assert status == 400 and "send one" in data["error"]
+    assert site.launch.calls == []
+
+
 def test_apply_takes_the_optional_letter_and_essay_switches_for_that_run(site):
     body = {"ids": [site.ids.ml], "optional_letters": True, "essays": True}
     assert post(site, "/api/apply", body)[0] == 202
@@ -2089,7 +2110,8 @@ def test_the_jobs_say_which_apply_switches_are_on_by_default(site):
     [
         {"force": True},  # --force stays terminal-only
         {"args": ["--force"]},
-        {"essays_only": True},
+        {"essays_only": True},  # with rebuild, which writes the resume and letter again
+        {"essays_only": "yes", "rebuild": False},
         {"rebuild": "yes"},
         {"essays": 1},
         {"optional_letters": None},
@@ -7254,6 +7276,42 @@ def test_a_ready_packet_is_rebuilt_from_its_row_with_the_options_picked(site, br
     wait_for(lambda: site.launch.calls)
     tail = ["--db", str(site.db_path), "--llm", "claude", "--optional-letters"]
     assert site.launch.calls == [["apply", str(site.ids.ready), "--rebuild", *tail]]
+
+
+def test_ticked_ready_packets_are_rebuilt_together(site, browser):
+    with JobDB(site.db_path) as db:
+        db.edit(site.ids.fde, date.today().isoformat(), status="ready")
+    page = jobs_page(site, browser)
+    page.check(f"#grid input[data-id='{site.ids.ml}']")  # new: Apply builds it, not Rebuild
+    assert page.is_hidden("#rebuild-selected")
+    page.check(f"#grid input[data-id='{site.ids.ready}']")
+    page.check(f"#grid input[data-id='{site.ids.fde}']")
+    assert page.inner_text("#rebuild-selected") == "Rebuild 2 jobs"
+    assert page.inner_text("#apply-selected") == "Apply to 1 job"
+    page.click("#rebuild-selected")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert page.inner_text("#apply-title") == "Rebuild 2 application packets"
+    page.click("#apply-go")
+    wait_for(lambda: site.launch.calls)
+    in_rank = [str(i) for i in ranked_ids(site) if i in (site.ids.ready, site.ids.fde)]
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    assert site.launch.calls == [["apply", *in_rank, "--rebuild", *tail]]
+
+
+def test_the_rebuild_dialog_can_redraft_only_the_essays(site, browser):
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.fde}'] button.apply")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert page.is_hidden("#apply-essays-only")  # nothing built yet to redraft
+    page.click("#apply-cancel")
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.rebuild")
+    page.check("#apply-essays-only")
+    assert page.is_disabled("#apply-essays") and page.is_disabled("#apply-optional-letters")
+    assert page.inner_text("#apply-go") == "Redraft essays"
+    page.click("#apply-go")
+    wait_for(lambda: site.launch.calls)
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    assert site.launch.calls == [["apply", str(site.ids.ready), "--essays-only", *tail]]
 
 
 def test_a_run_that_asks_waits_for_your_answers_in_a_dialog(site, browser):

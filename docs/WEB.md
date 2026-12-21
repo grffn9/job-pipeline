@@ -118,7 +118,9 @@ saves nothing.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds the ticked
 jobs that can be built in one run. A `ready` job has **Rebuild** instead, which builds its packet again
-(`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder).
+(`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder); tick
+several and **Rebuild N jobs** does them in one run. Its dialog also offers **Only redraft the
+essays** (`--essays-only`), which keeps the packet's resume and letter.
 Either asks first in a dialog that names the jobs and lets you tick, for that run alone, whether
 to write cover letters the posting marks optional (`--optional-letters`) and draft the form's
 essay answers (`--essays`); they start ticked as `ui` was started. It then runs

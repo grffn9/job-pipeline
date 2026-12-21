@@ -3548,18 +3548,30 @@ class Handler(BaseHTTPRequestHandler):
     def _apply(self, body) -> dict:
         """Queue `job-pipeline apply <ids>`: one run, built in the order given. New jobs are
         built; with "rebuild": true, ready ones are built again (--rebuild, the old packet
-        moving to old-N/). "optional_letters" and "essays" (true or false) turn those switches
-        on or off for this run, else it gets the server's own; no other option is taken."""
+        moving to old-N/); with "essays_only": true, only a ready packet's essays are drafted
+        again (--essays-only, keeping its resume and letter). "optional_letters" and "essays"
+        (true or false) turn those switches on or off for this run, else it gets the server's
+        own; no other option is taken."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')
-        unknown = set(body) - {"ids", "rebuild", *APPLY_SWITCHES}
+        modes = ("rebuild", "essays_only")
+        unknown = set(body) - {"ids", *modes, *APPLY_SWITCHES}
         if unknown or not all(isinstance(body[k], bool) for k in set(body) - {"ids"}):
-            known = ", ".join(f'"{k}"' for k in ("rebuild", *APPLY_SWITCHES))
+            known = ", ".join(f'"{k}"' for k in (*modes, *APPLY_SWITCHES))
             raise _Refused(HTTPStatus.BAD_REQUEST, f"apply takes only {known}, each true or false")
-        rebuild = body.get("rebuild", False)
-        need = "ready" if rebuild else "new"
-        only = "only ready packets are rebuilt" if rebuild else "only new jobs are built"
+        rebuild, essays_only = (body.get(k, False) for k in modes)
+        if rebuild and essays_only:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                "essays_only keeps the resume and letter, rebuild writes them again: send one",
+            )
+        need = "ready" if rebuild or essays_only else "new"
+        only = "only new jobs are built"
+        if rebuild:
+            only = "only ready packets are rebuilt"
+        elif essays_only:
+            only = "only a ready packet's essays are redrafted"
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
         self._need_agent("Building an application packet", setup_required=True)
@@ -3577,7 +3589,8 @@ class Handler(BaseHTTPRequestHandler):
         for key, flag in APPLY_SWITCHES.items():
             if key in body:
                 flags = [f for f in flags if f != flag] + ([flag] if body[key] else [])
-        args = ["apply", *map(str, ids), *(["--rebuild"] if rebuild else []), *flags]
+        mode = ["--rebuild"] if rebuild else ["--essays-only"] if essays_only else []
+        args = ["apply", *map(str, ids), *mode, *flags]
         try:
             return ws.runs.submit(ids, args)
         except Conflict as e:
