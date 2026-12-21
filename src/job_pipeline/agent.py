@@ -1,6 +1,7 @@
 """Run a tool-enabled LLM CLI (Claude Code, Copilot, Codex) as a locked-down agent in one folder.
 
-The agent on the server owner's own plans starts no CLI here: see plans_agent.py."""
+The agent on the server owner's own plans starts no CLI here: see plans_agent.py. Gemini CLI is
+started by gemini_agent.py, with none of its own tools."""
 
 from __future__ import annotations
 
@@ -31,8 +32,9 @@ from .llm import (
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
-# codex: only on an account's OpenAI key; plans: only on the owner's own plans (plans_agent)
-AGENT_BACKENDS = ("claude", "copilot", "codex", "plans")
+# codex: only on an account's OpenAI key; gemini: only on its Gemini key (gemini_agent); plans:
+# only on the owner's own plans (plans_agent)
+AGENT_BACKENDS = ("claude", "copilot", "codex", "gemini", "plans")
 # Shell command prefixes the agent may run without asking: its document scripts (only as the
 # run note spells them, `uv run --no-project --with <pkg> python <script>`) and moving files
 # around. No PowerShell or LibreOffice: job-pipeline renders the PDF for the one-page check
@@ -56,7 +58,7 @@ WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
 
 @dataclass(frozen=True)
 class AgentSpec:
-    name: str  # claude | copilot | codex | plans
+    name: str  # claude | copilot | codex | gemini | plans
     model: str | None = None
 
 
@@ -69,7 +71,8 @@ def parse(spec: str, model: str | None = None) -> AgentSpec:
     name, _, m = spec.strip().partition(":")
     if name not in AGENT_BACKENDS or "," in spec:
         raise LLMError(
-            f"apply runs claude or copilot, or on an account's own AI codex or plans, not '{spec}'"
+            "apply runs claude or copilot, or on an account's own AI codex, gemini or plans, "
+            f"not '{spec}'"
         )
     model = m or model
     check_model(model)  # a flag or shell syntax here would loosen the lockdown
@@ -118,6 +121,8 @@ def headless_argv(
     check_own_key(spec)
     if spec.name == "plans":
         raise LLMError("your plans' agent isn't a CLI this server starts")  # plans_agent.run
+    if spec.name == "gemini":
+        raise LLMError("gemini starts only with its run's own settings")  # gemini_agent.run
     if spec.name == "codex":
         return codex_agent.argv(spec.model)
     exe = _exe(spec.name)
@@ -148,7 +153,7 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     """
     _check_line(line)
     check_own_key(spec)
-    if spec.name in ("codex", "plans"):  # their confinement is only for an unattended run
+    if spec.name in ("codex", "gemini", "plans"):  # confined only in an unattended run
         raise LLMError(f"--interactive runs claude or copilot, not {spec.name}")
     exe = _exe(spec.name)
     if spec.name == "copilot":
@@ -203,7 +208,7 @@ def _allowed(name: str, backend: str) -> bool:
         return True
     if backend == "copilot":
         return name in COPILOT_ENV or name.startswith(COPILOT_ENV_PREFIXES)
-    if backend == "codex":  # its key and folders are set for each run
+    if backend in ("codex", "gemini"):  # their key and folders are set for each run
         return False
     return name in CLAUDE_ENV or name.startswith(CLAUDE_ENV_PREFIXES)
 
@@ -221,7 +226,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     ANTHROPIC_AUTH_TOKEN (on_openrouter), the one thing it can hand out being the account's
     own, and gets none of the server's sign-ins nor the account's other keys. The key reaches
     it only here, never as a file in its folder. Codex gets the account's OpenAI key alone, as
-    CODEX_API_KEY, and nothing at all to sign in with off the account's own keys.
+    CODEX_API_KEY, and Gemini CLI its Gemini key alone; neither gets anything to sign in with off
+    the account's own keys.
 
     Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
     (agent_uv_cache), the one place outside the packet the sandbox lets it write."""
@@ -252,6 +258,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         out["UV_CACHE_DIR"] = str(agent_uv_cache())
     if backend == "codex" and own is not None and own.get("OPENAI_API_KEY"):
         out[codex_agent.KEY_VAR] = own["OPENAI_API_KEY"]
+    if backend == "gemini" and own is not None and own.get("GEMINI_API_KEY"):
+        out["GEMINI_API_KEY"] = own["GEMINI_API_KEY"]
     return out
 
 
@@ -392,7 +400,7 @@ def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
 
 def own_agent(environ: Mapping[str, str] | None = None) -> str:
     """What a run on an account's own AI signs its agent in with (llm.OWN_AGENT_VAR): claude
-    (its plan), anthropic, openrouter, copilot, openai or plans (the server
+    (its plan), anthropic, openrouter, copilot, openai, gemini or plans (the server
     owner's own); "" when it doesn't say."""
     env = os.environ if environ is None else environ
     return (env.get(OWN_AGENT_VAR) or "").strip()
@@ -400,13 +408,16 @@ def own_agent(environ: Mapping[str, str] | None = None) -> str:
 
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:
     """On a ui account's own AI the agent signs in only with what the account connected: its
-    Claude plan, Anthropic key or OpenRouter key (Claude Code), its Copilot plan (copilot) or
-    its OpenAI key (codex), never with the server's sign-ins. Codex runs on nothing else."""
+    Claude plan, Anthropic key or OpenRouter key (Claude Code), its Copilot plan (copilot),
+    its OpenAI key (codex) or its Gemini key (gemini), never with the server's sign-ins. Codex
+    and Gemini CLI run on nothing else."""
     env = os.environ if environ is None else environ
     own = own_keys(env)
     if own is None:
         if spec.name == "codex":
             raise LLMError("codex builds packets only on an account's own OpenAI key")
+        if spec.name == "gemini":
+            raise LLMError("gemini builds packets only on an account's own Gemini key")
         if spec.name == "plans":
             raise LLMError("plans builds packets only for an account whose profile has Your plans")
         return
@@ -424,6 +435,10 @@ def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> 
         if spec.name != "codex" or not own["OPENAI_API_KEY"]:
             raise LLMError(f"your own AI builds packets with Codex on OpenAI, not {spec.name}")
         return
+    if signed_in == "gemini":
+        if spec.name != "gemini" or not own["GEMINI_API_KEY"]:
+            raise LLMError(f"your own AI builds packets with Gemini CLI, not {spec.name}")
+        return
     if spec.name != "claude":
         raise LLMError(f"apply on your own AI key runs claude, not {spec.name}")
     if signed_in == "claude":
@@ -431,7 +446,7 @@ def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> 
     if not (env.get("ANTHROPIC_API_KEY") or "").strip() and not on_openrouter(env):
         raise LLMError(
             "building a packet on your own AI needs Claude, Anthropic, OpenRouter, GitHub "
-            "Copilot or OpenAI connected"
+            "Copilot, OpenAI or Gemini connected"
         )
 
 
@@ -442,7 +457,7 @@ class RunResult:
     out: str
     err: str
     cost: float | None = None  # USD the agent says the run cost (read_result); None: unknown
-    tokens: codex_agent.Tokens | None = None  # what Codex says it used, which has no price
+    tokens: codex_agent.Tokens | None = None  # what Codex or Gemini CLI used, with no price
 
 
 def read_result(out: str) -> tuple[str, float | None]:

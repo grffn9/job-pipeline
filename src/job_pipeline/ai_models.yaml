@@ -95,6 +95,8 @@ accounts:
 # price: USD per million tokens (0 for a subscription), which lowers the score by costWeight;
 # search: USD per web search. Prices count toward an account's limits, unless the reply says
 # what it billed (OpenRouter's usage.cost), which counts instead.
+# paidPrice: what a paid key is billed for a model priced here at its free tier's 0. The packet
+# agent's tokens count toward the account's cap at this price, as a key doesn't say which it is.
 # bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
 # subscription quota is spent before API money, and Claude quota last.
 # effort: the reasoning effort sent to an API model; left out, the model's default.
@@ -246,6 +248,7 @@ backends:
     id: gemini-api-4-hydrogen
     label: Gemini API · 4 Hydrogen
     model: gemini-4-hydrogen
+    paidPrice: { input: 1.5, output: 7.5 } # Google's pricing page, standard tier (2026-12)
     skills: { classify: 7, enrich: 7, mission: 7, stability: 7, read_posting: 7, suggest_titles: 7 }
 
   # OpenAI API over chat completions, which has no web search.

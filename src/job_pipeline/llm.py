@@ -79,8 +79,9 @@ API_KEY_VARS = (*PROVIDER_KEY_VARS.values(), PLANS_KEY_VAR)
 OWN_KEY_VAR = "JOB_PIPELINE_OWN_AI_KEY"
 OWN_KEY_VARS = API_KEY_VARS  # every provider an account may have (accounts.PROVIDERS, PLANS)
 # In a run on a ui account's own AI: what its packet agent signs in with (accounts.AGENT_ORDER:
-# claude, anthropic, openrouter or copilot), and the plans it signed in to, comma-separated
-# (claude: CLAUDE_CONFIG_DIR is its Claude Code folder; copilot: COPILOT_GITHUB_TOKEN its token).
+# claude, anthropic, openrouter, copilot, openai, gemini or plans), and the plans it signed in to,
+# comma-separated (claude: CLAUDE_CONFIG_DIR is its Claude Code folder; copilot:
+# COPILOT_GITHUB_TOKEN its token).
 OWN_AGENT_VAR = "JOB_PIPELINE_OWN_AGENT"
 OWN_LOGINS_VAR = "JOB_PIPELINE_OWN_LOGINS"
 OWN_PROVIDER_VAR = "JOB_PIPELINE_OWN_PROVIDER"

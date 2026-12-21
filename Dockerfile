@@ -21,9 +21,14 @@ ARG COPILOT_CLI_VERSION=1.0.112
 # sandbox (bubblewrap too). tests/test_codex_agent.py's checks ran against this version: its
 # permission profiles are in beta, so read its release notes before raising it.
 ARG CODEX_CLI_VERSION=0.179.0
+# Google's Gemini CLI: what builds packets for an account on its own Gemini key alone, with none of
+# its own tools (gemini_agent). tests/test_gemini_sandbox.py's checks ran against this version:
+# run them again before raising it.
+ARG GEMINI_CLI_VERSION=0.74.1
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
         "@github/copilot@${COPILOT_CLI_VERSION}" \
-        "@openai/codex@${CODEX_CLI_VERSION}" && npm cache clean --force
+        "@openai/codex@${CODEX_CLI_VERSION}" \
+        "@google/gemini-cli@${GEMINI_CLI_VERSION}" && npm cache clean --force
 # The browser agent behind the review's Read it in a browser (`job-pipeline read-form
 # --headless`): Playwright MCP, pinned to agent_fill.PLAYWRIGHT_MCP_VERSION (tests/test_deploy.py
 # keeps the two equal), whose playwright-mcp command agent_fill.mcp_config runs instead of npx

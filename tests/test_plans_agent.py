@@ -204,7 +204,7 @@ def test_no_tool_reaches_outside_the_packet(packet, tmp_path, tool, path):
         pytest.skip("the whole packet")
     outside = tmp_path / "secret.txt"
     path = path.replace("{outside}", str(outside))
-    with pytest.raises(plans_agent._Refused, match="in this folder|can't be read"):
+    with pytest.raises(plans_agent.Refused, match="in this folder|can't be read"):
         plans_agent.Tools(packet).do(action(tool, path, "x", "another"))
     assert outside.read_text(encoding="utf-8") == "another person's file"
 
@@ -214,7 +214,7 @@ def test_an_edit_needs_text_that_occurs_once(packet):
     (packet / "a.md").write_text("one two two", encoding="utf-8")
     assert tools.do(action("edit", "a.md", "1", "one")) == "saved"
     for old in ("two", "three", ""):
-        with pytest.raises(plans_agent._Refused, match="not once"):
+        with pytest.raises(plans_agent.Refused, match="not once"):
             tools.do(action("edit", "a.md", "x", old))
     assert (packet / "a.md").read_text(encoding="utf-8") == "1 two two"
 
@@ -224,7 +224,7 @@ def test_a_long_file_is_read_in_parts(packet, monkeypatch):
     tools = plans_agent.Tools(packet)
     assert tools.do(action("read", "job_description.md")) == "[part 1 of 3]\nAcme needs"
     assert tools.do(action("read", "job_description.md", args=["3"])) == "[part 3 of 3]\ner."
-    with pytest.raises(plans_agent._Refused, match="3 parts"):
+    with pytest.raises(plans_agent.Refused, match="3 parts"):
         tools.do(action("read", "job_description.md", args=["4"]))
 
 

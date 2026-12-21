@@ -163,10 +163,7 @@ def run_folder(
 ) -> Iterator[dict[str, str]]:
     """A folder for one run, outside the packet, deleted after it: yields env pointed at it.
     LLMError, before anything is sent to OpenAI, when the sandbox can't start here."""
-    root = cache.parent / "agent-codex"
-    root.mkdir(parents=True, exist_ok=True)
-    _clear_stale(root)
-    folder = Path(tempfile.mkdtemp(dir=root))  # only this user can open it
+    folder = fresh_folder(cache.parent / "agent-codex")
     try:
         codex_home, home, temp = folder / "codex", folder / "home", folder / "tmp"
         for made in (codex_home, home, temp, cache):
@@ -186,11 +183,15 @@ def run_folder(
                 (Path(packet) / name).rmdir()
 
 
-def _clear_stale(root: Path) -> None:
+def fresh_folder(root: Path) -> Path:
+    """A new folder in root for one run, which only this user can open; the caller deletes it.
+    Those that killed runs left are cleared first."""
+    root.mkdir(parents=True, exist_ok=True)
     for old in root.iterdir():
         with suppress(OSError):
             if old.lstat().st_mtime < time.time() - STALE:
                 shutil.rmtree(old, ignore_errors=True)
+    return Path(tempfile.mkdtemp(dir=root))
 
 
 def _probe(packet: Path, env: Mapping[str, str]) -> None:

@@ -192,3 +192,8 @@ def test_no_browser_profile_is_shared_between_accounts(app, dockerfile):
 def test_the_image_installs_a_pinned_codex_for_accounts_on_openai(dockerfile):
     assert re.fullmatch(r"\d+\.\d+\.\d+", _arg(dockerfile, "CODEX_CLI_VERSION"))
     assert '"@openai/codex@${CODEX_CLI_VERSION}"' in dockerfile
+
+
+def test_the_image_installs_a_pinned_gemini_cli_for_accounts_on_gemini(dockerfile):
+    assert re.fullmatch(r"\d+\.\d+\.\d+", _arg(dockerfile, "GEMINI_CLI_VERSION"))
+    assert '"@google/gemini-cli@${GEMINI_CLI_VERSION}"' in dockerfile

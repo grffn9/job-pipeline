@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from job_pipeline import agent, ai_usage, apply, router
+from job_pipeline import agent, ai_usage, apply, gemini_agent, router
 from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.agent_spend import BACKEND, AgentSpend, billed_account, caps_for
 from job_pipeline.codex_agent import Tokens
@@ -160,6 +160,33 @@ def test_a_codex_run_killed_before_it_said_what_it_used_keeps_no_spend(tmp_path,
     runner, _ = codex_runner(tmp_path, monkeypatch, None)
     runner.headless(AgentSpec("codex"), "Go.", tmp_path, tmp_path, 60)
     assert runner.spend.ledger.spent("openai-api", 3600) == 0
+
+
+def gemini_runner(tmp_path, monkeypatch, tokens, cap="10"):
+    """A Runner on a Gemini key whose Gemini CLI runs are faked, each using these tokens."""
+    env = {OWN_KEY_VAR: "1", OWN_AGENT_VAR: "gemini", OWN_CAPS_VAR: f"gemini={cap}"}
+    started = []
+    monkeypatch.setattr(
+        gemini_agent,
+        "run",
+        lambda *a: started.append(a) or RunResult(0, False, "Done.", "", None, tokens),
+    )
+    return apply.Runner(spend=AgentSpend.for_run(tmp_path / "ledger.jsonl", env)), started
+
+
+def test_a_gemini_runs_tokens_count_toward_its_cap_at_the_paid_price(tmp_path, monkeypatch):
+    runner, _ = gemini_runner(tmp_path, monkeypatch, Tokens(1_000_000, 100_000), cap="2")
+    runner.headless(AgentSpec("gemini"), "Go.", tmp_path, tmp_path, 60)
+    # gemini-4-hydrogen's paidPrice in ai_models.yaml: $1.50 and $7.50 per million
+    assert runner.spend.ledger.spent("gemini-api", 3600) == pytest.approx(2.25)
+    assert "$2 monthly spending cap" in runner.spend.blocked()
+
+
+def test_gemini_never_starts_on_a_model_whose_spend_couldnt_be_counted(tmp_path, monkeypatch):
+    runner, started = gemini_runner(tmp_path, monkeypatch, Tokens(1, 1))
+    with pytest.raises(LLMError, match="no price for gemini-unlisted"):
+        runner.headless(AgentSpec("gemini", "gemini-unlisted"), "Go.", tmp_path, tmp_path, 60)
+    assert not started
 
 
 def test_a_cap_on_openai_alone_covers_the_agent_on_that_key():

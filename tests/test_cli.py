@@ -1308,7 +1308,7 @@ def test_apply_needs_ids_or_top_and_refuses_unknown_ids(applying, capsys):
     assert run_apply(applying, "1", "--max-per-company", "1") == 2
     assert run_apply(applying, "1", "999") == 1
     assert "error: No job with id 999" in capsys.readouterr().out
-    assert run_apply(applying, "1", "--llm", "gemini") == 2
+    assert run_apply(applying, "1", "--llm", "gpt") == 2
     assert capsys.readouterr().out.startswith("error: apply runs claude or copilot")
     with pytest.raises(SystemExit):
         run_apply(applying, "1", "--timeout", "0")
@@ -3635,6 +3635,7 @@ def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
         ("anthropic", "claude"),
         ("", "claude"),
         ("openai", "codex"),
+        ("gemini", "gemini"),
         ("plans", "plans"),
     ],
 )

@@ -5,11 +5,13 @@ own_cap and own_caps) for every call it routes, but the packet agent is Claude C
 with that key (or through OpenRouter with the account's OpenRouter key), which bills the provider
 directly. On an OpenAI key it is Codex, which reports the tokens it used rather than a price:
 they are priced from the model list, cached input at the full rate, so never under what OpenAI
-bills by it. AgentSpend writes what each agent run cost (agent.read_result) into the run's AI
-ledger under the model list's account the cap applies to (claude-api, openrouter or openai-api),
-so the router's budgets count it too, and says when that account is over its cap, so a run
-starts no job then (Router.blocked's check, with when the window frees). It records amounts,
-never a prompt or a reply. A run on a Claude or Copilot plan has no per-call price, and none.
+bills by it. So are Gemini CLI's on a Gemini key, at the paid tier's price: the key doesn't say
+whether Google bills it. AgentSpend writes what each agent run cost (agent.read_result) into the
+run's AI ledger under the model list's account the cap applies to (claude-api, openrouter,
+openai-api or gemini-api), so the router's budgets count it too, and says when that account is
+over its cap, so a run starts no job then (Router.blocked's check, with when the window frees). It
+records amounts, never a prompt or a reply. A run on a Claude or Copilot plan has no per-call
+price, and none.
 """
 
 from __future__ import annotations
@@ -21,22 +23,27 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agent, codex_agent, router
+from . import agent, codex_agent, gemini_agent, router
 from .ai_usage import Ledger, Limit, when
 from .llm import LLMError, own_cap, own_caps, own_keys
 
 # What the packet agent signs in with (llm.OWN_AGENT_VAR) -> the model list's account it bills.
-ACCOUNTS = {"anthropic": "claude-api", "openrouter": "openrouter", "openai": "openai-api"}
+ACCOUNTS = {"anthropic": "claude-api", "openrouter": "openrouter", "openai": "openai-api",
+            "gemini": "gemini-api"}  # fmt: skip
 BACKEND = "claude-code-agent"  # the ledger's backend for the agent's spend
-CODEX_BACKEND = "codex-agent"
+# account -> the ledger's backend and default model of an agent that reports tokens, not a price
+TOKEN_AGENTS = {
+    "openai-api": ("codex-agent", codex_agent.MODEL),
+    "gemini-api": ("gemini-cli-agent", gemini_agent.MODEL),
+}
 _WINDOW_WORDS = {"hour": "hourly", "day": "daily", "week": "weekly", "month": "monthly"}
 
 
 def billed_account(environ: Mapping[str, str] | None = None) -> str | None:
     """The model list's account a run's packet agent bills on the account's own key: claude-api
     for its Anthropic key, openrouter for its OpenRouter key, openai-api
-    for its OpenAI key; None off its own key, or on a plan (Claude or Copilot), which has no
-    per-call price."""
+    for its OpenAI key, gemini-api for its Gemini key; None off its own key, or on a
+    plan (Claude or Copilot), which has no per-call price."""
     env = os.environ if environ is None else environ
     if own_keys(env) is None:
         return None
@@ -104,25 +111,34 @@ class AgentSpend:
             )
         return ""
 
-    def _listed(self, spec: agent.AgentSpec) -> router.BackendSpec | None:
-        """The model list's entry, with its price, for the model Codex runs."""
-        model = spec.model or codex_agent.MODEL
-        found = (b for b in router.load_config().backends if b.account == self.account)
-        return next((b for b in found if b.model == model and b.price_output > 0), None)
+    def _model(self, spec: agent.AgentSpec) -> str:
+        return spec.model or TOKEN_AGENTS[self.account][1]
+
+    def _rates(self, spec: agent.AgentSpec) -> tuple[float, float] | None:
+        """USD per million tokens in and out for the model Codex or Gemini CLI runs, from the
+        model list: what a paid key is billed, where the listed price is a free tier's."""
+        for b in router.load_config().backends:
+            if b.account == self.account and b.model == self._model(spec):
+                for rates in ((b.paid_input, b.paid_output), (b.price_input, b.price_output)):
+                    if rates[1] > 0:
+                        return rates
+        return None
 
     def check_priced(self, spec: agent.AgentSpec) -> None:
         """LLMError when a run's cost couldn't be told, and so would never count toward a cap:
-        Codex on a model the model list has no price for."""
-        if spec.name == "codex" and self._listed(spec) is None:
+        Codex or Gemini CLI on a model the model list has no price for."""
+        if spec.name in ("codex", "gemini") and self._rates(spec) is None:
             raise LLMError(
-                f"the AI model list has no price for {spec.model or codex_agent.MODEL} on "
-                f"{self.account}, so what Codex spends couldn't count toward a spending cap"
+                f"the AI model list has no price for {self._model(spec)} on {self.account}, so "
+                f"what {spec.name} spends couldn't count toward a spending cap"
             )
 
     def price(self, spec: agent.AgentSpec, tokens: codex_agent.Tokens) -> float | None:
-        """USD for the tokens a Codex run used, at the model list's price."""
-        listed = self._listed(spec)
-        return listed.cost(tokens) if listed is not None else None
+        """USD for the tokens a Codex or Gemini CLI run used, at the model list's price."""
+        rates = self._rates(spec)
+        if rates is None:
+            return None
+        return (tokens.input_tokens * rates[0] + tokens.output_tokens * rates[1]) / 1e6
 
     def record(self, usd: float | None) -> None:
         """Keep what one agent run cost (USD; None or 0: nothing known, nothing kept). A ledger
@@ -130,7 +146,7 @@ class AgentSpend:
         if usd is None or not math.isfinite(usd) or usd <= 0:
             return
         try:
-            backend = CODEX_BACKEND if self.account == ACCOUNTS["openai"] else BACKEND
+            backend = TOKEN_AGENTS.get(self.account, (BACKEND,))[0]
             self.ledger.spend(self.account, backend, usd)
         except OSError as e:
             logging.getLogger(__name__).warning("couldn't record the agent's spend: %s", e)

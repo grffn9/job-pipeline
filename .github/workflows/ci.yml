@@ -82,6 +82,26 @@ jobs:
         env:
           REQUIRE_CODEX: "1" # fail, don't skip, if codex isn't there
 
+  gemini-sandbox:
+    name: Gemini CLI sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: uv sync --locked
+      # The version the image installs. No Google account: the tests stand in for its API.
+      - run: npm install -g "@google/gemini-cli@$(sed -n 's/^ARG GEMINI_CLI_VERSION=//p' Dockerfile)"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      # Ubuntu refuses unprivileged user namespaces, which bubblewrap needs.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: uv run pytest -rs tests/test_gemini_sandbox.py
+        env:
+          REQUIRE_GEMINI: "1" # fail, don't skip, if gemini isn't there
+
   plans-sandbox:
     name: Plans agent sandbox
     runs-on: ubuntu-latest
