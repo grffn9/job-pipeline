@@ -197,7 +197,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   helpers, and the one-page check: `pages.py` renders each document to PDF outside the agent
   and counts its pages, and one that runs over gets a second agent run to fit it; its resume sources are `resume/`, else the survey's uploads via `Onboarding.copy_sources`
   (with the experiences in setup-answers.json and only the files they list copied beside it),
-  which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style; a `cover_letter.docx` an earlier build drafted is kept when the step is skipped again, and `/api/onboarding/letter-draft` downloads it or, + `/remove`, discards it); `apply.resume_prompt` runs the
+  which also copies a cover letter style guide when there is one (a skipped upload uses the prompt's standard style; a `cover_letter.docx` an earlier build drafted is kept when the step is skipped again, and `/api/onboarding/letter-draft` downloads it or, + `/remove`, discards it; the uploads themselves download from `/api/onboarding/files/<step>`, `Onboarding.uploaded`); `apply.resume_prompt` runs the
   bundled `profile-resume`, written from the experiences, for those survey packets (its
   frontmatter `uses:` the `resume-bullets` prompt for the bullets: `prompts.compose` adds it), and
   `apply.letter_prompt` the bundled `profile-cover-letter`, whose questions mode also drafts those packets' essays; a build the ui started may ask the

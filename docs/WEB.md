@@ -404,7 +404,7 @@ order:
    tone. Skip it to use a standard layout; your resumes are then written from your experiences
    alone, and Apply asks you to add experiences in Profile if there are none.
 9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
-   use a standard style.
+   use a standard style. The Profile page links to each style file you uploaded as a download.
 10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
 11. **Relocation**: whether you'd move for the right job.
 12. **Workplace**: remote, hybrid and/or on-site.

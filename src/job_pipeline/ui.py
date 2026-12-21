@@ -1691,7 +1691,9 @@ TOKEN_HEADER = "X-Job-Pipeline-Token"
 MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD_LIMIT
 DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before closing (_drain)
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
-UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
+UPLOAD_PATH = (
+    "/api/onboarding/files/"  # + the upload step's id: POST saves its file, GET downloads it
+)
 ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
 # GET: the cover letter style drafted for a skipped letter; + "/remove" (POST): discard it
 LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
@@ -2422,6 +2424,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._commute(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
+        elif path.startswith(UPLOAD_PATH):
+            self._uploaded(path.removeprefix(UPLOAD_PATH))
         elif path == LETTER_DRAFT_PATH:
             self._letter_draft()
         elif path == "/api/ai-key":
@@ -3953,6 +3957,17 @@ class Handler(BaseHTTPRequestHandler):
         data = (folder / name).read_bytes()
         kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         self._send(data, kind, disposition=f"attachment; filename*=UTF-8''{quote(name)}")
+
+    def _uploaded(self, step_id: str) -> None:
+        """GET UPLOAD_PATH + step: the file the signed-in account uploaded for that step, from
+        its own survey folder, as an attachment under the name it was uploaded as."""
+        found = self._onboarding().uploaded(step_id)
+        if found is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, "you haven't uploaded a file for that")
+        path, name = found
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as body:
+            self._send_file(body, kind, f"attachment; filename*=UTF-8''{quote(name, safe='')}")
 
     def _letter_draft(self) -> None:
         """GET LETTER_DRAFT_PATH: the cover letter style drafted for the signed-in account's
