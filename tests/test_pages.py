@@ -2,11 +2,12 @@
 
 No test runs LibreOffice or Word: the exporters are fakes, and the two real ones are checked
 through the command they would run, with subprocess.run replaced. The one exception opts in
-(JOB_PIPELINE_REAL_WORD=1 on a Windows machine with Word) and opens the real Word once.
+(JOB_PIPELINE_REAL_WORD=1 on a Windows machine or Mac with Word) and opens the real Word once.
 """
 
 import base64
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -134,6 +135,7 @@ def test_available_says_whether_any_exporter_is_installed(monkeypatch):
     assert pages.available({"Fake": fake(1)}) is True  # an exporter with no check is installed
     monkeypatch.setattr(pages, "_soffice", lambda: None)
     monkeypatch.setattr(pages, "WINDOWS", False)
+    monkeypatch.setattr(pages, "MACOS", False)
     real = {"LibreOffice": pages.libreoffice, "Word": pages.word}
     assert pages.available(real) is False
     monkeypatch.setattr(pages, "_soffice", lambda: "/usr/bin/soffice")
@@ -233,8 +235,9 @@ def test_libreoffice_failure_is_reported_by_its_last_stderr_line(tmp_path, monke
     )
 
 
-def test_word_is_unavailable_off_windows(tmp_path, monkeypatch):
+def test_word_is_unavailable_off_windows_and_macos(tmp_path, monkeypatch):
     monkeypatch.setattr(pages, "WINDOWS", False)
+    monkeypatch.setattr(pages, "MACOS", False)
     with pytest.raises(pages.Unavailable):
         pages.word(tmp_path / "doc.docx", tmp_path)
 
@@ -414,9 +417,132 @@ def test_word_that_fails_without_timing_out_ends_nothing(tmp_path, word_run):
     assert len(calls) == 1
 
 
+@pytest.fixture
+def mac(tmp_path, monkeypatch):
+    """A Mac with Word, faked: its app and home are in tmp_path, and subprocess.run does what
+    mkdir, cp, rm and osascript would. `fail` maps a program to the exception it raises or the
+    stderr it fails with. Returns (every (argv, kwargs) run, fail, Word's container)."""
+    app, home = tmp_path / "Microsoft Word.app", tmp_path / "home"
+    container = home / "Library" / "Containers" / "com.microsoft.Word" / "Data"
+    app.mkdir()
+    container.mkdir(parents=True)
+    monkeypatch.setattr(pages, "WINDOWS", False)
+    monkeypatch.setattr(pages, "MACOS", True)
+    monkeypatch.setattr(pages, "_mac_word_places", lambda: [app])
+    monkeypatch.setattr(pages.Path, "home", lambda: home)
+    calls, fail = [], {}
+
+    def run(argv, **kw):
+        calls.append((argv, kw))
+        program = argv[0].rsplit("/", 1)[-1]
+        why = fail.get(program)
+        if isinstance(why, Exception):
+            raise why
+        if why:
+            return subprocess.CompletedProcess(argv, 1, "", why)
+        if program == "mkdir":
+            Path(argv[-1]).mkdir()
+        elif program == "cp":
+            shutil.copyfile(argv[-2], argv[-1])
+        elif program == "osascript":
+            assert Path(argv[-2]).read_bytes() == b"PK"  # Word is given a copy it can read
+            write_pdf(Path(argv[-1]), 1)
+        elif program == "rm":
+            shutil.rmtree(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(pages.subprocess, "run", run)
+    return calls, fail, container
+
+
+def mac_docx(tmp_path: Path) -> Path:
+    src = tmp_path / "doc.docx"
+    src.write_bytes(b"PK")
+    return src
+
+
+def test_word_on_a_mac_exports_through_a_fixed_script_in_words_own_folder(tmp_path, mac):
+    calls, _, container = mac
+    pdf = pages.word(mac_docx(tmp_path), tmp_path)
+    assert pdf == tmp_path / "doc.pdf" and pages.pdf_pages(pdf) == 1
+    assert [argv[0] for argv, _ in calls] == [
+        "/bin/mkdir", "/bin/cp", "/usr/bin/osascript", "/bin/cp", "/bin/rm",
+    ]  # fmt: skip
+    argv, kw = calls[2]
+    copy, made = Path(argv[-2]), Path(argv[-1])
+    # The same script every time, with the paths as its arguments.
+    assert argv == ["/usr/bin/osascript", "-e", pages.MAC_WORD_SCRIPT, str(copy), str(made)]
+    assert copy.parent == made.parent and copy.parent.parent == container
+    assert all(kw["timeout"] <= pages.EXPORT_WAIT for _, kw in calls)
+    assert list(container.iterdir()) == []
+
+
+def test_each_word_export_on_a_mac_has_a_document_name_of_its_own(tmp_path, mac):
+    """The script closes its document by name, so no name may be one the person has open."""
+    calls, _, _ = mac
+    pages.word(mac_docx(tmp_path), tmp_path)
+    pages.word(mac_docx(tmp_path), tmp_path)
+    names = {Path(argv[-2]).name for argv, _ in calls if argv[0].endswith("osascript")}
+    assert len(names) == 2 and all(n.startswith("job-pipeline-") for n in names)
+
+
+def test_the_mac_word_script_opens_read_only_and_closes_only_its_own_document():
+    script = pages.MAC_WORD_SCRIPT
+    opened = script.index("open file name")
+    assert "read only true" in script and "add to recent files false" in script
+    assert script.index("to msoAutomationSecurityForceDisable") < opened
+    assert "file format format PDF" in script
+    assert "close document docName saving no" in script
+    # The frontmost document may be the person's, and quitting would close all of theirs.
+    assert "active document" not in script and "quit" not in script
+
+
+@pytest.mark.parametrize(
+    "why, reported",
+    [
+        (subprocess.TimeoutExpired("osascript", 120), "didn't finish"),  # nobody to answer
+        ("execution error: Not authorized to send Apple events (-1743)", "Not authorized"),
+    ],
+)
+def test_word_on_a_mac_that_is_not_allowed_or_hangs_is_an_export_error(
+    tmp_path, mac, why, reported
+):
+    calls, fail, container = mac
+    fail["osascript"] = why
+    with pytest.raises(pages.ExportError, match=reported):
+        pages.word(mac_docx(tmp_path), tmp_path)
+    assert calls[-1][0][0] == "/bin/rm" and list(container.iterdir()) == []
+    # Word may hold the person's documents, so nothing ends it.
+    assert not any("kill" in argv[0] for argv, _ in calls)
+
+
+def test_word_on_a_mac_whose_folder_cannot_be_used_is_an_export_error(tmp_path, mac):
+    calls, fail, _ = mac
+    fail["mkdir"] = "mkdir: Data: Operation not permitted"
+    with pytest.raises(pages.ExportError, match="Operation not permitted"):
+        pages.word(mac_docx(tmp_path), tmp_path)
+    assert len(calls) == 1
+
+
+def test_word_on_a_mac_still_returns_its_pdf_when_the_clean_up_fails(tmp_path, mac):
+    _, fail, _ = mac
+    fail["rm"] = subprocess.TimeoutExpired("rm", 30)
+    assert pages.word(mac_docx(tmp_path), tmp_path).is_file()
+
+
+def test_word_that_is_not_installed_on_a_mac_is_unavailable(tmp_path, mac, monkeypatch):
+    calls, _, _ = mac
+    assert pages.available({"Word": pages.word}) is True
+    monkeypatch.setattr(pages, "_mac_word_places", lambda: [tmp_path / "none.app"])
+    assert pages.available({"Word": pages.word}) is False
+    with pytest.raises(pages.Unavailable):
+        pages.word(tmp_path / "doc.docx", tmp_path)
+    assert calls == []
+
+
 @pytest.mark.skipif(
-    not (pages.WINDOWS and os.environ.get("JOB_PIPELINE_REAL_WORD")),
-    reason="opens the real Word: set JOB_PIPELINE_REAL_WORD=1 on Windows with Word installed",
+    not ((pages.WINDOWS or pages.MACOS) and os.environ.get("JOB_PIPELINE_REAL_WORD")),
+    reason="opens the real Word: set JOB_PIPELINE_REAL_WORD=1 on Windows or a Mac with Word",
 )
 def test_real_word_counts_the_pages_of_a_docx(tmp_path):
     """The script as Word runs it, end to end (#249 was an error only a real Word showed)."""

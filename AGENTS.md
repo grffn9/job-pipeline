@@ -39,7 +39,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   again after `culture.COMPANY_KEEP_DAYS`; a failed answer is never kept),
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
-  `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
+  `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key; `mission.py`
+  rates stored jobs again once the causes change, after the page's causes answer or by
+  `job-pipeline rerate-mission`),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
   when a posting gives none, an employer of the `public` kind in prefs `employer_types` is stable
   and `llm.company_stability_answer` judges any other, kept like the culture
@@ -76,6 +78,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   replaced, or replacing one being read; the writers that replace a file the ui reads (prefs,
   progress, the survey and company files, sources.yaml, backups, exports) and those reads go
   through it, and so should a new one (`boards.read_sources` reads a sources.yaml that way).
+  `file_lock.locked` holds a file's lock across processes (`.<name>.lock` beside it), from the
+  read to the write, for sources.yaml and companies.md: `boards.Finder` and the start-up merge.
 - Sign-in: `auth/users.py` is the page's own accounts (`AUTH_PROVIDER=app`, the default with
   `APP_ENV=development`; `users.provider`): `UserStore` in the profiles folder's users.db keeps
   scrypt password hashes, hashed session tokens (the `jp_session` cookie), the owner's one-time

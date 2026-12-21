@@ -1034,6 +1034,31 @@ def test_ashby_one_posting_falls_back_to_the_listing_and_form_when_the_query_fai
     assert "title" not in posts.calls[1][1]["query"]  # the form on its own, as form() asks
 
 
+# A board whose hosted pages are off: its postings open on the company's own site.
+OWN_SITE = {"org": "acme", "job_link": "https://acme.example/careers/roles?ashby_jid={id}"}
+
+
+def test_ashby_links_jobs_to_the_companys_own_site_when_told_how(monkeypatch):
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP({"jobs": [ashby_job(id="240d459b")]}))
+    [job] = ashby.fetch(OWN_SITE, [])
+    assert job.url == "https://acme.example/careers/roles?ashby_jid=240d459b"
+    assert job.job_id == "ashby:acme:240d459b"
+
+
+def test_ashby_one_posting_links_to_the_companys_own_site_too(monkeypatch):
+    monkeypatch.setattr(ashby, "post_json", FakeHTTP(ashby_posting()))
+    found, _ = ashby.read_one(ashby_listed(), OWN_SITE, False)
+    assert found.url == "https://acme.example/careers/roles?ashby_jid=240d459b"
+
+
+@pytest.mark.parametrize("link", ["https://acme.example/careers", "", None, 7])
+def test_ashby_refuses_a_job_link_with_no_place_for_the_id(monkeypatch, link):
+    """Every job would get the same link, so the company fails instead."""
+    monkeypatch.setattr(ashby, "get_json", FakeHTTP({"jobs": [ashby_job()]}))
+    with pytest.raises(ValueError, match=r"job_link .*\{id\}"):
+        ashby.fetch({"org": "acme", "job_link": link}, [])
+
+
 def test_ashby_one_posting_fallback_finds_nothing_when_the_listing_fails_too(monkeypatch):
     monkeypatch.setattr(ashby, "post_json", FakeHTTP(FetchError("HTTP 500")))
     monkeypatch.setattr(ashby, "get_json", FakeHTTP(FetchError("HTTP 500")))
@@ -1218,6 +1243,12 @@ def test_workable_form_is_none_without_a_form(monkeypatch, reply):
             {"org": "Acme%20AI"},
             "ashby:Acme%20AI:8fb1615c",
             "https://jobs.ashbyhq.com/Acme%20AI/8fb1615c/application",
+        ),
+        (  # with hosted pages off, only the form the company's own site embeds is there
+            "ashby",
+            OWN_SITE,
+            "ashby:acme:8fb1615c",
+            "https://jobs.ashbyhq.com/acme/8fb1615c/application?embed=js",
         ),
         (
             "workable",

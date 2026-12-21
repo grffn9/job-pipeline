@@ -56,6 +56,7 @@ from . import (
     link_check,
     location,
     manual,
+    mission,
     packet_api,
     pages,
     posting,
@@ -2623,6 +2624,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._draft_commute(self._onboarding())
             elif step_id == "titles":
                 self._draft_variants(self._onboarding())
+            elif step_id == "causes":
+                self._rerate_missions()
             elif step_id == "companies":
                 self._classify_typed_in(
                     [
@@ -3286,6 +3289,53 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 with self.app._drafting_lock:
                     self.app._drafting.discard(key)
+
+        self.app.background(work)
+
+    def _rerate_missions(self) -> None:
+        """Rate the account's stored jobs against its causes as they now stand, in the
+        background, when it may use AI (mission.rerate: only scores judged against other
+        causes). One run at a time per account: causes saved while it works are rated against
+        next, by the same run."""
+        ws, rate = self._ws(), self.app.rate_mission
+        if rate is None or not ws.may_use_ai():
+            return
+        store = self._onboarding()
+        key = (str(store.folder), "mission")
+        with self.app._drafting_lock:
+            if key in self.app._drafting:
+                return  # it looks at the causes again before it ends
+            self.app._drafting.add(key)
+
+        def causes() -> str:
+            return survey.prefs_for_answers(ws.prefs(), store.answers(), store.commute()).mission
+
+        def open_db() -> JobDB:
+            db = ws.open_db()
+            if ws.backups is not None:  # backed up before its first change of the day
+                db.backup_dir = ws.backups / date.today().isoformat() / "backup"
+            return db
+
+        def work() -> None:
+            done: str | None = None
+            try:
+                own_ai = ws.own_ai()
+                while True:
+                    with self.app._drafting_lock:  # so a save now is seen here or starts a run
+                        now = causes()
+                        if now == done:
+                            self.app._drafting.discard(key)
+                            return
+                    mission.rerate(
+                        open_db, now, lambda jobs, c: rate(jobs, c, own_ai), ws.applications
+                    )
+                    done = now
+            except NoDatabase:
+                pass  # no jobs yet
+            except Exception:  # noqa: BLE001 - the old scores stay until the next save or scan
+                logging.getLogger(__name__).exception("couldn't rate the jobs' mission fit again")
+            with self.app._drafting_lock:
+                self.app._drafting.discard(key)
 
         self.app.background(work)
 

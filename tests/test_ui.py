@@ -37,6 +37,7 @@ from job_pipeline import (
 )
 from job_pipeline.column_prefs import ColumnPrefs
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
+from job_pipeline.db import started as db_started
 from job_pipeline.forms import Field
 from job_pipeline.models import CATEGORIES, Job
 from job_pipeline.prefs import Prefs, load_prefs
@@ -2620,6 +2621,86 @@ def test_a_job_already_saved_is_not_rated_again_from_the_page(site):
     name_causes(site, "Clean energy")
     added_row(site)
     assert post(site, "/api/add", MANUAL)[2]["added"] is False and len(rate.calls) == 1
+
+
+def save_causes(site, causes: str) -> None:
+    body = {"step": "causes", "value": causes}
+    assert post(site, "/api/onboarding/answer", body)[0] == 200
+
+
+def missions(site) -> dict[tuple[str, str], tuple[int, str]]:
+    with JobDB(site.db_path) as db:
+        return {
+            (r["company"], r["title"]): (
+                r["mission"],
+                r["mission_causes"].removesuffix("-no-posting"),
+            )
+            for r in db.list()
+        }
+
+
+def test_saving_the_causes_rates_the_stored_jobs_again(site):
+    site.ws.backups = site.tmp_path / "runs"
+    site.app.rate_mission = rate = FakeRater(score=4)
+    with JobDB(site.db_path) as db:
+        open_jobs = {(r["company"], r["title"]) for r in db.list() if not db_started(r)}
+    assert open_jobs
+    save_causes(site, "Clean energy")
+    assert {j for jobs, *_ in rate.calls for j in jobs} == open_jobs
+    assert {causes for _, causes, _ in rate.calls} == {"Clean energy"}
+    now = missions(site)
+    assert {j for j, got in now.items() if got == (4, llm.causes_key("Clean energy"))} == open_jobs
+    assert list(site.ws.backups.rglob("backup/*"))
+    calls = len(rate.calls)
+    save_causes(site, "clean  energy")  # the same causes: nothing to rate
+    assert len(rate.calls) == calls
+
+
+def test_saving_the_causes_uses_the_accounts_own_ai(site):
+    site.app.rate_mission = rate = FakeRater()
+    site.ws.own_ai = lambda: "own"
+    save_causes(site, "Clean energy")
+    assert rate.calls and {own for *_, own in rate.calls} == {"own"}
+
+
+def test_saving_the_causes_without_ai_rates_nothing(site):
+    site.app.rate_mission = rate = FakeRater()
+    site.ws.ai = False
+    save_causes(site, "Clean energy")
+    assert rate.calls == []
+
+
+def test_a_failed_rerating_keeps_the_old_scores_and_the_next_save_tries_again(site):
+    before = missions(site)
+    site.app.rate_mission = FakeRater(error="all LLM backends failed")
+    save_causes(site, "Clean energy")
+    assert missions(site) == before
+    site.app.rate_mission = rate = FakeRater()
+    save_causes(site, "Clean energy")
+    assert rate.calls
+
+
+def test_causes_saved_during_a_rerating_are_rated_against_by_the_same_run(site):
+    held = []
+    site.app.background = held.append
+    site.app.rate_mission = rate = FakeRater()
+    real = rate.__call__
+
+    def slow(jobs, causes, own_ai):
+        if causes == "Clean energy":  # the person changes them again while the AI works
+            save_causes(site, "Public health")
+        real(jobs, causes, own_ai)
+
+    site.app.rate_mission = slow
+    save_causes(site, "Clean energy")
+    (work,) = held
+    work()
+    assert len(held) == 1  # no second run beside it
+    assert rate.calls[-1][1] == "Public health"
+    keys = {key for score, key in missions(site).values() if score == rate.score}
+    assert keys == {llm.causes_key("Public health")}
+    save_causes(site, "Education")
+    assert len(held) == 2  # that run ended, so the next save starts one
 
 
 def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
@@ -7346,29 +7427,17 @@ def test_hiding_a_column_drops_it_from_the_table_and_is_remembered(site, browser
     assert len(column(page, "company")) == 6
 
 
-def sheet_column(index: int) -> str:
-    """A spreadsheet column's letters from its 0-based index: A … Z, then AA, AB …"""
-    letters = ""
-    index += 1
-    while index:
-        index, rest = divmod(index - 1, 26)
-        letters = chr(65 + rest) + letters
-    return letters
-
-
 def test_clicking_a_cell_shows_all_of_it_in_the_formula_bar(site, browser):
     page = jobs_page(site, browser)
     assert page.inner_text("#cell-ref") == "—"
     ml = site.ids.ml
-    row = ranked_ids(site).index(ml) + 1
     page.click(f"#grid tr[data-id='{ml}'] td.c-notes")
-    notes = [c["key"] for c in ui.COLUMNS].index("notes")
-    assert page.inner_text("#cell-ref") == f"{sheet_column(notes)}{row} · #{ml} Notes"
+    assert page.inner_text("#cell-ref") == f"#{ml} Notes"
     assert page.inner_text("#cell-value") == "met them at a fair"
     cls = page.get_attribute(f"#grid tr[data-id='{ml}'] td.c-notes", "class")
     assert cls == "c-notes editable sel"
     page.keyboard.press("ArrowLeft")  # the arrow keys move the selected cell, as in a sheet
-    assert page.inner_text("#cell-ref") == f"{sheet_column(notes - 1)}{row} · #{ml} Interview"
+    assert page.inner_text("#cell-ref") == f"#{ml} Interview"
     assert page.locator("#grid td.sel").count() == 1
 
 

@@ -19,6 +19,7 @@ uv run job-pipeline update 12 --unmark pay,locations   # let scans update fields
 uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
 uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
 uv run job-pipeline check-links                # saved jobs whose link no longer opens the posting (removes nothing)
+uv run job-pipeline rerate-mission             # after `mission` changes in prefs.yaml: rate stored jobs against the new causes, no scan
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -160,7 +161,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
-| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so a rescan after they change rates the job again |
+| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so the job is rated again after they change; one ending `-no-posting` was rated from the company and title alone, and a rescan rates it from the posting |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |
@@ -217,7 +218,9 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 
 - `companies.md` — the checklist of companies, grouped by heading (or `JOB_PIPELINE_COMPANIES`).
 - `sources.yaml` — how to fetch each company: `source` plus its parameters, `ai_native`, and
-  for `source: llm` a `careers_url` and `hint`. Add a company by adding it to both; confirm the
+  for `source: llm` a `careers_url` and `hint`. An `ashby` company whose `jobs.ashbyhq.com` pages
+  are off can take a `job_link`: the link its own careers site gives a posting, with `{id}` where
+  the posting's id goes. Without one, jobs keep the link the board gives. Add a company by adding it to both; confirm the
   mapping with `job-pipeline probe`. Or `JOB_PIPELINE_SOURCES`; a relative path for either is
   relative to the project, and a missing copy there starts as a copy of the project's own file.
 - `prefs.yaml` — your home, commute tiers, filters, rank order and apply prompts (optional, see

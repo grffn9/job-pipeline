@@ -2289,7 +2289,8 @@ def test_the_selected_cell_moves_with_its_column():
         four_views(),
         actions=[{"select": "company", "id": 1}, {"drag": "company", "drop": "status"}],
     )
-    assert shown["cellRef"] == "C1 · #1 Company"
+    assert shown["cellRef"] == "#1 Company"
+    assert shown["selectedColumn"] == shown["heads"].index("Company") == 2
 
 
 def test_a_moved_column_keeps_its_cells():

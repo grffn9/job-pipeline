@@ -30,6 +30,7 @@ class ModelBackendsError(RuntimeError):
 
 LOCAL_VAR = "MODEL_BACKENDS_DIR"  # a model-backends checkout to use instead of the installed one
 SWITCH_VAR = "JOB_PIPELINE_MODEL_BACKENDS"  # "off": call each provider directly instead
+BUILTIN_SEARCH = "builtin"  # a backend's webTool when its model searches the web by itself
 OFF = ("off", "0", "false", "no")
 ENTRY_VAR = "MODEL_BACKENDS_ENTRY"  # what the bridge imports: a file URL, else the npm package
 
@@ -258,7 +259,12 @@ def backend_to_mb(spec, *, web: bool = False) -> dict:
             adapter = "agy"
             command = "agy"
     extra_body = dict(spec.extra_body) if getattr(spec, "extra_body", None) else {}
-    if web and adapter == "openai" and getattr(spec, "web", False):
+    if (
+        web
+        and adapter == "openai"
+        and getattr(spec, "web", False)
+        and getattr(spec, "web_tool", "") != BUILTIN_SEARCH
+    ):
         extra_body = {**extra_body, "plugins": [{"id": "web"}]}
     out: dict = {
         "id": spec.id,

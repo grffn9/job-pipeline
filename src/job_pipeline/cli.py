@@ -38,6 +38,7 @@ from . import (
     link_check,
     llm,
     manual,
+    mission,
     onboarding,
     posting,
     previews,
@@ -63,6 +64,7 @@ from .companies import (
 )
 from .company_book import CompanyBook
 from .db import CORRECTABLE, DBError, JobDB, JobNotFound, removed_message
+from .file_lock import locked
 from .match import prefilter, target_for_prefs
 from .models import STATUSES, Company
 from .prefs import Prefs, PrefsError
@@ -514,15 +516,25 @@ def _data_default(var: str) -> str:
 
 def _merge_data_file(var: str, target: Path, seed: Path) -> None:
     """Add the companies the project's copy has and target lacks to target, keeping everything
-    target has (its comments, the boards Setup found, its ticks and its own mappings)."""
-    try:
+    target has (its comments, the boards Setup found, its ticks and its own mappings). Most
+    starts find nothing to add and only read. One that does reads and merges again under the
+    file's lock, so a board another process saves meanwhile (boards.Finder) is kept."""
+
+    def merge() -> tuple[bool, str, list[str], list[str]]:
         text, repo = target.read_text(encoding="utf-8"), seed.read_text(encoding="utf-8")
         if var == SOURCES_VAR:
             merged, added, conflicts = merge_sources(text, repo)
         else:
             (merged, added), conflicts = merge_checklist(text, repo), []
-        if merged != text:
-            boards.write_file(target, merged)
+        return merged != text, merged, added, conflicts
+
+    try:
+        changed, merged, added, conflicts = merge()
+        if changed:
+            with locked(target):
+                changed, merged, added, conflicts = merge()
+                if changed:
+                    boards.write_file(target, merged)
     except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
         _print(f"warning: can't merge {seed} into {target} ({var}): {e}")
         return
@@ -687,6 +699,36 @@ def cmd_check_links(args) -> int:
             f"Remove the ones you don't want, e.g. `job-pipeline remove {ids}` (`restore` undoes)"
         )
     return 0
+
+
+def cmd_rerate_mission(args) -> int:
+    """Rate stored jobs' fit with the causes in prefs `mission` again where their score was
+    judged against other causes, without a scan. Jobs whose score you corrected, or that you
+    removed or have started on, are left alone."""
+    causes = _prefs(args).mission
+    if not causes.strip():
+        _print("No causes to rate against: name them as `mission` in prefs.yaml first.")
+        return 2
+    if args.llm.strip().lower() == "none":
+        _print("error: rerate-mission needs AI; drop --llm none")
+        return 2
+    backend = router.backend_for(args.llm, args.model, _ai_ledger())
+    out = mission.rerate(
+        lambda: _open_db(args, backup=True, create=False),
+        causes,
+        lambda jobs, against: llm.rate_mission(jobs, against, backend),
+        apply.applications_root(ROOT),
+    )
+    if not out.stale:
+        _print("Every job is already rated against these causes.")
+        return 0
+    left = out.stale - out.rated
+    _print(
+        f"Rated {out.rated} of {out.stale} jobs again"
+        + (f"; {left} kept the old score (run this again to retry)" if left else "")
+    )
+    _print(f"LLM usage: {backend.usage()}")
+    return 1 if left else 0
 
 
 def _unmark_names(values: list[str] | None) -> list[str]:
@@ -3048,6 +3090,18 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--db", help=DB_HELP)
     _account_flag(cl)
     cl.set_defaults(func=cmd_check_links)
+
+    rr = sub.add_parser(
+        "rerate-mission",
+        help="rate stored jobs' mission fit again after your causes (prefs mission) change, "
+        "without a scan",
+    )
+    rr.add_argument("--llm", default=llm.DEFAULT_LLM, help="as for scan (default: auto)")
+    rr.add_argument("--model", help="model for the first LLM in an --llm chain")
+    rr.add_argument("--db", help=DB_HELP)
+    rr.add_argument("--prefs", help=PREFS_HELP)
+    _account_flag(rr)
+    rr.set_defaults(func=cmd_rerate_mission)
 
     rm = sub.add_parser(
         "remove", help="remove jobs you don't want, e.g. remove 12: scans never add them again"

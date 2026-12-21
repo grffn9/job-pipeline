@@ -321,14 +321,6 @@ function raiseToast() {
   }
 }
 
-function letter(i) {
-  let s = "";
-  for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) {
-    s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
-  }
-  return s;
-}
-
 function plural(n, one, many = one + "s") {
   return `${n} ${n === 1 ? one : many}`;
 }
@@ -535,14 +527,6 @@ function renderGrid() {
   state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
   state.visible = visibleJobs();
   const cols = state.shown;
-  const letters = el(
-    "tr",
-    { class: "letters" },
-    el("th", { class: "corner sticky-0" }),
-    el("th", { class: "sticky-1" }),
-    el("th", { class: "sticky-2" }),
-    cols.map((c, i) => el("th", { text: letter(i) })),
-  );
   const heads = el(
     "tr",
     { class: "heads" },
@@ -551,7 +535,7 @@ function renderGrid() {
     el("th", { class: "sticky-2", text: "Apply" }),
     cols.map(headerCell),
   );
-  $("#grid thead").replaceChildren(letters, heads);
+  $("#grid thead").replaceChildren(heads);
   const body = state.visible.map((job, i) => rowFor(job, i, cols));
   if (!body.length) {
     const text = state.jobs.length
@@ -783,7 +767,7 @@ function rowFor(job, i, cols) {
       rowMoveButtons(job, i),
     ),
     el("td", { class: "sticky-1 center" }, box),
-    el("td", { class: "sticky-2 actions" }, actionsFor(job)),
+    el("td", { class: "sticky-2 actions" }, el("div", { class: "row-actions" }, actionsFor(job))),
   );
   cols.forEach((col, ci) => tr.append(cellFor(job, col, ci)));
   return tr;
@@ -1752,10 +1736,7 @@ function showCell() {
     if (reset) reset.hidden = true;
     return;
   }
-  const row = state.visible.indexOf(job) + 1;
-  const ci = state.shown.indexOf(col);
-  const ref = ci >= 0 && row > 0 ? `${letter(ci)}${row} · ` : "";
-  $("#cell-ref").textContent = `${ref}#${job.id} ${col.label}`;
+  $("#cell-ref").textContent = `#${job.id} ${col.label}`;
   $("#cell-value").textContent = display(job, col.key, true);
   $("#cell-value").classList.remove("muted");
   if (reset) reset.hidden = editedFields(job, col.key).length === 0;
@@ -4193,7 +4174,7 @@ function companyRow(c) {
     el("td", { text: c.type || "" }),
     el("td", { class: "c-why", text: c.why || "" }),
     el("td", { class: "c-notes" }, notes),
-    el("td", { class: "actions" }, buttons),
+    el("td", { class: "actions" }, el("div", { class: "row-actions" }, buttons)),
   );
 }
 

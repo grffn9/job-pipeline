@@ -19,6 +19,17 @@ def _country(address: dict | None) -> str:
     return _COUNTRY_NAMES.get(_key(str(name)), "")
 
 
+def _site_link(params: dict, posting_id: str) -> str:
+    """The posting's page on the company's own site, for a board whose hosted pages are off:
+    job_link in its sources.yaml entry, with the id in place of {id}. "" without job_link."""
+    if "job_link" not in params:
+        return ""
+    template = params["job_link"]
+    if not isinstance(template, str) or "{id}" not in template:
+        raise ValueError("job_link must be a link with {id} where the posting's id goes")
+    return template.replace("{id}", posting_id)
+
+
 def fetch(params: dict, queries: list[str]) -> list[Job]:
     org = params["org"]
     data = get_json(
@@ -48,7 +59,9 @@ def fetch(params: dict, queries: list[str]) -> list[Job]:
             Job(
                 company="",
                 title=j.get("title", "").strip(),
-                url=j.get("jobUrl") or j.get("applyUrl", ""),
+                url=_site_link(params, str(j.get("id")))
+                or j.get("jobUrl")
+                or j.get("applyUrl", ""),
                 location=loc,
                 description=j.get("descriptionPlain") or html_to_text(j.get("descriptionHtml", "")),
                 source="ashby",
@@ -142,7 +155,7 @@ def form(job: Job, params: dict) -> list[forms.Field] | None:
 _GONE = object()  # the reply says the board no longer has the posting
 
 
-def _posting(data: object, org: str) -> Job | object | None:
+def _posting(data: object, params: dict) -> Job | object | None:
     """The posting in a read_one reply as fetch() would list it, _GONE when the board no longer
     has it, or None when the reply isn't in the shape checked live."""
     if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
@@ -152,6 +165,7 @@ def _posting(data: object, org: str) -> Job | object | None:
         return _GONE
     if not isinstance(p, dict) or not p.get("id") or not isinstance(p.get("descriptionHtml"), str):
         return None
+    org = params["org"]
     loc = str(p.get("locationName") or "").strip()
     names = p.get("secondaryLocationNames")
     extra = []
@@ -162,7 +176,7 @@ def _posting(data: object, org: str) -> Job | object | None:
     return Job(
         company="",
         title=str(p.get("title") or "").strip(),
-        url=f"https://jobs.ashbyhq.com/{org}/{p['id']}",
+        url=_site_link(params, str(p["id"])) or f"https://jobs.ashbyhq.com/{org}/{p['id']}",
         location=loc,
         description=html_to_text(p["descriptionHtml"]),
         source="ashby",
@@ -192,7 +206,7 @@ def read_one(
         data = _ask(job, params, query)
     except FetchError:
         data = None
-    found = _posting(data, params["org"])
+    found = _posting(data, params)
     if found is _GONE:
         return None, None
     if isinstance(found, Job):
@@ -229,7 +243,10 @@ def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict 
 
 
 def apply_page(params: dict, job_id: str) -> str:
-    return f"https://jobs.ashbyhq.com/{params['org']}/{job_id.rsplit(':', 1)[-1]}/application"
+    """The posting's hosted form. With hosted pages off (job_link) that address is a 404, but
+    the form the company's own site embeds is still there."""
+    page = f"https://jobs.ashbyhq.com/{params['org']}/{job_id.rsplit(':', 1)[-1]}/application"
+    return f"{page}?embed=js" if "job_link" in params else page
 
 
 SOURCE = Source(
