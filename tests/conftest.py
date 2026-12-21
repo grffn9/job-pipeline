@@ -14,6 +14,7 @@ from job_pipeline import (
     agent,
     ai_adapters,
     cli,
+    codex_agent,
     link_check,
     llm,
     model_backends,
@@ -67,6 +68,13 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_OWN_AI_CAP",
         "AUTH_PROVIDER",
         "SIGN_UP",
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_SECURITY",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+        "APP_URL",
         "OWNER_EMAIL",
         "AI_PROFILE_URL",
         "AI_PROFILE_TOKEN",
@@ -89,6 +97,19 @@ def plans_here(no_sandbox_probe, monkeypatch):
     """A server that can run the packet agent on the owner's plans; elsewhere none can, with
     LINUX off above. Nothing is sandboxed: tests fake what would run."""
     monkeypatch.setattr(plans_agent, "unavailable", lambda environ=None: "")
+
+
+@pytest.fixture(autouse=True)
+def no_codex(monkeypatch):
+    """A server without the Codex CLI, whatever this machine has installed; `codex_here` is one
+    that can run it."""
+    monkeypatch.setattr(codex_agent, "unavailable", lambda environ=None: "it isn't installed")
+
+
+@pytest.fixture
+def codex_here(no_codex, monkeypatch):
+    """A server that can run the Codex agent (no CLI is run: tests fake what would)."""
+    monkeypatch.setattr(codex_agent, "unavailable", lambda environ=None: "")
 
 
 @pytest.fixture(autouse=True)

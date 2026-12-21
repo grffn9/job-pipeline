@@ -35,7 +35,7 @@ def test_parse_reads_backend_and_optional_model(spec, model, want):
 
 
 @pytest.mark.parametrize(
-    "spec", ["gemini", "codex", "", "copilot,claude", "claude:opus,copilot", "Claude"]
+    "spec", ["gemini", "codex,claude", "", "copilot,claude", "claude:opus,copilot", "Claude"]
 )
 def test_parse_rejects_anything_but_one_claude_or_copilot(spec):
     with pytest.raises(LLMError, match="apply runs claude or copilot"):
@@ -109,7 +109,7 @@ def test_shell_allow_runs_uv_only_in_the_form_the_run_note_asks_for():
 
 
 @pytest.mark.parametrize("build", [agent.headless_argv, lambda s: agent.interactive_argv(s, "Go.")])
-@pytest.mark.parametrize("backend", agent.AGENT_BACKENDS)
+@pytest.mark.parametrize("backend", ["claude", "copilot"])
 def test_a_missing_cli_is_an_llm_error(monkeypatch, build, backend):
     monkeypatch.setattr(agent.shutil, "which", lambda name: None)
     with pytest.raises(LLMError, match=f"'{backend}' CLI not found on PATH"):
@@ -1153,7 +1153,7 @@ def test_an_auth_token_that_isnt_the_accounts_openrouter_key_never_reaches_the_a
 
 def test_on_own_keys_without_anthropic_or_openrouter_no_agent_runs():
     own = {"JOB_PIPELINE_OWN_AI_KEY": "1", "OPENAI_API_KEY": "sk-own-openai"}
-    with pytest.raises(agent.LLMError, match="Claude, Anthropic, OpenRouter or GitHub Copilot"):
+    with pytest.raises(agent.LLMError, match="OpenRouter, GitHub Copilot or OpenAI"):
         agent.check_own_key(agent.AgentSpec("claude"), own)
 
 

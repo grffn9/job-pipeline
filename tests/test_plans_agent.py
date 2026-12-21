@@ -290,7 +290,7 @@ def test_a_build_and_its_one_page_fit_run_on_the_plans(service, unboxed, tmp_pat
                            make("Jane Doe, short"), turn(reply="Fitted.")]  # fmt: skip
         out = apply.build(
             db, row, prefs=Prefs(), resume_dir=resume, applications=tmp_path / "applications",
-            opts=apply.Options(agent=AgentSpec("plans")), companies=[],
+            opts=apply.Options(agent=AgentSpec("plans")), entry=None, prompts_dir=None,
         )  # fmt: skip
     assert out.status == "built", out.message
     folder = tmp_path / "applications" / out.packet
@@ -330,35 +330,46 @@ def test_a_script_sees_the_packet_and_no_sign_in_no_secret_and_no_network(
     other.mkdir()
     monkeypatch.setenv("AI_PLANS_KEY", KEY)
     port = service.server_address[1]
-    looked = [plans / ".credentials.json", tmp_path / "secret.txt", other, "/home/node/plans",
-              os.path.expanduser("~"), "/root", "/data", "/app/src", "/etc/passwd", "/run", "/var"]  # fmt: skip
-    found = in_sandbox(
-        packet,
-        f"""
+    looked = [plans, tmp_path / "secret.txt", other, "/home/node/plans", "/root", "/data",
+              "/app/src", "/etc/passwd", "/run", "/var"]  # fmt: skip
+    probe = """
 import json, os, pathlib, socket, docx, lxml, pypdf
-def connects(host, port):
+
+def works(what):
     try:
-        socket.create_connection((host, port), 3).close()
+        what()
         return True
     except OSError:
         return False
-def writes(path):
-    try:
-        pathlib.Path(path).write_text("x")
-        return True
-    except OSError:
-        return False
+
+def reach(host, port):
+    return works(lambda: socket.create_connection((host, port), 3).close())
+
+def write(path):
+    return works(lambda: pathlib.Path(path).write_text("x"))
+
+def files(path):  # what is there but the folders leading to this packet
+    if os.path.isfile(path):
+        return [path]
+    here = os.getcwd()
+    return [
+        os.path.join(base, f) for base, _, names in os.walk(path) for f in names
+        if not base.startswith(here)
+    ]
+
 pids = [p for p in os.listdir("/proc") if p.isdigit()]
-print(json.dumps({{
-    "seen": [p for p in {[str(p) for p in looked]!r} if os.path.exists(p) and (os.path.isfile(p) or p not in os.path.commonpath([p, os.getcwd()]))],
+environs = [f"/proc/{p}/environ" for p in pids]
+print(json.dumps({
+    "seen": [f for p in LOOKED for f in files(p)][:20],
     "beside": os.listdir(".."), "env": dict(os.environ), "pids": len(pids),
-    "environs": [open(f"/proc/{{p}}/environ").read() for p in pids if os.access(f"/proc/{{p}}/environ", os.R_OK)],
-    "net": connects("127.0.0.1", {port}) or connects("1.1.1.1", 443),
-    "usr": writes("/usr/x"), "packages": writes(os.path.dirname(docx.__file__) + "/x"),
-    "packet": writes("made.txt"),
-}}))
-""",
-    )
+    "environs": [open(e).read() for e in environs if os.access(e, os.R_OK)],
+    "net": reach("127.0.0.1", PORT) or reach("1.1.1.1", 443),
+    "usr": write("/usr/x"), "packages": write(os.path.dirname(docx.__file__) + "/x"),
+    "packet": write("made.txt"),
+}))
+"""
+    where = repr([str(p) for p in looked])
+    found = in_sandbox(packet, probe.replace("LOOKED", where).replace("PORT", str(port)))
     assert found["seen"] == [] and found["beside"] == [packet.name]
     assert KEY not in json.dumps(found) and "AI_PLANS_KEY" not in found["env"]
     assert found["pids"] <= 3

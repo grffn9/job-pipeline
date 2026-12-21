@@ -49,7 +49,8 @@
 // also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
 // shown items' text, off: the disabled ones' text, prevented: whether the right-click or key
 // kept the browser's own menu away, focused: the focused element's role, opens: how many
-// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference) and `storage`
+// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference),
+// `selectedColumn` (the highlighted cell's place among the columns shown, from 0) and `storage`
 // (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
@@ -836,12 +837,14 @@ async function main() {
   const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const correctedCells = [];
   const cells = {};
+  let selectedColumn = null;
   for (const tr of body.children) {
     if (tr.dataset.id === undefined) continue;
     const texts = (cells[tr.dataset.id] = {});
     for (const td of tr.children) {
       const cls = td.className.split(" ");
       const key = cls.find((c) => c.startsWith("c-"));
+      if (cls.includes("sel")) selectedColumn = Number(td.attrs["data-col"]);
       if (key) texts[key.slice(2)] = [...td.walk()].map((n) => n.textContent).join("");
       if (!cls.includes("corrected")) continue;
       const colCls = cls.find((c) => c.startsWith("c-")) || "";
@@ -891,6 +894,7 @@ async function main() {
       correctedCells,
       cells,
       cellRef: node("cell-ref").textContent,
+      selectedColumn,
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
         checked: Boolean(node("review-with-pdfs").checked),

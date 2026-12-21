@@ -41,6 +41,7 @@ from . import (
     agent,
     agent_fill,
     applicant,
+    codex_agent,
     field_conventions,
     forms,
     onboarding,
@@ -974,10 +975,14 @@ class Runner:
         if spec.name == plans_agent.NAME:  # no CLI here, and no price: their owner's plans
             return plans_agent.run(prompt, cwd, log_dir, timeout)
         argv = agent.headless_argv(spec, packet=cwd, private=self.private)
-        env = agent.child_env(backend=spec.name)
-        res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
         if self.spend is not None:
-            self.spend.record(res.cost)
+            self.spend.check_priced(spec)
+        with agent.run_env(spec, cwd, self.private) as env:
+            res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
+        if self.spend is not None:
+            self.spend.record(
+                res.cost if res.tokens is None else self.spend.price(spec, res.tokens)
+            )
         return res
 
     def interactive(self, spec: AgentSpec, line: str, cwd: Path) -> int:
@@ -2277,7 +2282,12 @@ class _Job:
                 last = _last_line(res.err) or _last_line(res.out)
                 if self.opts.agent.name == plans_agent.NAME:
                     raise _Failed(f"{last} {logs}")
-                if SIGNED_OUT.search(f"{res.err}\n{res.out}"):
+                if self.opts.agent.name == "codex":
+                    if codex_agent.KEY_REFUSED.search(last):
+                        raise _Failed(
+                            f"OpenAI refused your key ({last}): check it in Profile {logs}"
+                        )
+                elif SIGNED_OUT.search(f"{res.err}\n{res.out}"):
                     raise _Failed(
                         f"the {self.opts.agent.name} agent isn't signed in ({last}). Sign it in "
                         "here, or on a server set CLAUDE_CODE_OAUTH_TOKEN from `claude "

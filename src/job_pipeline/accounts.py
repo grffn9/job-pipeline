@@ -41,7 +41,12 @@ from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from . import http, model_backends, plans_agent  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+from . import (  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+    codex_agent,
+    http,
+    model_backends,
+    plans_agent,
+)
 from .db import DBError, JobDB
 from .llm import (
     API_KEY_VARS,
@@ -285,7 +290,7 @@ class Provider:
     auth: str  # the header the key goes in: "x-api-key", "x-goog-api-key" or "bearer"
     refused: tuple[int, ...] = (401, 403)  # check statuses that mean the key is refused
     placeholder: str = ""
-    agent: bool = False  # signs in the agent that builds packets (Claude Code, or Copilot's)
+    agent: bool = False  # signs in the agent that builds packets (Claude Code, Copilot's or Codex)
     web: bool = False  # has models that search the web (company suggestions, site scans)
     # How it connects by signing in, besides a pasted key: "oauth" (a redirect, OpenRouter's
     # PKCE), "device" (a code typed at the provider, GitHub's device flow) or "terminal" (the
@@ -306,6 +311,7 @@ OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/auth/keys"
 ANTHROPIC = "anthropic"
 OPENROUTER = "openrouter"
 CLAUDE = "claude"  # a Claude Pro or Max plan, signed in to Claude Code
+OPENAI = "openai"
 COPILOT = "copilot"  # a GitHub Copilot plan, through the copilot CLI
 NEVER = re.compile(r"(?!)")
 PROVIDERS: dict[str, Provider] = {
@@ -341,11 +347,11 @@ PROVIDERS: dict[str, Provider] = {
             "with the Copilot Requests permission.",
         ),
         Provider(
-            "openai", "OpenAI", "OPENAI_API_KEY",
+            OPENAI, "OpenAI", "OPENAI_API_KEY",
             re.compile(r"sk-(?!ant-|or-)[A-Za-z0-9_-]{20,500}"),
             "https://platform.openai.com/api-keys", "https://api.openai.com/v1/models",
-            "bearer", placeholder="sk-…",
-            note="GPT models.",
+            "bearer", placeholder="sk-…", agent=True,
+            note="GPT models, billed per token.",
         ),
         Provider(
             "gemini", "Google Gemini", "GEMINI_API_KEY",
@@ -407,7 +413,7 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 GITHUB_APP_VARS = ("GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET")
 REFRESH_EARLY = 300  # seconds before an expiring GitHub token runs out that it is refreshed
 # The order the agent that builds packets signs in by: a plan before per-token billing.
-AGENT_ORDER = (CLAUDE, PLANS, ANTHROPIC, OPENROUTER, COPILOT)
+AGENT_ORDER = (CLAUDE, PLANS, ANTHROPIC, OPENROUTER, COPILOT, OPENAI)
 # What the browser agent signs in with: it is Claude Code, whatever builds the packets.
 BROWSER_AGENTS = (CLAUDE, ANTHROPIC, OPENROUTER)
 META = "_meta"  # beside the keys: an expiring GitHub token's refresh token and expiry
@@ -443,9 +449,18 @@ def github_app(environ: Mapping[str, str] | None = None) -> GitHubApp | None:
 
 
 def no_agent(provider_id: str) -> str:
-    """Why this server can't run the agent that provider signs in, or "" when it can: the owner's
-    plans' runs its scripts only in its own sandbox (plans_agent.unavailable)."""
-    return plans_agent.unavailable() if provider_id == PLANS else ""
+    """Why this server can't run the agent that provider signs in, or "" when it can: OpenAI's is
+    Codex and the owner's plans' is plans_agent, which run only in their sandboxes."""
+    found = {OPENAI: codex_agent.unavailable, PLANS: plans_agent.unavailable}.get(provider_id)
+    return found() if found is not None else ""
+
+
+def builders() -> str:
+    """The providers a person can connect whose AI builds packets on this server, for a message:
+    "Claude, Anthropic, OpenRouter or GitHub Copilot"."""
+    able = (p for p in AGENT_ORDER[1:] if p in PROVIDERS and not no_agent(p))
+    names = ["Claude", *(PROVIDERS[p].label for p in able)]
+    return f"{', '.join(names[:-1])} or {names[-1]}"
 
 
 def provider(name: str) -> Provider:
@@ -1142,8 +1157,9 @@ class Credential:
     def environ(self, among: tuple[str, ...] = AGENT_ORDER) -> dict[str, str]:
         """The settings a run on its own AI gets: each key, each plan's login (logins), the
         flag that keeps it to them, its monthly caps (blank: the model list's), what its packet
-        agent signs in with (OWN_AGENT_VAR, from those `among` AGENT_ORDER), and every server AI sign-in, GitHub token and the
-        secret blanked. CredentialError when it has none, or its keys can't be read."""
+        agent signs in with (OWN_AGENT_VAR, one of `among`), and every server AI sign-in, GitHub
+        token and the secret blanked. CredentialError when it has none, or its keys can't be
+        read."""
         data = self._read()  # once: a profile in the portal can change between two readings
         keys, logins = self._own_env(data), self._logins(data)
         if not keys and not logins:

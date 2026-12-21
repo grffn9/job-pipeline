@@ -133,7 +133,7 @@ def test_a_key_is_found_as_it_is_in_a_url_and_in_json():
 def test_every_variable_a_key_or_sign_in_is_kept_in_is_known():
     known = {*llm.API_KEY_VARS, *agent.SERVER_SIGN_INS, *agent.COPILOT_TOKENS}
     assert known | set(service_tokens.APP_SECRET_VARS) == set(redact.KEY_VARS)
-    secrets = {accounts.SECRET_VAR, "GITHUB_APP_CLIENT_SECRET"}
+    secrets = {accounts.SECRET_VAR, "GITHUB_APP_CLIENT_SECRET", "SMTP_PASSWORD"}
     assert set(service_tokens.APP_SECRET_VARS) == secrets
     assert redact.env_keys({"GEMINI_API_KEY": KEY, "PATH": "/bin"}) == [KEY]
 

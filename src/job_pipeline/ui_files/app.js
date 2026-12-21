@@ -38,7 +38,8 @@ const state = {
   ai: true, // whether this account may use AI: the server's, or its own key (Apply builds with it)
   ownKey: false, // whether this server can keep the account's own AI keys
   portal: null, // {page}, where the account's AI comes from its AI profile in the portal, not from here
-  agent: true, // whether its AI can build packets (runs Claude): the Apply and review buttons
+  agent: true, // whether its AI can build packets (runs an agent): the Apply and review buttons
+  builders: "Claude, Anthropic, OpenRouter or GitHub Copilot", // whose AI builds packets here
   aiBusy: false, // a key being saved or removed, or a sign-in starting
   aiView: null, // the last /api/ai-key view, which the provider cards are drawn from
   claudeLogin: null, // Claude Code's sign-in terminal while it is open: {state, lines, error}
@@ -320,14 +321,6 @@ function raiseToast() {
   }
 }
 
-function letter(i) {
-  let s = "";
-  for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) {
-    s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
-  }
-  return s;
-}
-
 function plural(n, one, many = one + "s") {
   return `${n} ${n === 1 ? one : many}`;
 }
@@ -534,14 +527,6 @@ function renderGrid() {
   state.shown = state.columns.filter((c) => !state.hidden.has(c.key));
   state.visible = visibleJobs();
   const cols = state.shown;
-  const letters = el(
-    "tr",
-    { class: "letters" },
-    el("th", { class: "corner sticky-0" }),
-    el("th", { class: "sticky-1" }),
-    el("th", { class: "sticky-2" }),
-    cols.map((c, i) => el("th", { text: letter(i) })),
-  );
   const heads = el(
     "tr",
     { class: "heads" },
@@ -550,7 +535,7 @@ function renderGrid() {
     el("th", { class: "sticky-2", text: "Apply" }),
     cols.map(headerCell),
   );
-  $("#grid thead").replaceChildren(letters, heads);
+  $("#grid thead").replaceChildren(heads);
   const body = state.visible.map((job, i) => rowFor(job, i, cols));
   if (!body.length) {
     const text = state.jobs.length
@@ -782,7 +767,7 @@ function rowFor(job, i, cols) {
       rowMoveButtons(job, i),
     ),
     el("td", { class: "sticky-1 center" }, box),
-    el("td", { class: "sticky-2 actions" }, actionsFor(job)),
+    el("td", { class: "sticky-2 actions" }, el("div", { class: "row-actions" }, actionsFor(job))),
   );
   cols.forEach((col, ci) => tr.append(cellFor(job, col, ci)));
   return tr;
@@ -1190,7 +1175,7 @@ function applyBlocked(job) {
       ? `Apply needs AI: connect your own in ${place}, or ask the server's owner`
       : "Apply uses the server's AI account, which your account isn't allowed to use: ask the server's owner";
   }
-  if (!state.agent) return `Building a packet needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in ${place}`;
+  if (!state.agent) return `Building a packet needs ${state.builders}: connect one in ${place}`;
   if (job.status === "ready") return "Its packet is built: Review it, then submit it";
   return `Status is ${job.status}: only new jobs are built`;
 }
@@ -1751,10 +1736,7 @@ function showCell() {
     if (reset) reset.hidden = true;
     return;
   }
-  const row = state.visible.indexOf(job) + 1;
-  const ci = state.shown.indexOf(col);
-  const ref = ci >= 0 && row > 0 ? `${letter(ci)}${row} · ` : "";
-  $("#cell-ref").textContent = `${ref}#${job.id} ${col.label}`;
+  $("#cell-ref").textContent = `#${job.id} ${col.label}`;
   $("#cell-value").textContent = display(job, col.key, true);
   $("#cell-value").classList.remove("muted");
   if (reset) reset.hidden = editedFields(job, col.key).length === 0;
@@ -3455,6 +3437,7 @@ async function loadJobs() {
       statuses: data.statuses,
       ai: data.ai !== false,
       agent: canBuild(data),
+      builders: data.builders || state.builders,
       applyOptions: { ...state.applyOptions, ...(data.apply_options || {}) },
       hasData: data.has_data === true,
       hiddenJobs: Number(data.hidden) || 0,
@@ -3486,6 +3469,7 @@ function showAiKey(view) {
   if (!view.available) return;
   if ("ai" in view) state.ai = view.ai !== false;
   if ("agent" in view) state.agent = canBuild(view);
+  if (view.builders) state.builders = view.builders;
   if (state.portal) {
     if (!state.ai) showAiSetup("ai-setup-page", "Job suggestions, AI-checked scans and application packets need AI: set it up in your AI profile in the portal.");
     if (state.columns.length) renderGrid(); // its Apply buttons say where to set it up
@@ -3503,7 +3487,7 @@ function showAiKey(view) {
       : "Job suggestions, AI-checked scans and application packets run on your own AI account, billed to you. Connect one: it is stored encrypted and never shown again. You can answer the questions below first and connect it later.";
   } else {
     status = `Connected: ${connected.join(", ")}. Your setup drafts, scans and packets use only your own AI.`;
-    if (!state.agent) status += " To build application packets too, connect Claude, Anthropic, OpenRouter or GitHub Copilot.";
+    if (!state.agent) status += ` To build application packets too, connect ${state.builders}.`;
   }
   $("#ai-key-status").textContent = status;
   state.aiView = view;
@@ -3515,7 +3499,8 @@ function showAiKey(view) {
 
 // What a provider opens here, in a line.
 function providerUses(p) {
-  if (p.packets) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.packets && p.web) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.packets) return "Builds application packets and runs setup drafts and AI-checked scans, without web search.";
   if (p.web) return "Runs every AI step except building application packets.";
   return "Runs setup drafts and AI-checked scans, without web search or application packets.";
 }
@@ -4189,7 +4174,7 @@ function companyRow(c) {
     el("td", { text: c.type || "" }),
     el("td", { class: "c-why", text: c.why || "" }),
     el("td", { class: "c-notes" }, notes),
-    el("td", { class: "actions" }, buttons),
+    el("td", { class: "actions" }, el("div", { class: "row-actions" }, buttons)),
   );
 }
 
@@ -5027,6 +5012,7 @@ async function start() {
     window.jobPipeline = { scanSelected, loadJobs, loadCompanies, loadInterviews, refreshRuns, refreshScan, refreshDiscover, startDiscover };
     state.ai = auth.ai !== false;
     state.agent = canBuild(auth);
+    if (auth.builders) state.builders = auth.builders;
     showCell();
     if (!(await finishSignIn())) loadAiKey();
     state.started = true;

@@ -4,7 +4,8 @@ ui review's PDF previews (previews.py keeps those).
 job-pipeline does this itself, after the agent's run, rather than leaving it to the agent: the
 agent's shell then needs no PowerShell or LibreOffice (both run anything), and LibreOffice
 can't start inside Claude Code's Linux sandbox anyway. Each exporter gets a copy of the file in
-a temp folder of its own, never the packet folder, with every argument pinned here.
+a temp folder of its own, never the packet folder, with every argument pinned here (Word for
+Mac gets a second copy, in the one place its sandbox lets it work).
 
 The file is the agent's work, so it is treated as untrusted: Word opens it read-only with
 macros forced off, and LibreOffice runs headless on a throwaway profile (its default macro
@@ -17,7 +18,9 @@ import base64
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +31,7 @@ from pypdf.errors import PyPdfError
 from . import service_tokens
 
 WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
 EXPORT_WAIT = 120  # seconds: Word's export can hang when run unattended
 COPY = "document.docx"
 
@@ -181,12 +185,131 @@ def _word_shell() -> str | None:
     return (shutil.which("powershell") or shutil.which("pwsh")) if WINDOWS else None
 
 
+# Word for Mac through AppleScript, in the terms of Word's own scripting dictionary (Word.sdef).
+# The paths are osascript's arguments, so the script never changes. The document is always named
+# by its file name, which no other document has, and never as the active document, which may be
+# one the person switched to. Word may be theirs and in use, so it is never quit, and the macro
+# setting goes back to what it was. Macros go off only where this Word allows it, hence the try.
+# Word can refuse to close a document just after saving it (error -1708), so closing is tried
+# again; one it never closes doesn't fail an export whose PDF is written.
+MAC_WORD_SCRIPT = """\
+on run argv
+    set docxPath to item 1 of argv
+    set pdfPath to item 2 of argv
+    set docName to my fileName(docxPath)
+    set oldSecurity to missing value
+    set problem to missing value
+    set problemNumber to 0
+    try
+        with timeout of 90 seconds
+            tell application id "com.microsoft.Word"
+                try
+                    set oldSecurity to automation security
+                    set automation security to msoAutomationSecurityForceDisable
+                end try
+                try
+                    set display alerts to alerts none
+                end try
+                open file name docxPath confirm conversions false read only true ¬
+                    add to recent files false
+                save as document docName file name pdfPath file format format PDF ¬
+                    add to recent files false
+            end tell
+        end timeout
+    on error errorText number errorNumber
+        set problem to errorText
+        set problemNumber to errorNumber
+    end try
+    my closeDocument({docName, my fileName(pdfPath)})
+    try
+        with timeout of 5 seconds
+            tell application id "com.microsoft.Word"
+                set display alerts to alerts all
+                if oldSecurity is not missing value then set automation security to oldSecurity
+            end tell
+        end timeout
+    end try
+    if problem is not missing value then error problem number problemNumber
+end run
+
+on fileName(filePath)
+    set oldDelimiters to AppleScript's text item delimiters
+    set AppleScript's text item delimiters to "/"
+    set lastPart to last text item of filePath
+    set AppleScript's text item delimiters to oldDelimiters
+    return lastPart
+end fileName
+
+on closeDocument(docNames)
+    repeat 3 times
+        repeat with nameItem in docNames
+            set docName to contents of nameItem
+            try
+                with timeout of 3 seconds
+                    tell application id "com.microsoft.Word"
+                        close document docName saving no
+                    end tell
+                end timeout
+                return
+            end try
+        end repeat
+        delay 1
+    end repeat
+end closeDocument
+"""
+
+
+def _mac_word_places() -> list[Path]:
+    name = "Microsoft Word.app"
+    return [Path("/Applications") / name, Path.home() / "Applications" / name]
+
+
+def _mac_word() -> bool:
+    """Whether Word for Mac is installed."""
+    return MACOS and any(place.is_dir() for place in _mac_word_places())
+
+
+def _word_on_mac(docx: Path, out: Path) -> Path:
+    """Export with Word for Mac. Its sandbox opens and writes files without asking only in its
+    own container, so the export happens in a folder made there and removed afterwards.
+
+    macOS asks the person before one app controls another or reads another's container, and
+    holds the caller until they answer. So everything that touches the container is a command
+    _run can time out, and a prompt nobody answers is an ExportError. Word itself is left
+    running then: it is one app for the person's documents too."""
+    if not _mac_word():
+        raise Unavailable("Word isn't installed")
+    name = f"job-pipeline-{uuid.uuid4().hex}"
+    work = Path.home() / "Library" / "Containers" / "com.microsoft.Word" / "Data" / name
+    copy, made = work / f"{name}.docx", work / f"{name}.pdf"
+    pdf = out / f"{docx.stem}.pdf"
+    _run(["/bin/mkdir", "-m", "700", str(work)],
+         "Making a folder where Word can work (has Word been opened once?)")  # fmt: skip
+    try:
+        _run(["/bin/cp", str(docx), str(copy)], "Copying the document to Word's folder")
+        _run(["/usr/bin/osascript", "-e", MAC_WORD_SCRIPT, str(copy), str(made)], "Word",
+             reason=_word_message)  # fmt: skip
+        _run(["/bin/cp", str(made), str(pdf)], "Copying Word's PDF")
+    finally:
+        try:
+            subprocess.run(
+                ["/bin/rm", "-rf", str(work)],
+                capture_output=True, timeout=30, env=service_tokens.without(os.environ),
+            )  # fmt: skip
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return pdf
+
+
 def word(docx: Path, out: Path) -> Path:
-    """Export with Microsoft Word on Windows. A Word that hangs past EXPORT_WAIT is ended by
-    PID: it isn't in PowerShell's process tree, so ending PowerShell can't end it."""
+    """Export with Microsoft Word, on macOS (_word_on_mac) or Windows. On Windows a Word that
+    hangs past EXPORT_WAIT is ended by PID: it isn't in PowerShell's process tree, so ending
+    PowerShell can't end it."""
+    if not WINDOWS:
+        return _word_on_mac(docx, out)
     shell = _word_shell()
     if not shell:
-        raise Unavailable("Word export runs only on Windows")
+        raise Unavailable("Word export needs PowerShell")
     pdf = out / f"{docx.stem}.pdf"
     pidfile = out / "word.pid"
     env = {
@@ -210,7 +333,7 @@ EXPORTERS: dict[str, Exporter] = {"LibreOffice": libreoffice, "Word": word}
 # may still turn out not to be installed: its export then fails with an ExportError.
 INSTALLED: dict[Exporter, Callable[[], bool]] = {
     libreoffice: lambda: _soffice() is not None,
-    word: lambda: _word_shell() is not None,
+    word: lambda: _word_shell() is not None or _mac_word(),
 }
 
 
@@ -262,4 +385,4 @@ def render(
                 failed.append(f"{name}: {e}")
     if failed:
         raise ExportError("; ".join(failed))
-    raise Unavailable("no PDF exporter found: install LibreOffice (or, on Windows, Word)")
+    raise Unavailable("no PDF exporter found: install LibreOffice (or, on Windows or macOS, Word)")

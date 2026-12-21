@@ -4683,6 +4683,24 @@ def test_an_account_on_openai_alone_drafts_but_cannot_build_packets(accounts_sit
     assert accounts_site.titles.backends == [f"{b}'s own"]
 
 
+def test_where_codex_runs_an_account_on_openai_alone_builds_packets(accounts_site, codex_here):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": OPENAI_KEY, "provider": "openai"})
+    assert providers(accounts_site, b)["openai"]["packets"] is True
+    me = as_user(accounts_site, b, "GET", "/api/auth/me")[2]
+    assert me["agent"] is True and me["builders"].endswith("GitHub Copilot or OpenAI")
+    jobs = as_user(accounts_site, b, "GET", "/api/jobs")[2]
+    body = {"ids": [jobs["jobs"][0]["id"]]}
+    assert as_user(accounts_site, b, "POST", "/api/apply", body)[0] == 202
+    # the browser agent is Claude Code, which its key can't sign in
+    assert not accounts_site.spaces[b].may_read_in_browser()
+
+
+def test_a_server_that_cant_run_codex_says_so_on_the_openai_card(accounts_site):
+    card = providers(accounts_site, "b@example.com")["openai"]
+    assert not card["packets"] and "can't build packets with it: it isn't installed" in card["note"]
+
+
 def test_the_servers_ai_account_still_builds_packets_without_its_own_keys(accounts_site):
     a = "a@example.com"
     me = as_user(accounts_site, a, "GET", "/api/auth/me")[2]
@@ -7409,29 +7427,17 @@ def test_hiding_a_column_drops_it_from_the_table_and_is_remembered(site, browser
     assert len(column(page, "company")) == 6
 
 
-def sheet_column(index: int) -> str:
-    """A spreadsheet column's letters from its 0-based index: A … Z, then AA, AB …"""
-    letters = ""
-    index += 1
-    while index:
-        index, rest = divmod(index - 1, 26)
-        letters = chr(65 + rest) + letters
-    return letters
-
-
 def test_clicking_a_cell_shows_all_of_it_in_the_formula_bar(site, browser):
     page = jobs_page(site, browser)
     assert page.inner_text("#cell-ref") == "—"
     ml = site.ids.ml
-    row = ranked_ids(site).index(ml) + 1
     page.click(f"#grid tr[data-id='{ml}'] td.c-notes")
-    notes = [c["key"] for c in ui.COLUMNS].index("notes")
-    assert page.inner_text("#cell-ref") == f"{sheet_column(notes)}{row} · #{ml} Notes"
+    assert page.inner_text("#cell-ref") == f"#{ml} Notes"
     assert page.inner_text("#cell-value") == "met them at a fair"
     cls = page.get_attribute(f"#grid tr[data-id='{ml}'] td.c-notes", "class")
     assert cls == "c-notes editable sel"
     page.keyboard.press("ArrowLeft")  # the arrow keys move the selected cell, as in a sheet
-    assert page.inner_text("#cell-ref") == f"{sheet_column(notes - 1)}{row} · #{ml} Interview"
+    assert page.inner_text("#cell-ref") == f"#{ml} Interview"
     assert page.locator("#grid td.sel").count() == 1
 
 

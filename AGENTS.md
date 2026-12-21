@@ -91,7 +91,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `request.user` from the cookie, and only `ui.PUBLIC_GETS`/`PUBLIC_POSTS` answer without one
   (`/signin`, signin.js; everything else 401s or redirects there). `/account` (account.js) changes
   the password and signs out, and for `OWNER_EMAIL` manages the others (`/api/users/*`);
-  `job-pipeline users` lists them and makes codes. Otherwise `auth/cloudflare_access.py` verifies
+  `job-pipeline users` lists them and makes codes. `auth/mailer.py` emails invite, reset and
+  verification links when `SMTP_HOST` is set (`ui.App.mailer`, None otherwise; tests use a fake);
+  a code the server mailed has its own kind (`users.MAILED_INVITE`, `MAILED_RESET`), since only
+  using one of those verifies the email, and `/api/auth/forgot` answers before it looks anything
+  up. Otherwise `auth/cloudflare_access.py` verifies
   each request's Access assertion.
 - `ui.py` serves `job-pipeline ui` (stdlib `http.server`, 127.0.0.1 only): the ranked job table
   (whose rows the person can drag into their own order: `/api/order`, `JobDB.set_order`, each
@@ -227,7 +231,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `posting.py` re-reads a stored job's posting and form, `prompts.py` finds and renders
   prompt files like the prompt-library server (bundled fallbacks in `prompt_files/`, checked
   against your library by `compare_bundled`, the `check-prompts` command), `agent.py`
-  runs claude/copilot locked down to one folder (headless or interactive), `manual.py` gathers
+  runs claude/copilot locked down to one folder (headless or interactive), `codex_agent.py` is
+  the Codex agent for an account on its own OpenAI key: its config confines every tool to the
+  packet, it runs only where its OS sandbox does (`codex_agent.unavailable`, `accounts.no_agent`),
+  and `tests/test_codex_sandbox.py` checks the real CLI against a fake OpenAI API (rerun it before
+  raising the Dockerfile's `CODEX_CLI_VERSION`); `manual.py` gathers
   and checks a job entered with `job-pipeline add` (link, pasted posting, AI draft, batch files,
   `manual.rate_mission`, its fit with prefs `mission`, and `manual.fill_culture`, its company's
   culture score when the posting shows none; the ui's Add job rates its jobs

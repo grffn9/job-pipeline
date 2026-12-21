@@ -187,3 +187,8 @@ def test_no_browser_profile_is_shared_between_accounts(app, dockerfile):
     # server would put every account's reads on the same cookies and sign-ins
     assert "JOB_PIPELINE_BROWSER_PROFILE" not in app["environment"]
     assert "JOB_PIPELINE_BROWSER_PROFILE" not in dockerfile
+
+
+def test_the_image_installs_a_pinned_codex_for_accounts_on_openai(dockerfile):
+    assert re.fullmatch(r"\d+\.\d+\.\d+", _arg(dockerfile, "CODEX_CLI_VERSION"))
+    assert '"@openai/codex@${CODEX_CLI_VERSION}"' in dockerfile

@@ -70,6 +70,7 @@ from . import (
 from . import onboarding as survey
 from .auth import cloudflare_access
 from .auth import users as app_users
+from .auth.mailer import Mailer, MailError
 from .column_prefs import ColumnPrefs
 from .comp import Pay
 from .company_book import CompanyBook
@@ -1811,13 +1812,16 @@ SIGN_IN_PAGE, ACCOUNT_PAGE = "/signin", "/account"
 PAGES = {SIGN_IN_PAGE: "signin.html", ACCOUNT_PAGE: "account.html"}
 # What a signed-out visitor may reach: the sign-in page and what it loads, and its actions.
 PUBLIC_GETS = frozenset({SIGN_IN_PAGE, "/signin.js", "/app.css", "/api/auth/options"})
-PUBLIC_POSTS = frozenset({"/api/auth/signin", "/api/auth/signup", "/api/auth/reset"})
+PUBLIC_POSTS = frozenset(
+    {"/api/auth/signin", "/api/auth/signup", "/api/auth/reset", "/api/auth/forgot"}
+)
 # Behind the Cloudflare tunnel (APP_HOSTNAME set), the address Cloudflare saw the client at;
 # trusted only there, since anyone may send it to a server reached directly.
 CLIENT_IP_HEADER = "CF-Connecting-IP"
 SIGN_IN_FIRST = "You're signed out: sign in again."
 NO_SIGN_IN = "this server signs in with Cloudflare Access, not accounts of its own"
 OWNER_ONLY = "Only the server's owner manages accounts."
+NO_MAIL = "This server sends no email: ask its owner for a code."
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -2065,6 +2069,7 @@ class App:
     # Access; None: every request carries an Access assertion instead.
     users: app_users.UserStore | None = None
     local_owner: bool = False  # the owner makes their account without a code (running locally)
+    mailer: Mailer | None = None  # sends the sign-in's emails; None: this server sends none
     # Job titles for fields with no built-in list: (fields) -> {field: [titles]}.
     suggest_titles: Callable[[list[str], object], dict[str, list[str]]] | None = None
     # The kind (prefs.COMPANY_TYPES) of a company the person typed in: (name) -> kind; it
@@ -2322,10 +2327,56 @@ class Handler(BaseHTTPRequestHandler):
             "user": self._user(),
             "authenticated": True,
             "ai": self._ws().may_use_ai(),
-            "agent": self._ws().may_run_agent(),  # may build packets (runs Claude)
+            "agent": self._ws().may_run_agent(),  # may build packets (runs an agent)
+            "builders": accounts.builders(),  # whose AI does, for "connect one" messages
             "provider": provider,
             "owner": self._is_owner(),
-        }
+        } | self._email_state()
+
+    def _email_state(self) -> dict:
+        """For the Account page: whether the server sends email, and whether the account's own
+        is verified. Nothing where Cloudflare Access signs people in."""
+        if self.app.users is None:
+            return {}
+        email = (self._user() or {})["email"]
+        return {"mail": self.app.mailer is not None, "verified": self.app.users.verified(email)}
+
+    def _need_mailer(self) -> Mailer:
+        if self.app.mailer is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, NO_MAIL)
+        return self.app.mailer
+
+    def _owner_code(self, body, make: Callable[..., str], kind: str) -> dict:
+        """The answer to the owner's request for a code (make is the store's invite or
+        reset_code): the code to hand over, or with "mail": true, that it was mailed. When the
+        mail fails, a code to hand over after all, which replaces the mailed one."""
+        email = _texts(body)("email")
+        if (body or {}).get("mail") is not True:
+            return {"code": make(email)}
+        send = getattr(self._need_mailer(), kind)
+        code = make(email, mailed=True)
+        try:
+            send(app_users.normal_email(email), code)
+        except MailError as e:
+            return {"mailed": False, "mail_error": str(e), "code": make(email)}
+        return {"mailed": True}
+
+    def _forgot(self, email: str) -> None:
+        """Answer, then mail a reset link to email's account if it may have one: the lookup and
+        the mail come after the answer, so neither what it says nor how long it takes tells
+        whether there is such an account."""
+        store, mailer = self._store(), self._need_mailer()
+        email = app_users.normal_email(email)
+
+        def send() -> None:
+            if code := store.forgotten(email):
+                try:
+                    mailer.forgotten(email, code)
+                except MailError:
+                    pass  # the mailer logged it; the person was told to ask the owner
+
+        self._json({"asked": True})
+        self.app.background(send)
 
     def _client_address(self) -> str:
         """The address a sign-in try counts against: behind the Cloudflare tunnel
@@ -2348,7 +2399,8 @@ class Handler(BaseHTTPRequestHandler):
     def _auth_post(self, path: str, body) -> bool:
         """The sign-in page's and Account page's actions; False for any other path."""
         text = _texts(body)
-        if path in PUBLIC_POSTS:  # each costs a password hash: limited per client address
+        # each costs a password hash or may send an email: limited per client address
+        if path in PUBLIC_POSTS:
             self._store().addresses.attempt(self._client_address())
         if path == "/api/auth/signin":
             self._json(self._start_session(text("email"), text("password")))
@@ -2362,6 +2414,19 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/auth/reset":
             self._store().reset_password(text("email"), text("code"), text("password"))
             self._json(self._start_session(text("email"), text("password")))
+        elif path == "/api/auth/forgot":
+            self._forgot(text("email"))
+        elif path == "/api/auth/verify/send":
+            store, mailer = self._store(), self._need_mailer()
+            email = (self._user() or {})["email"]
+            try:
+                mailer.verify(email, store.verification_code(email))
+            except MailError as e:
+                raise _Refused(HTTPStatus.BAD_GATEWAY, str(e)) from None
+            self._json({"sent": True})
+        elif path == "/api/auth/verify":
+            self._store().verify((self._user() or {})["email"], text("code"))
+            self._json({"verified": True})
         elif path == "/api/auth/signout":
             self._store().sign_out(self._session)
             self._give_session("")
@@ -2373,16 +2438,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"changed": True})
         elif path == "/api/users/invite":
             store = self._need_owner()
-            code = store.invite(text("email"))
-            self._json(store.listing() | {"code": code})
+            made = self._owner_code(body, store.invite, "invite")
+            self._json(store.listing() | made)
         elif path == "/api/users/cancel-invite":
             store = self._need_owner()
             store.cancel_invite(text("email"))
             self._json(store.listing())
         elif path == "/api/users/reset":
             store = self._need_owner()
-            code = store.reset_code(text("email"))
-            self._json(store.listing() | {"code": code})
+            made = self._owner_code(body, store.reset_code, "reset")
+            self._json(store.listing() | made)
         elif path == "/api/users/disable":
             store = self._need_owner()
             store.set_disabled(text("email"), (body or {}).get("disabled") is True)
@@ -2404,7 +2469,8 @@ class Handler(BaseHTTPRequestHandler):
             if store is None:
                 self._json({"provider": "cloudflare"})
             else:
-                self._json({"provider": "app", "sign_up": "invite"})
+                mail = {"mail": True} if self.app.mailer else {}
+                self._json({"provider": "app", "sign_up": "invite"} | mail)
             return
         if path == "/api/users":
             self._json(self._need_owner().listing())
@@ -2568,6 +2634,7 @@ class Handler(BaseHTTPRequestHandler):
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),  # may build packets (the Apply and review buttons)
+            "builders": accounts.builders(),
             # Which apply switches a run gets unless the person picks (the Apply dialog's ticks).
             "apply_options": {k: f in ws.apply_args for k, f in APPLY_SWITCHES.items()},
             "has_data": has_account_data(rows, ws.onboarding.folder, ws.applications),
@@ -2861,8 +2928,7 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         if setup_required and not ws.may_use_ai():
             raise AISetupRequired(
-                f"{what} needs AI: connect your own (Claude, Anthropic, OpenRouter or GitHub "
-                f"Copilot) in {self._ai_place()}"
+                f"{what} needs AI: connect your own ({accounts.builders()}) in {self._ai_place()}"
             )
         self._need_ai(what)
         if not ws.may_run_agent():
@@ -2871,8 +2937,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise AIUnreachable(profile["error"])
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
-                f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
-                + self._ai_place(),
+                f"{what} needs {accounts.builders()}: connect one in " + self._ai_place(),
             )
 
     # --- the account's own AI: keys saved and removed here, never sent back ---
@@ -2920,6 +2985,7 @@ class Handler(BaseHTTPRequestHandler):
             ],
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),
+            "builders": accounts.builders(),
         }
 
     def _credential(self) -> accounts.Credential:
@@ -4026,16 +4092,12 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         if ws.browser_forms is None:
             raise _Refused(HTTPStatus.CONFLICT, "This server can't read forms in a browser")
-        what = "Reading the form in a browser"
-        if not ws.own_key() or ws.may_read_in_browser():
-            self._need_ai(what)
-        else:
-            profile = ws.credential.profile()
-            if profile and profile["error"]:  # what it needs may be connected there
-                raise AIUnreachable(profile["error"])
+        self._need_agent("Reading the form in a browser")
+        if not ws.may_read_in_browser():
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
-                f"{what} needs Claude, Anthropic or OpenRouter: connect one in " + self._ai_place(),
+                "Reading the form in a browser needs Claude, Anthropic or OpenRouter: connect one "
+                "in " + self._ai_place(),
             )
         self._packet(job_id)
         out = ws.browser_forms.path(job_id)
