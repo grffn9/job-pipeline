@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -69,7 +70,9 @@ def started(monkeypatch, tmp_path):
     seen = SimpleNamespace(says=RunResult(0, False, "", ""))
 
     def run_headless(argv, prompt, cwd, log_dir, timeout, env):
-        settings = json.loads(open(env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"], "rb").read())
+        home = Path(env["GEMINI_CLI_HOME"])
+        settings = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+        assert (cwd / argv[argv.index("--admin-policy") + 1]).is_file()
         vars(seen).update(argv=argv, prompt=prompt, cwd=cwd, env=env, settings=settings,
                           empty=not [p for p in cwd.iterdir() if p.stat().st_size])  # fmt: skip
         return seen.says
@@ -97,9 +100,8 @@ def test_a_run_starts_outside_the_packet_with_only_the_packets_tools(started):
         "packet"
     ]
     assert started.settings["mcpServers"]["packet"]["args"][-1] == str(started.packet.resolve())
-    assert "jane@" not in started.prompt and ".work/resume/task.md" in started.prompt
-    task = started.packet / ".work" / "resume" / "task.md"
-    assert task.read_text(encoding="utf-8") == "Mail jane@acme.example"
+    assert started.prompt.endswith("\n\nMail jane\\@acme.example")
+    assert "stands for" not in gemini_agent.message("/no address")
     assert started.argv[1:3] == ["--model", gemini_agent.MODEL]
 
 
@@ -219,7 +221,7 @@ def test_the_server_answers_every_request_and_no_notification(tmp_path):
 
 def test_the_server_starts_as_the_settings_say(tmp_path):
     (tmp_path / "é.md").write_text("x", encoding="utf-8")
-    server = gemini_agent.settings(tmp_path, tmp_path, "m")["mcpServers"]["packet"]
+    server = gemini_agent.settings(tmp_path, "m")["mcpServers"]["packet"]
     call = {"id": 1, "method": "tools/call", "params": {"name": "list_files", "arguments": {}}}
     done = subprocess.run([server["command"], *server["args"]], input=json.dumps(call) + "\n",
                           capture_output=True, text=True, timeout=60, cwd=tmp_path)  # fmt: skip

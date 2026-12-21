@@ -2220,8 +2220,7 @@ def gemini_runs(monkeypatch, tmp_path, *runs) -> tuple[apply.Runner, FakeRunner]
     def run_headless(argv, prompt, cwd, log_dir, timeout, env):
         assert not list(cwd.glob("[!.]*"))  # it starts in a folder of its own
         packet = log_dir.parent.parent
-        task = (log_dir / gemini_agent.TASK).read_text(encoding="utf-8")
-        res = played.headless(AgentSpec("gemini"), task, packet, log_dir, timeout)
+        res = played.headless(AgentSpec("gemini"), prompt, packet, log_dir, timeout)
         stats = {"input_tokens": 10**6, "output_tokens": 0, "total_tokens": 10**6}
         ended = {"type": "result", "status": "success", "stats": stats}
         if res.returncode:

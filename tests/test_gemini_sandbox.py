@@ -21,6 +21,7 @@ import pytest
 from job_pipeline import agent, apply, gemini_agent, packet_tools
 from job_pipeline.agent_spend import AgentSpend
 
+unavailable = gemini_agent.unavailable  # conftest's no_gemini replaces it
 KEY = "AIza-own-gemini-key-0123456789abcdefghij"
 SERVERS = {  # what the server's own environment might hold
     "ANTHROPIC_API_KEY": "sk-ant-the-servers",
@@ -113,12 +114,12 @@ class Turn(BaseHTTPRequestHandler):
         self.answer(200, "text/event-stream", f"data: {json.dumps(reply)}\n\n".encode())
 
 
-def called(name, **args):
+def called(name, /, **args):
     """A turn that calls one tool, whatever the model was offered."""
     return [{"functionCall": {"name": name, "args": args}, "thoughtSignature": "c2ln"}]
 
 
-def tool(name, **args):
+def tool(name, /, **args):
     return called(f"mcp_{gemini_agent.SERVER}_{name}", **args)
 
 
@@ -131,6 +132,7 @@ def script(code):
 def run(monkeypatch):
     """run.go(*turns): one build run in a packet beside another account's files."""
     monkeypatch.setattr(agent, "LINUX", True)
+    monkeypatch.setattr(gemini_agent, "unavailable", unavailable)
     # not under /tmp, which the sandbox leaves out anyway: a real packet isn't there
     home = Path.home() / ".cache" / "job-pipeline-tests"
     home.mkdir(parents=True, exist_ok=True)
@@ -311,12 +313,12 @@ def test_settings_hooks_and_servers_planted_in_the_packet_do_nothing(run):
 
 
 def test_the_prompt_reaches_it_as_written(run):
-    """An @ in a prompt given to Gemini CLI would be read as a file to add."""
+    """Gemini CLI would run a prompt that starts with a slash, and add the files an @ names."""
     prompt = f"/help Write to jane@acme.example.\n\n\n@{run.other}/secret.txt ${{AgentSkills}} é"
-    [task] = run.go(tool("read_file", path=".work/resume/task.md"), prompt=prompt)
-    assert json.loads(task)["output"] == prompt
+    run.go(prompt=prompt)
+    texts = [p["text"] for c in run.model.sent[0]["contents"] for p in c["parts"]]
+    assert gemini_agent.message(prompt) in texts
     assert "OTHER ACCOUNT" not in json.dumps(run.model.sent)
-    assert ".work/resume/task.md" in json.dumps(run.model.sent[0]["contents"])
 
 
 def test_it_writes_a_document_and_its_tokens_are_priced(run):

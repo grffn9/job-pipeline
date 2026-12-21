@@ -6350,7 +6350,7 @@ def test_ui_pull_has_an_ai_find_a_board_missing_from_the_sources_file_then_scans
 
 
 def test_ui_refuses_an_agent_apply_cannot_run(served, capsys):
-    assert cli.main(["ui", "--llm", "gemini"]) == 2
+    assert cli.main(["ui", "--llm", "gpt"]) == 2
     assert "apply runs claude or copilot" in capsys.readouterr().out
     assert served.servers == []
 
