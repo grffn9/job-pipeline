@@ -50,7 +50,7 @@ async function main() {
   );
   const token = "page-token";
   elements.set('meta[name="job-pipeline-token"]', { content: token });
-  const location = { pathname: "/account", search };
+  const location = { pathname: "/account", search, hash: "" };
   const errors = [];
   const fetch = async (path, options = {}) => {
     const { method = "GET", body, headers } = options;

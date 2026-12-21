@@ -16,8 +16,9 @@
       <p class="muted" id="auth-lead">Welcome back. Sign in to see your jobs.</p>
       <p class="auth-error" id="auth-error" role="alert" hidden></p>
 
-      <!-- Each form is one mode of the page (signin.js show): sign in, make an account, or
-           set a new password with a reset code. -->
+      <!-- Each form is one mode of the page (signin.js show): sign in, make an account, set a
+           new password with a reset code, or, on a server that sends email, ask for a reset
+           link. -->
       <form class="auth-form" id="form-signin" data-mode="signin" novalidate>
         <label>Email
           <input type="email" name="email" autocomplete="username" required maxlength="254">
@@ -68,11 +69,22 @@
         <button type="submit" class="primary">Set password and sign in</button>
       </form>
 
+      <form class="auth-form" id="form-forgot" data-mode="forgot" novalidate hidden>
+        <label>Email
+          <input type="email" name="email" autocomplete="username" required maxlength="254">
+        </label>
+        <button type="submit" class="primary">Email me a reset link</button>
+        <p class="muted" id="forgot-done" role="status" hidden>If that email has an account here
+          that can get one, a reset link is on its way. It works once, for 1 hour. If none comes,
+          ask the server's owner for a reset code.</p>
+      </form>
+
       <nav class="auth-switch" aria-label="Other ways in">
         <p data-show="signin">New here? <a href="#signup" data-go="signup">Create an account</a></p>
-        <p data-show="signin">Forgot your password? <a href="#reset" data-go="reset">Use a reset code</a>
+        <p data-show="signin" data-mail hidden>Forgot your password? <a href="#forgot" data-go="forgot">Email me a reset link</a></p>
+        <p data-show="signin"><span id="reset-lead">Forgot your password?</span> <a href="#reset" data-go="reset">Use a reset code</a>
           <span class="muted small">(the server's owner can give you one)</span></p>
-        <p data-show="signup reset" hidden>Have an account? <a href="#signin" data-go="signin">Sign in</a></p>
+        <p data-show="signup reset forgot" hidden>Have an account? <a href="#signin" data-go="signin">Sign in</a></p>
       </nav>
     </div>
   </main>

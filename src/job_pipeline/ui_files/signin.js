@@ -1,16 +1,22 @@
 // The sign-in page (/signin) of a server with accounts of its own: sign in, make an account
 // (with the owner's invite code), or set a new password with a reset
 // code. The page opens in the mode its address names: #signup, #reset, or #invite=CODE /
-// #reset=CODE from a link the owner sent, with the code filled in. Each success signs the
-// browser in (the server sets its session cookie) and opens the app.
+// #reset=CODE from a link the owner or the server sent, with the code filled in. Each success
+// signs the browser in (the server sets its session cookie) and opens the app. On a server that
+// sends email, #forgot asks for a reset link; and a mailed #verify=CODE link, which belongs to
+// the Account page, lands here first (it arrives without the SameSite=Strict session cookie)
+// and goes on there once signed in.
 "use strict";
 
 const TOKEN = document.querySelector('meta[name="job-pipeline-token"]').content;
 const MODES = {
   signin: { title: "Sign in", lead: "Welcome back. Sign in to see your jobs." },
   signup: { title: "Create your account", lead: "Make an account to start finding jobs." },
-  reset: { title: "Set a new password", lead: "Enter the reset code the server's owner gave you." },
+  reset: { title: "Set a new password", lead: "Enter the reset code you were given or emailed." },
+  forgot: { title: "Forgot your password?", lead: "Enter your account's email to get a reset link." },
 };
+const VERIFY_LEAD = "Sign in to verify your email.";
+let sendsMail = false; // whether this server emails reset links (/api/auth/options)
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -37,15 +43,17 @@ function showError(message) {
 }
 
 function show(mode, focus = true) {
-  if (!(mode in MODES)) mode = "signin";
+  if (!(mode in MODES) || (mode === "forgot" && !sendsMail)) mode = "signin";
   for (const form of document.querySelectorAll("form[data-mode]")) {
     form.hidden = form.dataset.mode !== mode;
   }
   for (const line of document.querySelectorAll("[data-show]")) {
-    line.hidden = !line.dataset.show.split(" ").includes(mode);
+    line.hidden =
+      !line.dataset.show.split(" ").includes(mode) || ("mail" in line.dataset && !sendsMail);
   }
   $("#auth-title").textContent = MODES[mode].title;
-  $("#auth-lead").textContent = MODES[mode].lead;
+  $("#auth-lead").textContent = mode === "signin" && verifying() ? VERIFY_LEAD : MODES[mode].lead;
+  $("#reset-lead").textContent = sendsMail ? "Have a code?" : "Forgot your password?";
   document.title = `${MODES[mode].title} · job-pipeline`;
   showError("");
   const first = $(`#form-${mode} input`);
@@ -64,9 +72,14 @@ function values(form) {
   return Object.fromEntries([...form.elements].filter((e) => e.name).map((e) => [e.name, e.value]));
 }
 
-// Where to go once signed in: the app, carrying an AI provider's sign-in that came back here
+// A mailed verification link's fragment ("#verify=CODE"), or "".
+let verifyLink = "";
+const verifying = () => verifyLink !== "";
+
+// Where to go once signed in: the Account page for a verification link, else the app, carrying an AI provider's sign-in that came back here
 // (its redirect arrives without the SameSite=Strict session cookie) for the app to finish.
 function appAddress() {
+  if (verifying()) return `/account${verifyLink}`;
   return new URLSearchParams(location.search).has("ai_connect") ? `/${location.search}` : "/";
 }
 
@@ -106,6 +119,20 @@ function wire() {
       return post("/api/auth/reset", { email: v.email, code: v.code, password: v.password });
     });
   });
+  $("#form-forgot").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const button = e.target.querySelector("button[type=submit]");
+    showError("");
+    $("#forgot-done").hidden = true;
+    button.disabled = true;
+    try {
+      await post("/api/auth/forgot", { email: values(e.target).email });
+      $("#forgot-done").hidden = false;
+    } catch (err) {
+      showError(err.message);
+    }
+    button.disabled = false;
+  });
   for (const link of document.querySelectorAll("[data-go]")) {
     link.addEventListener("click", (e) => {
       e.preventDefault();
@@ -116,6 +143,7 @@ function wire() {
 }
 
 async function start() {
+  if (location.hash.startsWith("#verify=")) verifyLink = location.hash;
   if (appAddress() !== "/") {
     // This page's own requests carry the session cookie: still signed in, go straight on.
     try {
@@ -128,6 +156,11 @@ async function start() {
     }
   }
   wire();
+  try {
+    sendsMail = (await (await fetch("/api/auth/options")).json()).mail === true;
+  } catch {
+    // unreachable: the page works as it does without email
+  }
   const { mode, code } = fromAddress();
   if (code) $(`#form-${mode} input[name=code]`).value = code;
   show(mode);
