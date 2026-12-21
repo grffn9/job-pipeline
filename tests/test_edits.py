@@ -32,8 +32,14 @@ def test_a_date_is_stored_as_iso_and_blank_clears_it():
 def test_a_link_must_be_a_web_address_or_blank():
     assert read("url", " https://boards.example.com/jobs/1 ") == "https://boards.example.com/jobs/1"
     assert read("url", "") == ""
-    for bad in ("javascript:alert(1)", "boards.example.com", "https://a b"):
-        with pytest.raises(EditError):
+    for bad in (
+        "javascript:alert(1)",
+        "boards.example.com",
+        "https://a b",
+        "http:///x",
+        "https://[bad",
+    ):
+        with pytest.raises(EditError, match="Not a web link for url"):
             read("url", bad)
 
 

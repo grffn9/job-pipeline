@@ -85,7 +85,7 @@ from .db import (
 )
 from .interview_prep import NO_AI as INTERVIEW_NO_AI
 from .interview_prep import NoAIConfigured
-from .llm import AISetupRequired, AIUnreachable, LLMError
+from .llm import PROVIDER_KEY_VARS, AISetupRequired, AIUnreachable, LLMError
 from .models import STATUSES, Job
 from .prefs import Prefs, PrefsError, workplace_key
 from .previews import Previews
@@ -627,10 +627,12 @@ def ai_provider(
     cred: accounts.Credential,
     *,
     active: bool = False,
+    cap: dict | None = None,
 ) -> dict:
     """One provider an account may connect, for the page: how ("oauth" a redirect, "device" a
     code typed at the provider, "terminal" its CLI's own sign-in, "key" a pasted key), where to
-    get a key, what it opens here, and whether it is connected. Never its key."""
+    get a key, what it opens here, whether it is connected, and the monthly cap on it (None: a
+    plan, which has no per-call price). Never its key."""
     methods = [provider.signin] if provider.signin and cred.can_sign_in(provider.id) else []
     unavailable = ""
     if provider.signin == "terminal" and cred.claude is not None:
@@ -649,6 +651,7 @@ def ai_provider(
         "packets": provider.agent,  # signs in the agent that builds packets
         "web": provider.web,  # searches the web: company suggestions and site scans
         "note": provider.note,
+        "cap": cap,
     }
 
 
@@ -1692,10 +1695,14 @@ TOKEN_HEADER = "X-Job-Pipeline-Token"
 MAX_BODY = 256_000  # a JSON request; an upload has its own limit, survey.UPLOAD_LIMIT
 DRAIN_LIMIT = survey.UPLOAD_LIMIT  # the most of a refused body read before closing (_drain)
 DRAIN_TIMEOUT = 5.0  # seconds _drain waits for each read of a body that stops coming
-UPLOAD_PATH = "/api/onboarding/files/"  # + the upload step's id
+UPLOAD_PATH = (
+    "/api/onboarding/files/"  # + the upload step's id: POST saves its file, GET downloads it
+)
 ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
 # GET: the cover letter style drafted for a skipped letter; + "/remove" (POST): discard it
 LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
+# GET: the other ways each job title is written; + "/add", "/remove" or "/draft" (POST): edit them
+VARIANTS_PATH = "/api/onboarding/variants"
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 # The apply switches the page may turn on or off for one run (/api/apply), by request key.
@@ -1706,6 +1713,8 @@ REVIEW_ZIP = "packet.zip"
 REVIEW_PDF_ZIP = "packet-with-pdfs.zip"  # its pieces and each .docx's PDF
 # + job id + "/" + RENDER + piece: render that .docx's PDF (cached); + "/" + piece + ".pdf": it
 RENDER = "pdf/"
+# + job id + "/" + IMAGE + piece + "/" + name: an image of that .docx, for its drawn page
+IMAGE = "image/"
 NO_PDF = "This server can't make PDFs, so the review shows each document's text"
 PDF_FAILED = "Couldn't make the PDF"
 MAX_REQUEST = 2000  # characters of what the person asks a revision to change
@@ -1843,8 +1852,9 @@ class Workspace:
     backups: Path | None = None
     # The AI its survey drafts use on its own key, or None for the server's.
     own_ai: Callable[[], object | None] = lambda: None
-    # The model list's monthly cap (USD) its own key keeps until it sets one; None: no cap.
-    own_cap_default: float | None = None
+    # The model list's monthly cap (USD) each provider's own key keeps until the account sets
+    # one, by provider id; one left out has no cap.
+    own_cap_defaults: Mapping[str, float] = field(default_factory=dict)
     # The flags every revision the review starts gets after its id, piece and request; None:
     # apply_args.
     revise_args: list[str] | None = None
@@ -2416,13 +2426,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._companies())
         elif path == "/api/onboarding":
             # with what a finished survey's sync would keep, so a reload still shows it
-            self._json(self._ws().sync_profile(self._onboarding().view(), dry_run=True))
+            view = self._ws().sync_profile(self._onboarding().view(), dry_run=True)
+            self._json(view | self._variants(self._onboarding()))
+        elif path == VARIANTS_PATH:
+            self._json(self._variants(self._onboarding()))
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/commute":
             self._json(self._commute(self._onboarding()))
         elif path == "/api/onboarding/pull":
             self._json(self._ws().pull.snapshot())
+        elif path.startswith(UPLOAD_PATH):
+            self._uploaded(path.removeprefix(UPLOAD_PATH))
         elif path == LETTER_DRAFT_PATH:
             self._letter_draft()
         elif path == "/api/ai-key":
@@ -2605,7 +2620,10 @@ class Handler(BaseHTTPRequestHandler):
                         if c.get("custom") and not c.get("type")
                     ]
                 )
-            self._json(self._ws().sync_profile(view))
+            view = self._ws().sync_profile(view)
+            self._json(view | self._variants(self._onboarding()) if step_id == "titles" else view)
+        elif path in (f"{VARIANTS_PATH}/add", f"{VARIANTS_PATH}/remove", f"{VARIANTS_PATH}/draft"):
+            self._json(self._edit_variants(path.removeprefix(f"{VARIANTS_PATH}/"), body))
         elif path == "/api/onboarding/skip":
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
         elif path == "/api/onboarding/use-answers":
@@ -2863,7 +2881,18 @@ class Handler(BaseHTTPRequestHandler):
         profile = cred.profile()
         if profile and not error:
             error = profile["error"]
-        cap = cred.cap()  # None: the model list's; math.inf: none, which JSON can't hold
+        every, caps = cred.cap(), cred.caps()
+
+        def cap_of(p: str) -> dict | None:
+            if p not in PROVIDER_KEY_VARS:
+                return None
+            cap = caps.get(p, every)  # None: the model list's; math.inf: none, not for JSON
+            return {
+                "monthly_usd": None if cap is None or cap == math.inf else cap,
+                "own": cap is not None,
+                "default": ws.own_cap_defaults.get(p),
+            }
+
         return {
             "available": True,
             "saved": cred.saved(),
@@ -2873,18 +2902,13 @@ class Handler(BaseHTTPRequestHandler):
             "active_provider": active,
             "preferred_provider": preferred,
             "providers": [
-                ai_provider(p, p.id in connected, cred, active=(p.id == active))
+                ai_provider(p, p.id in connected, cred, active=(p.id == active), cap=cap_of(p.id))
                 for p in cred.known.values()
                 # the owner's plans only once their profile gives them: nobody connects them here
                 if p.id in accounts.PROVIDERS or p.id in connected
             ],
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),
-            "cap": {
-                "monthly_usd": None if cap is None or cap == math.inf else cap,
-                "own": cap is not None,
-                "default": ws.own_cap_default,
-            },
         }
 
     def _credential(self) -> accounts.Credential:
@@ -2941,14 +2965,18 @@ class Handler(BaseHTTPRequestHandler):
         return self._ai_key() | {"switched": switched}
 
     def _set_ai_cap(self, body) -> dict:
-        """The monthly cap on the account's own key: {"monthly_usd": amount, or null for none}."""
+        """The monthly cap on the account's own keys: {"monthly_usd": amount, or null for none,
+        "provider": whose key}; with no provider, every one's."""
         cred = self._credential()
         if not isinstance(body, dict) or "monthly_usd" not in body:
             raise _Refused(
                 HTTPStatus.BAD_REQUEST, 'send {"monthly_usd": an amount in USD, or null for no cap}'
             )
+        provider_id = body.get("provider")
+        if provider_id is not None and not isinstance(provider_id, str):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send "provider" as whose key the cap is on')
         try:
-            cred.set_cap(body["monthly_usd"])
+            cred.set_cap(body["monthly_usd"], provider_id)
         except accounts.CredentialError as e:
             raise _Refused(HTTPStatus.BAD_REQUEST, redact.paths(str(e))) from None
         return self._ai_key()
@@ -3241,7 +3269,8 @@ class Handler(BaseHTTPRequestHandler):
         def work() -> None:
             try:
                 found = draft(missing, ws.own_ai())
-                store.save_title_variants({t: list(found.get(t) or []) for t in missing})
+                new = {t: list(found.get(t) or []) for t in missing}
+                store.save_title_variants(new, new_only=True)
             except Exception:  # noqa: BLE001 - the titles still match by their own words
                 logging.getLogger(__name__).exception("couldn't draft job title variants")
             finally:
@@ -3296,6 +3325,51 @@ class Handler(BaseHTTPRequestHandler):
                 self.app._drafting.discard(key)
 
         self.app.background(work)
+
+    def _variants(self, store: survey.Onboarding) -> dict:
+        """The other ways each job title is written, and whether an AI is drafting some now."""
+        with self.app._drafting_lock:
+            drafting = (str(store.folder), "title variants") in self.app._drafting
+        return {"title_variants": store.title_variants(), "variants_drafting": drafting}
+
+    def _edit_variants(self, action: str, body) -> dict:
+        """POST VARIANTS_PATH/add or /remove {"title", "variant"}: change one of the signed-in
+        account's job titles' variants; /draft {"title"}: ask the AI for that title's list
+        again, replacing it. The variants after it."""
+        if not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": job title, ...}')
+        store = self._onboarding()
+        if action == "add":
+            store.add_title_variant(body.get("title"), body.get("variant"))
+        elif action == "remove":
+            store.remove_title_variant(body.get("title"), body.get("variant"))
+        else:
+            self._redraft_variants(store, body.get("title"))
+        return self._variants(store)
+
+    def _redraft_variants(self, store: survey.Onboarding, title: object) -> None:
+        title = survey.answered_title(store.answers(), title)
+        self._need_ai("Drafting other ways to write a job title")
+        if self.app.draft_variants is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "this server can't draft them")
+        key = (str(store.folder), "title variants")
+        with self.app._drafting_lock:
+            if key in self.app._drafting:
+                raise _Refused(HTTPStatus.CONFLICT, "the AI is drafting already: try again soon")
+            self.app._drafting.add(key)
+        try:
+            found = self.app.draft_variants([title], self._ws().own_ai())
+            store.save_title_variants({title: list(found.get(title) or [])})
+        except LLMError as e:
+            logging.getLogger(__name__).exception("couldn't redraft job title variants")
+            # Not 502: Cloudflare swaps an origin's 502 for its own page, hiding the reason.
+            raise _Refused(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                f"couldn't draft other ways to write it: {redact.paths(str(e))}",
+            ) from None
+        finally:
+            with self.app._drafting_lock:
+                self.app._drafting.discard(key)
 
     def _classify_typed_in(self, names: list[str]) -> None:
         """Give the companies the person typed in (the ones in names that are still custom
@@ -3598,18 +3672,30 @@ class Handler(BaseHTTPRequestHandler):
     def _apply(self, body) -> dict:
         """Queue `job-pipeline apply <ids>`: one run, built in the order given. New jobs are
         built; with "rebuild": true, ready ones are built again (--rebuild, the old packet
-        moving to old-N/). "optional_letters" and "essays" (true or false) turn those switches
-        on or off for this run, else it gets the server's own; no other option is taken."""
+        moving to old-N/); with "essays_only": true, only a ready packet's essays are drafted
+        again (--essays-only, keeping its resume and letter). "optional_letters" and "essays"
+        (true or false) turn those switches on or off for this run, else it gets the server's
+        own; no other option is taken."""
         ids = body.get("ids") if isinstance(body, dict) else None
         if not isinstance(ids, list) or not ids or not all(_is_id(i) for i in ids):
             raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"ids": [job ids]}')
-        unknown = set(body) - {"ids", "rebuild", *APPLY_SWITCHES}
+        modes = ("rebuild", "essays_only")
+        unknown = set(body) - {"ids", *modes, *APPLY_SWITCHES}
         if unknown or not all(isinstance(body[k], bool) for k in set(body) - {"ids"}):
-            known = ", ".join(f'"{k}"' for k in ("rebuild", *APPLY_SWITCHES))
+            known = ", ".join(f'"{k}"' for k in (*modes, *APPLY_SWITCHES))
             raise _Refused(HTTPStatus.BAD_REQUEST, f"apply takes only {known}, each true or false")
-        rebuild = body.get("rebuild", False)
-        need = "ready" if rebuild else "new"
-        only = "only ready packets are rebuilt" if rebuild else "only new jobs are built"
+        rebuild, essays_only = (body.get(k, False) for k in modes)
+        if rebuild and essays_only:
+            raise _Refused(
+                HTTPStatus.BAD_REQUEST,
+                "essays_only keeps the resume and letter, rebuild writes them again: send one",
+            )
+        need = "ready" if rebuild or essays_only else "new"
+        only = "only new jobs are built"
+        if rebuild:
+            only = "only ready packets are rebuilt"
+        elif essays_only:
+            only = "only a ready packet's essays are redrafted"
         ids = list(dict.fromkeys(ids))
         ws = self._ws()
         self._need_agent("Building an application packet", setup_required=True)
@@ -3627,7 +3713,8 @@ class Handler(BaseHTTPRequestHandler):
         for key, flag in APPLY_SWITCHES.items():
             if key in body:
                 flags = [f for f in flags if f != flag] + ([flag] if body[key] else [])
-        args = ["apply", *map(str, ids), *(["--rebuild"] if rebuild else []), *flags]
+        mode = ["--rebuild"] if rebuild else ["--essays-only"] if essays_only else []
+        args = ["apply", *map(str, ids), *mode, *flags]
         try:
             return ws.runs.submit(ids, args)
         except Conflict as e:
@@ -3664,14 +3751,19 @@ class Handler(BaseHTTPRequestHandler):
         PDF name, whether this server makes PDFs, the checks notes.md lists, its files);
         REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one zip, to submit (REVIEW_PDF_ZIP: with
         each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF;
-        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download."""
+        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download;
+        REVIEW_PATH<job id>/IMAGE<piece>/<name>: an image in that piece (_review_image)."""
         job_id, _, what = rest.partition("/")
         piece_pdf = what.removeprefix(RENDER) if what.startswith(RENDER) else ""
         piece_pdf = piece_pdf or (what.removesuffix(".pdf") if what.endswith(".pdf") else "")
         known = what in ("", REVIEW_ZIP, REVIEW_PDF_ZIP) or piece_pdf in PIECE_LABELS
+        known = known or what.startswith(IMAGE)
         if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
         row, folder = self._packet(int(job_id))
+        if what.startswith(IMAGE):
+            self._review_image(folder, what.removeprefix(IMAGE))
+            return
         renamed = self._rename_documents(row) if what == "" else ""
         previews = self._ws().previews
         can_pdf = previews is not None and previews.available()
@@ -3724,6 +3816,20 @@ class Handler(BaseHTTPRequestHandler):
                 "files": packet_files(folder),
             }
         )
+
+    def _review_image(self, folder: Path, rest: str) -> None:
+        """Send <piece>/<name>: the image of that name in the word/media/ of one of folder's
+        documents (docx_page.image). The document is untrusted: the name is looked up only
+        inside it, and the type sent is the image's own, never one that could run."""
+        piece, _, name = rest.partition("/")
+        file = apply.piece_file(folder, piece) if piece in PIECE_LABELS else ""
+        if not file.endswith(".docx") or file not in packet_files(folder):
+            raise _Refused(HTTPStatus.NOT_FOUND, "this packet has no such document")
+        try:
+            data, kind = docx_page.image(folder / file, unquote(name))
+        except ValueError as e:
+            raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+        self._send(data, kind)
 
     def _need_approved(self, folder: Path) -> None:
         """Refuse (403) a packet's archive until the person has approved the packet as it is
@@ -3891,7 +3997,7 @@ class Handler(BaseHTTPRequestHandler):
                 check["message"] = NO_FORM_READER
         if check["rule"] and not row.get("ai_rule"):
             try:
-                with ws.open_db() as db:
+                with self._write_db() as db:
                     db.set_ai_rule(job_id, check["rule"])
             except DBError as e:
                 logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
@@ -4003,6 +4109,17 @@ class Handler(BaseHTTPRequestHandler):
         data = (folder / name).read_bytes()
         kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
         self._send(data, kind, disposition=f"attachment; filename*=UTF-8''{quote(name)}")
+
+    def _uploaded(self, step_id: str) -> None:
+        """GET UPLOAD_PATH + step: the file the signed-in account uploaded for that step, from
+        its own survey folder, as an attachment under the name it was uploaded as."""
+        found = self._onboarding().uploaded(step_id)
+        if found is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, "you haven't uploaded a file for that")
+        path, name = found
+        kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as body:
+            self._send_file(body, kind, f"attachment; filename*=UTF-8''{quote(name, safe='')}")
 
     def _letter_draft(self) -> None:
         """GET LETTER_DRAFT_PATH: the cover letter style drafted for the signed-in account's

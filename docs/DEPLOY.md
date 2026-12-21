@@ -246,9 +246,12 @@ Antigravity plans through their CLIs, the portal gives your profile alone one mo
 then ChatGPT, then Antigravity). Set `AI_PLANS_URL` only if it isn't at the default,
 `http://ai-plans:8092/v1`.
 
-It takes only the tasks that need no web search and no tools: classifying, enriching and rating
-jobs, reading a pasted posting and drafting titles. Company suggestions, site scans and other web
-tasks, and the Apply agent, still need a provider that can do them. It is never the server's own
+The plans run there with no web search and no tools. They classify, enrich and rate jobs, read
+pasted postings and draft titles. When no connected provider can search the web, they also suggest
+companies, draft commute tiers and propose companies' job boards from what the models already know,
+so those can be out of date: check the lists, and a proposed board is saved only once it answers
+with postings. Scanning a careers site the AI has to read, rating a company's culture from its own
+pages, and the Apply agent still need a provider that can do them. It is never the server's own
 AI: nobody else's account uses it, the single-user CLI doesn't either, and like any profile key it
 stays in memory and out of every CLI the app starts.
 

@@ -12,6 +12,9 @@
   const COMMUTE_POLL = 3000;
   const WEB_URL = /^https?:\/\/[^\s/?#]+\.[^\s/?#]+([/?#]\S*)?$/i; // as onboarding.py checks it
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
+  const VARIANTS_PATH = "/api/onboarding/variants"; // GET them; POST .../add, /remove or /draft
+  const VARIANTS_POLL = 3000;
+  const UPLOAD_PATH = "/api/onboarding/files/"; // + the upload step's id: POST its file, GET it back
   const LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"; // GET it; POST .../remove discards it
   const LETTER_DRAFT_NAME = "cover_letter.docx"; // onboarding.LETTER_DRAFT
   const DRAFTED = "Skipped: every letter follows the style drafted for you";
@@ -40,6 +43,13 @@
     commute: null, // the commute tiers around the saved home: {state, home, sizes, error}
     commuteBox: null,
     commuteTimer: null,
+    variants: {}, // the other ways each job title is written: {title: [variant]}
+    variantsDrafting: false, // the AI is drafting some in the background
+    variantsBusy: "", // the title whose list the AI is drafting again
+    variantsAdding: "", // the title a variant is being typed for
+    variantsError: null, // {title, message}: why the last change to a title's list failed
+    variantsBox: null,
+    variantsTimer: null,
     draftError: "", // why discarding the drafted cover letter style failed
   };
 
@@ -66,7 +76,13 @@
       next: "next" in view ? view.next : survey.next,
       letterDrafted: !!view.letter_drafted,
     });
+    applyVariants(view);
     if (view.complete && window.lockTabs) window.lockTabs(false); // set up: Jobs opens
+  }
+
+  function applyVariants(view) {
+    survey.variants = view.title_variants || survey.variants;
+    if ("variants_drafting" in view) survey.variantsDrafting = view.variants_drafting;
   }
 
   // Send a file's bytes to path (an upload step's, or an experience's attachments); its answer.
@@ -671,7 +687,7 @@
       draw();
       refreshNext();
       try {
-        applyView(await uploadFile(`/api/onboarding/files/${encodeURIComponent(step.id)}`, file));
+        applyView(await uploadFile(`${UPLOAD_PATH}${encodeURIComponent(step.id)}`, file));
       } catch (e) {
         showStepError(`Couldn't upload ${file.name}: ${e.message}`);
       }
@@ -1469,6 +1485,137 @@
   const optionLabel = (step, x) => (step.options.find((o) => o.value === x) || { label: x }).label;
   const selectedCompanies = () => (survey.answers.companies || []).filter((c) => c.selected);
 
+  // --- the other ways each job title is written, which scans match too ---
+
+  function variantsPanel() {
+    survey.variantsBox = el("div", { class: "variants" });
+    drawVariants();
+    pollVariants();
+    return survey.variantsBox;
+  }
+
+  // title's list, or undefined for a title nothing was drafted or added for (any case, as the
+  // scan reads them).
+  function variantsOf(title) {
+    const key = Object.keys(survey.variants).find((t) => same(t, title));
+    return key !== undefined && Array.isArray(survey.variants[key]) ? survey.variants[key] : undefined;
+  }
+
+  function drawVariants() {
+    if (!survey.variantsBox) return;
+    fill(
+      survey.variantsBox,
+      el("p", { class: "muted", text: "Scans also match these other ways to write each title:" }),
+      ...(survey.answers.titles || []).map(variantsRow),
+    );
+  }
+
+  function variantsRow(title) {
+    const listed = variantsOf(title);
+    const drafting = survey.variantsBusy === title || (survey.variantsDrafting && !listed);
+    const error = survey.variantsError;
+    const link = (text, label, onclick, extra = {}) =>
+      el("button", { type: "button", class: "link", text, "aria-label": label, onclick, disabled: !!survey.variantsBusy, ...extra });
+    return el(
+      "div",
+      { class: "variants-row" },
+      el("strong", { text: title }),
+      (listed || []).map((v) =>
+        el("span", { class: "variant" }, el("span", { text: v }), link("×", `Remove ${v} from ${title}`, () => changeVariants("remove", title, v))),
+      ),
+      drafting
+        ? el("span", { class: "muted", role: "status", text: "Drafting…" })
+        : listed && listed.length
+          ? null
+          : quiet(listed ? "None" : "Not drafted yet"),
+      survey.variantsAdding === title
+        ? addVariantForm(title)
+        : link("Add", `Add another way to write ${title}`, () => {
+            survey.variantsAdding = title;
+            drawVariants();
+            $("#variant-new").focus();
+          }),
+      drafting
+        ? null
+        : link(listed ? "Draft again" : "Draft", `Draft other ways to write ${title}${listed ? " again" : ""}`, () => changeVariants("draft", title), {
+            title: listed ? "Ask the AI again: its list replaces this one, what you added included" : "Ask the AI for them",
+          }),
+      error && error.title === title ? el("span", { class: "survey-warn", role: "alert", text: error.message }) : null,
+    );
+  }
+
+  function addVariantForm(title) {
+    const input = el("input", { id: "variant-new", type: "text", maxlength: "100", "aria-label": `Another way to write ${title}` });
+    const add = () => {
+      if (input.value.trim()) changeVariants("add", title, input.value);
+    };
+    return el(
+      "form",
+      {
+        class: "variant-add",
+        onsubmit: (e) => {
+          e.preventDefault();
+          add();
+        },
+      },
+      input,
+      el("button", { type: "submit", text: "Save", "aria-label": `Save another way to write ${title}` }),
+      el("button", {
+        type: "button",
+        class: "link",
+        text: "Cancel",
+        "aria-label": `Cancel adding to ${title}`,
+        onclick: () => {
+          survey.variantsAdding = "";
+          survey.variantsError = null;
+          drawVariants();
+        },
+      }),
+    );
+  }
+
+  // Add or remove one of title's variants, or have the AI draft its list again. A refused add
+  // keeps what was typed.
+  async function changeVariants(action, title, variant) {
+    if (survey.variantsBusy) return;
+    survey.variantsError = null;
+    if (action === "draft") {
+      survey.variantsBusy = title;
+      drawVariants();
+    }
+    let typed = "";
+    try {
+      applyVariants(await api(`${VARIANTS_PATH}/${action}`, action === "draft" ? { title } : { title, variant }));
+      if (action === "add") survey.variantsAdding = "";
+    } catch (e) {
+      survey.variantsError = { title, message: `Couldn't change this list: ${e.message}` };
+      if (action === "add") typed = variant;
+    }
+    survey.variantsBusy = "";
+    drawVariants();
+    const input = $("#variant-new");
+    if (typed && input) {
+      input.value = typed;
+      input.focus();
+    }
+  }
+
+  // While the AI drafts in the background (after the titles are saved), look again until it's done.
+  function pollVariants() {
+    clearTimeout(survey.variantsTimer);
+    if (!survey.variantsDrafting) return;
+    survey.variantsTimer = setTimeout(async () => {
+      if (!survey.variantsBox || !survey.variantsBox.isConnected) return; // left the page
+      try {
+        applyVariants(await api(VARIANTS_PATH));
+      } catch {
+        // the server may be restarting; try again next time
+      }
+      if (!survey.variantsAdding) drawVariants(); // never under someone typing
+      pollVariants();
+    }, VARIANTS_POLL);
+  }
+
   // The cover letter style an earlier build drafted for a skipped letter, which every letter
   // follows: a download of it, and a button that discards it so letters use the standard style.
   function letterDraftView() {
@@ -1527,6 +1674,12 @@
             { class: "summary-file" },
             el("span", { class: "summary-file-name", text: v.name }),
             el("span", { class: "muted", text: bytes(v.size) }),
+            el("a", {
+              href: `${UPLOAD_PATH}${encodeURIComponent(step.id)}`,
+              download: v.name,
+              "aria-label": `Download ${v.name}`,
+              text: "Download",
+            }),
           );
         }
         return keepsDraft(step) ? letterDraftView() : quiet("Skipped: we'll use a standard style");
@@ -1681,7 +1834,7 @@
       "div",
       { class: answered(step) ? "" : "missing" },
       el("dt", { text: step.label }),
-      el("dd", {}, answerView(step)),
+      el("dd", {}, answerView(step), step.id === "titles" && answered(step) ? variantsPanel() : null),
       el("button", {
         type: "button",
         class: "link",
@@ -1888,6 +2041,8 @@
     clearTimeout(survey.commuteTimer); // a running pull's poll carries on: it feeds the Jobs tab
     survey.pullBox = null;
     survey.commuteBox = null;
+    clearTimeout(survey.variantsTimer);
+    survey.variantsBox = null;
     $("#survey-stage").replaceChildren(atProfile ? profileCard() : questionCard(survey.steps[survey.index]));
     refreshNext();
     const target = (focus && $(focus)) || $("#survey-q");
