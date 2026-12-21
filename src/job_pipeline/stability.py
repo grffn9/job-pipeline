@@ -4,7 +4,9 @@ A contract, temporary, fixed-term or seasonal role counts against it. A permanen
 tenure-track role, a civil service post, or an employer whose name marks it as public (a
 university, a city or state department, a national laboratory) counts for it. A temporary role
 counts as temporary even at a public employer. Most postings say neither, so NO_SIGNAL ranks in
-the middle, not last (see rank.sort_key).
+the middle, not last (see rank.sort_key). For those postings a scan asks the AI about the employer
+(llm.company_stability_answer); its judgement is kept with when it was made (company_book's
+companies.json) and asked again only once it is COMPANY_KEEP_DAYS old.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ import re
 STABLE = 1
 NO_SIGNAL = 0
 TEMPORARY = -1
+# The AI's judgement of an employer is reused this long before it is asked again.
+COMPANY_KEEP_DAYS = 30
 _LABELS = {STABLE: "Stable", TEMPORARY: "Temporary"}
 
 _TEMP_WORD = r"(?:contract|temporary|temp|fixed[- ]term|limited[- ]term|term[- ]limited|seasonal)"

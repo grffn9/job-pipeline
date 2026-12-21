@@ -97,8 +97,10 @@ kept.
   task of `--llm auto`, once per company per scan) judges the employer from what is widely
   known about it: stable for a large or long-established company or a public employer with no
   recent large layoffs, temporary-like (`-1`) for an early-stage startup, recent layoffs or
-  financial trouble. A posting's own signal always wins. Postings with no signal either way
-  (and every such posting with `--llm none`) rank in the middle, not last.
+  financial trouble. That judgement is kept with the company, beside its culture score in
+  `companies.json`, and reused for 30 days before the AI is asked again; an unknown or failed
+  answer is asked again next scan. A posting's own signal always wins. Postings with no signal
+  either way (and every such posting with `--llm none`) rank in the middle, not last.
 - `title`: jobs whose title fits a higher entry in `titles` first, then jobs that fit none. A
   job fits the title the AI classifier matched it to (its category, when scanned for your
   survey's titles) and the first title whose every word is in the posting's title, in any

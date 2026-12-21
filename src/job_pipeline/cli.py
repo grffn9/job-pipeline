@@ -121,9 +121,10 @@ def _survey_companies(folder: str, sources: dict[str, dict]) -> list[Company]:
 
 
 def _culture_book(args) -> CompanyBook:
-    """Where a scan keeps each company's culture score between scans: the --survey folder's
-    companies.json, as the ui's Companies tab keeps that account's companies, else the same
-    file in the runs folder, beside the AI ledger CLI scans also keep there."""
+    """Where a scan keeps each company's culture score and job security between scans: the
+    --survey folder's companies.json, as the ui's Companies tab keeps that account's
+    companies, else the same file in the runs folder, beside the AI ledger CLI scans also keep
+    there."""
     return CompanyBook(Path(args.survey) if args.survey else _runs_root())
 
 
@@ -2077,7 +2078,7 @@ def _ui_workspace(
         except llm.AISetupRequired:
             backend = None
         target = onboarding.target_for_answers(answers, store.title_variants())
-        # the account's companies.json keeps each company's culture score between scans
+        # the account's companies.json keeps each company's culture score and job security
         return scan_company(company, backend, prefs, target=target, culture_book=book)
 
     def save(matches: list) -> None:
