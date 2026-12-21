@@ -9,7 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import accounts, agent, ai_adapters, cli, link_check, llm, model_backends, pages
+from job_pipeline import (
+    accounts,
+    agent,
+    ai_adapters,
+    cli,
+    codex_agent,
+    link_check,
+    llm,
+    model_backends,
+    pages,
+)
 from job_pipeline.auth import users
 
 
@@ -72,6 +82,19 @@ def no_sandbox_probe(monkeypatch):
     """Don't run bubblewrap before a faked agent run on Linux: tests fake the programs on PATH,
     so there is none to run. test_agent.py's `linux` fixture turns the probe back on."""
     monkeypatch.setattr(agent, "LINUX", False)
+
+
+@pytest.fixture(autouse=True)
+def no_codex(monkeypatch):
+    """A server without the Codex CLI, whatever this machine has installed; `codex_here` is one
+    that can run it."""
+    monkeypatch.setattr(codex_agent, "unavailable", lambda environ=None: "it isn't installed")
+
+
+@pytest.fixture
+def codex_here(no_codex, monkeypatch):
+    """A server that can run the Codex agent (no CLI is run: tests fake what would)."""
+    monkeypatch.setattr(codex_agent, "unavailable", lambda environ=None: "")
 
 
 @pytest.fixture(autouse=True)

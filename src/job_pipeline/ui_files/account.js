@@ -166,7 +166,8 @@ function showPeople(data) {
 // --- Your AI: connect, validate, switch, and remove providers ---
 
 function providerUses(p) {
-  if (p.packets) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.packets && p.web) return "Builds application packets, searches the web, and runs every AI step.";
+  if (p.packets) return "Builds application packets and runs setup drafts and AI-checked scans, without web search.";
   if (p.web) return "Runs every AI step except building application packets.";
   return "Runs setup drafts and AI-checked scans, without web search or application packets.";
 }
@@ -234,7 +235,7 @@ function showAiKey(view) {
   if (!providers.some((p) => p.connected)) {
     status += " Connect a provider to use your own AI account.";
   } else if (view.agent === false) {
-    status += " To build application packets too, connect Claude, Anthropic, OpenRouter or GitHub Copilot.";
+    status += ` To build application packets too, connect ${view.builders || "Claude, Anthropic, OpenRouter or GitHub Copilot"}.`;
   }
   $("#ai-key-status").textContent = status;
   aiState.view = view;

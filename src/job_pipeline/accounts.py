@@ -41,7 +41,7 @@ from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from . import http, model_backends  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+from . import codex_agent, http, model_backends  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
 from .db import DBError, JobDB
 from .llm import (
     API_KEY_VARS,
@@ -285,7 +285,7 @@ class Provider:
     auth: str  # the header the key goes in: "x-api-key", "x-goog-api-key" or "bearer"
     refused: tuple[int, ...] = (401, 403)  # check statuses that mean the key is refused
     placeholder: str = ""
-    agent: bool = False  # signs in the agent that builds packets (Claude Code, or Copilot's)
+    agent: bool = False  # signs in the agent that builds packets (Claude Code, Copilot's or Codex)
     web: bool = False  # has models that search the web (company suggestions, site scans)
     # How it connects by signing in, besides a pasted key: "oauth" (a redirect, OpenRouter's
     # PKCE), "device" (a code typed at the provider, GitHub's device flow) or "terminal" (the
@@ -306,6 +306,7 @@ OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/auth/keys"
 ANTHROPIC = "anthropic"
 OPENROUTER = "openrouter"
 CLAUDE = "claude"  # a Claude Pro or Max plan, signed in to Claude Code
+OPENAI = "openai"
 COPILOT = "copilot"  # a GitHub Copilot plan, through the copilot CLI
 NEVER = re.compile(r"(?!)")
 PROVIDERS: dict[str, Provider] = {
@@ -341,11 +342,11 @@ PROVIDERS: dict[str, Provider] = {
             "with the Copilot Requests permission.",
         ),
         Provider(
-            "openai", "OpenAI", "OPENAI_API_KEY",
+            OPENAI, "OpenAI", "OPENAI_API_KEY",
             re.compile(r"sk-(?!ant-|or-)[A-Za-z0-9_-]{20,500}"),
             "https://platform.openai.com/api-keys", "https://api.openai.com/v1/models",
-            "bearer", placeholder="sk-…",
-            note="GPT models.",
+            "bearer", placeholder="sk-…", agent=True,
+            note="GPT models, billed per token.",
         ),
         Provider(
             "gemini", "Google Gemini", "GEMINI_API_KEY",
@@ -406,7 +407,7 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 GITHUB_APP_VARS = ("GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET")
 REFRESH_EARLY = 300  # seconds before an expiring GitHub token runs out that it is refreshed
 # The order the agent that builds packets signs in by: a plan before per-token billing.
-AGENT_ORDER = (CLAUDE, ANTHROPIC, OPENROUTER, COPILOT)
+AGENT_ORDER = (CLAUDE, ANTHROPIC, OPENROUTER, COPILOT, OPENAI)
 META = "_meta"  # beside the keys: an expiring GitHub token's refresh token and expiry
 OAUTH_TTL = 600  # seconds: OpenRouter's codes last 10 minutes
 CODE_RE = re.compile(r"[A-Za-z0-9._~-]{1,500}")
@@ -437,6 +438,19 @@ def github_app(environ: Mapping[str, str] | None = None) -> GitHubApp | None:
     env = os.environ if environ is None else environ
     client_id, secret = ((env.get(v) or "").strip() for v in GITHUB_APP_VARS)
     return GitHubApp(client_id, secret) if client_id else None
+
+
+def no_agent(provider_id: str) -> str:
+    """Why this server can't run the agent that provider signs in, or "" when it can: OpenAI's
+    is Codex, which runs only in its OS sandbox (codex_agent.unavailable)."""
+    return codex_agent.unavailable() if provider_id == OPENAI else ""
+
+
+def builders() -> str:
+    """The providers whose AI builds packets on this server, for a message: "Claude, Anthropic,
+    OpenRouter or GitHub Copilot"."""
+    names = ["Claude", *(PROVIDERS[p].label for p in AGENT_ORDER[1:] if not no_agent(p))]
+    return f"{', '.join(names[:-1])} or {names[-1]}"
 
 
 def provider(name: str) -> Provider:
@@ -787,8 +801,9 @@ class Credential:
 
     def agent_provider(self) -> str | None:
         """What the agent that builds packets signs in with (AGENT_ORDER): the preferred agent
-        provider if switched to one, else the Claude plan, the Anthropic key, OpenRouter's, or
-        the Copilot plan. None for none of those (or keys that can't be read)."""
+        provider if switched to one, else the Claude plan, the Anthropic key, OpenRouter's, the
+        Copilot plan or the OpenAI key, where this server can run its agent
+        (no_agent). None for none of those (or keys that can't be read)."""
         try:
             return self._agent_provider(self._read())
         except CredentialError:
@@ -798,9 +813,9 @@ class Credential:
         self._migrate_preferred(data)
         connected = self._connected(data)
         pref = data.get(PREFERRED)
-        if pref in connected and self.known[pref].agent:
+        if pref in connected and self.known[pref].agent and not no_agent(pref):
             return pref
-        return next((p for p in AGENT_ORDER if p in connected), None)
+        return next((p for p in AGENT_ORDER if p in connected and not no_agent(p)), None)
 
     def can_run_agent(self) -> bool:
         return self.agent_provider() is not None

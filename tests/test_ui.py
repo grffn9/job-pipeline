@@ -4683,6 +4683,24 @@ def test_an_account_on_openai_alone_drafts_but_cannot_build_packets(accounts_sit
     assert accounts_site.titles.backends == [f"{b}'s own"]
 
 
+def test_where_codex_runs_an_account_on_openai_alone_builds_packets(accounts_site, codex_here):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": OPENAI_KEY, "provider": "openai"})
+    assert providers(accounts_site, b)["openai"]["packets"] is True
+    me = as_user(accounts_site, b, "GET", "/api/auth/me")[2]
+    assert me["agent"] is True and me["builders"].endswith("GitHub Copilot or OpenAI")
+    jobs = as_user(accounts_site, b, "GET", "/api/jobs")[2]
+    body = {"ids": [jobs["jobs"][0]["id"]]}
+    assert as_user(accounts_site, b, "POST", "/api/apply", body)[0] == 202
+    # the browser agent is Claude Code, which its key can't sign in
+    assert not accounts_site.spaces[b].may_read_in_browser()
+
+
+def test_a_server_that_cant_run_codex_says_so_on_the_openai_card(accounts_site):
+    card = providers(accounts_site, "b@example.com")["openai"]
+    assert not card["packets"] and "can't build packets with it: it isn't installed" in card["note"]
+
+
 def test_the_servers_ai_account_still_builds_packets_without_its_own_keys(accounts_site):
     a = "a@example.com"
     me = as_user(accounts_site, a, "GET", "/api/auth/me")[2]

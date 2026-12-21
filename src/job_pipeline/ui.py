@@ -639,6 +639,10 @@ def ai_provider(
         unavailable = cred.claude.unavailable()
     elif provider.signin == "terminal":
         unavailable = "This server can't sign in to Claude"
+    no_agent = accounts.no_agent(provider.id) if provider.agent else ""
+    note = provider.note
+    if no_agent:
+        note += f" This server can't build packets with it: {no_agent}."
     return {
         "id": provider.id,
         "label": provider.label,
@@ -648,9 +652,9 @@ def ai_provider(
         "unavailable": unavailable,
         "key_url": provider.key_url,
         "placeholder": provider.placeholder,
-        "packets": provider.agent,  # signs in the agent that builds packets
+        "packets": provider.agent and not no_agent,  # signs in the agent that builds packets
         "web": provider.web,  # searches the web: company suggestions and site scans
-        "note": provider.note,
+        "note": note,
         "cap": cap,
     }
 
@@ -1992,9 +1996,17 @@ class Workspace:
 
     def may_run_agent(self) -> bool:
         """Whether it may build packets, which runs an agent: on its own AI only when that signs
-        one in (a Claude plan, Anthropic, OpenRouter or a Copilot plan), else on the server's."""
+        one in here (accounts.AGENT_ORDER), else on the server's."""
         if self.own_key():
             return self.credential.can_run_agent()
+        return self.ai
+
+    def may_read_in_browser(self) -> bool:
+        """Whether its AI signs in the browser agent, which is Claude Code whatever builds its
+        packets."""
+        if self.own_key():
+            signed_in = self.credential.agent_provider()
+            return signed_in in (accounts.CLAUDE, accounts.ANTHROPIC, accounts.OPENROUTER)
         return self.ai
 
     def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
@@ -2311,7 +2323,8 @@ class Handler(BaseHTTPRequestHandler):
             "user": self._user(),
             "authenticated": True,
             "ai": self._ws().may_use_ai(),
-            "agent": self._ws().may_run_agent(),  # may build packets (runs Claude)
+            "agent": self._ws().may_run_agent(),  # may build packets (runs an agent)
+            "builders": accounts.builders(),  # whose AI does, for "connect one" messages
             "provider": provider,
             "owner": self._is_owner(),
         }
@@ -2557,6 +2570,7 @@ class Handler(BaseHTTPRequestHandler):
             "statuses": list(STATUSES),
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),  # may build packets (the Apply and review buttons)
+            "builders": accounts.builders(),
             # Which apply switches a run gets unless the person picks (the Apply dialog's ticks).
             "apply_options": {k: f in ws.apply_args for k, f in APPLY_SWITCHES.items()},
             "has_data": has_account_data(rows, ws.onboarding.folder, ws.applications),
@@ -2850,8 +2864,7 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         if setup_required and not ws.may_use_ai():
             raise AISetupRequired(
-                f"{what} needs AI: connect your own (Claude, Anthropic, OpenRouter or GitHub "
-                f"Copilot) in {self._ai_place()}"
+                f"{what} needs AI: connect your own ({accounts.builders()}) in {self._ai_place()}"
             )
         self._need_ai(what)
         if not ws.may_run_agent():
@@ -2860,8 +2873,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise AIUnreachable(profile["error"])
             raise _Refused(
                 HTTPStatus.FORBIDDEN,
-                f"{what} needs Claude, Anthropic, OpenRouter or GitHub Copilot: connect one in "
-                + self._ai_place(),
+                f"{what} needs {accounts.builders()}: connect one in " + self._ai_place(),
             )
 
     # --- the account's own AI: keys saved and removed here, never sent back ---
@@ -2909,6 +2921,7 @@ class Handler(BaseHTTPRequestHandler):
             ],
             "ai": ws.may_use_ai(),
             "agent": ws.may_run_agent(),
+            "builders": accounts.builders(),
         }
 
     def _credential(self) -> accounts.Credential:
@@ -3988,7 +4001,7 @@ class Handler(BaseHTTPRequestHandler):
         if fields is None and ws.browser_forms is not None:
             fields = ws.browser_forms.fields(job_id)
             source = "browser" if fields is not None else ""
-        browser = source != "board" and ws.browser_forms is not None and ws.may_run_agent()
+        browser = source != "board" and ws.browser_forms is not None and ws.may_read_in_browser()
         check = form_check(fields, pieces, row.get("ai_rule"))
         if fields is None:
             if browser:
@@ -4016,6 +4029,12 @@ class Handler(BaseHTTPRequestHandler):
         if ws.browser_forms is None:
             raise _Refused(HTTPStatus.CONFLICT, "This server can't read forms in a browser")
         self._need_agent("Reading the form in a browser")
+        if not ws.may_read_in_browser():
+            raise _Refused(
+                HTTPStatus.FORBIDDEN,
+                "Reading the form in a browser needs Claude, Anthropic or OpenRouter: connect one "
+                "in " + self._ai_place(),
+            )
         self._packet(job_id)
         out = ws.browser_forms.path(job_id)
         args = ["read-form", str(job_id), "--out", str(out), "--headless", *ws.browser_forms.args]

@@ -3629,7 +3629,13 @@ def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
 
 @pytest.mark.parametrize(
     "signed_in, llm_flag",
-    [("copilot", "copilot"), ("claude", "claude"), ("anthropic", "claude"), ("", "claude")],
+    [
+        ("copilot", "copilot"),
+        ("claude", "claude"),
+        ("anthropic", "claude"),
+        ("", "claude"),
+        ("openai", "codex"),
+    ],
 )
 def test_a_ui_run_on_its_own_ai_builds_with_the_agent_its_own_ai_signs_in(signed_in, llm_flag):
     argv = ["apply", "1", "--llm", "claude", "--model", "opus"]

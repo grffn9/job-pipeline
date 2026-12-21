@@ -2122,11 +2122,12 @@ def _with_flag(argv: list[str], flag: str, value: str) -> list[str]:
 
 def _on_own_key(run_args: list[str], signed_in: str = "") -> list[str]:
     """A ui run's arguments on the account's own AI: its apply agent is the one that AI signs
-    in (signed_in, accounts.Credential.agent_provider): copilot on a Copilot plan, else claude
+    in (signed_in, accounts.Credential.agent_provider): copilot on a Copilot plan, codex on an
+    OpenAI key, else claude
     (the server's copilot would sign in as the server)."""
     if not run_args or run_args[0] not in ("apply", "revise") or "--llm" not in run_args:
         return run_args
-    target = "copilot" if signed_in == "copilot" else "claude"
+    target = {"copilot": "copilot", "openai": "codex"}.get(signed_in, "claude")
     spec = run_args[run_args.index("--llm") + 1]
     if agent.parse(spec).name == target:
         return run_args

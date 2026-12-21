@@ -133,6 +133,18 @@ limits back it up:
   `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows, for
   `--interactive` sessions (you approve what runs) or for Copilot.
 
+**Codex builds packets only for a ui account on its own OpenAI key**, headless, and only inside
+its OS sandbox (bubblewrap on Linux, Seatbelt on macOS). It has no list of allowed commands, so
+its sandbox, which covers its file edits as well as its commands, is stricter: they can read the
+packet, uv and the system's own programs, and nothing else on the machine; write only the packet,
+the agents' uv cache and a temp folder; and reach only PyPI. Its commands don't get the key. It
+runs with none of the server's `~/.codex`: each run has a settings folder of its own, deleted when
+it ends, with web search, MCP servers, plugins, hooks and subagents off, and settings or
+instructions found in the packet are ignored. Apply starts the sandbox once before each run and
+stops with the reason if it can't. [tests/test_codex_sandbox.py](../tests/test_codex_sandbox.py)
+checks all of this with the real CLI and a stand-in for OpenAI's API; it runs on Linux where
+`codex` is installed (CI does). The sandbox hasn't been tried on macOS.
+
 **Copilot runs without an OS sandbox, on every platform.** Its file and shell rules and the
 environment allowlist are all that confine it: no web tool, a shell limited to the same command
 names, and only its GitHub token. Copilot's shell rules match a command's first word, so its
