@@ -224,8 +224,9 @@ What it fills:
 - Your `location` in Lever's and Ashby's location fields and in questions about where you live
   now ("Where are you currently located?", "What is the address from which you plan on
   working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
-  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
-  the field (and says so) when none does. Questions about where you'd like to work are left.
+  location autocomplete it picks the first suggestion that starts with what it typed, with a US
+  state's two letters also read as its name ("Burlington, VT" takes "Burlington, Vermont, United
+  States"), and leaves the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
   states. One that asks "authorized to work without the need for sponsorship?" is answered yes
@@ -281,6 +282,8 @@ How it works:
    profile the fill uses (`JOB_PIPELINE_BROWSER`, and `browser-profile/` or
    `JOB_PIPELINE_BROWSER_PROFILE`, an account's own with `--account`), so a board you signed in
    to there stays signed in for the read too.
+   When the review's **Read it in a browser** read the same form in the last day, the build uses
+   that read and starts no second browser run; notes.md says when it was read.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, current location and
@@ -290,6 +293,14 @@ How it works:
    letter where asked), and enters drafted essay answers.
 4. **Hands over for submission**: The agent never submits the application. The visible browser
    remains open for you to verify the answers, complete any remaining fields, and submit.
+
+**Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
+first, then have the agent fill each form in turn, each in its own tab of one browser that stays
+open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule
+on applicants using AI is reported, and the others still run. It exits 0 only when every job's form
+was filled cleanly. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser
+on the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
+127.0.0.1, open only while that browser is. Forms the builds couldn't read are read before it opens.
 
 **Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
 or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,

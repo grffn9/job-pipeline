@@ -70,6 +70,11 @@ class Reply(str):
         return reply
 
 
+class Recalled(str):
+    """A web task's answer from a backend that couldn't search the web: what the model already
+    knew (router.BackendSpec.recall), for callers that must not take it as looked up."""
+
+
 def _billed(value) -> float | None:
     """A reply's reported cost in USD, or None when it isn't a usable amount."""
     if isinstance(value, bool) or not isinstance(value, int | float):
@@ -366,7 +371,7 @@ def _post(url: str, body: dict, headers: dict, what: str, timeout: float = TIMEO
 def run_openai(spec, prompt: str, web: bool) -> str:
     """Chat completions on OpenAI or any host that speaks its API, with the backend's extra
     body (OpenRouter's provider settings). Web search only on a backend marked web, through
-    OpenRouter's web plugin."""
+    OpenRouter's web plugin unless its model searches by itself."""
     if web and not spec.web:
         raise LLMError(f"{spec.model} has no web search here")
     key = api_key(spec.api_key_env, spec.key)
@@ -374,7 +379,7 @@ def run_openai(spec, prompt: str, web: bool) -> str:
         return _mb_run(spec, prompt, web=web, key=key, searches=1 if web else 0)
     body: dict = {**spec.extra_body, "model": spec.model,
                   "messages": [{"role": "user", "content": prompt}]}  # fmt: skip
-    if web:
+    if web and spec.web_tool != model_backends.BUILTIN_SEARCH:
         body["plugins"] = [{"id": "web"}]
     if spec.effort:
         body["reasoning_effort"] = spec.effort

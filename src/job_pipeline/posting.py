@@ -35,7 +35,12 @@ class Posting:
 
 class Listings:
     """Board listings already read, so a batch of links downloads each board once. A board
-    that failed stays empty for the batch instead of being retried for every link."""
+    that failed stays empty for the batch instead of being retried for every link.
+
+    It is for boards with neither read_one nor describe, whose postings can only be read from
+    their listing. Today that is Amazon (sources/amazon.py): a batch of its links (`add --file`)
+    and a check of its saved jobs' links (link_check.check_saved) share one search. Every other
+    board is asked for one posting at a time and never gets here."""
 
     def __init__(self) -> None:
         self._read: dict[tuple, dict[str, Job]] = {}

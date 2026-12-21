@@ -236,6 +236,7 @@ def adding(tmp_path, monkeypatch):
     (tmp_path / "resume").mkdir()
     monkeypatch.setenv("JOB_PIPELINE_RESUME_DIR", str(tmp_path / "resume"))
     monkeypatch.setenv("JOB_PIPELINE_APPLICATIONS", str(tmp_path / "apps"))
+    monkeypatch.setenv("JOB_PIPELINE_RUNS", str(tmp_path / "runs"))
     (tmp_path / "sources.yaml").write_text("{}\n", encoding="utf-8")
     ns = SimpleNamespace(
         tmp=tmp_path,
@@ -322,6 +323,45 @@ def test_add_saves_the_job_when_rating_its_mission_fails(adding):
     assert run_add(adding, *with_causes(adding)) == 0
     row = only_row(adding)
     assert (row["company"], row["mission"]) == ("Acme", 0)
+
+
+class CultureAI(FakeLLM):
+    """Drafts a posting (the canned reply) and scores its company's own pages with company, or
+    fails that task when company is None, keeping each of its prompts."""
+
+    def __init__(self, reply, company):
+        super().__init__(reply)
+        self.company, self.culture_prompts = company, []
+
+    def run(self, prompt, web=False, task=None):
+        if task != "company_culture":
+            return super().run(prompt, web, task)
+        assert web
+        self.culture_prompts.append(prompt)
+        if self.company is None:
+            raise llm.LLMError("quota")
+        return json.dumps({"culture": self.company})
+
+
+@pytest.mark.parametrize(
+    "own, company, saved, asked", [(0, 3, 3, 1), (1, 3, 1, 0), (0, None, 0, 1)]
+)
+def test_an_added_job_with_no_culture_signal_takes_its_companys(adding, own, company, saved, asked):
+    adding.ai = CultureAI({"company": "Acme", "title": "ML Engineer", "culture": own}, company)
+    adding.answers = [LINK, "Acme Robotics", "", "", "", "n"]
+    assert run_add(adding) == 0
+    assert only_row(adding)["culture"] == saved  # the posting's own score wins
+    assert len(adding.ai.culture_prompts) == asked
+    for prompt in adding.ai.culture_prompts:  # the corrected name, and never the posting
+        assert "Acme Robotics" in prompt and LONG_POSTING[:40] not in prompt
+
+
+def test_add_without_the_ai_asks_nothing_of_the_companys_culture(adding):
+    adding.ai = CultureAI({}, 3)
+    adding.answers = [LINK, "Acme", "ML Engineer", "", "", "n"]
+    assert run_add(adding, "--llm", "none") == 0
+    assert only_row(adding)["culture"] == 0 and adding.ai.culture_prompts == []
+    assert not (adding.tmp / "runs" / "companies.json").exists()
 
 
 def test_the_guided_flow_offers_the_draft_and_takes_corrections(adding, capsys):
@@ -623,6 +663,24 @@ def test_a_batch_rates_each_added_jobs_mission_fit(batch):
     assert run_add(batch, "--file", str(batch.file), *with_causes(batch)) == 0
     with JobDB(batch.db, create=False) as db:
         assert [r["mission"] for r in db.list()] == [3, 3]
+
+
+def test_a_batch_reads_each_companys_culture_once(batch):
+    class TwoJobsOneCompany(TwoJobs):
+        asked = 0
+
+        def run(self, prompt, web=False, task=None):
+            if task == "company_culture":
+                self.asked += 1
+                return json.dumps({"culture": 3})
+            return super().run(prompt, web, task)
+
+    batch.ai = TwoJobsOneCompany()
+    batch.file.write_text(f"{GOOD_1}\n{GOOD_2}\n", encoding="utf-8")
+    assert run_add(batch, "--file", str(batch.file)) == 0
+    with JobDB(batch.db, create=False) as db:
+        assert [r["culture"] for r in db.list()] == [3, 3]
+    assert batch.ai.asked == 1
 
 
 def test_a_batch_skips_saved_links_and_builds_only_with_apply(batch, capsys):

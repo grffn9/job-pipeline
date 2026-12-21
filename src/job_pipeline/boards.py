@@ -24,6 +24,7 @@ import yaml
 
 from . import location, match, onboarding, posting
 from .companies import add_item, is_job_board, load_sources, parse_checklist
+from .file_lock import locked
 from .file_retry import retrying
 from .llm import LLMError, one_line
 from .models import Job
@@ -549,8 +550,10 @@ class Finder:
     def _save(self, name: str, entry: dict, note: str) -> None:
         """Add the company to companies.md, then its board to sources.yaml. sources.yaml goes
         last because a find that sees the board there saves nothing: a save Windows refuses
-        partway leaves the board unsaved, so the next find saves both again."""
-        with _SAVING:
+        partway leaves the board unsaved, so the next find saves both again. Both files' locks
+        are held from the read to the write, so another process's start-up merge
+        (cli._merge_data_file) can't replace either with what it read before."""
+        with _SAVING, locked(self.sources, self.companies):
             text = _read(self.sources)
             parsed = (yaml.safe_load(text) or {}) if text else {}
             if not isinstance(parsed, dict):

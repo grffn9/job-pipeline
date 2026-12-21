@@ -12,7 +12,8 @@ from . import balance, benefits, comp, growth, llm, match, posting, stability
 from .apply import MIN_POSTING, is_web_link
 from .companies import is_job_board
 from .db import parse_date
-from .models import Job
+from .models import Company, Job
+from .scan import CultureBook, _company_culture
 from .sources import parse_link
 
 PASTE_END = "END"  # the line that ends a pasted posting
@@ -148,6 +149,17 @@ def rate_mission(job: Job, text: str, causes: str, backend: llm.Backend | llm.Ch
     rated = replace(job, description=text or job.description)
     llm.rate_mission([rated], causes, backend)
     job.mission, job.mission_causes = rated.mission, rated.mission_causes
+
+
+def fill_culture(
+    job: Job, backend: llm.Backend | llm.Chain | None, book: CultureBook | None = None
+) -> None:
+    """Give a job whose posting showed nothing of its team and culture (0) the score its
+    company's own pages show, in place, as a scan does: a posting's own score wins, and a score
+    book keeps is reused. Only the company's name goes to that web task, never the posting's
+    text. No AI or a failed call leaves culture 0 (no signal)."""
+    if backend is not None and job.company:
+        _company_culture([job], Company(job.company), backend, book)
 
 
 def parse_links(text: str) -> list[str]:

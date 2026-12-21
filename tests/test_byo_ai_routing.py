@@ -256,6 +256,22 @@ def test_apply_on_an_own_key_over_its_cap_doesnt_start(web):
     assert web.app.workspace_for(A).runs.wait_idle(10)
 
 
+def test_apply_pauses_at_its_own_providers_cap_and_no_others(web):
+    from job_pipeline import ai_usage
+
+    cred = accounts.Credential(folder_of(A), SECRET)
+    cred.set_cap(2, "openrouter")
+    cred.set_cap(30, "anthropic")
+    ledger = ai_usage.Ledger(folder_of(A) / "runs" / "ai-usage.jsonl")
+    ledger.spend("claude-api", "claude-code-agent", 25)  # past openrouter's cap, not its own
+    job = web.jobs[A["email"]]
+    assert ask(web, A, "POST", "/api/apply", {"ids": [job]})[0] == 202
+    assert web.app.workspace_for(A).runs.wait_idle(10)
+    ledger.spend("claude-api", "claude-code-agent", 6)
+    status, _, body = ask(web, A, "POST", "/api/apply", {"ids": [job]})
+    assert status == 429 and body["error"].startswith("Your AI key has reached its $30 monthly")
+
+
 def test_apply_for_a_user_with_no_ai_is_the_setup_error_even_for_the_owner(web):
     assert web.app.workspace_for(B).ai is False  # the owner, but nobody opted in
     status, _, body = ask(web, B, "POST", "/api/apply", {"ids": [web.jobs[B["email"]]]})

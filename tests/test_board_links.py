@@ -16,7 +16,7 @@ from job_pipeline.db import ENTERED_MANUAL, ENTERED_SCAN, JobDB
 from job_pipeline.http import FetchError
 from job_pipeline.models import Job
 from job_pipeline.prefs import Prefs
-from job_pipeline.sources import Link, Source, parse_link, workable
+from job_pipeline.sources import Link, Source, amazon, parse_link, workable
 
 UUID = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2"
 POSTING = " ".join(["Build and ship production machine learning systems."] * 8)
@@ -474,7 +474,7 @@ LISTED_JOBS = "https://api.listed.test/acme/jobs"
 @pytest.fixture
 def listed_board(monkeypatch):
     """A board read only through its whole listing (no describe() or read_one()), as Listings
-    is for: every real board with links now reads one posting at a time."""
+    is for (Amazon, of the real ones)."""
 
     def fetch(params, queries):
         return [
@@ -519,6 +519,34 @@ def test_a_batch_downloads_each_board_once(adding, monkeypatch, listed_board):
     with JobDB(adding.db, create=False) as db:
         saved = {(r["title"], r["locations"][0]) for r in db.list()}
     assert saved == {("ML Engineer", "Boston, MA"), ("AI Engineer", "Remote")}
+
+
+def test_amazon_is_the_board_read_through_its_listing():
+    """The board Listings' docstring names; one that joins or leaves it changes that too."""
+    boards = sources.registry().values()
+    assert [s.name for s in boards if not (s.read_one or s.describe)] == ["amazon"]
+
+
+def test_a_batch_of_amazon_links_searches_once(adding, monkeypatch):
+    searches = []
+
+    def search(url, params=None):
+        searches.append(url)
+        jobs = [(1234567, "ML Engineer"), (7654321, "AI Engineer")]
+        return {
+            "jobs": [
+                {"id_icims": n, "title": t, "job_path": f"/en/jobs/{n}/x", "location": "US, NY",
+                 "description": POSTING}
+                for n, t in jobs
+            ]
+        }  # fmt: skip
+
+    monkeypatch.setattr(amazon, "get_json", search)
+    links = [f"https://www.amazon.jobs/en/jobs/{n}/x" for n in (1234567, 7654321)]
+    assert add_batch(adding, monkeypatch, links, {"company": "Amazon"}) == 0
+    assert searches == ["https://www.amazon.jobs/en/search.json"]
+    with JobDB(adding.db, create=False) as db:
+        assert {r["title"] for r in db.list()} == {"ML Engineer", "AI Engineer"}
 
 
 def test_a_board_that_fails_is_tried_once_in_a_batch(adding, monkeypatch, listed_board):
