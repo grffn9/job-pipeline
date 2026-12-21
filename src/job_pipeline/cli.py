@@ -52,6 +52,7 @@ from . import (
 from . import prefs as prefs_file
 from .agent_spend import AgentSpend
 from .auth import cloudflare_access
+from .auth import mailer as app_mailer
 from .auth import users as app_users
 from .companies import (
     attach_sources,
@@ -2204,12 +2205,14 @@ class _SignIn:
     access: cloudflare_access.Settings | None = None
     users: app_users.UserStore | None = None
     local_owner: bool = False  # the owner makes their account without a code
+    mailer: app_mailer.Mailer | None = None  # emails codes, when a mail server is set
     development_email: str | None = None
 
 
 def _sign_in(profiles: Path) -> _SignIn:
     """AUTH_PROVIDER's sign-in, from the environment. RuntimeError for a setting that can't
-    work: a missing Cloudflare setting, or the server's own accounts with no owner."""
+    work: a missing Cloudflare setting, or the server's own accounts with no owner or with half
+    a mail server."""
     if app_users.provider() == app_users.CLOUDFLARE:
         access = cloudflare_access.settings()
         return _SignIn(access=access, development_email=access.development_email)
@@ -2220,10 +2223,12 @@ def _sign_in(profiles: Path) -> _SignIn:
             "that manages the others"
         )
     local = os.environ.get("APP_ENV") == "development"
+    mailer = app_mailer.from_env()
     store = app_users.UserStore(
         Path(profiles) / app_users.FILE, owner, open_sign_up=app_users.open_sign_up()
     )
-    return _SignIn(users=store, local_owner=local, development_email=owner if local else None)
+    developer = owner if local else None
+    return _SignIn(users=store, local_owner=local, development_email=developer, mailer=mailer)
 
 
 def _sign_in_lines(sign_in: _SignIn, url: str) -> list[str]:
@@ -2236,6 +2241,8 @@ def _sign_in_lines(sign_in: _SignIn, url: str) -> list[str]:
         f"Sign-in: accounts of its own "
         f"(people need an invite code from the owner to create an account; owner {store.owner})"
     ]
+    if sign_in.mailer is not None:
+        lines.append(f"Email: invite and reset links go out through {sign_in.mailer.host}")
     if not sign_in.local_owner and (code := store.owner_setup_code()):
         lines.append(
             f"Owner setup: create {store.owner}'s account at {url}signin#invite={code} "
@@ -2393,6 +2400,7 @@ def cmd_ui(args) -> int:
         access=cloudflare_access.Verifier(access_settings) if access_settings else None,
         users=sign_in.users,
         local_owner=sign_in.local_owner,
+        mailer=sign_in.mailer,
     )
     try:
         server = ui.serve(app, args.port)
@@ -3263,8 +3271,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="With AUTH_PROVIDER=app, `job-pipeline ui` has accounts of its own, kept "
         "in users.db in the profiles folder. List them (the default), or make the code that "
         "lets EMAIL create its account (invite) or set a new password (reset). Hand the code "
-        "over yourself: the server sends no email. The owner does the same from the Account "
-        "page.",
+        "over yourself: this command sends no email. The owner does the same from the Account "
+        "page, which can email the link when a mail server is set (SMTP_HOST).",
     )
     uss = us.add_subparsers(dest="users_cmd")
     uss.add_parser("list", help="every account, its status and last sign-in, and open invites")
