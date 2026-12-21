@@ -147,8 +147,8 @@ the review's zip and Download my data leave them out. If you open the applicatio
 asks for something the packet doesn't have (the build couldn't read the form, say, and wrote
 only a resume), **Found another application requirement?** in the review has the AI write it:
 pick the cover letter (optionally saying what the form asks of it), the essay answers (paste the
-form's questions, one per line, or with each one's help text under it and a blank line between
-them) or the resume, and the review shows it once it's written and checked as a build would
+form's questions, one per line, with any help text on the line under its question, starting
+"Help text:") or the resume, and the review shows it once it's written and checked as a build would
 (`job-pipeline revise <id> letter --add`). A piece added by mistake shows **Remove this cover
 letter** (or resume, or essay answers): it asks first, deletes that piece with any changes made to
 it, and notes the removal in notes.md; a piece the build wrote never offers it. When the packet
@@ -163,7 +163,10 @@ answers it compares the form's required essays with the questions answers.md ans
 **More essay questions** with only the unanswered ones filled in, and says when every one is
 answered. It never fills in more than one add takes (2000 characters): when the questions run
 longer, it fills in the first ones and names the rest, to add with a second check once those are
-written. A help text line starts "Help text:", which keeps a lone question's help text with it.
+written. The add reads your own paste the same way: each line is a question, except one that starts
+"Help text:" or only states a length limit ("In 200 words or fewer."), which stays with the
+question above it. With a blank line between questions, everything under a question's first line is
+its help text.
 A form only a browser can read says so, and you pick what it asks for yourself. On a server that
 runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and Playwright MCP, or
 `npx` to fetch it, on PATH and a browser Playwright can start), it then offers **Read it in a

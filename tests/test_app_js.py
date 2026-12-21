@@ -1011,6 +1011,8 @@ def test_the_details_box_asks_for_the_essay_questions():
         add_views(), actions=[{"click": "review", "id": 12}, {"add": "answers", "details": " "}]
     )
     assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+    assert "One question per line" in shown["reviewAdd"]["placeholder"]
+    assert 'starting "Help text:"' in shown["reviewAdd"]["placeholder"]
     assert not [c for c in shown["calls"] if c["path"] == "/api/review/add"]
     assert "Paste the essay questions from the application form first" in shown["text"]
 
