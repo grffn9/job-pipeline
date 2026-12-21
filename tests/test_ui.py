@@ -24,6 +24,7 @@ from job_pipeline import (
     boards,
     cli,
     discovery,
+    docx_page,
     edits,
     file_retry,
     link_check,
@@ -36,6 +37,7 @@ from job_pipeline import (
 )
 from job_pipeline.column_prefs import ColumnPrefs
 from job_pipeline.db import COLUMNS, DBError, JobDB, NoDatabase
+from job_pipeline.db import started as db_started
 from job_pipeline.forms import Field
 from job_pipeline.models import CATEGORIES, Job
 from job_pipeline.prefs import Prefs, load_prefs
@@ -1790,6 +1792,7 @@ JOB_ROUTES = [
     ("GET", "/api/review/4/packet-with-pdfs.zip", None),
     ("GET", "/api/review/4/pdf/resume", None),
     ("GET", "/api/review/4/resume.pdf", None),
+    ("GET", "/api/review/4/image/resume/image1.png", None),
     ("POST", "/api/review/revise", {"id": 4, "piece": "resume", "request": "Shorter"}),
     ("POST", "/api/review/undo", {"id": 4, "piece": "resume"}),
     ("GET", "/api/companies", None),
@@ -2054,6 +2057,27 @@ def test_rebuild_takes_only_ready_jobs(site):
     assert site.launch.calls == []
 
 
+def test_essays_only_redrafts_a_ready_packets_essays(site):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ready], "essays_only": True})
+    assert status == 202 and data["run"]["ids"] == [site.ids.ready]
+    assert site.ws.runs.wait_idle(10)
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    assert site.launch.calls == [["apply", str(site.ids.ready), "--essays-only", *tail]]
+
+
+def test_essays_only_takes_only_ready_jobs_and_no_rebuild(site):
+    status, _, data = post(site, "/api/apply", {"ids": [site.ids.ml], "essays_only": True})
+    assert status == 409
+    assert data["error"] == (
+        f"#{site.ids.ml} is new, not ready: only a ready packet's essays are redrafted here"
+    )
+    assert post(site, "/api/apply", {"ids": [site.ids.uk], "essays_only": True})[0] == 409
+    both = {"ids": [site.ids.ready], "essays_only": True, "rebuild": True}
+    status, _, data = post(site, "/api/apply", both)
+    assert status == 400 and "send one" in data["error"]
+    assert site.launch.calls == []
+
+
 def test_apply_takes_the_optional_letter_and_essay_switches_for_that_run(site):
     body = {"ids": [site.ids.ml], "optional_letters": True, "essays": True}
     assert post(site, "/api/apply", body)[0] == 202
@@ -2089,7 +2113,8 @@ def test_the_jobs_say_which_apply_switches_are_on_by_default(site):
     [
         {"force": True},  # --force stays terminal-only
         {"args": ["--force"]},
-        {"essays_only": True},
+        {"essays_only": True},  # with rebuild, which writes the resume and letter again
+        {"essays_only": "yes", "rebuild": False},
         {"rebuild": "yes"},
         {"essays": 1},
         {"optional_letters": None},
@@ -2598,6 +2623,86 @@ def test_a_job_already_saved_is_not_rated_again_from_the_page(site):
     assert post(site, "/api/add", MANUAL)[2]["added"] is False and len(rate.calls) == 1
 
 
+def save_causes(site, causes: str) -> None:
+    body = {"step": "causes", "value": causes}
+    assert post(site, "/api/onboarding/answer", body)[0] == 200
+
+
+def missions(site) -> dict[tuple[str, str], tuple[int, str]]:
+    with JobDB(site.db_path) as db:
+        return {
+            (r["company"], r["title"]): (
+                r["mission"],
+                r["mission_causes"].removesuffix("-no-posting"),
+            )
+            for r in db.list()
+        }
+
+
+def test_saving_the_causes_rates_the_stored_jobs_again(site):
+    site.ws.backups = site.tmp_path / "runs"
+    site.app.rate_mission = rate = FakeRater(score=4)
+    with JobDB(site.db_path) as db:
+        open_jobs = {(r["company"], r["title"]) for r in db.list() if not db_started(r)}
+    assert open_jobs
+    save_causes(site, "Clean energy")
+    assert {j for jobs, *_ in rate.calls for j in jobs} == open_jobs
+    assert {causes for _, causes, _ in rate.calls} == {"Clean energy"}
+    now = missions(site)
+    assert {j for j, got in now.items() if got == (4, llm.causes_key("Clean energy"))} == open_jobs
+    assert list(site.ws.backups.rglob("backup/*"))
+    calls = len(rate.calls)
+    save_causes(site, "clean  energy")  # the same causes: nothing to rate
+    assert len(rate.calls) == calls
+
+
+def test_saving_the_causes_uses_the_accounts_own_ai(site):
+    site.app.rate_mission = rate = FakeRater()
+    site.ws.own_ai = lambda: "own"
+    save_causes(site, "Clean energy")
+    assert rate.calls and {own for *_, own in rate.calls} == {"own"}
+
+
+def test_saving_the_causes_without_ai_rates_nothing(site):
+    site.app.rate_mission = rate = FakeRater()
+    site.ws.ai = False
+    save_causes(site, "Clean energy")
+    assert rate.calls == []
+
+
+def test_a_failed_rerating_keeps_the_old_scores_and_the_next_save_tries_again(site):
+    before = missions(site)
+    site.app.rate_mission = FakeRater(error="all LLM backends failed")
+    save_causes(site, "Clean energy")
+    assert missions(site) == before
+    site.app.rate_mission = rate = FakeRater()
+    save_causes(site, "Clean energy")
+    assert rate.calls
+
+
+def test_causes_saved_during_a_rerating_are_rated_against_by_the_same_run(site):
+    held = []
+    site.app.background = held.append
+    site.app.rate_mission = rate = FakeRater()
+    real = rate.__call__
+
+    def slow(jobs, causes, own_ai):
+        if causes == "Clean energy":  # the person changes them again while the AI works
+            save_causes(site, "Public health")
+        real(jobs, causes, own_ai)
+
+    site.app.rate_mission = slow
+    save_causes(site, "Clean energy")
+    (work,) = held
+    work()
+    assert len(held) == 1  # no second run beside it
+    assert rate.calls[-1][1] == "Public health"
+    keys = {key for score, key in missions(site).values() if score == rate.score}
+    assert keys == {llm.causes_key("Public health")}
+    save_causes(site, "Education")
+    assert len(held) == 2  # that run ended, so the next save starts one
+
+
 def test_scan_uses_the_companies_selected_in_setup_and_reports_its_run(site):
     companies = [{"name": "Fidelity", "selected": True}, {"name": "Vanguard", "selected": True}]
     post(site, "/api/onboarding/answer", {"step": "companies", "value": companies})
@@ -3094,6 +3199,70 @@ def test_only_a_packets_documents_have_a_pdf(site, rest):
     packet(site, letter=False)
     with_pdfs(site)
     assert call(site, "GET", f"/api/review/{site.ids.ready}/{rest}")[0] == 404
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
+
+
+def add_parts(path: Path, **parts: bytes) -> None:
+    """Add word/media/ files (name -> bytes, "__" for a dot) to a .docx."""
+    import zipfile
+
+    with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr("word/media/" + name.replace("__", "."), data)
+
+
+def test_the_review_serves_a_documents_images_as_images_only(site):
+    folder = packet(site)
+    add_parts(folder / "4_Acme_AI_Resume.docx", image1__png=PNG)
+    status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/image/resume/image1.png")
+    assert status == 200 and body == PNG
+    assert headers["content-type"] == "image/png"
+    assert headers["x-content-type-options"] == "nosniff"
+    assert "script-src 'self'" in headers["content-security-policy"]
+    # only of the document asked for
+    assert raw_get(site, f"/api/review/{site.ids.ready}/image/letter/image1.png")[0] == 404
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "resume/nope.png",
+        "resume/",
+        "resume",
+        "",
+        "resume/..%2Fdocument.xml",
+        "resume/%2E%2E/document.xml",
+        "resume/..%5C..%5Cnotes.md",
+        "resume/%2Fetc%2Fpasswd",
+        "resume/folder/image1.png",
+        "resume/image1.png%00",
+        "answers/image1.png",
+        "notes/image1.png",
+        "..%2Fresume/image1.png",
+        "resume/drawing.svg",
+        "resume/script.png",
+        "resume/bomb.png",
+    ],
+)
+def test_the_image_route_reaches_nothing_but_a_documents_images(site, rest):
+    folder = packet(site)
+    add_parts(
+        folder / "4_Acme_AI_Resume.docx",
+        image1__png=PNG,
+        drawing__svg=b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+        script__png=b"<!doctype html><script>alert(1)</script>",
+        bomb__png=PNG + bytes(docx_page.MAX_IMAGE),
+    )
+    status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/image/{rest}")
+    assert status == 404 and data["error"]
+    assert server_paths(data, site.tmp_path) == []
+
+
+def test_an_image_of_a_job_without_a_packet_is_refused(site):
+    assert call(site, "GET", f"/api/review/{site.ids.ml}/image/resume/image1.png")[0] == 409
+    assert call(site, "GET", "/api/review/999/image/resume/image1.png")[0] == 404
 
 
 def test_a_server_without_an_exporter_says_pdfs_are_not_available(site):
@@ -3644,6 +3813,34 @@ def test_a_rule_the_form_shows_is_recorded_and_its_essays_not_offered(site):
     assert post(site, "/api/review/add", body)[0] == 409
 
 
+def test_the_form_check_backs_up_the_database_before_it_saves_a_rule(site):
+    packet(site, letter=False, answers=False)
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    site.ws.read_form = FakeForm(FORM)  # no rule: nothing to save
+    assert post(site, "/api/review/form", {"id": site.ids.ready})[0] == 200
+    assert not folder.exists()
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    site.ws.read_form = FakeForm([*FORM, rule])
+    assert post(site, "/api/review/form", {"id": site.ids.ready})[0] == 200
+    (backup,) = folder.glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert not db.get(site.ids.ready)["ai_rule"]  # the database as it was before
+    assert "Do not use AI" in stored(site, site.ids.ready)["ai_rule"]
+
+
+def test_a_form_check_on_a_job_with_a_rule_writes_nothing(site):
+    packet(site, letter=False, answers=False)
+    with site.ws.open_db() as db:
+        db.set_ai_rule(site.ids.ready, "Do not use AI.")
+    site.ws.backups = site.tmp_path / "runs"
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    site.ws.read_form = FakeForm([*FORM, rule])
+    assert post(site, "/api/review/form", {"id": site.ids.ready})[0] == 200
+    assert stored(site, site.ids.ready)["ai_rule"] == "Do not use AI."
+    assert not (site.ws.backups / date.today().isoformat() / "backup").exists()
+
+
 @pytest.mark.parametrize("reply", [None, RuntimeError("board changed")])
 def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply):
     packet(site, letter=False)
@@ -4137,7 +4334,7 @@ def accounts_site(tmp_path):
             ai=ai,
             credential=(cred := accounts.Credential(root, SECRET)),
             own_ai=lambda cred=cred, email=email: f"{email}'s own" if cred.saved() else None,
-            own_cap_default=20,
+            own_cap_defaults={"anthropic": 20, "openrouter": 20},
         )
         set_up_profile(SimpleNamespace(onboarding=root / "onboarding"))  # Jobs and Runs open
     titles, commute, suggest = FakeTitles(), FakeCommute(), FakeSuggest()
@@ -4279,9 +4476,9 @@ def test_an_account_saves_its_own_ai_key_and_the_page_never_gets_it_back(account
     b = "b@example.com"
     no_cap_set = {"monthly_usd": None, "own": False, "default": 20}
     view = as_user(accounts_site, b, "GET", "/api/ai-key")[2]
-    assert {k: view[k] for k in ("available", "saved", "error", "cap", "ai", "agent")} == {
-        "available": True, "saved": False, "error": "", "cap": no_cap_set, "ai": False,
-        "agent": False}  # fmt: skip
+    assert {k: view[k] for k in ("available", "saved", "error", "ai", "agent")} == {
+        "available": True, "saved": False, "error": "", "ai": False, "agent": False}  # fmt: skip
+    assert caps_shown(view)["anthropic"] == no_cap_set
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
     assert status == 200 and {k: data[k] for k in ("saved", "error", "checked", "agent")} == {
         "saved": True, "error": "", "checked": True, "agent": True}  # fmt: skip
@@ -4335,16 +4532,52 @@ def test_a_key_that_cant_be_checked_is_saved_and_the_page_is_told(accounts_site,
     assert accounts_site.spaces[b].credential.key() == API_KEY
 
 
-def test_an_account_sets_a_monthly_cap_on_its_own_key(accounts_site):
+def caps_shown(view: dict) -> dict:
+    return {p["id"]: p["cap"] for p in view["providers"]}
+
+
+def test_an_account_sets_a_monthly_cap_on_one_provider(accounts_site):
+    a, b = "a@example.com", "b@example.com"
+    default = {"monthly_usd": None, "own": False, "default": 20}
+    shown = caps_shown(as_user(accounts_site, b, "GET", "/api/ai-key")[2])
+    assert shown["anthropic"] == shown["openrouter"] == default
+    assert shown["openai"] == default | {"default": None}  # the model list doesn't cap it
+    assert shown["claude"] is None and shown["copilot"] is None  # plans: no per-call price
+    body = {"monthly_usd": 7.5, "provider": "openrouter"}
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", body)
+    assert status == 200
+    assert caps_shown(data)["openrouter"] == {"monthly_usd": 7.5, "own": True, "default": 20}
+    assert caps_shown(data)["anthropic"] == default
+    body = {"monthly_usd": None, "provider": "anthropic"}
+    data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", body)[2]
+    assert caps_shown(data)["anthropic"] == default | {"own": True}  # no cap
+    assert accounts_site.spaces[b].credential.caps() == {"anthropic": math.inf, "openrouter": 7.5}
+    assert accounts_site.spaces[a].credential.caps() == {}  # its own
+    assert caps_shown(as_user(accounts_site, a, "GET", "/api/ai-key")[2])["openrouter"] == default
+
+
+@pytest.mark.parametrize("provider", ["claude", "nobody", 5, ""])
+def test_a_cap_on_a_provider_that_takes_none_is_refused(accounts_site, provider):
+    body = {"monthly_usd": 5, "provider": provider}
+    status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/ai-key/cap", body)
+    assert status == 400 and data["error"]
+    assert not accounts_site.spaces["b@example.com"].credential.cap_path.exists()
+
+
+def test_an_account_sets_a_monthly_cap_on_every_provider(accounts_site):
     b = "b@example.com"
     cred = accounts_site.spaces[b].credential
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", {"monthly_usd": 7.5})
-    assert status == 200 and data["cap"] == {"monthly_usd": 7.5, "own": True, "default": 20}
+    capped = {"monthly_usd": 7.5, "own": True, "default": 20}
+    assert status == 200 and caps_shown(data)["anthropic"] == capped
+    assert caps_shown(data)["openrouter"] == capped
     assert cred.cap() == 7.5 and cred.cap_path.parent == cred.path.parent
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", {"monthly_usd": None})
-    assert status == 200 and data["cap"] == {"monthly_usd": None, "own": True, "default": 20}
+    uncapped = {"monthly_usd": None, "own": True, "default": 20}
+    assert status == 200 and caps_shown(data)["anthropic"] == uncapped
     assert cred.cap() == math.inf  # no cap
-    assert as_user(accounts_site, b, "GET", "/api/ai-key")[2]["cap"]["own"] is True
+    shown = caps_shown(as_user(accounts_site, b, "GET", "/api/ai-key")[2])
+    assert shown["anthropic"]["own"] is True
     assert accounts_site.spaces["a@example.com"].credential.cap() is None  # its own
 
 
@@ -4690,6 +4923,32 @@ def test_an_account_downloads_only_its_own_drafted_cover_letter(accounts_site):
     assert (accounts_site.spaces["a@example.com"].onboarding.folder / "cover_letter.docx").exists()
 
 
+def test_an_account_edits_only_its_own_title_variants(accounts_site):
+    a, b = "a@example.com", "b@example.com"
+    for email, title in ((a, "Accountant"), (b, "Accountant")):
+        accounts_site.spaces[email].onboarding.answer("titles", [title])
+    path, body = "/api/onboarding/variants", {"title": "Accountant", "variant": "Bookkeeper"}
+    assert as_user(accounts_site, a, "POST", f"{path}/add", body)[0] == 200
+    assert as_user(accounts_site, b, "GET", path)[2]["title_variants"] == {}
+    assert as_user(accounts_site, b, "POST", f"{path}/remove", body)[0] == 200
+    assert as_user(accounts_site, a, "GET", path)[2]["title_variants"] == {
+        "Accountant": ["Bookkeeper"]}  # fmt: skip
+
+
+def test_an_account_downloads_only_its_own_upload(accounts_site):
+    a, b = "a@example.com", "b@example.com"
+    path = "/api/onboarding/files/resume"
+    accounts_site.spaces[b].onboarding.skip("resume")
+    accounts_site.spaces[a].onboarding.save_file("resume", "A.md", b"A's resume")
+    assert as_user(accounts_site, b, "GET", path)[0] == 404
+    accounts_site.spaces[b].onboarding.save_file("resume", "B.md", b"B's resume")
+    assert as_user(accounts_site, a, "GET", path)[2] == "A's resume"
+    assert as_user(accounts_site, b, "GET", path)[2] == "B's resume"
+    for sneaky in ("../a/resume", "..%2Fa%2Fresume", "resume.md", "answers.json", ""):
+        got = as_user(accounts_site, b, "GET", f"/api/onboarding/files/{sneaky}")
+        assert got[0] == 404 and "A's resume" not in str(got[2])
+
+
 @pytest.mark.parametrize("name", ["app.js", "onboarding.js"])
 def test_page_never_renders_job_data_as_html(name):
     # Titles, notes and reasons come from scraped postings, and company suggestions from an AI:
@@ -4769,6 +5028,24 @@ def test_the_drafted_cover_letter_downloads_from_the_survey(site):
     assert resp.getheader("Content-Type").startswith(
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     )
+
+
+def test_an_uploaded_style_downloads_under_the_name_it_was_uploaded_as(site):
+    path = "/api/onboarding/files/cover_letter"
+    assert call(site, "GET", path)[0] == 404  # nothing uploaded
+    assert upload(site, "cover_letter", DOCX, name="My letter.docx")[0] == 200
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", path, headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and body == DOCX
+    assert resp.getheader("Content-Disposition") == (
+        "attachment; filename*=UTF-8''My%20letter.docx"
+    )
+    post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    assert call(site, "GET", path)[0] == 404
+    assert call(site, "GET", "/api/onboarding/files/fields")[0] == 404  # takes no file
 
 
 def test_an_uploaded_cover_letter_is_not_the_drafted_one_to_download(site):
@@ -4904,6 +5181,80 @@ def test_a_failed_variant_draft_leaves_the_titles_matching_as_before(site):
     site.app.draft_variants = FakeVariants()
     post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Auditor"]})
     assert site.app.draft_variants.calls == [["Auditor"]]  # tried again on the next save
+
+
+VARIANTS = "/api/onboarding/variants"
+
+
+def test_a_title_variant_is_added_and_removed_from_the_profile(unfinished):
+    # Before the profile is complete too: titles are edited in place, so these never wait for it.
+    post(unfinished, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant"]})
+    body = {"title": "Accountant", "variant": "Bookkeeper"}
+    status, _, data = post(unfinished, f"{VARIANTS}/add", body)
+    both = {"Accountant": ["Junior Accountant", "Bookkeeper"]}
+    assert status == 200 and data == {"title_variants": both, "variants_drafting": False}
+    body["variant"] = "Junior Accountant"
+    after = {"Accountant": ["Bookkeeper"]}
+    assert post(unfinished, f"{VARIANTS}/remove", body)[2]["title_variants"] == after
+    assert call(unfinished, "GET", VARIANTS)[2]["title_variants"] == after
+    assert call(unfinished, "GET", "/api/onboarding")[2]["title_variants"] == after
+    refused = {"title": "Accountant", "variant": "Senior Accountant"}
+    status, _, data = post(unfinished, f"{VARIANTS}/add", refused)
+    assert status == 400 and "no level" in data["error"]
+    assert post(unfinished, f"{VARIANTS}/add", ["Accountant"])[0] == 400
+    for action in ("add", "remove", "draft"):
+        assert call(unfinished, "POST", f"{VARIANTS}/{action}", refused)[0] == 403  # no token
+    assert call(unfinished, "GET", VARIANTS)[2]["title_variants"] == after
+
+
+def test_drafting_a_title_again_replaces_only_that_titles_list(site):
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant", "Actuary"]})
+    for title in ("Accountant", "Actuary"):
+        post(site, f"{VARIANTS}/add", {"title": title, "variant": "Bookkeeper"})
+    site.variants.calls.clear()
+    status, _, data = post(site, f"{VARIANTS}/draft", {"title": "accountant"})
+    assert status == 200 and site.variants.calls == [["Accountant"]]
+    assert data["title_variants"] == {
+        "Accountant": ["Junior Accountant"], "Actuary": ["Junior Actuary", "Bookkeeper"],
+    }  # fmt: skip
+    assert post(site, f"{VARIANTS}/draft", {"title": "Plumber"})[0] == 400  # not theirs
+    assert len(site.variants.calls) == 1
+
+
+def test_a_failed_redraft_says_why_and_keeps_the_list(site):
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant"]})
+    drafted, site.app.draft_variants = site.app.draft_variants, FakeVariants(error="over quota")
+    status, _, data = post(site, f"{VARIANTS}/draft", {"title": "Accountant"})
+    assert status == 503 and "over quota" in data["error"]
+    kept = {"Accountant": ["Junior Accountant"]}
+    assert call(site, "GET", VARIANTS)[2] == {"title_variants": kept, "variants_drafting": False}
+    site.app.draft_variants = drafted
+    assert post(site, f"{VARIANTS}/draft", {"title": "Accountant"})[0] == 200  # not left "drafting"
+
+
+def test_drafting_a_title_again_waits_for_a_draft_already_running(site):
+    waiting = []
+    site.app.background = waiting.append
+    status, _, data = post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Actuary"]})
+    assert status == 200 and data["variants_drafting"] is True
+    assert call(site, "GET", "/api/onboarding")[2]["variants_drafting"] is True
+    assert post(site, f"{VARIANTS}/draft", {"title": "Actuary"})[0] == 409
+    post(site, f"{VARIANTS}/add", {"title": "Actuary", "variant": "Risk Analyst"})
+    for work in waiting:
+        work()
+    data = call(site, "GET", VARIANTS)[2]
+    assert data == {"title_variants": {"Actuary": ["Risk Analyst"]}, "variants_drafting": False}
+
+
+def test_an_account_without_ai_edits_its_variants_but_cant_draft_them(site):
+    site.ws.ai = False
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant"]})
+    status, _, data = post(site, f"{VARIANTS}/draft", {"title": "Accountant"})
+    assert status == 403 and data["error"] and site.variants.calls == []
+    body = {"title": "Accountant", "variant": "Bookkeeper"}
+    assert post(site, f"{VARIANTS}/add", body)[2]["title_variants"] == {
+        "Accountant": ["Bookkeeper"]
+    }
 
 
 def test_an_account_without_ai_gets_no_variants_drafted(site):
@@ -5548,7 +5899,8 @@ def test_an_accounts_runs_and_drafts_on_its_own_key_keep_its_own_cap(served, mon
     app, launched = own_key_server(served, monkeypatch)
     friend = app.workspace_for(FRIEND)
     friend.credential.save(API_KEY)
-    assert friend.own_cap_default == 20  # the model list's, shown until it sets its own
+    # the model list's, shown until it sets its own
+    assert friend.own_cap_defaults == {"anthropic": 20, "openrouter": 20}
     assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 20),)
     friend.credential.set_cap(4)
     assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 4),)
@@ -5560,6 +5912,11 @@ def test_an_accounts_runs_and_drafts_on_its_own_key_keep_its_own_cap(served, mon
     friend.runs.submit([1], ["apply", "1", *friend.apply_args])
     assert friend.runs.wait_idle(10)
     assert launched[-1][1][llm.OWN_CAP_VAR] == "none"
+    friend.credential.set_cap(6, "anthropic")
+    assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 6),)
+    friend.scan_run.start(["Fidelity"])
+    assert friend.scan_run.wait_idle(10)
+    assert launched[-1][1][llm.OWN_CAPS_VAR] == "anthropic=6"
 
 
 def test_ui_refuses_to_start_with_a_bad_secret(served, monkeypatch, capsys):
@@ -5855,7 +6212,7 @@ def ai_seams(monkeypatch) -> tuple[list, list]:
     calls, loaded = [], []
     monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier("server", calls))
 
-    def load(path=None, ledger=None, own=None, own_cap=None, own_logins=None):
+    def load(path=None, ledger=None, own=None, own_cap=None, own_caps=None, own_logins=None):
         loaded.append((ledger, own))
         return Classifier("own", calls)
 
@@ -7256,6 +7613,42 @@ def test_a_ready_packet_is_rebuilt_from_its_row_with_the_options_picked(site, br
     assert site.launch.calls == [["apply", str(site.ids.ready), "--rebuild", *tail]]
 
 
+def test_ticked_ready_packets_are_rebuilt_together(site, browser):
+    with JobDB(site.db_path) as db:
+        db.edit(site.ids.fde, date.today().isoformat(), status="ready")
+    page = jobs_page(site, browser)
+    page.check(f"#grid input[data-id='{site.ids.ml}']")  # new: Apply builds it, not Rebuild
+    assert page.is_hidden("#rebuild-selected")
+    page.check(f"#grid input[data-id='{site.ids.ready}']")
+    page.check(f"#grid input[data-id='{site.ids.fde}']")
+    assert page.inner_text("#rebuild-selected") == "Rebuild 2 jobs"
+    assert page.inner_text("#apply-selected") == "Apply to 1 job"
+    page.click("#rebuild-selected")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert page.inner_text("#apply-title") == "Rebuild 2 application packets"
+    page.click("#apply-go")
+    wait_for(lambda: site.launch.calls)
+    in_rank = [str(i) for i in ranked_ids(site) if i in (site.ids.ready, site.ids.fde)]
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    assert site.launch.calls == [["apply", *in_rank, "--rebuild", *tail]]
+
+
+def test_the_rebuild_dialog_can_redraft_only_the_essays(site, browser):
+    page = jobs_page(site, browser)
+    page.click(f"#grid tr[data-id='{site.ids.fde}'] button.apply")
+    page.wait_for_selector("#apply-dialog", state="visible")
+    assert page.is_hidden("#apply-essays-only")  # nothing built yet to redraft
+    page.click("#apply-cancel")
+    page.click(f"#grid tr[data-id='{site.ids.ready}'] button.rebuild")
+    page.check("#apply-essays-only")
+    assert page.is_disabled("#apply-essays") and page.is_disabled("#apply-optional-letters")
+    assert page.inner_text("#apply-go") == "Redraft essays"
+    page.click("#apply-go")
+    wait_for(lambda: site.launch.calls)
+    tail = ["--db", str(site.db_path), "--llm", "claude"]
+    assert site.launch.calls == [["apply", str(site.ids.ready), "--essays-only", *tail]]
+
+
 def test_a_run_that_asks_waits_for_your_answers_in_a_dialog(site, browser):
     seen = []
     site.launch.during = asking(seen, job=site.ids.ml)
@@ -7500,6 +7893,52 @@ def test_a_status_the_server_refuses_puts_the_old_one_back_and_says_why(site, br
     page.wait_for_selector("#banner:not([hidden])")
     assert page.inner_text("#banner-text").startswith(f"Couldn't update #{site.ids.fde}: ")
     assert page.input_value(picker) == "new"
+    assert chip_texts(page) == ["All 6", "new 3", "ready 2", "applied 1"]
+
+
+CUSTOM_STATUSES = "() => localStorage.getItem('job-pipeline.custom-statuses')"
+
+
+def picker_options(page, job_id: int) -> list[str]:
+    return page.eval_on_selector_all(
+        f"#grid tr[data-id='{job_id}'] select.status-picker option", "os => os.map(o => o.value)"
+    )
+
+
+def test_add_custom_status_saves_it_and_offers_it_on_every_row(site, browser):
+    page = jobs_page(site, browser)
+    fde, ml = site.ids.fde, site.ids.ml
+    assert "on hold" not in picker_options(page, ml)
+    page.once("dialog", lambda d: d.accept("  on hold "))
+    with page.expect_response(lambda r: r.url.endswith("/api/update")) as answered:
+        page.select_option(f"#grid tr[data-id='{fde}'] select.status-picker", "__custom__")
+    assert answered.value.status == 200
+    assert answered.value.request.post_data_json == {"id": fde, "status": "on hold"}
+    page.wait_for_function("() => [...document.querySelectorAll('#status-chips button')]"
+                           ".some(b => b.textContent === 'on hold 1')")  # fmt: skip
+    assert chip_texts(page) == ["All 6", "new 2", "ready 2", "applied 1", "on hold 1"]
+    assert stored(site, fde)["status"] == "on hold"
+    assert "on hold" in picker_options(page, ml)
+    # Offered for being saved in the browser, not only because a job has it now.
+    with JobDB(site.db_path) as db:
+        db.edit(fde, date.today().isoformat(), status="new")
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert chip_texts(page) == ["All 6", "new 3", "ready 2", "applied 1"]
+    assert "on hold" in picker_options(page, ml)
+
+
+@pytest.mark.parametrize("name", [None, "   "], ids=["dismissed", "blank"])
+def test_a_custom_status_with_no_name_saves_nothing_and_puts_the_old_one_back(site, browser, name):
+    page = jobs_page(site, browser)
+    sent = []
+    page.on("request", lambda r: sent.append(r.url) if r.url.endswith("/api/update") else None)
+    page.once("dialog", lambda d: d.dismiss() if name is None else d.accept(name))
+    picker = f"#grid tr[data-id='{site.ids.fde}'] select.status-picker"
+    page.select_option(picker, "__custom__")
+    page.wait_for_function("s => document.querySelector(s).value === 'new'", arg=picker)
+    assert sent == [] and page.evaluate(CUSTOM_STATUSES) is None
+    assert stored(site, site.ids.fde)["status"] == "new"
     assert chip_texts(page) == ["All 6", "new 3", "ready 2", "applied 1"]
 
 

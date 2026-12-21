@@ -19,6 +19,7 @@ uv run job-pipeline update 12 --unmark pay,locations   # let scans update fields
 uv run job-pipeline remove 12 15               # jobs you don't want: gone from list/export/ui, and scans never add them again
 uv run job-pipeline list --removed             # the jobs you removed; `restore 12` puts one back
 uv run job-pipeline check-links                # saved jobs whose link no longer opens the posting (removes nothing)
+uv run job-pipeline rerate-mission             # after `mission` changes in prefs.yaml: rate stored jobs against the new causes, no scan
 uv run job-pipeline export log.xlsx            # read-only spreadsheet copy (.xlsx or .csv), same order (`--order yours` for your dragged order)
 
 uv run job-pipeline add                        # enter one job, guided; offers to build its packet
@@ -31,6 +32,7 @@ uv run job-pipeline apply 12 --open            # open job 12's apply page and pa
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline apply 12 15 --agent-fill   # the same for several jobs, in tabs of one browser
 uv run job-pipeline read-form 12               # list what job 12's form asks, read by a browser agent
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --undo                       # put back the version its last change replaced
@@ -120,6 +122,8 @@ Build application packet now? [Y/n]:
   them 1-5, as a scan does (for the `mission` rank key). The page's Add job does this too, from
   the company and title, once the job is saved. With no causes, `--llm none` or an AI that
   couldn't answer, the job is saved unrated and ranks as neutral.
+- **Culture.** When the AI is on and the posting says nothing of its team and culture, the job
+  takes its company's score, read from the company's own pages and kept for 30 days, as in a scan.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
   instead of adding another. A merely similar title is a new job.
@@ -157,7 +161,7 @@ One `jobs` table. Scans fill in the posting; you record progress with `job-pipel
 | `culture` | what the AI read of the team and culture, 0-3: 3 good signs, 2 ordinary, 1 warning signs (0 = no signal: the posting says nothing, or the AI was off) |
 | `growth` | how many kinds of career-growth signal the posting lists, 0-4: mentorship, learning budget, early-career program, career ladder (0 = none listed) |
 | `mission` | how well the company and the work fit your `mission` causes, 1-5 as the AI rated it (0 = not rated) |
-| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so a rescan after they change rates the job again |
+| `mission_causes` | a short hash of the `mission` causes that rating was judged against (empty = unknown), so the job is rated again after they change; one ending `-no-posting` was rated from the company and title alone, and a rescan rates it from the posting |
 | `balance` | how the posting leans on work-life balance, -3 to 4: signals for it (flexible hours, no on-call, four-day week, core hours) minus those against (on-call rotation, required travel, fast-paced or long hours) (0 = no signal) |
 | `stability` | job security: `1` stable (permanent role or public employer, or an employer the AI judged stable), `-1` temporary (contract, temporary, fixed-term or seasonal, or an employer the AI judged risky), `0` no signal |
 | `variants` | postings folded into this job: title, link and location each, plus their own countries and workplace when known |

@@ -315,6 +315,30 @@ def test_an_option_matches_its_answer_word(option, answer, matches):
     assert fill.option_matches(option, answer) is matches
 
 
+@pytest.mark.parametrize(
+    ("place", "options", "pick"),
+    [
+        ("Burlington, VT", ["South Burlington, VT, USA", "Burlington, VT, USA"], 1),
+        (
+            "Burlington, VT",
+            ["Burlington, Ontario, Canada", "Burlington, Vermont, United States"],
+            1,
+        ),
+        ("burlington, vt", ["Burlington, Vermont, United States"], 0),
+        ("Burlington,VT", ["Burlington, Vermont, United States"], 0),
+        ("Washington, DC", ["Washington, District of Columbia, United States"], 0),
+        ("Charleston, VA", ["Charleston, West Virginia, United States"], None),
+        ("Burlington, VT", ["Burlington, Ontario, Canada"], None),  # only the city: not picked
+        ("Burlington, Vermont", ["Burlington, Vermont, United States"], 0),
+        ("Leeds, UK", ["Leeds, England, United Kingdom"], None),
+        ("Lisbon", ["Lisbon, Portugal"], 0),
+        ("Burlington, VT", [], None),
+    ],
+)
+def test_a_location_suggestion_may_spell_the_state_out(place, options, pick):
+    assert fill.place_option(options, place) == pick
+
+
 # --- Playwright stays optional ---
 
 
@@ -493,3 +517,10 @@ def test_a_current_company_question_is_typed_from_the_profile(label):
     assert fill.plan("greenhouse", field, PLACED, RESUME, None).steps == [
         Step("q", label, "text", "Acme")
     ]
+
+
+def test_the_debugging_address_is_read_once_the_browser_has_written_it_whole():
+    assert fill._debug_endpoint("9222\n/devtools/browser/ab-1\n") == (
+        "ws://127.0.0.1:9222/devtools/browser/ab-1"
+    )
+    assert [fill._debug_endpoint(t) for t in ("", "9222", "9222\n", "x\n/a")] == [None] * 4

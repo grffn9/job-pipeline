@@ -65,7 +65,7 @@ kept.
   posting for `add`): good signs (mentorship or an onboarding plan, how the team works
   together, a sustainable pace, inclusion backed by specifics), ordinary or mixed, or warning
   signs ("work hard, play hard", "like a family", always on call, long hours). A scanned
-  posting that says nothing takes its company's score instead: only when one of its matches
+  or added posting that says nothing takes its company's score instead: only when a job
   needs it, the AI reads the company's own careers and about pages on the same scale (the
   `company_culture` task; never review sites). That score is kept with the company, in the
   survey's `companies.json` (a scan without `--survey`: `companies.json` in the runs folder),
@@ -93,12 +93,16 @@ kept.
   seasonal role (in its title or posting) is temporary. A permanent or tenure-track role, a
   civil service post, or an employer whose name marks it as public (a university or college, a
   city, state or government department, a national laboratory) is stable; a temporary role at
-  one is still temporary. When a posting says neither and the AI is on, an AI (the `stability`
-  task of `--llm auto`, once per company per scan) judges the employer from what is widely
-  known about it: stable for a large or long-established company or a public employer with no
+  one is still temporary. When a posting says neither, an employer whose kind in
+  `employer_types` is `public` counts as stable, even with `--llm none`. For any other, when
+  the AI is on, an AI (the `stability` task of `--llm auto`, once per company per scan) judges
+  the employer from what is widely known about it, with its kind in `employer_types`, if it
+  has one, as a hint: stable for a large or long-established company or a public employer with no
   recent large layoffs, temporary-like (`-1`) for an early-stage startup, recent layoffs or
-  financial trouble. A posting's own signal always wins. Postings with no signal either way
-  (and every such posting with `--llm none`) rank in the middle, not last.
+  financial trouble. That judgement is kept with the company, beside its culture score in
+  `companies.json`, and reused for 30 days before the AI is asked again; an unknown or failed
+  answer is asked again next scan. A posting's own signal always wins. Postings with no signal
+  either way (with `--llm none`, all but a `public` employer's) rank in the middle, not last.
 - `title`: jobs whose title fits a higher entry in `titles` first, then jobs that fit none. A
   job fits the title the AI classifier matched it to (its category, when scanned for your
   survey's titles) and the first title whose every word is in the posting's title, in any
@@ -118,7 +122,11 @@ the ones a row
 doesn't have yet; culture, mission and the employer's job security only with the AI on). After
 you change `mission`, it also rates stored jobs again against the new causes: each rating
 remembers the causes it was judged against (spacing and case aside), so one against the same
-causes is kept. Clearing `mission` leaves stored ratings as they are, and a rating you
+causes is kept. Jobs a scan no longer finds are rated again without one: the page does it in the
+background once you save the causes question, and after a change to `prefs.yaml` itself
+`job-pipeline rerate-mission` does (`--account` for a ui account). Both read the posting `add`
+saved for a job, and go by the company and title for the others, whose postings aren't kept, until
+a rescan reads them. Clearing `mission` leaves stored ratings as they are, and a rating you
 corrected, or one on a job you have started on, is never replaced.
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the

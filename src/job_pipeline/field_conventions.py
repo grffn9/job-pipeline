@@ -219,9 +219,12 @@ def guidance(convention: Convention, answers: Mapping | None = None) -> str:
 
 
 def headings(path: Path) -> list[str]:
-    """The text of each paragraph of a saved .docx that is short enough to be a heading."""
+    """The text of each paragraph of a saved .docx that is short enough to be a heading, but
+    for those in text boxes, which stand beside the text and so have no place in its order."""
     found = []
     for block in docx_page.read(path).get("blocks", []):
+        if block.get("box"):
+            continue
         text = "".join(r.get("text", "") for r in block.get("runs", []) if "text" in r).strip()
         if text and len(text) <= 40:
             found.append(text)

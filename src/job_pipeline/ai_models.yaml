@@ -98,6 +98,10 @@ accounts:
 # bias: a small score nudge. CLIs keep their old order (Copilot, then Gemini, then Claude) so
 # subscription quota is spent before API money, and Claude quota last.
 # effort: the reasoning effort sent to an API model; left out, the model's default.
+# webTool: a Claude API model's search tool; "builtin" on an openai backend whose model searches
+# by itself, so the request asks for no search plugin.
+# recall: web tasks a backend without web search may answer from what the model knows, used only when
+# no backend that searches can take them. Only for answers that are checked afterwards.
 # ownOnly: runs only on a signed-in person's own key, never on one set for the server.
 templates:
   claude-api: &claude-api
@@ -325,9 +329,13 @@ backends:
 
   # The owner's plans through ai-plans' OpenAI-compatible endpoint (AI_PLANS_URL; unset or empty:
   # the service on the server's Docker network). Model `plans` tries Claude, then ChatGPT, then
-  # Antigravity. Text in, text out: no web search and no tools, so it takes only the tasks that
-  # need neither. Never the server's own AI: only the person whose profile gives the key uses it.
-  - id: plans
+  # Antigravity. Model `plans-web` lets them search the web and read pages, and takes every web
+  # task; `plans` has no tools. If plans-web fails, `plans` still drafts companies and commute
+  # tiers (the person reviews both) and proposes job boards (probed before they are saved) from
+  # what the models know. Never the server's own AI: only the person whose profile
+  # gives the key uses it.
+  - &plans
+    id: plans
     label: Your plans
     account: plans
     adapter: openai
@@ -338,7 +346,19 @@ backends:
     web: false
     sandboxed: true
     price: { input: 0, output: 0 }
-    skills: { classify: 9, enrich: 9, mission: 9, stability: 9, read_posting: 9, suggest_titles: 9 }
+    recall: [suggest_companies, draft_commute, find_board]
+    skills:
+      { classify: 9, enrich: 9, mission: 9, stability: 9, read_posting: 9, suggest_titles: 9,
+        suggest_companies: 7, draft_commute: 6, find_board: 5 }
+  - <<: *plans
+    id: plans-web
+    label: Your plans (web search)
+    model: plans-web
+    web: true
+    webTool: builtin
+    recall: []
+    skills:
+      { suggest_companies: 9, draft_commute: 9, scan_site: 9, company_culture: 9, find_board: 9 }
 
   # Decision models on OpenRouter's Decisions API: they answer typed questions with
   # probabilities instead of writing text, in about 150 ms for about $0.00006 a decision, so they

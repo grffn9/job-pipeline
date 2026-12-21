@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
-from test_docx_page import docx
+from test_docx_page import docx, margin_xml, package, picture, rels, text_box
 
 from job_pipeline import docx_page, ui
 
@@ -84,7 +84,11 @@ SHEETS = """
 
 
 def sheets(page, tmp_path, body):
-    layout = docx_page.read(docx(tmp_path, body))
+    return drawn(page, docx(tmp_path, body))
+
+
+def drawn(page, path):
+    layout = docx_page.read(path)
     return page.evaluate(SHEETS, json.loads(json.dumps(layout)))
 
 
@@ -160,3 +164,64 @@ def test_a_row_splits_only_where_no_cell_has_a_line_across_the_cut(page, tmp_pat
     got = sheets(page, tmp_path, body + f"<w:tbl>{grid}<w:tr>{cells}</w:tr></w:tbl>")
     # 73 pt left: a cut at 25 pt would slice the 50 pt line "big", so it cuts at 50 pt
     assert got == [[*(f"line {n}" for n in range(1, 24)), "a", "b", "big"], ["c", "d", "big2"]]
+
+
+def test_a_row_leaves_no_line_of_a_widow_controlled_cell_paragraph_alone(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    cell = para("a", "b", "c", ppr="<w:widowControl/>")
+    got = sheets(page, tmp_path, body + table((cell, "")))
+    assert got == [[f"line {n}" for n in range(1, 24)], ["a", "b", "c"]]
+
+
+def test_a_row_does_not_split_inside_a_cell_paragraph_that_keeps_its_lines(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    cell = para("a") + para("b", "c", ppr="<w:keepLines/>")
+    got = sheets(page, tmp_path, body + table((cell, "")))
+    assert got == [[*(f"line {n}" for n in range(1, 24)), "a"], ["b", "c"]]
+
+
+def test_a_table_whose_header_row_alone_fits_starts_on_the_next_sheet(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 25))
+    rows = [(para("head"), "<w:tblHeader/>"), (para("row 1"), ""), (para("row 2"), "")]
+    got = sheets(page, tmp_path, body + table(*rows))
+    assert got == [[f"line {n}" for n in range(1, 25)], ["head", "row 1", "row 2"]]
+
+
+def test_every_sheet_has_the_header_and_footer_and_a_tall_header_pushes_the_text_down(
+    page, tmp_path
+):
+    lines = [f"line {n}" for n in range(1, 28)]
+    sect = '<w:sectPr><w:headerReference r:id="h"/><w:footerReference r:id="f"/></w:sectPr>'
+    parts = {
+        "_rels__document.xml.rels": rels(h="h.xml", f="f.xml"),
+        "h.xml": margin_xml("hdr", para("Jane Doe", "jane@example.com", "Denver")),
+        "f.xml": margin_xml("ftr", para("foot")),
+    }
+    got = drawn(page, package(tmp_path, para(*lines) + sect, **parts))
+    # the header ends 36 + 75 pt down, past the 72 pt margin: 609 pt are left, 24 lines
+    head = ["Jane Doe", "jane@example.com", "Denver"]
+    assert got == [[*head, *lines[:24], "foot"], [*head, *lines[24:], "foot"]]
+
+
+def test_an_image_has_its_size_and_is_never_cut_between_sheets(page, tmp_path):
+    body = "".join(para(f"line {n}") for n in range(1, 24))
+    tall = picture(cx=914400, cy=1270000)  # 72 by 100 pt, and 73 pt are left
+    free = '<w:spacing w:before="0" w:after="0"/>'
+    body += f"<w:p><w:pPr>{free}</w:pPr><w:r><w:t>photo</w:t><w:br/></w:r>{tall}</w:p>"
+    got = drawn(page, package(tmp_path, body))
+    assert got == [[*(f"line {n}" for n in range(1, 24)), "photo"], []]
+    sizes = page.evaluate("""() => [...document.querySelectorAll(".doc-image")].map((image) => {
+      const clip = image.closest(".doc-clip").getBoundingClientRect();
+      const r = image.getBoundingClientRect();
+      const whole = r.top >= clip.top - 1 && r.bottom <= clip.bottom + 1;
+      return [image.offsetWidth, image.offsetHeight, whole];
+    })""")
+    assert sizes == [[96, 133, False], [96, 133, True]]  # drawn on both, shown on the second
+
+
+def test_a_text_boxs_text_is_drawn_in_flow(page, tmp_path):
+    holder = (
+        f"<w:p><w:pPr>{EXACT}</w:pPr><w:r><w:t>Jane</w:t></w:r>{text_box(para('Skills'))}</w:p>"
+    )
+    got = drawn(page, package(tmp_path, holder + para("Experience")))
+    assert got == [["Jane", "Skills", "Experience"]]
