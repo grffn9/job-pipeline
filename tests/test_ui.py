@@ -3644,6 +3644,34 @@ def test_a_rule_the_form_shows_is_recorded_and_its_essays_not_offered(site):
     assert post(site, "/api/review/add", body)[0] == 409
 
 
+def test_the_form_check_backs_up_the_database_before_it_saves_a_rule(site):
+    packet(site, letter=False, answers=False)
+    site.ws.backups = site.tmp_path / "runs"
+    folder = site.ws.backups / date.today().isoformat() / "backup"
+    site.ws.read_form = FakeForm(FORM)  # no rule: nothing to save
+    assert post(site, "/api/review/form", {"id": site.ids.ready})[0] == 200
+    assert not folder.exists()
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    site.ws.read_form = FakeForm([*FORM, rule])
+    assert post(site, "/api/review/form", {"id": site.ids.ready})[0] == 200
+    (backup,) = folder.glob("jobs-*.db")
+    with JobDB(backup) as db:
+        assert not db.get(site.ids.ready)["ai_rule"]  # the database as it was before
+    assert "Do not use AI" in stored(site, site.ids.ready)["ai_rule"]
+
+
+def test_a_form_check_on_a_job_with_a_rule_writes_nothing(site):
+    packet(site, letter=False, answers=False)
+    with site.ws.open_db() as db:
+        db.set_ai_rule(site.ids.ready, "Do not use AI.")
+    site.ws.backups = site.tmp_path / "runs"
+    rule = Field("AI policy", "choice", True, "q9", "Do not use AI tools to write your answers.")
+    site.ws.read_form = FakeForm([*FORM, rule])
+    assert post(site, "/api/review/form", {"id": site.ids.ready})[0] == 200
+    assert stored(site, site.ids.ready)["ai_rule"] == "Do not use AI."
+    assert not (site.ws.backups / date.today().isoformat() / "backup").exists()
+
+
 @pytest.mark.parametrize("reply", [None, RuntimeError("board changed")])
 def test_a_form_the_server_cant_read_says_so_and_the_add_still_works(site, reply):
     packet(site, letter=False)
