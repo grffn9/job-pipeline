@@ -14,6 +14,7 @@
   const ZIP = /^\d{5}(-\d{4})?$/; // as onboarding.py checks it
   const VARIANTS_PATH = "/api/onboarding/variants"; // GET them; POST .../add, /remove or /draft
   const VARIANTS_POLL = 3000;
+  const UPLOAD_PATH = "/api/onboarding/files/"; // + the upload step's id: POST its file, GET it back
   const LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"; // GET it; POST .../remove discards it
   const LETTER_DRAFT_NAME = "cover_letter.docx"; // onboarding.LETTER_DRAFT
   const DRAFTED = "Skipped: every letter follows the style drafted for you";
@@ -686,7 +687,7 @@
       draw();
       refreshNext();
       try {
-        applyView(await uploadFile(`/api/onboarding/files/${encodeURIComponent(step.id)}`, file));
+        applyView(await uploadFile(`${UPLOAD_PATH}${encodeURIComponent(step.id)}`, file));
       } catch (e) {
         showStepError(`Couldn't upload ${file.name}: ${e.message}`);
       }
@@ -1673,6 +1674,12 @@
             { class: "summary-file" },
             el("span", { class: "summary-file-name", text: v.name }),
             el("span", { class: "muted", text: bytes(v.size) }),
+            el("a", {
+              href: `${UPLOAD_PATH}${encodeURIComponent(step.id)}`,
+              download: v.name,
+              "aria-label": `Download ${v.name}`,
+              text: "Download",
+            }),
           );
         }
         return keepsDraft(step) ? letterDraftView() : quiet("Skipped: we'll use a standard style");

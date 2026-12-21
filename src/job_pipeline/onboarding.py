@@ -1345,6 +1345,25 @@ class Onboarding:
             self._write(answers)
             return self._shown(answers)
 
+    def uploaded(self, step_id: str) -> tuple[Path, str] | None:
+        """The file saved for an upload step and the name the person uploaded it as; None for a
+        step with no upload, a skipped one or a question that takes no file. Only save_file's
+        own name in this folder: any other path in answers.json is never followed."""
+        spec = _BY_ID.get(step_id)
+        if spec is None or spec["kind"] != "file":
+            return None
+        with self._lock:
+            saved = self._read()["answers"].get(step_id)
+        if not isinstance(saved, dict):
+            return None
+        stored, name = saved.get("file"), saved.get("name")
+        if stored not in [f"{step_id}{ext}" for ext in spec["accept"]]:
+            return None
+        path = self.folder / stored
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path, name if isinstance(name, str) and name else stored
+
     def skip(self, step_id: str) -> dict:
         """Skip an optional upload (None: use a standard style), dropping any file it had. A
         cover letter skipped already keeps the style drafted for it, if any: drop_letter_draft

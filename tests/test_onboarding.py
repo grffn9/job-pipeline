@@ -611,6 +611,32 @@ def test_a_skipped_cover_letter_has_no_style_file_until_one_was_drafted_earlier(
     assert (dest / "cover_letter_template.docx").read_bytes() == DOCX
 
 
+def test_an_upload_is_found_under_the_name_it_was_uploaded_as(tmp_path):
+    store = Onboarding(tmp_path / "survey")
+    assert store.uploaded("resume") is None  # not answered yet
+    store.save_file("resume", "My CV.docx", DOCX)
+    assert store.uploaded("resume") == (tmp_path / "survey" / "resume.docx", "My CV.docx")
+    store.skip("cover_letter")
+    (tmp_path / "survey" / "cover_letter.docx").write_bytes(DOCX)  # a draft is no upload
+    assert store.uploaded("cover_letter") is None
+    assert store.uploaded("fields") is None and store.uploaded("no-such-step") is None
+    (tmp_path / "survey" / "resume.docx").unlink()
+    assert store.uploaded("resume") is None
+
+
+@pytest.mark.parametrize("stored", ["../other/resume.docx", "answers.json", "cover_letter.docx", 3])
+def test_only_an_upload_steps_own_file_is_ever_found(tmp_path, stored):
+    store = Onboarding(tmp_path / "survey")
+    store.save_file("resume", "cv.docx", DOCX)
+    store.save_file("cover_letter", "letter.docx", DOCX)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "resume.docx").write_bytes(DOCX)
+    saved = json.loads(store.path.read_text(encoding="utf-8"))
+    saved["answers"]["resume"]["file"] = stored
+    store.path.write_text(json.dumps(saved), encoding="utf-8")
+    assert store.uploaded("resume") is None
+
+
 def test_skipping_the_cover_letter_again_keeps_the_drafted_style(tmp_path):
     store = Onboarding(tmp_path)
     store.skip("cover_letter")

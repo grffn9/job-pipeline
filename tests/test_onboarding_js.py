@@ -175,6 +175,15 @@ def test_variants_drafted_in_the_background_show_once_they_are_ready():
     assert [c["path"] for c in shown["calls"]].count("/api/onboarding/variants") == 1
 
 
+def test_the_summary_links_each_upload_to_its_file():
+    view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
+    shown = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])
+    uploads = [x for x in shown["links"] if x["href"].startswith("/api/onboarding/files/")]
+    assert uploads == [
+        {"text": "Download", "href": "/api/onboarding/files/resume", "download": RESUME["name"]}
+    ]
+
+
 def test_the_drafted_cover_letter_can_be_dropped_from_the_summary():
     view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
     after = json.loads(json.dumps(view))
