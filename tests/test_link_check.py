@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from job_pipeline import http, link_check
+from job_pipeline.db import ENTERED_MANUAL
 from job_pipeline.link_check import CLOSED, MISSING, OTHER_PAGE, UNREADABLE, problem
 from job_pipeline.models import Job
 from job_pipeline.sources import ashby
@@ -289,6 +290,30 @@ def test_a_page_that_only_embeds_the_posting_is_good_only_while_the_board_has_it
     entry = {"source": "ashby", "org": "acme", "job_link": site.url + page + "{id}"}
     rows = [
         saved(site, i, page + id_, source="ashby", job_id=f"ashby:acme:{id_}")
+        for i, id_ in enumerate((live, gone), 1)
+    ]
+    got = link_check.check_saved(rows, {"Acme": entry}, pace=no_pace())
+    assert [(c.id, c.problem) for c in got] == [(1, ""), (2, OTHER_PAGE)]
+
+
+def test_a_hand_added_company_site_link_is_good_only_while_ashby_lists_it(
+    site, checking, monkeypatch
+):
+    """The person's link is all that ties the job to its board: it has no board id stored."""
+    live, gone = "c8e7cb17-1934-499d-8f0b-7a5976a8ffd2", "0b6f3f5e-58a1-4c39-a2c4-9d2c7a1e5f00"
+    page = "/careers/joblistings?ashby_jid="
+    site.pages[page + live] = site.pages[page + gone] = (200, "<title>Open Roles</title>")
+
+    def reply(url, body):
+        assert body["variables"]["organizationHostedJobsPageName"] == "acme"
+        posting_id = body["variables"]["jobPostingId"]
+        found = {"id": posting_id, "title": "ML Engineer", "descriptionHtml": "<p>Build.</p>"}
+        return {"data": {"jobPosting": found if posting_id == live else None}}
+
+    monkeypatch.setattr(ashby, "post_json", reply)
+    entry = {"source": "ashby", "org": "acme", "job_link": site.url + page + "{id}"}
+    rows = [
+        saved(site, i, page + id_, source="manual", job_id="", entered=ENTERED_MANUAL)
         for i, id_ in enumerate((live, gone), 1)
     ]
     got = link_check.check_saved(rows, {"Acme": entry}, pace=no_pace())
