@@ -153,9 +153,9 @@ them) or the resume, and the review shows it once it's written and checked as a 
 letter** (or resume, or essay answers): it asks first, deletes that piece with any changes made to
 it, and notes the removal in notes.md; a piece the build wrote never offers it. When the packet
 already has essay answers and the form asks more, pick **More essay questions** and paste them:
-the AI drafts them after the answers already there, which stay as they were, with each new one's
-length against its limit (`job-pipeline revise <id> answers --add --request "..."`), and **Undo
-last change** takes them back off. Neither works while a run is working on the packet.
+the AI drafts them after the answers already there, which stay as they were and whose stories it is
+told not to repeat, with each new one's length against its limit (`job-pipeline revise <id> answers
+--add --request "..."`), and **Undo last change** takes them back off. Neither works while a run is working on the packet.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
 with the essay questions and their help text filled in for you to check. For a packet with essay

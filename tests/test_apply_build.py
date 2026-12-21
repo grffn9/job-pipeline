@@ -3147,6 +3147,29 @@ def test_more_essay_questions_are_drafted_after_the_answers_already_there(env):
     assert path.read_text(encoding="utf-8") == before
 
 
+def test_more_essay_questions_are_told_which_ones_are_already_answered(env):
+    path = essays_built(env)
+    asked = apply.answered_questions(path.read_text(encoding="utf-8"))
+    assert len(asked) == 2
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    listed, _, done = runner.prompts[0].partition("### Questions already answered")
+    assert "1. Why now?" in listed
+    assert "`answers.md`" in done and "don't repeat a story" in done
+    assert all(f"- {q}\n" in done and q not in listed for q in asked)
+
+
+def test_a_first_draft_of_the_essays_lists_no_answered_questions(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, runner = env.build(FakeRunner([Run(), Run(answers=answers(WHY, STORY))]), essays=True)
+    assert out.status == "built", out.message
+    assert "already answered" not in runner.prompts[1]
+    (env.folder() / "answers.md").unlink()
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    assert "already answered" not in runner.prompts[0]
+
+
 def test_a_failed_run_for_more_questions_leaves_the_answers_as_they_were(env):
     path = essays_built(env)
     before = tree(env.folder())
