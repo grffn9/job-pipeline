@@ -3,7 +3,8 @@
 //   {script, views: {path: view}, actions: ["submit" | "upload" | "click:<label>" | "wait", ...],
 //    fake_timers?: bool, connected?: bool}
 // `views` maps each API path to what it answers ("POST <path>" for a POST only, "*" for any other
-// path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again.
+// path); a view {"sequence": [a, b, ...]} answers a, then b, ..., then the last one again;
+// {"fails": message} refuses the request with that error.
 // "upload" picks a file on the shown file question, "click:<label>" clicks the button with
 // that text or aria-label, "slide:<n>" moves the shown slider to n, "toggle:<i>" ticks or
 // unticks the i-th company, and "set:<id>=<value>" types value into the input with that id.
@@ -142,7 +143,9 @@ async function main() {
   };
   const api = async (path, body) => {
     const resp = await fetch(path, body === undefined ? {} : { method: "POST", body });
-    return resp.json();
+    const view = await resp.json();
+    if (view && view.fails) throw new Error(view.fails);
+    return view;
   };
   let reloads = 0;
   const progress = [];

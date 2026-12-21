@@ -46,4 +46,4 @@ profiles/
 test-traces/
 
 # Node.js dependencies (model-backends)
-node_modules/
+node_modules

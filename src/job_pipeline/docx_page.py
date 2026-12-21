@@ -12,22 +12,31 @@ It is a close preview, not Word's own layout: lines break where the browser brea
 the fonts the viewer has, and pages break between those lines as Word's rules say (keep with
 next, keep lines together, widow control: the flags each paragraph carries; a table's header
 rows and rows that can't split: the flags each row carries). Contextual and
-auto spacing are worked out here. Images, text boxes, headers and footers are left out.
+auto spacing are worked out here. Every sheet gets the default header and footer of the body's
+section. An image is drawn in its line at its size, a floating one too, and a text box's
+paragraphs come after the paragraph it is anchored to: neither is placed where Word puts it.
+The layout only names an image; image() reads its bytes, from word/media/ alone.
 """
 
 from __future__ import annotations
 
 import math
+import posixpath
 import re
 import zipfile
 import zlib
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+_PIC = "{http://schemas.openxmlformats.org/drawingml/2006/picture}"
+_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 
 # Word's own defaults for what a document doesn't say: a Letter page with one-inch margins,
 # half-inch tab stops and 10 pt Times New Roman.
@@ -39,6 +48,26 @@ DEFAULT_FONT = "Times New Roman"
 DEFAULT_SIZE = 10
 DEFAULT_MAX_PAGES = 1
 MAX_BLOCKS = 5000  # a document longer than this is cut: the review is a preview, not a reader
+MAX_MARGIN_BLOCKS = 100  # the same for a header or footer, which is drawn on every sheet
+MARGIN_DISTANCE = 36  # a header's or footer's distance from the page's edge, unless it says
+
+# The most a part may unpack to: a small zip can hold gigabytes of zeros (a zip bomb).
+MAX_PART = 16 * 1024 * 1024
+MAX_IMAGE = 16 * 1024 * 1024
+MEDIA = "word/media/"
+_IMAGE_NAME = re.compile(r"\w[\w .\-]{0,127}", re.ASCII)  # a plain file name: no folders
+# The images a browser draws and that can't hold script, by how their bytes start. An SVG can
+# hold script, and no browser draws Word's EMF and WMF: none of those is ever served.
+_IMAGE_STARTS = (
+    (re.compile(rb"\x89PNG\r\n\x1a\n"), "image/png"),
+    (re.compile(rb"\xff\xd8\xff"), "image/jpeg"),
+    (re.compile(rb"GIF8[79]a"), "image/gif"),
+    (re.compile(rb"RIFF....WEBP", re.DOTALL), "image/webp"),
+    (re.compile(rb"BM"), "image/bmp"),
+)
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+_EMU = 12700  # the units a drawing is measured in, to a point
+_MAX_SIDE = 1584  # points: 22 inches, the largest page Word allows
 
 # Everything a damaged or unusual zip can raise while reading (as apply.docx_text).
 _UNREADABLE = (
@@ -75,15 +104,21 @@ _SYMBOLS = {0xF0B7: "•", 0xF0A7: "▪", 0xF06E: "■", 0xF0A8: "□",
 
 def read(path: Path) -> dict:
     """The page layout of a .docx: {page: {width, height, top, right, bottom, left}, tab: the
-    default tab stop, blocks: [paragraph | table | {kind: "break"}]}, in points. ValueError
-    when it isn't a Word document."""
+    default tab stop, blocks: [paragraph | table | {kind: "break"}], header and footer: {blocks,
+    distance: from the page's edge} or None}, in points. ValueError when it isn't a Word
+    document."""
     try:
         with zipfile.ZipFile(path) as z:
             z.getinfo("[Content_Types].xml")
-            root = ElementTree.fromstring(z.read("word/document.xml"))
+            root = ElementTree.fromstring(_unpacked(z, "word/document.xml", MAX_PART))
             parts = {
                 name: _part(z, f"word/{name}.xml")
                 for name in ("styles", "numbering", "settings", "theme/theme1")
+            }
+            rels = _rels(z, "word/document.xml")
+            margins = {
+                side: _margin_part(z, root.find(f"{_W}body"), side, rels)
+                for side in ("header", "footer")
             }
     except _UNREADABLE as e:
         raise ValueError(f"Not a readable .docx: {Path(path).name} ({e})") from e
@@ -91,7 +126,12 @@ def read(path: Path) -> dict:
         raise ValueError(f"Not a readable .docx: {Path(path).name} (no w:document)")
     body = root.find(f"{_W}body")
     doc = _Document(parts)
-    marked_blocks = doc.blocks(body, section_markers=True) if body is not None else []
+    doc.media = _media(rels)
+    try:
+        marked_blocks = doc.blocks(body, section_markers=True) if body is not None else []
+        drawn_margins = {side: _margin(doc, body, side, part) for side, part in margins.items()}
+    except RecursionError as e:  # nested deeper than any real document
+        raise ValueError(f"Not a readable .docx: {Path(path).name} (nested too deep)") from e
     sections = _sections(body, marked_blocks)
     blocks = [block for block in marked_blocks if block["kind"] != "section"]
     page = {k: sections[0][k] for k in LETTER} if sections else dict(LETTER)
@@ -100,13 +140,106 @@ def read(path: Path) -> dict:
         "tab": doc.default_tab,
         "blocks": blocks[:MAX_BLOCKS],
         "sections": sections,
+    } | drawn_margins
+
+
+def image(path: Path, name: str) -> tuple[bytes, str]:
+    """The bytes and content type of the image called name in a .docx's word/media/: a type a
+    browser draws and can't run, told from the bytes, whatever the name says. ValueError when
+    it has no such image, or one too big to show."""
+    if not _IMAGE_NAME.fullmatch(name):
+        raise ValueError("no such image in the document")
+    try:
+        with zipfile.ZipFile(path) as z:
+            data = _unpacked(z, MEDIA + name, MAX_IMAGE)
+    except _UNREADABLE as e:
+        raise ValueError("no such image in the document") from e
+    for start, kind in _IMAGE_STARTS:
+        if start.match(data):
+            return data, kind
+    raise ValueError("not an image the page can show")
+
+
+def _unpacked(z: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    """A part's bytes. BadZipFile when it unpacks to more than limit, whatever size the zip
+    says it has, or is packed in a way no .docx is."""
+    info = z.getinfo(name)
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise zipfile.BadZipFile(f"{name} is packed in an unknown way")
+    if info.file_size <= limit:
+        with z.open(info) as part:
+            data = part.read(limit + 1)
+        if len(data) <= limit:
+            return data
+    raise zipfile.BadZipFile(f"{name} is too big")
+
+
+def _rels(z: zipfile.ZipFile, part: str) -> dict[str, str]:
+    """The parts of the package that part refers to, by relationship id; never a link outside."""
+    folder, name = posixpath.split(part)
+    root = _part(z, f"{folder}/_rels/{name}.rels")
+    found = {}
+    for rel in root.findall(f"{_REL}Relationship") if root is not None else ():
+        rid, target = rel.get("Id"), rel.get("Target")
+        if rid and target and rel.get("TargetMode", "Internal") == "Internal":
+            found[rid] = posixpath.normpath(posixpath.join("/", folder, target)).lstrip("/")
+    return found
+
+
+def _media(rels: dict[str, str]) -> dict[str, str]:
+    """The names in word/media/ of the images rels refers to that image() may serve, by id."""
+    names = {rid: part.removeprefix(MEDIA) for rid, part in rels.items() if part.startswith(MEDIA)}
+    return {
+        rid: name
+        for rid, name in names.items()
+        if _IMAGE_NAME.fullmatch(name) and name.lower().endswith(_IMAGE_SUFFIXES)
+    }
+
+
+def _margin_part(
+    z: zipfile.ZipFile, body: ElementTree.Element | None, side: str, rels: dict[str, str]
+) -> tuple[ElementTree.Element, dict[str, str]] | None:
+    """The default header (or footer: side) of the body's section and the images it refers to.
+    A section that names none has the one of the section before it, as in Word."""
+    for sect in reversed(_section_properties(body)):
+        for ref in sect.findall(f"{_W}{side}Reference"):
+            if (_attr(ref, "type") or "default") == "default":
+                name = rels.get(ref.get(f"{_R}id") or "", "")
+                root = _part(z, name) if name else None
+                return None if root is None else (root, _media(_rels(z, name)))
+    return None
+
+
+def _section_properties(body: ElementTree.Element | None) -> list[ElementTree.Element]:
+    """Each section's w:sectPr in order, the body's own last."""
+    if body is None:
+        return []
+    return [*body.findall(f"{_W}p/{_W}pPr/{_W}sectPr"), *body.findall(f"{_W}sectPr")]
+
+
+def _margin(
+    doc: _Document,
+    body: ElementTree.Element | None,
+    side: str,
+    part: tuple[ElementTree.Element, dict[str, str]] | None,
+) -> dict | None:
+    """What the page draws in each sheet's top (or bottom) margin: {blocks, distance}."""
+    if part is None:
+        return None
+    root, doc.media = part
+    distance = _num(_section_properties(body)[-1].find(f"{_W}pgMar"), side)
+    return {
+        "blocks": doc.blocks(root)[:MAX_MARGIN_BLOCKS],
+        "distance": _pt(distance)
+        if distance is not None and 0 <= distance <= 31680
+        else MARGIN_DISTANCE,
     }
 
 
 def _part(z: zipfile.ZipFile, name: str) -> ElementTree.Element | None:
     """An optional part of the package: None when it isn't there or can't be read."""
     try:
-        return ElementTree.fromstring(z.read(name))
+        return ElementTree.fromstring(_unpacked(z, name, MAX_PART))
     except _UNREADABLE:
         return None
 
@@ -341,6 +474,7 @@ class _Document:
         self._styles(parts["styles"])
         self._numbering(parts["numbering"])
         self.counts: dict[str, dict[int, int]] = {}
+        self.media: dict[str, str] = {}  # the images of the part being read (_media)
 
     def _styles(self, styles: ElementTree.Element | None) -> None:
         self.styles: dict[str, ElementTree.Element] = {}
@@ -406,11 +540,13 @@ class _Document:
         out = list(self._blocks(parent, section_markers=section_markers))
         last: dict | None = None
         for block in out:
-            if block["kind"] == "table":
+            if block["kind"] == "table" and not block.get("box"):
                 last = None
             if block["kind"] != "p":
                 continue
             style, contextual = block.pop("_style"), block.pop("_contextual")
+            if block.get("box"):  # a text box stands apart from the paragraphs around it
+                continue
             if last is not None and last[0] == style:
                 if last[1]:
                     last[2]["after"] = 0
@@ -455,8 +591,11 @@ class _Document:
         if ppr.get("break_before"):
             yield {"kind": "break"}
         runs: list[dict] = []
+        boxes: list[_TextBox] = []
         for run in self.runs(p, self.base_rpr | style_rpr):
-            if run is _PAGE_BREAK:  # one paragraph: its space before and after stay at its ends
+            if isinstance(run, _TextBox):
+                boxes.append(run)
+            elif run is _PAGE_BREAK:  # one paragraph: its space before and after stay at its ends
                 yield shape | {"runs": _joined(runs), "after": 0}
                 yield {"kind": "break"}
                 shape = {k: v for k, v in shape.items() if k != "marker"} | {"before": 0}
@@ -464,6 +603,10 @@ class _Document:
             else:
                 runs.append(run)
         yield shape | {"runs": _joined(runs)}
+        for box in boxes:
+            for block in self._blocks(box.content):
+                if block["kind"] != "break":  # one in a text box doesn't break the page
+                    yield block | {"box": True}
 
     def runs(self, parent: ElementTree.Element, base: dict) -> Iterator[dict | object]:
         for child in parent:
@@ -482,9 +625,11 @@ class _Document:
         if props.get("vanish"):
             return
         style = _run_style(props)
-        for child in r:
+        for child in _known(r):
             tag = child.tag.removeprefix(_W)
-            if tag == "t":
+            if tag in ("drawing", "pict"):
+                yield from self.drawing(child)
+            elif tag == "t":
                 yield {"text": child.text or ""} | style
             elif tag == "tab":
                 yield {"tab": True}
@@ -496,6 +641,30 @@ class _Document:
                 char = _symbol(_attr(child, "char"))
                 if char:
                     yield {"text": char} | style
+
+    def drawing(self, elem: ElementTree.Element) -> Iterator[dict | object]:
+        """A w:drawing's picture (or a w:pict's nothing), then each text box in it. A picture
+        behind the text (a background, a watermark) would push the text down, so it is left
+        out."""
+        for frame in elem:
+            pic = frame.find(f"{_A}graphic/{_A}graphicData/{_PIC}pic")
+            if pic is None or (frame.get("behindDoc") or "0").lower() not in _OFF:
+                continue
+            extent = frame.find(f"{_WP}extent")
+            width, height = (_side(extent, name) for name in ("cx", "cy"))
+            if width and height:
+                blip = pic.find(f"{_PIC}blipFill/{_A}blip")
+                rid = blip.get(f"{_R}embed") if blip is not None else None
+                about = frame.find(f"{_WP}docPr")
+                alt = " ".join((about.get("descr") or "").split()) if about is not None else ""
+                yield {
+                    "image": self.media.get(rid or ""),  # None: a type the page can't show
+                    "width": width,
+                    "height": height,
+                    "alt": alt[:300],
+                }
+        for content in _text_boxes(elem):
+            yield _TextBox(content)
 
     def marker(self, num: tuple, lvl: ElementTree.Element, mark: dict) -> dict:
         """A list paragraph's number or bullet, counted from the ones before it."""
@@ -561,6 +730,45 @@ class _Document:
 
 
 _PAGE_BREAK = object()
+
+
+@dataclass
+class _TextBox:
+    """A text box met in a paragraph's runs: its content is drawn after the paragraph."""
+
+    content: ElementTree.Element
+
+
+def _known(parent: ElementTree.Element) -> Iterator[ElementTree.Element]:
+    """parent's children, with each mc:AlternateContent replaced by what is in its first
+    choice, or in its fallback when it has none: never both, which say the same thing twice."""
+    for child in parent:
+        if child.tag == f"{_MC}AlternateContent":
+            chosen = child.find(f"{_MC}Choice")
+            if chosen is None:
+                chosen = child.find(f"{_MC}Fallback")
+            if chosen is not None:
+                yield from _known(chosen)
+        else:
+            yield child
+
+
+def _text_boxes(elem: ElementTree.Element) -> Iterator[ElementTree.Element]:
+    """The content of each text box in a drawing, but not of those inside another's."""
+    for child in _known(elem):
+        if child.tag == f"{_W}txbxContent":
+            yield child
+        else:
+            yield from _text_boxes(child)
+
+
+def _side(extent: ElementTree.Element | None, name: str) -> float:
+    """A drawing's width or height in points, at most a page's; 0 when it has none."""
+    try:
+        value = float(extent.get(name) or 0) / _EMU if extent is not None else 0
+    except ValueError:
+        return 0
+    return round(min(value, _MAX_SIDE), 2) if value > 0 else 0
 
 
 def _shape(ppr: dict, mark: dict) -> dict:
@@ -793,6 +1001,8 @@ def resolve_layout(
 
 def _block_height(block: Mapping, page_width: float) -> float:
     """Rough vertical height of a single block in points for page-count estimation."""
+    if block.get("box"):  # a text box floats beside the text: it takes no room of its own
+        return 0.0
     if block.get("kind") == "table":
         total = 0.0
         for row in block.get("rows", []):

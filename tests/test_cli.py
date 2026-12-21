@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import sys
 import threading
 from datetime import date
 from pathlib import Path
@@ -2620,8 +2621,6 @@ def test_apply_fill_uses_the_browser_and_profile_from_the_environment(filling, m
     "argv",
     [
         ["3", "--fill", "--agent-fill"],
-        ["1", "2", "--agent-fill"],
-        ["--top", "1", "--agent-fill"],
         ["3", "--agent-fill", "--open"],
         ["3", "--agent-fill", "--dry-run"],
     ],
@@ -2730,6 +2729,151 @@ def test_apply_agent_fill_stops_on_blocker(filling, monkeypatch, capsys):
 
 
 SIGN_IN = "a sign-in or account step"
+
+
+@pytest.fixture
+def several(filling, monkeypatch):
+    """filling with fill.shared faked (its browsers in ns.browsers, each recording what was done
+    in it) and run_agent_fill faked: it answers from ns.stopped[url] (a list of blockers, one a
+    run) and records each run as (url, jobs built by then, endpoint, resumed) in ns.agent_runs."""
+    from contextlib import contextmanager
+
+    from job_pipeline import agent_fill, fill
+
+    filling.browsers, filling.agent_runs, filling.stopped = [], [], {}
+
+    @contextmanager
+    def fake_shared(*, profile_dir, channel=None, **kw):
+        log = []
+        browser = SimpleNamespace(
+            endpoint="ws://127.0.0.1:9/x", log=log, profile_dir=profile_dir,
+            show=lambda url, until: (log.append(f"show {url}"), until(None)),
+            wait=lambda: log.append("wait"),
+        )  # fmt: skip
+        filling.browsers.append(browser)
+        yield browser
+        log.append("closed")
+
+    def fake_run_agent_fill(url, person, resume, letter, answers, spec, log_dir, **kw):
+        built = [b.row["id"] for b in filling.built]
+        filling.agent_runs.append((url[-2:], built, kw.get("endpoint"), kw.get("resumed")))
+        assert "closed" not in filling.browsers[-1].log
+        why = filling.stopped.get(url[-2:]) or [None]
+        stopped = why.pop(0)
+        if isinstance(stopped, Exception):
+            raise stopped
+        return agent_fill.AgentFillResult(stopped, "", success=stopped is None)
+
+    monkeypatch.setattr(fill, "shared", fake_shared)
+    monkeypatch.setattr(agent_fill, "run_agent_fill", fake_run_agent_fill)
+    return filling
+
+
+@pytest.mark.parametrize("argv", [["3", "4"], ["--top", "2"]])
+def test_apply_agent_fill_fills_several_jobs_once_all_are_built(several, capsys, argv):
+    if argv[0] == "--top":
+        with JobDB(several.db) as db:
+            db.update(1, status="skipped")
+            db.update(2, status="skipped")
+    packet_files("3_Acme_AIEngineer")
+    packet_files("4_Acme_AppliedScientist")
+    assert run_apply(several, *argv, "--agent-fill") == 0
+    ws = "ws://127.0.0.1:9/x"
+    runs = sorted(several.agent_runs)
+    assert [(url, sorted(built), end) for url, built, end, _ in runs] == [
+        ("77", [3, 4], ws),
+        ("88", [3, 4], ws),
+    ]
+    [browser] = several.browsers  # one window, left open for the person after the last form
+    assert browser.log == ["wait", "closed"]
+    assert browser.profile_dir == cli.ROOT / "browser-profile"
+    out = capsys.readouterr().out
+    assert out.count("filled in visible browser") == 2
+    assert "Close the browser when you're done" in out
+
+
+def ready(ns, job_id, name, resume=True):
+    with JobDB(ns.db) as db:
+        db.mark_ready(job_id, name)
+    folder = packet_files(name)
+    if not resume:
+        (folder / f"{name}_Resume.docx").unlink()
+    return folder
+
+
+@pytest.mark.parametrize("why", ["failed", "no resume", "blocker", "ruled build", "ruled read",
+                                 "agent error"])  # fmt: skip
+def test_apply_agent_fill_goes_on_past_a_job_it_cannot_fill(several, monkeypatch, capsys, why):
+    from job_pipeline import agent_fill, apply
+
+    name = "3_Acme_AIEngineer"
+    ready(several, 4, "4_Acme_AppliedScientist")
+    if why in ("failed", "ruled build"):
+        status = "failed" if why == "failed" else "skipped"
+        several.results[3] = apply.Outcome(3, status, name, f"the reason: {why}")
+        said = f"the reason: {why}"
+    elif why == "no resume":
+        ready(several, 3, name, resume=False)
+        said = "isn't in its packet"
+    elif why == "blocker":
+        ready(several, 3, name)
+        several.stopped["77"] = [SIGN_IN]
+        said = f"stopped by {SIGN_IN}"
+    elif why == "agent error":
+        ready(several, 3, name)
+        several.stopped["77"] = [OSError("claude went away")]
+        said = "claude went away"
+    else:
+        folder = ready(several, 3, name)
+        (folder / "notes.md").write_text("The application form wasn't read.", encoding="utf-8")
+
+        def fake_read_form(url, spec, log_dir, **kw):
+            assert several.browsers == []  # the shared browser would hold the profile
+            return [], "Do not use AI to complete this application.", None
+
+        monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+        said = "a rule on applicants using AI"
+    monkeypatch.setattr(cli, "_terminal", lambda: False)
+    assert run_apply(several, "3", "4", "--agent-fill") == 1
+    filled = {"77", "88"} if why in ("blocker", "agent error") else {"88"}
+    assert {run[0] for run in several.agent_runs} == filled
+    out = capsys.readouterr().out
+    assert said in out
+    assert "Applied Scientist: filled in visible browser" in out
+    assert "AI Engineer: filled in visible browser" not in out
+    assert several.browsers[0].log == ["wait", "closed"]
+
+
+def test_apply_agent_fill_clears_a_blocker_in_the_browser_the_forms_share(several, monkeypatch):
+    from job_pipeline import fill
+
+    ready(several, 3, "3_Acme_AIEngineer")
+    ready(several, 4, "4_Acme_AppliedScientist")
+    several.stopped["77"] = [SIGN_IN, None]
+    monkeypatch.setattr(cli, "_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda q="": "")
+    monkeypatch.setattr(fill, "hold", lambda *a, **kw: pytest.fail("a second browser"))
+    assert run_apply(several, "3", "4", "--agent-fill") == 0
+    assert [(run[0], run[3]) for run in several.agent_runs] == [
+        ("77", None), ("77", SIGN_IN), ("88", None),
+    ]  # fmt: skip
+    shown, *rest = several.browsers[0].log
+    assert shown.startswith("show https://") and shown.endswith("77")
+    assert rest == ["wait", "closed"]
+
+
+def test_apply_agent_fill_for_several_jobs_needs_playwright_before_it_builds(
+    several, monkeypatch, capsys
+):
+    from job_pipeline import fill
+
+    def missing():
+        raise fill.FillError("--fill needs Playwright: run `uv sync --extra fill`")
+
+    monkeypatch.setattr(fill, "check", missing)
+    assert run_apply(several, "3", "4", "--agent-fill") == 2
+    assert several.built == [] and several.agent_runs == []
+    assert "uv sync --extra fill" in capsys.readouterr().out
 
 
 @pytest.fixture
@@ -3389,6 +3533,40 @@ def test_a_read_that_stops_says_why_and_keeps_no_read(reading, capsys, reply, wh
     result = progress.read(folder)["results"]["1"]
     assert result["state"] == "failed" and why in result["message"]
     assert why in capsys.readouterr().out
+
+
+def test_a_failed_read_keeps_the_agents_prompt_and_output(applying, monkeypatch, capsys):
+    from job_pipeline import agent, agent_fill
+
+    argv = [sys.executable, "-c", "import sys; sys.stdin.read(); print('No form here.')"]
+    monkeypatch.setattr(agent_fill, "agent_fill_argv", lambda spec, cfg: argv)
+    monkeypatch.setattr(agent, "_exe", lambda name: name)
+    assert run_read_form(applying, "1") == 1
+    [log] = cli._runs_root().glob("*/read-form-1-*/agent_read")
+    assert "reading an application form" in (log / "prompt.md").read_text(encoding="utf-8")
+    assert "No form here." in (log / "agent.out.log").read_text(encoding="utf-8")
+    assert str(log) in capsys.readouterr().out
+
+
+def test_apply_agent_fill_uses_a_saved_browser_read_for_a_packet_whose_form_was_unread(
+    blocked, monkeypatch, capsys
+):
+    from job_pipeline import agent_fill, forms
+
+    folder = cli.ROOT / "applications" / "3_Acme_AIEngineer"
+    (folder / "notes.md").write_text("The application form wasn't read.", encoding="utf-8")
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: pytest.fail("read again"))
+    url = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=77"
+    kept, blocked.stops = cli._runs_root() / "forms" / "3.json", 0
+    fields = [forms.Field("Resume", "file", True, "resume")]
+    agent_fill.save_form(kept, fields, url=url, text="Apply here.")
+    assert run_apply(blocked, "3", "--agent-fill") == 0
+    assert "using the browser's read of its form" in capsys.readouterr().out
+    agent_fill.save_form(kept, fields, url=url, rule="Do not use AI.")  # and its rule stops it
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert len(blocked.agent_runs) == 1
+    with JobDB(blocked.db) as db:
+        assert db.get(3)["ai_rule"] == "Do not use AI."
 
 
 def test_read_form_runs_on_the_browser_profile_its_run_names(reading, monkeypatch, tmp_path):

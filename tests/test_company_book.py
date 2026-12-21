@@ -414,3 +414,65 @@ def test_forgetting_a_company_drops_its_culture_score(tmp_path):
     book.record_culture("Acme", 3)
     book.forget("acme")
     assert book.culture_score("Acme") is None
+
+
+# --- the AI's judgement of each company's job security, kept between scans ---
+
+
+@pytest.mark.parametrize("signal", [1, -1, 0])
+def test_a_stability_judgement_is_kept_with_when_it_was_made(tmp_path, signal):
+    CompanyBook(tmp_path, clock=Clock()).record_stability("Acme  AI", signal)
+    saved = json.loads((tmp_path / BOOK_FILE).read_text(encoding="utf-8"))
+    assert saved["companies"]["acme ai"]["stability"] == {"signal": signal, "at": 1_790_000_000.0}
+
+
+def test_a_stability_judgement_is_fresh_until_it_is_the_keep_age_old(tmp_path):
+    clock = Clock()
+    book = CompanyBook(tmp_path, clock=clock)
+    assert book.stability_signal("Acme") is None  # never judged
+    book.record_stability("Acme", -1)
+    assert CompanyBook(tmp_path, clock=clock).stability_signal(" ACME ") == -1
+    clock.now += 30 * DAY - 1
+    assert book.stability_signal("Acme") == -1
+    clock.now += 1
+    assert book.stability_signal("Acme") is None
+    assert book.stability_signal("Acme", keep_days=31) == -1
+    clock.now -= 31 * DAY  # made at a time still to come
+    assert book.stability_signal("Acme") is None
+
+
+def test_an_unknown_judgement_is_never_fresh(tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    book.record_stability("Acme", 0)
+    assert book.stability_signal("Acme") is None
+
+
+@pytest.mark.parametrize("signal", [None, 2, "1", 1.0, True])
+def test_a_judgement_off_the_scale_is_never_kept(tmp_path, signal):
+    with pytest.raises(ValueError):
+        CompanyBook(tmp_path).record_stability("Acme", signal)
+    assert not (tmp_path / BOOK_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    "stored", [{"signal": 2, "at": 1.0}, {"signal": "1", "at": 1.0}, {"signal": [], "at": 1.0},
+               {"signal": 1}, {"signal": 1, "at": "today"}, {"signal": True, "at": 1.0}, 1]
+)  # fmt: skip
+def test_a_judgement_edited_by_hand_off_the_scale_is_ignored(tmp_path, stored):
+    data = {"version": 1, "companies": {"acme": {"notes": "x", "stability": stored}}}
+    (tmp_path / BOOK_FILE).write_text(json.dumps(data), encoding="utf-8")
+    book = CompanyBook(tmp_path, clock=lambda: 2.0)
+    assert book.stability_signal("Acme") is None
+    assert book.entry("Acme")["notes"] == "x"
+
+
+def test_the_judgement_lives_beside_the_culture_score_and_notes_until_forgotten(tmp_path):
+    book = CompanyBook(tmp_path)
+    book.record_stability("Acme", 1)
+    assert book.entries() == {}  # not a row of its own on the Companies tab
+    book.record_culture("Acme", 3)
+    book.save_notes("Acme", "keep me")
+    assert (book.stability_signal("Acme"), book.culture_score("Acme")) == (1, 3)
+    assert book.entry("Acme") == {"notes": "keep me", "scan": None}
+    book.forget("acme")
+    assert book.stability_signal("Acme") is None

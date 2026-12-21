@@ -785,6 +785,27 @@ def test_a_help_text_line_stays_with_the_question_above_it():
     ]
 
 
+@pytest.mark.parametrize(
+    "limit",
+    ["In 200 words or fewer.", "Max 60 chars", "(150-200 words)", "Word limit: 300",
+     "Please keep your answer under 1,000 characters."],
+)  # fmt: skip
+def test_a_lone_questions_length_limit_on_the_next_line_is_its_help_text(limit):
+    fields = apply.essay_fields(f"Why Acme?\n{limit}")
+    assert [(f.label, f.description) for f in fields] == [("Why Acme?", limit)]
+    fields = apply.essay_fields(f"Why Acme?\n{limit}\nWhy you?")
+    assert [(f.label, f.description) for f in fields] == [("Why Acme?", limit), ("Why you?", "")]
+
+
+@pytest.mark.parametrize(
+    "second",
+    ["Describe a project you led in 200 words or fewer.", "Why you? (max 60 chars)",
+     "What are your 3 favorite words?", "In your words, what does Acme do?"],
+)  # fmt: skip
+def test_a_second_question_that_states_a_limit_is_still_a_question(second):
+    assert [f.label for f in apply.essay_fields(f"Why Acme?\n{second}")] == ["Why Acme?", second]
+
+
 def forms_is_long(f) -> bool:
     return f.kind == "long"
 
