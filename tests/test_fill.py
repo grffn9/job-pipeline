@@ -493,3 +493,10 @@ def test_a_current_company_question_is_typed_from_the_profile(label):
     assert fill.plan("greenhouse", field, PLACED, RESUME, None).steps == [
         Step("q", label, "text", "Acme")
     ]
+
+
+def test_the_debugging_address_is_read_once_the_browser_has_written_it_whole():
+    assert fill._debug_endpoint("9222\n/devtools/browser/ab-1\n") == (
+        "ws://127.0.0.1:9222/devtools/browser/ab-1"
+    )
+    assert [fill._debug_endpoint(t) for t in ("", "9222", "9222\n", "x\n/a")] == [None] * 4

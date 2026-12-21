@@ -31,6 +31,7 @@ uv run job-pipeline apply 12 --open            # open job 12's apply page and pa
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline apply 12 15 --agent-fill   # the same for several jobs, in tabs of one browser
 uv run job-pipeline read-form 12               # list what job 12's form asks, read by a browser agent
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --undo                       # put back the version its last change replaced

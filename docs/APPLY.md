@@ -273,6 +273,14 @@ How it works:
 4. **Hands over for submission**: The agent never submits the application. The visible browser
    remains open for you to verify the answers, complete any remaining fields, and submit.
 
+**Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
+first, then have the agent fill each form in turn, each in its own tab of one browser that stays
+open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule
+on applicants using AI is reported, and the others still run. It exits 0 only when every job's form
+was filled cleanly. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser
+on the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
+127.0.0.1, open only while that browser is. Forms the builds couldn't read are read before it opens.
+
 **Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
 or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,
 it opens the form in a browser on the same browser profile the agent uses (`browser-profile/`,
