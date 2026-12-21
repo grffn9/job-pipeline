@@ -3841,7 +3841,7 @@ class Handler(BaseHTTPRequestHandler):
                 check["message"] = NO_FORM_READER
         if check["rule"] and not row.get("ai_rule"):
             try:
-                with ws.open_db() as db:
+                with self._write_db() as db:
                     db.set_ai_rule(job_id, check["rule"])
             except DBError as e:
                 logging.getLogger(__name__).warning("#%s AI rule: %s", job_id, e)
