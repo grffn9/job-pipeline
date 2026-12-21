@@ -28,26 +28,30 @@ from .agent import AgentSpec
 from .applicant import Applicant
 from .llm import LLMError
 
-# Safe Playwright tools for reading and filling forms
+# The name mcp_config gives the Playwright server. Claude Code calls each of its tools
+# mcp__<server>__<tool> (_mcp_tools), and a rule naming a tool any other way matches nothing.
+MCP_SERVER = "playwright"
+
+# Safe Playwright tools for reading and filling forms, as PLAYWRIGHT_MCP_VERSION names them
 SAFE_BROWSER_TOOLS = (
     "browser_navigate",
     "browser_snapshot",
     "browser_click",
     "browser_type",
-    "browser_fill",
     "browser_select_option",
-    "browser_check",
-    "browser_uncheck",
     "browser_hover",
     "browser_file_upload",
     "browser_tabs",
     "browser_wait_for",
     "browser_press_key",
-    "browser_scroll",
+)
+
+DENIED_BROWSER_TOOLS = (
+    "browser_evaluate",
+    "browser_run_code_unsafe",
 )
 
 DENIED_TOOLS = (
-    "browser_evaluate",
     "Bash",
     "PowerShell",
     "REPL",
@@ -113,7 +117,7 @@ def mcp_config(
     command, args = mcp_server(which)
     if endpoint:
         args += ["--cdp-endpoint", endpoint]
-        return {"mcpServers": {"playwright": {"command": command, "args": args}}}
+        return {"mcpServers": {MCP_SERVER: {"command": command, "args": args}}}
     if not visible:
         args.append("--headless")
     if browser_channel:
@@ -127,12 +131,17 @@ def mcp_config(
 
     return {
         "mcpServers": {
-            "playwright": {
+            MCP_SERVER: {
                 "command": command,
                 "args": args,
             }
         }
     }
+
+
+def _mcp_tools(names: tuple[str, ...]) -> list[str]:
+    """The Playwright server's tools by the full names Claude Code's allow and deny rules match."""
+    return [f"mcp__{MCP_SERVER}__{name}" for name in names]
 
 
 def agent_fill_argv(spec: AgentSpec, mcp_config_path: Path) -> list[str]:
@@ -142,8 +151,8 @@ def agent_fill_argv(spec: AgentSpec, mcp_config_path: Path) -> list[str]:
 
     exe = agent._exe("claude")
     model_flags = ["--model", spec.model] if spec.model else []
-    disallowed_str = ",".join(DENIED_TOOLS)
-    allowed_str = ",".join(SAFE_BROWSER_TOOLS)
+    disallowed_str = ",".join([*_mcp_tools(DENIED_BROWSER_TOOLS), *DENIED_TOOLS])
+    allowed_str = ",".join(_mcp_tools(SAFE_BROWSER_TOOLS))
 
     return [
         exe,
@@ -202,7 +211,9 @@ def read_form_prompt(url: str, resumed: str | None = None) -> str:
 4. Otherwise, extract all input fields, labels, questions, help text, whether each is required,
    choice options, and any rules mentioned on the page (especially regarding AI usage policies
    or instructions).
-5. Output the extracted fields as a JSON code block in this exact schema:
+5. Only read the form: never type into a field, choose an option, upload a file or submit
+   anything.
+6. Output the extracted fields as a JSON code block in this exact schema:
 ```json
 [
   {{
