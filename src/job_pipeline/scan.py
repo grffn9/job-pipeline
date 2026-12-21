@@ -262,8 +262,13 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
         pass
 
 
-def _company_stability(company: str, backend, book: CultureBook | None = None) -> Callable[[], int]:
-    """The AI's judgement of how secure a job at company looks (llm.company_stability_answer),
+def _company_stability(
+    company: str, backend, book: CultureBook | None = None, kind: str = ""
+) -> Callable[[], int]:
+    """How secure a job at company looks when a posting doesn't say, from the survey's kind of
+    company for it (prefs employer_types) and the AI. A public one (government, a nonprofit, a
+    university) is stable, with nothing asked. Any other takes the AI's judgement
+    (llm.company_stability_answer, with the kind as a hint), or no signal without the AI. It is
     asked the first time it is wanted and remembered, so a scan judges each company once. With
     a book, a judgement it keeps that is still fresh is used instead of asking, and a new one
     is kept there; a failed or unusable answer is never kept, and an "unknown" one never
@@ -272,6 +277,10 @@ def _company_stability(company: str, backend, book: CultureBook | None = None) -
     judged: list[int] = []
 
     def ask() -> int:
+        if kind == "public":
+            return stability.STABLE
+        if backend is None:
+            return stability.NO_SIGNAL
         if book is not None:
             try:
                 kept = book.stability_signal(company)
@@ -279,7 +288,7 @@ def _company_stability(company: str, backend, book: CultureBook | None = None) -
                 kept = None
             if kept is not None:
                 return kept
-        signal = llm.company_stability_answer(company, backend)
+        signal = llm.company_stability_answer(company, backend, kind)
         if signal is not None and book is not None:
             try:
                 book.record_stability(company, signal)
@@ -535,9 +544,8 @@ def scan_company(
 
         with ThreadPoolExecutor(4) as pool:
             problems = dict(zip(map(id, matches), pool.map(_link_problem, matches), strict=True))
-        judge = None
-        if backend is not None:
-            judge = _company_stability(company.name, backend, culture_book)
+        kind = prefs.type_of(company.name)
+        judge = _company_stability(company.name, backend, culture_book, kind)
         opens = [j for j in matches if not problems[id(j)]]
         _fill(opens, src, company.params, backend, prefs.mission, judge)
 
