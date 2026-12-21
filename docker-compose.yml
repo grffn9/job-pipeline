@@ -10,6 +10,15 @@ services:
       # see docs/DEPLOY.md), and with app whether anyone may sign up (open) or only invitees.
       AUTH_PROVIDER: ${AUTH_PROVIDER:-cloudflare}
       SIGN_UP: ${SIGN_UP:-invite}
+      # With app: the mail server that sends invite, reset and verification links. No SMTP_HOST:
+      # no email. Links open APP_URL, or https on APP_HOSTNAME.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_SECURITY: ${SMTP_SECURITY:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      APP_URL: ${APP_URL:-}
       CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN}
       CF_ACCESS_AUD: ${CF_ACCESS_AUD}
       ALLOWED_EMAILS: ${ALLOWED_EMAILS}

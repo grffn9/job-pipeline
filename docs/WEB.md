@@ -343,12 +343,32 @@ The page opens on its sign-in screen. Who signs people in is `AUTH_PROVIDER` in 
 changes your password (your other browsers are signed out then). For the owner it also has
 **People**: everyone's account, status and last sign-in, **Make an invite code** for an email,
 **Reset password** (a reset code for someone who forgot theirs), **Turn sign-in off** (signs them
-out at once, until turned back on) and **Remove sign-in**. The page sends no email: hand each
-code over yourself, as the code or as the link it comes with; each works once, for 7 days. After
+out at once, until turned back on) and **Remove sign-in**. Hand each code over yourself, as the
+code or as the link it comes with (or have it emailed, below); each works once, for 7 days. After
 5 failed tries in 15 minutes an email waits before it may try again, and one network gets 20
 sign-in, sign-up and reset tries in 15 minutes, whatever emails it names; either way the screen
 says how many minutes to wait. At most two passwords are checked at once, so when many people
 sign in together the screen may ask you to try again in a minute.
+
+### Email
+
+With `app` and a mail server in `.env` (`SMTP_HOST` and the settings beside it in
+`.env.example`), the page can also email these links. Without one it sends nothing, and the
+buttons below don't show.
+
+- **Email an invite** and **Email reset link**, in People, mail the link instead of showing the
+  code. If the mail server refuses, you get a code to hand over as before.
+- **Email me a verification link**, on the Account page, verifies your address when you open the
+  link signed in (it works once, for 24 hours). Using an emailed invite or reset link verifies it
+  too. A code the owner handed over doesn't, since it doesn't show who reads that mailbox. An
+  unverified account works the same in every other way.
+- **Forgot your password? Email me a reset link**, on the sign-in screen, mails a link that works
+  once, for 1 hour, to an account whose email is verified. The screen answers the same whether or
+  not the email has an account. One account gets at most 3 such emails an hour, verification
+  emails included.
+
+Links always open the address you set (`APP_URL`, or https on `APP_HOSTNAME`). A mail that fails
+is a warning in the server's log, without the address or the code.
 
 From a terminal, `job-pipeline users` lists the accounts, `job-pipeline users invite EMAIL`
 makes an invite code, and `job-pipeline users reset EMAIL` a reset code, which is also how the
