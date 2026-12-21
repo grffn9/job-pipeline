@@ -242,6 +242,20 @@ def board_link(host: str, path: list[str], query: dict[str, list[str]]) -> dict 
     return None
 
 
+def site_link(query: dict[str, list[str]], entry: dict) -> tuple[dict, str] | None:
+    """The posting from a company site's link to it (?ashby_jid=<uuid>), in the org in the
+    company's sources.yaml entry. job_link comes along: apply_page() needs to know that the
+    board's hosted pages are off."""
+    ids, org = query.get("ashby_jid", []), str(entry.get("org") or "")
+    if len(ids) != 1 or not _ORG_RE.fullmatch(unquote(org)):
+        return None
+    posting_id = ids[0].lower()
+    if not UUID_RE.fullmatch(posting_id):
+        return None
+    params = {k: entry[k] for k in ("org", "job_link") if k in entry}
+    return params, f"ashby:{org}:{posting_id}"
+
+
 def apply_page(params: dict, job_id: str) -> str:
     """The posting's hosted form. With hosted pages off (job_link) that address is a 404, but
     the form the company's own site embeds is still there."""
@@ -257,6 +271,7 @@ SOURCE = Source(
     form=form,
     link=link,
     board_link=board_link,
+    site_link=site_link,
     apply_page=apply_page,
     read_one=read_one,
 )

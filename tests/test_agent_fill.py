@@ -128,26 +128,25 @@ def test_agent_fill_argv_locks_down_claude(on_path, tmp_path):
     assert "--tools" in argv
     assert argv[argv.index("--tools") + 1] == ""
 
-    # browser_evaluate and run-code tools denied
+    # browser_evaluate and run-code tools denied. Claude Code matches an MCP server's tool only
+    # by its full name, mcp__<server>__<tool>; a bare browser_navigate allows nothing.
     assert "--disallowedTools" in argv
-    disallowed = argv[argv.index("--disallowedTools") + 1]
-    for denied in ("browser_evaluate", "Bash", "PowerShell", "REPL"):
-        assert denied in disallowed
+    disallowed = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert disallowed == [
+        "mcp__playwright__browser_evaluate",
+        "mcp__playwright__browser_run_code_unsafe",
+        "Bash",
+        "PowerShell",
+        "REPL",
+    ]
 
-    # Safe Playwright browser tools allowed
+    # Only the safe Playwright browser tools allowed, by the names Claude Code gives them
     assert "--allowedTools" in argv
-    allowed = argv[argv.index("--allowedTools") + 1]
-    for safe in (
-        "browser_navigate",
-        "browser_snapshot",
-        "browser_click",
-        "browser_type",
-        "browser_fill",
-        "browser_select_option",
-        "browser_check",
-        "browser_file_upload",
-    ):
-        assert safe in allowed
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    (server,) = agent_fill.mcp_config()["mcpServers"]
+    assert allowed == [f"mcp__{server}__{tool}" for tool in agent_fill.SAFE_BROWSER_TOOLS]
+    assert "mcp__playwright__browser_navigate" in allowed
+    assert not set(allowed) & set(disallowed)
 
 
 def test_agent_fill_argv_passes_model(on_path, tmp_path):
@@ -166,6 +165,7 @@ def test_read_form_prompt_instructs_reading_and_stopping_on_blocker():
     assert "JSON" in prompt
     assert "sign-in" in prompt.lower() or "login" in prompt.lower()
     assert "captcha" in prompt.lower()
+    assert "never type into a field" in prompt.lower()
 
 
 def test_fill_form_prompt_includes_profile_packet_and_safety_rules():
