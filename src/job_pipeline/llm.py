@@ -1303,13 +1303,20 @@ def find_board(
         + f"</{fence}>"
     )
     try:
-        answer = extract_json(backend.run(prompt, web=True, task="find_board"))
+        reply = backend.run(prompt, web=True, task="find_board")
+        answer = extract_json(reply)
     except AISetupRequired:  # no AI of the account's own: nothing was asked
         raise
     except LLMError as e:
         raise LLMError(f"find_board got no answer: {e}") from e
     if not isinstance(answer, dict):
         raise LLMError(f"find_board needs a JSON object, got: {str(answer)[:200]}")
+    from .ai_adapters import Recalled  # it imports this module
+
+    if isinstance(reply, Recalled) and answer.get("source") == "llm":
+        # Only a real board's settings are checked before they are saved (boards.probe): a
+        # careers page nobody opened isn't.
+        return {"source": "none", "notes": "the AI couldn't search the web to check its site"}
     return answer
 
 
