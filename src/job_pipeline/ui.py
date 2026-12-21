@@ -2009,8 +2009,7 @@ class Workspace:
         """Whether its AI signs in the browser agent, which is Claude Code whatever builds its
         packets."""
         if self.own_key():
-            signed_in = self.credential.agent_provider()
-            return signed_in in (accounts.CLAUDE, accounts.ANTHROPIC, accounts.OPENROUTER)
+            return self.credential.agent_provider(accounts.BROWSER_AGENTS) is not None
         return self.ai
 
     def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:

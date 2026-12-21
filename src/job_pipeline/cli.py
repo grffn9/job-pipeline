@@ -40,6 +40,7 @@ from . import (
     manual,
     mission,
     onboarding,
+    plans_agent,
     posting,
     previews,
     progress,
@@ -1340,6 +1341,9 @@ def _preflight(setup: dict) -> tuple[list[str], str]:
             lines += [f"  uses {p.name} — {_where(p)}" for p in used]
         if opts.interactive:
             agent.interactive_argv(opts.agent, apply.INTERACTIVE_LINE)
+        elif opts.agent.name == plans_agent.NAME:
+            agent.check_own_key(opts.agent)
+            plans_agent.check()
         else:
             agent.headless_argv(opts.agent)
     except (prompts.PromptError, llm.LLMError) as e:
@@ -2124,11 +2128,11 @@ def _with_flag(argv: list[str], flag: str, value: str) -> list[str]:
 def _on_own_key(run_args: list[str], signed_in: str = "") -> list[str]:
     """A ui run's arguments on the account's own AI: its apply agent is the one that AI signs
     in (signed_in, accounts.Credential.agent_provider): copilot on a Copilot plan, codex on an
-    OpenAI key, else claude
-    (the server's copilot would sign in as the server)."""
+    OpenAI key, plans on the server owner's own plans, else claude (the server's copilot would
+    sign in as the server)."""
     if not run_args or run_args[0] not in ("apply", "revise") or "--llm" not in run_args:
         return run_args
-    target = {"copilot": "copilot", "openai": "codex"}.get(signed_in, "claude")
+    target = {"copilot": "copilot", "openai": "codex", "plans": "plans"}.get(signed_in, "claude")
     spec = run_args[run_args.index("--llm") + 1]
     if agent.parse(spec).name == target:
         return run_args
@@ -2178,7 +2182,8 @@ def _ui_workspace(
         # apply builds from the account's own resume/ if it has one, else its Setup uploads
         environ = dict(env)
         if credential.saved():  # read at each launch: the key may be saved or removed since
-            environ |= credential.environ() | {AI_LEDGER_VAR: str(own_ledger)}
+            among = accounts.BROWSER_AGENTS if run_args[0] == "read-form" else accounts.AGENT_ORDER
+            environ |= credential.environ(among) | {AI_LEDGER_VAR: str(own_ledger)}
             signed_in = environ[llm.OWN_AGENT_VAR]
             if not signed_in and run_args[0] in ("apply", "revise", "read-form"):
                 profile = credential.profile()

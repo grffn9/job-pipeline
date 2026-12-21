@@ -712,7 +712,7 @@ def test_a_malformed_plans_entry_is_left_out(service, profiles, entry):
     assert profiles.of(EMAIL) == central_ai.Profile({"openai": PROFILE_OPENAI}, None)
 
 
-def test_the_owners_plans_are_their_own_ai_but_never_build_packets(service, ada):
+def test_the_owners_plans_are_their_own_ai(service, ada):
     service.answer(PLANS, preferred="plans")
     assert ada.saved() and ada.providers() == ["plans"]
     assert ada.own_env() == {"AI_PLANS_KEY": PLANS_KEY}
@@ -913,6 +913,7 @@ def test_the_page_calls_the_plans_your_plans_and_never_shows_the_token(service, 
     (plans,) = [p for p in view["providers"] if p["connected"]]
     assert (plans["id"], plans["label"], plans["methods"]) == ("plans", "Your plans", [])
     assert not plans["packets"] and plans["web"]
+    assert "This server can't build packets with it: its scripts run only in" in plans["note"]
     assert view["active_provider"] == "plans" and view["ai"] and not view["agent"]
 
 
@@ -922,7 +923,7 @@ def test_the_plans_dont_show_for_someone_whose_profile_has_none(service, site):
     assert "plans" not in [p["id"] for p in view["providers"]]
 
 
-def test_apply_says_the_plans_cant_build_packets(service, site):
+def test_apply_says_so_where_the_plans_agent_cant_run(service, site):
     ws = site.app.workspace_for(ADA)
     set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
     with ws.open_db(create=True) as db:
@@ -931,3 +932,45 @@ def test_apply_says_the_plans_cant_build_packets(service, site):
     service.answer(PLANS)
     status, data = ask(site, "POST", "/api/apply", {"ids": [job]})
     assert status == 403 and "in your AI profile in the portal" in data["error"]
+
+
+def test_the_plans_build_packets_where_their_agent_can_run(service, ada, plans_here):
+    service.answer(PLANS)
+    assert ada.agent_provider() == "plans" and ada.can_run_agent()
+    env = ada.environ()
+    assert env[llm.OWN_AGENT_VAR] == "plans"
+    agent.check_own_key(agent.AgentSpec("plans"), env)
+    with pytest.raises(llm.LLMError, match="with Your plans, not claude"):
+        agent.check_own_key(agent.AgentSpec("claude"), env)
+    # the browser agent is Claude Code, which the plans can't sign in
+    assert ada.agent_provider(accounts.BROWSER_AGENTS) is None
+
+
+def test_plans_come_before_a_billed_key_unless_the_person_prefers_it(service, ada, plans_here):
+    service.answer(PLANS, ANTHROPIC)
+    assert ada.agent_provider() == "plans"
+    # reading a form in a browser still runs on the key
+    assert ada.environ(accounts.BROWSER_AGENTS)[llm.OWN_AGENT_VAR] == "anthropic"
+
+
+def test_a_preferred_key_builds_packets_though_there_are_plans(service, ada, plans_here):
+    service.answer(PLANS, ANTHROPIC, preferred="anthropic")
+    assert ada.agent_provider() == "anthropic"
+
+
+def test_where_the_plans_agent_cant_run_a_key_builds_packets_as_before(service, ada):
+    service.answer(PLANS, ANTHROPIC, preferred="plans")
+    assert ada.agent_provider() == "anthropic"
+
+
+def test_apply_starts_on_the_plans_alone(service, site, plans_here):
+    ws = site.app.workspace_for(ADA)
+    set_up_profile(SimpleNamespace(onboarding=ws.onboarding.folder))
+    with ws.open_db(create=True) as db:
+        job = insert(db, title="Engineer")
+    ws.ai = False
+    service.answer(PLANS)
+    view = ask(site, "GET", "/api/ai-key")[1]
+    assert view["agent"] and next(p for p in view["providers"] if p["id"] == "plans")["packets"]
+    assert ask(site, "POST", "/api/apply", {"ids": [job]})[0] == 202
+    assert ws.may_run_agent() and not ws.may_read_in_browser()
