@@ -9,7 +9,7 @@ onboarding/
 applications/
 runs/
 .git/
-node_modules/
+node_modules
 prefs.yaml
 resume/
 applicant.yaml
