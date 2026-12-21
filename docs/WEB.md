@@ -84,7 +84,9 @@ it out. A job you have started on can be removed as well, and the dialog says so
 files stay, but `apply` won't build it again until you restore it. To remove several at once,
 tick their rows and press **Remove selected**: one confirm lists them all. After a removal the
 toast offers **Undo**, and **Removed jobs (N)** in the toolbar lists every job you removed with a
-**Restore** button that puts it back as it was. Outside the page, `job-pipeline list --removed`
+**Restore** button that puts it back as it was; tick several and press **Restore selected** to
+put them back together. A second removal while an Undo still shows replaces it, and its toast
+says which jobs are now in Removed jobs. Outside the page, `job-pipeline list --removed`
 shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
 too.
 
@@ -118,7 +120,9 @@ saves nothing.
 
 Each `new` job has an **Apply** button; tick several and **Apply to selected** builds the ticked
 jobs that can be built in one run. A `ready` job has **Rebuild** instead, which builds its packet again
-(`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder).
+(`job-pipeline apply <id> --rebuild`: the packet it has now moves to `old-N/` in its folder); tick
+several and **Rebuild N jobs** does them in one run. Its dialog also offers **Only redraft the
+essays** (`--essays-only`), which keeps the packet's resume and letter.
 Either asks first in a dialog that names the jobs and lets you tick, for that run alone, whether
 to write cover letters the posting marks optional (`--optional-letters`) and draft the form's
 essay answers (`--essays`); they start ticked as `ui` was started. It then runs
@@ -147,15 +151,15 @@ the review's zip and Download my data leave them out. If you open the applicatio
 asks for something the packet doesn't have (the build couldn't read the form, say, and wrote
 only a resume), **Found another application requirement?** in the review has the AI write it:
 pick the cover letter (optionally saying what the form asks of it), the essay answers (paste the
-form's questions, one per line, or with each one's help text under it and a blank line between
-them) or the resume, and the review shows it once it's written and checked as a build would
+form's questions, one per line, with any help text on the line under its question, starting
+"Help text:") or the resume, and the review shows it once it's written and checked as a build would
 (`job-pipeline revise <id> letter --add`). A piece added by mistake shows **Remove this cover
 letter** (or resume, or essay answers): it asks first, deletes that piece with any changes made to
 it, and notes the removal in notes.md; a piece the build wrote never offers it. When the packet
 already has essay answers and the form asks more, pick **More essay questions** and paste them:
-the AI drafts them after the answers already there, which stay as they were, with each new one's
-length against its limit (`job-pipeline revise <id> answers --add --request "..."`), and **Undo
-last change** takes them back off. Neither works while a run is working on the packet.
+the AI drafts them after the answers already there, which stay as they were and whose stories it is
+told not to repeat, with each new one's length against its limit (`job-pipeline revise <id> answers
+--add --request "..."`), and **Undo last change** takes them back off. Neither works while a run is working on the packet.
 **Check the form again**, in the same section, reads the job's application form from its board
 once more (no agent, nothing filled in or sent) and marks what it asks for that the packet lacks,
 with the essay questions and their help text filled in for you to check. For a packet with essay
@@ -163,13 +167,19 @@ answers it compares the form's required essays with the questions answers.md ans
 **More essay questions** with only the unanswered ones filled in, and says when every one is
 answered. It never fills in more than one add takes (2000 characters): when the questions run
 longer, it fills in the first ones and names the rest, to add with a second check once those are
-written. A help text line starts "Help text:", which keeps a lone question's help text with it.
+written. The add reads your own paste the same way: each line is a question, except one that starts
+"Help text:" or only states a length limit ("In 200 words or fewer."), which stays with the
+question above it. With a blank line between questions, everything under a question's first line is
+its help text.
 A form only a browser can read says so, and you pick what it asks for yourself. On a server that
 runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and Playwright MCP, or
 `npx` to fetch it, on PATH and a browser Playwright can start), it then offers **Read it in a
 browser**: a run, queued and logged like the others, in which the agent reads the form in a
 headless browser on the account's own browser profile (`job-pipeline read-form <id>`, a few
-minutes, nothing filled in or sent), after which the same check marks what that read found. The
+minutes, nothing filled in or sent), after which the same check marks what that read found. What
+the agent was told and answered, also for a read that failed, is kept in
+`runs/<date>/read-form-<id>-<time>/agent_read/` (`prompt.md`, `agent.out.log` and `agent.err.log`;
+an account's own `runs/` in its profile folder). The
 server says at start whether it is on; the Docker image has the browser and docker-compose.yml
 turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting with a rule on
 applicants using AI, and a rule the form shows is recorded on the job.
@@ -314,12 +324,14 @@ Saving a key first checks it with its provider by a request that bills no tokens
 models, or reading an OpenRouter key's limits): a key the provider refuses (such as a revoked or
 mistyped key) isn't saved, and the panel says why, as it does for a key pasted under the wrong
 provider. When the provider can't be reached (offline, a timeout, a busy API) the key is saved
-anyway and the page says it couldn't be checked. Once a key is saved, the same panel sets a
-monthly spending cap in US dollars, or no cap, which applies to each connected provider. Until
-the account sets one, each keeps the model list's limit for its account (`accounts.<name>.limits`
-in `src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrouter`); once set,
-the account's cap replaces those limits on its scans' AI checks and its survey drafts, pulls and
-rescans, counted against its own ledger. Apply counts toward it too: an apply or revise run whose
+anyway and the page says it couldn't be checked. Once a key is saved, its provider's card sets a
+monthly spending cap in US dollars, or no cap, for that provider. Until the account sets one, a
+provider keeps the model list's limit for its account (`accounts.<name>.limits` in
+`src/job_pipeline/ai_models.yaml`, $20 a month for `claude-api` and `openrouter`); once set, the
+cap replaces that limit on the account's scans' AI checks and its survey drafts, pulls and
+rescans, counted against its own ledger. Each provider pauses at its own cap, and the others carry
+on. A cap set when there was one for all of them still applies to every provider that hasn't been
+given its own. Apply counts toward it too: an apply or revise run whose
 agent signs in with the account's Anthropic or OpenRouter key keeps what Claude Code reports each
 of its runs cost in the same ledger, under `claude-api` or `openrouter`. On an OpenAI key, Codex
 reports the tokens each run used, which are priced from the model list (cached ones at the full
@@ -327,8 +339,8 @@ rate) and kept under `openai-api`; it won't start on a model with no price there
 is stopped before it finishes (a timeout, say) reports nothing, so its cost isn't counted. While the key is over its
 cap, Apply and revisions don't start, and say the cap and when the month's window frees up; a run
 that crosses the cap finishes the job it is on and starts no more. A Claude or Copilot plan has no
-per-call price and doesn't count. The cap is kept in the account's folder (`ai-cap.json`), apart
-from the keys, and stays when they are replaced or removed.
+per-call price and doesn't count. The caps are kept in the account's folder (`ai-cap.json`),
+apart from the keys, and stay when they are replaced or removed.
 
 ## Signing in
 
@@ -384,7 +396,9 @@ order:
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
    field, and titles an AI drafts (once, no web) for a field you added; add any title. Then put
    the titles you picked in order (drag them, or use the arrows), the one you want most first:
-   the job title fit priority ranks jobs by this order.
+   the job title fit priority ranks jobs by this order. An AI also drafts other ways employers
+   write each title, which scans match too: the Profile page lists them under the titles, where
+   you can remove one, add your own (up to 10 a title) or have the AI draft a title's list again.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
    nonprofit employers into your order, and switch off any you're not interested in (at least
    one stays on).
@@ -411,7 +425,7 @@ order:
    tone. Skip it to use a standard layout; your resumes are then written from your experiences
    alone, and Apply asks you to add experiences in Profile if there are none.
 9. **Cover letter style**: optionally upload a cover letter whose style to copy, or skip it to
-   use a standard style.
+   use a standard style. The Profile page links to each style file you uploaded as a download.
 10. **Links**: LinkedIn, portfolio, GitHub and website, all optional.
 11. **Relocation**: whether you'd move for the right job.
 12. **Workplace**: remote, hybrid and/or on-site.
@@ -464,7 +478,8 @@ matching `sources.yaml` entry to be scanned.
 
 Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
 for a company it doesn't list and an account that may use AI (the server's login or its own
-key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system.
+key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system
+(or, on the owner's plans alone, by a model that names a board it knows).
 A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
 postings; a careers site the AI reads instead needs a public link) and only then appended to
 `sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under

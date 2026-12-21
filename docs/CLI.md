@@ -31,6 +31,7 @@ uv run job-pipeline apply 12 --open            # open job 12's apply page and pa
 uv run job-pipeline apply 12 --fill            # fill job 12's form in a browser, stop before Submit
 uv run job-pipeline apply 12 15 --fill         # fill both forms in tabs of one browser
 uv run job-pipeline apply 12 --agent-fill      # fill Workday/Oracle/other forms with a browser agent (experimental)
+uv run job-pipeline apply 12 15 --agent-fill   # the same for several jobs, in tabs of one browser
 uv run job-pipeline read-form 12               # list what job 12's form asks, read by a browser agent
 uv run job-pipeline revise 12 letter --request "Warmer opening"   # have the agent change one piece of a packet
 uv run job-pipeline revise 12 letter --undo                       # put back the version its last change replaced
@@ -120,6 +121,8 @@ Build application packet now? [Y/n]:
   them 1-5, as a scan does (for the `mission` rank key). The page's Add job does this too, from
   the company and title, once the job is saved. With no causes, `--llm none` or an AI that
   couldn't answer, the job is saved unrated and ranks as neutral.
+- **Culture.** When the AI is on and the posting says nothing of its team and culture, the job
+  takes its company's score, read from the company's own pages and kept for 30 days, as in a scan.
 - **No filters.** You picked this job, so the title, level and location filters don't apply.
 - **Duplicates.** The same link, or the same company and title, shows the job already saved
   instead of adding another. A merely similar title is a new job.

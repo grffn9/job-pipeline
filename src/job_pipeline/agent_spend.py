@@ -1,13 +1,12 @@
 """What an apply or revise run's packet agent spends on an account's own key, under its cap.
 
 The router keeps a run on an account's own key under the monthly cap it set (Router.load
-own_cap) for every call it routes, but the packet agent is Claude Code, signed in with that
-key (or through OpenRouter with the account's OpenRouter key), which bills the provider
+own_cap and own_caps) for every call it routes, but the packet agent is Claude Code, signed in
+with that key (or through OpenRouter with the account's OpenRouter key), which bills the provider
 directly. On an OpenAI key it is Codex, which reports the tokens it used rather than a price:
 they are priced from the model list, cached input at the full rate, so never under what OpenAI
-bills by it. AgentSpend writes what each agent run cost (agent.read_result) into the
-run's AI ledger under the model list's account the cap applies to (claude-api, openrouter or
-openai-api),
+bills by it. AgentSpend writes what each agent run cost (agent.read_result) into the run's AI
+ledger under the model list's account the cap applies to (claude-api, openrouter or openai-api),
 so the router's budgets count it too, and says when that account is over its cap, so a run
 starts no job then (Router.blocked's check, with when the window frees). It records amounts,
 never a prompt or a reply. A run on a Claude or Copilot plan has no per-call price, and none.
@@ -24,7 +23,7 @@ from pathlib import Path
 
 from . import agent, codex_agent, router
 from .ai_usage import Ledger, Limit, when
-from .llm import LLMError, own_cap, own_keys
+from .llm import LLMError, own_cap, own_caps, own_keys
 
 # What the packet agent signs in with (llm.OWN_AGENT_VAR) -> the model list's account it bills.
 ACCOUNTS = {"anthropic": "claude-api", "openrouter": "openrouter", "openai": "openai-api"}
@@ -51,9 +50,10 @@ def billed_account(environ: Mapping[str, str] | None = None) -> str | None:
 
 def caps_for(account: str, environ: Mapping[str, str] | None = None) -> tuple[Limit, ...]:
     """The caps on account for a run on the account's own key, as Router.load sets them: the
-    monthly cap the account set (llm.own_cap; none when it chose no cap), else the model list's
-    limits on that account."""
-    cap = own_cap(environ)
+    monthly cap the account set for that provider (llm.own_caps), else for all of them
+    (llm.own_cap; none when it chose no cap), else the model list's limits on that account."""
+    provider = next((p for p, a in ACCOUNTS.items() if a == account), "")
+    cap = own_caps(environ).get(provider, own_cap(environ))
     if cap == math.inf:
         return ()
     if cap is not None:

@@ -476,6 +476,46 @@ def test_a_damaged_cap_file_keeps_the_model_lists_cap(tmp_path):
     assert cred.cap() is None
 
 
+def test_a_cap_can_be_set_for_one_provider(tmp_path):
+    cred = credential(tmp_path)
+    cred.set_cap(50, "anthropic")
+    cred.set_cap(None, "openrouter")
+    assert cred.caps() == {"anthropic": 50, "openrouter": math.inf}
+    assert cred.cap() is None  # the others keep the model list's
+    cred.set_cap(5, "openrouter")
+    assert cred.caps() == {"anthropic": 50, "openrouter": 5}
+    with pytest.raises(accounts.CredentialError):
+        cred.set_cap(0, "anthropic")
+    for plan in ("claude", "copilot", "nobody", ""):  # no per-call price, or no provider
+        with pytest.raises(accounts.CredentialError):
+            cred.set_cap(5, plan)
+    assert cred.caps() == {"anthropic": 50, "openrouter": 5}
+    cred.set_cap(8)  # one for all of them again
+    assert cred.cap() == 8 and cred.caps() == {}
+
+
+@pytest.mark.parametrize(("usd", "cap"), [(12.5, 12.5), (None, math.inf)])
+def test_a_cap_file_from_before_still_caps_every_provider(tmp_path, usd, cap):
+    cred = credential(tmp_path)
+    cred.save(API_KEY)
+    cap_file = tmp_path / "acct" / accounts.CAP_FILE
+    cap_file.write_text(json.dumps({"monthly_usd": usd}), encoding="utf-8")
+    assert cred.cap() == cap and cred.caps() == {}
+    cred.set_cap(3, "openrouter")  # one gets its own, and the rest keep the old one
+    assert cred.cap() == cap and cred.caps() == {"openrouter": 3}
+    assert cred.environ()[accounts.OWN_CAP_VAR] == ("none" if usd is None else "12.5")
+    assert cred.environ()[accounts.OWN_CAPS_VAR] == "openrouter=3"
+
+
+@pytest.mark.parametrize("providers", [[], "x", {"anthropic": "5"}, {"nobody": 5}, {"openai": -1}])
+def test_a_damaged_cap_for_a_provider_is_left_out(tmp_path, providers):
+    cred = credential(tmp_path)
+    (tmp_path / "acct").mkdir()
+    saved = json.dumps({"monthly_usd": 6, "providers": providers})
+    (tmp_path / "acct" / accounts.CAP_FILE).write_text(saved, encoding="utf-8")
+    assert cred.cap() == 6 and cred.caps() == {}
+
+
 def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
     cred = credential(tmp_path)
     cred.save(API_KEY)
@@ -484,6 +524,10 @@ def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
     assert cred.environ()[accounts.OWN_CAP_VAR] == "15"
     cred.set_cap(None)
     assert cred.environ()[accounts.OWN_CAP_VAR] == "none"
+    assert cred.environ()[accounts.OWN_CAPS_VAR] == ""
+    cred.set_cap(12345.67, "anthropic")
+    cred.set_cap(None, "openai")
+    assert cred.environ()[accounts.OWN_CAPS_VAR] == "anthropic=12345.67,openai=none"
 
 
 # --- connecting several AI providers ---

@@ -184,6 +184,44 @@ def test_build_sends_the_ticked_switches_and_rebuild_for_a_ready_job():
     assert any(t.startswith("Rebuilding the packet for #12") for t in shown["text"])
 
 
+def test_ticked_ready_jobs_are_rebuilt_in_one_run():
+    ready = [job(i, status="ready", can_apply=False, can_open=True) for i in (12, 13)]
+    page = views([*ready, job(14)]) | {"/api/apply": {"run": {"ids": [12, 13]}}}
+    ticks = [{"tick": 12}, {"tick": 13}, {"tick": 14}]
+    assert "Rebuild 2 jobs" in run_page(page, actions=ticks)["text"]
+    assert not any(t.startswith("Rebuild 1") for t in run_page(page, actions=ticks[2:])["text"])
+    shown = run_page(page, actions=[*ticks, {"press": "rebuild-selected"}])
+    assert "Rebuild 2 application packets" in shown["text"]
+    shown = run_page(page, actions=[*ticks, {"press": "rebuild-selected"}, "apply-go"])
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/apply"]
+    assert sent == [{"ids": [12, 13], "optional_letters": False, "essays": False, "rebuild": True}]
+
+
+def test_ticked_ready_jobs_are_not_offered_a_rebuild_without_an_agent():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    page = views([ready])
+    page["/api/jobs"] = jobs_view([ready], ai=False)
+    assert "Rebuild 1 job" not in run_page(page, actions=[{"tick": 12}])["text"]
+
+
+def test_the_rebuild_dialog_can_only_redraft_the_essays():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    page = views([ready, job(14)]) | {"/api/apply": {"run": {"ids": [12]}}}
+    only = "Only redraft the essays"
+    essays = [{"click": "rebuild", "id": 12}, {"check": "apply-essays-only"}]
+    shown = run_page(page, actions=essays)
+    assert "Redraft essays" in shown["text"]
+    assert any(t.startswith("Only the essay answers are written again") for t in shown["text"])
+    shown = run_page(page, actions=[*essays, "apply-go"])
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/apply"]
+    assert sent == [{"ids": [12], "essays_only": True}]
+    assert any(t.startswith("Redrafting the essays for #12") for t in shown["text"])
+    # Not carried over to the next dialog: a plain Rebuild, or a new job's Build.
+    shown = run_page(page, actions=[*essays, {"click": "rebuild", "id": 12}, "apply-go"])
+    assert [c["body"].get("rebuild") for c in shown["calls"] if c["path"] == "/api/apply"] == [True]
+    assert only in INDEX.read_text(encoding="utf-8")
+
+
 def test_a_ready_job_offers_rebuild_with_no_command_line():
     ready = job(12, status="ready", can_apply=False, can_open=True)
     shown = run_page(views([ready, job(14)]))
@@ -731,6 +769,36 @@ def test_the_review_draws_a_word_document_as_its_page():
     assert any("Word may break a line" in s for s in shown["text"])
 
 
+def test_every_sheet_has_the_documents_header_and_footer():
+    views = page_views(breaks=(1,))
+    layout = views["/api/review/12"]["pieces"][0]["page"]
+    [name] = word_page("Jane Doe, page header")["blocks"]
+    [foot] = word_page("Page footer")["blocks"]
+    layout["header"] = {"blocks": [name], "distance": 36}
+    layout["footer"] = {"blocks": [foot], "distance": 36}
+    shown = run_page(views, actions=[{"click": "review", "id": 12}])
+    assert shown["sheets"] == [
+        "•|Jane Doe, page header|2026|•|Jane Doe|2026|•|Page footer|2026",
+        "•|Jane Doe, page header|2026|•|Built agents at Acme.|2026|•|Page footer|2026",
+    ]
+
+
+def test_an_image_is_drawn_at_its_size_from_the_reviews_own_route():
+    views = page_views()
+    [p, *_] = views["/api/review/12"]["pieces"][0]["page"]["blocks"]
+    alt = '<img src=x onerror="alert(1)">'
+    p["runs"] += [
+        {"image": "my photo.png", "width": 72, "height": 36.5, "alt": alt},
+        {"image": None, "width": 10, "height": 10, "alt": "a type the page can't show"},
+    ]
+    shown = run_page(views, actions=[{"click": "review", "id": 12}])
+    assert shown["pageImages"] == [
+        {"src": "/api/review/12/image/resume/my%20photo.png", "alt": alt,
+         "width": "72pt", "height": "36.5pt"}
+    ]  # fmt: skip
+    assert shown["markup"] == []  # the document's words are never parsed as markup
+
+
 def test_a_page_break_starts_a_new_sheet():
     shown = run_page(page_views(breaks=(1,)), actions=[{"click": "review", "id": 12}])
     assert shown["sheets"] == ["•|Jane Doe|2026", "•|Built agents at Acme.|2026"]
@@ -750,7 +818,8 @@ def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
 
 
 # Where the drawn page breaks: planPages lays measured blocks (px from each block's top: its
-# height, where its text ends, its space before and the boundaries between its lines) onto
+# height, where its text ends, its space before, the boundaries between its lines and, in a
+# table, which of those to avoid and where its header rows end) onto
 # sheets with room px each, as a list of sheets of pieces {at: block, from, to}.
 
 ROOM = 100
@@ -854,6 +923,38 @@ def test_a_table_longer_than_two_sheets_repeats_its_header_rows_on_each():
 
 def test_a_table_moved_whole_to_the_next_sheet_has_its_header_rows_once():
     assert plan(block(95), block(30, lines=3, header=10)) == [[(0, 0, None)], [(1, 0, None)]]
+
+
+def test_a_row_is_not_split_at_a_cut_that_breaks_a_rule_of_a_cell_paragraph():
+    # one row of a five-line, widow-controlled paragraph: its first and last line never go alone
+    row = block(50, lines=5, avoid=[10, 40])
+    assert plan(block(60), row) == [[(0, 0, None), (1, 0, 30)], [(1, 30, None)]]
+    assert plan(block(90), row) == [[(0, 0, None)], [(1, 0, None)]]
+
+
+def test_a_row_is_not_split_inside_a_cell_paragraph_that_keeps_its_lines_together():
+    # rows end at 20 and 50; the second row's three lines keep together
+    table = block(50, lines=5, avoid=[30, 40])
+    assert plan(block(55), table) == [[(0, 0, None), (1, 0, 20)], [(1, 20, None)]]
+
+
+def test_a_cell_paragraphs_rules_are_dropped_in_a_row_taller_than_a_sheet():
+    row = block(150, lines=15, avoid=[10 * n for n in range(1, 15)])
+    assert plan(block(10), row) == [[(0, 0, None)], [(1, 0, 100)], [(1, 100, None)]]
+
+
+def test_a_tables_header_rows_are_not_left_alone_at_the_bottom_of_a_sheet():
+    # two header rows of 10 px, then rows of 20 px that can't split
+    table = block(60, header=20) | {"cuts": [10, 20, 40]}
+    for above in (75, 65):  # room for both header rows, and for part of a row under them
+        assert plan(block(above), table) == [[(0, 0, None)], [(1, 0, None)]]
+    assert plan(block(60), table) == [[(0, 0, None), (1, 0, 40)], [(1, 0, 20), (1, 40, None)]]
+
+
+def test_a_heading_kept_with_a_table_goes_with_it_when_only_its_header_rows_would_fit():
+    heading = block(10, keep_next=True)
+    table = block(50, header=10) | {"cuts": [10, 30]}
+    assert plan(block(75), heading, table) == [[(0, 0, None)], [(1, 0, None), (2, 0, None)]]
 
 
 def test_a_piece_without_a_layout_still_shows_its_text():
@@ -1011,6 +1112,8 @@ def test_the_details_box_asks_for_the_essay_questions():
         add_views(), actions=[{"click": "review", "id": 12}, {"add": "answers", "details": " "}]
     )
     assert shown["reviewAdd"]["label"] == "Paste the form's essay questions"
+    assert "One question per line" in shown["reviewAdd"]["placeholder"]
+    assert 'starting "Help text:"' in shown["reviewAdd"]["placeholder"]
     assert not [c for c in shown["calls"] if c["path"] == "/api/review/add"]
     assert "Paste the essay questions from the application form first" in shown["text"]
 
@@ -2840,6 +2943,65 @@ def test_the_removed_jobs_list_says_when_there_are_none_left():
     assert any(t.startswith("You haven't removed any jobs") for t in shown["text"])
 
 
+def test_ticked_removed_jobs_are_restored_in_one_request():
+    out = removed_views([job(14)], [gone(11), gone(12), gone(13)])
+    out["/api/jobs/restore"] = {
+        "ok": True, "ids": [11, 13], "jobs": [job(11), job(13), job(14)], "removed": 1}  # fmt: skip
+    ticks = [{"press": "removed-jobs"}, {"tickRemoved": 11}, {"tickRemoved": 13}]
+    shown = run_page(out, actions=ticks)
+    assert "Restore 2 jobs" in shown["text"] and restores(shown) == []
+    shown = run_page(out, actions=[*ticks, {"press": "restore-selected"}])
+    assert restores(shown) == [{"ids": [11, 13]}]
+    assert shown["rows"] == [11, 13, 14]
+    assert "#12 Acme — ML Engineer 12" in shown["text"]  # still removed, and still listed
+    assert "#11 Acme — ML Engineer 11" not in shown["text"]
+    assert "Restore selected" in shown["text"]  # nothing ticked any more
+    assert any(t.startswith("Put back #11, #13") for t in shown["text"])
+
+
+def test_a_failed_restore_of_several_keeps_them_listed_and_ticked():
+    shown = run_page(
+        removed_views([job(14)], [gone(12), gone(13)]),
+        failing={"/api/jobs/restore": "Database is locked"},
+        actions=[{"press": "removed-jobs"}, {"tickRemoved": 12}, {"tickRemoved": 13},
+                 {"press": "restore-selected"}],
+    )  # fmt: skip
+    assert shown["banner"] == "Couldn't put back #12, #13: Database is locked"
+    assert shown["bannerIn"] == "removed-dialog"
+    assert "#12 Acme — ML Engineer 12" in shown["text"] and "Restore 2 jobs" in shown["text"]
+
+
+def two_removals() -> dict:
+    out = views([job(12), job(13), job(14)])
+    out["/api/jobs/remove"] = [
+        {"ok": True, "id": 12, "jobs": [job(13), job(14)], "removed": 1},
+        {"ok": True, "id": 13, "jobs": [job(14)], "removed": 2},
+        {"ok": True, "id": 14, "jobs": [], "removed": 3},
+    ]
+    return out
+
+
+def test_a_removal_that_replaces_an_undo_says_where_those_jobs_are():
+    removals = [{"click": "remove-job", "id": i} for i in (12, 13, 14)]
+    first = run_page(two_removals(), actions=removals[:1], confirm=True)
+    assert "Removed #12: a scan won't add it again" in first["text"]
+    second = run_page(two_removals(), actions=removals[:2], confirm=True)
+    said = "Removed #13: a scan won't add it again. To put back #12, open Removed jobs"
+    assert said in second["text"] and "Removed jobs (2)" in second["text"]
+    third = run_page(two_removals(), actions=removals, confirm=True)
+    assert any(t.endswith("To put back #12, #13, open Removed jobs") for t in third["text"])
+
+
+def test_an_undo_already_used_is_not_pointed_to():
+    out = two_removals()
+    out["/api/jobs/restore"] = {
+        "ok": True, "ids": [12], "jobs": [job(12), job(13), job(14)], "removed": 0}  # fmt: skip
+    actions = [{"click": "remove-job", "id": 12}, {"press": "toast-action"},
+               {"click": "remove-job", "id": 13}]  # fmt: skip
+    shown = run_page(out, actions=actions, confirm=True)
+    assert "Removed #13: a scan won't add it again" in shown["text"]
+
+
 def test_a_failed_removed_jobs_list_shows_why_in_the_dialog():
     shown = run_page(
         removed_views([job(14)], [gone(12)]),
@@ -3008,6 +3170,7 @@ def test_the_jobs_toolbar_has_remove_selected_and_removed_jobs():
     assert 'id="remove-selected"' in html and 'id="removed-jobs"' in html
     page = INDEX.read_text(encoding="utf-8")
     assert 'id="removed-dialog"' in page and 'id="toast-action"' in page
+    assert 'id="restore-selected"' in page
 
 
 # --- touch-friendly move buttons: a phone or tablet has no mouse to drag with, and no Alt key ---
@@ -3077,7 +3240,11 @@ def provider(id_, label, connected=False, oauth=False, packets=False, web=False)
             "web": web, "note": f"{label} models."}  # fmt: skip
 
 
-def ai_view(*connected, ai=None, agent=None):
+def cap(usd=None, own=False, default=20):
+    return {"monthly_usd": usd, "own": own, "default": default}
+
+
+def ai_view(*connected, ai=None, agent=None, caps=None):
     providers = [
         provider("anthropic", "Anthropic", packets=True, web=True),
         provider("openrouter", "OpenRouter", oauth=True, packets=True, web=True),
@@ -3085,11 +3252,12 @@ def ai_view(*connected, ai=None, agent=None):
     ]
     for p in providers:
         p["connected"] = p["id"] in connected
+        p["cap"] = (caps or {}).get(p["id"], cap(default=None if p["id"] == "openai" else 20))
     has = bool(connected)
     return {"available": True, "saved": has, "error": "", "providers": providers,
             "ai": has if ai is None else ai,
-            "agent": bool(set(connected) & {"anthropic", "openrouter"}) if agent is None else agent,
-            "cap": {"monthly_usd": None, "own": False, "default": 20}}  # fmt: skip
+            "agent": bool(set(connected) & {"anthropic", "openrouter"})
+            if agent is None else agent}  # fmt: skip
 
 
 def no_ai_views(ai_key=None):
@@ -3114,8 +3282,55 @@ def test_once_connected_the_ai_panel_moves_under_the_questions_and_can_disconnec
     shown = run_page(no_ai_views(ai_view("openai")) | {"/api/auth/me": {"user": {}, "ai": True}})
     assert shown["aiKey"]["className"] == "ai-key" and shown["aiKey"]["title"] == "Your AI"
     cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
-    assert cards["openai"] == ["Disconnect", "Replace key"]
+    assert cards["openai"] == ["Disconnect", "Replace key", "Save cap"]
     assert any("Claude, Anthropic, OpenRouter or GitHub Copilot" in t for t in shown["text"])
+
+
+def test_each_connected_provider_has_a_cap_of_its_own():
+    set_ = {"openrouter": cap(7.5, own=True), "openai": cap(None, own=True, default=None)}
+    caps = run_page(no_ai_views(ai_view("anthropic", "openrouter", "openai", caps=set_)))["aiKey"][
+        "caps"
+    ]
+    assert caps["anthropic"]["amount"] == "20" and not caps["anthropic"]["none"]
+    assert "at $20 spent, this server's default" in caps["anthropic"]["status"]
+    assert (
+        caps["openrouter"]["amount"] == "7.5" and "at $7.50 spent" in caps["openrouter"]["status"]
+    )
+    assert caps["openai"]["none"] and caps["openai"]["status"].startswith("No cap:")
+    only = run_page(no_ai_views(ai_view("openai")))["aiKey"]["caps"]
+    assert list(only) == ["openai"]  # none for a provider that isn't connected
+    assert only["openai"]["status"].startswith("No cap is set on your OpenAI key")
+
+
+def test_a_plan_shows_no_cap():
+    view = ai_view("anthropic", caps={"anthropic": None})  # as the server says of a plan
+    assert run_page(no_ai_views(view))["aiKey"]["caps"] == {}
+
+
+@pytest.mark.parametrize(
+    ("amount", "sent", "said"),
+    [
+        ("12.5", 12.5, "Capped OpenRouter at $12.50 a month"),
+        (None, None, "Removed the cap on OpenRouter"),
+    ],
+)
+def test_a_cap_is_saved_for_its_provider_alone(amount, sent, said):
+    before = ai_view("anthropic", "openrouter")
+    after = ai_view("anthropic", "openrouter", caps={"openrouter": cap(sent, own=True)})
+    page = no_ai_views(before) | {"/api/ai-key/cap": after}
+    shown = run_page(page, actions=[{"aiCap": "openrouter", "amount": amount}])
+    (saved,) = [c["body"] for c in shown["calls"] if c["path"] == "/api/ai-key/cap"]
+    assert saved == {"monthly_usd": sent, "provider": "openrouter"}
+    assert shown["toast"] == said
+    assert shown["aiKey"]["caps"]["openrouter"]["none"] is (amount is None)
+
+
+@pytest.mark.parametrize("amount", ["", "0", "-3", "lots"])
+def test_a_cap_that_isnt_an_amount_is_not_sent(amount):
+    page = no_ai_views(ai_view("anthropic"))
+    shown = run_page(page, actions=[{"aiCap": "anthropic", "amount": amount}])
+    assert not [c for c in shown["calls"] if c["path"] == "/api/ai-key/cap"]
+    assert "Type a monthly amount in US dollars for Anthropic" in shown["aiKey"]["error"]
 
 
 PORTAL = "https://portal.example/profile"

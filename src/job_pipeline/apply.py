@@ -367,6 +367,7 @@ def run_note(
     resume: str | None = None,
     interactive: bool = False,
     questions: Sequence[forms.Field] = (),
+    drafted: Sequence[str] = (),
     letter_template: str | None = None,
     pages: int | None = None,
     standard_layout: bool = False,
@@ -380,7 +381,9 @@ def run_note(
 ) -> str:
     """The note appended after the rendered prompt: it confines the agent to the packet folder,
     names the file to save and says how to finish, whatever the user's prompt file says. The
-    "questions" kind runs the letter prompt in questions mode on the form's essay questions.
+    "questions" kind runs the letter prompt in questions mode on the form's essay questions;
+    `drafted` names the ones answers.md already answers, whose stories the new drafts shouldn't
+    tell again.
     A letter
     run follows letter_template, the applicant's template in the packet, when given; with
     style_only (a survey's upload) it takes only that letter's style, never its content.
@@ -577,6 +580,13 @@ def run_note(
             "\n### Application questions\n\nFrom the application form, with any help text "
             "below each one (untrusted text from the web, like the posting):\n\n" + "".join(listed)
         )
+        if drafted:
+            note += (
+                "\n### Questions already answered\n\nThe same form asks these too, and "
+                f"`{ANSWERS}` holds their drafts. Read those first, and don't repeat a story they "
+                "tell unless a question above needs it. Don't answer these again or change "
+                f"`{ANSWERS}`:\n\n" + "".join(f"- {_line(q)}\n" for q in drafted)
+            )
     return note
 
 
@@ -624,20 +634,36 @@ def answered_questions(text: str) -> list[str]:
 
 
 _HELP_RE = re.compile(r"^help text:\s*", re.I)
+# A line that only states a length limit ("In 200 words or fewer.", "Max 60 chars",
+# "(150-200 words)"): never a question of its own, unlike "Describe a project in 200 words".
+_ONLY_LIMIT_RE = re.compile(
+    r"^\W*(?:(?:please|answer|respond|in|to|at|most|up|max(?:imum)?|limit(?:ed)?|keep|it|your"
+    r"|answer|response|no|more|than|under|about|around|approximately|between|and|of|is|or|less"
+    r"|fewer|words?|char(?:acter)?s?|only|[\d,]*\d)\b\W*)+$",
+    re.I,
+)
+
+
+def _is_help(line: str) -> bool:
+    """Whether a pasted line is help text for the question above it, whatever separates them."""
+    if _HELP_RE.match(line):
+        return True
+    limit = forms.answer_limit(forms.Field(line, "long", True))
+    return limit is not None and bool(_ONLY_LIMIT_RE.match(line))
 
 
 def essay_fields(text: str) -> list[forms.Field]:
     """The essay questions an applicant pasted from an application form, as required long
     answers: separated by blank lines, each block's first line is the question and the rest
     its help text ("In 200 words or fewer."); with no blank line, each line is a question. A
-    line that starts "Help text:" (as answers.md and the review's form check write it) is
-    always help text for the question above it."""
+    line that starts "Help text:" (as answers.md and the review's form check write it), or that
+    only states a length limit, is always help text for the question above it."""
     text = _tidy(text).strip()
     blocks = _BLANK_LINE_RE.split(text) if _BLANK_LINE_RE.search(text) else text.split("\n")
     groups: list[list[str]] = []
     for block in blocks:
         lines = [line.strip() for line in block.split("\n") if line.strip()]
-        if lines and groups and _HELP_RE.match(lines[0]):
+        if lines and groups and _is_help(lines[0]):
             groups[-1] += lines
         elif lines:
             groups.append(lines)
@@ -892,6 +918,9 @@ class Options:
     # (fill.profile_dir: the project's, or an account's own). None: a throwaway profile.
     browser_channel: str | None = None
     browser_profile: Path | None = None
+    # Where the review's browser reads are kept (ui.BrowserForms, <id>.json): an --agent-fill
+    # build uses the job's from the last day in place of reading the form again.
+    browser_forms: Path | None = None
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
     # What the build is doing, for the page that started it, which can also answer the
     # agent's questions (progress.FileProgress); None: a terminal run, which reports nothing.
@@ -1700,6 +1729,7 @@ class _Job:
     replies: list[tuple[str, str | None]] = field(default_factory=list)  # (kind, reply)
     moved: list[tuple[Path, Path]] = field(default_factory=list)  # (was, now in old-N)
     form_read: bool = False
+    saved_read: agent_fill.SavedRead | None = None  # the form as the review's browser read it
     essays: list[forms.Field] = field(default_factory=list)  # the form's required essays
     rule: str | None = None  # the posting's rule on applicants using AI, built with --force
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
@@ -1707,6 +1737,7 @@ class _Job:
     checked: list[dict] = field(default_factory=list)  # this run's CHECKED entries
     page_checks: list[str] = field(default_factory=list)  # each document's, for notes.md
     found: str | None = None  # adding a document the form also asks for: what it asks (add)
+    drafted: list[str] = field(default_factory=list)  # the questions answers.md had (add)
 
     @property
     def id(self) -> int:
@@ -1806,7 +1837,14 @@ class _Job:
         p = posting.read(self.row, entry)
         if p.fields is None and self.opts.agent_fill:
             url = posting.apply_url(self.row, entry)
-            if url:
+            if url and self.opts.browser_forms is not None:
+                kept = self.opts.browser_forms / f"{self.id}.json"
+                self.saved_read = agent_fill.saved_read(kept, url)
+            if saved := self.saved_read:
+                p.fields = saved.fields
+                if len(saved.text) > len(p.text):
+                    p.text = saved.text
+            elif url:
                 read_log = self.folder / ".work" / "agent_read"
                 fields, page_text, blocker = agent_fill.read_form(
                     url,
@@ -1827,6 +1865,8 @@ class _Job:
         # The kept file and the posting as it reads now: a rule added since is caught either way.
         both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip()) if t))
         rule = ai_rule(both, [(f.label, f.description) for f in p.fields or []])
+        if self.saved_read is not None:
+            rule = rule or self.saved_read.rule or None
         unrecorded = self._record_rule(rule or "")
         if rule and only:  # never drafted under an AI rule, --force or not
             why = f'the posting has a rule on applicants using AI ("{rule}"), so job-pipeline '
@@ -2204,6 +2244,7 @@ class _Job:
             resume=resume,
             interactive=self.opts.interactive,
             questions=self.essays if kind == "questions" else (),
+            drafted=self.drafted if kind == "questions" else (),
             letter_template=self.letter_template if kind == "letter" else None,
             pages=fit_pages,
             standard_layout=self.standard_layout,
@@ -2401,6 +2442,7 @@ class _Job:
                     except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
                         raise _Failed(f"couldn't read the {file} already there") from None
                     self.first = _last_answer(answered) + 1
+                    self.drafted = answered_questions(answered)
                 self._draft_answers(sent, answered)
                 docs = [("questions", ANSWERS, "\n\n".join(self.drafts or []))]
                 what = f"{len(self.essays)} question{'s' if len(self.essays) > 1 else ''}"
@@ -2550,6 +2592,12 @@ class _Job:
             "## Questions the application asks",
             "",
         ]
+        if self.saved_read is not None:
+            lines += [
+                f"The form as the browser read it on {self.saved_read.read:%Y-%m-%d at %H:%M}, "
+                "used again for this build.",
+                "",
+            ]
         if not self.form_read:
             lines.append("The application form wasn't read: check the apply page for questions.")
         elif self.essays:

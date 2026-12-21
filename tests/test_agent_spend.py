@@ -15,6 +15,7 @@ from job_pipeline.llm import (
     OPENROUTER_ANTHROPIC_URL,
     OWN_AGENT_VAR,
     OWN_CAP_VAR,
+    OWN_CAPS_VAR,
     OWN_KEY_VAR,
     LLMError,
 )
@@ -50,6 +51,11 @@ def test_the_agent_bills_the_account_its_own_key_runs_on(env, account):
 def test_the_caps_are_the_accounts_own_else_the_model_lists():
     assert caps_for("claude-api", ANTHROPIC | {OWN_CAP_VAR: "10"}) == (ai_usage.Limit("month", 10),)
     assert caps_for("claude-api", ANTHROPIC | {OWN_CAP_VAR: "none"}) == ()
+    own = {OWN_CAP_VAR: "10", OWN_CAPS_VAR: "anthropic=4,openrouter=none"}
+    assert caps_for("claude-api", ANTHROPIC | own) == (ai_usage.Limit("month", 4),)
+    assert caps_for("openrouter", OPENROUTER | own) == ()
+    own[OWN_CAPS_VAR] = "openrouter=4"
+    assert caps_for("claude-api", ANTHROPIC | own) == (ai_usage.Limit("month", 10),)
     listed = router.load_config().limits["claude-api"]
     assert listed and caps_for("claude-api", ANTHROPIC) == listed
 
@@ -154,3 +160,8 @@ def test_a_codex_run_killed_before_it_said_what_it_used_keeps_no_spend(tmp_path,
     runner, _ = codex_runner(tmp_path, monkeypatch, None)
     runner.headless(AgentSpec("codex"), "Go.", tmp_path, tmp_path, 60)
     assert runner.spend.ledger.spent("openai-api", 3600) == 0
+
+
+def test_a_cap_on_openai_alone_covers_the_agent_on_that_key():
+    env = {OWN_KEY_VAR: "1", OWN_AGENT_VAR: "openai", OWN_CAP_VAR: "9", OWN_CAPS_VAR: "openai=2"}
+    assert [c.usd for c in caps_for("openai-api", env)] == [2]
