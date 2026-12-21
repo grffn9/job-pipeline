@@ -184,6 +184,44 @@ def test_build_sends_the_ticked_switches_and_rebuild_for_a_ready_job():
     assert any(t.startswith("Rebuilding the packet for #12") for t in shown["text"])
 
 
+def test_ticked_ready_jobs_are_rebuilt_in_one_run():
+    ready = [job(i, status="ready", can_apply=False, can_open=True) for i in (12, 13)]
+    page = views([*ready, job(14)]) | {"/api/apply": {"run": {"ids": [12, 13]}}}
+    ticks = [{"tick": 12}, {"tick": 13}, {"tick": 14}]
+    assert "Rebuild 2 jobs" in run_page(page, actions=ticks)["text"]
+    assert not any(t.startswith("Rebuild 1") for t in run_page(page, actions=ticks[2:])["text"])
+    shown = run_page(page, actions=[*ticks, {"press": "rebuild-selected"}])
+    assert "Rebuild 2 application packets" in shown["text"]
+    shown = run_page(page, actions=[*ticks, {"press": "rebuild-selected"}, "apply-go"])
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/apply"]
+    assert sent == [{"ids": [12, 13], "optional_letters": False, "essays": False, "rebuild": True}]
+
+
+def test_ticked_ready_jobs_are_not_offered_a_rebuild_without_an_agent():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    page = views([ready])
+    page["/api/jobs"] = jobs_view([ready], ai=False)
+    assert "Rebuild 1 job" not in run_page(page, actions=[{"tick": 12}])["text"]
+
+
+def test_the_rebuild_dialog_can_only_redraft_the_essays():
+    ready = job(12, status="ready", can_apply=False, can_open=True)
+    page = views([ready, job(14)]) | {"/api/apply": {"run": {"ids": [12]}}}
+    only = "Only redraft the essays"
+    essays = [{"click": "rebuild", "id": 12}, {"check": "apply-essays-only"}]
+    shown = run_page(page, actions=essays)
+    assert "Redraft essays" in shown["text"]
+    assert any(t.startswith("Only the essay answers are written again") for t in shown["text"])
+    shown = run_page(page, actions=[*essays, "apply-go"])
+    sent = [c["body"] for c in shown["calls"] if c["path"] == "/api/apply"]
+    assert sent == [{"ids": [12], "essays_only": True}]
+    assert any(t.startswith("Redrafting the essays for #12") for t in shown["text"])
+    # Not carried over to the next dialog: a plain Rebuild, or a new job's Build.
+    shown = run_page(page, actions=[*essays, {"click": "rebuild", "id": 12}, "apply-go"])
+    assert [c["body"].get("rebuild") for c in shown["calls"] if c["path"] == "/api/apply"] == [True]
+    assert only in INDEX.read_text(encoding="utf-8")
+
+
 def test_a_ready_job_offers_rebuild_with_no_command_line():
     ready = job(12, status="ready", can_apply=False, can_open=True)
     shown = run_page(views([ready, job(14)]))

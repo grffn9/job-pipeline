@@ -95,7 +95,7 @@ and builds per-job application packets (tailored resume and cover letter) for th
   there once from the browser's localStorage and the localStorage keys are then removed,
   `app.js`'s `loadJobs`) and
   Apply and Rebuild buttons that queue `job-pipeline apply` processes (their dialog's only
-  switches are `ui.APPLY_SWITCHES`, never free-form flags; at most `JOB_PIPELINE_MAX_RUNS` apply
+  switches are `ui.APPLY_SWITCHES` and, for a ready packet, `essays_only`, never free-form flags; at most `JOB_PIPELINE_MAX_RUNS` apply
   and scan processes at once across accounts, `ui.Slots`; a run waiting for answers lends
   its slot back, `ui._Lent` and `progress.lend`/`grant`; daily caps in `ui.Usage`). The page is `ui_files/` (no build step,
   no CDN); it must only set job data as text. It is user-facing: no CLI reference; Profile, Data

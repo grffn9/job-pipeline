@@ -1520,6 +1520,9 @@ function renderStatus() {
   const button = $("#apply-selected");
   button.disabled = buildable.length === 0;
   button.textContent = buildable.length ? `Apply to ${plural(buildable.length, "job")}` : "Apply to selected";
+  const ready = rebuildableSelected();
+  $("#rebuild-selected").hidden = ready.length === 0;
+  $("#rebuild-selected").textContent = `Rebuild ${plural(ready.length, "job")}`;
   const remove = $("#remove-selected");
   remove.disabled = picked.length === 0;
   remove.textContent = picked.length ? `Remove ${plural(picked.length, "job")}` : "Remove selected";
@@ -1787,8 +1790,15 @@ function buildableSelected() {
   return state.jobs.filter((j) => state.selected.has(j.id) && canSelect(j));
 }
 
-// Apply (new jobs) or Rebuild (ready ones): the dialog names the jobs and says what happens,
-// with this run's options ticked as the server would build them, and starts the run on Build.
+// The ticked jobs Rebuild builds again: the ready ones no run is working on.
+function rebuildableSelected() {
+  return state.jobs.filter(
+    (j) => state.selected.has(j.id) && state.agent && j.status === "ready" && !state.active.has(j.id),
+  );
+}
+
+// Apply (new jobs) or Rebuild (ready ones, or only their essays): the dialog names the jobs and
+// says what happens, with this run's options ticked as the server would build them, and starts the run on Build.
 function applyTo(jobs, rebuild = false) {
   if (!jobs.length) return;
   const n = jobs.length;
@@ -1799,20 +1809,37 @@ function applyTo(jobs, rebuild = false) {
     ...jobs.slice(0, 12).map((j) => el("li", { text: `#${j.id} ${j.company} — ${j.title}` })),
   );
   if (n > 12) list.append(el("li", { text: `…and ${n - 12} more` }));
+  $("#apply-optional-letters").checked = state.applyOptions.optional_letters === true;
+  $("#apply-essays").checked = state.applyOptions.essays === true;
+  $("#apply-essays-only-row").hidden = !rebuild;
+  $("#apply-essays-only").checked = false;
+  state.applying = { ids: jobs.map((j) => j.id), rebuild };
+  renderApplyMode();
+  openDialog($("#apply-dialog"));
+  $("#apply-go").focus();
+}
+
+// What the dialog's run will do: build, rebuild or (ticked there) only redraft the essays, which
+// keeps the resume and letter, so the other options don't apply.
+function renderApplyMode() {
+  const { rebuild } = state.applying;
+  const essaysOnly = rebuild && $("#apply-essays-only").checked;
+  let does = "";
+  if (essaysOnly) {
+    does = "Only the essay answers are written again. The resume and cover letter stay as they are. ";
+  } else if (rebuild) {
+    does =
+      "Each packet is written again from the start. The one it has now moves to an old- folder " +
+      "inside its packet folder, and comes back if the rebuild doesn't finish. ";
+  }
   $("#apply-note").textContent =
-    (rebuild
-      ? "Each packet is written again from the start. The one it has now moves to an old- folder " +
-        "inside its packet folder, and comes back if the rebuild doesn't finish. "
-      : "") +
+    does +
     "They're built in the background, one packet at a time, and each row shows how its packet " +
     "is going. Each takes minutes and uses your agent's plan. If the AI has questions for you, " +
     "the row asks you to answer them. You review and submit each one yourself.";
-  $("#apply-optional-letters").checked = state.applyOptions.optional_letters === true;
-  $("#apply-essays").checked = state.applyOptions.essays === true;
-  $("#apply-go").textContent = rebuild ? "Rebuild" : "Build";
-  state.applying = { ids: jobs.map((j) => j.id), rebuild };
-  openDialog($("#apply-dialog"));
-  $("#apply-go").focus();
+  $("#apply-optional-letters").disabled = essaysOnly;
+  $("#apply-essays").disabled = essaysOnly;
+  $("#apply-go").textContent = essaysOnly ? "Redraft essays" : rebuild ? "Rebuild" : "Build";
 }
 
 async function startApply(event) {
@@ -1821,19 +1848,25 @@ async function startApply(event) {
   closeDialog($("#apply-dialog"));
   if (!applying) return;
   const { ids, rebuild } = applying;
-  const body = {
-    ids,
-    optional_letters: $("#apply-optional-letters").checked,
-    essays: $("#apply-essays").checked,
-  };
-  if (rebuild) body.rebuild = true;
+  const essaysOnly = rebuild && $("#apply-essays-only").checked;
+  const body = essaysOnly
+    ? { ids, essays_only: true }
+    : {
+        ids,
+        optional_letters: $("#apply-optional-letters").checked,
+        essays: $("#apply-essays").checked,
+        ...(rebuild ? { rebuild: true } : {}),
+      };
   showAiSetup("ai-setup-page", "");
   try {
     const { run } = await api("/api/apply", body);
     ids.forEach((id) => state.selected.delete(id));
     const which = run.ids.map((id) => `#${id}`).join(", ");
     const verb = rebuild ? "Rebuilding" : "Building";
-    toast(`${verb} ${run.ids.length === 1 ? "the packet" : "packets"} for ${which}: each row shows how it's going`);
+    const doing = essaysOnly
+      ? "Redrafting the essays"
+      : `${verb} ${run.ids.length === 1 ? "the packet" : "packets"}`;
+    toast(`${doing} for ${which}: each row shows how it's going`);
     await refreshRuns();
     schedulePoll(); // poll at the active pace now, not after the idle wait already scheduled
   } catch (e) {
@@ -4866,6 +4899,8 @@ function wire() {
     $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
   });
   $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
+  $("#rebuild-selected").addEventListener("click", () => applyTo(rebuildableSelected(), true));
+  $("#apply-essays-only").addEventListener("change", renderApplyMode);
   $("#remove-selected").addEventListener("click", () => removeSelected());
   $("#removed-jobs").addEventListener("click", () => openRemoved());
   $("#restore-selected").addEventListener("click", () => restoreJobs(tickedRemoved()));
