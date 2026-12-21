@@ -218,7 +218,9 @@ the workbook and lists why (for example another sheet, or a formula Excel never 
 
 - `companies.md` — the checklist of companies, grouped by heading (or `JOB_PIPELINE_COMPANIES`).
 - `sources.yaml` — how to fetch each company: `source` plus its parameters, `ai_native`, and
-  for `source: llm` a `careers_url` and `hint`. Add a company by adding it to both; confirm the
+  for `source: llm` a `careers_url` and `hint`. An `ashby` company whose `jobs.ashbyhq.com` pages
+  are off can take a `job_link`: the link its own careers site gives a posting, with `{id}` where
+  the posting's id goes. Without one, jobs keep the link the board gives. Add a company by adding it to both; confirm the
   mapping with `job-pipeline probe`. Or `JOB_PIPELINE_SOURCES`; a relative path for either is
   relative to the project, and a missing copy there starts as a copy of the project's own file.
 - `prefs.yaml` — your home, commute tiers, filters, rank order and apply prompts (optional, see
