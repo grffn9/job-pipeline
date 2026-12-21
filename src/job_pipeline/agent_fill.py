@@ -19,7 +19,7 @@ import re
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -494,20 +494,53 @@ def unavailable(
     return None
 
 
-def save_form(path: Path, fields: list[forms.Field], url: str = "", rule: str = "") -> None:
+def save_form(
+    path: Path, fields: list[forms.Field], url: str = "", rule: str = "", text: str = ""
+) -> None:
     """Keep a browser read of a job's application form at path (JSON, written whole), for the
-    review to mark what the form asks for: its fields, the page it read and any rule on
-    applicants using AI it found."""
+    review to mark what the form asks for and an --agent-fill build to use (saved_read): its
+    fields, the page it read, that page's text and any rule on applicants using AI it found."""
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "read": datetime.now().isoformat(timespec="seconds"),
         "url": url,
         "rule": rule,
+        "text": text,
         "fields": [asdict(f) for f in fields],
     }
     part = path.with_name(f"{path.name}.part")
     part.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.replace(part, path)
+
+
+SAVED_READ_AGE = timedelta(days=1)  # how long an --agent-fill build uses a saved read
+
+
+@dataclass(frozen=True)
+class SavedRead:
+    """A browser read save_form kept: what read_form returned, any AI rule, and when."""
+
+    fields: list[forms.Field]
+    text: str
+    rule: str
+    read: datetime
+
+
+def saved_read(path: Path, url: str, now: datetime | None = None) -> SavedRead | None:
+    """The browser read of the form at url kept at path, if it is from the last day; None
+    otherwise. The url must match, since another database's job may have the same id."""
+    fields = load_form(path)
+    if not fields:
+        return None
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        read = datetime.fromisoformat(str(data.get("read")))
+        age = (now or datetime.now()) - read
+    except (ValueError, TypeError):  # no date, or one with a time zone, which save_form never adds
+        return None
+    if data.get("url") != url or not timedelta(0) <= age <= SAVED_READ_AGE:
+        return None
+    return SavedRead(fields, str(data.get("text") or ""), str(data.get("rule") or ""), read)
 
 
 def load_form(path: Path) -> list[forms.Field] | None:

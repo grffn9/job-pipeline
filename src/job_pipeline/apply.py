@@ -917,6 +917,9 @@ class Options:
     # (fill.profile_dir: the project's, or an account's own). None: a throwaway profile.
     browser_channel: str | None = None
     browser_profile: Path | None = None
+    # Where the review's browser reads are kept (ui.BrowserForms, <id>.json): an --agent-fill
+    # build uses the job's from the last day in place of reading the form again.
+    browser_forms: Path | None = None
     timeout: float | None = 1800.0  # seconds per headless run; unused when interactive
     # What the build is doing, for the page that started it, which can also answer the
     # agent's questions (progress.FileProgress); None: a terminal run, which reports nothing.
@@ -1721,6 +1724,7 @@ class _Job:
     replies: list[tuple[str, str | None]] = field(default_factory=list)  # (kind, reply)
     moved: list[tuple[Path, Path]] = field(default_factory=list)  # (was, now in old-N)
     form_read: bool = False
+    saved_read: agent_fill.SavedRead | None = None  # the form as the review's browser read it
     essays: list[forms.Field] = field(default_factory=list)  # the form's required essays
     rule: str | None = None  # the posting's rule on applicants using AI, built with --force
     drafts: list[str] | None = None  # each essay's draft ("" if none), once they are drafted
@@ -1828,7 +1832,14 @@ class _Job:
         p = posting.read(self.row, entry)
         if p.fields is None and self.opts.agent_fill:
             url = posting.apply_url(self.row, entry)
-            if url:
+            if url and self.opts.browser_forms is not None:
+                kept = self.opts.browser_forms / f"{self.id}.json"
+                self.saved_read = agent_fill.saved_read(kept, url)
+            if saved := self.saved_read:
+                p.fields = saved.fields
+                if len(saved.text) > len(p.text):
+                    p.text = saved.text
+            elif url:
                 read_log = self.folder / ".work" / "agent_read"
                 fields, page_text, blocker = agent_fill.read_form(
                     url,
@@ -1849,6 +1860,8 @@ class _Job:
         # The kept file and the posting as it reads now: a rule added since is caught either way.
         both = "\n".join(dict.fromkeys(t for t in (text, _tidy(p.text).strip()) if t))
         rule = ai_rule(both, [(f.label, f.description) for f in p.fields or []])
+        if self.saved_read is not None:
+            rule = rule or self.saved_read.rule or None
         unrecorded = self._record_rule(rule or "")
         if rule and only:  # never drafted under an AI rule, --force or not
             why = f'the posting has a rule on applicants using AI ("{rule}"), so job-pipeline '
@@ -2569,6 +2582,12 @@ class _Job:
             "## Questions the application asks",
             "",
         ]
+        if self.saved_read is not None:
+            lines += [
+                f"The form as the browser read it on {self.saved_read.read:%Y-%m-%d at %H:%M}, "
+                "used again for this build.",
+                "",
+            ]
         if not self.form_read:
             lines.append("The application form wasn't read: check the apply page for questions.")
         elif self.essays:

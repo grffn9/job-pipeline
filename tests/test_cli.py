@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import sys
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -3464,6 +3465,40 @@ def test_a_read_that_stops_says_why_and_keeps_no_read(reading, capsys, reply, wh
     result = progress.read(folder)["results"]["1"]
     assert result["state"] == "failed" and why in result["message"]
     assert why in capsys.readouterr().out
+
+
+def test_a_failed_read_keeps_the_agents_prompt_and_output(applying, monkeypatch, capsys):
+    from job_pipeline import agent, agent_fill
+
+    argv = [sys.executable, "-c", "import sys; sys.stdin.read(); print('No form here.')"]
+    monkeypatch.setattr(agent_fill, "agent_fill_argv", lambda spec, cfg: argv)
+    monkeypatch.setattr(agent, "_exe", lambda name: name)
+    assert run_read_form(applying, "1") == 1
+    [log] = cli._runs_root().glob("*/read-form-1-*/agent_read")
+    assert "reading an application form" in (log / "prompt.md").read_text(encoding="utf-8")
+    assert "No form here." in (log / "agent.out.log").read_text(encoding="utf-8")
+    assert str(log) in capsys.readouterr().out
+
+
+def test_apply_agent_fill_uses_a_saved_browser_read_for_a_packet_whose_form_was_unread(
+    blocked, monkeypatch, capsys
+):
+    from job_pipeline import agent_fill, forms
+
+    folder = cli.ROOT / "applications" / "3_Acme_AIEngineer"
+    (folder / "notes.md").write_text("The application form wasn't read.", encoding="utf-8")
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: pytest.fail("read again"))
+    url = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=77"
+    kept, blocked.stops = cli._runs_root() / "forms" / "3.json", 0
+    fields = [forms.Field("Resume", "file", True, "resume")]
+    agent_fill.save_form(kept, fields, url=url, text="Apply here.")
+    assert run_apply(blocked, "3", "--agent-fill") == 0
+    assert "using the browser's read of its form" in capsys.readouterr().out
+    agent_fill.save_form(kept, fields, url=url, rule="Do not use AI.")  # and its rule stops it
+    assert run_apply(blocked, "3", "--agent-fill") == 1
+    assert len(blocked.agent_runs) == 1
+    with JobDB(blocked.db) as db:
+        assert db.get(3)["ai_rule"] == "Do not use AI."
 
 
 def test_read_form_runs_on_the_browser_profile_its_run_names(reading, monkeypatch, tmp_path):
