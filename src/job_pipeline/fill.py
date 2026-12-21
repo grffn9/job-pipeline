@@ -27,6 +27,7 @@ from typing import Any
 
 from . import forms
 from .applicant import Applicant
+from .location import spell_out_state
 
 SUPPORTED = ("greenhouse", "lever", "ashby", "workable")
 
@@ -316,6 +317,18 @@ def option_matches(text: str, answer: str) -> bool:
     return t == a or (t.startswith(a) and not t[len(a)].isalnum())
 
 
+def place_option(options: list[str], place: str) -> int | None:
+    """Which location suggestion to pick for place: the first that starts with it, its
+    two-letter US state as given or written out ("Burlington, VT" also takes "Burlington,
+    Vermont, United States"). None when none does: a suggestion that shares only the city may be
+    another state's."""
+    spellings = {place, spell_out_state(place)}
+    return next(
+        (i for i, text in enumerate(options) if any(option_matches(text, s) for s in spellings)),
+        None,
+    )
+
+
 # --- The browser ----------------------------------------------------------------------------
 
 
@@ -452,7 +465,7 @@ def _type(page: Any, key: str, value: str) -> bool:
 
 def _place(page: Any, key: str, place: str) -> bool:
     """Type place into a location field. When suggestions show (an autocomplete), pick the
-    first that starts with it; False, the field cleared, when none does, or when an
+    first that starts with it (place_option); False, the field cleared, when none does, or when an
     autocomplete shows none. A plain text box keeps the typed text."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
@@ -470,7 +483,7 @@ def _place(page: Any, key: str, place: str) -> bool:
         el.fill("")
         return False
     texts = options.all_inner_texts()
-    pick = next((i for i, text in enumerate(texts) if option_matches(text, place)), None)
+    pick = place_option(texts, place)
     if pick is None:
         el.fill("")
         el.press("Escape")

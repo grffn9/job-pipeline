@@ -206,8 +206,9 @@ What it fills:
 - Your `location` in Lever's and Ashby's location fields and in questions about where you live
   now ("Where are you currently located?", "What is the address from which you plan on
   working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
-  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
-  the field (and says so) when none does. Questions about where you'd like to work are left.
+  location autocomplete it picks the first suggestion that starts with what it typed, with a US
+  state's two letters also read as its name ("Burlington, VT" takes "Burlington, Vermont, United
+  States"), and leaves the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
   states. One that asks "authorized to work without the need for sponsorship?" is answered yes
