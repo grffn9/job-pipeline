@@ -404,10 +404,12 @@ _NEAR_BUTTONS = """e => {
   }
   return [];
 }"""
-# A location box's suggestions: listbox options, or Lever's own location dropdown rows.
+# A location box's suggestions: listbox options (Ashby's), or Lever's own location dropdown rows,
+# both checked on live forms (2026-12-21). Lever's box says it is one only by its class.
 _SUGGESTIONS = "[role=option]:visible, .dropdown-location:visible"
 _AUTOCOMPLETE = """e => e.getAttribute('role') === 'combobox'
-  || e.hasAttribute('aria-autocomplete') || e.hasAttribute('list')"""
+  || e.hasAttribute('aria-autocomplete') || e.hasAttribute('list')
+  || e.classList.contains('location-input')"""
 _UNMARK = """() => document.querySelectorAll('[data-job-pipeline-option]')
   .forEach(b => b.removeAttribute('data-job-pipeline-option'))"""
 
@@ -445,10 +447,14 @@ def _find(page: Any, key: str, kind: str = "") -> Any | None:
 
 
 def _text_box(page: Any, key: str) -> Any | None:
-    """The text input or textarea a board key names, or the first one inside it."""
+    """The text input or textarea a board key names, or the first one inside it. Ashby's
+    location box has no id or name: only the entry around it names the field."""
     el = _find(page, key)
     if el is None:
-        return None
+        entry = page.locator(f"[data-field-path={_css(key)}]")
+        if not entry.count():
+            return None
+        el = entry.first
     if el.evaluate("e => e.tagName") not in ("INPUT", "TEXTAREA"):
         inner = el.locator("input:not([type=hidden]):not([type=file]), textarea")
         return inner.first if inner.count() else None
@@ -474,6 +480,7 @@ def _place(page: Any, key: str, place: str) -> bool:
         return False
     el.click(timeout=_ACTION_MS)
     el.fill(place, timeout=_ACTION_MS)
+    el.press("End", timeout=_ACTION_MS)  # Lever searches on a key press, which fill() isn't
     options = page.locator(_SUGGESTIONS)
     try:
         options.first.wait_for(state="visible", timeout=_OPTIONS_MS)
