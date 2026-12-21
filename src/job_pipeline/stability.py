@@ -4,7 +4,8 @@ A contract, temporary, fixed-term or seasonal role counts against it. A permanen
 tenure-track role, a civil service post, or an employer whose name marks it as public (a
 university, a city or state department, a national laboratory) counts for it. A temporary role
 counts as temporary even at a public employer. Most postings say neither, so NO_SIGNAL ranks in
-the middle, not last (see rank.sort_key). For those postings a scan asks the AI about the employer
+the middle, not last (see rank.sort_key). For those postings a scan takes an employer whose kind
+(prefs employer_types) is public as stable and asks the AI about any other
 (llm.company_stability_answer); its judgement is kept with when it was made (company_book's
 companies.json) and asked again only once it is COMPANY_KEEP_DAYS old.
 """

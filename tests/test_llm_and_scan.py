@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -1404,6 +1405,44 @@ def test_a_scan_without_the_ai_reads_job_security_from_the_posting_alone(monkeyp
         "FDE": 0,
         "AI Researcher": 0,
     }
+
+
+PUBLIC = Prefs(employer_types=(("acme", "public"),))
+
+
+@pytest.mark.parametrize("ai", [True, False])
+def test_a_public_companys_postings_with_no_signal_are_stable(monkeypatch, ai):
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY))
+    backend = TaskBackend({"classify": ALL_MATCH, "stability": {"stability": "risky"}})
+    res = scan.scan_company(ACME, backend if ai else None, PUBLIC)  # None: --llm none
+    assert res.error == ""
+    assert {j.title: j.stability for j in res.matches} == {
+        "AI Engineer (Contract)": -1,  # the posting's own signal still wins
+        "ML Engineer": 1,
+        "FDE": 1,
+        "AI Researcher": 1,
+    }
+    assert "stability" not in backend.tasks  # settled without the AI
+
+
+def test_a_public_kind_wins_over_a_judgement_kept_before_it_was_known(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    book.record_stability("Acme", -1)
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:3]))
+    (j,) = scan.scan_company(ACME, None, PUBLIC, culture_book=book).matches
+    assert j.stability == 1
+
+
+def test_any_other_kind_is_only_a_hint_to_the_ai(monkeypatch):
+    prefs = Prefs(employer_types=(("Acme", "startup"),))
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:3]))
+    (j,) = scan.scan_company(ACME, None, prefs).matches
+    assert j.stability == 0  # a startup isn't risky without the AI
+    backend = TaskBackend({"classify": [MATCH], "stability": {"stability": "stable"}})
+    (j,) = scan.scan_company(ACME, backend, prefs).matches
+    assert j.stability == 1
+    prompt = backend.prompts[backend.tasks.index("stability")]
+    assert re.search(r"<(kind-[0-9a-f]{16})>\nstartup\n</\1>", prompt)
 
 
 def test_a_promoted_posting_reuses_the_companys_judgement(monkeypatch):

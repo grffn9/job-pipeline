@@ -41,7 +41,8 @@ and builds per-job application packets (tailored resume and cover letter) for th
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
   `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
-  `llm.company_stability_answer` judges the employer when a posting gives none, kept like the culture
+  when a posting gives none, an employer of the `public` kind in prefs `employer_types` is stable
+  and `llm.company_stability_answer` judges any other, kept like the culture
   score for `stability.COMPANY_KEEP_DAYS`; an unknown is asked again),
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and
   `discovery.discover` leave out a job it finds fault with, before any enrichment; `listed=True`
