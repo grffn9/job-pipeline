@@ -2703,8 +2703,9 @@ function drawPages(preview, layout) {
 // may run past the bottom margin, as in Word), its space before, the boundaries between its
 // lines and its paragraph's keep and widow flags. A table's boundaries are those between its
 // rows and, in a row that may split (not cant_split, nor a header row), between its lines
-// (rowCuts); header: where its leading header rows end, which repeat atop each sheet it runs
-// onto (when there are rows after them).
+// (rowCuts); avoid: the ones of those that break a rule of a paragraph in a cell; header: where
+// its leading header rows end, which repeat atop each sheet it runs onto (when there are rows
+// after them).
 function measureBlock(box, block) {
   const { top, height } = box.getBoundingClientRect();
   const item = { height, bottom: height, before: 0, cuts: [] };
@@ -2717,12 +2718,16 @@ function measureBlock(box, block) {
   } else if (box.tBodies && box.tBodies[0]) {
     const rows = [...box.tBodies[0].rows];
     const flags = (r) => (block.rows && block.rows[r]) || {};
+    item.avoid = [];
     let lead = 0;
     while (lead < rows.length && flags(lead).header) lead++;
     if (lead && lead < rows.length) item.header = rows[lead].getBoundingClientRect().top - top;
     rows.forEach((row, r) => {
       if (r) item.cuts.push(row.getBoundingClientRect().top - top);
-      if (!flags(r).cant_split && !flags(r).header) item.cuts.push(...rowCuts(row, top));
+      if (flags(r).cant_split || flags(r).header) return;
+      const { cuts, avoid } = rowCuts(row, top);
+      item.cuts.push(...cuts);
+      item.avoid.push(...avoid);
     });
     item.cuts.sort((a, b) => a - b);
   }
@@ -2757,18 +2762,34 @@ function lineCuts(text, origin) {
 
 // Where a table row may split, in px from origin: between two lines of one of its cells (in a
 // paragraph or from one to the next), where no line of any cell runs across, as Word splits
-// each cell between its own lines.
+// each cell between its own lines: {cuts, avoid}, avoid being the cuts that would split a cell
+// paragraph that keeps its lines together, or leave one line of a widow-controlled one alone.
 function rowCuts(row, origin) {
   const { top, bottom } = row.getBoundingClientRect();
   const lines = [];
+  const paragraphs = []; // [{lines, keep_lines, widow}]
   const cuts = new Set();
   for (const cell of row.cells) {
-    const own = [...cell.querySelectorAll(".doc-text")].flatMap(lineBoxes).sort((a, b) => a.top - b.top);
+    const own = [];
+    for (const text of cell.querySelectorAll(".doc-text")) {
+      const { keep_lines, widow } = text.parentNode.docBlock || {};
+      const boxes = lineBoxes(text);
+      paragraphs.push({ lines: boxes, keep_lines, widow });
+      own.push(...boxes);
+    }
+    own.sort((a, b) => a.top - b.top);
     lines.push(...own);
     for (const cut of between(own, origin)) cuts.add(cut);
   }
   const across = (y) => lines.some((l) => l.top < y - 0.5 && l.bottom > y + 0.5);
-  return [...cuts].filter((c) => c + origin > top + 0.5 && c + origin < bottom - 0.5 && !across(c + origin));
+  const breaksRule = (y) =>
+    paragraphs.some((p) => {
+      const above = p.lines.filter((l) => (l.top + l.bottom) / 2 < y).length;
+      const below = p.lines.length - above;
+      return above > 0 && below > 0 && (p.keep_lines || (p.widow && (above === 1 || below === 1)));
+    });
+  const found = [...cuts].filter((c) => c + origin > top + 0.5 && c + origin < bottom - 0.5 && !across(c + origin));
+  return { cuts: found, avoid: found.filter((c) => breaksRule(c + origin)) };
 }
 
 // Which part of each measured block goes on which sheet, as Word breaks pages: a list of sheets,
@@ -2779,8 +2800,10 @@ function rowCuts(row, origin) {
 // kept with it) to the sheet the next block starts on; a sheet that begins where the last ran
 // out drops the space before of its first block. A rule is dropped where keeping it would need
 // more than a sheet. A table that runs onto another sheet starts it with its header rows again,
-// a piece {at, from: 0, to: header, header: true}. items: {kind: "break"} or {height, bottom,
-// before, cuts, keep_next, keep_lines, widow, header} (measureBlock).
+// a piece {at, from: 0, to: header, header: true}; it isn't split at a cut to avoid (a rule of a
+// paragraph in a cell), nor where only header rows would be left above: it then starts on the
+// next sheet. items: {kind: "break"} or {height, bottom, before, cuts, avoid, keep_next,
+// keep_lines, widow, header} (measureBlock).
 function planPages(items, room) {
   const sheets = [[]];
   let y = 0;
@@ -2793,12 +2816,15 @@ function planPages(items, room) {
     natural = true;
   };
   const start = (item) => (natural && !sheet().length ? item.before || 0 : 0);
+  // Whether a table may split at this cut, going by its cells' rules and its header rows.
+  const allowed = (item, cut) => !(item.avoid && item.avoid.includes(cut)) && !(cut <= item.header);
   // The least of a block that must go on the sheet it starts on: a line, two with widow
   // control, all of it when its lines keep together.
   const head = (item) => {
-    const n = item.cuts.length;
+    const cuts = item.cuts.filter((c) => allowed(item, c));
+    const n = cuts.length;
     if (!n || item.keep_lines || (item.widow && n < 2)) return item.bottom;
-    return item.cuts[item.widow ? 1 : 0];
+    return cuts[item.widow ? 1 : 0];
   };
   // How far a run of keep-with-next blocks from i reaches into the block after it, or null
   // when nothing follows it to keep with (the end, or a page break).
@@ -2837,6 +2863,7 @@ function planPages(items, room) {
       const left = item.cuts.filter((c) => c > from);
       const fit = left.filter((c) => fits(c - from)).length;
       let lines = item.keep_lines && !empty ? 0 : fit;
+      while (lines > 0 && !allowed(item, left[lines - 1])) lines -= 1;
       if (item.widow && left.length + 1 - lines === 1) lines -= 1;
       if (item.widow && lines === 1) lines = 0;
       if (lines <= 0 && !empty) {
