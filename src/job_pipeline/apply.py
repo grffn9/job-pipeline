@@ -44,6 +44,7 @@ from . import (
     codex_agent,
     field_conventions,
     forms,
+    gemini_agent,
     onboarding,
     pages,
     plans_agent,
@@ -974,11 +975,16 @@ class Runner:
     ) -> RunResult:
         if spec.name == plans_agent.NAME:  # no CLI here, and no price: their owner's plans
             return plans_agent.run(prompt, cwd, log_dir, timeout)
-        argv = agent.headless_argv(spec, packet=cwd, private=self.private)
-        if self.spend is not None:
-            self.spend.check_priced(spec)
-        with agent.run_env(spec, cwd, self.private) as env:
-            res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
+        if spec.name == gemini_agent.NAME:
+            if self.spend is not None:
+                self.spend.check_priced(spec)
+            res = gemini_agent.run(spec, prompt, cwd, log_dir, timeout)
+        else:
+            argv = agent.headless_argv(spec, packet=cwd, private=self.private)
+            if self.spend is not None:
+                self.spend.check_priced(spec)
+            with agent.run_env(spec, cwd, self.private) as env:
+                res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
         if self.spend is not None:
             self.spend.record(
                 res.cost if res.tokens is None else self.spend.price(spec, res.tokens)
@@ -1005,6 +1011,12 @@ class _Failed(Exception):
     """A step that stops this job's build; the message says why, for the person."""
 
 
+# The agents that sign in with nothing but an account's own key: whose it is, and how a run fails
+# when they don't take it.
+KEY_REFUSED = {
+    "codex": ("OpenAI", codex_agent.KEY_REFUSED),
+    "gemini": ("Google", gemini_agent.KEY_REFUSED),
+}
 ONE_PAGE_KINDS = ("resume", "letter")  # the documents held to one page (pages.py)
 _KINDS = {
     "resume": "resume",
@@ -2282,10 +2294,11 @@ class _Job:
                 last = _last_line(res.err) or _last_line(res.out)
                 if self.opts.agent.name == plans_agent.NAME:
                     raise _Failed(f"{last} {logs}")
-                if self.opts.agent.name == "codex":
-                    if codex_agent.KEY_REFUSED.search(last):
+                if self.opts.agent.name in KEY_REFUSED:
+                    provider, refused = KEY_REFUSED[self.opts.agent.name]
+                    if refused.search(last):
                         raise _Failed(
-                            f"OpenAI refused your key ({last}): check it in Profile {logs}"
+                            f"{provider} refused your key ({last}): check it in Profile {logs}"
                         )
                 elif SIGNED_OUT.search(f"{res.err}\n{res.out}"):
                     raise _Failed(

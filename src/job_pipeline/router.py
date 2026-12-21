@@ -91,6 +91,10 @@ class BackendSpec:
     price_input: float = 0.0
     price_output: float = 0.0
     price_search: float = 0.0  # USD per web search
+    # What a paid key is billed (USD per million tokens) for a model whose price here is its free
+    # tier's 0: agent_spend prices the packet agent by it, as a key doesn't say which it is.
+    paid_input: float = 0.0
+    paid_output: float = 0.0
     bias: float = 0.0
     skills: dict[str, float] = field(default_factory=dict)
     extra_body: dict = field(default_factory=dict)
@@ -192,6 +196,7 @@ def _backend(b: dict, tasks: dict[str, Task], where: str) -> BackendSpec:
     if not isinstance(extra, dict):
         raise LLMError(f"{where}: backend {bid} extraBody must be a mapping")
     price = b.get("price") or {}
+    paid = b.get("paidPrice") or {}
     return BackendSpec(
         id=bid,
         adapter=adapter,
@@ -211,6 +216,8 @@ def _backend(b: dict, tasks: dict[str, Task], where: str) -> BackendSpec:
         price_input=_number(price.get("input", 0), f"{bid}.price.input"),
         price_output=_number(price.get("output", 0), f"{bid}.price.output"),
         price_search=_number(price.get("search", 0), f"{bid}.price.search"),
+        paid_input=_number(paid.get("input", 0), f"{bid}.paidPrice.input"),
+        paid_output=_number(paid.get("output", 0), f"{bid}.paidPrice.output"),
         bias=_number(b.get("bias", 0), f"{bid}.bias"),
         skills=skills,
         extra_body=extra,

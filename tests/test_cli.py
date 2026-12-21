@@ -3635,6 +3635,7 @@ def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
         ("anthropic", "claude"),
         ("", "claude"),
         ("openai", "codex"),
+        ("gemini", "gemini"),
         ("plans", "plans"),
     ],
 )

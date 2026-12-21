@@ -4633,6 +4633,7 @@ def test_with_its_own_key_an_account_may_apply_and_gets_its_own_drafts(accounts_
 # --- connecting an account's own AI: several providers, OpenRouter by signing in ---
 
 OPENAI_KEY = "sk-proj-" + "o" * 40
+GEMINI_KEY = "AIza" + "g" * 35
 OPENROUTER_KEY = "sk-or-v1-" + "r" * 64
 
 
@@ -4694,6 +4695,25 @@ def test_where_codex_runs_an_account_on_openai_alone_builds_packets(accounts_sit
     assert as_user(accounts_site, b, "POST", "/api/apply", body)[0] == 202
     # the browser agent is Claude Code, which its key can't sign in
     assert not accounts_site.spaces[b].may_read_in_browser()
+
+
+def test_where_gemini_cli_runs_an_account_on_gemini_alone_builds_packets(
+    accounts_site, gemini_here
+):
+    b = "b@example.com"
+    as_user(accounts_site, b, "POST", "/api/ai-key", {"key": GEMINI_KEY, "provider": "gemini"})
+    assert providers(accounts_site, b)["gemini"]["packets"] is True
+    me = as_user(accounts_site, b, "GET", "/api/auth/me")[2]
+    assert me["agent"] is True and me["builders"].endswith("GitHub Copilot or Google Gemini")
+    jobs = as_user(accounts_site, b, "GET", "/api/jobs")[2]
+    body = {"ids": [jobs["jobs"][0]["id"]]}
+    assert as_user(accounts_site, b, "POST", "/api/apply", body)[0] == 202
+    assert not accounts_site.spaces[b].may_read_in_browser()
+
+
+def test_a_server_that_cant_run_gemini_cli_says_so_on_the_gemini_card(accounts_site):
+    card = providers(accounts_site, "b@example.com")["gemini"]
+    assert not card["packets"] and "can't build packets with it: it isn't installed" in card["note"]
 
 
 def test_a_server_that_cant_run_codex_says_so_on_the_openai_card(accounts_site):

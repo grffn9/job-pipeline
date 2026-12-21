@@ -43,6 +43,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from . import (  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
     codex_agent,
+    gemini_agent,
     http,
     model_backends,
     plans_agent,
@@ -290,7 +291,8 @@ class Provider:
     auth: str  # the header the key goes in: "x-api-key", "x-goog-api-key" or "bearer"
     refused: tuple[int, ...] = (401, 403)  # check statuses that mean the key is refused
     placeholder: str = ""
-    agent: bool = False  # signs in the agent that builds packets (Claude Code, Copilot's or Codex)
+    # signs in the agent that builds packets (Claude Code, Copilot's, Codex or Gemini CLI)
+    agent: bool = False
     web: bool = False  # has models that search the web (company suggestions, site scans)
     # How it connects by signing in, besides a pasted key: "oauth" (a redirect, OpenRouter's
     # PKCE), "device" (a code typed at the provider, GitHub's device flow) or "terminal" (the
@@ -312,6 +314,7 @@ ANTHROPIC = "anthropic"
 OPENROUTER = "openrouter"
 CLAUDE = "claude"  # a Claude Pro or Max plan, signed in to Claude Code
 OPENAI = "openai"
+GEMINI = "gemini"
 COPILOT = "copilot"  # a GitHub Copilot plan, through the copilot CLI
 NEVER = re.compile(r"(?!)")
 PROVIDERS: dict[str, Provider] = {
@@ -354,10 +357,11 @@ PROVIDERS: dict[str, Provider] = {
             note="GPT models, billed per token.",
         ),
         Provider(
-            "gemini", "Google Gemini", "GEMINI_API_KEY",
+            GEMINI, "Google Gemini", "GEMINI_API_KEY",
             re.compile(r"AIza[A-Za-z0-9_-]{30,100}"), "https://aistudio.google.com/apikey",
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
-            "x-goog-api-key", refused=(400, 401, 403), placeholder="AIza…", web=True,
+            "x-goog-api-key", refused=(400, 401, 403), placeholder="AIza…", agent=True,
+            web=True,
             note="Gemini models. On the free tier Google may use what is sent to improve its "
             "products.",
         ),
@@ -413,7 +417,7 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 GITHUB_APP_VARS = ("GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET")
 REFRESH_EARLY = 300  # seconds before an expiring GitHub token runs out that it is refreshed
 # The order the agent that builds packets signs in by: a plan before per-token billing.
-AGENT_ORDER = (CLAUDE, PLANS, ANTHROPIC, OPENROUTER, COPILOT, OPENAI)
+AGENT_ORDER = (CLAUDE, PLANS, ANTHROPIC, OPENROUTER, COPILOT, OPENAI, GEMINI)
 # What the browser agent signs in with: it is Claude Code, whatever builds the packets.
 BROWSER_AGENTS = (CLAUDE, ANTHROPIC, OPENROUTER)
 META = "_meta"  # beside the keys: an expiring GitHub token's refresh token and expiry
@@ -450,8 +454,13 @@ def github_app(environ: Mapping[str, str] | None = None) -> GitHubApp | None:
 
 def no_agent(provider_id: str) -> str:
     """Why this server can't run the agent that provider signs in, or "" when it can: OpenAI's is
-    Codex and the owner's plans' is plans_agent, which run only in their sandboxes."""
-    found = {OPENAI: codex_agent.unavailable, PLANS: plans_agent.unavailable}.get(provider_id)
+    Codex, Gemini's is Gemini CLI and the owner's plans' is plans_agent, which run only where
+    their sandboxes do."""
+    found = {
+        OPENAI: codex_agent.unavailable,
+        GEMINI: gemini_agent.unavailable,
+        PLANS: plans_agent.unavailable,
+    }.get(provider_id)
     return found() if found is not None else ""
 
 
