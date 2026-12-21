@@ -236,7 +236,11 @@ and builds per-job application packets (tailored resume and cover letter) for th
   the Codex agent for an account on its own OpenAI key: its config confines every tool to the
   packet, it runs only where its OS sandbox does (`codex_agent.unavailable`, `accounts.no_agent`),
   and `tests/test_codex_sandbox.py` checks the real CLI against a fake OpenAI API (rerun it before
-  raising the Dockerfile's `CODEX_CLI_VERSION`); `plans_agent.py` is the agent on the owner's own
+  raising the Dockerfile's `CODEX_CLI_VERSION`); `gemini_agent.py` is the Gemini CLI agent for an
+  account on its own Gemini key: every tool of the CLI's own is off, it never starts in the packet,
+  and it works through `packet_tools.py`, an MCP server over `plans_agent.Tools`
+  (`tests/test_gemini_sandbox.py` checks the real CLI against a fake Gemini API: rerun it before
+  raising `GEMINI_CLI_VERSION`); `plans_agent.py` is the agent on the owner's own
   plans: `ai-plans` answers one tool-free turn at a time (model `plans-turns`) and this side does
   the file edits and runs the scripts, in bubblewrap with no network (`sandbox_argv`), never
   without it (`plans_agent.unavailable`); keep every tool on this side; `manual.py` gathers

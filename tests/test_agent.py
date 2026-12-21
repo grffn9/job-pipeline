@@ -35,7 +35,7 @@ def test_parse_reads_backend_and_optional_model(spec, model, want):
 
 
 @pytest.mark.parametrize(
-    "spec", ["gemini", "codex,claude", "", "copilot,claude", "claude:opus,copilot", "Claude"]
+    "spec", ["gemini-cli", "codex,claude", "", "copilot,claude", "claude:opus,copilot", "Claude"]
 )
 def test_parse_rejects_anything_but_one_claude_or_copilot(spec):
     with pytest.raises(LLMError, match="apply runs claude or copilot"):
@@ -1152,7 +1152,7 @@ def test_an_auth_token_that_isnt_the_accounts_openrouter_key_never_reaches_the_a
 
 def test_on_own_keys_without_anthropic_or_openrouter_no_agent_runs():
     own = {"JOB_PIPELINE_OWN_AI_KEY": "1", "OPENAI_API_KEY": "sk-own-openai"}
-    with pytest.raises(agent.LLMError, match="OpenRouter, GitHub Copilot or OpenAI"):
+    with pytest.raises(agent.LLMError, match="GitHub Copilot, OpenAI or Gemini"):
         agent.check_own_key(agent.AgentSpec("claude"), own)
 
 

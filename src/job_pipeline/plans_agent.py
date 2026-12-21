@@ -120,7 +120,7 @@ class _TimedOut(Exception):
     pass
 
 
-class _Refused(Exception):
+class Refused(Exception):
     """An action that wasn't done, for the reason the agent is told."""
 
 
@@ -143,12 +143,17 @@ def unavailable(environ: Mapping[str, str] | None = None) -> str:
 
 def check(environ: Mapping[str, str] | None = None) -> None:
     """LLMError unless this run can use the plans' agent: the account's own plans key, and a
-    sandbox that starts, seen by importing what the agent's scripts need in it."""
+    sandbox that starts."""
     env = os.environ if environ is None else environ
     if not (own_keys(env) or {}).get(PLANS_KEY_VAR):
         raise LLMError("plans builds packets only for an account whose profile has Your plans")
     if why := unavailable(env):
         raise LLMError(f"your plans can't build packets on this server: {why}")
+    check_sandbox()
+
+
+def check_sandbox() -> None:
+    """LLMError unless the sandbox starts, seen by importing what the agent's scripts need in it."""
     with tempfile.TemporaryDirectory() as folder:
         code, out = _sandboxed(Path(folder), ["-c", "import docx, lxml, pypdf"], agent.PROBE_WAIT)
     if code != 0:
@@ -223,38 +228,38 @@ class Tools:
         """The path in the packet a reply names. Links are followed before it is checked, so one
         that leads out of the packet is refused."""
         if not isinstance(name, str) or not name.strip() or "\0" in name:
-            raise _Refused("give a path in this folder")
+            raise Refused("give a path in this folder")
         try:
             path = (self.packet / name).resolve()
         except (OSError, RuntimeError, ValueError):
-            raise _Refused("that path can't be read") from None
+            raise Refused("that path can't be read") from None
         if not path.is_relative_to(self.packet):
-            raise _Refused("only files in this folder can be used")
+            raise Refused("only files in this folder can be used")
         return path
 
     def _file(self, name: object) -> str:
         path = self._path(name)
         if not path.is_file():
-            raise _Refused("there is no such file")
+            raise Refused("there is no such file")
         try:
             return path.read_bytes().decode("utf-8-sig")
         except UnicodeDecodeError:
-            raise _Refused("it isn't a text file: read it with a python script") from None
+            raise Refused("it isn't a text file: read it with a python script") from None
 
     def _save(self, path: Path, text: str) -> None:
         if path == self.packet or path.is_dir():
-            raise _Refused("that is a folder")
+            raise Refused("that is a folder")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="")
 
     def do(self, action: Mapping) -> str:
-        """What came of one action, for the agent; _Refused when it wasn't done."""
+        """What came of one action, for the agent; Refused when it wasn't done."""
         tool, args = action.get("tool"), action.get("args")
         args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
         content = action.get("content")
         content = content if isinstance(content, str) else ""
         if tool not in ACTIONS:
-            raise _Refused(f"there is no such tool: use {', '.join(ACTIONS)}")
+            raise Refused(f"there is no such tool: use {', '.join(ACTIONS)}")
         try:
             if tool == "python":
                 return self._python(action.get("path"), args)
@@ -267,19 +272,19 @@ class Tools:
                 text, old = self._file(action.get("path")), action.get("old")
                 found = text.count(old) if isinstance(old, str) and old else 0
                 if found != 1:
-                    raise _Refused(f"`old` occurs {found} times in it, not once")
+                    raise Refused(f"`old` occurs {found} times in it, not once")
                 content = text.replace(old, content)
             self._save(path, content)
             return "saved"
         except OSError as e:
-            raise _Refused(f"it failed: {e.strerror or type(e).__name__}") from None
+            raise Refused(f"it failed: {e.strerror or type(e).__name__}") from None
 
     def _read(self, name: object, args: list[str]) -> str:
         text = self._file(name)
         parts = max(1, -(-len(text) // MAX_READ))
         part = int(args[0]) if args and args[0].isascii() and args[0].isdigit() else 1
         if not 1 <= part <= parts:
-            raise _Refused(f"it has {parts} part{'s' if parts > 1 else ''}")
+            raise Refused(f"it has {parts} part{'s' if parts > 1 else ''}")
         body = text[(part - 1) * MAX_READ : part * MAX_READ]
         return body if parts == 1 else f"[part {part} of {parts}]\n{body}"
 
@@ -291,7 +296,7 @@ class Tools:
     def listing(self, name: object = ".") -> str:
         folder = self._path(name)
         if not folder.is_dir():
-            raise _Refused("there is no such folder")
+            raise Refused("there is no such folder")
         lines = []
         for path in self._files(folder):
             if len(lines) == MAX_LISTED:
@@ -304,18 +309,18 @@ class Tools:
     def _python(self, name: object, args: list[str]) -> str:
         script = self._path(name)
         if not script.is_file():
-            raise _Refused("there is no such script")
+            raise Refused("there is no such script")
         if any("\0" in a for a in args):
-            raise _Refused("an argument has a character that can't be passed on")
+            raise Refused("an argument has a character that can't be passed on")
         inside = script.relative_to(self.packet).as_posix()
         code, out = _sandboxed(self.packet, [f"./{inside}", *args], self._seconds())
         dropped = self._drop_links()
         if dropped:
             out += f"\n[deleted, since only plain files are kept: {', '.join(dropped)}]"
         if code is None:
-            raise _Refused(f"the script was stopped for taking too long\n{out}")
+            raise Refused(f"the script was stopped for taking too long\n{out}")
         if code != 0:
-            raise _Refused(f"the script exited with code {code}\n{out}")
+            raise Refused(f"the script exited with code {code}\n{out}")
         return out or "it ran and printed nothing"
 
     def _drop_links(self) -> list[str]:
@@ -455,7 +460,7 @@ def _do_all(tools: Tools, actions: list) -> list[dict]:
         else:
             try:
                 result["result"] = tools.do(action)
-            except _Refused as e:
+            except Refused as e:
                 result["error"], failed = str(e), True
         results.append(result)
     return results

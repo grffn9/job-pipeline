@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, apply, codex_agent, posting
+from job_pipeline import agent, apply, codex_agent, gemini_agent, posting
 from job_pipeline import progress as progress_module
 from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.agent_spend import AgentSpend
@@ -2210,6 +2210,56 @@ def test_a_codex_build_gets_the_one_page_check_and_the_essays_as_claudes_does(
     assert "resume 1 page after a second run to fit it" in notes_of(env)
     assert out.drafted == 2 and "answers.md has blanks to fill: [product]" in out.flags
     assert runner.spend.ledger.spent("openai-api", 3600) == 3  # each run's million tokens in
+
+
+def gemini_runs(monkeypatch, tmp_path, *runs) -> tuple[apply.Runner, FakeRunner]:
+    """apply's own Runner on a Gemini key, whose gemini process is faked: each run plays the next
+    Run and says so in the events Gemini CLI writes."""
+    played = FakeRunner(list(runs))
+
+    def run_headless(argv, prompt, cwd, log_dir, timeout, env):
+        assert not list(cwd.glob("[!.]*"))  # it starts in a folder of its own
+        packet = log_dir.parent.parent
+        res = played.headless(AgentSpec("gemini"), prompt, packet, log_dir, timeout)
+        stats = {"input_tokens": 10**6, "output_tokens": 0, "total_tokens": 10**6}
+        ended = {"type": "result", "status": "success", "stats": stats}
+        if res.returncode:
+            ended |= {"status": "error", "error": {"message": res.err}, "stats": {}}
+        events = [{"type": "message", "role": "assistant", "content": res.out}, ended]
+        out = "\n".join(map(json.dumps, events))
+        return RunResult(res.returncode, False, out, "")
+
+    monkeypatch.setattr(gemini_agent, "check", lambda: None)
+    monkeypatch.setattr(agent, "run_headless", run_headless)
+    monkeypatch.setattr(agent, "agent_uv_cache", lambda: tmp_path / "cache" / "agent-uv")
+    spend = AgentSpend(Ledger(tmp_path / "ledger.jsonl"), "gemini-api")
+    return apply.Runner(spend=spend), played
+
+
+def test_a_gemini_build_gets_the_one_page_check_and_the_essays_as_claudes_does(
+    env, rendered, monkeypatch, tmp_path
+):
+    counts, _ = rendered
+    counts += [2, 1]
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    reply = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
+    fitted = Run(paragraphs=("Jane Doe", "Shorter."))
+    essays = Run(answers=answers(WHY, STORY), reply=reply)
+    runner, played = gemini_runs(monkeypatch, tmp_path, Run(), fitted, essays)
+    out, _ = env.build(runner, agent="gemini", essays=True)
+    assert out.status == "built", out.message
+    assert [log.name for log in played.logs] == ["resume", "resume-fit", "questions"]
+    assert "resume 1 page after a second run to fit it" in notes_of(env)
+    assert out.drafted == 2 and "answers.md has blanks to fill: [product]" in out.flags
+    assert runner.spend.ledger.spent("gemini-api", 3600) == 4.5  # each run's million tokens in
+
+
+def test_a_refused_gemini_key_points_to_the_profile(env, monkeypatch, tmp_path):
+    refused = Run(save=False, returncode=1, err="[API Error: API key not valid. Please pass it]")
+    runner, _ = gemini_runs(monkeypatch, tmp_path, refused)
+    out, _ = env.build(runner, agent="gemini")
+    assert out.status == "failed" and "Google refused your key" in out.message
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in out.message
 
 
 def test_a_refused_openai_key_points_to_the_profile(env, monkeypatch, tmp_path):

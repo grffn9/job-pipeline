@@ -68,7 +68,8 @@ the sandbox blocks), so job-pipeline runs the one-page PDF check itself, outside
 after each document is saved; the agent's shell has no LibreOffice. The image also has OpenAI's
 Codex CLI (pinned by `CODEX_CLI_VERSION` in the Dockerfile), which builds packets for accounts on
 an OpenAI key alone, in the same kind of sandbox under the same seccomp profile; with the sandbox
-off it builds none. Either way the agent gets
+off it builds none. Google's Gemini CLI (`GEMINI_CLI_VERSION`) does the same for accounts on a
+Gemini key alone, its scripts in bubblewrap. Either way the agent gets
 only an allowlisted environment: no API keys, GitHub tokens or cloud
 credentials.
 

@@ -145,6 +145,17 @@ stops with the reason if it can't. [tests/test_codex_sandbox.py](../tests/test_c
 checks all of this with the real CLI and a stand-in for OpenAI's API; it runs on Linux where
 `codex` is installed (CI does). The sandbox hasn't been tried on macOS.
 
+**Gemini CLI builds packets only for a ui account on its own Gemini key**, headless, on Linux with
+bubblewrap. Its own sandbox shows commands the whole disk, and unattended it loads the settings,
+hooks and MCP servers of the folder it starts in, so it isn't trusted with either: it starts in an
+empty folder made for the run, every tool of its own is off, and it gets the five tools of
+`packet_tools.py` instead: list, read, write and edit files in the packet, and run a Python script
+from it. Scripts run in bubblewrap with the packet, Python and its packages (`python-docx`, `lxml`,
+`pypdf`) and nothing else: no network, not even PyPI, no other file, and no key. Settings,
+instructions and `.env` files found in the packet are never loaded, and the server's `~/.gemini` is
+never read. [tests/test_gemini_sandbox.py](../tests/test_gemini_sandbox.py) checks all of this with
+the real CLI and a stand-in for Google's API (CI runs it).
+
 **The server owner's own plans build packets with no CLI on this side.** The plans' CLIs run in the
 server's `ai-plans` service, beside their sign-ins, so they get no packet, file tool or shell there.
 Each turn, `ai-plans` answers with text saying what to do next; `plans_agent.py` does it here and
@@ -365,10 +376,10 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
   Playwright MCP server (`@playwright/mcp`, pinned to `agent_fill.PLAYWRIGHT_MCP_VERSION`: an
   installed `playwright-mcp` runs as is, else `npx` fetches that release).
 - **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
-  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill`,
+  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`,
   `browser_file_upload`, etc.) are allowed.
-- **Execution denied**: `browser_evaluate` and run-code tools (`Bash`, `PowerShell`, `REPL`) are
-  explicitly denied.
+- **Execution denied**: `browser_evaluate`, `browser_run_code_unsafe`, `Bash`, `PowerShell` and
+  `REPL` are explicitly denied.
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
 - **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or

@@ -15,6 +15,7 @@ from job_pipeline import (
     ai_adapters,
     cli,
     codex_agent,
+    gemini_agent,
     link_check,
     llm,
     model_backends,
@@ -111,6 +112,19 @@ def no_codex(monkeypatch):
 def codex_here(no_codex, monkeypatch):
     """A server that can run the Codex agent (no CLI is run: tests fake what would)."""
     monkeypatch.setattr(codex_agent, "unavailable", lambda environ=None: "")
+
+
+@pytest.fixture(autouse=True)
+def no_gemini(monkeypatch):
+    """A server without Gemini CLI, whatever this machine has installed; `gemini_here` is one that
+    can run it."""
+    monkeypatch.setattr(gemini_agent, "unavailable", lambda environ=None: "it isn't installed")
+
+
+@pytest.fixture
+def gemini_here(no_gemini, monkeypatch):
+    """A server that can run Gemini CLI as the packet agent (tests fake what would run)."""
+    monkeypatch.setattr(gemini_agent, "unavailable", lambda environ=None: "")
 
 
 @pytest.fixture(autouse=True)
