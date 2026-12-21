@@ -7503,6 +7503,52 @@ def test_a_status_the_server_refuses_puts_the_old_one_back_and_says_why(site, br
     assert chip_texts(page) == ["All 6", "new 3", "ready 2", "applied 1"]
 
 
+CUSTOM_STATUSES = "() => localStorage.getItem('job-pipeline.custom-statuses')"
+
+
+def picker_options(page, job_id: int) -> list[str]:
+    return page.eval_on_selector_all(
+        f"#grid tr[data-id='{job_id}'] select.status-picker option", "os => os.map(o => o.value)"
+    )
+
+
+def test_add_custom_status_saves_it_and_offers_it_on_every_row(site, browser):
+    page = jobs_page(site, browser)
+    fde, ml = site.ids.fde, site.ids.ml
+    assert "on hold" not in picker_options(page, ml)
+    page.once("dialog", lambda d: d.accept("  on hold "))
+    with page.expect_response(lambda r: r.url.endswith("/api/update")) as answered:
+        page.select_option(f"#grid tr[data-id='{fde}'] select.status-picker", "__custom__")
+    assert answered.value.status == 200
+    assert answered.value.request.post_data_json == {"id": fde, "status": "on hold"}
+    page.wait_for_function("() => [...document.querySelectorAll('#status-chips button')]"
+                           ".some(b => b.textContent === 'on hold 1')")  # fmt: skip
+    assert chip_texts(page) == ["All 6", "new 2", "ready 2", "applied 1", "on hold 1"]
+    assert stored(site, fde)["status"] == "on hold"
+    assert "on hold" in picker_options(page, ml)
+    # Offered for being saved in the browser, not only because a job has it now.
+    with JobDB(site.db_path) as db:
+        db.edit(fde, date.today().isoformat(), status="new")
+    page.reload()
+    page.wait_for_selector("#grid tbody tr[data-id]")
+    assert chip_texts(page) == ["All 6", "new 3", "ready 2", "applied 1"]
+    assert "on hold" in picker_options(page, ml)
+
+
+@pytest.mark.parametrize("name", [None, "   "], ids=["dismissed", "blank"])
+def test_a_custom_status_with_no_name_saves_nothing_and_puts_the_old_one_back(site, browser, name):
+    page = jobs_page(site, browser)
+    sent = []
+    page.on("request", lambda r: sent.append(r.url) if r.url.endswith("/api/update") else None)
+    page.once("dialog", lambda d: d.dismiss() if name is None else d.accept(name))
+    picker = f"#grid tr[data-id='{site.ids.fde}'] select.status-picker"
+    page.select_option(picker, "__custom__")
+    page.wait_for_function("s => document.querySelector(s).value === 'new'", arg=picker)
+    assert sent == [] and page.evaluate(CUSTOM_STATUSES) is None
+    assert stored(site, site.ids.fde)["status"] == "new"
+    assert chip_texts(page) == ["All 6", "new 3", "ready 2", "applied 1"]
+
+
 def search(page, text: str, shows: list[int]) -> None:
     """Type into the search box and wait until the table shows just these rows, in any order
     (it redraws once typing stops)."""
