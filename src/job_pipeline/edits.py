@@ -28,7 +28,6 @@ ESSAYS_TOP = 50  # more required essays than any form asks for
 CLEARANCES = ("none", "obtainable", "active", "unclear")  # match.clearance_status's verdicts
 MAX_MATERIAL = 80  # characters in one document's name
 _OPTIONAL = " (optional)"
-_WEB_LINK = re.compile(r"^https?://\S+$", re.I)
 _COUNTRY = re.compile(r"^[A-Z]{2}$")
 _LIST_SPLIT = re.compile(r"[;\n]")
 _COUNTRY_SPLIT = re.compile(r"[;,\s]+")
@@ -172,7 +171,9 @@ def _date(key: str, f: Field, value: str) -> str | None:
 
 
 def _link(key: str, f: Field, value: str) -> str:
-    if value and not _WEB_LINK.match(value):
+    from .apply import is_web_link  # apply reads the job database, which reads this module
+
+    if value and not is_web_link(value):
         raise EditError(f"Not a web link for {key}: start it with https://")
     return value
 
