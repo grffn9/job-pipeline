@@ -75,6 +75,7 @@ const state = {
   hiddenJobs: 0, // jobs of companies unticked on the Companies tab, which Jobs doesn't show
   removedCount: 0, // jobs the person removed (of the companies shown), which Removed jobs lists
   removedList: null, // the Removed jobs dialog's jobs, as /api/jobs/removed gave them, while open
+  removedTicked: new Set(), // the ids ticked in it, for Restore selected
   links: null, // the latest check of the saved jobs' links, as /api/jobs/links gave it
   companies: [], // the Companies tab's list, as the server gives it
   canRescan: true, // whether this server can rescan one company
@@ -269,14 +270,14 @@ function returnBanner() {
 
 // The toast is a popover, so it shows in the top layer over any open dialog. Showing it again
 // puts it back on top of whatever opened since (raiseToast). action ({label, run}) gives it a
-// button, a removal's Undo, and keeps it up longer so there is time to press it.
+// button, a removal's Undo (undoToast), and keeps it up longer so there is time to press it.
 let toastTimer;
-let toastAction = null; // what the toast's button does, while it shows one
+let toastAction = null; // the toast's button (action), while it shows one
 function toast(message, action) {
   const box = $("#toast");
   $("#toast-text").textContent = message;
   const button = $("#toast-action");
-  toastAction = action ? action.run : null;
+  toastAction = action || null;
   button.hidden = !action;
   if (action) button.textContent = action.label;
   box.hidden = false;
@@ -293,10 +294,19 @@ function hideToast() {
 }
 
 function pressToast() {
-  const run = toastAction;
+  const action = toastAction;
   clearTimeout(toastTimer);
   hideToast();
-  if (run) run();
+  if (action) action.run();
+}
+
+// A removal's toast, whose Undo puts ids back. When it replaces an Undo still showing, it says
+// where the jobs that one would have put back are now.
+function undoToast(message, ids, run) {
+  const onTable = new Set(state.jobs.map((j) => j.id));
+  const earlier = ((toastAction && toastAction.gone) || []).filter((id) => !onTable.has(id) && !ids.includes(id));
+  const where = earlier.length ? `. To put back ${jobRefs(earlier)}, open Removed jobs` : "";
+  toast(message + where, { label: "Undo", run, gone: [...earlier, ...ids] });
 }
 
 function raiseToast() {
@@ -936,10 +946,7 @@ async function removeJobs(jobs) {
     else state.jobs = state.jobs.filter((j) => !ids.includes(j.id));
     state.removedCount = typeof data.removed === "number" ? data.removed : state.removedCount + ids.length;
     ids.forEach((id) => state.selected.delete(id));
-    toast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, {
-      label: "Undo",
-      run: () => restoreJobs(ids),
-    });
+    undoToast(`Removed ${which}: a scan won't add ${ids.length === 1 ? "it" : "them"} again`, ids, () => restoreJobs(ids));
   } catch (e) {
     showError(`Couldn't remove ${which}: ${e.message}`);
   }
@@ -973,10 +980,8 @@ async function toggleJob(job, active) {
     else if (!data.active) state.jobs = state.jobs.filter((j) => j.id !== job.id);
     if (typeof data.removed === "number") state.removedCount = data.removed;
     if (!data.active) state.selected.delete(job.id);
-    toast(
-      data.active ? `Restored #${job.id}` : `Hid #${job.id}: you can restore it anytime`,
-      data.active ? undefined : { label: "Undo", run: () => toggleJob(job, true) },
-    );
+    if (data.active) toast(`Restored #${job.id}`);
+    else undoToast(`Hid #${job.id}: you can restore it anytime`, [job.id], () => toggleJob(job, true));
   } catch (e) {
     showError(`Couldn't toggle #${job.id}: ${e.message}`);
   }
@@ -988,6 +993,8 @@ async function toggleJob(job, active) {
 async function openRemoved() {
   const list = $("#removed-list");
   state.removedList = null;
+  state.removedTicked = new Set();
+  renderRestoreSelected();
   list.replaceChildren(el("li", { class: "muted", text: "Loading…" }));
   openDialog($("#removed-dialog"));
   try {
@@ -1002,9 +1009,22 @@ async function openRemoved() {
   }
 }
 
+// The ticked jobs still in the list: what Restore selected puts back, in one request.
+function tickedRemoved() {
+  return (state.removedList || []).filter((j) => state.removedTicked.has(j.id)).map((j) => j.id);
+}
+
+function renderRestoreSelected() {
+  const n = tickedRemoved().length;
+  const button = $("#restore-selected");
+  button.disabled = n === 0;
+  button.textContent = n ? `Restore ${plural(n, "job")}` : "Restore selected";
+}
+
 function renderRemoved() {
   const list = $("#removed-list");
   if (!state.removedList) return;
+  renderRestoreSelected();
   if (!state.removedList.length) {
     list.replaceChildren(
       el("li", { class: "muted", text: "You haven't removed any jobs. The ones you remove show here, to put back." }),
@@ -1018,6 +1038,17 @@ function renderRemoved() {
       return el(
         "li",
         {},
+        el("input", {
+          type: "checkbox",
+          "data-id": j.id,
+          "aria-label": `Select #${j.id} to restore`,
+          checked: state.removedTicked.has(j.id),
+          onchange: (e) => {
+            if (e.target.checked) state.removedTicked.add(j.id);
+            else state.removedTicked.delete(j.id);
+            renderRestoreSelected();
+          },
+        }),
         el(
           "span",
           { class: "removed-name" },
@@ -4810,6 +4841,7 @@ function wire() {
   $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
   $("#remove-selected").addEventListener("click", () => removeSelected());
   $("#removed-jobs").addEventListener("click", () => openRemoved());
+  $("#restore-selected").addEventListener("click", () => restoreJobs(tickedRemoved()));
   $("#removed-close").addEventListener("click", () => closeDialog($("#removed-dialog")));
   $("#removed-dialog").addEventListener("close", () => (state.removedList = null));
   $("#check-links").addEventListener("click", () => openLinks());

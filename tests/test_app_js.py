@@ -2842,6 +2842,65 @@ def test_the_removed_jobs_list_says_when_there_are_none_left():
     assert any(t.startswith("You haven't removed any jobs") for t in shown["text"])
 
 
+def test_ticked_removed_jobs_are_restored_in_one_request():
+    out = removed_views([job(14)], [gone(11), gone(12), gone(13)])
+    out["/api/jobs/restore"] = {
+        "ok": True, "ids": [11, 13], "jobs": [job(11), job(13), job(14)], "removed": 1}  # fmt: skip
+    ticks = [{"press": "removed-jobs"}, {"tickRemoved": 11}, {"tickRemoved": 13}]
+    shown = run_page(out, actions=ticks)
+    assert "Restore 2 jobs" in shown["text"] and restores(shown) == []
+    shown = run_page(out, actions=[*ticks, {"press": "restore-selected"}])
+    assert restores(shown) == [{"ids": [11, 13]}]
+    assert shown["rows"] == [11, 13, 14]
+    assert "#12 Acme — ML Engineer 12" in shown["text"]  # still removed, and still listed
+    assert "#11 Acme — ML Engineer 11" not in shown["text"]
+    assert "Restore selected" in shown["text"]  # nothing ticked any more
+    assert any(t.startswith("Put back #11, #13") for t in shown["text"])
+
+
+def test_a_failed_restore_of_several_keeps_them_listed_and_ticked():
+    shown = run_page(
+        removed_views([job(14)], [gone(12), gone(13)]),
+        failing={"/api/jobs/restore": "Database is locked"},
+        actions=[{"press": "removed-jobs"}, {"tickRemoved": 12}, {"tickRemoved": 13},
+                 {"press": "restore-selected"}],
+    )  # fmt: skip
+    assert shown["banner"] == "Couldn't put back #12, #13: Database is locked"
+    assert shown["bannerIn"] == "removed-dialog"
+    assert "#12 Acme — ML Engineer 12" in shown["text"] and "Restore 2 jobs" in shown["text"]
+
+
+def two_removals() -> dict:
+    out = views([job(12), job(13), job(14)])
+    out["/api/jobs/remove"] = [
+        {"ok": True, "id": 12, "jobs": [job(13), job(14)], "removed": 1},
+        {"ok": True, "id": 13, "jobs": [job(14)], "removed": 2},
+        {"ok": True, "id": 14, "jobs": [], "removed": 3},
+    ]
+    return out
+
+
+def test_a_removal_that_replaces_an_undo_says_where_those_jobs_are():
+    removals = [{"click": "remove-job", "id": i} for i in (12, 13, 14)]
+    first = run_page(two_removals(), actions=removals[:1], confirm=True)
+    assert "Removed #12: a scan won't add it again" in first["text"]
+    second = run_page(two_removals(), actions=removals[:2], confirm=True)
+    said = "Removed #13: a scan won't add it again. To put back #12, open Removed jobs"
+    assert said in second["text"] and "Removed jobs (2)" in second["text"]
+    third = run_page(two_removals(), actions=removals, confirm=True)
+    assert any(t.endswith("To put back #12, #13, open Removed jobs") for t in third["text"])
+
+
+def test_an_undo_already_used_is_not_pointed_to():
+    out = two_removals()
+    out["/api/jobs/restore"] = {
+        "ok": True, "ids": [12], "jobs": [job(12), job(13), job(14)], "removed": 0}  # fmt: skip
+    actions = [{"click": "remove-job", "id": 12}, {"press": "toast-action"},
+               {"click": "remove-job", "id": 13}]  # fmt: skip
+    shown = run_page(out, actions=actions, confirm=True)
+    assert "Removed #13: a scan won't add it again" in shown["text"]
+
+
 def test_a_failed_removed_jobs_list_shows_why_in_the_dialog():
     shown = run_page(
         removed_views([job(14)], [gone(12)]),
@@ -3010,6 +3069,7 @@ def test_the_jobs_toolbar_has_remove_selected_and_removed_jobs():
     assert 'id="remove-selected"' in html and 'id="removed-jobs"' in html
     page = INDEX.read_text(encoding="utf-8")
     assert 'id="removed-dialog"' in page and 'id="toast-action"' in page
+    assert 'id="restore-selected"' in page
 
 
 # --- touch-friendly move buttons: a phone or tablet has no mouse to drag with, and no Alt key ---
