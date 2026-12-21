@@ -387,7 +387,9 @@ order:
 4. **Job titles**: suggestions follow the fields you picked: a built-in list for each listed
    field, and titles an AI drafts (once, no web) for a field you added; add any title. Then put
    the titles you picked in order (drag them, or use the arrows), the one you want most first:
-   the job title fit priority ranks jobs by this order.
+   the job title fit priority ranks jobs by this order. An AI also drafts other ways employers
+   write each title, which scans match too: the Profile page lists them under the titles, where
+   you can remove one, add your own (up to 10 a title) or have the AI draft a title's list again.
 5. **Company types**: drag large, mid-size, scale-up, startup, small, and public-sector or
    nonprofit employers into your order, and switch off any you're not interested in (at least
    one stays on).

@@ -111,6 +111,70 @@ def test_the_summary_says_when_the_skipped_cover_letter_was_written(drafted, sho
     assert drafts == ([link] if drafted else [])
 
 
+def titles_profile(variants: dict, drafting: bool = False) -> dict:
+    """The Profile page's answers with two job titles and the other ways they are written."""
+    view = survey_view({"titles": ["Accountant", "Auditor"]}, at=None)
+    view |= {"title_variants": variants, "variants_drafting": drafting}
+    return {"*": view, "/api/onboarding/pull": {"state": "idle"}}
+
+
+def test_the_profile_shows_the_other_ways_each_title_is_written():
+    said = "<b>Staff</b> Accountant"  # only ever set as text
+    shown = run_survey(titles_profile({"accountant": [said], "Auditor": []}), [])
+    parts = shown["summaryParts"]["Job titles"]
+    assert said in parts and "None" in parts
+    assert shown["summaryTags"]["Job titles"] == ["Accountant", "Auditor"]  # the answer itself
+    assert "Not drafted yet" in run_survey(titles_profile({}), [])["summaryParts"]["Job titles"]
+
+
+def test_a_variant_is_removed_or_added_on_the_profile():
+    path = "/api/onboarding/variants"
+    after = {"title_variants": {"Accountant": ["Bookkeeper"]}, "variants_drafting": False}
+    page = titles_profile({"Accountant": ["Staff Accountant"]})
+    page |= {f"{path}/remove": after, f"{path}/add": after}
+    shown = run_survey(page, ["click:Remove Staff Accountant from Accountant"])
+    assert shown["posted"] == [
+        {"path": f"{path}/remove", "body": {"title": "Accountant", "variant": "Staff Accountant"}}
+    ]
+    parts = shown["summaryParts"]["Job titles"]
+    assert "Bookkeeper" in parts and "Staff Accountant" not in parts
+    add = ["click:Add another way to write Accountant", "set:variant-new=Bookkeeper", "submit"]
+    shown = run_survey(page, add)
+    assert shown["posted"] == [
+        {"path": f"{path}/add", "body": {"title": "Accountant", "variant": "Bookkeeper"}}
+    ]
+    assert "variant-new" not in shown["inputs"]  # saved: the box closes
+
+
+def test_a_refused_variant_says_why_and_keeps_what_was_typed():
+    page = titles_profile({}) | {"/api/onboarding/variants/add": {"fails": "no level"}}
+    shown = run_survey(page, ["click:Add another way to write Auditor",
+                              "set:variant-new=Senior Auditor", "submit"])  # fmt: skip
+    assert "Couldn't change this list: no level" in shown["summaryParts"]["Job titles"]
+    assert shown["inputs"]["variant-new"] == "Senior Auditor"
+
+
+def test_draft_again_asks_for_one_titles_variants():
+    path = "/api/onboarding/variants/draft"
+    after = {"title_variants": {"Accountant": ["Bookkeeper"]}, "variants_drafting": False}
+    page = titles_profile({"Accountant": ["Staff Accountant"]}) | {path: after}
+    shown = run_survey(page, ["click:Draft other ways to write Accountant again"])
+    assert shown["posted"] == [{"path": path, "body": {"title": "Accountant"}}]
+    assert "Bookkeeper" in shown["summaryParts"]["Job titles"]
+
+
+def test_variants_drafted_in_the_background_show_once_they_are_ready():
+    ready = {"title_variants": {"Accountant": ["Bookkeeper"], "Auditor": []},
+             "variants_drafting": False}  # fmt: skip
+    page = titles_profile({}, drafting=True) | {"/api/onboarding/variants": ready}
+    shown = run_survey(page, [], fake_timers=True, connected=True)
+    assert "Drafting…" in shown["summaryParts"]["Job titles"]
+    shown = run_survey(page, ["wait", "wait"], fake_timers=True, connected=True)
+    parts = shown["summaryParts"]["Job titles"]
+    assert "Bookkeeper" in parts and "Drafting…" not in parts
+    assert [c["path"] for c in shown["calls"]].count("/api/onboarding/variants") == 1
+
+
 def test_the_summary_links_each_upload_to_its_file():
     view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
     shown = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])

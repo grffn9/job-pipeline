@@ -4740,6 +4740,18 @@ def test_an_account_downloads_only_its_own_drafted_cover_letter(accounts_site):
     assert (accounts_site.spaces["a@example.com"].onboarding.folder / "cover_letter.docx").exists()
 
 
+def test_an_account_edits_only_its_own_title_variants(accounts_site):
+    a, b = "a@example.com", "b@example.com"
+    for email, title in ((a, "Accountant"), (b, "Accountant")):
+        accounts_site.spaces[email].onboarding.answer("titles", [title])
+    path, body = "/api/onboarding/variants", {"title": "Accountant", "variant": "Bookkeeper"}
+    assert as_user(accounts_site, a, "POST", f"{path}/add", body)[0] == 200
+    assert as_user(accounts_site, b, "GET", path)[2]["title_variants"] == {}
+    assert as_user(accounts_site, b, "POST", f"{path}/remove", body)[0] == 200
+    assert as_user(accounts_site, a, "GET", path)[2]["title_variants"] == {
+        "Accountant": ["Bookkeeper"]}  # fmt: skip
+
+
 def test_an_account_downloads_only_its_own_upload(accounts_site):
     a, b = "a@example.com", "b@example.com"
     path = "/api/onboarding/files/resume"
@@ -4986,6 +4998,80 @@ def test_a_failed_variant_draft_leaves_the_titles_matching_as_before(site):
     site.app.draft_variants = FakeVariants()
     post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Auditor"]})
     assert site.app.draft_variants.calls == [["Auditor"]]  # tried again on the next save
+
+
+VARIANTS = "/api/onboarding/variants"
+
+
+def test_a_title_variant_is_added_and_removed_from_the_profile(unfinished):
+    # Before the profile is complete too: titles are edited in place, so these never wait for it.
+    post(unfinished, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant"]})
+    body = {"title": "Accountant", "variant": "Bookkeeper"}
+    status, _, data = post(unfinished, f"{VARIANTS}/add", body)
+    both = {"Accountant": ["Junior Accountant", "Bookkeeper"]}
+    assert status == 200 and data == {"title_variants": both, "variants_drafting": False}
+    body["variant"] = "Junior Accountant"
+    after = {"Accountant": ["Bookkeeper"]}
+    assert post(unfinished, f"{VARIANTS}/remove", body)[2]["title_variants"] == after
+    assert call(unfinished, "GET", VARIANTS)[2]["title_variants"] == after
+    assert call(unfinished, "GET", "/api/onboarding")[2]["title_variants"] == after
+    refused = {"title": "Accountant", "variant": "Senior Accountant"}
+    status, _, data = post(unfinished, f"{VARIANTS}/add", refused)
+    assert status == 400 and "no level" in data["error"]
+    assert post(unfinished, f"{VARIANTS}/add", ["Accountant"])[0] == 400
+    for action in ("add", "remove", "draft"):
+        assert call(unfinished, "POST", f"{VARIANTS}/{action}", refused)[0] == 403  # no token
+    assert call(unfinished, "GET", VARIANTS)[2]["title_variants"] == after
+
+
+def test_drafting_a_title_again_replaces_only_that_titles_list(site):
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant", "Actuary"]})
+    for title in ("Accountant", "Actuary"):
+        post(site, f"{VARIANTS}/add", {"title": title, "variant": "Bookkeeper"})
+    site.variants.calls.clear()
+    status, _, data = post(site, f"{VARIANTS}/draft", {"title": "accountant"})
+    assert status == 200 and site.variants.calls == [["Accountant"]]
+    assert data["title_variants"] == {
+        "Accountant": ["Junior Accountant"], "Actuary": ["Junior Actuary", "Bookkeeper"],
+    }  # fmt: skip
+    assert post(site, f"{VARIANTS}/draft", {"title": "Plumber"})[0] == 400  # not theirs
+    assert len(site.variants.calls) == 1
+
+
+def test_a_failed_redraft_says_why_and_keeps_the_list(site):
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant"]})
+    drafted, site.app.draft_variants = site.app.draft_variants, FakeVariants(error="over quota")
+    status, _, data = post(site, f"{VARIANTS}/draft", {"title": "Accountant"})
+    assert status == 503 and "over quota" in data["error"]
+    kept = {"Accountant": ["Junior Accountant"]}
+    assert call(site, "GET", VARIANTS)[2] == {"title_variants": kept, "variants_drafting": False}
+    site.app.draft_variants = drafted
+    assert post(site, f"{VARIANTS}/draft", {"title": "Accountant"})[0] == 200  # not left "drafting"
+
+
+def test_drafting_a_title_again_waits_for_a_draft_already_running(site):
+    waiting = []
+    site.app.background = waiting.append
+    status, _, data = post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Actuary"]})
+    assert status == 200 and data["variants_drafting"] is True
+    assert call(site, "GET", "/api/onboarding")[2]["variants_drafting"] is True
+    assert post(site, f"{VARIANTS}/draft", {"title": "Actuary"})[0] == 409
+    post(site, f"{VARIANTS}/add", {"title": "Actuary", "variant": "Risk Analyst"})
+    for work in waiting:
+        work()
+    data = call(site, "GET", VARIANTS)[2]
+    assert data == {"title_variants": {"Actuary": ["Risk Analyst"]}, "variants_drafting": False}
+
+
+def test_an_account_without_ai_edits_its_variants_but_cant_draft_them(site):
+    site.ws.ai = False
+    post(site, "/api/onboarding/answer", {"step": "titles", "value": ["Accountant"]})
+    status, _, data = post(site, f"{VARIANTS}/draft", {"title": "Accountant"})
+    assert status == 403 and data["error"] and site.variants.calls == []
+    body = {"title": "Accountant", "variant": "Bookkeeper"}
+    assert post(site, f"{VARIANTS}/add", body)[2]["title_variants"] == {
+        "Accountant": ["Bookkeeper"]
+    }
 
 
 def test_an_account_without_ai_gets_no_variants_drafted(site):

@@ -1697,6 +1697,8 @@ UPLOAD_PATH = (
 ATTACH_PATH = "/api/onboarding/attachments"  # a file for an experience (save_attachment)
 # GET: the cover letter style drafted for a skipped letter; + "/remove" (POST): discard it
 LETTER_DRAFT_PATH = "/api/onboarding/letter-draft"
+# GET: the other ways each job title is written; + "/add", "/remove" or "/draft" (POST): edit them
+VARIANTS_PATH = "/api/onboarding/variants"
 NO_COMMUTE_DRAFTER = "this server can't draft commute tiers"
 PACKET_PATH = "/api/packet/"  # + job id + "/" + one of packet_files' names
 # The apply switches the page may turn on or off for one run (/api/apply), by request key.
@@ -2417,7 +2419,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._companies())
         elif path == "/api/onboarding":
             # with what a finished survey's sync would keep, so a reload still shows it
-            self._json(self._ws().sync_profile(self._onboarding().view(), dry_run=True))
+            view = self._ws().sync_profile(self._onboarding().view(), dry_run=True)
+            self._json(view | self._variants(self._onboarding()))
+        elif path == VARIANTS_PATH:
+            self._json(self._variants(self._onboarding()))
         elif path == "/api/onboarding/companies":
             self._json(self._suggestion(self._onboarding()))
         elif path == "/api/onboarding/commute":
@@ -2606,7 +2611,10 @@ class Handler(BaseHTTPRequestHandler):
                         if c.get("custom") and not c.get("type")
                     ]
                 )
-            self._json(self._ws().sync_profile(view))
+            view = self._ws().sync_profile(view)
+            self._json(view | self._variants(self._onboarding()) if step_id == "titles" else view)
+        elif path in (f"{VARIANTS_PATH}/add", f"{VARIANTS_PATH}/remove", f"{VARIANTS_PATH}/draft"):
+            self._json(self._edit_variants(path.removeprefix(f"{VARIANTS_PATH}/"), body))
         elif path == "/api/onboarding/skip":
             self._json(self._ws().sync_profile(self._onboarding().skip(self._step(body))))
         elif path == "/api/onboarding/use-answers":
@@ -3242,7 +3250,8 @@ class Handler(BaseHTTPRequestHandler):
         def work() -> None:
             try:
                 found = draft(missing, ws.own_ai())
-                store.save_title_variants({t: list(found.get(t) or []) for t in missing})
+                new = {t: list(found.get(t) or []) for t in missing}
+                store.save_title_variants(new, new_only=True)
             except Exception:  # noqa: BLE001 - the titles still match by their own words
                 logging.getLogger(__name__).exception("couldn't draft job title variants")
             finally:
@@ -3250,6 +3259,51 @@ class Handler(BaseHTTPRequestHandler):
                     self.app._drafting.discard(key)
 
         self.app.background(work)
+
+    def _variants(self, store: survey.Onboarding) -> dict:
+        """The other ways each job title is written, and whether an AI is drafting some now."""
+        with self.app._drafting_lock:
+            drafting = (str(store.folder), "title variants") in self.app._drafting
+        return {"title_variants": store.title_variants(), "variants_drafting": drafting}
+
+    def _edit_variants(self, action: str, body) -> dict:
+        """POST VARIANTS_PATH/add or /remove {"title", "variant"}: change one of the signed-in
+        account's job titles' variants; /draft {"title"}: ask the AI for that title's list
+        again, replacing it. The variants after it."""
+        if not isinstance(body, dict):
+            raise _Refused(HTTPStatus.BAD_REQUEST, 'send {"title": job title, ...}')
+        store = self._onboarding()
+        if action == "add":
+            store.add_title_variant(body.get("title"), body.get("variant"))
+        elif action == "remove":
+            store.remove_title_variant(body.get("title"), body.get("variant"))
+        else:
+            self._redraft_variants(store, body.get("title"))
+        return self._variants(store)
+
+    def _redraft_variants(self, store: survey.Onboarding, title: object) -> None:
+        title = survey.answered_title(store.answers(), title)
+        self._need_ai("Drafting other ways to write a job title")
+        if self.app.draft_variants is None:
+            raise _Refused(HTTPStatus.SERVICE_UNAVAILABLE, "this server can't draft them")
+        key = (str(store.folder), "title variants")
+        with self.app._drafting_lock:
+            if key in self.app._drafting:
+                raise _Refused(HTTPStatus.CONFLICT, "the AI is drafting already: try again soon")
+            self.app._drafting.add(key)
+        try:
+            found = self.app.draft_variants([title], self._ws().own_ai())
+            store.save_title_variants({title: list(found.get(title) or [])})
+        except LLMError as e:
+            logging.getLogger(__name__).exception("couldn't redraft job title variants")
+            # Not 502: Cloudflare swaps an origin's 502 for its own page, hiding the reason.
+            raise _Refused(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                f"couldn't draft other ways to write it: {redact.paths(str(e))}",
+            ) from None
+        finally:
+            with self.app._drafting_lock:
+                self.app._drafting.discard(key)
 
     def _classify_typed_in(self, names: list[str]) -> None:
         """Give the companies the person typed in (the ones in names that are still custom
