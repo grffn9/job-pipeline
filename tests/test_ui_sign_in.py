@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import threading
+import time
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
 
@@ -473,6 +474,15 @@ class FakeMailer:
         return send
 
 
+def wait_for(ready, within=30):
+    """Wait until ready(): the server answers a forgotten password before it hands on the mail,
+    so the answer can arrive first."""
+    deadline = time.monotonic() + within
+    while not ready():
+        assert time.monotonic() < deadline, "it never happened"
+        time.sleep(0.01)
+
+
 @pytest.fixture
 def mail(site):
     """The site with a mailer, its background work held until run()."""
@@ -536,6 +546,7 @@ def test_a_forgotten_password_is_reset_from_the_mailed_link(site, mail):
     mailed_account(site, mail, sign_up_owner(site))
     status, _, data = call(site, "POST", "/api/auth/forgot", {"email": "Pat@example.com"})
     assert status == 200 and data == {"asked": True}
+    wait_for(lambda: mail.held)
     mail.run()
     kind, to, code = mail.sent[-1]
     assert (kind, to) == ("forgotten", "pat@example.com")
@@ -555,7 +566,7 @@ def test_asking_for_a_reset_never_tells_whether_the_email_has_an_account(site, m
         answers.append((status, sorted(headers), headers["content-length"], data))
         assert mail.sent == []  # answered before looking anything up or sending anything
     assert all(a == answers[0] for a in answers)
-    assert len(mail.held) == len(answers)
+    wait_for(lambda: len(mail.held) == len(answers))
     mail.mailer.down = True
     mail.held[0]()  # a mail server that is down raises nothing either
     mail.mailer.down = False

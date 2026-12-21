@@ -6,14 +6,15 @@ browser it can start isn't installed."""
 import re
 import threading
 
+import browsers
 import pytest
-from test_ui_sign_in import OWNER, PASSWORD, workspace
+from test_ui_sign_in import OWNER, PASSWORD, wait_for, workspace
 
 from job_pipeline import ui
 from job_pipeline.auth.users import UserStore
 
 pytest.importorskip("playwright.sync_api")
-from playwright.sync_api import Error, expect, sync_playwright  # noqa: E402
+from playwright.sync_api import expect, sync_playwright  # noqa: E402
 
 
 @pytest.fixture
@@ -42,10 +43,7 @@ def server(tmp_path):
 @pytest.fixture
 def browser():
     with sync_playwright() as p:
-        try:
-            b = p.chromium.launch()
-        except Error as e:
-            pytest.skip(f"no browser Playwright can start: {e}")
+        b = browsers.launch(p)
         yield b
         b.close()
 
@@ -143,6 +141,9 @@ def test_signing_in_after_an_ai_sign_in_carries_on_to_finish_it(server, browser)
     page.goto(server + "/signin#signup")
     sign_up(page, "Owner", OWNER)
     expect(page).to_have_url(server + "/")
+    # Leave the app first: still loading, it would meet a 401 once the cookie is gone and go to
+    # /signin itself, cutting off the navigation below.
+    page.goto("about:blank")
     page.context.clear_cookies()  # signed out meanwhile
     page.goto(server + "/?ai_connect=openrouter&code=c1&state=s1")
     expect(page).to_have_url(server + "/signin?ai_connect=openrouter&code=c1&state=s1")
@@ -153,6 +154,20 @@ def test_signing_in_after_an_ai_sign_in_carries_on_to_finish_it(server, browser)
         form.get_by_role("button", name="Sign in").click()
     expect(page).to_have_url(server + "/")
     assert finish.value.post_data_json == {"code": "c1", "state": "s1"}
+
+
+def test_the_sign_in_form_works_before_the_page_knows_who_is_signed_in(server, browser):
+    page = browser.new_page()
+    held = []  # the page's "still signed in?" check, never answered
+    page.route("**/api/auth/me", lambda route: held.append(route), times=1)
+    page.goto(server + "/signin?ai_connect=openrouter&code=c1&state=s1")
+    form = page.locator("#form-signin")
+    form.get_by_label("Email").fill(OWNER)
+    form.get_by_label("Password").fill("wrong password!")
+    form.get_by_role("button", name="Sign in").click()
+    expect(page.locator("#auth-error")).to_contain_text("don't match")
+    assert held
+    assert "password" not in page.url  # the browser's own submit would put it there
 
 
 def test_emailed_links_in_a_browser(tmp_path, browser):
@@ -207,7 +222,7 @@ def test_emailed_links_in_a_browser(tmp_path, browser):
         page.locator("#form-forgot").get_by_label("Email").fill(OWNER)
         page.get_by_role("button", name="Email me a reset link").click()
         expect(page.locator("#forgot-done")).to_be_visible()
-        assert sent[-1][:2] == ("forgotten", OWNER)
+        wait_for(lambda: sent[-1][:2] == ("forgotten", OWNER))
 
         other = browser.new_page()
         other.goto(f"{url}/signin#reset={sent[-1][2]}")

@@ -5,14 +5,18 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-The browser tests (the `job-pipeline ui` page in `tests/test_ui.py`, and `apply --fill` in
-`tests/test_fill_browser.py`) run in the same `uv run pytest`. They drive headless Chrome, else
-Edge, else Playwright's own Chromium, and are skipped when none of them starts. Playwright comes
-with `uv sync`; with neither Chrome nor Edge installed, add Chromium once:
+The browser tests (marked `browser`: the `job-pipeline ui` page in `tests/test_ui.py`, and the
+`tests/test_*_browser.py` files) run in the same `uv run pytest`. The page's tests drive headless
+Playwright Chromium, else Chrome, else Edge; `apply --fill`'s try Chrome and Edge first, as the
+command does. They are skipped when none starts. Playwright comes with `uv sync`; add its Chromium
+once:
 
 ```bash
 uv run playwright install chromium
 ```
+
+CI runs them in a job of their own (`uv run pytest -m browser`) with `REQUIRE_BROWSER=1`, which
+fails a browser test that would be skipped.
 
 Each browser test has a time limit (`BROWSER_TIMEOUT` in `tests/conftest.py`, through
 pytest-timeout), so one that hangs fails instead of stalling the suite. Windows has no alarm
