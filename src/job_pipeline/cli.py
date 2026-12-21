@@ -38,6 +38,7 @@ from . import (
     link_check,
     llm,
     manual,
+    mission,
     onboarding,
     posting,
     previews,
@@ -687,6 +688,36 @@ def cmd_check_links(args) -> int:
             f"Remove the ones you don't want, e.g. `job-pipeline remove {ids}` (`restore` undoes)"
         )
     return 0
+
+
+def cmd_rerate_mission(args) -> int:
+    """Rate stored jobs' fit with the causes in prefs `mission` again where their score was
+    judged against other causes, without a scan. Jobs whose score you corrected, or that you
+    removed or have started on, are left alone."""
+    causes = _prefs(args).mission
+    if not causes.strip():
+        _print("No causes to rate against: name them as `mission` in prefs.yaml first.")
+        return 2
+    if args.llm.strip().lower() == "none":
+        _print("error: rerate-mission needs AI; drop --llm none")
+        return 2
+    backend = router.backend_for(args.llm, args.model, _ai_ledger())
+    out = mission.rerate(
+        lambda: _open_db(args, backup=True, create=False),
+        causes,
+        lambda jobs, against: llm.rate_mission(jobs, against, backend),
+        apply.applications_root(ROOT),
+    )
+    if not out.stale:
+        _print("Every job is already rated against these causes.")
+        return 0
+    left = out.stale - out.rated
+    _print(
+        f"Rated {out.rated} of {out.stale} jobs again"
+        + (f"; {left} kept the old score (run this again to retry)" if left else "")
+    )
+    _print(f"LLM usage: {backend.usage()}")
+    return 1 if left else 0
 
 
 def _unmark_names(values: list[str] | None) -> list[str]:
@@ -3047,6 +3078,18 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--db", help=DB_HELP)
     _account_flag(cl)
     cl.set_defaults(func=cmd_check_links)
+
+    rr = sub.add_parser(
+        "rerate-mission",
+        help="rate stored jobs' mission fit again after your causes (prefs mission) change, "
+        "without a scan",
+    )
+    rr.add_argument("--llm", default=llm.DEFAULT_LLM, help="as for scan (default: auto)")
+    rr.add_argument("--model", help="model for the first LLM in an --llm chain")
+    rr.add_argument("--db", help=DB_HELP)
+    rr.add_argument("--prefs", help=PREFS_HELP)
+    _account_flag(rr)
+    rr.set_defaults(func=cmd_rerate_mission)
 
     rm = sub.add_parser(
         "remove", help="remove jobs you don't want, e.g. remove 12: scans never add them again"
