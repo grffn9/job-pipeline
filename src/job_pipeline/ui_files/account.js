@@ -177,7 +177,7 @@ function showPeople(data) {
         el("td", { textContent: u.email }),
         el("td", { textContent: when(u.last_sign_in) }),
         el("td", { textContent: u.disabled ? "Turned off" : "Active" }),
-        el("td", { className: "people-actions" }, ...personActions(u)),
+        el("td", {}, el("div", { className: "people-actions" }, ...personActions(u))),
       ),
     ),
   );

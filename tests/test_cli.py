@@ -2,6 +2,7 @@ import csv
 import json
 import os
 import sys
+import threading
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,8 +10,9 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from job_pipeline import cli, edits, link_check, llm, onboarding, router
+from job_pipeline import boards, cli, edits, file_lock, link_check, llm, onboarding, router
 from job_pipeline.comp import Pay
+from job_pipeline.companies import load_sources, parse_checklist
 from job_pipeline.db import JobDB
 from job_pipeline.match import Target
 from job_pipeline.models import Company, Job
@@ -281,6 +283,72 @@ def test_new_project_entries_are_merged_into_an_existing_env_copy(project, monke
     out = capsys.readouterr().out
     assert "Added Zeta to" in out and str(volume / "sources.yaml") in out
     assert str(volume / "companies.md") in out
+
+
+@pytest.mark.parametrize("during", ["first read", "locked read"])
+@pytest.mark.parametrize("name", ["sources.yaml", "companies.md"])
+def test_a_board_saved_during_the_start_up_merge_is_kept(project, monkeypatch, during, name):
+    """The ui server saves a board Setup found just after the merge read the file: before it
+    has the lock (it reads again) or after (the save waits for it)."""
+    volume = project / "volume"
+    volume.mkdir()
+    sources, companies = volume / "sources.yaml", volume / "companies.md"
+    sources.write_text("Acme:\n  source: greenhouse\n  board: acme\n", encoding="utf-8")
+    companies.write_text("## AI\n- [ ] Acme\n", encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(sources))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(companies))
+    finder = boards.Finder(sources, companies, None)
+    entry = {"source": "greenhouse", "board": "orbit"}
+    save = threading.Thread(target=finder._save, args=("Orbit", entry, ""))
+    seam = "merge_sources" if name == "sources.yaml" else "merge_checklist"
+    real, reads = getattr(cli, seam), []
+
+    def merge(text, repo):  # the file has just been read
+        reads.append(text)
+        if len(reads) == 1 and during == "first read":
+            save.start()
+            save.join(10)
+            assert not save.is_alive()
+        elif len(reads) == 2 and during == "locked read":
+            save.start()
+            save.join(0.3)
+            assert save.is_alive()  # waiting for the lock
+        return real(text, repo)
+
+    monkeypatch.setattr(cli, seam, merge)
+    assert cli.main(["check"]) == 0
+    save.join(10)
+    assert not save.is_alive() and len(reads) == 2
+    assert load_sources(sources) == {
+        "Acme": {"source": "greenhouse", "board": "acme"},
+        "Orbit": entry,  # found by Setup
+        "Zeta": {"source": "greenhouse", "board": "zeta"},  # merged from the project's copy
+    }
+    assert {c.name for c in parse_checklist(companies.read_text(encoding="utf-8"))} == {
+        "Acme", "Orbit", "Zeta"}  # fmt: skip
+
+
+def test_a_start_up_merge_with_nothing_to_add_takes_no_lock(project, monkeypatch):
+    volume = project / "volume"
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    for _ in range(2):  # seeded, then merged
+        assert cli.main(["check"]) == 0
+    assert sorted(p.name for p in volume.iterdir()) == ["companies.md", "sources.yaml"]
+
+
+def test_a_start_up_merge_that_cant_get_the_lock_warns_and_goes_on(project, monkeypatch, capsys):
+    volume = project / "volume"
+    volume.mkdir()
+    kept = "Acme:\n  source: greenhouse\n  board: acme\n"
+    (volume / "sources.yaml").write_text(kept, encoding="utf-8")
+    monkeypatch.setenv("JOB_PIPELINE_SOURCES", str(volume / "sources.yaml"))
+    monkeypatch.setenv("JOB_PIPELINE_COMPANIES", str(volume / "companies.md"))
+    monkeypatch.setattr(file_lock, "WAIT", 0.05)
+    with file_lock.locked(volume / "sources.yaml"):
+        assert cli.main(["check"]) == 1  # the command ran: Zeta has no entry in the copy yet
+    assert (volume / "sources.yaml").read_text(encoding="utf-8") == kept
+    assert "another job-pipeline process is still changing sources.yaml" in capsys.readouterr().out
 
 
 def test_a_mapping_that_differs_keeps_the_env_copy_and_names_it(project, monkeypatch, capsys):

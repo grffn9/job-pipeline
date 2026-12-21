@@ -161,6 +161,24 @@ or straight away when it is already `ready` (`--rebuild` builds a `ready` job ag
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
 
+## Word on a Mac
+
+LibreOffice is used first where it is installed. Without it, the one-page check and the review's
+PDF previews go through Microsoft Word on macOS:
+
+- **Open Word once yourself first**, so it has set up its folder and finished its first-run screens.
+- **Allow the two permissions macOS may ask for** the first time: to control Microsoft Word (System
+  Settings → Privacy & Security → Automation) and to access data from other apps. They belong to
+  the app that started job-pipeline, such as Terminal. A prompt nobody answers makes that check
+  fail after two minutes at most, never the packet; `notes.md` says so.
+- job-pipeline opens a copy of the document read-only in Word's own folder
+  (`~/Library/Containers/com.microsoft.Word/Data`), with macros off where Word allows it, and
+  removes the copy afterwards. It closes only that copy: your other documents stay open, and so
+  does Word. If an export hangs, its copy may stay open in Word; close it without saving.
+
+This follows Word's published scripting dictionary and is tested with a faked Word; it has not yet
+been run on a real Mac. To try it there: `JOB_PIPELINE_REAL_WORD=1 uv run pytest tests/test_pages.py`.
+
 ## Filling the form (apply --fill)
 
 `apply 12 --fill` opens job 12's hosted application form in a visible browser, types in your

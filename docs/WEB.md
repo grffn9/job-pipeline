@@ -90,7 +90,7 @@ says which jobs are now in Removed jobs. Outside the page, `job-pipeline list --
 shows them and `job-pipeline restore <id>` puts one back; adding it again with **Add job** does
 too.
 
-**Check links** in the toolbar checks again that each saved job's link still opens its posting,
+**Check links** at the top of Jobs checks again that each saved job's link still opens its posting,
 since a posting can close after the scan that found it. It runs in the background, a few seconds
 apart on each site, and lists the links that are dead, each with the reason (it leads nowhere,
 opens another page, or the posting has closed), apart from the ones it couldn't check (the page
@@ -494,7 +494,7 @@ matching `sources.yaml` entry to be scanned.
 Before a company is scanned in that pull, its job board is looked up: in `sources.yaml`, or,
 for a company it doesn't list and an account that may use AI (the server's login or its own
 key), by a browsing AI (`find_board`) that finds the careers site's applicant tracking system
-(or, on the owner's plans alone, by a model that names a board it knows).
+(or, when the owner's plans can't search, by a model that names a board it knows).
 A board it proposes is checked the way `job-pipeline probe` checks one (it must answer with
 postings; a careers site the AI reads instead needs a public link) and only then appended to
 `sources.yaml` with a `# Found in Setup` comment, and the company to `companies.md` under

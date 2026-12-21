@@ -59,7 +59,7 @@ function show(mode, focus = true) {
   showLinks(mode);
   $("#auth-title").textContent = MODES[mode].title;
   $("#auth-lead").textContent = mode === "signin" && verifying() ? VERIFY_LEAD : MODES[mode].lead;
-  document.title = `${MODES[mode].title} · job-pipeline`;
+  document.title = `${MODES[mode].title} · Job Pipeline`;
   showError("");
   const first = $(`#form-${mode} input`);
   if (focus && first) first.focus();
