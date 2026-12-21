@@ -39,7 +39,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   again after `culture.COMPANY_KEEP_DAYS`; a failed answer is never kept),
   `growth.py` the career-growth signals a posting lists (a 0-4 score for the `growth` key),
   `balance.py` how a posting leans on work-life balance (a signed score for the `balance` key),
-  `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key),
+  `llm.rate_mission` the 1-5 fit with prefs `mission` causes (the `mission` key; `mission.py`
+  rates stored jobs again once the causes change, after the page's causes answer or by
+  `job-pipeline rerate-mission`),
   `stability.py` job security from the posting and employer (stable/temporary, the `stability` key;
   `llm.rate_company_stability` judges the employer, once per company per scan, when a posting gives none),
   `link_check.py` whether a job's link opens its posting (`problem`; `scan.scan_company` and

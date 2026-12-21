@@ -414,7 +414,9 @@ order:
 15. **Anything else**: free text, such as a clearance, languages or companies to avoid.
 16. **Causes**: optional free text naming the causes you want your work to serve, such as
     climate, public health or education. The survey counts as finished without it (it was added
-    later, so a survey finished before it stays finished), and you can answer it any time.
+    later, so a survey finished before it stays finished), and you can answer it any time. Saving it
+    also rates your stored jobs' mission fit against the new causes in the background when the
+    account has AI, except jobs you've started on or whose mission score you corrected.
 17. **Priorities**: drag pay, location, benefits, career growth, work-life balance, mission,
     job security, team and culture, and job title fit into your order. A priorities answer
     saved before job title fit was asked keeps its order, with job title fit last.

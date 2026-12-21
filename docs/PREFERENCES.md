@@ -118,7 +118,11 @@ the ones a row
 doesn't have yet; culture, mission and the employer's job security only with the AI on). After
 you change `mission`, it also rates stored jobs again against the new causes: each rating
 remembers the causes it was judged against (spacing and case aside), so one against the same
-causes is kept. Clearing `mission` leaves stored ratings as they are, and a rating you
+causes is kept. Jobs a scan no longer finds are rated again without one: the page does it in the
+background once you save the causes question, and after a change to `prefs.yaml` itself
+`job-pipeline rerate-mission` does (`--account` for a ui account). Both read the posting `add`
+saved for a job, and go by the company and title for the others, whose postings aren't kept, until
+a rescan reads them. Clearing `mission` leaves stored ratings as they are, and a rating you
 corrected, or one on a job you have started on, is never replaced.
 
 `prefs build-commute --home "City, ST"` has a web-browsing LLM (`--llm auto`, or copilot or claude) look up the
