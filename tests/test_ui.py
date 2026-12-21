@@ -4740,6 +4740,20 @@ def test_an_account_downloads_only_its_own_drafted_cover_letter(accounts_site):
     assert (accounts_site.spaces["a@example.com"].onboarding.folder / "cover_letter.docx").exists()
 
 
+def test_an_account_downloads_only_its_own_upload(accounts_site):
+    a, b = "a@example.com", "b@example.com"
+    path = "/api/onboarding/files/resume"
+    accounts_site.spaces[b].onboarding.skip("resume")
+    accounts_site.spaces[a].onboarding.save_file("resume", "A.md", b"A's resume")
+    assert as_user(accounts_site, b, "GET", path)[0] == 404
+    accounts_site.spaces[b].onboarding.save_file("resume", "B.md", b"B's resume")
+    assert as_user(accounts_site, a, "GET", path)[2] == "A's resume"
+    assert as_user(accounts_site, b, "GET", path)[2] == "B's resume"
+    for sneaky in ("../a/resume", "..%2Fa%2Fresume", "resume.md", "answers.json", ""):
+        got = as_user(accounts_site, b, "GET", f"/api/onboarding/files/{sneaky}")
+        assert got[0] == 404 and "A's resume" not in str(got[2])
+
+
 @pytest.mark.parametrize("name", ["app.js", "onboarding.js"])
 def test_page_never_renders_job_data_as_html(name):
     # Titles, notes and reasons come from scraped postings, and company suggestions from an AI:
@@ -4819,6 +4833,24 @@ def test_the_drafted_cover_letter_downloads_from_the_survey(site):
     assert resp.getheader("Content-Type").startswith(
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     )
+
+
+def test_an_uploaded_style_downloads_under_the_name_it_was_uploaded_as(site):
+    path = "/api/onboarding/files/cover_letter"
+    assert call(site, "GET", path)[0] == 404  # nothing uploaded
+    assert upload(site, "cover_letter", DOCX, name="My letter.docx")[0] == 200
+    conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    conn.request("GET", path, headers={"Host": f"127.0.0.1:{site.port}"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200 and body == DOCX
+    assert resp.getheader("Content-Disposition") == (
+        "attachment; filename*=UTF-8''My%20letter.docx"
+    )
+    post(site, "/api/onboarding/skip", {"step": "cover_letter"})
+    assert call(site, "GET", path)[0] == 404
+    assert call(site, "GET", "/api/onboarding/files/fields")[0] == 404  # takes no file
 
 
 def test_an_uploaded_cover_letter_is_not_the_drafted_one_to_download(site):

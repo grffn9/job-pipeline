@@ -111,6 +111,15 @@ def test_the_summary_says_when_the_skipped_cover_letter_was_written(drafted, sho
     assert drafts == ([link] if drafted else [])
 
 
+def test_the_summary_links_each_upload_to_its_file():
+    view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
+    shown = run_survey({"*": view, "/api/onboarding/pull": {"state": "idle"}}, [])
+    uploads = [x for x in shown["links"] if x["href"].startswith("/api/onboarding/files/")]
+    assert uploads == [
+        {"text": "Download", "href": "/api/onboarding/files/resume", "download": RESUME["name"]}
+    ]
+
+
 def test_the_drafted_cover_letter_can_be_dropped_from_the_summary():
     view = survey_view({"resume": RESUME, "cover_letter": None}, at=None)
     after = json.loads(json.dumps(view))
