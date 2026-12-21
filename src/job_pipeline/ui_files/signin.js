@@ -42,18 +42,23 @@ function showError(message) {
   box.hidden = !message;
 }
 
+// The links to the page's other modes; the ones for email only on a server that sends it.
+function showLinks(mode) {
+  for (const line of document.querySelectorAll("[data-show]")) {
+    line.hidden =
+      !line.dataset.show.split(" ").includes(mode) || ("mail" in line.dataset && !sendsMail);
+  }
+  $("#reset-lead").textContent = sendsMail ? "Have a code?" : "Forgot your password?";
+}
+
 function show(mode, focus = true) {
   if (!(mode in MODES) || (mode === "forgot" && !sendsMail)) mode = "signin";
   for (const form of document.querySelectorAll("form[data-mode]")) {
     form.hidden = form.dataset.mode !== mode;
   }
-  for (const line of document.querySelectorAll("[data-show]")) {
-    line.hidden =
-      !line.dataset.show.split(" ").includes(mode) || ("mail" in line.dataset && !sendsMail);
-  }
+  showLinks(mode);
   $("#auth-title").textContent = MODES[mode].title;
   $("#auth-lead").textContent = mode === "signin" && verifying() ? VERIFY_LEAD : MODES[mode].lead;
-  $("#reset-lead").textContent = sendsMail ? "Have a code?" : "Forgot your password?";
   document.title = `${MODES[mode].title} · job-pipeline`;
   showError("");
   const first = $(`#form-${mode} input`);
@@ -156,14 +161,19 @@ async function start() {
     }
   }
   wire();
+  const { mode, code } = fromAddress();
+  const box = $(`#form-${mode} input[name=code]`); // only sign-up and reset take a code
+  if (code && box) box.value = code;
+  show(mode);
   try {
     sendsMail = (await (await fetch("/api/auth/options")).json()).mail === true;
   } catch {
     // unreachable: the page works as it does without email
   }
-  const { mode, code } = fromAddress();
-  if (code) $(`#form-${mode} input[name=code]`).value = code;
-  show(mode);
+  if (!sendsMail) return;
+  // the person may be typing by now: only #forgot, which had to wait for this, changes the form
+  if (location.hash === "#forgot") show("forgot");
+  else showLinks(document.querySelector("form[data-mode]:not([hidden])").dataset.mode);
 }
 
 start();
