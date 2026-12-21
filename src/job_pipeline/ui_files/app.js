@@ -2004,7 +2004,7 @@ function renderReview() {
     ...(!piece
       ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
       : showPdf
-        ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece), title: `${piece.label} (PDF)` })]
+        ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece) + PAGE_ONLY, title: `${piece.label} (PDF)` })]
         : showPage
           ? []
           : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
@@ -2530,6 +2530,10 @@ async function renderPdf(r, piece) {
   pdfs[piece] = done;
   if (state.review === r) renderReview(); // the document shown, or what Download offers
 }
+
+// Opens the browser's PDF viewer on the page alone. LibreOffice's PDFs ask for its sidebar, which
+// covers the page in Firefox (pagemode) and narrows it in Chrome (navpanes).
+const PAGE_ONLY = "#pagemode=none&navpanes=0";
 
 function pdfPath(id, piece) {
   return `/api/review/${id}/${piece.piece}.pdf`;

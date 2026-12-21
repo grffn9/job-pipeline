@@ -642,10 +642,15 @@ def pdf_views():
     return out
 
 
+# LibreOffice's PDFs ask the viewer to open its sidebar, which in Firefox covers the page: the
+# frame asks Firefox (pagemode) and Chrome (navpanes) for the page alone.
+PAGE_ONLY = "#pagemode=none&navpanes=0"
+
+
 def test_the_review_shows_each_document_as_its_rendered_pdf():
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}])
     assert "/api/review/12/pdf/resume" in [c["path"] for c in shown["calls"]]
-    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["frames"] == ["/api/review/12/resume.pdf" + PAGE_ONLY]
     assert "Jane Doe" not in shown["text"]  # the pages, not the text
     assert "/api/review/12/resume.pdf" in shown["links"]  # Download 12_Acme_Resume.pdf
     assert "Download 12_Acme_Resume.pdf" in shown["text"]
@@ -657,7 +662,7 @@ def test_the_review_renders_every_documents_pdf_as_it_opens():
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
     assert renders == ["/api/review/12/pdf/resume", "/api/review/12/pdf/letter"]
     shown = run_page(pdf_views(), actions=[{"click": "review", "id": 12}, {"tab": "letter"}])
-    assert shown["frames"] == ["/api/review/12/letter.pdf"]
+    assert shown["frames"] == ["/api/review/12/letter.pdf" + PAGE_ONLY]
     renders = [c["path"] for c in shown["calls"] if "/pdf/" in c["path"]]
     assert len(renders) == 2  # picking the tab asks for nothing more
 
@@ -693,7 +698,7 @@ def test_a_pdf_that_failed_unticks_include_pdfs_and_the_review_says_why():
         failing={"/api/review/12/pdf/letter": "Couldn't make the PDF: Word crashed"},
         actions=[{"click": "review", "id": 12}],  # the resume, which rendered, is showing
     )
-    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["frames"] == ["/api/review/12/resume.pdf" + PAGE_ONLY]
     assert shown["withPdfs"] == {"shown": True, "checked": False, "disabled": True}
     assert "/api/review/12/packet.zip" in shown["links"]
     assert "/api/review/12/packet-with-pdfs.zip" not in shown["links"]
@@ -806,7 +811,7 @@ def test_a_page_break_starts_a_new_sheet():
 
 def test_the_page_shows_until_the_pdf_is_ready_and_then_the_pdf():
     shown = run_page(page_views(pdf=True), actions=[{"click": "review", "id": 12}])
-    assert shown["frames"] == ["/api/review/12/resume.pdf"]
+    assert shown["frames"] == ["/api/review/12/resume.pdf" + PAGE_ONLY]
     assert shown["sheets"] == []
     failed = run_page(
         page_views(pdf=True),
