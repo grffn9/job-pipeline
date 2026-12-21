@@ -571,6 +571,11 @@ def _runs_root() -> Path:
     return ROOT / Path(value).expanduser() if value else ROOT / "runs"
 
 
+def _browser_forms_dir(runs: Path) -> Path:
+    """Where the review's browser reads of application forms are kept (ui.BrowserForms)."""
+    return runs / "forms"
+
+
 def _ai_ledger() -> Path:
     """The AI spend and pause ledger every run of this server shares: JOB_PIPELINE_AI_LEDGER
     (relative to the project unless absolute), else ai-usage.jsonl in the runs folder. The ui
@@ -906,6 +911,7 @@ def _apply_setup(args, prefs: Prefs, spec: agent.AgentSpec) -> dict:
             # --agent-fill's form read during the build: the fill step's browser and profile
             browser_channel=os.environ.get("JOB_PIPELINE_BROWSER") or None,
             browser_profile=fill.profile_dir(ROOT),
+            browser_forms=_browser_forms_dir(_runs_root()),
             timeout=args.timeout * 60,
             progress=progress.FileProgress(Path(folder)) if folder else None,
         ),
@@ -1046,6 +1052,8 @@ def cmd_read_form(args) -> int:
             return 130
         except (llm.LLMError, OSError) as e:
             return failed(label, f"the browser agent couldn't run: {e}")
+        if blocker or not fields:
+            _print(f"    What the agent was told and said is in {log_dir / 'agent_read'}")
         if blocker:
             return failed(label, f"the browser agent stopped at {blocker}")
         if not fields:
@@ -1054,7 +1062,7 @@ def cmd_read_form(args) -> int:
         if rule and not row.get("ai_rule"):
             db.set_ai_rule(args.id, rule)
     if args.out:
-        agent_fill.save_form(Path(args.out), fields, url=url, rule=rule)
+        agent_fill.save_form(Path(args.out), fields, url=url, rule=rule, text=page_text)
     else:
         for f in fields:
             need = "required" if f.required else "optional"
@@ -1548,8 +1556,14 @@ def _agent_form(
     notes_file = folder / apply.NOTES
     notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
     if "The application form wasn't read" in notes_text:
-        _print(f"  ↗ {label}: reading {url} with browser agent first")
-        while True:
+        saved = agent_fill.saved_read(_browser_forms_dir(_runs_root()) / f"{row['id']}.json", url)
+        if saved is not None:
+            _print(
+                f"  - {label}: using the browser's read of its form, {saved.read:%Y-%m-%d %H:%M}"
+            )
+        else:
+            _print(f"  ↗ {label}: reading {url} with browser agent first")
+        while saved is None:
             fields, page_text, blocker = agent_fill.read_form(
                 url,
                 spec,
@@ -1561,7 +1575,10 @@ def _agent_form(
                 break
             if not form.cleared(blocker):
                 return None
+        if saved is not None:
+            fields, page_text = saved.fields, saved.text
         rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields])
+        rule = rule or (saved.rule if saved is not None else "")
         if rule:
             try:
                 db.set_ai_rule(row["id"], rule)
@@ -2267,7 +2284,9 @@ def _ui_workspace(
     )
     browser_forms = None
     if agent_fill.unavailable() is None:  # outside every packet folder, as previews are
-        browser_forms = ui.BrowserForms(paths.runs / "forms", _ui_form_args(args, paths.db))
+        browser_forms = ui.BrowserForms(
+            _browser_forms_dir(paths.runs), _ui_form_args(args, paths.db)
+        )
     return ui.Workspace(
         open_db=lambda create=False: JobDB(paths.db, create=create, timeout=DB_TIMEOUT),
         prefs=lambda: prefs_file.load_prefs(paths.prefs),

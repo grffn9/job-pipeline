@@ -169,7 +169,10 @@ runs the browser agent (`JOB_PIPELINE_BROWSER_AGENT=on`, with Claude Code and Pl
 `npx` to fetch it, on PATH and a browser Playwright can start), it then offers **Read it in a
 browser**: a run, queued and logged like the others, in which the agent reads the form in a
 headless browser on the account's own browser profile (`job-pipeline read-form <id>`, a few
-minutes, nothing filled in or sent), after which the same check marks what that read found. The
+minutes, nothing filled in or sent), after which the same check marks what that read found. What
+the agent was told and answered, also for a read that failed, is kept in
+`runs/<date>/read-form-<id>-<time>/agent_read/` (`prompt.md`, `agent.out.log` and `agent.err.log`;
+an account's own `runs/` in its profile folder). The
 server says at start whether it is on; the Docker image has the browser and docker-compose.yml
 turns it on (see [DEPLOY.md](DEPLOY.md)). Essays are never drafted for a posting with a rule on
 applicants using AI, and a rule the form shows is recorded on the job.

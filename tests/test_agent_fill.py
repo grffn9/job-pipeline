@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -581,6 +582,24 @@ def test_a_saved_form_read_loads_back(tmp_path):
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert (saved["url"], saved["rule"]) == ("https://example.com/apply", "No AI.")
     assert saved["read"]  # when
+
+
+def test_a_saved_read_is_used_for_a_day_and_only_for_its_own_form(tmp_path):
+    path, url = tmp_path / "12.json", "https://example.com/apply"
+    fields = [forms.Field("Resume", "file", True, "resume")]
+    agent_fill.save_form(path, fields, url=url, rule="No AI.", text="Apply here.")
+    saved = agent_fill.saved_read(path, url)
+    assert (saved.fields, saved.text, saved.rule) == (fields, "Apply here.", "No AI.")
+    day = timedelta(days=1)
+    assert agent_fill.saved_read(path, url, now=saved.read + day) == saved
+    assert agent_fill.saved_read(path, url, now=saved.read + day + timedelta(seconds=1)) is None
+    assert agent_fill.saved_read(path, url, now=saved.read - timedelta(hours=1)) is None
+    assert agent_fill.saved_read(path, "https://example.com/other") is None
+    assert agent_fill.saved_read(tmp_path / "none.json", url) is None
+    agent_fill.save_form(path, [], url=url)  # nothing read
+    assert agent_fill.saved_read(path, url) is None
+    path.write_text('{"fields": [{"label": "Resume"}], "url": "' + url + '"}', encoding="utf-8")
+    assert agent_fill.saved_read(path, url) is None  # no date
 
 
 def test_a_missing_or_broken_form_read_loads_as_none(tmp_path):

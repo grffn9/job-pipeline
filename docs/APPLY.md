@@ -263,6 +263,8 @@ How it works:
    profile the fill uses (`JOB_PIPELINE_BROWSER`, and `browser-profile/` or
    `JOB_PIPELINE_BROWSER_PROFILE`, an account's own with `--account`), so a board you signed in
    to there stays signed in for the read too.
+   When the review's **Read it in a browser** read the same form in the last day, the build uses
+   that read and starts no second browser run; notes.md says when it was read.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, current location and
