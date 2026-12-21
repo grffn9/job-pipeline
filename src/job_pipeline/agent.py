@@ -1,4 +1,6 @@
-"""Run a tool-enabled LLM CLI (Claude Code, Copilot, Codex) as a locked-down agent in one folder."""
+"""Run a tool-enabled LLM CLI (Claude Code, Copilot, Codex) as a locked-down agent in one folder.
+
+The agent on the server owner's own plans starts no CLI here: see plans_agent.py."""
 
 from __future__ import annotations
 
@@ -29,7 +31,8 @@ from .llm import (
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
-AGENT_BACKENDS = ("claude", "copilot", "codex")  # codex: only on an account's OpenAI key
+# codex: only on an account's OpenAI key; plans: only on the owner's own plans (plans_agent)
+AGENT_BACKENDS = ("claude", "copilot", "codex", "plans")
 # Shell command prefixes the agent may run without asking: its document scripts (only as the
 # run note spells them, `uv run --no-project --with <pkg> python <script>`) and moving files
 # around. No PowerShell or LibreOffice: job-pipeline renders the PDF for the one-page check
@@ -53,7 +56,7 @@ WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
 
 @dataclass(frozen=True)
 class AgentSpec:
-    name: str  # claude | copilot | codex
+    name: str  # claude | copilot | codex | plans
     model: str | None = None
 
 
@@ -65,7 +68,9 @@ def parse(spec: str, model: str | None = None) -> AgentSpec:
     """
     name, _, m = spec.strip().partition(":")
     if name not in AGENT_BACKENDS or "," in spec:
-        raise LLMError(f"apply runs claude or copilot, or codex on an OpenAI key, not '{spec}'")
+        raise LLMError(
+            f"apply runs claude or copilot, or on an account's own AI codex or plans, not '{spec}'"
+        )
     model = m or model
     check_model(model)  # a flag or shell syntax here would loosen the lockdown
     return AgentSpec(name, model)
@@ -112,6 +117,8 @@ def headless_argv(
     its run_folder writes (codex_agent).
     """
     check_own_key(spec)
+    if spec.name == "plans":
+        raise LLMError("your plans' agent isn't a CLI this server starts")  # plans_agent.run
     if spec.name == "codex":
         return codex_agent.argv(spec.model)
     exe = _exe(spec.name)
@@ -143,8 +150,8 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     """
     _check_line(line)
     check_own_key(spec)
-    if spec.name == "codex":  # its confinement is only shown for an unattended run
-        raise LLMError("--interactive runs claude or copilot, not codex")
+    if spec.name in ("codex", "plans"):  # their confinement is only for an unattended run
+        raise LLMError(f"--interactive runs claude or copilot, not {spec.name}")
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-i", line, *_copilot_allow(), *_model(spec)]
@@ -447,7 +454,8 @@ def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
 
 def own_agent(environ: Mapping[str, str] | None = None) -> str:
     """What a run on an account's own AI signs its agent in with (llm.OWN_AGENT_VAR): claude
-    (its plan), anthropic, openrouter, copilot or openai; "" when it doesn't say."""
+    (its plan), anthropic, openrouter, copilot, openai or plans (the server
+    owner's own); "" when it doesn't say."""
     env = os.environ if environ is None else environ
     return (env.get(OWN_AGENT_VAR) or "").strip()
 
@@ -461,8 +469,15 @@ def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> 
     if own is None:
         if spec.name == "codex":
             raise LLMError("codex builds packets only on an account's own OpenAI key")
+        if spec.name == "plans":
+            raise LLMError("plans builds packets only for an account whose profile has Your plans")
         return
     signed_in = own_agent(env)
+    if (signed_in == "plans") != (spec.name == "plans"):
+        builds = "Your plans" if signed_in == "plans" else "another provider"
+        raise LLMError(f"your own AI builds packets with {builds}, not {spec.name}")
+    if signed_in == "plans":
+        return
     if signed_in == "copilot":
         if spec.name != "copilot" or not (env.get("COPILOT_GITHUB_TOKEN") or "").strip():
             raise LLMError(f"your own AI builds packets with GitHub Copilot, not {spec.name}")

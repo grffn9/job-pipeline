@@ -19,6 +19,7 @@ from job_pipeline import (
     llm,
     model_backends,
     pages,
+    plans_agent,
 )
 from job_pipeline.auth import users
 
@@ -67,6 +68,13 @@ def isolated_root(tmp_path_factory, monkeypatch):
         "JOB_PIPELINE_OWN_AI_CAP",
         "AUTH_PROVIDER",
         "SIGN_UP",
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_SECURITY",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+        "APP_URL",
         "OWNER_EMAIL",
         "AI_PROFILE_URL",
         "AI_PROFILE_TOKEN",
@@ -83,6 +91,13 @@ def no_sandbox_probe(monkeypatch):
     PATH, so there is none to run. test_agent.py's `linux` fixture turns the probe back on."""
     monkeypatch.setattr(agent, "LINUX", False)
     monkeypatch.setattr(agent, "check_seatbelt", lambda argv: None)
+
+
+@pytest.fixture
+def plans_here(no_sandbox_probe, monkeypatch):
+    """A server that can run the packet agent on the owner's plans; elsewhere none can, with
+    LINUX off above. Nothing is sandboxed: tests fake what would run."""
+    monkeypatch.setattr(plans_agent, "unavailable", lambda environ=None: "")
 
 
 @pytest.fixture(autouse=True)

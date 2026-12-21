@@ -3635,6 +3635,7 @@ def test_check_prompts_reports_a_copy_that_differs(library, tmp_path, capsys):
         ("anthropic", "claude"),
         ("", "claude"),
         ("openai", "codex"),
+        ("plans", "plans"),
     ],
 )
 def test_a_ui_run_on_its_own_ai_builds_with_the_agent_its_own_ai_signs_in(signed_in, llm_flag):

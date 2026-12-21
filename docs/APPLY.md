@@ -145,6 +145,23 @@ stops with the reason if it can't. [tests/test_codex_sandbox.py](../tests/test_c
 checks all of this with the real CLI and a stand-in for OpenAI's API; it runs on Linux where
 `codex` is installed (CI does). The sandbox hasn't been tried on macOS.
 
+**The server owner's own plans build packets with no CLI on this side.** The plans' CLIs run in the
+server's `ai-plans` service, beside their sign-ins, so they get no packet, file tool or shell there.
+Each turn, `ai-plans` answers with text saying what to do next; `plans_agent.py` does it here and
+sends back the result, for up to 40 turns:
+
+- It can list, read, write and edit files in the packet, and run a Python script from it. Nothing
+  else exists to ask for, and a path or link that leads out of the packet is refused.
+- A script runs in bubblewrap with the packet, Python and its packages (`python-docx`, `lxml`,
+  `pypdf`), and nothing else of the machine: no network at all, so neither the internet nor the
+  server's other services, no environment variables of the app's, and at most 2 minutes. A link or
+  other special file it leaves in the packet is deleted.
+- It is Linux only, headless only, and never runs without that sandbox. Before each run the sandbox
+  is started once, so a host that refuses it fails before a plan is asked for anything.
+
+[tests/test_plans_agent.py](../tests/test_plans_agent.py) checks the sandbox for real where
+bubblewrap is installed (CI does).
+
 **Copilot's sandbox covers files, not the network.** On macOS and Linux, a headless copilot runs
 whole inside an OS sandbox of job-pipeline's own (`sandbox-exec` on macOS; bubblewrap on Linux,
 which you install). It can't read the private paths listed above, except the packet it is

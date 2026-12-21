@@ -18,6 +18,7 @@ const aiState = {
   deviceLogin: null,
   deviceTimer: null,
 };
+let sendsMail = false; // whether this server emails codes (/api/auth/me)
 
 async function api(path, body) {
   const opts =
@@ -86,6 +87,39 @@ function showCode(what, code, hash) {
   $("#code-value").textContent = code;
   $("#code-link").textContent = `${location.origin}/signin#${hash}=${encodeURIComponent(code)}`;
   $("#code-box").hidden = false;
+  $("#mail-done").hidden = true;
+}
+
+// Make an invite or reset code for email ("invite" or "reset") and show it, or have the server
+// mail its link; a mail that fails shows a code to hand over instead.
+async function giveCode(kind, email, mail) {
+  const data = await act(() => api(`/api/users/${kind}`, mail ? { email, mail } : { email }));
+  if (!data) return false;
+  if (data.mailed) {
+    $("#code-box").hidden = true;
+    $("#mail-done").textContent = `Emailed ${kind === "invite" ? "an invite" : "a reset link"} to ${email}.`;
+    $("#mail-done").hidden = false;
+    return true;
+  }
+  showCode(`${kind === "invite" ? "Invite" : "Reset"} code for ${email}:`, data.code, kind);
+  if (data.mail_error) showError(`${data.mail_error} Send them the code below yourself.`);
+  return true;
+}
+
+function showVerified(verified) {
+  $("#verify").hidden = !sendsMail;
+  $("#verify-send").hidden = verified;
+  $("#verify-status").textContent = verified
+    ? "Your email is verified."
+    : "Your email isn't verified, so the sign-in page can't email you a link if you forget your password.";
+}
+
+// Finish a mailed verification link (/account#verify=CODE).
+async function finishVerifying() {
+  const code = /^#verify=([\w-]+)$/.exec(location.hash)?.[1];
+  if (!code) return;
+  window.history.replaceState(null, "", location.pathname);
+  if (await act(() => api("/api/auth/verify", { code }))) showVerified(true);
 }
 
 async function act(work) {
@@ -105,10 +139,12 @@ function personActions(user) {
   const reset = el("button", {
     type: "button",
     textContent: "Reset password",
-    onclick: async () => {
-      const data = await act(() => api("/api/users/reset", { email: user.email }));
-      if (data) showCode(`Reset code for ${user.email}:`, data.code, "reset");
-    },
+    onclick: () => giveCode("reset", user.email, false),
+  });
+  const mail = sendsMail && el("button", {
+    type: "button",
+    textContent: "Email reset link",
+    onclick: () => giveCode("reset", user.email, true),
   });
   const toggle = el("button", {
     type: "button",
@@ -127,7 +163,7 @@ function personActions(user) {
       act(() => api("/api/users/remove", { email: user.email }));
     },
   });
-  return [reset, toggle, remove];
+  return [reset, mail, toggle, remove].filter(Boolean);
 }
 
 function showPeople(data) {
@@ -668,12 +704,19 @@ function wire() {
   });
   $("#invite-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const email = $("#invite-email").value.trim();
-    const data = await act(() => api("/api/users/invite", { email }));
-    if (data) {
-      showCode(`Invite code for ${email}:`, data.code, "invite");
-      $("#invite-email").value = "";
+    if (await giveCode("invite", $("#invite-email").value.trim(), false)) $("#invite-email").value = "";
+  });
+  $("#invite-mail").addEventListener("click", async () => {
+    if (await giveCode("invite", $("#invite-email").value.trim(), true)) $("#invite-email").value = "";
+  });
+  $("#verify-send").addEventListener("click", async () => {
+    const button = $("#verify-send");
+    button.disabled = true;
+    if (await act(() => api("/api/auth/verify/send", {}))) {
+      $("#verify-status").textContent =
+        "A verification link is on its way to your email. It works once, for 24 hours.";
     }
+    button.disabled = false;
   });
 }
 
@@ -683,6 +726,10 @@ async function start() {
     const me = await api("/api/auth/me");
     $("#me-name").textContent = me.user.name || "";
     $("#me-email").textContent = me.user.email || "";
+    sendsMail = me.mail === true;
+    showVerified(me.verified === true);
+    $("#invite-mail").hidden = !sendsMail;
+    await finishVerifying();
     try {
       showAiKey(await api("/api/ai-key"));
       await finishSignIn();

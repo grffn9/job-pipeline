@@ -20,6 +20,11 @@
     <section class="account-section" aria-labelledby="me-title">
       <h1 id="me-title">Your account</h1>
       <p><span id="me-name"></span> <span class="muted" id="me-email"></span></p>
+      <!-- Shown when the server sends email (account.js showVerified). -->
+      <div id="verify" hidden>
+        <p class="muted" id="verify-status" role="status"></p>
+        <button type="button" id="verify-send" hidden>Email me a verification link</button>
+      </div>
       <button type="button" id="sign-out">Sign out</button>
     </section>
 
@@ -59,12 +64,14 @@
         <label for="invite-email">Invite someone by email</label>
         <input type="email" id="invite-email" name="email" autocomplete="off" required maxlength="254">
         <button type="submit" class="primary">Make an invite code</button>
+        <button type="button" id="invite-mail" hidden>Email an invite</button>
       </form>
+      <p class="muted" id="mail-done" role="status" hidden></p>
       <div class="code-box" id="code-box" role="status" hidden>
         <p id="code-what"></p>
         <p><code id="code-value"></code></p>
         <p class="muted small">Or send the link: <code id="code-link"></code></p>
-        <p class="muted small">It works once, for 7 days. Send it to them yourself: this server sends no email.</p>
+        <p class="muted small">It works once, for 7 days. Send it to them yourself.</p>
       </div>
       <table class="people">
         <thead>

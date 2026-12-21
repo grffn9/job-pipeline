@@ -41,7 +41,12 @@ from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from . import codex_agent, http, model_backends  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+from . import (  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+    codex_agent,
+    http,
+    model_backends,
+    plans_agent,
+)
 from .db import DBError, JobDB
 from .llm import (
     API_KEY_VARS,
@@ -389,12 +394,13 @@ PROVIDERS: dict[str, Provider] = {
 # The server owner's own Claude, ChatGPT and Antigravity plans, which the server's ai-plans service
 # runs behind an OpenAI-compatible endpoint (the `plans` backend in ai_models.yaml). Nothing in this
 # app connects it: only the owner's AI profile in the portal hands out its key, a token that works
-# for a few hours (central_ai.ProfileCredential). Text in, text out: no web search, tools or agent.
+# for a few hours (central_ai.ProfileCredential). The service gets no files and runs no agent: the
+# packet agent on these plans is plans_agent, which does its work on this side.
 PLANS = "plans"
 PLANS_PROVIDER = Provider(
     PLANS, "Your plans", PLANS_KEY_VAR,
     re.compile(r"plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"), "", "", "bearer",
-    web=True, pasted=False,
+    web=True, pasted=False, agent=True,
     note="Your own Claude, ChatGPT and Antigravity plans, which this server runs for you. Your AI "
     "profile in the portal connects them.",
 )  # fmt: skip
@@ -407,7 +413,9 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 GITHUB_APP_VARS = ("GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET")
 REFRESH_EARLY = 300  # seconds before an expiring GitHub token runs out that it is refreshed
 # The order the agent that builds packets signs in by: a plan before per-token billing.
-AGENT_ORDER = (CLAUDE, ANTHROPIC, OPENROUTER, COPILOT, OPENAI)
+AGENT_ORDER = (CLAUDE, PLANS, ANTHROPIC, OPENROUTER, COPILOT, OPENAI)
+# What the browser agent signs in with: it is Claude Code, whatever builds the packets.
+BROWSER_AGENTS = (CLAUDE, ANTHROPIC, OPENROUTER)
 META = "_meta"  # beside the keys: an expiring GitHub token's refresh token and expiry
 OAUTH_TTL = 600  # seconds: OpenRouter's codes last 10 minutes
 CODE_RE = re.compile(r"[A-Za-z0-9._~-]{1,500}")
@@ -441,15 +449,17 @@ def github_app(environ: Mapping[str, str] | None = None) -> GitHubApp | None:
 
 
 def no_agent(provider_id: str) -> str:
-    """Why this server can't run the agent that provider signs in, or "" when it can: OpenAI's
-    is Codex, which runs only in its OS sandbox (codex_agent.unavailable)."""
-    return codex_agent.unavailable() if provider_id == OPENAI else ""
+    """Why this server can't run the agent that provider signs in, or "" when it can: OpenAI's is
+    Codex and the owner's plans' is plans_agent, which run only in their sandboxes."""
+    found = {OPENAI: codex_agent.unavailable, PLANS: plans_agent.unavailable}.get(provider_id)
+    return found() if found is not None else ""
 
 
 def builders() -> str:
-    """The providers whose AI builds packets on this server, for a message: "Claude, Anthropic,
-    OpenRouter or GitHub Copilot"."""
-    names = ["Claude", *(PROVIDERS[p].label for p in AGENT_ORDER[1:] if not no_agent(p))]
+    """The providers a person can connect whose AI builds packets on this server, for a message:
+    "Claude, Anthropic, OpenRouter or GitHub Copilot"."""
+    able = (p for p in AGENT_ORDER[1:] if p in PROVIDERS and not no_agent(p))
+    names = ["Claude", *(PROVIDERS[p].label for p in able)]
     return f"{', '.join(names[:-1])} or {names[-1]}"
 
 
@@ -799,23 +809,22 @@ class Credential:
             return selected if selected in connected else None
         return next((p for p in AGENT_ORDER if p in connected), next(iter(connected), None))
 
-    def agent_provider(self) -> str | None:
-        """What the agent that builds packets signs in with (AGENT_ORDER): the preferred agent
-        provider if switched to one, else the Claude plan, the Anthropic key, OpenRouter's, the
-        Copilot plan or the OpenAI key, where this server can run its agent
-        (no_agent). None for none of those (or keys that can't be read)."""
+    def agent_provider(self, among: tuple[str, ...] = AGENT_ORDER) -> str | None:
+        """What the agent that builds packets signs in with (AGENT_ORDER, or those `among` it, as
+        for the browser agent: BROWSER_AGENTS), where this server can run it (no_agent): the
+        preferred provider if switched to one, else the first connected. None for none of those
+        (or keys that can't be read)."""
         try:
-            return self._agent_provider(self._read())
+            return self._agent_provider(self._read(), among)
         except CredentialError:
             return None
 
-    def _agent_provider(self, data: dict) -> str | None:
+    def _agent_provider(self, data: dict, among: tuple[str, ...] = AGENT_ORDER) -> str | None:
         self._migrate_preferred(data)
         connected = self._connected(data)
         pref = data.get(PREFERRED)
-        if pref in connected and self.known[pref].agent and not no_agent(pref):
-            return pref
-        return next((p for p in AGENT_ORDER if p in connected and not no_agent(p)), None)
+        able = [p for p in among if p in connected and not no_agent(p)]
+        return pref if pref in able else next(iter(able), None)
 
     def can_run_agent(self) -> bool:
         return self.agent_provider() is not None
@@ -1145,17 +1154,18 @@ class Credential:
             user["copilotToken"] = self._fresh_github_token(data)
         return user
 
-    def environ(self) -> dict[str, str]:
+    def environ(self, among: tuple[str, ...] = AGENT_ORDER) -> dict[str, str]:
         """The settings a run on its own AI gets: each key, each plan's login (logins), the
         flag that keeps it to them, its monthly caps (blank: the model list's), what its packet
-        agent signs in with (OWN_AGENT_VAR), and every server AI sign-in, GitHub token and the
-        secret blanked. CredentialError when it has none, or its keys can't be read."""
+        agent signs in with (OWN_AGENT_VAR, one of `among`), and every server AI sign-in, GitHub
+        token and the secret blanked. CredentialError when it has none, or its keys can't be
+        read."""
         data = self._read()  # once: a profile in the portal can change between two readings
         keys, logins = self._own_env(data), self._logins(data)
         if not keys and not logins:
             raise CredentialError("no AI key is saved")
         cap = self.cap()
-        agent = self._agent_provider(data) or ""
+        agent = self._agent_provider(data, among) or ""
         pref = self._preferred(data) or ""
         env = dict.fromkeys((*SERVER_AI_VARS, *GITHUB_TOKEN_VARS, SECRET_VAR), "") | keys
         for login in logins.values():

@@ -249,13 +249,27 @@ Antigravity plans through their CLIs, the portal gives your profile alone one mo
 then ChatGPT, then Antigravity). Set `AI_PLANS_URL` only if it isn't at the default,
 `http://ai-plans:8092/v1`.
 
-Every AI step but the Apply agent runs on them. Tasks that need the web (company suggestions,
+Every AI step runs on them, building packets included. Tasks that need the web (company suggestions,
 commute tiers, finding job boards, site scans and company culture) ask for the model `plans-web`,
 which lets the plans search the web and read public pages, with no other tools. Against an
 `ai-plans` without that model, or when it fails, `plans` still answers the first three from what
 the models know, which can be out of date: check the lists; a proposed board is saved only once it
-answers with postings. The Apply agent still needs a provider that can run it. It is never the server's own
-AI: nobody else's account uses it, the single-user CLI doesn't either, and like any profile key it
+answers with postings.
+
+Packets ask for the model `plans-turns`, which is Claude, then ChatGPT, with no tools at all:
+`ai-plans` never gets a packet, and the files and scripts are handled here ([how](APPLY.md)). That
+needs three things:
+
+- An `ai-plans` that has `plans-turns`. Against an older one a build stops and says to update it;
+  the other AI steps go on working.
+- This server's agent sandbox, as Apply's Claude agent does: `JOB_PIPELINE_AGENT_SANDBOX` on and
+  the `deploy/seccomp.json` profile. Without it the "Your plans" card says why packets can't be
+  built, and the next connected provider builds them.
+- Claude or ChatGPT signed in. Antigravity doesn't build packets.
+
+**Read it in a browser** still needs Claude, Anthropic or OpenRouter.
+
+The plans are never the server's own AI: nobody else's account uses it, the single-user CLI doesn't either, and like any profile key it
 stays in memory and out of every CLI the app starts.
 
 Profiles work only with Cloudflare Access sign-in, which verifies each email. With
@@ -331,7 +345,8 @@ with `job-pipeline users`. The tunnel stays as it is; only who checks the sign-i
    public hostname, not the container's address, and create your account. Until you do, every
    restart prints a new link and the old one stops working.
 4. Invite each person from **Account → People → Make an invite code** and send them the link
-   yourself; the server sends no email. **Reset password** makes a code for someone who forgot
+   yourself, or set a mail server and have the page email it (`SMTP_HOST` and the settings beside
+   it in `.env.example`; see [Email](WEB.md#email)). **Reset password** makes a code for someone who forgot
    theirs; if you forget your own, `docker compose exec app job-pipeline users reset
    you@example.com` prints one.
 
@@ -343,8 +358,8 @@ address (20 tries in 15 minutes, kept in the server's memory, so a restart forge
 most two password hashes run at once. With `APP_HOSTNAME` set the client's address is the
 `CF-Connecting-IP` header Cloudflare adds; without it, the connection's own address, so a
 made-up header changes nothing. In this mode the
-sign-in page, `/signin.js`, `/app.css`, `/api/auth/options` and the sign-in, sign-up and
-reset actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`); every other
+sign-in page, `/signin.js`, `/app.css`, `/api/auth/options` and the sign-in, sign-up,
+reset and forgotten-password actions answer without a session (`ui.PUBLIC_GETS` and `ui.PUBLIC_POSTS`); every other
 route needs one, and a request with none gets 401 (a page is sent to `/signin`). To go back to
 Access, set `AUTH_PROVIDER=cloudflare`, restore the Access policy and restart: the accounts' files
 are untouched either way.

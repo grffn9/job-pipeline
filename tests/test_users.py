@@ -1,7 +1,9 @@
 """The page's own sign-in (auth.users): accounts with passwords, sessions, invite and reset
 codes, and who may manage the others. Every store lives in tmp_path."""
 
+import sqlite3
 import threading
+from contextlib import closing
 
 import pytest
 
@@ -359,3 +361,138 @@ def test_at_most_hash_slots_hashes_run_at_once(monkeypatch):
     for t in threads:
         t.join()
     assert 1 <= most[0] <= users.HASH_SLOTS
+
+
+# --- emails: codes the server mails, and what using one proves ---
+
+
+def account(store, email="pat@example.com", mailed=False):
+    return store.sign_up(email, "Pat", PASSWORD, code=store.invite(email, mailed=mailed))
+
+
+def test_an_account_made_with_a_mailed_invite_is_verified_and_a_handed_over_one_is_not(store):
+    account(store, "pat@example.com", mailed=True)
+    account(store, "sam@example.com")
+    assert store.verified("pat@example.com") is True
+    assert store.verified("sam@example.com") is False
+    assert store.sign_in("sam@example.com", PASSWORD)  # unverified accounts still sign in
+    assert store.verified("nobody@example.com") is False
+
+
+def test_a_new_invite_replaces_the_earlier_one_whichever_way_it_went(store):
+    mailed = store.invite("pat@example.com", mailed=True)
+    shown = store.invite("pat@example.com")
+    assert len(store.listing()["invites"]) == 1
+    with pytest.raises(SignInError):
+        store.sign_up("pat@example.com", "Pat", PASSWORD, code=mailed)
+    store.sign_up("pat@example.com", "Pat", PASSWORD, code=shown)
+    store.invite("sam@example.com", mailed=True)
+    assert [i["email"] for i in store.listing()["invites"]] == ["sam@example.com"]
+    store.cancel_invite("sam@example.com")
+    assert store.listing()["invites"] == []
+
+
+def test_only_a_mailed_reset_code_verifies_the_account(store):
+    account(store)
+    store.reset_password("pat@example.com", store.reset_code("pat@example.com"), "new password 1")
+    assert not store.verified("pat@example.com")
+    code = store.reset_code("pat@example.com", mailed=True)
+    store.reset_password("pat@example.com", code, "new password 2")
+    assert store.verified("pat@example.com")
+
+
+def test_a_forgotten_password_gives_a_code_only_to_a_verified_account_that_is_on(store):
+    account(store, "pat@example.com", mailed=True)
+    account(store, "sam@example.com")
+    assert store.forgotten("nobody@example.com") is None
+    assert store.forgotten("sam@example.com") is None
+    code = store.forgotten(" PAT@example.com ")
+    store.reset_password("pat@example.com", code, "a new password")
+    with pytest.raises(SignInError):
+        store.reset_password("pat@example.com", code, "another password")  # works once
+    store.set_disabled("pat@example.com", True)
+    assert store.forgotten("pat@example.com") is None
+
+
+def test_a_forgotten_password_code_lasts_an_hour(store, clock):
+    account(store, mailed=True)
+    code = store.forgotten("pat@example.com")
+    clock.now += users.FORGOT_SECONDS + 1
+    with pytest.raises(SignInError):
+        store.reset_password("pat@example.com", code, "a new password")
+
+
+def test_a_forgotten_password_leaves_the_owners_handed_over_code_working(store):
+    account(store, mailed=True)
+    handed = store.reset_code("pat@example.com")
+    mailed = store.forgotten("pat@example.com")
+    store.reset_password("pat@example.com", handed, "a new password")
+    with pytest.raises(SignInError):  # a new password ends every other reset code
+        store.reset_password("pat@example.com", mailed, "another password")
+
+
+def test_changing_the_password_ends_outstanding_reset_codes(store):
+    account(store, mailed=True)
+    code = store.forgotten("pat@example.com")
+    store.change_password("pat@example.com", PASSWORD, "a new password")
+    with pytest.raises(SignInError):
+        store.reset_password("pat@example.com", code, "another password")
+
+
+def test_one_account_is_mailed_only_so_often(store, clock):
+    account(store, mailed=True)
+    for _ in range(users.MAX_MAILS):
+        assert store.forgotten("pat@example.com")
+    assert store.forgotten("pat@example.com") is None
+    clock.now += users.MAIL_WINDOW + 1
+    assert store.forgotten("pat@example.com")
+
+    account(store, "sam@example.com")
+    for _ in range(users.MAX_MAILS):
+        store.verification_code("sam@example.com")
+    with pytest.raises(users.TooManyTries):
+        store.verification_code("sam@example.com")
+
+
+def test_an_account_verifies_its_email_with_its_own_unexpired_code_once(store, clock):
+    account(store, "pat@example.com")
+    account(store, "sam@example.com")
+    code = store.verification_code("pat@example.com")
+    for email, given in (("sam@example.com", code), ("pat@example.com", "wrong")):
+        with pytest.raises(SignInError):
+            store.verify(email, given)
+    store.verify("pat@example.com", code)
+    assert store.verified("pat@example.com") and not store.verified("sam@example.com")
+    late = store.verification_code("sam@example.com")
+    clock.now += users.VERIFY_SECONDS + 1
+    with pytest.raises(SignInError):
+        store.verify("sam@example.com", late)
+
+
+def test_mailed_codes_are_stored_only_as_hashes(store):
+    account(store, mailed=True)
+    codes = [
+        store.invite("sam@example.com", mailed=True),
+        store.forgotten("pat@example.com"),
+        store.verification_code("pat@example.com"),
+    ]
+    raw = store.path.read_bytes()
+    assert not any(code.encode() in raw for code in codes)
+
+
+def test_accounts_from_before_emails_were_verified_keep_working(tmp_path, clock):
+    path = tmp_path / "users.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE users (email TEXT PRIMARY KEY, name TEXT NOT NULL, password TEXT "
+            "NOT NULL, disabled INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, "
+            "last_sign_in REAL)"
+        )
+        db.execute(
+            "INSERT INTO users VALUES (?, 'Pat', ?, 0, 1, NULL)",
+            ("pat@example.com", users.hash_password(PASSWORD)),
+        )
+    store = UserStore(path, owner=OWNER, now=clock)
+    assert store.sign_in("pat@example.com", PASSWORD)
+    assert store.verified("pat@example.com") is False
+    UserStore(path, owner=OWNER, now=clock)  # opening it again changes nothing
