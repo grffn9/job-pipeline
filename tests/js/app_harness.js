@@ -74,7 +74,8 @@
 // {approve}/{packetRevise: notes} press Approve / send a packet revision,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
-// `sheets` the review's drawn Word pages, each as its texts joined with "|".
+// `sheets` the review's drawn Word pages, each as its texts joined with "|", and `pageImages`
+// the images drawn on them ({src, alt, width, height}).
 // setup `call: [name, ...args]` calls that function of the page's once it has settled, and
 // the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 // Interview Prep: {openTab: name} presses that tab's button ("interviews"), {interviewStage: job
@@ -942,6 +943,9 @@ async function main() {
       sheets: [...node("review-preview").walk()]
         .filter((n) => n.className.split(" ").includes("doc-sheet"))
         .map((sheet) => [...sheet.walk()].filter((k) => k.textContent && k.tag !== "#text").map((k) => k.textContent).join("|")),
+      pageImages: [...node("review-preview").walk()]
+        .filter((n) => n.tag === "img")
+        .map((n) => ({ src: n.attrs.src, alt: n.attrs.alt, width: n.style.width, height: n.style.height })),
       frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)

@@ -1705,6 +1705,8 @@ REVIEW_ZIP = "packet.zip"
 REVIEW_PDF_ZIP = "packet-with-pdfs.zip"  # its pieces and each .docx's PDF
 # + job id + "/" + RENDER + piece: render that .docx's PDF (cached); + "/" + piece + ".pdf": it
 RENDER = "pdf/"
+# + job id + "/" + IMAGE + piece + "/" + name: an image of that .docx, for its drawn page
+IMAGE = "image/"
 NO_PDF = "This server can't make PDFs, so the review shows each document's text"
 PDF_FAILED = "Couldn't make the PDF"
 MAX_REQUEST = 2000  # characters of what the person asks a revision to change
@@ -3614,14 +3616,19 @@ class Handler(BaseHTTPRequestHandler):
         PDF name, whether this server makes PDFs, the checks notes.md lists, its files);
         REVIEW_PATH<job id>/REVIEW_ZIP: the pieces as one zip, to submit (REVIEW_PDF_ZIP: with
         each .docx's PDF too); REVIEW_PATH<job id>/RENDER<piece>: render that piece's PDF;
-        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download."""
+        REVIEW_PATH<job id>/<piece>.pdf: the PDF itself, to show in a frame or download;
+        REVIEW_PATH<job id>/IMAGE<piece>/<name>: an image in that piece (_review_image)."""
         job_id, _, what = rest.partition("/")
         piece_pdf = what.removeprefix(RENDER) if what.startswith(RENDER) else ""
         piece_pdf = piece_pdf or (what.removesuffix(".pdf") if what.endswith(".pdf") else "")
         known = what in ("", REVIEW_ZIP, REVIEW_PDF_ZIP) or piece_pdf in PIECE_LABELS
+        known = known or what.startswith(IMAGE)
         if not job_id.isdigit() or not _is_id(int(job_id)) or not known:
             raise _Refused(HTTPStatus.NOT_FOUND, "no such job")
         row, folder = self._packet(int(job_id))
+        if what.startswith(IMAGE):
+            self._review_image(folder, what.removeprefix(IMAGE))
+            return
         renamed = self._rename_documents(row) if what == "" else ""
         previews = self._ws().previews
         can_pdf = previews is not None and previews.available()
@@ -3674,6 +3681,20 @@ class Handler(BaseHTTPRequestHandler):
                 "files": packet_files(folder),
             }
         )
+
+    def _review_image(self, folder: Path, rest: str) -> None:
+        """Send <piece>/<name>: the image of that name in the word/media/ of one of folder's
+        documents (docx_page.image). The document is untrusted: the name is looked up only
+        inside it, and the type sent is the image's own, never one that could run."""
+        piece, _, name = rest.partition("/")
+        file = apply.piece_file(folder, piece) if piece in PIECE_LABELS else ""
+        if not file.endswith(".docx") or file not in packet_files(folder):
+            raise _Refused(HTTPStatus.NOT_FOUND, "this packet has no such document")
+        try:
+            data, kind = docx_page.image(folder / file, unquote(name))
+        except ValueError as e:
+            raise _Refused(HTTPStatus.NOT_FOUND, str(e)) from None
+        self._send(data, kind)
 
     def _need_approved(self, folder: Path) -> None:
         """Refuse (403) a packet's archive until the person has approved the packet as it is

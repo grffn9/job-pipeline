@@ -1476,6 +1476,7 @@ dialog::backdrop {
 }
 
 .doc-sheet {
+  position: relative; /* its header and footer sit in its margins */
   box-sizing: border-box;
   margin: 0 0 16px;
   background: #fff;
@@ -1493,8 +1494,16 @@ dialog::backdrop {
   position: relative; /* the tabs measure from the left margin */
 }
 
+.doc-margin {
+  position: absolute;
+}
+
 .doc-p {
   margin: 0;
+}
+
+.doc-image {
+  display: inline-block;
 }
 
 .doc-clip {

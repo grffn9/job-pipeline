@@ -731,6 +731,36 @@ def test_the_review_draws_a_word_document_as_its_page():
     assert any("Word may break a line" in s for s in shown["text"])
 
 
+def test_every_sheet_has_the_documents_header_and_footer():
+    views = page_views(breaks=(1,))
+    layout = views["/api/review/12"]["pieces"][0]["page"]
+    [name] = word_page("Jane Doe, page header")["blocks"]
+    [foot] = word_page("Page footer")["blocks"]
+    layout["header"] = {"blocks": [name], "distance": 36}
+    layout["footer"] = {"blocks": [foot], "distance": 36}
+    shown = run_page(views, actions=[{"click": "review", "id": 12}])
+    assert shown["sheets"] == [
+        "•|Jane Doe, page header|2026|•|Jane Doe|2026|•|Page footer|2026",
+        "•|Jane Doe, page header|2026|•|Built agents at Acme.|2026|•|Page footer|2026",
+    ]
+
+
+def test_an_image_is_drawn_at_its_size_from_the_reviews_own_route():
+    views = page_views()
+    [p, *_] = views["/api/review/12"]["pieces"][0]["page"]["blocks"]
+    alt = '<img src=x onerror="alert(1)">'
+    p["runs"] += [
+        {"image": "my photo.png", "width": 72, "height": 36.5, "alt": alt},
+        {"image": None, "width": 10, "height": 10, "alt": "a type the page can't show"},
+    ]
+    shown = run_page(views, actions=[{"click": "review", "id": 12}])
+    assert shown["pageImages"] == [
+        {"src": "/api/review/12/image/resume/my%20photo.png", "alt": alt,
+         "width": "72pt", "height": "36.5pt"}
+    ]  # fmt: skip
+    assert shown["markup"] == []  # the document's words are never parsed as markup
+
+
 def test_a_page_break_starts_a_new_sheet():
     shown = run_page(page_views(breaks=(1,)), actions=[{"click": "review", "id": 12}])
     assert shown["sheets"] == ["•|Jane Doe|2026", "•|Built agents at Acme.|2026"]

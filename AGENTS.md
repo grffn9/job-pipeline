@@ -113,7 +113,9 @@ and builds per-job application packets (tailored resume and cover letter) for th
   the .docx's page layout and `drawPages` in `app.js` draws it as white Word-style pages
   (breaking pages between lines by Word's keep and widow rules, splitting a table's rows
   between their lines by the same rules unless they can't split and repeating its header rows,
-  never leaving those alone at a sheet's bottom, `planPages`), and
+  never leaving those alone at a sheet's bottom, `planPages`; its images come from
+  `/api/review/<id>/image/<piece>/<name>`, which `docx_page.image` reads from that document's
+  `word/media/` only, raster types only, size-capped), and
   the text is the last fallback; `Workspace.prerender` renders a finished apply or revise run's
   documents in a thread of its own, holding no run slot), queues `job-pipeline revise`
   runs and downloads them as one zip, with the PDFs only once every one is ready.
