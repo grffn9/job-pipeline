@@ -9,7 +9,13 @@ import pytest
 from job_pipeline import agent, ai_usage, apply, router
 from job_pipeline.agent import AgentSpec, RunResult
 from job_pipeline.agent_spend import BACKEND, AgentSpend, billed_account, caps_for
-from job_pipeline.llm import OPENROUTER_ANTHROPIC_URL, OWN_AGENT_VAR, OWN_CAP_VAR, OWN_KEY_VAR
+from job_pipeline.llm import (
+    OPENROUTER_ANTHROPIC_URL,
+    OWN_AGENT_VAR,
+    OWN_CAP_VAR,
+    OWN_CAPS_VAR,
+    OWN_KEY_VAR,
+)
 
 ANTHROPIC = {OWN_KEY_VAR: "1", "ANTHROPIC_API_KEY": "sk-ant-test-key", OWN_AGENT_VAR: "anthropic"}
 OPENROUTER = {
@@ -39,6 +45,11 @@ def test_the_agent_bills_the_account_its_own_key_runs_on(env, account):
 def test_the_caps_are_the_accounts_own_else_the_model_lists():
     assert caps_for("claude-api", ANTHROPIC | {OWN_CAP_VAR: "10"}) == (ai_usage.Limit("month", 10),)
     assert caps_for("claude-api", ANTHROPIC | {OWN_CAP_VAR: "none"}) == ()
+    own = {OWN_CAP_VAR: "10", OWN_CAPS_VAR: "anthropic=4,openrouter=none"}
+    assert caps_for("claude-api", ANTHROPIC | own) == (ai_usage.Limit("month", 4),)
+    assert caps_for("openrouter", OPENROUTER | own) == ()
+    own[OWN_CAPS_VAR] = "openrouter=4"
+    assert caps_for("claude-api", ANTHROPIC | own) == (ai_usage.Limit("month", 10),)
     listed = router.load_config().limits["claude-api"]
     assert listed and caps_for("claude-api", ANTHROPIC) == listed
 

@@ -3077,7 +3077,11 @@ def provider(id_, label, connected=False, oauth=False, packets=False, web=False)
             "web": web, "note": f"{label} models."}  # fmt: skip
 
 
-def ai_view(*connected, ai=None, agent=None):
+def cap(usd=None, own=False, default=20):
+    return {"monthly_usd": usd, "own": own, "default": default}
+
+
+def ai_view(*connected, ai=None, agent=None, caps=None):
     providers = [
         provider("anthropic", "Anthropic", packets=True, web=True),
         provider("openrouter", "OpenRouter", oauth=True, packets=True, web=True),
@@ -3085,11 +3089,12 @@ def ai_view(*connected, ai=None, agent=None):
     ]
     for p in providers:
         p["connected"] = p["id"] in connected
+        p["cap"] = (caps or {}).get(p["id"], cap(default=None if p["id"] == "openai" else 20))
     has = bool(connected)
     return {"available": True, "saved": has, "error": "", "providers": providers,
             "ai": has if ai is None else ai,
-            "agent": bool(set(connected) & {"anthropic", "openrouter"}) if agent is None else agent,
-            "cap": {"monthly_usd": None, "own": False, "default": 20}}  # fmt: skip
+            "agent": bool(set(connected) & {"anthropic", "openrouter"})
+            if agent is None else agent}  # fmt: skip
 
 
 def no_ai_views(ai_key=None):
@@ -3114,8 +3119,55 @@ def test_once_connected_the_ai_panel_moves_under_the_questions_and_can_disconnec
     shown = run_page(no_ai_views(ai_view("openai")) | {"/api/auth/me": {"user": {}, "ai": True}})
     assert shown["aiKey"]["className"] == "ai-key" and shown["aiKey"]["title"] == "Your AI"
     cards = {c["id"]: c["buttons"] for c in shown["aiKey"]["cards"]}
-    assert cards["openai"] == ["Disconnect", "Replace key"]
+    assert cards["openai"] == ["Disconnect", "Replace key", "Save cap"]
     assert any("Claude, Anthropic, OpenRouter or GitHub Copilot" in t for t in shown["text"])
+
+
+def test_each_connected_provider_has_a_cap_of_its_own():
+    set_ = {"openrouter": cap(7.5, own=True), "openai": cap(None, own=True, default=None)}
+    caps = run_page(no_ai_views(ai_view("anthropic", "openrouter", "openai", caps=set_)))["aiKey"][
+        "caps"
+    ]
+    assert caps["anthropic"]["amount"] == "20" and not caps["anthropic"]["none"]
+    assert "at $20 spent, this server's default" in caps["anthropic"]["status"]
+    assert (
+        caps["openrouter"]["amount"] == "7.5" and "at $7.50 spent" in caps["openrouter"]["status"]
+    )
+    assert caps["openai"]["none"] and caps["openai"]["status"].startswith("No cap:")
+    only = run_page(no_ai_views(ai_view("openai")))["aiKey"]["caps"]
+    assert list(only) == ["openai"]  # none for a provider that isn't connected
+    assert only["openai"]["status"].startswith("No cap is set on your OpenAI key")
+
+
+def test_a_plan_shows_no_cap():
+    view = ai_view("anthropic", caps={"anthropic": None})  # as the server says of a plan
+    assert run_page(no_ai_views(view))["aiKey"]["caps"] == {}
+
+
+@pytest.mark.parametrize(
+    ("amount", "sent", "said"),
+    [
+        ("12.5", 12.5, "Capped OpenRouter at $12.50 a month"),
+        (None, None, "Removed the cap on OpenRouter"),
+    ],
+)
+def test_a_cap_is_saved_for_its_provider_alone(amount, sent, said):
+    before = ai_view("anthropic", "openrouter")
+    after = ai_view("anthropic", "openrouter", caps={"openrouter": cap(sent, own=True)})
+    page = no_ai_views(before) | {"/api/ai-key/cap": after}
+    shown = run_page(page, actions=[{"aiCap": "openrouter", "amount": amount}])
+    (saved,) = [c["body"] for c in shown["calls"] if c["path"] == "/api/ai-key/cap"]
+    assert saved == {"monthly_usd": sent, "provider": "openrouter"}
+    assert shown["toast"] == said
+    assert shown["aiKey"]["caps"]["openrouter"]["none"] is (amount is None)
+
+
+@pytest.mark.parametrize("amount", ["", "0", "-3", "lots"])
+def test_a_cap_that_isnt_an_amount_is_not_sent(amount):
+    page = no_ai_views(ai_view("anthropic"))
+    shown = run_page(page, actions=[{"aiCap": "anthropic", "amount": amount}])
+    assert not [c for c in shown["calls"] if c["path"] == "/api/ai-key/cap"]
+    assert "Type a monthly amount in US dollars for Anthropic" in shown["aiKey"]["error"]
 
 
 PORTAL = "https://portal.example/profile"

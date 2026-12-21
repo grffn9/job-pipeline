@@ -578,6 +578,15 @@ async function main() {
       [...card.walk()].find((n) => n.tag === "input").value = action.text;
       [...card.walk()].find((n) => n.tag === "form").fire("submit");
       for (let i = 0; i < 10; i++) await tick();
+    } else if (action.aiCap) {
+      // the cap form on a provider's card: type an amount or (amount: null) tick No cap, and save
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiCap);
+      const form = [...card.walk()].find((n) => n.tag === "form" && n.className.includes("ai-cap-form"));
+      const [amount, none] = [...form.walk()].filter((n) => n.tag === "input");
+      if (action.amount === null) none.checked = true;
+      else amount.value = action.amount;
+      form.fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.aiButton) {
       // a button on a provider's card: its sign-in, or Disconnect
       const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiButton);
@@ -961,6 +970,17 @@ async function main() {
             id: n.dataset.provider,
             buttons: [...n.walk()].filter((k) => k.tag === "button").map((k) => k.textContent),
           })),
+        // each capped provider's amount box and status line
+        caps: Object.fromEntries(
+          [...node("ai-providers").walk()]
+            .filter((n) => n.tag === "form" && n.className.includes("ai-cap-form"))
+            .map((form) => {
+              const all = [...form.walk()];
+              const [amount, none] = all.filter((n) => n.tag === "input");
+              const status = all.find((n) => n.className.includes("ai-cap-status")).textContent;
+              return [form.parent.dataset.provider, { amount: amount.value, none: none.checked, status }];
+            }),
+        ),
       },
       called: call ? context[call[0]](...call.slice(1)) : null,
       markup,

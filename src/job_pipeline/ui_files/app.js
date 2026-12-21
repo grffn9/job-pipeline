@@ -3369,7 +3369,6 @@ function showAiKey(view) {
   const error = $("#ai-key-error");
   error.textContent = view.error || "";
   error.hidden = !view.error;
-  showAiCap(view);
 }
 
 // What a provider opens here, in a line.
@@ -3435,6 +3434,7 @@ function providerCard(p) {
     action,
     action && keyForm && !p.connected ? el("p", { class: "muted small ai-or", text: "or paste a key" }) : null,
     keyForm,
+    p.connected && p.cap ? capForm(p) : null,
   );
 }
 
@@ -3718,56 +3718,67 @@ async function finishSignIn() {
   return true;
 }
 
-// The monthly cap on the account's own key: its own amount, none, or the server's default.
 function dollars(usd) {
   return `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 }
 
-function showAiCap(view) {
-  const cap = view.cap || {};
-  $("#ai-cap-form").hidden = !view.saved;
-  $("#ai-cap-error").hidden = true;
-  const none = Boolean(cap.own) && cap.monthly_usd === null;
+// The monthly cap on a connected provider's key, on its card: the account's own amount, none, or
+// the server's default for it.
+function capForm(p) {
+  const { own, monthly_usd: usd, default: listed } = p.cap;
+  const none = own && usd === null;
+  const what = `Apply, AI-checked scans and setup drafts on your ${p.label} key`;
   let status;
-  if (none) {
-    status = "No cap: Apply, AI-checked scans and setup drafts on your AI stop only at each provider's own limits.";
-  } else if (cap.own) {
-    status = `Apply, AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.monthly_usd)} spent with a provider.`;
-  } else if (cap.default != null) {
-    status = `Apply, AI-checked scans and setup drafts on your AI pause for the month at ${dollars(cap.default)} spent with a provider, this server's default. Set your own cap or choose no cap.`;
-  } else {
-    status = "This server sets no cap on your AI. Set one to pause Apply, scans and drafts at an amount each month.";
-  }
-  $("#ai-cap-status").textContent = status;
-  $("#ai-cap-none").checked = none;
-  $("#ai-cap-input").disabled = none;
-  const amount = cap.own ? cap.monthly_usd : cap.default;
-  $("#ai-cap-input").value = amount == null ? "" : String(amount);
+  if (none) status = `No cap: ${what} stop only at ${p.label}'s own limits.`;
+  else if (own) status = `${what} pause for the month at ${dollars(usd)} spent.`;
+  else if (listed != null) status = `${what} pause for the month at ${dollars(listed)} spent, this server's default.`;
+  else status = `No cap is set on your ${p.label} key. Set one to pause Apply, scans and drafts at an amount each month.`;
+  const amount = own ? usd : listed;
+  const input = el("input", {
+    type: "number",
+    class: "ai-cap-input",
+    min: "0.01",
+    max: "100000",
+    step: "0.01",
+    inputmode: "decimal",
+    disabled: none,
+    "aria-label": `Monthly cap on ${p.label} in US dollars`,
+  });
+  input.value = amount == null ? "" : String(amount);
+  const box = el("input", {
+    type: "checkbox",
+    class: "ai-cap-box",
+    checked: none,
+    "aria-label": `No cap on ${p.label}`,
+    onchange: () => (input.disabled = box.checked),
+  });
+  return el(
+    "form",
+    {
+      class: "ai-key-form ai-cap-form",
+      novalidate: true,
+      onsubmit: (e) => {
+        e.preventDefault();
+        saveAiCap(p, box.checked ? null : input.value);
+      },
+    },
+    el("span", { class: "ai-key-label", text: "Monthly spending cap" }),
+    el("p", { class: "muted small ai-cap-status", text: status }),
+    el("span", {}, "$ ", input),
+    el("label", { class: "ai-cap-none" }, box, " No cap"),
+    el("button", { type: "submit", text: "Save cap" }),
+  );
 }
 
-async function saveAiCap(e) {
-  e.preventDefault();
-  const error = $("#ai-cap-error");
-  error.hidden = true;
-  let monthly = null;
-  if (!$("#ai-cap-none").checked) {
-    monthly = Number($("#ai-cap-input").value);
-    if (!$("#ai-cap-input").value.trim() || !(monthly > 0)) {
-      error.textContent = "Type a monthly amount in US dollars, or tick No cap";
-      error.hidden = false;
-      return;
-    }
+// typed: the amount in the box, or null for no cap.
+async function saveAiCap(p, typed) {
+  const monthly = typed === null ? null : Number(typed);
+  if (monthly !== null && !(monthly > 0)) {
+    aiError(`Type a monthly amount in US dollars for ${p.label}, or tick No cap`);
+    return;
   }
-  $("#ai-cap-save").disabled = true;
-  try {
-    showAiKey(await api("/api/ai-key/cap", { monthly_usd: monthly }));
-    toast(monthly === null ? "Removed the cap on your AI" : `Capped your AI at ${dollars(monthly)} a month per provider`);
-  } catch (err) {
-    error.textContent = err.message;
-    error.hidden = false;
-  } finally {
-    $("#ai-cap-save").disabled = false;
-  }
+  const done = monthly === null ? `Removed the cap on ${p.label}` : `Capped ${p.label} at ${dollars(monthly)} a month`;
+  await aiKeyChanged(() => api("/api/ai-key/cap", { monthly_usd: monthly, provider: p.id }), done, p.label);
 }
 
 // Each job a run is working on now, and what for it: "running" (with the run's step) or
@@ -4803,10 +4814,6 @@ function wire() {
   $("#apply-form").addEventListener("submit", startApply);
   $("#apply-cancel").addEventListener("click", () => closeDialog($("#apply-dialog")));
   $("#apply-dialog").addEventListener("close", () => (state.applying = null));
-  $("#ai-cap-form").addEventListener("submit", saveAiCap);
-  $("#ai-cap-none").addEventListener("change", () => {
-    $("#ai-cap-input").disabled = $("#ai-cap-none").checked;
-  });
   $("#apply-selected").addEventListener("click", () => applyTo(buildableSelected()));
   $("#remove-selected").addEventListener("click", () => removeSelected());
   $("#removed-jobs").addEventListener("click", () => openRemoved());

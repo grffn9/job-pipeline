@@ -4137,7 +4137,7 @@ def accounts_site(tmp_path):
             ai=ai,
             credential=(cred := accounts.Credential(root, SECRET)),
             own_ai=lambda cred=cred, email=email: f"{email}'s own" if cred.saved() else None,
-            own_cap_default=20,
+            own_cap_defaults={"anthropic": 20, "openrouter": 20},
         )
         set_up_profile(SimpleNamespace(onboarding=root / "onboarding"))  # Jobs and Runs open
     titles, commute, suggest = FakeTitles(), FakeCommute(), FakeSuggest()
@@ -4279,9 +4279,9 @@ def test_an_account_saves_its_own_ai_key_and_the_page_never_gets_it_back(account
     b = "b@example.com"
     no_cap_set = {"monthly_usd": None, "own": False, "default": 20}
     view = as_user(accounts_site, b, "GET", "/api/ai-key")[2]
-    assert {k: view[k] for k in ("available", "saved", "error", "cap", "ai", "agent")} == {
-        "available": True, "saved": False, "error": "", "cap": no_cap_set, "ai": False,
-        "agent": False}  # fmt: skip
+    assert {k: view[k] for k in ("available", "saved", "error", "ai", "agent")} == {
+        "available": True, "saved": False, "error": "", "ai": False, "agent": False}  # fmt: skip
+    assert caps_shown(view)["anthropic"] == no_cap_set
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key", {"key": API_KEY})
     assert status == 200 and {k: data[k] for k in ("saved", "error", "checked", "agent")} == {
         "saved": True, "error": "", "checked": True, "agent": True}  # fmt: skip
@@ -4335,16 +4335,52 @@ def test_a_key_that_cant_be_checked_is_saved_and_the_page_is_told(accounts_site,
     assert accounts_site.spaces[b].credential.key() == API_KEY
 
 
-def test_an_account_sets_a_monthly_cap_on_its_own_key(accounts_site):
+def caps_shown(view: dict) -> dict:
+    return {p["id"]: p["cap"] for p in view["providers"]}
+
+
+def test_an_account_sets_a_monthly_cap_on_one_provider(accounts_site):
+    a, b = "a@example.com", "b@example.com"
+    default = {"monthly_usd": None, "own": False, "default": 20}
+    shown = caps_shown(as_user(accounts_site, b, "GET", "/api/ai-key")[2])
+    assert shown["anthropic"] == shown["openrouter"] == default
+    assert shown["openai"] == default | {"default": None}  # the model list doesn't cap it
+    assert shown["claude"] is None and shown["copilot"] is None  # plans: no per-call price
+    body = {"monthly_usd": 7.5, "provider": "openrouter"}
+    status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", body)
+    assert status == 200
+    assert caps_shown(data)["openrouter"] == {"monthly_usd": 7.5, "own": True, "default": 20}
+    assert caps_shown(data)["anthropic"] == default
+    body = {"monthly_usd": None, "provider": "anthropic"}
+    data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", body)[2]
+    assert caps_shown(data)["anthropic"] == default | {"own": True}  # no cap
+    assert accounts_site.spaces[b].credential.caps() == {"anthropic": math.inf, "openrouter": 7.5}
+    assert accounts_site.spaces[a].credential.caps() == {}  # its own
+    assert caps_shown(as_user(accounts_site, a, "GET", "/api/ai-key")[2])["openrouter"] == default
+
+
+@pytest.mark.parametrize("provider", ["claude", "nobody", 5, ""])
+def test_a_cap_on_a_provider_that_takes_none_is_refused(accounts_site, provider):
+    body = {"monthly_usd": 5, "provider": provider}
+    status, _, data = as_user(accounts_site, "b@example.com", "POST", "/api/ai-key/cap", body)
+    assert status == 400 and data["error"]
+    assert not accounts_site.spaces["b@example.com"].credential.cap_path.exists()
+
+
+def test_an_account_sets_a_monthly_cap_on_every_provider(accounts_site):
     b = "b@example.com"
     cred = accounts_site.spaces[b].credential
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", {"monthly_usd": 7.5})
-    assert status == 200 and data["cap"] == {"monthly_usd": 7.5, "own": True, "default": 20}
+    capped = {"monthly_usd": 7.5, "own": True, "default": 20}
+    assert status == 200 and caps_shown(data)["anthropic"] == capped
+    assert caps_shown(data)["openrouter"] == capped
     assert cred.cap() == 7.5 and cred.cap_path.parent == cred.path.parent
     status, _, data = as_user(accounts_site, b, "POST", "/api/ai-key/cap", {"monthly_usd": None})
-    assert status == 200 and data["cap"] == {"monthly_usd": None, "own": True, "default": 20}
+    uncapped = {"monthly_usd": None, "own": True, "default": 20}
+    assert status == 200 and caps_shown(data)["anthropic"] == uncapped
     assert cred.cap() == math.inf  # no cap
-    assert as_user(accounts_site, b, "GET", "/api/ai-key")[2]["cap"]["own"] is True
+    shown = caps_shown(as_user(accounts_site, b, "GET", "/api/ai-key")[2])
+    assert shown["anthropic"]["own"] is True
     assert accounts_site.spaces["a@example.com"].credential.cap() is None  # its own
 
 
@@ -5548,7 +5584,8 @@ def test_an_accounts_runs_and_drafts_on_its_own_key_keep_its_own_cap(served, mon
     app, launched = own_key_server(served, monkeypatch)
     friend = app.workspace_for(FRIEND)
     friend.credential.save(API_KEY)
-    assert friend.own_cap_default == 20  # the model list's, shown until it sets its own
+    # the model list's, shown until it sets its own
+    assert friend.own_cap_defaults == {"anthropic": 20, "openrouter": 20}
     assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 20),)
     friend.credential.set_cap(4)
     assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 4),)
@@ -5560,6 +5597,11 @@ def test_an_accounts_runs_and_drafts_on_its_own_key_keep_its_own_cap(served, mon
     friend.runs.submit([1], ["apply", "1", *friend.apply_args])
     assert friend.runs.wait_idle(10)
     assert launched[-1][1][llm.OWN_CAP_VAR] == "none"
+    friend.credential.set_cap(6, "anthropic")
+    assert friend.own_ai().limits["claude-api"] == (ai_usage.Limit("month", 6),)
+    friend.scan_run.start(["Fidelity"])
+    assert friend.scan_run.wait_idle(10)
+    assert launched[-1][1][llm.OWN_CAPS_VAR] == "anthropic=6"
 
 
 def test_ui_refuses_to_start_with_a_bad_secret(served, monkeypatch, capsys):
@@ -5855,7 +5897,7 @@ def ai_seams(monkeypatch) -> tuple[list, list]:
     calls, loaded = [], []
     monkeypatch.setattr(cli.router, "backend_for", lambda *a, **kw: Classifier("server", calls))
 
-    def load(path=None, ledger=None, own=None, own_cap=None, own_logins=None):
+    def load(path=None, ledger=None, own=None, own_cap=None, own_caps=None, own_logins=None):
         loaded.append((ledger, own))
         return Classifier("own", calls)
 
