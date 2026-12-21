@@ -362,10 +362,10 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
   Playwright MCP server (`@playwright/mcp`, pinned to `agent_fill.PLAYWRIGHT_MCP_VERSION`: an
   installed `playwright-mcp` runs as is, else `npx` fetches that release).
 - **Tool restriction**: Built-in tools are disabled (`--tools ""`). Only safe Playwright browser
-  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill`,
+  tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`,
   `browser_file_upload`, etc.) are allowed.
-- **Execution denied**: `browser_evaluate` and run-code tools (`Bash`, `PowerShell`, `REPL`) are
-  explicitly denied.
+- **Execution denied**: `browser_evaluate`, `browser_run_code_unsafe`, `Bash`, `PowerShell` and
+  `REPL` are explicitly denied.
 - **`dontAsk` permission mode**: Any off-allowlist tool call is denied immediately.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.
 - **No EEO or demographic answers**: Voluntary self-identification, demographic, diversity, or
