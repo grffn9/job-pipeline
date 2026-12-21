@@ -1,4 +1,6 @@
-"""Run a tool-enabled LLM CLI (Claude Code or Copilot) as a locked-down agent inside one folder."""
+"""Run a tool-enabled LLM CLI (Claude Code or Copilot) as a locked-down agent inside one folder.
+
+The third agent, on the server owner's own plans, starts no CLI here: see plans_agent.py."""
 
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ from .llm import (
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
-AGENT_BACKENDS = ("claude", "copilot")
+AGENT_BACKENDS = ("claude", "copilot", "plans")  # plans: only on an account's own (plans_agent)
 # Shell command prefixes the agent may run without asking: its document scripts (only as the
 # run note spells them, `uv run --no-project --with <pkg> python <script>`) and moving files
 # around. No PowerShell or LibreOffice: job-pipeline renders the PDF for the one-page check
@@ -53,7 +55,7 @@ WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
 
 @dataclass(frozen=True)
 class AgentSpec:
-    name: str  # claude | copilot
+    name: str  # claude | copilot | plans
     model: str | None = None
 
 
@@ -65,7 +67,7 @@ def parse(spec: str, model: str | None = None) -> AgentSpec:
     """
     name, _, m = spec.strip().partition(":")
     if name not in AGENT_BACKENDS or "," in spec:
-        raise LLMError(f"apply runs claude or copilot, not '{spec}'")
+        raise LLMError(f"apply runs claude or copilot, or plans on your own plans, not '{spec}'")
     model = m or model
     check_model(model)  # a flag or shell syntax here would loosen the lockdown
     return AgentSpec(name, model)
@@ -110,6 +112,8 @@ def headless_argv(
     support is experimental: its flags are less proven than Claude's.
     """
     check_own_key(spec)
+    if spec.name == "plans":
+        raise LLMError("your plans' agent isn't a CLI this server starts")  # plans_agent.run
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-s", "--no-ask-user", *_copilot_allow(), *_model(spec)]
@@ -138,6 +142,8 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     """
     _check_line(line)
     check_own_key(spec)
+    if spec.name == "plans":
+        raise LLMError("--interactive runs claude or copilot, not your plans")
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-i", line, *_copilot_allow(), *_model(spec)]
@@ -361,7 +367,8 @@ def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
 
 def own_agent(environ: Mapping[str, str] | None = None) -> str:
     """What a run on an account's own AI signs its agent in with (llm.OWN_AGENT_VAR): claude
-    (its plan), anthropic, openrouter or copilot; "" when it doesn't say."""
+    (its plan), plans (the server owner's own), anthropic, openrouter or copilot; "" when it
+    doesn't say."""
     env = os.environ if environ is None else environ
     return (env.get(OWN_AGENT_VAR) or "").strip()
 
@@ -372,8 +379,15 @@ def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> 
     never with the server's sign-ins."""
     env = os.environ if environ is None else environ
     if own_keys(env) is None:
+        if spec.name == "plans":
+            raise LLMError("plans builds packets only for an account whose profile has Your plans")
         return
     signed_in = own_agent(env)
+    if (signed_in == "plans") != (spec.name == "plans"):
+        builds = "Your plans" if signed_in == "plans" else "another provider"
+        raise LLMError(f"your own AI builds packets with {builds}, not {spec.name}")
+    if signed_in == "plans":
+        return
     if signed_in == "copilot":
         if spec.name != "copilot" or not (env.get("COPILOT_GITHUB_TOKEN") or "").strip():
             raise LLMError(f"your own AI builds packets with GitHub Copilot, not {spec.name}")

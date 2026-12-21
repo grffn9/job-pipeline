@@ -9,7 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import accounts, agent, ai_adapters, cli, link_check, llm, model_backends, pages
+from job_pipeline import (
+    accounts,
+    agent,
+    ai_adapters,
+    cli,
+    link_check,
+    llm,
+    model_backends,
+    pages,
+    plans_agent,
+)
 from job_pipeline.auth import users
 
 
@@ -72,6 +82,13 @@ def no_sandbox_probe(monkeypatch):
     """Don't run bubblewrap before a faked agent run on Linux: tests fake the programs on PATH,
     so there is none to run. test_agent.py's `linux` fixture turns the probe back on."""
     monkeypatch.setattr(agent, "LINUX", False)
+
+
+@pytest.fixture
+def plans_here(no_sandbox_probe, monkeypatch):
+    """A server that can run the packet agent on the owner's plans; elsewhere none can, with
+    LINUX off above. Nothing is sandboxed: tests fake what would run."""
+    monkeypatch.setattr(plans_agent, "unavailable", lambda environ=None: "")
 
 
 @pytest.fixture(autouse=True)

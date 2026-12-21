@@ -639,6 +639,10 @@ def ai_provider(
         unavailable = cred.claude.unavailable()
     elif provider.signin == "terminal":
         unavailable = "This server can't sign in to Claude"
+    no_agent = accounts.no_agent(provider.id) if provider.agent else ""
+    note = provider.note
+    if no_agent:
+        note += f" This server can't build packets with it: {no_agent}."
     return {
         "id": provider.id,
         "label": provider.label,
@@ -648,9 +652,9 @@ def ai_provider(
         "unavailable": unavailable,
         "key_url": provider.key_url,
         "placeholder": provider.placeholder,
-        "packets": provider.agent,  # signs in the agent that builds packets
+        "packets": provider.agent and not no_agent,  # signs in the agent that builds packets
         "web": provider.web,  # searches the web: company suggestions and site scans
-        "note": provider.note,
+        "note": note,
         "cap": cap,
     }
 
@@ -1992,9 +1996,16 @@ class Workspace:
 
     def may_run_agent(self) -> bool:
         """Whether it may build packets, which runs an agent: on its own AI only when that signs
-        one in (a Claude plan, Anthropic, OpenRouter or a Copilot plan), else on the server's."""
+        one in here (accounts.AGENT_ORDER), else on the server's."""
         if self.own_key():
             return self.credential.can_run_agent()
+        return self.ai
+
+    def may_read_in_browser(self) -> bool:
+        """Whether its AI signs in the browser agent, which is Claude Code whatever builds its
+        packets."""
+        if self.own_key():
+            return self.credential.agent_provider(accounts.BROWSER_AGENTS) is not None
         return self.ai
 
     def sync_profile(self, view: dict, *, force: bool = False, dry_run: bool = False) -> dict:
@@ -3988,7 +3999,7 @@ class Handler(BaseHTTPRequestHandler):
         if fields is None and ws.browser_forms is not None:
             fields = ws.browser_forms.fields(job_id)
             source = "browser" if fields is not None else ""
-        browser = source != "board" and ws.browser_forms is not None and ws.may_run_agent()
+        browser = source != "board" and ws.browser_forms is not None and ws.may_read_in_browser()
         check = form_check(fields, pieces, row.get("ai_rule"))
         if fields is None:
             if browser:
@@ -4015,7 +4026,17 @@ class Handler(BaseHTTPRequestHandler):
         ws = self._ws()
         if ws.browser_forms is None:
             raise _Refused(HTTPStatus.CONFLICT, "This server can't read forms in a browser")
-        self._need_agent("Reading the form in a browser")
+        what = "Reading the form in a browser"
+        if not ws.own_key() or ws.may_read_in_browser():
+            self._need_ai(what)
+        else:
+            profile = ws.credential.profile()
+            if profile and profile["error"]:  # what it needs may be connected there
+                raise AIUnreachable(profile["error"])
+            raise _Refused(
+                HTTPStatus.FORBIDDEN,
+                f"{what} needs Claude, Anthropic or OpenRouter: connect one in " + self._ai_place(),
+            )
         self._packet(job_id)
         out = ws.browser_forms.path(job_id)
         args = ["read-form", str(job_id), "--out", str(out), "--headless", *ws.browser_forms.args]

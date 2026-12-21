@@ -45,6 +45,7 @@ from . import (
     forms,
     onboarding,
     pages,
+    plans_agent,
     posting,
     prompts,
 )
@@ -970,6 +971,8 @@ class Runner:
     def headless(
         self, spec: AgentSpec, prompt: str, cwd: Path, log_dir: Path, timeout: float | None
     ) -> RunResult:
+        if spec.name == plans_agent.NAME:  # no CLI here, and no price: their owner's plans
+            return plans_agent.run(prompt, cwd, log_dir, timeout)
         argv = agent.headless_argv(spec, packet=cwd, private=self.private)
         env = agent.child_env(backend=spec.name)
         res = agent.run_headless(argv, prompt, cwd, log_dir, timeout, env)
@@ -2272,6 +2275,8 @@ class _Job:
                 raise _Failed(f"the {_KINDS[kind]} run timed out after {minutes} min {logs}")
             if res.returncode != 0:
                 last = _last_line(res.err) or _last_line(res.out)
+                if self.opts.agent.name == plans_agent.NAME:
+                    raise _Failed(f"{last} {logs}")
                 if SIGNED_OUT.search(f"{res.err}\n{res.out}"):
                     raise _Failed(
                         f"the {self.opts.agent.name} agent isn't signed in ({last}). Sign it in "
