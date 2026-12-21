@@ -78,6 +78,27 @@ def test_mcp_config_includes_browser_and_user_data_dir(tmp_path):
 # ---------------------------------------------------------------- agent_fill_argv
 
 
+def test_mcp_config_attaches_to_a_browser_that_is_already_open(tmp_path):
+    cfg = agent_fill.mcp_config(
+        browser_channel="chrome",
+        user_data_dir=tmp_path,
+        environ={"JOB_PIPELINE_BROWSER_SANDBOX": "on"},
+        which=lambda name: "/bin/playwright-mcp",
+        endpoint="ws://127.0.0.1:9/x",
+    )
+    server = cfg["mcpServers"]["playwright"]
+    assert server["args"] == ["--cdp-endpoint", "ws://127.0.0.1:9/x"]
+
+
+def test_fill_form_prompt_keeps_to_a_new_tab_in_a_shared_browser(tmp_path):
+    person = Applicant("Ada", "Lovelace", "ada@example.com")
+    url, resume = "https://jobs.example.com/apply", tmp_path / "r.docx"
+    prompt = agent_fill.fill_form_prompt(url, person, resume, shared=True)
+    assert 'call browser_tabs with action "new"' in prompt
+    assert "Never navigate, fill, select or close another tab" in prompt
+    assert "browser_tabs" not in agent_fill.fill_form_prompt(url, person, resume)
+
+
 def test_agent_fill_argv_requires_claude(on_path, tmp_path):
     cfg_file = tmp_path / "mcp.json"
     cfg_file.write_text("{}", encoding="utf-8")

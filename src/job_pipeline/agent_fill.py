@@ -105,10 +105,15 @@ def mcp_config(
     visible: bool = True,
     environ: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] | None = None,
+    endpoint: str | None = None,
 ) -> dict[str, Any]:
     """MCP configuration dict defining the Playwright MCP server (mcp_server), with
-    BROWSER_SANDBOX_VAR's choice of Chromium's sandbox."""
+    BROWSER_SANDBOX_VAR's choice of Chromium's sandbox. With endpoint it attaches to the
+    browser already open there (fill.Shared) and starts none, so no other option applies."""
     command, args = mcp_server(which)
+    if endpoint:
+        args += ["--cdp-endpoint", endpoint]
+        return {"mcpServers": {"playwright": {"command": command, "args": args}}}
     if not visible:
         args.append("--headless")
     if browser_channel:
@@ -175,6 +180,15 @@ def _resumed_note(blocker: str | None) -> str:
     )
 
 
+# A run in a browser whose other tabs hold the forms filled before this one (fill.Shared).
+_SHARED_NOTE = """
+This browser has other tabs open, holding the applicant's other application forms. Before
+anything else, open a new tab for this form: call browser_tabs with action "new" and the Apply
+URL below as its url. Work only in that tab. Never navigate, fill, select or close another tab,
+and leave yours open when you finish.
+"""
+
+
 def read_form_prompt(url: str, resumed: str | None = None) -> str:
     """Prompt for the browser agent to navigate to the application form and read its fields;
     resumed is the blocker the person cleared since the last run, if any."""
@@ -212,9 +226,11 @@ def fill_form_prompt(
     letter: Path | None = None,
     answers: str = "",
     resumed: str | None = None,
+    shared: bool = False,
 ) -> str:
     """Prompt for browser agent to fill application form from profile and packet; resumed is
-    the blocker the person cleared since the last run, if any."""
+    the blocker the person cleared since the last run, if any; shared says the browser also
+    holds the applicant's other forms, which the agent must leave alone."""
     auth_str = (
         "Yes" if person.authorized is True else "No" if person.authorized is False else "Not stated"
     )
@@ -235,7 +251,7 @@ def fill_form_prompt(
     )
 
     return f"""You are a browser agent filling an application form for an applicant.
-{_resumed_note(resumed)}
+{_resumed_note(resumed)}{_SHARED_NOTE if shared else ""}
 Apply URL: {url}
 
 ### Applicant Profile:
@@ -386,16 +402,28 @@ def run_agent_fill(
     user_data_dir: Path | str | None = None,
     timeout: float | None = 300,
     resumed: str | None = None,
+    endpoint: str | None = None,
 ) -> AgentFillResult:
     """Run the browser agent to fill the application form from profile and packet (resumed:
-    the blocker the person cleared since the last run)."""
+    the blocker the person cleared since the last run), in a new tab of the browser open at
+    endpoint (fill.Shared) when given, else in a browser of its own."""
     log_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = log_dir / "mcp_config.json"
-    cfg = mcp_config(browser_channel=browser_channel, user_data_dir=user_data_dir)
+    cfg = mcp_config(
+        browser_channel=browser_channel, user_data_dir=user_data_dir, endpoint=endpoint
+    )
     cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     argv = agent_fill_argv(spec, cfg_file)
-    prompt = fill_form_prompt(url, person, resume, letter=letter, answers=answers, resumed=resumed)
+    prompt = fill_form_prompt(
+        url,
+        person,
+        resume,
+        letter=letter,
+        answers=answers,
+        resumed=resumed,
+        shared=endpoint is not None,
+    )
     run_log_dir = log_dir / "agent_fill"
 
     res = agent.run_headless(

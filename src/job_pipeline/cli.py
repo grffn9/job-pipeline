@@ -1142,7 +1142,7 @@ def cmd_apply(args) -> int:
             except llm.LLMError as e:
                 _print(f"error: {e}")
                 return 2
-        elif getattr(args, "fill", False):
+        if getattr(args, "fill", False) or _several_agent_fills(args):
             try:
                 fill.check()
             except fill.FillError as e:
@@ -1176,18 +1176,22 @@ def cmd_apply(args) -> int:
 
 
 def _fill_problem(args) -> str:
-    """Why these apply arguments can't fill, or "": --fill fills every picked job's form in
-    tabs of one browser, --agent-fill one job's form."""
+    """Why these apply arguments can't fill, or ""."""
     if getattr(args, "fill", False) and getattr(args, "agent_fill", False):
         return "use --fill or --agent-fill, not both"
     flag = "--agent-fill" if getattr(args, "agent_fill", False) else "--fill"
-    if flag == "--agent-fill" and (args.top is not None or len(set(args.ids)) != 1):
-        return f"{flag} fills one job's form: give one job id, e.g. `apply 12 {flag}`"
     if args.open:
         return f"{flag} opens the job's form itself: use {flag} or --open, not both"
     if args.dry_run:
         return f"{flag} doesn't work with --dry-run: run --dry-run first, then {flag}"
     return ""
+
+
+def _several_agent_fills(args) -> bool:
+    """Whether --agent-fill was asked for several jobs (or --top), whose forms the agent fills in
+    tabs of one browser (_agent_fill_all), rather than one job's, in a browser of its own."""
+    several = args.top is not None or len(set(args.ids)) > 1
+    return bool(getattr(args, "agent_fill", False)) and several
 
 
 def _top(db: JobDB, args, prefs: Prefs) -> list[dict]:
@@ -1357,7 +1361,9 @@ def _run_plan(
     filled = 0  # the fill's exit code
     is_fill = person is not None and getattr(args, "fill", False)
     tabs: list[fill.Tab] = []  # --fill: every form, filled in one browser once all are built
-    unfilled = 0  # --fill: jobs skipped, failed or not fillable
+    several = person is not None and _several_agent_fills(args)
+    agent_jobs: list[tuple[dict, Path, dict | None]] = []  # several: filled once all are built
+    unfilled = 0  # --fill or several: jobs skipped, failed or not fillable
 
     def to_fill(row: dict, folder: Path, entry: dict | None) -> None:
         nonlocal unfilled
@@ -1383,6 +1389,9 @@ def _run_plan(
         if action == "fill" and is_fill:
             to_fill(row, applications / apply.packet_for(row), entry)
             continue
+        if action == "agent_fill" and several:
+            agent_jobs.append((row, applications / apply.packet_for(row), entry))
+            continue
         if action == "agent_fill" and person is not None:
             filled = _agent_fill(
                 db, row, applications / apply.packet_for(row), entry, person, setup["opts"].agent
@@ -1402,15 +1411,19 @@ def _run_plan(
             _open_packet(row, applications / out.packet)
         if out.status == "built" and is_fill:
             to_fill(row, applications / out.packet, entry)
+        elif out.status == "built" and several:
+            agent_jobs.append((row, applications / out.packet, entry))
         elif out.status == "built" and person is not None:  # --agent-fill
             filled = _agent_fill(
                 db, row, applications / out.packet, entry, person, setup["opts"].agent
             )
-        elif is_fill:
+        elif is_fill or several:
             unfilled += 1
     if tabs:
         filled = _fill(tabs)
-    if is_fill and unfilled and not filled:
+    if agent_jobs and person is not None:
+        filled = _agent_fill_all(db, agent_jobs, person, setup["opts"].agent)
+    if (is_fill or several) and unfilled and not filled:
         filled = 1
     opened = f", {counts['opened']} opened" if counts["opened"] else ""
     _print(
@@ -1469,22 +1482,58 @@ def _fill(tabs: list[fill.Tab]) -> int:
     return 1 if any(r.stopped for r in results) else 0
 
 
-def _agent_fill(
-    db: JobDB,
-    row: dict,
-    folder: Path,
-    entry: dict | None,
-    person: applicant.Applicant,
-    spec: agent.AgentSpec,
-) -> int:
-    """Fill the job's application form using a locked-down browser agent. A form the build
+@dataclass
+class _AgentForm:
+    """A job's form for the browser agent to fill, from its packet folder; handed counts the
+    blockers handed to the person so far, and resumed is the one they cleared last, for the
+    agent's prompt."""
+
+    row: dict
+    folder: Path
+    url: str
+    resume: Path
+    letter: Path | None
+    answers: str
+    handed: int = 0
+    resumed: str | None = None
+
+    @property
+    def label(self) -> str:
+        return _label(self.row)
+
+    def cleared(self, blocker: str, browser: fill.Shared | None = None) -> bool:
+        """The agent stopped on blocker: True once the person cleared it (in browser, else one
+        opened for it) and wants it run again."""
+        _print(f"  - {self.label}: stopped by {blocker}")
+        if blocker.startswith("timed out"):  # not something the person can clear
+            return False
+        if not _clear_blocker(self.row["id"], self.url, blocker, self.handed, browser):
+            return False
+        self.handed += 1
+        self.resumed = blocker
+        _print(f"  ↗ {self.label}: resuming the browser agent")
+        return True
+
+
+def _agent_browser() -> dict:
+    """The browser and profile the browser agent runs in (agent_fill's keyword arguments)."""
+    return {
+        "browser_channel": os.environ.get("JOB_PIPELINE_BROWSER") or None,
+        "user_data_dir": fill.profile_dir(ROOT),
+    }
+
+
+def _agent_form(
+    db: JobDB, row: dict, folder: Path, entry: dict | None, spec: agent.AgentSpec
+) -> _AgentForm | None:
+    """The job's form, ready for the agent to fill, or None (said why). A form the build
     couldn't read is read first, and a rule on applicants using AI found there stops the fill
     and is recorded on the job, so `list`, the ui and `export` show why."""
     label = _label(row)
     resume = folder / apply.piece_file(folder, "resume")
     if not resume.is_file():
         _print(f"  - {label}: {resume.name} isn't in its packet: --rebuild builds it")
-        return 1
+        return None
     letter = folder / apply.piece_file(folder, "letter")
     answers_file = folder / apply.ANSWERS
     answers = answers_file.read_text(encoding="utf-8") if answers_file.is_file() else ""
@@ -1492,48 +1541,26 @@ def _agent_fill(
     url = posting.apply_url(row, entry)
     if not url:
         _print(f"  - {label}: no apply URL found for this job")
-        return 1
+        return None
 
-    _print(f"  ↗ {label}: filling {url} with browser agent (Claude Code + Playwright MCP)")
-    if answers:
-        _print(f"    Essay drafts to paste in: {answers_file}")
-
-    browser_channel = os.environ.get("JOB_PIPELINE_BROWSER") or None
-    user_data = fill.profile_dir(ROOT)
-
-    handed = 0  # blockers handed to the person so far
-    resumed: str | None = None  # the blocker the person just cleared, for the agent's prompt
-
-    def cleared(blocker: str) -> bool:
-        """The agent stopped on blocker: True once the person cleared it and wants it run
-        again."""
-        nonlocal handed, resumed
-        _print(f"  - {label}: stopped by {blocker}")
-        if blocker.startswith("timed out"):  # not something the person can clear
-            return False
-        if not _clear_blocker(row["id"], url, blocker, handed, user_data, browser_channel):
-            return False
-        handed += 1
-        resumed = blocker
-        _print(f"  ↗ {label}: resuming the browser agent")
-        return True
+    form = _AgentForm(row, folder, url, resume, letter if letter.is_file() else None, answers)
 
     notes_file = folder / apply.NOTES
     notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
     if "The application form wasn't read" in notes_text:
+        _print(f"  ↗ {label}: reading {url} with browser agent first")
         while True:
             fields, page_text, blocker = agent_fill.read_form(
                 url,
                 spec,
                 log_dir=folder / ".work" / "agent_read",
-                browser_channel=browser_channel,
-                user_data_dir=user_data,
-                resumed=resumed,
+                resumed=form.resumed,
+                **_agent_browser(),
             )
             if not blocker:
                 break
-            if not cleared(blocker):
-                return 1
+            if not form.cleared(blocker):
+                return None
         rule = apply.ai_rule(page_text, [(f.label, f.description) for f in fields])
         if rule:
             try:
@@ -1544,31 +1571,103 @@ def _agent_fill(
             _print(
                 f'  - {label}: the posting has a rule on applicants using AI: "{rule}" ({saved})'
             )
-            return 1
+            return None
+    return form
 
+
+def _agent_fill_form(
+    form: _AgentForm,
+    person: applicant.Applicant,
+    spec: agent.AgentSpec,
+    browser: fill.Shared | None = None,
+) -> int:
+    """Have the agent fill form, in a tab of browser when given: 0 when it was filled cleanly."""
+    _print(
+        f"  ↗ {form.label}: filling {form.url} with browser agent (Claude Code + Playwright MCP)"
+    )
+    if form.answers:
+        _print(f"    Essay drafts to paste in: {form.folder / apply.ANSWERS}")
+    where = {"endpoint": browser.endpoint} if browser is not None else {}
     while True:
         res = agent_fill.run_agent_fill(
-            url,
+            form.url,
             person,
-            resume,
-            letter=letter if letter.is_file() else None,
-            answers=answers,
+            form.resume,
+            letter=form.letter,
+            answers=form.answers,
             spec=spec,
-            log_dir=folder / ".work",
-            browser_channel=browser_channel,
-            user_data_dir=user_data,
-            resumed=resumed,
+            log_dir=form.folder / ".work",
+            resumed=form.resumed,
+            **_agent_browser(),
+            **where,
         )
         if not res.stopped:
             break
-        if not cleared(res.stopped):
+        if not form.cleared(res.stopped, browser):
             return 1
     if not res.success:
-        _print(f"  ✗ {label}: browser agent did not complete cleanly")
+        _print(f"  ✗ {form.label}: browser agent did not complete cleanly")
         return 1
 
-    _print(f"  ✓ {label}: filled in visible browser, ready for review and submit")
+    _print(f"  ✓ {form.label}: filled in visible browser, ready for review and submit")
     return 0
+
+
+def _agent_fill(
+    db: JobDB,
+    row: dict,
+    folder: Path,
+    entry: dict | None,
+    person: applicant.Applicant,
+    spec: agent.AgentSpec,
+) -> int:
+    """Fill the job's application form using a locked-down browser agent."""
+    form = _agent_form(db, row, folder, entry, spec)
+    return 1 if form is None else _agent_fill_form(form, person, spec)
+
+
+def _agent_fill_all(
+    db: JobDB,
+    jobs: list[tuple[dict, Path, dict | None]],
+    person: applicant.Applicant,
+    spec: agent.AgentSpec,
+) -> int:
+    """Fill each job's form with the browser agent, one after another, in tabs of one browser,
+    then leave it to the person until they close it. The forms the builds couldn't read are read
+    first, in a browser of their own, since the shared one holds the profile while it is open.
+    A job that can't be filled is reported and the rest go on: 0 when every form was filled
+    cleanly, 2 when no browser starts, else 1."""
+    forms = []
+    for row, folder, entry in jobs:
+        try:
+            form = _agent_form(db, row, folder, entry, spec)
+        except (llm.LLMError, OSError) as e:
+            _print(f"  ✗ {_label(row)}: {e}")
+            continue
+        if form is not None:
+            forms.append(form)
+    if not forms:
+        return 1
+    clean = 0
+    where = _agent_browser()
+    try:
+        with fill.shared(
+            profile_dir=where["user_data_dir"], channel=where["browser_channel"]
+        ) as browser:
+            for form in forms:
+                try:
+                    clean += _agent_fill_form(form, person, spec, browser) == 0
+                except (llm.LLMError, OSError) as e:
+                    _print(f"  ✗ {form.label}: {e}")
+            _print(
+                "Each form is in its own tab: check every field, then Submit it yourself. "
+                "Close the browser when you're done."
+            )
+            browser.wait()
+    except fill.FillError as e:
+        _print(f"error: {e}")
+        return 2
+    return 0 if clean == len(jobs) else 1
 
 
 def _terminal() -> bool:
@@ -1578,11 +1677,12 @@ def _terminal() -> bool:
 
 
 def _clear_blocker(
-    job_id: int, url: str, blocker: str, handed: int, profile: Path, channel: str | None
+    job_id: int, url: str, blocker: str, handed: int, browser: fill.Shared | None = None
 ) -> bool:
     """After --agent-fill stopped on blocker (handed times already this fill): in a terminal,
-    open the form in a browser on the agent's profile for the person to clear it themselves,
-    and True when they want the agent run again. The agent never clears one."""
+    open the form in a browser on the agent's profile (a tab of browser when given) for the
+    person to clear it themselves, and True when they want the agent run again. The agent never
+    clears one."""
     if handed >= agent_fill.MAX_HANDOVERS:
         _print(
             f"    It stopped there {handed + 1} times: finish the form yourself in a browser, "
@@ -1603,11 +1703,21 @@ def _clear_blocker(
             f"`{fill._INSTALL}`."
         )
         return False
+
+    def open_browser(u: str, until: Callable) -> None:
+        if browser is not None:
+            browser.show(u, until)
+            return
+        where = _agent_browser()
+        fill.hold(
+            u, profile_dir=where["user_data_dir"], channel=where["browser_channel"], until=until
+        )
+
     try:
         return agent_fill.wait_for_person(
             url,
             blocker,
-            lambda u, until: fill.hold(u, profile_dir=profile, channel=channel, until=until),
+            open_browser,
             ask=input,
             say=_print,
         )
@@ -3002,7 +3112,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="fill unreadable forms (Workday, Oracle, SmartRecruiters, Eightfold, llm) "
         "with a locked-down browser agent (Claude Code + Playwright MCP) from applicant.yaml "
-        "and the packet, stopping before Submit (experimental)",
+        "and the packet, stopping before Submit; several jobs' forms are filled one after another "
+        "in tabs of one browser, which needs the fill extra (experimental)",
     )
     a.add_argument(
         "--dry-run",

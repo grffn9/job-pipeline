@@ -19,7 +19,8 @@ from __future__ import annotations
 import os
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -597,9 +598,12 @@ def _settle(page: Any) -> None:
             pass
 
 
-def _launch(p: Any, profile: Path, channel: str | None, headless: bool) -> Any:
+def _launch(
+    p: Any, profile: Path, channel: str | None, headless: bool, args: Sequence[str] = ()
+) -> Any:
     """A persistent browser context in profile: channel if given (chrome, msedge, chromium),
-    else the first of Chrome, Edge and Playwright's own Chromium that starts."""
+    else the first of Chrome, Edge and Playwright's own Chromium that starts. args are extra
+    browser switches."""
     names = [channel.lower()] if channel else list(_DEFAULT_CHANNELS)
     unknown = [n for n in names if n not in _CHANNELS]
     if unknown:
@@ -616,6 +620,7 @@ def _launch(p: Any, profile: Path, channel: str | None, headless: bool) -> Any:
                 headless=headless,
                 no_viewport=not headless,
                 accept_downloads=False,
+                args=list(args),
             )
         except Exception as e:  # noqa: BLE001 - try the next browser
             problems.append(f"{name}: {_first_line(e)}")
@@ -727,6 +732,84 @@ def hold(
             except Exception:  # noqa: BLE001 - offline or slow: the person can still navigate
                 pass
             until(page)
+        finally:
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001 - the person already closed it
+                pass
+
+
+# Chromium writes the debugging port it picked, then its path, to this file in its profile.
+_PORT_FILE = "DevToolsActivePort"
+_PORT_MS = 10_000
+
+
+def _debug_endpoint(text: str) -> str | None:
+    """The DevTools address in _PORT_FILE's text; None until the browser has written it whole."""
+    port, _, path = text.strip().partition("\n")
+    if not port.isdigit() or not path.startswith("/"):
+        return None
+    return f"ws://127.0.0.1:{port}{path.strip()}"
+
+
+@dataclass
+class Shared:
+    """The one browser several --agent-fill runs fill their forms in, each in its own tab. Each
+    run's Playwright MCP attaches at endpoint and only detaches when its agent ends, so the
+    filled forms stay open."""
+
+    endpoint: str
+    context: Any
+
+    def show(self, url: str, until: Callable[[Any], None]) -> None:
+        """hold, in a tab of this browser: open url for the person, call until(page), then close
+        that tab. Its cookies are there for the agent's next run."""
+        try:
+            page = self.context.new_page()
+        except Exception as e:  # noqa: BLE001 - the person closed the browser
+            raise FillError(f"the browser closed: {_first_line(e)}") from None
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=_NAVIGATE_MS)
+        except Exception:  # noqa: BLE001 - offline or slow: the person can still navigate
+            pass
+        until(page)
+        try:
+            page.close()
+        except Exception:  # noqa: BLE001 - the person already closed it
+            pass
+
+    def wait(self) -> None:
+        """Leave the browser to the person until they close it."""
+        _wait_for_close([], self.context)
+
+
+@contextmanager
+def shared(
+    *, profile_dir: Path, channel: str | None = None, headless: bool = False
+) -> Iterator[Shared]:
+    """A browser on profile_dir that other processes on this computer can attach to while the
+    block runs; it closes after. FillError when no browser can start."""
+    check()
+    from playwright.sync_api import sync_playwright
+
+    port_file = profile_dir / _PORT_FILE
+    port_file.unlink(missing_ok=True)  # an earlier browser's
+    with sync_playwright() as p:
+        context = _launch(p, profile_dir, channel, headless, ["--remote-debugging-port=0"])
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            deadline = time.monotonic() + _PORT_MS / 1000
+            endpoint = None
+            while endpoint is None and time.monotonic() < deadline:
+                try:
+                    endpoint = _debug_endpoint(port_file.read_text(encoding="utf-8"))
+                except OSError:  # not written yet
+                    pass
+                if endpoint is None:
+                    page.wait_for_timeout(_POLL_MS)
+            if endpoint is None:
+                raise FillError("the browser didn't open a port for the browser agent")
+            yield Shared(endpoint, context)
         finally:
             try:
                 context.close()

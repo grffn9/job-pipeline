@@ -3,6 +3,8 @@ job board). Skipped when Playwright or a browser it can start isn't installed.""
 
 import functools
 import http.server
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -429,3 +431,34 @@ def test_hold_opens_the_page_on_the_profile_until_the_person_is_done(site, tmp_p
         raise
     assert seen == [(url, "Sign in")]
     assert profile.is_dir()
+
+
+def test_a_shared_browser_takes_a_second_client_and_keeps_its_tab_open(site, tmp_path):
+    """What Playwright MCP does with --cdp-endpoint: attach from another process, open a tab,
+    fill it and detach."""
+    url = site("form.html", FORM)
+    client = (
+        "import sys\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "with sync_playwright() as p:\n"
+        "    browser = p.chromium.connect_over_cdp(sys.argv[1])\n"
+        "    page = browser.contexts[0].new_page()\n"
+        "    page.goto(sys.argv[2])\n"
+        "    page.fill('#first_name', 'Ada')\n"
+        "    browser.close()\n"
+    )
+    shown = []
+    try:
+        with fill.shared(profile_dir=tmp_path / "profile", headless=True) as browser:
+            browser.show(url, lambda page: shown.append(page.title()))
+            for _ in range(2):  # two agents, one after another
+                subprocess.run([sys.executable, "-c", client, browser.endpoint, url], check=True)
+            browser.context.pages[0].wait_for_timeout(500)
+            pages = [p for p in browser.context.pages if p.url == url]
+            filled = [p.input_value("#first_name") for p in pages]
+    except fill.FillError as e:
+        if "couldn't start a browser" in str(e):
+            pytest.skip(str(e))
+        raise
+    assert shown == ["Apply"]
+    assert filled == ["Ada", "Ada"]
