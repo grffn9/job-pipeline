@@ -185,7 +185,7 @@ def test_its_commands_reach_nothing_but_the_package_index(run):
     get = "python3 -c \"import urllib.request as u; print(u.urlopen('{}', timeout=9).status)\""
     direct = (
         "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 443), 5); "
-        "print('CONNECTED')\""
+        "print('CONN' + 'ECTED')\""
     )
     port = run.model.server_port
     index, elsewhere, upload, around, local = run.go(
