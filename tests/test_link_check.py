@@ -10,6 +10,7 @@ import pytest
 from job_pipeline import http, link_check
 from job_pipeline.link_check import CLOSED, MISSING, OTHER_PAGE, UNREADABLE, problem
 from job_pipeline.models import Job
+from job_pipeline.sources import ashby
 
 POSTING = """<html><head><title>{0} - Acme Careers</title></head>
 <body><h1>{0}</h1><p>Build things.</p></body></html>"""
@@ -269,6 +270,29 @@ def test_a_posting_its_board_still_lists_is_kept_though_its_page_cant_be_read(
     got = link_check.check_saved(rows, {"ACME": entry}, pace=no_pace())
     assert [(c.id, c.problem) for c in got] == [(1, ""), (2, UNREADABLE)]
     assert asked == [(1, entry), (2, entry)]
+
+
+def test_a_page_that_only_embeds_the_posting_is_good_only_while_the_board_has_it(
+    site, checking, monkeypatch
+):
+    """Saronic's own page answers 200 for any id, and never names the job itself."""
+    live, gone = "700077aa", "700078aa"
+    page = "/careers/joblistings?ashby_jid="
+    site.pages[page + live] = site.pages[page + gone] = (200, "<title>Open Roles</title>")
+
+    def reply(url, body):
+        posting_id = body["variables"]["jobPostingId"]
+        found = {"id": posting_id, "title": "ML Engineer", "descriptionHtml": "<p>Build.</p>"}
+        return {"data": {"jobPosting": found if posting_id == live else None}}
+
+    monkeypatch.setattr(ashby, "post_json", reply)
+    entry = {"source": "ashby", "org": "acme", "job_link": site.url + page + "{id}"}
+    rows = [
+        saved(site, i, page + id_, source="ashby", job_id=f"ashby:acme:{id_}")
+        for i, id_ in enumerate((live, gone), 1)
+    ]
+    got = link_check.check_saved(rows, {"Acme": entry}, pace=no_pace())
+    assert [(c.id, c.problem) for c in got] == [(1, ""), (2, OTHER_PAGE)]
 
 
 def test_check_saved_paces_each_request_to_a_site(site, checking):

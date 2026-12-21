@@ -1,4 +1,4 @@
-"""Run a tool-enabled LLM CLI (Claude Code or Copilot) as a locked-down agent inside one folder."""
+"""Run a tool-enabled LLM CLI (Claude Code, Copilot, Codex) as a locked-down agent in one folder."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agent_sandbox, redact
+from . import agent_sandbox, codex_agent, redact
 from .llm import (
     API_KEY_VARS,
     OPENROUTER_ANTHROPIC_URL,
@@ -29,7 +29,7 @@ from .llm import (
 
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
-AGENT_BACKENDS = ("claude", "copilot")
+AGENT_BACKENDS = ("claude", "copilot", "codex")  # codex: only on an account's OpenAI key
 # Shell command prefixes the agent may run without asking: its document scripts (only as the
 # run note spells them, `uv run --no-project --with <pkg> python <script>`) and moving files
 # around. No PowerShell or LibreOffice: job-pipeline renders the PDF for the one-page check
@@ -53,7 +53,7 @@ WAIT_SLICE = 0.25  # seconds per wait on the agent, so Ctrl+C lands between them
 
 @dataclass(frozen=True)
 class AgentSpec:
-    name: str  # claude | copilot
+    name: str  # claude | copilot | codex
     model: str | None = None
 
 
@@ -65,7 +65,7 @@ def parse(spec: str, model: str | None = None) -> AgentSpec:
     """
     name, _, m = spec.strip().partition(":")
     if name not in AGENT_BACKENDS or "," in spec:
-        raise LLMError(f"apply runs claude or copilot, not '{spec}'")
+        raise LLMError(f"apply runs claude or copilot, or codex on an OpenAI key, not '{spec}'")
     model = m or model
     check_model(model)  # a flag or shell syntax here would loosen the lockdown
     return AgentSpec(name, model)
@@ -108,9 +108,12 @@ def headless_argv(
     answer; its reply comes as JSON, with what the run cost (read_result). Where its shell is
     sandboxed, it can't read the `private` paths except `packet` (sandbox_settings). Copilot has
     no sandbox of its own, so there it runs whole inside one (copilot_sandbox). Its support is
-    experimental: its flags are less proven than Claude's.
+    experimental: its flags are less proven than Claude's. Codex: what it may do is in the config
+    its run_folder writes (codex_agent).
     """
     check_own_key(spec)
+    if spec.name == "codex":
+        return codex_agent.argv(spec.model)
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [*copilot_sandbox(packet, private), exe, "-s", "--no-ask-user",
@@ -140,6 +143,8 @@ def interactive_argv(spec: AgentSpec, line: str) -> list[str]:
     """
     _check_line(line)
     check_own_key(spec)
+    if spec.name == "codex":  # its confinement is only shown for an unattended run
+        raise LLMError("--interactive runs claude or copilot, not codex")
     exe = _exe(spec.name)
     if spec.name == "copilot":
         return [exe, "-i", line, *_copilot_allow(), *_model(spec)]
@@ -193,6 +198,8 @@ def _allowed(name: str, backend: str) -> bool:
         return True
     if backend == "copilot":
         return name in COPILOT_ENV or name.startswith(COPILOT_ENV_PREFIXES)
+    if backend == "codex":  # its key and folders are set for each run
+        return False
     return name in CLAUDE_ENV or name.startswith(CLAUDE_ENV_PREFIXES)
 
 
@@ -208,7 +215,8 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
     in with the account's Anthropic key, or through OpenRouter with its OpenRouter key as
     ANTHROPIC_AUTH_TOKEN (on_openrouter), the one thing it can hand out being the account's
     own, and gets none of the server's sign-ins nor the account's other keys. The key reaches
-    it only here, never as a file in its folder.
+    it only here, never as a file in its folder. Codex gets the account's OpenAI key alone, as
+    CODEX_API_KEY, and nothing at all to sign in with off the account's own keys.
 
     Where the agent runs sandboxed (sandbox_mode), uv caches in the agent's own folder
     (agent_uv_cache), the one place outside the packet the sandbox lets it write. Copilot's
@@ -235,13 +243,29 @@ def child_env(environ: Mapping[str, str] | None = None, backend: str = "claude")
         and k.upper() not in drop
         and (own is None or v.strip() or k.upper() in keep_blank)
     }
-    if sandbox_mode(env) != "off":
+    if backend in ("claude", "copilot") and sandbox_mode(env) != "off":
         own_places = {"UV_CACHE_DIR": str(agent_uv_cache())}
         if backend == "copilot":
             out.pop("COPILOT_PKG_CACHE_HOME", None)  # it would win over the one set here
             own_places["COPILOT_CACHE_HOME"] = str(copilot_home(env))
         out = {k: v for k, v in out.items() if k.upper() not in own_places} | own_places
+    if backend == "codex" and own is not None and own.get("OPENAI_API_KEY"):
+        out[codex_agent.KEY_VAR] = own["OPENAI_API_KEY"]
     return out
+
+
+@contextmanager
+def run_env(
+    spec: AgentSpec, packet: Path, private: Iterable[Path] = ()
+) -> Iterator[dict[str, str]]:
+    """The environment for one headless run in `packet`: child_env, and for Codex the run's own
+    folder, whose config confines it to the packet (codex_agent.run_folder)."""
+    env = child_env(backend=spec.name)
+    if spec.name != "codex":
+        yield env
+        return
+    with codex_agent.run_folder(packet, private, env, agent_uv_cache(), SANDBOX_DOMAINS) as env:
+        yield env
 
 
 # ---------------------------------------------------------------- sandbox (macOS and Linux)
@@ -423,22 +447,29 @@ def on_openrouter(environ: Mapping[str, str] | None = None) -> bool:
 
 def own_agent(environ: Mapping[str, str] | None = None) -> str:
     """What a run on an account's own AI signs its agent in with (llm.OWN_AGENT_VAR): claude
-    (its plan), anthropic, openrouter or copilot; "" when it doesn't say."""
+    (its plan), anthropic, openrouter, copilot or openai; "" when it doesn't say."""
     env = os.environ if environ is None else environ
     return (env.get(OWN_AGENT_VAR) or "").strip()
 
 
 def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> None:
     """On a ui account's own AI the agent signs in only with what the account connected: its
-    Claude plan, Anthropic key or OpenRouter key (Claude Code), or its Copilot plan (copilot),
-    never with the server's sign-ins."""
+    Claude plan, Anthropic key or OpenRouter key (Claude Code), its Copilot plan (copilot) or
+    its OpenAI key (codex), never with the server's sign-ins. Codex runs on nothing else."""
     env = os.environ if environ is None else environ
-    if own_keys(env) is None:
+    own = own_keys(env)
+    if own is None:
+        if spec.name == "codex":
+            raise LLMError("codex builds packets only on an account's own OpenAI key")
         return
     signed_in = own_agent(env)
     if signed_in == "copilot":
         if spec.name != "copilot" or not (env.get("COPILOT_GITHUB_TOKEN") or "").strip():
             raise LLMError(f"your own AI builds packets with GitHub Copilot, not {spec.name}")
+        return
+    if signed_in == "openai":
+        if spec.name != "codex" or not own["OPENAI_API_KEY"]:
+            raise LLMError(f"your own AI builds packets with Codex on OpenAI, not {spec.name}")
         return
     if spec.name != "claude":
         raise LLMError(f"apply on your own AI key runs claude, not {spec.name}")
@@ -446,8 +477,8 @@ def check_own_key(spec: AgentSpec, environ: Mapping[str, str] | None = None) -> 
         return
     if not (env.get("ANTHROPIC_API_KEY") or "").strip() and not on_openrouter(env):
         raise LLMError(
-            "building a packet on your own AI needs Claude, Anthropic, OpenRouter or GitHub "
-            "Copilot connected"
+            "building a packet on your own AI needs Claude, Anthropic, OpenRouter, GitHub "
+            "Copilot or OpenAI connected"
         )
 
 
@@ -458,6 +489,7 @@ class RunResult:
     out: str
     err: str
     cost: float | None = None  # USD the agent says the run cost (read_result); None: unknown
+    tokens: codex_agent.Tokens | None = None  # what Codex says it used, which has no price
 
 
 def read_result(out: str) -> tuple[str, float | None]:
@@ -533,10 +565,13 @@ def run_headless(
                 redact.clean_file(path, keys, redact.BIGGEST_FILE)
         raise
     out_text, err_text = (redact.clean_file(path, keys) or "" for path in (out_path, err_path))
-    cost = None
+    cost = tokens = None
     if _json_output(argv):
         out_text, cost = read_result(out_text)
-    return RunResult(proc.returncode, timed_out, out_text, err_text, cost)
+    elif argv[1:3] == ["exec", "--json"]:  # codex_agent.argv
+        out_text, failure, tokens = codex_agent.read_events(out_text)
+        err_text = failure or err_text  # its own log lines say less
+    return RunResult(proc.returncode, timed_out, out_text, err_text, cost, tokens)
 
 
 def _json_output(argv: list[str]) -> bool:

@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -1406,6 +1407,44 @@ def test_a_scan_without_the_ai_reads_job_security_from_the_posting_alone(monkeyp
     }
 
 
+PUBLIC = Prefs(employer_types=(("acme", "public"),))
+
+
+@pytest.mark.parametrize("ai", [True, False])
+def test_a_public_companys_postings_with_no_signal_are_stable(monkeypatch, ai):
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY))
+    backend = TaskBackend({"classify": ALL_MATCH, "stability": {"stability": "risky"}})
+    res = scan.scan_company(ACME, backend if ai else None, PUBLIC)  # None: --llm none
+    assert res.error == ""
+    assert {j.title: j.stability for j in res.matches} == {
+        "AI Engineer (Contract)": -1,  # the posting's own signal still wins
+        "ML Engineer": 1,
+        "FDE": 1,
+        "AI Researcher": 1,
+    }
+    assert "stability" not in backend.tasks  # settled without the AI
+
+
+def test_a_public_kind_wins_over_a_judgement_kept_before_it_was_known(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    book.record_stability("Acme", -1)
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:3]))
+    (j,) = scan.scan_company(ACME, None, PUBLIC, culture_book=book).matches
+    assert j.stability == 1
+
+
+def test_any_other_kind_is_only_a_hint_to_the_ai(monkeypatch):
+    prefs = Prefs(employer_types=(("Acme", "startup"),))
+    monkeypatch.setattr(scan, "registry", fake_source(SECURITY[2:3]))
+    (j,) = scan.scan_company(ACME, None, prefs).matches
+    assert j.stability == 0  # a startup isn't risky without the AI
+    backend = TaskBackend({"classify": [MATCH], "stability": {"stability": "stable"}})
+    (j,) = scan.scan_company(ACME, backend, prefs).matches
+    assert j.stability == 1
+    prompt = backend.prompts[backend.tasks.index("stability")]
+    assert re.search(r"<(kind-[0-9a-f]{16})>\nstartup\n</\1>", prompt)
+
+
 def test_a_promoted_posting_reuses_the_companys_judgement(monkeypatch):
     postings = [
         posting("AI Engineer", "Boston, MA", "An active TS/SCI clearance is required."),
@@ -1416,6 +1455,56 @@ def test_a_promoted_posting_reuses_the_companys_judgement(monkeypatch):
     res = scan.scan_company(ACME, backend, Prefs(drop_active_clearance=True))
     assert [(j.location, j.stability) for j in res.matches] == [("Austin, TX", 1)]
     assert backend.tasks.count("stability") == 1
+
+
+def kept_stability_scan(monkeypatch, book, judged):
+    """One scan of one posting that gives no job security signal, keeping the judgement in
+    book: its signal and how often the AI was asked."""
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", "x")]))
+    backend = TaskBackend({"classify": [MATCH], "stability": judged})
+    (j,) = scan.scan_company(ACME, backend, culture_book=book).matches
+    return j.stability, backend.tasks.count("stability")
+
+
+def test_a_kept_stability_judgement_is_reused_until_it_is_stale(monkeypatch, tmp_path):
+    clock = Clock()
+    book = CompanyBook(tmp_path, clock=clock)
+    assert kept_stability_scan(monkeypatch, book, {"stability": "risky"}) == (-1, 1)
+    clock.now += 29 * DAY
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (-1, 0)  # not asked
+    clock.now += 2 * DAY  # 31 days since it was made: asked again, and the new answer kept
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (1, 1)
+    assert kept_stability_scan(monkeypatch, book, {"stability": "risky"}) == (1, 0)
+
+
+@pytest.mark.parametrize("answer", [{"stability": "unknown"}, {"stability": "maybe"}, []])
+def test_an_unknown_or_failed_stability_judgement_is_asked_again(monkeypatch, tmp_path, answer):
+    book = CompanyBook(tmp_path, clock=Clock())
+    assert kept_stability_scan(monkeypatch, book, answer) == (0, 1)
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (1, 1)
+
+
+def test_a_failed_stability_call_keeps_nothing(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    kept_stability_scan(monkeypatch, book, [])
+    assert not (tmp_path / "companies.json").exists()
+
+
+def test_without_the_ai_no_stability_judgement_is_kept_or_read(monkeypatch, tmp_path):
+    book = CompanyBook(tmp_path, clock=Clock())
+    book.record_stability("Acme", 1)
+    before = (tmp_path / "companies.json").read_text(encoding="utf-8")
+    monkeypatch.setattr(scan, "registry", fake_source([posting("AI Engineer", "Boston, MA", "x")]))
+    (j,) = scan.scan_company(ACME, None, culture_book=book).matches
+    assert j.stability == 0
+    assert (tmp_path / "companies.json").read_text(encoding="utf-8") == before
+
+
+def test_an_unreadable_company_book_still_lets_the_ai_judge(monkeypatch, tmp_path):
+    (tmp_path / "companies.json").write_text("not json", encoding="utf-8")
+    book = CompanyBook(tmp_path, clock=Clock())
+    assert kept_stability_scan(monkeypatch, book, {"stability": "stable"}) == (1, 1)
+    assert (tmp_path / "companies.json").read_text(encoding="utf-8") == "not json"
 
 
 def test_rescan_fills_stored_rows_with_no_job_security_and_never_replaces_one(

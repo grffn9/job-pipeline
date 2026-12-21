@@ -5,6 +5,7 @@ prompts: the agent is a FakeRunner, the posting is a canned Posting, and everyth
 tmp_path.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -17,9 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, apply, posting
+from job_pipeline import agent, apply, codex_agent, posting
 from job_pipeline import progress as progress_module
 from job_pipeline.agent import AgentSpec, RunResult
+from job_pipeline.agent_spend import AgentSpend
+from job_pipeline.ai_usage import Ledger
 from job_pipeline.db import DBError, JobDB
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
@@ -175,6 +178,7 @@ class Env:
         row=None,
         survey=None,
         person="",
+        agent="claude",
         **opts,
     ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
@@ -190,7 +194,7 @@ class Env:
                 survey=survey,
                 person=person,
                 prompts_dir=prompts_dir,
-                opts=apply.Options(AgentSpec("claude"), **opts),
+                opts=apply.Options(AgentSpec(agent), **opts),
                 runner=runner,
                 today=date(2026, 11, 20),
             )
@@ -689,6 +693,60 @@ def test_agent_fill_reads_form_first_for_unreadable_board(env, monkeypatch):
     assert len(read_calls) == 1
     assert "application form not read" not in "\n".join(out.flags)
     assert (env.folder() / apply.ANSWERS).is_file()
+
+
+FORM_URL = "https://job-boards.greenhouse.io/embed/job_app?for=acme&token=1"  # job #1's
+
+
+def saved_read(env, *fields, **kw):
+    """Keep a browser read of job #1's form, as the review does; the folder it is in."""
+    from job_pipeline import agent_fill
+
+    folder = env.tmp / "runs" / "forms"
+    agent_fill.save_form(folder / "1.json", list(fields), **{"url": FORM_URL, **kw})
+    return folder
+
+
+def test_agent_fill_uses_the_reviews_browser_read_and_says_so(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    monkeypatch.setattr(agent_fill, "read_form", lambda *a, **kw: pytest.fail("read again"))
+    folder = saved_read(env, Field("Why Acme?", "long", True, "q_essay", "Share your motivations"))
+    env.posting = Posting("", None, "page")  # the page the board gives has no text
+    kept = agent_fill.load_form(folder / "1.json")
+    agent_fill.save_form(folder / "1.json", kept, url=FORM_URL, text=POSTING)
+    out, _ = env.build(agent_fill=True, essays=True, browser_forms=folder)
+    assert out.status == "built", out.message
+    assert "application form not read" not in "\n".join(out.flags)
+    assert "## 1. Why Acme?" in (env.folder() / apply.ANSWERS).read_text(encoding="utf-8")
+    notes = (env.folder() / "notes.md").read_text(encoding="utf-8")
+    asks = notes.split("## Questions the application asks")[1]
+    assert "The form as the browser read it on 20" in asks and "used again for this build" in asks
+
+
+def test_a_rule_on_using_ai_the_saved_read_found_stops_the_build(env, monkeypatch):
+    folder = saved_read(env, Field("Resume", "file", True, "resume"), rule=BAN)
+    env.posting = Posting(POSTING, None, "page")
+    out, runner = env.build(agent_fill=True, browser_forms=folder)
+    assert out.status == "skipped" and BAN in out.message
+    assert runner.prompts == []
+
+
+def test_agent_fill_reads_the_form_when_the_saved_read_is_another_pages(env, monkeypatch):
+    from job_pipeline import agent_fill
+
+    reads = []
+
+    def fake_read_form(url, spec, log_dir, **kw):
+        reads.append(url)
+        return [Field("First Name", "short", True, "first_name")], "Apply here.", None
+
+    monkeypatch.setattr(agent_fill, "read_form", fake_read_form)
+    folder = saved_read(env, Field("Resume", "file", True, "resume"), url="https://beta/jobs/1")
+    env.posting = Posting(POSTING, None, "page")
+    out, _ = env.build(agent_fill=True, browser_forms=folder)
+    assert out.status == "built" and reads == [FORM_URL]
+    assert "used again" not in (env.folder() / "notes.md").read_text(encoding="utf-8")
 
 
 def test_agent_fill_reads_the_form_on_the_fill_steps_browser_profile(env, monkeypatch):
@@ -2115,6 +2173,53 @@ def test_a_resume_over_one_page_gets_a_second_run_to_fit_it(env, rendered):
     assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nShorter."
 
 
+def codex_runs(monkeypatch, tmp_path, *runs) -> tuple[apply.Runner, FakeRunner]:
+    """apply's own Runner on an OpenAI key, whose codex process is faked: each run plays the next
+    Run and says so in the events Codex writes."""
+    played = FakeRunner(list(runs))
+
+    def run_headless(argv, prompt, cwd, log_dir, timeout, env):
+        res = played.headless(AgentSpec("codex"), prompt, cwd, log_dir, timeout)
+        done = {"type": "item.completed", "item": {"type": "agent_message", "text": res.out}}
+        used = {"type": "turn.completed", "usage": {"input_tokens": 10**6, "output_tokens": 0}}
+        failed = {"type": "turn.failed", "error": {"message": res.err}}
+        events = [failed] if res.returncode else [done, used]
+        out, err, tokens = codex_agent.read_events("\n".join(map(json.dumps, events)))
+        return RunResult(res.returncode, False, out, err, None, tokens)
+
+    monkeypatch.setattr(agent, "headless_argv", lambda *a, **kw: ["codex"])
+    monkeypatch.setattr(agent, "run_env", lambda *a: contextlib.nullcontext({}))
+    monkeypatch.setattr(agent, "run_headless", run_headless)
+    spend = AgentSpend(Ledger(tmp_path / "ledger.jsonl"), "openai-api")
+    return apply.Runner(spend=spend), played
+
+
+def test_a_codex_build_gets_the_one_page_check_and_the_essays_as_claudes_does(
+    env, rendered, monkeypatch, tmp_path
+):
+    counts, _ = rendered
+    counts += [2, 1]
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    reply = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
+    fitted = Run(paragraphs=("Jane Doe", "Shorter."))
+    essays = Run(answers=answers(WHY, STORY), reply=reply)
+    runner, played = codex_runs(monkeypatch, tmp_path, Run(), fitted, essays)
+    out, _ = env.build(runner, agent="codex", essays=True)
+    assert out.status == "built", out.message
+    assert [log.name for log in played.logs] == ["resume", "resume-fit", "questions"]
+    assert "resume 1 page after a second run to fit it" in notes_of(env)
+    assert out.drafted == 2 and "answers.md has blanks to fill: [product]" in out.flags
+    assert runner.spend.ledger.spent("openai-api", 3600) == 3  # each run's million tokens in
+
+
+def test_a_refused_openai_key_points_to_the_profile(env, monkeypatch, tmp_path):
+    refused = Run(save=False, returncode=1, err="unexpected status 401 Unauthorized")
+    runner, _ = codex_runs(monkeypatch, tmp_path, refused)
+    out, _ = env.build(runner, agent="codex")
+    assert out.status == "failed" and "OpenAI refused your key" in out.message
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in out.message
+
+
 def test_a_fitting_run_keeps_the_build_runs_review_notes(env, rendered):
     """The fitting run's closing JSON adds to the build run's, never replaces it: the
     uncovered requirements and blanks either run reports are flagged once each."""
@@ -3145,6 +3250,29 @@ def test_more_essay_questions_are_drafted_after_the_answers_already_there(env):
     assert not apply.was_added(env.folder(), "answers")  # the build wrote answers.md
     assert undo(env, "answers").status == "undone"  # Undo last change takes them back
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_more_essay_questions_are_told_which_ones_are_already_answered(env):
+    path = essays_built(env)
+    asked = apply.answered_questions(path.read_text(encoding="utf-8"))
+    assert len(asked) == 2
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    listed, _, done = runner.prompts[0].partition("### Questions already answered")
+    assert "1. Why now?" in listed
+    assert "`answers.md`" in done and "don't repeat a story" in done
+    assert all(f"- {q}\n" in done and q not in listed for q in asked)
+
+
+def test_a_first_draft_of_the_essays_lists_no_answered_questions(env):
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    out, runner = env.build(FakeRunner([Run(), Run(answers=answers(WHY, STORY))]), essays=True)
+    assert out.status == "built", out.message
+    assert "already answered" not in runner.prompts[1]
+    (env.folder() / "answers.md").unlink()
+    out, runner = add(env, "answers", "Why now?", FakeRunner([Run(answers=answers("Now."))]))
+    assert out.status == "added", out.message
+    assert "already answered" not in runner.prompts[0]
 
 
 def test_a_failed_run_for_more_questions_leaves_the_answers_as_they_were(env):

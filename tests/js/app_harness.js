@@ -30,7 +30,8 @@
 // row's first cell and presses the key (with Alt), {sort: column label} clicks that column's
 // sort button, {check: element id} ticks that checkbox and {press: element id} clicks that
 // toolbar button ("toast-action" is the toast's Undo), {tick: id} ticks that row's box and
-// {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {removeLink: id}
+// {restoreRemoved: id} presses Restore on that job in the Removed jobs list, {tickRemoved: id}
+// ticks it there (for {press: "restore-selected"}), {removeLink: id}
 // presses Remove on that job in the Check links dialog, {addLeftOut: title} presses Add anyway
 // on that job in a company's Jobs left out dialog (opened with {company, do: "left-out-open"});
 // `addJob` in the output is what the Add job dialog's company, position and link boxes hold. setup
@@ -48,7 +49,8 @@
 // also has `heads` (the table's column labels, in order), `columnMenu` ({open, items: the
 // shown items' text, off: the disabled ones' text, prevented: whether the right-click or key
 // kept the browser's own menu away, focused: the focused element's role, opens: how many
-// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference) and `storage`
+// times it was filled}), `focusedSort` (the key of the column whose sort button has focus), `cellRef` (the formula bar's cell reference),
+// `selectedColumn` (the highlighted cell's place among the columns shown, from 0) and `storage`
 // (localStorage at the end).
 // Companies: {company: name, do: "check" | "uncheck" | "notes" | "rescan" | "remove", value}
 // acts on that company's row, {addCompany: name, careers} submits the Add company form and
@@ -74,7 +76,8 @@
 // {approve}/{packetRevise: notes} press Approve / send a packet revision,
 // `reviewUndo` whether that button is shown and disabled, `top` the shown dialogs and
 // popovers in the top layer, bottom to top (a browser draws the last over the others), and
-// `sheets` the review's drawn Word pages, each as its texts joined with "|".
+// `sheets` the review's drawn Word pages, each as its texts joined with "|", and `pageImages`
+// the images drawn on them ({src, alt, width, height}).
 // setup `call: [name, ...args]` calls that function of the page's once it has settled, and
 // the output's `called` is what it returned (for the page's pure helpers, such as planPages).
 // Interview Prep: {openTab: name} presses that tab's button ("interviews"), {interviewStage: job
@@ -578,6 +581,15 @@ async function main() {
       [...card.walk()].find((n) => n.tag === "input").value = action.text;
       [...card.walk()].find((n) => n.tag === "form").fire("submit");
       for (let i = 0; i < 10; i++) await tick();
+    } else if (action.aiCap) {
+      // the cap form on a provider's card: type an amount or (amount: null) tick No cap, and save
+      const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiCap);
+      const form = [...card.walk()].find((n) => n.tag === "form" && n.className.includes("ai-cap-form"));
+      const [amount, none] = [...form.walk()].filter((n) => n.tag === "input");
+      if (action.amount === null) none.checked = true;
+      else amount.value = action.amount;
+      form.fire("submit");
+      for (let i = 0; i < 10; i++) await tick();
     } else if (action.aiButton) {
       // a button on a provider's card: its sign-in, or Disconnect
       const card = [...node("ai-providers").walk()].find((n) => n.tag === "li" && n.dataset.provider === action.aiButton);
@@ -774,6 +786,10 @@ async function main() {
       box.fire("change");
     } else if (action.restoreRemoved) {
       node("removed-list").querySelector(`button[data-id="${action.restoreRemoved}"]`).fire("click");
+    } else if (action.tickRemoved) {
+      const box = node("removed-list").querySelector(`input[data-id="${action.tickRemoved}"]`);
+      box.checked = true;
+      box.fire("change");
     } else if (action.removeLink) {
       const where = ["links-dead", "links-unchecked"].map((id) => node(id));
       const button = where.map((n) => n.querySelector(`button[data-id="${action.removeLink}"]`)).find(Boolean);
@@ -821,12 +837,14 @@ async function main() {
   const cellMenuItems = [...cellMenu.walk()].filter((n) => n.attrs.role === "menuitem" && !n.hidden);
   const correctedCells = [];
   const cells = {};
+  let selectedColumn = null;
   for (const tr of body.children) {
     if (tr.dataset.id === undefined) continue;
     const texts = (cells[tr.dataset.id] = {});
     for (const td of tr.children) {
       const cls = td.className.split(" ");
       const key = cls.find((c) => c.startsWith("c-"));
+      if (cls.includes("sel")) selectedColumn = Number(td.attrs["data-col"]);
       if (key) texts[key.slice(2)] = [...td.walk()].map((n) => n.textContent).join("");
       if (!cls.includes("corrected")) continue;
       const colCls = cls.find((c) => c.startsWith("c-")) || "";
@@ -876,6 +894,7 @@ async function main() {
       correctedCells,
       cells,
       cellRef: node("cell-ref").textContent,
+      selectedColumn,
       withPdfs: {
         shown: !node("review-with-pdfs-label").hidden,
         checked: Boolean(node("review-with-pdfs").checked),
@@ -921,6 +940,7 @@ async function main() {
         shown: !node("review-add").hidden,
         options: node("review-add-piece").children.filter((n) => n.tag === "option").map((n) => n.attrs.value),
         label: node("review-add-details-label").textContent,
+        placeholder: node("review-add-details").getAttribute("placeholder"),
         disabled: Boolean(node("review-add-submit").disabled),
         suggested: node("review-add-piece")
           .children.filter((n) => n.tag === "option" && n.dataset.suggested !== undefined)
@@ -942,6 +962,9 @@ async function main() {
       sheets: [...node("review-preview").walk()]
         .filter((n) => n.className.split(" ").includes("doc-sheet"))
         .map((sheet) => [...sheet.walk()].filter((k) => k.textContent && k.tag !== "#text").map((k) => k.textContent).join("|")),
+      pageImages: [...node("review-preview").walk()]
+        .filter((n) => n.tag === "img")
+        .map((n) => ({ src: n.attrs.src, alt: n.attrs.alt, width: n.style.width, height: n.style.height })),
       frames: [...byId.values()].flatMap((r) => [...r.walk()]).filter((n) => n.tag === "iframe" && !n.hidden).map((n) => n.attrs.src),
       companies: node("company-list")
         .children.filter((r) => r.tag === "tr" && r.dataset.company)
@@ -961,6 +984,17 @@ async function main() {
             id: n.dataset.provider,
             buttons: [...n.walk()].filter((k) => k.tag === "button").map((k) => k.textContent),
           })),
+        // each capped provider's amount box and status line
+        caps: Object.fromEntries(
+          [...node("ai-providers").walk()]
+            .filter((n) => n.tag === "form" && n.className.includes("ai-cap-form"))
+            .map((form) => {
+              const all = [...form.walk()];
+              const [amount, none] = all.filter((n) => n.tag === "input");
+              const status = all.find((n) => n.className.includes("ai-cap-status")).textContent;
+              return [form.parent.dataset.provider, { amount: amount.value, none: none.checked, status }];
+            }),
+        ),
       },
       called: call ? context[call[0]](...call.slice(1)) : null,
       markup,

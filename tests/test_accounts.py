@@ -476,6 +476,46 @@ def test_a_damaged_cap_file_keeps_the_model_lists_cap(tmp_path):
     assert cred.cap() is None
 
 
+def test_a_cap_can_be_set_for_one_provider(tmp_path):
+    cred = credential(tmp_path)
+    cred.set_cap(50, "anthropic")
+    cred.set_cap(None, "openrouter")
+    assert cred.caps() == {"anthropic": 50, "openrouter": math.inf}
+    assert cred.cap() is None  # the others keep the model list's
+    cred.set_cap(5, "openrouter")
+    assert cred.caps() == {"anthropic": 50, "openrouter": 5}
+    with pytest.raises(accounts.CredentialError):
+        cred.set_cap(0, "anthropic")
+    for plan in ("claude", "copilot", "nobody", ""):  # no per-call price, or no provider
+        with pytest.raises(accounts.CredentialError):
+            cred.set_cap(5, plan)
+    assert cred.caps() == {"anthropic": 50, "openrouter": 5}
+    cred.set_cap(8)  # one for all of them again
+    assert cred.cap() == 8 and cred.caps() == {}
+
+
+@pytest.mark.parametrize(("usd", "cap"), [(12.5, 12.5), (None, math.inf)])
+def test_a_cap_file_from_before_still_caps_every_provider(tmp_path, usd, cap):
+    cred = credential(tmp_path)
+    cred.save(API_KEY)
+    cap_file = tmp_path / "acct" / accounts.CAP_FILE
+    cap_file.write_text(json.dumps({"monthly_usd": usd}), encoding="utf-8")
+    assert cred.cap() == cap and cred.caps() == {}
+    cred.set_cap(3, "openrouter")  # one gets its own, and the rest keep the old one
+    assert cred.cap() == cap and cred.caps() == {"openrouter": 3}
+    assert cred.environ()[accounts.OWN_CAP_VAR] == ("none" if usd is None else "12.5")
+    assert cred.environ()[accounts.OWN_CAPS_VAR] == "openrouter=3"
+
+
+@pytest.mark.parametrize("providers", [[], "x", {"anthropic": "5"}, {"nobody": 5}, {"openai": -1}])
+def test_a_damaged_cap_for_a_provider_is_left_out(tmp_path, providers):
+    cred = credential(tmp_path)
+    (tmp_path / "acct").mkdir()
+    saved = json.dumps({"monthly_usd": 6, "providers": providers})
+    (tmp_path / "acct" / accounts.CAP_FILE).write_text(saved, encoding="utf-8")
+    assert cred.cap() == 6 and cred.caps() == {}
+
+
 def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
     cred = credential(tmp_path)
     cred.save(API_KEY)
@@ -484,6 +524,10 @@ def test_a_run_on_the_accounts_own_key_gets_its_cap(tmp_path):
     assert cred.environ()[accounts.OWN_CAP_VAR] == "15"
     cred.set_cap(None)
     assert cred.environ()[accounts.OWN_CAP_VAR] == "none"
+    assert cred.environ()[accounts.OWN_CAPS_VAR] == ""
+    cred.set_cap(12345.67, "anthropic")
+    cred.set_cap(None, "openai")
+    assert cred.environ()[accounts.OWN_CAPS_VAR] == "anthropic=12345.67,openai=none"
 
 
 # --- connecting several AI providers ---
@@ -686,7 +730,36 @@ def test_a_run_on_own_keys_gets_each_and_none_of_the_servers(tmp_path):
     for var in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
                 "ANTHROPIC_AUTH_TOKEN", accounts.SECRET_VAR):  # fmt: skip
         assert env[var] == ""
-    assert not cred.can_run_agent()  # neither signs in Claude Code
+    assert not cred.can_run_agent()  # no Codex here, and Gemini signs in no agent
+
+
+def test_an_openai_key_builds_packets_where_codex_runs_after_every_other_agent(
+    tmp_path, codex_here
+):
+    cred = credential(tmp_path)
+    cred.save(GEMINI_KEY, "gemini")
+    assert not cred.can_run_agent()  # Gemini signs in no agent
+    cred.save(OPENAI_KEY, "openai")
+    assert cred.can_run_agent() and cred.environ()[accounts.OWN_AGENT_VAR] == "openai"
+    cred.save(API_KEY, "anthropic")
+    assert cred.agent_provider() == "anthropic"
+    cred.set_preferred("openai")  # unless the person switched to it
+    assert cred.agent_provider() == "openai"
+
+
+def test_where_codex_cant_run_a_preferred_openai_key_leaves_packets_to_the_next_agent(tmp_path):
+    cred = credential(tmp_path)
+    cred.save(OPENAI_KEY, "openai")
+    cred.set_preferred("openai")
+    assert cred.agent_provider() is None
+    cred.save(API_KEY, "anthropic")
+    assert cred.agent_provider() == "anthropic"
+
+
+def test_builders_names_openai_only_where_codex_runs(monkeypatch):
+    assert accounts.builders() == "Claude, Anthropic, OpenRouter or GitHub Copilot"
+    monkeypatch.setattr(accounts.codex_agent, "unavailable", lambda environ=None: "")
+    assert accounts.builders() == "Claude, Anthropic, OpenRouter, GitHub Copilot or OpenAI"
 
 
 def test_on_openrouter_alone_the_apply_agent_signs_in_through_openrouter(tmp_path):

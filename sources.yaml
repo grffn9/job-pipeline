@@ -227,10 +227,11 @@ Scale AI:
   board: scaleai
   ai_native: true
 
-# Probe OK 274 postings, 8 pass the AI/ML filter. It is an autonomous-vessel defense company, so ai_native is false. It has many Forward Deployed hardware and build roles. Lever slug 'saronic' returns 404.
+# Probe OK 274 postings, 8 pass the AI/ML filter. It is an autonomous-vessel defense company, so ai_native is false. It has many Forward Deployed hardware and build roles. Lever slug 'saronic' returns 404. Its jobs.ashbyhq.com pages are off (404), so job_link points at the page its own careers site links each posting to (checked 2026-12-21).
 Saronic:
   source: ashby
   org: saronic
+  job_link: https://www.saronic.com/careers/joblistings?ashby_jid={id}
 
 # No supported ATS. Jibe JSON API confirmed: 537 total jobs, 121 match the keyword 'machine learning'. The postings count is the total.
 Johns Hopkins APL:

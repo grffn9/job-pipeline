@@ -65,7 +65,10 @@ whose AppArmor or kernel settings refuse unprivileged user namespaces (some Ubun
 `JOB_PIPELINE_AGENT_SANDBOX=off` in `.env` to run the agent's shell without the sandbox.
 Under the sandbox LibreOffice can't start (it needs a unix socket and a writable `/tmp`, which
 the sandbox blocks), so job-pipeline runs the one-page PDF check itself, outside the sandbox,
-after each document is saved; the agent's shell has no LibreOffice. Either way the agent gets
+after each document is saved; the agent's shell has no LibreOffice. The image also has OpenAI's
+Codex CLI (pinned by `CODEX_CLI_VERSION` in the Dockerfile), which builds packets for accounts on
+an OpenAI key alone, in the same kind of sandbox under the same seccomp profile; with the sandbox
+off it builds none. Either way the agent gets
 only an allowlisted environment: no API keys, GitHub tokens or cloud
 credentials.
 
@@ -246,9 +249,12 @@ Antigravity plans through their CLIs, the portal gives your profile alone one mo
 then ChatGPT, then Antigravity). Set `AI_PLANS_URL` only if it isn't at the default,
 `http://ai-plans:8092/v1`.
 
-It takes only the tasks that need no web search and no tools: classifying, enriching and rating
-jobs, reading a pasted posting and drafting titles. Company suggestions, site scans and other web
-tasks, and the Apply agent, still need a provider that can do them. It is never the server's own
+Every AI step but the Apply agent runs on them. Tasks that need the web (company suggestions,
+commute tiers, finding job boards, site scans and company culture) ask for the model `plans-web`,
+which lets the plans search the web and read public pages, with no other tools. Against an
+`ai-plans` without that model, or when it fails, `plans` still answers the first three from what
+the models know, which can be out of date: check the lists; a proposed board is saved only once it
+answers with postings. The Apply agent still needs a provider that can run it. It is never the server's own
 AI: nobody else's account uses it, the single-user CLI doesn't either, and like any profile key it
 stays in memory and out of every CLI the app starts.
 

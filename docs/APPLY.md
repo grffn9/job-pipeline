@@ -133,6 +133,18 @@ limits back it up:
   `JOB_PIPELINE_AGENT_SANDBOX=off` turns it off. There is no sandbox on Windows or for
   `--interactive` sessions (you approve what runs). Copilot has one of a different kind, below.
 
+**Codex builds packets only for a ui account on its own OpenAI key**, headless, and only inside
+its OS sandbox (bubblewrap on Linux, Seatbelt on macOS). It has no list of allowed commands, so
+its sandbox, which covers its file edits as well as its commands, is stricter: they can read the
+packet, uv and the system's own programs, and nothing else on the machine; write only the packet,
+the agents' uv cache and a temp folder; and reach only PyPI. Its commands don't get the key. It
+runs with none of the server's `~/.codex`: each run has a settings folder of its own, deleted when
+it ends, with web search, MCP servers, plugins, hooks and subagents off, and settings or
+instructions found in the packet are ignored. Apply starts the sandbox once before each run and
+stops with the reason if it can't. [tests/test_codex_sandbox.py](../tests/test_codex_sandbox.py)
+checks all of this with the real CLI and a stand-in for OpenAI's API; it runs on Linux where
+`codex` is installed (CI does). The sandbox hasn't been tried on macOS.
+
 **Copilot's sandbox covers files, not the network.** On macOS and Linux, a headless copilot runs
 whole inside an OS sandbox of job-pipeline's own (`sandbox-exec` on macOS; bubblewrap on Linux,
 which you install). It can't read the private paths listed above, except the packet it is
@@ -174,6 +186,24 @@ taken down since doesn't stop it). `--open` opens a job's apply page and packet 
 or straight away when it is already `ready` (`--rebuild` builds a `ready` job again). Only an
 `http://` or `https://` link reaches the browser: any other stored link (a file path, say, from
 an imported workbook) is skipped with a note, and just the folder opens.
+
+## Word on a Mac
+
+LibreOffice is used first where it is installed. Without it, the one-page check and the review's
+PDF previews go through Microsoft Word on macOS:
+
+- **Open Word once yourself first**, so it has set up its folder and finished its first-run screens.
+- **Allow the two permissions macOS may ask for** the first time: to control Microsoft Word (System
+  Settings → Privacy & Security → Automation) and to access data from other apps. They belong to
+  the app that started job-pipeline, such as Terminal. A prompt nobody answers makes that check
+  fail after two minutes at most, never the packet; `notes.md` says so.
+- job-pipeline opens a copy of the document read-only in Word's own folder
+  (`~/Library/Containers/com.microsoft.Word/Data`), with macros off where Word allows it, and
+  removes the copy afterwards. It closes only that copy: your other documents stay open, and so
+  does Word. If an export hangs, its copy may stay open in Word; close it without saving.
+
+This follows Word's published scripting dictionary and is tested with a faked Word; it has not yet
+been run on a real Mac. To try it there: `JOB_PIPELINE_REAL_WORD=1 uv run pytest tests/test_pages.py`.
 
 ## Filling the form (apply --fill)
 
@@ -220,8 +250,9 @@ What it fills:
 - Your `location` in Lever's and Ashby's location fields and in questions about where you live
   now ("Where are you currently located?", "What is the address from which you plan on
   working?"), and your `current_company` in Lever's `org` and "Current company" questions. In a
-  location autocomplete it picks the first suggestion that starts with what it typed, and leaves
-  the field (and says so) when none does. Questions about where you'd like to work are left.
+  location autocomplete it picks the first suggestion that starts with what it typed, with a US
+  state's two letters also read as its name ("Burlington, VT" takes "Burlington, Vermont, United
+  States"), and leaves the field (and says so) when none does. Questions about where you'd like to work are left.
 - The packet's resume, and its cover letter where the form has a cover-letter upload.
 - A yes/no question on work authorization or on sponsorship, only with the answer your profile
   states. One that asks "authorized to work without the need for sponsorship?" is answered yes
@@ -277,6 +308,8 @@ How it works:
    profile the fill uses (`JOB_PIPELINE_BROWSER`, and `browser-profile/` or
    `JOB_PIPELINE_BROWSER_PROFILE`, an account's own with `--account`), so a board you signed in
    to there stays signed in for the read too.
+   When the review's **Read it in a browser** read the same form in the last day, the build uses
+   that read and starts no second browser run; notes.md says when it was read.
 2. **Builds the packet**: If the job is new, its application packet (tailored resume, optional
    letter, and essay drafts) is built using the discovered form details.
 3. **Fills from the packet and profile**: The agent fills contact details, current location and
@@ -286,6 +319,14 @@ How it works:
    letter where asked), and enters drafted essay answers.
 4. **Hands over for submission**: The agent never submits the application. The visible browser
    remains open for you to verify the answers, complete any remaining fields, and submit.
+
+**Several jobs**: `apply 12 15 --agent-fill` and `apply --top 3 --agent-fill` build every new job
+first, then have the agent fill each form in turn, each in its own tab of one browser that stays
+open until you close it. A job that can't be built, has no resume, stops on a blocker or has a rule
+on applicants using AI is reported, and the others still run. It exits 0 only when every job's form
+was filled cleanly. This needs Playwright (`uv sync --extra fill`): job-pipeline opens the browser
+on the agent's profile, and each run's Playwright MCP attaches to it through a debugging port on
+127.0.0.1, open only while that browser is. Forms the builds couldn't read are read before it opens.
 
 **Signing in and verification checks**: When the agent stops on a sign-in, account step, CAPTCHA,
 or verification code (a Workday or Oracle tenant account, say) and you ran `apply` in a terminal,

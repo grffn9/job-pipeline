@@ -734,8 +734,9 @@ def ai_plans(monkeypatch):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             server.asked.append((self.path, self.headers, json.loads(body)))
-            reply = json.dumps(server.reply).encode()
-            self.send_response(server.status)
+            unknown = server.asked[-1][2]["model"] in server.unknown_models
+            reply = json.dumps({"error": {}} if unknown else server.reply).encode()
+            self.send_response(404 if unknown else server.status)
             for name, value in server.headers.items():
                 self.send_header(name, value)
             self.send_header("Content-Type", "application/json")
@@ -748,6 +749,7 @@ def ai_plans(monkeypatch):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.asked, server.status, server.headers = [], 200, {}
+    server.unknown_models = set()
     server.reply = {
         "choices": [{"message": {"role": "assistant", "content": ANSWER}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 12, "completion_tokens": 5},
@@ -763,7 +765,7 @@ def ai_plans(monkeypatch):
 def test_a_tool_free_task_runs_on_ai_plans_with_the_token(service, ada, ai_plans):
     service.answer(PLANS)
     backend = llm.user_backend(ada.path.parent, credential=ada)
-    assert [b.id for b in backend.backends] == ["plans"]
+    assert [b.id for b in backend.backends] == ["plans", "plans-web"]
     assert backend.run("Which of these titles fit?", task="classify") == ANSWER
     ((path, headers, body),) = ai_plans.asked
     assert path == "/v1/chat/completions"
@@ -811,18 +813,51 @@ def test_on_model_backends_ai_plans_is_an_openai_backend_bound_to_the_person(
     assert sent["user"]["keys"] == {"AI_PLANS_KEY": PLANS_KEY, "OPENAI_API_KEY": PROFILE_OPENAI}
 
 
-def test_tasks_that_search_the_web_never_go_to_ai_plans(service, ada, ai_plans):
+RECALLED = {"suggest_companies", "draft_commute", "find_board"}
+
+
+def test_web_tasks_go_to_the_plans_that_search(service, ada, ai_plans):
     service.answer(PLANS)
     backend = llm.user_backend(ada.path.parent, credential=ada)
     for name, task in backend.tasks.items():
+        wanted = ["plans"]
         if task.web:
-            assert backend.ranked(name) == []
-            with pytest.raises(llm.LLMError, match="no AI model"):
-                backend.run("Find companies like these", task=name)
-        else:
-            assert [b.id for b in backend.ranked(name)] == ["plans"]
-    assert backend.ranked("classify", web=True) == []  # asked to search on a plain task
-    assert ai_plans.asked == []
+            wanted = ["plans-web", "plans"] if name in RECALLED else ["plans-web"]
+        assert [b.id for b in backend.ranked(name)] == wanted
+    assert backend.run("Scan this site", task="scan_site") == ANSWER
+    ((_, headers, body),) = ai_plans.asked
+    assert body["model"] == "plans-web" and headers["Authorization"] == f"Bearer {PLANS_KEY}"
+    assert body["messages"][0]["content"] == "Scan this site"
+    assert "plugins" not in body  # OpenRouter's, not ai-plans'
+
+
+def test_on_model_backends_the_plans_search_without_openrouters_plugin(
+    service, ada, fake_bridge, monkeypatch
+):
+    fake_bridge.handlers["run"] = lambda **kw: {"text": ANSWER}
+    service.answer(PLANS)
+    monkeypatch.setitem(ai_adapters.ADAPTERS, "openai", ai_adapters.run_openai)
+    llm.user_backend(ada.path.parent, credential=ada).run("Scan this site", task="scan_site")
+    (sent,) = fake_bridge.sent("run")
+    (plans,) = sent["connections"]["backends"]
+    assert plans["model"] == "plans-web" and "extraBody" not in plans
+
+
+def test_plans_that_cant_search_still_suggest_companies_of_every_kind(service, ada, ai_plans):
+    ai_plans.unknown_models = {"plans-web"}  # an ai-plans from before it had web search
+    service.answer(PLANS)
+    ai_plans.reply["choices"][0]["message"]["content"] = (
+        '[{"name": "Globex", "why": "hires analysts", "careers": "https://globex.com/careers"}]'
+    )
+    backend = llm.user_backend(ada.path.parent, credential=ada)
+    kinds = [("large", "Large companies", 5), ("startup", "Startups", 5)]
+    found = llm.suggest_companies(["Finance"], ["Analyst"], backend, company_types=kinds)
+    assert [c["name"] for c in found] == ["Globex"]
+    recalled = [body for _, _, body in ai_plans.asked if body["model"] == "plans"]
+    assert len(recalled) == 2
+    for body in recalled:
+        assert body["messages"][0]["content"].startswith(router.NO_WEB_NOTE)
+        assert not {"tools", "plugins", "web_search_options"} & set(body)
 
 
 def test_the_profiles_preferred_provider_comes_first(service, ada):
@@ -834,7 +869,8 @@ def test_the_profiles_preferred_provider_comes_first(service, ada):
     first = llm.user_backend(ada.path.parent, credential=ada).ranked("classify")[0]
     assert first.id == "plans"
     web = llm.user_backend(ada.path.parent, credential=ada).ranked("suggest_companies")
-    assert web and all(b.id != "plans" for b in web)  # preferred or not
+    # preferred or not, the plans can't search: they come after every model that can
+    assert len(web) > 1 and [b.id for b in web].index("plans") == len(web) - 1
 
 
 def test_nothing_uses_ai_plans_without_the_persons_token(service, ada, monkeypatch):
@@ -876,7 +912,7 @@ def test_the_page_calls_the_plans_your_plans_and_never_shows_the_token(service, 
     assert status == 200 and PLANS_KEY not in json.dumps(view)
     (plans,) = [p for p in view["providers"] if p["connected"]]
     assert (plans["id"], plans["label"], plans["methods"]) == ("plans", "Your plans", [])
-    assert not plans["packets"] and not plans["web"]
+    assert not plans["packets"] and plans["web"]
     assert view["active_provider"] == "plans" and view["ai"] and not view["agent"]
 
 

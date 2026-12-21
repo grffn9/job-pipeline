@@ -30,7 +30,7 @@ flowchart LR
 - **Runs in a browser or a terminal.** The web page has a profile survey, the job table, packet
   review and interview prep. [Web page](docs/WEB.md) · [Command line](docs/CLI.md)
 - **Takes several users.** Each account has its own files and connects its own AI, with the keys
-  encrypted on disk, and may set a monthly spending cap on it that Apply, AI-checked scans and
+  encrypted on disk, and may set a monthly spending cap per provider that Apply, AI-checked scans and
   setup drafts all count toward. [Hosting it](docs/DEPLOY.md) · [Your own AI](docs/WEB.md#accounts)
 
 It never submits an application, and never tries to get past a login or a CAPTCHA.
@@ -80,8 +80,9 @@ The same steps work on Windows, macOS and Linux.
    for `apply`, Copilot, whose OS sandbox leaves the network open) whatever keys are set. `uv run job-pipeline models` lists which models
    can run here and why the others can't. With none at all, scan with `--llm none` (regex only).
 5. **PDF export,** for `apply`'s one-page check, which job-pipeline runs itself: LibreOffice
-   (`soffice`) anywhere, or Microsoft Word on Windows. Without either the check is skipped, and
-   each packet's `notes.md` says so.
+   (`soffice`) anywhere, or Microsoft Word on Windows or macOS
+   ([Word on a Mac](docs/APPLY.md#word-on-a-mac) asks for permission the first time). Without
+   either the check is skipped, and each packet's `notes.md` says so.
 6. **Check it:** `uv run job-pipeline scan --dry-run --only Anthropic` prints matches without
    saving anything, and `uv run job-pipeline ui` opens the page at `http://127.0.0.1:8737/`
    ([more](docs/WEB.md)).

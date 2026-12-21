@@ -41,7 +41,7 @@ from urllib.request import Request, urlopen
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from . import http, model_backends  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
+from . import codex_agent, http, model_backends  # noqa: F401  (verifies TLS with the OS trust store, as every fetch here does)
 from .db import DBError, JobDB
 from .llm import (
     API_KEY_VARS,
@@ -49,6 +49,7 @@ from .llm import (
     OPENROUTER_ANTHROPIC_URL,
     OWN_AGENT_VAR,
     OWN_CAP_VAR,
+    OWN_CAPS_VAR,
     OWN_KEY_VAR,
     OWN_LOGINS_VAR,
     OWN_PROVIDER_VAR,
@@ -62,7 +63,7 @@ ACCOUNT_FILE = "account.json"  # in each account's folder: {"identity": its emai
 SECRET_VAR = "JOB_PIPELINE_SECRET_KEY"  # the Fernet key own AI keys are encrypted with
 CREDENTIAL_FILE = "ai-keys.enc"  # provider keys and connection settings, encrypted
 LEGACY_CREDENTIAL_FILE = "ai-key.enc"  # one Anthropic key, as accounts kept it before
-CAP_FILE = "ai-cap.json"  # the monthly cap the account set on its own key, beside the key file
+CAP_FILE = "ai-cap.json"  # the monthly caps the account set on its own keys, beside the key file
 LEGACY_PREFERRED_FILE = "ai-preferred.json"
 PREFERRED = "_preferred"  # null leaves no selection, an absent field keeps automatic selection
 MAX_CAP = 100_000  # USD a month: past this, a typo rather than a budget
@@ -284,7 +285,7 @@ class Provider:
     auth: str  # the header the key goes in: "x-api-key", "x-goog-api-key" or "bearer"
     refused: tuple[int, ...] = (401, 403)  # check statuses that mean the key is refused
     placeholder: str = ""
-    agent: bool = False  # signs in the agent that builds packets (Claude Code, or Copilot's)
+    agent: bool = False  # signs in the agent that builds packets (Claude Code, Copilot's or Codex)
     web: bool = False  # has models that search the web (company suggestions, site scans)
     # How it connects by signing in, besides a pasted key: "oauth" (a redirect, OpenRouter's
     # PKCE), "device" (a code typed at the provider, GitHub's device flow) or "terminal" (the
@@ -305,6 +306,7 @@ OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/auth/keys"
 ANTHROPIC = "anthropic"
 OPENROUTER = "openrouter"
 CLAUDE = "claude"  # a Claude Pro or Max plan, signed in to Claude Code
+OPENAI = "openai"
 COPILOT = "copilot"  # a GitHub Copilot plan, through the copilot CLI
 NEVER = re.compile(r"(?!)")
 PROVIDERS: dict[str, Provider] = {
@@ -340,11 +342,11 @@ PROVIDERS: dict[str, Provider] = {
             "with the Copilot Requests permission.",
         ),
         Provider(
-            "openai", "OpenAI", "OPENAI_API_KEY",
+            OPENAI, "OpenAI", "OPENAI_API_KEY",
             re.compile(r"sk-(?!ant-|or-)[A-Za-z0-9_-]{20,500}"),
             "https://platform.openai.com/api-keys", "https://api.openai.com/v1/models",
-            "bearer", placeholder="sk-…",
-            note="GPT models.",
+            "bearer", placeholder="sk-…", agent=True,
+            note="GPT models, billed per token.",
         ),
         Provider(
             "gemini", "Google Gemini", "GEMINI_API_KEY",
@@ -391,7 +393,8 @@ PROVIDERS: dict[str, Provider] = {
 PLANS = "plans"
 PLANS_PROVIDER = Provider(
     PLANS, "Your plans", PLANS_KEY_VAR,
-    re.compile(r"plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"), "", "", "bearer", pasted=False,
+    re.compile(r"plans\.[A-Za-z0-9_-]{10,700}\.[0-9a-f]{64}"), "", "", "bearer",
+    web=True, pasted=False,
     note="Your own Claude, ChatGPT and Antigravity plans, which this server runs for you. Your AI "
     "profile in the portal connects them.",
 )  # fmt: skip
@@ -404,7 +407,7 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 GITHUB_APP_VARS = ("GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET")
 REFRESH_EARLY = 300  # seconds before an expiring GitHub token runs out that it is refreshed
 # The order the agent that builds packets signs in by: a plan before per-token billing.
-AGENT_ORDER = (CLAUDE, ANTHROPIC, OPENROUTER, COPILOT)
+AGENT_ORDER = (CLAUDE, ANTHROPIC, OPENROUTER, COPILOT, OPENAI)
 META = "_meta"  # beside the keys: an expiring GitHub token's refresh token and expiry
 OAUTH_TTL = 600  # seconds: OpenRouter's codes last 10 minutes
 CODE_RE = re.compile(r"[A-Za-z0-9._~-]{1,500}")
@@ -435,6 +438,19 @@ def github_app(environ: Mapping[str, str] | None = None) -> GitHubApp | None:
     env = os.environ if environ is None else environ
     client_id, secret = ((env.get(v) or "").strip() for v in GITHUB_APP_VARS)
     return GitHubApp(client_id, secret) if client_id else None
+
+
+def no_agent(provider_id: str) -> str:
+    """Why this server can't run the agent that provider signs in, or "" when it can: OpenAI's
+    is Codex, which runs only in its OS sandbox (codex_agent.unavailable)."""
+    return codex_agent.unavailable() if provider_id == OPENAI else ""
+
+
+def builders() -> str:
+    """The providers whose AI builds packets on this server, for a message: "Claude, Anthropic,
+    OpenRouter or GitHub Copilot"."""
+    names = ["Claude", *(PROVIDERS[p].label for p in AGENT_ORDER[1:] if not no_agent(p))]
+    return f"{', '.join(names[:-1])} or {names[-1]}"
 
 
 def provider(name: str) -> Provider:
@@ -785,8 +801,9 @@ class Credential:
 
     def agent_provider(self) -> str | None:
         """What the agent that builds packets signs in with (AGENT_ORDER): the preferred agent
-        provider if switched to one, else the Claude plan, the Anthropic key, OpenRouter's, or
-        the Copilot plan. None for none of those (or keys that can't be read)."""
+        provider if switched to one, else the Claude plan, the Anthropic key, OpenRouter's, the
+        Copilot plan or the OpenAI key, where this server can run its agent
+        (no_agent). None for none of those (or keys that can't be read)."""
         try:
             return self._agent_provider(self._read())
         except CredentialError:
@@ -796,9 +813,9 @@ class Credential:
         self._migrate_preferred(data)
         connected = self._connected(data)
         pref = data.get(PREFERRED)
-        if pref in connected and self.known[pref].agent:
+        if pref in connected and self.known[pref].agent and not no_agent(pref):
             return pref
-        return next((p for p in AGENT_ORDER if p in connected), None)
+        return next((p for p in AGENT_ORDER if p in connected and not no_agent(p)), None)
 
     def can_run_agent(self) -> bool:
         return self.agent_provider() is not None
@@ -1060,28 +1077,41 @@ class Credential:
         key = exchange_code(code, verifier)
         return self.save(key, wanted.id)
 
-    # --- the monthly cap the account set on its own keys, kept beside them, not in them
+    # --- the monthly caps the account set on its own keys, kept beside them, not in them:
+    # {"monthly_usd": for every provider without one of its own, "providers": {id: its own}},
+    # each USD or null for no cap, and left out where the model list's limits apply. A file
+    # from before caps were per provider holds monthly_usd alone.
 
     @property
     def cap_path(self) -> Path:
         return self.path.with_name(CAP_FILE)
 
     def cap(self) -> float | None:
-        """The account's monthly cap on its own key in USD, math.inf for no cap, or None when
-        it has set none (or the file can't be read): the model list's limits apply."""
-        try:
-            usd = json.loads(self.cap_path.read_text(encoding="utf-8"))["monthly_usd"]
-        except (OSError, ValueError, TypeError, KeyError):
-            return None
-        if usd is None:
-            return math.inf
-        if isinstance(usd, bool) or not isinstance(usd, int | float):
-            return None
-        return float(usd) if math.isfinite(usd) and 0 < usd <= MAX_CAP else None
+        """The account's monthly cap in USD on each provider without one of its own (caps),
+        math.inf for no cap, or None when it has set none (or the file can't be read): the
+        model list's limits apply."""
+        return _saved_cap(self._saved_caps(), "monthly_usd")
 
-    def set_cap(self, usd: float | None) -> None:
-        """Set the monthly cap on the account's own key: an amount in USD, or None for no
-        cap. CredentialError for anything else."""
+    def caps(self) -> dict[str, float]:
+        """The monthly caps the account set for one provider each, {provider id: USD, or
+        math.inf for no cap}, which win over cap() there."""
+        saved = self._saved_caps().get("providers")
+        saved = saved if isinstance(saved, dict) else {}
+        return {p: c for p in PROVIDER_KEY_VARS if (c := _saved_cap(saved, p)) is not None}
+
+    def _saved_caps(self) -> dict:
+        try:
+            saved = json.loads(self.cap_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    def set_cap(self, usd: float | None, provider_id: str | None = None) -> None:
+        """Set the monthly cap on one provider's key, or with no provider on every one's,
+        replacing any set for one: an amount in USD, or None for no cap. CredentialError for
+        anything else, or a provider whose use has no price here (a plan)."""
+        if provider_id is not None and provider_id not in PROVIDER_KEY_VARS:
+            raise CredentialError("a cap is for a provider you connect with an API key")
         if usd is not None:
             if (
                 isinstance(usd, bool)
@@ -1093,10 +1123,17 @@ class Credential:
                     f"a monthly cap is an amount in US dollars above $0 and up to ${MAX_CAP:,}"
                 )
             usd = round(float(usd), 2) or 0.01
-        self.cap_path.parent.mkdir(parents=True, exist_ok=True)
-        part = self.cap_path.with_name(CAP_FILE + ".part")
-        part.write_text(json.dumps({"monthly_usd": usd}), encoding="utf-8")
-        os.replace(part, self.cap_path)
+        with self._lock:
+            saved: dict = {"monthly_usd": usd}
+            if provider_id is not None:
+                saved = self._saved_caps()
+                others = saved.get("providers")
+                others = others if isinstance(others, dict) else {}
+                saved["providers"] = others | {provider_id: usd}
+            self.cap_path.parent.mkdir(parents=True, exist_ok=True)
+            part = self.cap_path.with_name(CAP_FILE + ".part")
+            part.write_text(json.dumps(saved), encoding="utf-8")
+            os.replace(part, self.cap_path)
 
     def user_ai(self) -> dict:
         """The UserAi structure for `model-backends` `forUser`."""
@@ -1110,7 +1147,7 @@ class Credential:
 
     def environ(self) -> dict[str, str]:
         """The settings a run on its own AI gets: each key, each plan's login (logins), the
-        flag that keeps it to them, its monthly cap (blank: the model list's), what its packet
+        flag that keeps it to them, its monthly caps (blank: the model list's), what its packet
         agent signs in with (OWN_AGENT_VAR), and every server AI sign-in, GitHub token and the
         secret blanked. CredentialError when it has none, or its keys can't be read."""
         data = self._read()  # once: a profile in the portal can change between two readings
@@ -1125,7 +1162,8 @@ class Credential:
             env |= login
         env |= {
             OWN_KEY_VAR: "1",
-            OWN_CAP_VAR: "" if cap is None else NO_CAP if cap == math.inf else f"{cap:g}",
+            OWN_CAP_VAR: "" if cap is None else _cap_text(cap),
+            OWN_CAPS_VAR: ",".join(f"{p}={_cap_text(c)}" for p, c in self.caps().items()),
             OWN_AGENT_VAR: agent,
             OWN_LOGINS_VAR: ",".join(logins),
             OWN_PROVIDER_VAR: pref,
@@ -1134,6 +1172,23 @@ class Credential:
             or_env = _openrouter_agent_env(keys[PROVIDERS[OPENROUTER].env])
             env |= OPENROUTER_AGENT_MODELS | or_env
         return env
+
+
+def _saved_cap(saved: Mapping[str, object], key: str) -> float | None:
+    """The cap ai-cap.json holds under key: USD, math.inf for null (no cap), or None when it
+    holds none there or something that isn't one."""
+    if key not in saved:
+        return None
+    usd = saved[key]
+    if usd is None:
+        return math.inf
+    if isinstance(usd, bool) or not isinstance(usd, int | float):
+        return None
+    return float(usd) if math.isfinite(usd) and 0 < usd <= MAX_CAP else None
+
+
+def _cap_text(cap: float) -> str:
+    return NO_CAP if cap == math.inf else f"{cap:.10g}"
 
 
 def _openrouter_agent_env(key: str) -> dict[str, str]:

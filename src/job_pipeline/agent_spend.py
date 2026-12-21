@@ -1,10 +1,12 @@
 """What an apply or revise run's packet agent spends on an account's own key, under its cap.
 
 The router keeps a run on an account's own key under the monthly cap it set (Router.load
-own_cap) for every call it routes, but the packet agent is Claude Code, signed in with that
-key (or through OpenRouter with the account's OpenRouter key), which bills the provider
-directly. AgentSpend writes what each agent run reports it cost (agent.read_result) into the
-run's AI ledger under the model list's account the cap applies to (claude-api, or openrouter),
+own_cap and own_caps) for every call it routes, but the packet agent is Claude Code, signed in
+with that key (or through OpenRouter with the account's OpenRouter key), which bills the provider
+directly. On an OpenAI key it is Codex, which reports the tokens it used rather than a price:
+they are priced from the model list, cached input at the full rate, so never under what OpenAI
+bills by it. AgentSpend writes what each agent run cost (agent.read_result) into the run's AI
+ledger under the model list's account the cap applies to (claude-api, openrouter or openai-api),
 so the router's budgets count it too, and says when that account is over its cap, so a run
 starts no job then (Router.blocked's check, with when the window frees). It records amounts,
 never a prompt or a reply. A run on a Claude or Copilot plan has no per-call price, and none.
@@ -19,20 +21,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agent, router
+from . import agent, codex_agent, router
 from .ai_usage import Ledger, Limit, when
-from .llm import LLMError, own_cap, own_keys
+from .llm import LLMError, own_cap, own_caps, own_keys
 
 # What the packet agent signs in with (llm.OWN_AGENT_VAR) -> the model list's account it bills.
-ACCOUNTS = {"anthropic": "claude-api", "openrouter": "openrouter"}
+ACCOUNTS = {"anthropic": "claude-api", "openrouter": "openrouter", "openai": "openai-api"}
 BACKEND = "claude-code-agent"  # the ledger's backend for the agent's spend
+CODEX_BACKEND = "codex-agent"
 _WINDOW_WORDS = {"hour": "hourly", "day": "daily", "week": "weekly", "month": "monthly"}
 
 
 def billed_account(environ: Mapping[str, str] | None = None) -> str | None:
     """The model list's account a run's packet agent bills on the account's own key: claude-api
-    for its Anthropic key, openrouter for its OpenRouter key; None off its own key, or on a
-    plan (Claude or Copilot), which has no per-call price."""
+    for its Anthropic key, openrouter for its OpenRouter key, openai-api
+    for its OpenAI key; None off its own key, or on a plan (Claude or Copilot), which has no
+    per-call price."""
     env = os.environ if environ is None else environ
     if own_keys(env) is None:
         return None
@@ -46,9 +50,10 @@ def billed_account(environ: Mapping[str, str] | None = None) -> str | None:
 
 def caps_for(account: str, environ: Mapping[str, str] | None = None) -> tuple[Limit, ...]:
     """The caps on account for a run on the account's own key, as Router.load sets them: the
-    monthly cap the account set (llm.own_cap; none when it chose no cap), else the model list's
-    limits on that account."""
-    cap = own_cap(environ)
+    monthly cap the account set for that provider (llm.own_caps), else for all of them
+    (llm.own_cap; none when it chose no cap), else the model list's limits on that account."""
+    provider = next((p for p, a in ACCOUNTS.items() if a == account), "")
+    cap = own_caps(environ).get(provider, own_cap(environ))
     if cap == math.inf:
         return ()
     if cap is not None:
@@ -99,12 +104,33 @@ class AgentSpend:
             )
         return ""
 
+    def _listed(self, spec: agent.AgentSpec) -> router.BackendSpec | None:
+        """The model list's entry, with its price, for the model Codex runs."""
+        model = spec.model or codex_agent.MODEL
+        found = (b for b in router.load_config().backends if b.account == self.account)
+        return next((b for b in found if b.model == model and b.price_output > 0), None)
+
+    def check_priced(self, spec: agent.AgentSpec) -> None:
+        """LLMError when a run's cost couldn't be told, and so would never count toward a cap:
+        Codex on a model the model list has no price for."""
+        if spec.name == "codex" and self._listed(spec) is None:
+            raise LLMError(
+                f"the AI model list has no price for {spec.model or codex_agent.MODEL} on "
+                f"{self.account}, so what Codex spends couldn't count toward a spending cap"
+            )
+
+    def price(self, spec: agent.AgentSpec, tokens: codex_agent.Tokens) -> float | None:
+        """USD for the tokens a Codex run used, at the model list's price."""
+        listed = self._listed(spec)
+        return listed.cost(tokens) if listed is not None else None
+
     def record(self, usd: float | None) -> None:
         """Keep what one agent run cost (USD; None or 0: nothing known, nothing kept). A ledger
         that can't be written loses only this record: the run goes on."""
         if usd is None or not math.isfinite(usd) or usd <= 0:
             return
         try:
-            self.ledger.spend(self.account, BACKEND, usd)
+            backend = CODEX_BACKEND if self.account == ACCOUNTS["openai"] else BACKEND
+            self.ledger.spend(self.account, backend, usd)
         except OSError as e:
             logging.getLogger(__name__).warning("couldn't record the agent's spend: %s", e)

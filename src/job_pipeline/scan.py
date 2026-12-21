@@ -31,13 +31,20 @@ MAX_CANDIDATES = 250  # per company, after the title prefilter
 
 
 class CultureBook(Protocol):
-    """Where a company's culture score is kept between scans (company_book.CompanyBook)."""
+    """Where a company's culture score and the AI's judgement of its job security are kept
+    between scans (company_book.CompanyBook)."""
 
     def culture_score(self, name: str) -> int | None:
         """The company's score while it is fresh, else None."""
 
     def record_culture(self, name: str, score: int) -> None:
         """Keep the company's score as read now."""
+
+    def stability_signal(self, name: str) -> int | None:
+        """The judgement of the company (1 or -1) while it is fresh, else None."""
+
+    def record_stability(self, name: str, signal: int) -> None:
+        """Keep the judgement of the company (1, -1 or 0) as made now."""
 
 
 @dataclass
@@ -255,14 +262,43 @@ def _details(src: Source | None, job: Job, params: dict) -> None:
         pass
 
 
-def _company_stability(company: str, backend) -> Callable[[], int]:
-    """The AI's judgement of how secure a job at company looks (llm.rate_company_stability),
-    asked the first time it is wanted and remembered, so a scan judges each company once."""
+def _company_stability(
+    company: str, backend, book: CultureBook | None = None, kind: str = ""
+) -> Callable[[], int]:
+    """How secure a job at company looks when a posting doesn't say, from the survey's kind of
+    company for it (prefs employer_types) and the AI. A public one (government, a nonprofit, a
+    university) is stable, with nothing asked. Any other takes the AI's judgement
+    (llm.company_stability_answer, with the kind as a hint), or no signal without the AI. It is
+    asked the first time it is wanted and remembered, so a scan judges each company once. With
+    a book, a judgement it keeps that is still fresh is used instead of asking, and a new one
+    is kept there; a failed or unusable answer is never kept, and an "unknown" one never
+    counts as fresh, so the next scan asks again. The book is best-effort, as in
+    _company_culture."""
     judged: list[int] = []
+
+    def ask() -> int:
+        if kind == "public":
+            return stability.STABLE
+        if backend is None:
+            return stability.NO_SIGNAL
+        if book is not None:
+            try:
+                kept = book.stability_signal(company)
+            except (OSError, ValueError):  # unreadable: ask, as with nothing kept
+                kept = None
+            if kept is not None:
+                return kept
+        signal = llm.company_stability_answer(company, backend, kind)
+        if signal is not None and book is not None:
+            try:
+                book.record_stability(company, signal)
+            except (OSError, ValueError):  # not kept: asked again next scan
+                pass
+        return signal or 0
 
     def judge() -> int:
         if not judged:
-            judged.append(llm.rate_company_stability(company, backend))
+            judged.append(ask())
         return judged[0]
 
     return judge
@@ -432,8 +468,8 @@ def scan_company(
     """Fetch, filter, merge, classify and enrich one company's postings. Without prefs nothing
     is filtered and matches rank FDE first. Without a target (the setup survey's job titles and
     level) it looks for AI/ML and forward-deployed roles at entry or mid level. culture_book
-    keeps the company's culture score between scans (_company_culture); without the AI it is
-    neither read nor written."""
+    keeps the company's culture score and job security between scans (_company_culture,
+    _company_stability); without the AI it is neither read nor written."""
     prefs = prefs or Prefs()
     res = Result(company)
     try:
@@ -508,7 +544,8 @@ def scan_company(
 
         with ThreadPoolExecutor(4) as pool:
             problems = dict(zip(map(id, matches), pool.map(_link_problem, matches), strict=True))
-        judge = _company_stability(company.name, backend) if backend is not None else None
+        kind = prefs.type_of(company.name)
+        judge = _company_stability(company.name, backend, culture_book, kind)
         opens = [j for j in matches if not problems[id(j)]]
         _fill(opens, src, company.params, backend, prefs.mission, judge)
 
