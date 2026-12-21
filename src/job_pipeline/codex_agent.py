@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,6 +44,9 @@ FEATURES_OFF = (
 )  # fmt: skip
 # Codex keeps these from being written in a workspace, leaving an empty folder for each.
 MOUNT_POINTS = (".agents", ".aws", ".codex", ".git")
+
+# How a run fails when OpenAI doesn't take the key.
+KEY_REFUSED = re.compile(r"\b401\b|(?:incorrect|invalid) api key", re.I)
 
 
 @dataclass(frozen=True)

@@ -41,6 +41,7 @@ from . import (
     agent,
     agent_fill,
     applicant,
+    codex_agent,
     field_conventions,
     forms,
     onboarding,
@@ -2235,11 +2236,12 @@ class _Job:
                 raise _Failed(f"the {_KINDS[kind]} run timed out after {minutes} min {logs}")
             if res.returncode != 0:
                 last = _last_line(res.err) or _last_line(res.out)
-                if SIGNED_OUT.search(f"{res.err}\n{res.out}"):
-                    if self.opts.agent.name == "codex":
+                if self.opts.agent.name == "codex":
+                    if codex_agent.KEY_REFUSED.search(last):
                         raise _Failed(
                             f"OpenAI refused your key ({last}): check it in Profile {logs}"
                         )
+                elif SIGNED_OUT.search(f"{res.err}\n{res.out}"):
                     raise _Failed(
                         f"the {self.opts.agent.name} agent isn't signed in ({last}). Sign it in "
                         "here, or on a server set CLAUDE_CODE_OAUTH_TOKEN from `claude "

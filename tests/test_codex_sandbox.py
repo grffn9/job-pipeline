@@ -42,7 +42,7 @@ class Model(ThreadingHTTPServer):
 
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Turn)
-        self.turns, self.sent, self.keys = [], [], set()
+        self.turns, self.sent, self.keys, self.refuse = [], [], set(), False
 
     @property
     def outputs(self) -> list[str]:
@@ -63,6 +63,15 @@ class Turn(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.keys.add(self.headers["Authorization"])
+        if self.server.refuse:
+            error = {"message": "Incorrect API key provided.", "code": "invalid_api_key"}
+            data = json.dumps({"error": error}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         n = len(self.server.sent)
         self.server.sent.append(body)
         item = {"id": f"item{n}", "call_id": f"call{n}"} | self.server.turns[n]
@@ -134,6 +143,7 @@ def run(monkeypatch):
         return model.outputs
 
     yield SimpleNamespace(go=go, base=base, data=data, other=other, packet=packet, model=model,
+        runner=runner,
                           spend=spend)  # fmt: skip
     model.shutdown()
     model.server_close()
@@ -239,3 +249,11 @@ def test_it_writes_a_document_and_its_tokens_are_priced(run):
     assert run.spend.ledger.spent("openai-api", 3600) == pytest.approx(0.003)
     left = {p.name for p in run.packet.iterdir()}
     assert left == {".work", "resume.docx"}
+
+
+def test_a_key_openai_refuses_ends_the_run_saying_so(run):
+    run.model.refuse = True
+    spec, logs = agent.AgentSpec("codex"), run.packet / ".work" / "r"
+    res = run.runner.headless(spec, "Go.", run.packet, logs, 180)
+    assert res.returncode != 0 and codex_agent.KEY_REFUSED.search(res.err)
+    assert KEY not in res.err and run.spend.ledger.spent("openai-api", 3600) == 0

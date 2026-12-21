@@ -5,6 +5,7 @@ prompts: the agent is a FakeRunner, the posting is a canned Posting, and everyth
 tmp_path.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -17,9 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from job_pipeline import agent, apply, posting
+from job_pipeline import agent, apply, codex_agent, posting
 from job_pipeline import progress as progress_module
 from job_pipeline.agent import AgentSpec, RunResult
+from job_pipeline.agent_spend import AgentSpend
+from job_pipeline.ai_usage import Ledger
 from job_pipeline.db import DBError, JobDB
 from job_pipeline.forms import Field
 from job_pipeline.models import Job
@@ -175,6 +178,7 @@ class Env:
         row=None,
         survey=None,
         person="",
+        agent="claude",
         **opts,
     ):
         """Build job_id from its row as it is now, or from row: a snapshot read earlier."""
@@ -190,7 +194,7 @@ class Env:
                 survey=survey,
                 person=person,
                 prompts_dir=prompts_dir,
-                opts=apply.Options(AgentSpec("claude"), **opts),
+                opts=apply.Options(AgentSpec(agent), **opts),
                 runner=runner,
                 today=date(2026, 11, 20),
             )
@@ -2113,6 +2117,53 @@ def test_a_resume_over_one_page_gets_a_second_run_to_fit_it(env, rendered):
     assert "- One-page check: resume 1 page after a second run to fit it (Fake)" in notes
     assert "### Resume (fitting it to one page)\n\nTrimmed two bullets." in notes
     assert apply.docx_text(env.folder() / RESUME) == "Jane Doe\nShorter."
+
+
+def codex_runs(monkeypatch, tmp_path, *runs) -> tuple[apply.Runner, FakeRunner]:
+    """apply's own Runner on an OpenAI key, whose codex process is faked: each run plays the next
+    Run and says so in the events Codex writes."""
+    played = FakeRunner(list(runs))
+
+    def run_headless(argv, prompt, cwd, log_dir, timeout, env):
+        res = played.headless(AgentSpec("codex"), prompt, cwd, log_dir, timeout)
+        done = {"type": "item.completed", "item": {"type": "agent_message", "text": res.out}}
+        used = {"type": "turn.completed", "usage": {"input_tokens": 10**6, "output_tokens": 0}}
+        failed = {"type": "turn.failed", "error": {"message": res.err}}
+        events = [failed] if res.returncode else [done, used]
+        out, err, tokens = codex_agent.read_events("\n".join(map(json.dumps, events)))
+        return RunResult(res.returncode, False, out, err, None, tokens)
+
+    monkeypatch.setattr(agent, "headless_argv", lambda *a, **kw: ["codex"])
+    monkeypatch.setattr(agent, "run_env", lambda *a: contextlib.nullcontext({}))
+    monkeypatch.setattr(agent, "run_headless", run_headless)
+    spend = AgentSpend(Ledger(tmp_path / "ledger.jsonl"), "openai-api")
+    return apply.Runner(spend=spend), played
+
+
+def test_a_codex_build_gets_the_one_page_check_and_the_essays_as_claudes_does(
+    env, rendered, monkeypatch, tmp_path
+):
+    counts, _ = rendered
+    counts += [2, 1]
+    env.posting = Posting(POSTING, ESSAY_FORM, "describe")
+    reply = '```json\n{"placeholders": ["[product]"], "summary": "Two drafts."}\n```'
+    fitted = Run(paragraphs=("Jane Doe", "Shorter."))
+    essays = Run(answers=answers(WHY, STORY), reply=reply)
+    runner, played = codex_runs(monkeypatch, tmp_path, Run(), fitted, essays)
+    out, _ = env.build(runner, agent="codex", essays=True)
+    assert out.status == "built", out.message
+    assert [log.name for log in played.logs] == ["resume", "resume-fit", "questions"]
+    assert "resume 1 page after a second run to fit it" in notes_of(env)
+    assert out.drafted == 2 and "answers.md has blanks to fill: [product]" in out.flags
+    assert runner.spend.ledger.spent("openai-api", 3600) == 3  # each run's million tokens in
+
+
+def test_a_refused_openai_key_points_to_the_profile(env, monkeypatch, tmp_path):
+    refused = Run(save=False, returncode=1, err="unexpected status 401 Unauthorized")
+    runner, _ = codex_runs(monkeypatch, tmp_path, refused)
+    out, _ = env.build(runner, agent="codex")
+    assert out.status == "failed" and "OpenAI refused your key" in out.message
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in out.message
 
 
 def test_a_fitting_run_keeps_the_build_runs_review_notes(env, rendered):
