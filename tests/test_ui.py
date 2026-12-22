@@ -4342,7 +4342,7 @@ def test_the_export_streams_from_a_temporary_file_it_then_removes(site, temp_fil
     real = shutil.copyfileobj
 
     def copy(src, dst, *args):
-        if type(dst).__module__ == "socketserver":  # the reply, not a zip or sheet being built
+        if isinstance(dst, ui._ClientFile):  # the reply, not a zip or sheet being built
             streamed.append(src.tell())  # sent from the start of a file, not held as bytes
         return real(src, dst, *args)
 
@@ -4366,7 +4366,7 @@ def test_the_exports_temporary_file_goes_when_the_client_disconnects(site, temp_
     real = shutil.copyfileobj
 
     def hang_up(src, dst, *args):
-        if type(dst).__module__ != "socketserver":  # a zip or sheet being built
+        if not isinstance(dst, ui._ClientFile):  # a zip or sheet being built
             return real(src, dst, *args)
         calls.append(src)
         raise ConnectionResetError("the browser went away")
