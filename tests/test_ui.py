@@ -7742,6 +7742,74 @@ def test_a_built_packet_is_reviewed_revised_and_downloaded_from_a_dialog(site, b
     page.wait_for_selector("#review-dialog", state="hidden")
 
 
+def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, browser):
+    """A real browser loads a frame again whenever it is put back in the page, losing the
+    reader's place. Headless browsers may have no PDF viewer, so each PDF the server sends is
+    shown as a tall page saying how many pages it has, which scrolls like the viewer."""
+    from pypdf import PdfReader
+    from test_apply_build import write_docx
+    from test_pages import write_pdf
+
+    folder = packet(site, answers=False)
+    resume = folder / "4_Acme_AI_Resume.docx"
+    letter_may_finish = threading.Event()
+    versions = []  # each version of the resume rendered: the nth has n pages
+
+    def export(src, out):
+        if src.read_bytes() == resume.read_bytes():
+            versions.append(src)
+            return write_pdf(out / "rendered.pdf", len(versions))
+        letter_may_finish.wait(30)
+        return write_pdf(out / "rendered.pdf", 9)
+
+    with_pdfs(site, {"Fake": export})
+    page = jobs_page(site, browser)
+    loads = []
+
+    def show(route):
+        path = route.request.url.split("#")[0]
+        loads.append(path.rsplit("/", 1)[1])
+        pages = len(PdfReader(io.BytesIO(route.fetch().body())).pages)
+        body = f"<body style='height: 5000px'>pages: {pages}</body>"
+        route.fulfill(status=200, content_type="text/html", body=body)
+
+    page.route(re.compile(r"/api/review/\d+/(resume|letter)\.pdf"), show)
+
+    def wait_for_pdf(pages):
+        page.wait_for_function(
+            "text => { const f = document.querySelector('#review-preview iframe');"
+            " return f?.contentDocument?.body?.textContent === text; }",
+            arg=f"pages: {pages}",
+            timeout=30000,
+        )
+
+    scrolled = "document.querySelector('#review-preview iframe').contentWindow.scrollY"
+    try:
+        page.click(f"#grid tr[data-id='{site.ids.ready}'] button.review")
+        wait_for_pdf(1)
+        assert page.is_disabled("#review-with-pdfs")  # the letter's PDF isn't ready
+        page.evaluate(
+            "document.querySelector('#review-preview iframe').contentWindow.scrollTo(0, 700)"
+        )
+    finally:
+        letter_may_finish.set()
+    page.wait_for_function("() => !document.querySelector('#review-with-pdfs').disabled")
+    page.click("#review-approve")
+    page.wait_for_function("() => document.querySelector('#review-zip').hasAttribute('href')")
+    page.wait_for_timeout(300)  # a frame put back would have loaded by now
+    assert loads == ["resume.pdf"]
+    assert page.evaluate(scrolled) == 700
+
+    page.click("#review-tabs button[data-piece='letter']")
+    wait_for_pdf(9)
+    page.click("#review-tabs button[data-piece='resume']")
+    wait_for_pdf(1)
+    write_docx(resume, ["Jane Doe", "Shorter now."])  # a revision, at the same address
+    page.evaluate("reloadReview()")
+    wait_for_pdf(2)
+    assert loads == ["resume.pdf", "letter.pdf", "resume.pdf", "resume.pdf"]
+
+
 def test_a_requirement_the_build_missed_is_added_from_the_review(site, browser):
     packet(site, letter=False, answers=False)
     page = jobs_page(site, browser)

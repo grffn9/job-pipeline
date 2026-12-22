@@ -165,6 +165,66 @@ def test_agent_fill_argv_passes_model(on_path, tmp_path):
     assert argv[argv.index("--model") + 1] == "claude-3-7-sonnet"
 
 
+FILL_TOOLS = [
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_select_option",
+    "browser_hover",
+    "browser_file_upload",
+    "browser_tabs",
+    "browser_wait_for",
+    "browser_press_key",
+]
+READ_TOOLS = [
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_hover",
+    "browser_tabs",
+    "browser_wait_for",
+]
+
+
+def _tool_flags(monkeypatch, run):
+    """The tools run()'s agent is allowed and denied, as its command line names them."""
+    seen = []
+
+    def fake_run(argv, prompt, cwd, log_dir, timeout=None, env=None):
+        seen.append(argv)
+        return agent.RunResult(0, False, "[]", "")
+
+    monkeypatch.setattr(agent, "run_headless", fake_run)
+    run()
+    (argv,) = seen
+    return [argv[argv.index(f) + 1].split(",") for f in ("--allowedTools", "--disallowedTools")]
+
+
+def test_a_read_is_allowed_only_the_tools_that_read(on_path, monkeypatch, tmp_path):
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    allowed, denied = _tool_flags(monkeypatch, lambda: agent_fill.read_form(url, spec, tmp_path))
+    assert allowed == [f"mcp__playwright__{tool}" for tool in READ_TOOLS]
+    # What only a fill may use is denied too, so no other allow rule can let it back in.
+    fill_only = {f"mcp__playwright__{tool}" for tool in set(FILL_TOOLS) - set(READ_TOOLS)}
+    assert fill_only <= set(denied)
+    assert {"mcp__playwright__browser_evaluate", "Bash"} <= set(denied)
+    assert not set(allowed) & set(denied)
+
+
+def test_a_fill_is_allowed_the_tools_that_fill(on_path, monkeypatch, tmp_path):
+    person = Applicant("Ada", "Lovelace", "ada@example.com")
+    url, spec = "https://example.com/apply", agent.AgentSpec("claude")
+    allowed, denied = _tool_flags(
+        monkeypatch,
+        lambda: agent_fill.run_agent_fill(
+            url, person, tmp_path / "r.docx", None, "", spec, tmp_path
+        ),
+    )
+    assert allowed == [f"mcp__playwright__{tool}" for tool in FILL_TOOLS]
+    assert not set(allowed) & set(denied)
+
+
 # ---------------------------------------------------------------- prompts
 
 
