@@ -3101,12 +3101,14 @@ def test_the_review_shows_each_piece_of_the_packet_to_read(site):
     ]
     assert [{k: v for k, v in p.items() if k != "page"} for p in data["pieces"]] == [
         {"piece": "resume", "label": "Resume", "file": "4_Acme_AI_Resume.docx",
-         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "remove": False, "pdf": ""},
+         "text": "Jane Doe\nBuilt agents at Acme.", "undo": False, "remove": False, "pdf": "",
+         "version": ""},
         {"piece": "letter", "label": "Cover letter", "file": "4_Acme_AI_Cover_Letter.docx",
-         "text": "Dear Acme,\nI want to [why].", "undo": False, "remove": False, "pdf": ""},
+         "text": "Dear Acme,\nI want to [why].", "undo": False, "remove": False, "pdf": "",
+         "version": ""},
         {"piece": "answers", "label": "Essay answers", "file": "answers.md",
          "text": "## 1. Why Acme?\n\n```text\nAgents.\n```\n", "undo": False, "remove": False,
-         "pdf": ""},
+         "pdf": "", "version": ""},
     ]  # fmt: skip
     assert data["pdf"] is False  # this server has no exporter: the text is the preview
     assert "notes.md" in data["files"] and "job_description.md" in data["files"]
@@ -3262,7 +3264,7 @@ def test_a_document_renders_to_pdf_once_per_version(site):
     folder = packet(site)
     renders = with_pdfs(site)
     status, _, data = call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")
-    assert status == 200 and data == {"pdf": "4_Acme_AI_Resume.pdf"}
+    assert status == 200 and data["pdf"] == "4_Acme_AI_Resume.pdf"
     assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")[0] == 200
     status, headers, body = raw_get(site, f"/api/review/{site.ids.ready}/resume.pdf")
     assert status == 200 and body.startswith(b"%PDF")
@@ -3273,6 +3275,53 @@ def test_a_document_renders_to_pdf_once_per_version(site):
     write_docx(folder / "4_Acme_AI_Resume.docx", ["Jane Doe", "Shorter now."])  # a revision
     assert call(site, "GET", f"/api/review/{site.ids.ready}/pdf/resume")[0] == 200
     assert len(renders) == 2
+
+
+def test_the_review_gives_each_document_the_version_of_its_file(site):
+    from test_apply_build import write_docx
+
+    folder = packet(site)
+    with_pdfs(site)
+    review = f"/api/review/{site.ids.ready}"
+
+    def versions():
+        data = call(site, "GET", review)[2]
+        assert server_paths(data, site.tmp_path) == []
+        return [p["version"] for p in data["pieces"]]
+
+    resume, letter, answers = versions()
+    assert re.fullmatch("[0-9a-f]{64}", resume) and resume != letter
+    assert answers == ""  # no PDF to keep in place
+    assert call(site, "GET", f"{review}/pdf/resume")[2]["version"] == resume
+    before = (folder / "4_Acme_AI_Resume.docx").read_bytes()
+    write_docx(folder / "4_Acme_AI_Resume.docx", ["Jane Doe", "Shorter now."])
+    changed = versions()
+    assert changed[0] != resume and changed[1] == letter
+    assert call(site, "GET", f"{review}/pdf/resume")[2]["version"] == changed[0]
+    (folder / "4_Acme_AI_Resume.docx").write_bytes(before)  # an undo
+    assert versions() == [resume, letter, ""]
+
+
+def test_a_pdf_asked_for_by_version_is_never_another_version(site):
+    from test_apply_build import write_docx
+    from test_pages import write_pdf
+
+    folder = packet(site)
+    count = []
+
+    def export(src, out):
+        count.append(src)
+        return write_pdf(out / "rendered.pdf", len(count))
+
+    with_pdfs(site, {"Fake": export})
+    review = f"/api/review/{site.ids.ready}"
+    version = call(site, "GET", f"{review}/pdf/resume")[2]["version"]
+    first = raw_get(site, f"{review}/resume.pdf")[2]
+    write_docx(folder / "4_Acme_AI_Resume.docx", ["Jane Doe", "Shorter now."])
+    assert raw_get(site, f"{review}/resume.pdf?version={version}")[2] == first
+    assert raw_get(site, f"{review}/resume.pdf")[2] != first  # the document as it is now
+    for unknown in ("0" * 64, "../jobs", "..%2Fjobs"):
+        assert raw_get(site, f"{review}/resume.pdf?version={unknown}")[0] == 404
 
 
 def test_a_documents_pdf_shows_inline_on_the_review_and_downloads_by_name(site):
@@ -7849,11 +7898,14 @@ def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, br
     letter_may_finish = threading.Event()
     versions = []  # each version of the resume rendered: the nth has n pages
 
+    letters = []  # each version of the letter rendered: the nth has 8 + n pages
+
     def export(src, out):
         if src.read_bytes() == resume.read_bytes():
             versions.append(src)
             return write_pdf(out / "rendered.pdf", len(versions))
-        return write_pdf(out / "rendered.pdf", 9)
+        letters.append(src)
+        return write_pdf(out / "rendered.pdf", 8 + len(letters))
 
     with_pdfs(site, {"Fake": export})
     make_pdf = site.ws.previews.pdf
@@ -7870,7 +7922,7 @@ def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, br
     loads = []
 
     def show(route):
-        path = route.request.url.split("#")[0]
+        path = re.split("[?#]", route.request.url)[0]
         loads.append(path.rsplit("/", 1)[1])
         pages = len(PdfReader(io.BytesIO(route.fetch().body())).pages)
         body = f"<body style='height: 5000px'>pages: {pages}</body>"
@@ -7903,11 +7955,30 @@ def test_the_review_keeps_the_pdf_being_read_until_its_document_changes(site, br
     assert loads == ["resume.pdf"]
     assert page.evaluate(scrolled) == 700
 
+    # The letter changes and the review reloads: the resume stays where it was being read.
+    letter = folder / "4_Acme_AI_Cover_Letter.docx"
+    first_letter = letter.read_bytes()
+    write_docx(letter, ["Dear Acme,", "Warmer opening."])
+    page.evaluate("reloadReview()")
+    wait_for(lambda: len(letters) == 2)
+    page.wait_for_function("() => !document.querySelector('#review-with-pdfs').disabled")
+    page.wait_for_timeout(300)
+    assert loads == ["resume.pdf"]
+    assert page.evaluate(scrolled) == 700
+    page.click("#review-tabs button[data-piece='letter']")
+    wait_for_pdf(10)
+    letter.write_bytes(first_letter)  # put back, as an undo does
+    page.evaluate("reloadReview()")
+    wait_for_pdf(9)
+    page.click("#review-tabs button[data-piece='resume']")
+    wait_for_pdf(1)
+    del loads[1:]
+
     page.click("#review-tabs button[data-piece='letter']")
     wait_for_pdf(9)
     page.click("#review-tabs button[data-piece='resume']")
     wait_for_pdf(1)
-    write_docx(resume, ["Jane Doe", "Shorter now."])  # a revision, at the same address
+    write_docx(resume, ["Jane Doe", "Shorter now."])  # a revision
     page.evaluate("reloadReview()")
     wait_for_pdf(2)
     assert loads == ["resume.pdf", "letter.pdf", "resume.pdf", "resume.pdf"]

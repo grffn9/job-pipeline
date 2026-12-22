@@ -30,6 +30,7 @@ KEEP_DAYS = 30  # a preview not rendered or shown for this long is dropped at th
 _RENDERING = threading.Lock()  # one render at a time, across every account's Previews
 _PUBLISHING = threading.Lock()  # Windows can reject simultaneous replacement of one target
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_VERSION = re.compile(r"[0-9a-f]{64}")  # a file's SHA-256, as Previews.version gives it
 _ANSWER_HEADING = re.compile(r"^##\s+(\d+)\.\s*(.+)$")
 _FENCE_LINE = re.compile(r"^```")
 
@@ -247,6 +248,23 @@ class Previews:
     def available(self) -> bool:
         """Whether this server has an exporter to render with."""
         return pages.available(self.exporters)
+
+    @staticmethod
+    def version(docx: Path) -> str:
+        """The version of docx as it is now, the name pdf keeps its PDF under: it says nothing
+        of where the file is. "" when it can't be read."""
+        try:
+            return hashlib.sha256(Path(docx).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    def cached(self, version: str) -> Path | None:
+        """The PDF kept for that version of a document; None when there is none (or version,
+        which a browser sends, isn't one)."""
+        if not _VERSION.fullmatch(version):
+            return None
+        cached = self.folder / f"{version}.pdf"
+        return cached if self._fresh(cached) else None
 
     def pdf(self, docx: Path) -> Path:
         """The PDF of docx as it is now, rendered the first time this version is asked for.

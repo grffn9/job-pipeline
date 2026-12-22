@@ -1920,7 +1920,8 @@ async function sendAnswers(skip) {
 async function openReview(job) {
   try {
     const data = await api(`/api/review/${job.id}`);
-    // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed});
+    // pdfs: each piece's PDF this time the review opened ({state: rendering|ready|failed}, and
+    // once ready the version of the file it was made from and the frame showing it);
     // withPdfs: whether Download for submission includes them
     const piece = data.pieces.length ? data.pieces[0].piece : null;
     state.review = {
@@ -1950,14 +1951,25 @@ async function reloadReview() {
     const data = await api(`/api/review/${r.id}`);
     if (state.review !== r) return; // closed or another opened meanwhile
     r.data = data;
+    r.pdfs = currentPdfs(r.pdfs, data.pieces);
     await loadPacket(r);
     if (state.review !== r) return;
-    r.pdfs = {}; // a revision may have changed a document: its PDF is made again
     if (!data.pieces.some((p) => p.piece === r.piece)) r.piece = data.pieces.length ? data.pieces[0].piece : null;
     renderReview();
   } catch (e) {
     showError(`Couldn't reload #${r.id}'s packet: ${e.message}`);
   }
+}
+
+// The PDFs still right for these pieces: each one made from its document's file as it is now.
+// Any other is made again: a changed document's, one of an unknown version, and one still
+// rendering, since nothing says yet which version it will be.
+function currentPdfs(pdfs, pieces) {
+  const kept = pieces.filter((p) => {
+    const pdf = pdfs[p.piece];
+    return p.pdf && p.version && pdf && pdf.state === "ready" && pdf.version === p.version;
+  });
+  return Object.fromEntries(kept.map((p) => [p.piece, pdfs[p.piece]]));
 }
 
 function renderReview() {
@@ -2002,10 +2014,12 @@ function renderReview() {
   preview.className = showPdf ? "review-preview pdf" : showPage ? "review-preview page" : "review-preview";
   // A frame put in the page again loads its PDF again and loses the reader's place, so one already
   // showing this PDF stays as it is. It is kept with its PDF's entry in r.pdfs, which a reload
-  // replaces: a revised document has the same address, and must load.
+  // drops once the document has changed. Its address names the version it shows, so the file
+  // changing as the frame loads can't pass another version off as this one.
   if (!showPdf || preview.querySelector("iframe") !== pdf.frame) {
     if (showPdf) {
-      const src = pdfPath(data.id, piece) + PAGE_ONLY;
+      const version = pdf.version ? `?version=${encodeURIComponent(pdf.version)}` : "";
+      const src = pdfPath(data.id, piece) + version + PAGE_ONLY;
       pdf.frame = el("iframe", { class: "review-pdf", src, title: `${piece.label} (PDF)` });
     }
     preview.replaceChildren(
@@ -2527,16 +2541,16 @@ function reviewPdf(r, piece) {
 }
 
 async function renderPdf(r, piece) {
-  const pdfs = r.pdfs;
+  const asked = r.pdfs[piece];
   let done;
   try {
-    await api(`/api/review/${r.id}/pdf/${piece}`);
-    done = { state: "ready" };
+    const { version } = await api(`/api/review/${r.id}/pdf/${piece}`);
+    done = { state: "ready", version };
   } catch (e) {
     done = { state: "failed", message: e.message };
   }
-  if (r.pdfs !== pdfs) return; // reloaded meanwhile: the new version renders on its own
-  pdfs[piece] = done;
+  if (r.pdfs[piece] !== asked) return; // reloaded meanwhile: the new version renders on its own
+  r.pdfs[piece] = done;
   if (state.review === r) renderReview(); // the document shown, or what Download offers
 }
 
@@ -3983,6 +3997,11 @@ async function tellEnded(id, runId) {
     } else if (made) toast(`Made your change to #${id}'s packet`);
     else showError(`Couldn't change #${id}'s packet: ${why}`);
     return;
+  }
+  // A review open on the packet a build may have rewritten shows it as it is now.
+  if (state.review && state.review.id === id) {
+    state.review.done = null; // what it said of an earlier change is no longer what it shows
+    await reloadReview();
   }
   if (result && result.state === "built") toast(`#${id}'s packet is ready: press Review to check it`);
   else if (result && result.state === "skipped") toast(`Skipped #${id}: ${result.message}`);
