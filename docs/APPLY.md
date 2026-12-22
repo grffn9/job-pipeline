@@ -389,7 +389,7 @@ later build with `--agent-fill` reads it on the same profile, where you're now s
   doesn't run.
   **What it can't block, and only the agent's instructions prevent**: a page whose button sends
   the application from a script of its own (`fetch` or XHR on a click) with no form submitted, as
-  many single-page sites do. To the browser that looks the same as the page saving a draft or
+  single-page sites can. To the browser that looks the same as the page saving a draft or
   uploading your resume, which has to work. The runs that only read a form use a browser of
   their own, without the block; they can click but not type, upload or press keys.
 - **Fill-only rules**: The agent fills exclusively from `applicant.yaml` and the packet files.

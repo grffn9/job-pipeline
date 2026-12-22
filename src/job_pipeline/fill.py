@@ -393,7 +393,7 @@ _GUARD = """on => {
 # --agent-fill's block on submitting (Shared.no_submit), in every document of the browser from
 # before its own scripts run. A form's submit event is stopped before the page hears it, so a
 # script that sends from it doesn't either; form.submit() makes no such event, and nor does the
-# window hear one from inside a shadow root (SmartRecruiters draws its forms in them). Navigation
+# window hear one from inside a shadow root (where web components draw their forms). Navigation
 # events catch any other form a page posts. A page that sends from a script of its own, with no
 # form submitted, isn't stopped: that looks no different from it saving or uploading.
 _BLOCKED = "__jobPipelineBlocked"  # what _NO_SUBMIT calls to tell this process of a stopped try
