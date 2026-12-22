@@ -26,12 +26,16 @@
       <p class="brand"><svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><rect width="24" height="24" rx="6"/><path d="M6 7.5h12M6 12h8M6 16.5h4"/></svg><span class="brand-name">Job Pipeline</span></p>
       <h1 id="auth-title">Sign in</h1>
       <p class="muted" id="auth-lead">Welcome back. Sign in to see your jobs.</p>
+      <!-- Until the script runs its forms do nothing: method="dialog" outside a dialog keeps the
+           browser from sending them itself, which would put a password in the address. The script
+           hides this note, which app.css holds back for a moment. -->
+      <p class="auth-error script-note" id="script-note" role="alert">This page hasn't finished loading, so its buttons don't work yet. Reload the page to try again.</p>
       <p class="auth-error" id="auth-error" role="alert" hidden></p>
 
       <!-- Each form is one mode of the page (signin.js show): sign in, make an account, set a
            new password with a reset code, or, on a server that sends email, ask for a reset
            link. -->
-      <form class="auth-form" id="form-signin" data-mode="signin" novalidate>
+      <form class="auth-form" id="form-signin" data-mode="signin" method="dialog" novalidate>
         <label>Email
           <input type="email" name="email" autocomplete="username" required maxlength="254">
         </label>
@@ -41,7 +45,7 @@
         <button type="submit" class="primary">Sign in</button>
       </form>
 
-      <form class="auth-form" id="form-signup" data-mode="signup" novalidate hidden>
+      <form class="auth-form" id="form-signup" data-mode="signup" method="dialog" novalidate hidden>
         <label>Your name
           <input name="name" autocomplete="name" required maxlength="100">
         </label>
@@ -64,7 +68,7 @@
         <button type="submit" class="primary">Create account</button>
       </form>
 
-      <form class="auth-form" id="form-reset" data-mode="reset" novalidate hidden>
+      <form class="auth-form" id="form-reset" data-mode="reset" method="dialog" novalidate hidden>
         <label>Email
           <input type="email" name="email" autocomplete="username" required maxlength="254">
         </label>
@@ -81,7 +85,7 @@
         <button type="submit" class="primary">Set password and sign in</button>
       </form>
 
-      <form class="auth-form" id="form-forgot" data-mode="forgot" novalidate hidden>
+      <form class="auth-form" id="form-forgot" data-mode="forgot" method="dialog" novalidate hidden>
         <label>Email
           <input type="email" name="email" autocomplete="username" required maxlength="254">
         </label>
