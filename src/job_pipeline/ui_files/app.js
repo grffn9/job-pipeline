@@ -2000,15 +2000,24 @@ function renderReview() {
   const showPdf = pdf && pdf.state === "ready";
   const showPage = !showPdf && piece && piece.page;
   preview.className = showPdf ? "review-preview pdf" : showPage ? "review-preview page" : "review-preview";
-  preview.replaceChildren(
-    ...(!piece
-      ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
-      : showPdf
-        ? [el("iframe", { class: "review-pdf", src: pdfPath(data.id, piece) + PAGE_ONLY, title: `${piece.label} (PDF)` })]
-        : showPage
-          ? []
-          : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
-  );
+  // A frame put in the page again loads its PDF again and loses the reader's place, so one already
+  // showing this PDF stays as it is. It is kept with its PDF's entry in r.pdfs, which a reload
+  // replaces: a revised document has the same address, and must load.
+  if (!showPdf || preview.querySelector("iframe") !== pdf.frame) {
+    if (showPdf) {
+      const src = pdfPath(data.id, piece) + PAGE_ONLY;
+      pdf.frame = el("iframe", { class: "review-pdf", src, title: `${piece.label} (PDF)` });
+    }
+    preview.replaceChildren(
+      ...(!piece
+        ? [el("p", { class: "muted", text: "This packet has no documents to review yet." })]
+        : showPdf
+          ? [pdf.frame]
+          : showPage
+            ? []
+            : piece.text.split("\n").map((line) => el("p", { class: line.trim() ? undefined : "blank", text: line }))),
+    );
+  }
   if (showPage) drawPages(preview, piece.page, `/api/review/${data.id}/image/${piece.piece}/`);
   const note = $("#review-pdf-note");
   note.textContent = pdfNote(data, piece, pdf);
